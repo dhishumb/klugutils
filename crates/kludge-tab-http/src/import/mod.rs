@@ -587,6 +587,9 @@ pub fn merge_linked(old: &Collection, fresh: Collection) -> (Collection, Refresh
         auth: fresh.auth,
         headers: fresh.headers,
         folder_settings: fresh.folder_settings,
+        pre_script: fresh.pre_script,
+        post_script: fresh.post_script,
+        tests: fresh.tests,
     };
     let mut kept_folders: Vec<String> = Vec::new();
     for r in &old.requests {

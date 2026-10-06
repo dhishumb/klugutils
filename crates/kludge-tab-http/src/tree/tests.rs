@@ -5,7 +5,7 @@ use kludge_tab_api::{SessionCtx, Tab};
 
 use super::*;
 use crate::test_support::{MemKv, copy_dir, fixture, keys, screen, settle};
-use crate::{Pane, REQUEST_TABS, import::blank_request};
+use crate::{Pane, import::blank_request};
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -361,13 +361,14 @@ fn linked_refresh_on_r_and_from_the_watcher() {
 
 /// The collection's vars live in the sidebar: on the collection row the
 /// grid shows under the tree, `v` focuses it, `a` adds through the form,
-/// `w` saves (a disabled var keeps its flag); the request pane has no
-/// Vars sub-tab.
+/// `w` saves (a disabled var keeps its flag); the request pane's Vars
+/// sub-tab is the request's own vars, not these.
 #[test]
 fn collection_vars_live_in_the_sidebar_grid() {
     let rt = rt();
     let (mut t, kv) = seeded(&rt);
-    assert!(!REQUEST_TABS.contains(&"Vars"));
+    // The Vars sub-tab is the request's own vars, not the collection's.
+    assert!(t.vars_pre.is_empty() && t.vars_post.is_empty());
     let mut a = stored(&kv, "alpha");
     a.vars.push(crate::import::kv("OFF", "1", false));
     import::save_row(&*kv, &a).unwrap();

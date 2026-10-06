@@ -107,17 +107,14 @@ fn bruno_folder_imports_tree_bodies_headers_and_profile_vars() {
             .any(|h| h.key == "X-Debug" && !h.enabled)
     );
     assert_eq!(create.pre_script, "req.setHeader(\"X-Trace\", \"1\");");
-    assert!(
-        create.notes.starts_with("Creates a user."),
-        "{}",
-        create.notes
+    assert_eq!(
+        create.notes, "Creates a user.",
+        "docs only: nothing fell into the notes"
     );
     assert!(
-        create
-            .notes
-            .contains("[bru tests] not imported:\ntest(\"created\""),
+        create.tests.starts_with("test(\"created\""),
         "{}",
-        create.notes
+        create.tests
     );
     assert_eq!(create.auth.kind, AuthKind::Inherit, "auth: inherit");
     assert!(
@@ -129,10 +126,14 @@ fn bruno_folder_imports_tree_bodies_headers_and_profile_vars() {
     let stats = req(c, "stats");
     assert_eq!(stats.auth.kind, AuthKind::Bearer);
     assert_eq!(stats.auth.bearer_token, "{{token}}");
-    assert!(
-        stats
-            .notes
-            .contains("[bru vars:pre-request] not imported:\nwindow: 7d")
+    assert!(stats.notes.is_empty(), "{}", stats.notes);
+    assert_eq!(stats.vars_pre.len(), 1);
+    assert_eq!(
+        (
+            stats.vars_pre[0].key.as_str(),
+            stats.vars_pre[0].value.as_str()
+        ),
+        ("window", "7d")
     );
 
     // The environment: into dev's http part; `token` kept, counted.
@@ -434,12 +435,8 @@ fn a_sparse_bru_reads_with_notes() {
         "{}",
         r.notes
     );
-    assert!(
-        r.notes
-            .contains("[bru assert] not imported:\nres.status: eq 200"),
-        "{}",
-        r.notes
-    );
+    assert_eq!(r.asserts, "res.status: eq 200", "{}", r.notes);
+    assert!(!r.notes.contains("[bru assert]"), "{}", r.notes);
 }
 
 fn gen_folder(root: &std::path::Path, n: usize) {

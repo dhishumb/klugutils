@@ -12,21 +12,26 @@
 //! | `meta` | `name`, `type` (`graphql` = GraphQL body), `seq` (order) |
 //! | `get` / `post` / `put` / `patch` / `delete` / `head` / `options` | method, `url`, `body` (which body block is live), `auth` |
 //! | `params:query` | params (the URL keeps no query) |
+//! | `params:path` | params named `:id` (a `:id` URL segment takes the value on send) |
 //! | `headers` | headers |
 //! | `auth:bearer` / `auth:basic` / `auth:apikey` | auth (`auth: inherit` = `AuthKind::Inherit`) |
 //! | `body:json` / `body:text` / `body:xml` / `body:sparql` | body (JSON / Raw with a content type) |
 //! | `body:form-urlencoded` / `body:multipart-form` | form rows / multipart parts (`@file(..)` = a file part) |
 //! | `body:graphql` / `body:graphql:vars` | GraphQL query / variables |
-//! | `script:pre-request` / `script:post-response` | pre / post script (JavaScript, run by `node` as any kludge script) |
-//! | `docs` | the request's notes |
+//! | `script:pre-request` / `script:post-response` | pre / post script (JavaScript, run by `node` through the Bruno shim, `scripts.rs`) |
+//! | `tests` | the Scripts sub-tab's tests block (run after the post script) |
+//! | `assert` | the Assert sub-tab, one `res.status: eq 200` line per row (`~` rows as `# ~...` comments) |
+//! | `vars:pre-request` / `vars:post-response` | the Vars sub-tab (`vars_pre` / `vars_post`) |
+//! | `docs` | the request's notes (the Docs sub-tab) |
 //! | `settings` | ignored |
-//! | anything else (`vars:*`, `assert`, `tests`, `params:path`, other auth modes) | kept in the notes as `[bru <name>] not imported` + its text |
+//! | anything else (other auth or body modes, unknown blocks) | kept in the notes as `[bru <name>] not imported` + its text |
 //!
 //! `folder.bru` gives a folder's order (`meta seq`) and, like
-//! `collection.bru`, the auth (`auth { mode }` + `auth:<mode>`), headers
-//! and `vars:pre-request` its requests inherit (`parse_settings` /
-//! `settings_text`, also the tree's `e` editor). An environment file is
-//! `vars { k: v }` plus `vars:secret [ a, b ]`.
+//! `collection.bru`, the auth (`auth { mode }` + `auth:<mode>`), headers,
+//! `vars:pre-request`, `script:pre-request` / `script:post-response` and
+//! `tests` its requests inherit (`parse_settings` / `settings_text`, also
+//! the tree's `e` editor). An environment file is `vars { k: v }` plus
+//! `vars:secret [ a, b ]`.
 
 use std::path::Path;
 
@@ -214,6 +219,32 @@ pub(crate) fn parse_bru(text: &str, fallback_name: &str) -> BruRequest {
         }
         None => {}
     }
+    if let Some(p) = find("params:path") {
+        r.params.extend(dict(p).into_iter().map(|(k, v, on)| {
+            let k = k.trim_start_matches(':');
+            kv(&format!(":{k}"), &v, on)
+        }));
+    }
+    if let Some(a) = find("assert") {
+        r.asserts = dict(a)
+            .into_iter()
+            .filter(|(k, _, _)| !k.is_empty())
+            .map(|(k, v, on)| {
+                let line = format!("{k}: {v}");
+                if on { line } else { format!("# ~{line}") }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(v) = find("vars:pre-request") {
+        r.vars_pre = pairs(v);
+    }
+    if let Some(v) = find("vars:post-response") {
+        r.vars_post = pairs(v);
+    }
+    if let Some(t) = find("tests") {
+        r.tests = text_of(t);
+    }
     if let Some(h) = find("headers") {
         r.headers = pairs(h);
     }
@@ -293,7 +324,16 @@ pub(crate) fn parse_bru(text: &str, fallback_name: &str) -> BruRequest {
             || METHOD_BLOCKS.contains(&n)
             || matches!(
                 n,
-                "params:query" | "headers" | "script:pre-request" | "script:post-response" | "docs"
+                "params:query"
+                    | "params:path"
+                    | "headers"
+                    | "script:pre-request"
+                    | "script:post-response"
+                    | "docs"
+                    | "tests"
+                    | "assert"
+                    | "vars:pre-request"
+                    | "vars:post-response"
             )
             || AUTH_READ.contains(&n)
             || BODY_READ.contains(&n)
@@ -388,6 +428,9 @@ pub(crate) fn parse_settings(text: &str) -> (FolderSettings, Vec<String>) {
         match b.name.as_str() {
             "headers" => out.headers = pairs(b),
             "vars:pre-request" | "vars" => out.vars = pairs(b),
+            "script:pre-request" => out.pre_script = text_of(b),
+            "script:post-response" => out.post_script = text_of(b),
+            "tests" => out.tests = text_of(b),
             "meta" | "docs" | "auth" | "settings" => {}
             n if AUTH_READ.contains(&n) => {}
             other if !b.lines.iter().all(|l| l.trim().is_empty()) => {
@@ -413,6 +456,9 @@ pub(crate) fn settings_text(s: &FolderSettings) -> String {
     push_auth(&mut out, &s.auth);
     push_dict(&mut out, "headers", &kv_rows(&s.headers));
     push_dict(&mut out, "vars:pre-request", &kv_rows(&s.vars));
+    push_text(&mut out, "script:pre-request", &s.pre_script);
+    push_text(&mut out, "script:post-response", &s.post_script);
+    push_text(&mut out, "tests", &s.tests);
     while out.ends_with("\n\n") {
         out.pop();
     }
@@ -540,6 +586,9 @@ pub fn read_folder(root: &Path) -> Result<Imported, String> {
         imp.collection.auth = set.auth;
         imp.collection.headers = set.headers;
         imp.collection.vars = set.vars;
+        imp.collection.pre_script = set.pre_script;
+        imp.collection.post_script = set.post_script;
+        imp.collection.tests = set.tests;
         imp.notes
             .extend(notes.into_iter().map(|n| format!("collection.bru: {n}")));
     }
@@ -737,8 +786,12 @@ pub fn to_bru(r: &SavedRequest, seq: usize) -> String {
         "get".into()
     };
     let mut url = r.url.clone();
-    let on: Vec<String> = r
+    let (path_params, query_params): (Vec<KvPair>, Vec<KvPair>) = r
         .params
+        .iter()
+        .cloned()
+        .partition(|p| p.key.starts_with(':'));
+    let on: Vec<String> = query_params
         .iter()
         .filter(|p| p.enabled && !p.key.is_empty())
         .map(|p| {
@@ -780,10 +833,15 @@ pub fn to_bru(r: &SavedRequest, seq: usize) -> String {
             ("auth".into(), auth.into(), true),
         ],
     );
-    let params = kv_rows(&r.params);
+    let params = kv_rows(&query_params);
     if !params.is_empty() {
         push_dict(&mut out, "params:query", &params);
     }
+    let path: Vec<(String, String, bool)> = kv_rows(&path_params)
+        .into_iter()
+        .map(|(k, v, on)| (k.trim_start_matches(':').to_string(), v, on))
+        .collect();
+    push_dict(&mut out, "params:path", &path);
     push_dict(&mut out, "headers", &kv_rows(&r.headers));
     push_auth(&mut out, &r.auth);
     match r.body_kind {
@@ -812,13 +870,75 @@ pub fn to_bru(r: &SavedRequest, seq: usize) -> String {
         }
         BodyKind::None => {}
     }
+    push_dict(&mut out, "vars:pre-request", &kv_rows(&r.vars_pre));
+    push_dict(&mut out, "vars:post-response", &kv_rows(&r.vars_post));
+    push_dict(&mut out, "assert", &assert_rows(&r.asserts));
     push_text(&mut out, "script:pre-request", &r.pre_script);
     push_text(&mut out, "script:post-response", &r.post_script);
+    push_text(&mut out, "tests", &r.tests);
     push_text(&mut out, "docs", &r.notes);
     while out.ends_with("\n\n") {
         out.pop();
     }
     out
+}
+
+/// The Assert sub-tab as Bruno `assert` rows: each check in Bruno's form
+/// (`# ~...` comments become disabled rows); what Bruno can't say
+/// (`size`) and other comments are left out.
+fn assert_rows(text: &str) -> Vec<(String, String, bool)> {
+    text.lines()
+        .map(str::trim)
+        .filter_map(|l| {
+            let (on, l) = match l.strip_prefix("# ~").or_else(|| l.strip_prefix("#~")) {
+                Some(rest) => (false, rest.trim()),
+                None if l.starts_with('#') || l.is_empty() => return None,
+                None => (true, l),
+            };
+            let b = crate::asserts::to_bruno(l)?;
+            let (k, v) = b.split_once(": ")?;
+            Some((k.to_string(), v.to_string(), on))
+        })
+        .collect()
+}
+
+/// The Vars sub-tab's text: both blocks, empty ones too (the editor's
+/// template).
+pub(crate) fn request_vars_text(pre: &[KvPair], post: &[KvPair]) -> String {
+    let mut out = String::new();
+    for (name, rows) in [("vars:pre-request", pre), ("vars:post-response", post)] {
+        out.push_str(name);
+        out.push_str(" {\n");
+        for (k, v, on) in kv_rows(rows) {
+            let tilde = if on { "" } else { "~" };
+            out.push_str(&format!("  {tilde}{k}: {v}\n"));
+        }
+        out.push_str("}\n\n");
+    }
+    out.trim_end().to_string() + "\n"
+}
+
+/// The Vars sub-tab's text back: `(pre, post)`; any other block refuses.
+pub(crate) fn parse_request_vars(text: &str) -> Result<(Vec<KvPair>, Vec<KvPair>), String> {
+    let body: String = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    for b in blocks(&body) {
+        match b.name.as_str() {
+            "vars:pre-request" => pre = pairs(&b),
+            "vars:post-response" => post = pairs(&b),
+            other => {
+                return Err(format!(
+                    "block `{other}`: only vars:pre-request and vars:post-response go here"
+                ));
+            }
+        }
+    }
+    Ok((pre, post))
 }
 
 /// A file name for `name`: path separators and other awkward characters
@@ -874,14 +994,11 @@ pub fn export_folder(c: &Collection, dir: &Path) -> Result<usize, String> {
         serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n",
     )
     .map_err(|e| io(e, &mf))?;
-    if !c.vars.is_empty() || !c.headers.is_empty() || !c.auth.is_unset() {
+    let cset = crate::inherit::collection_settings(c);
+    if !cset.is_empty() {
         let mut t = String::new();
         push_dict(&mut t, "meta", &[("name".into(), one_line(&c.name), true)]);
-        t.push_str(&settings_text(&FolderSettings {
-            auth: c.auth.clone(),
-            headers: c.headers.clone(),
-            vars: c.vars.clone(),
-        }));
+        t.push_str(&settings_text(&cset));
         let p = dir.join("collection.bru");
         std::fs::write(&p, t.trim_end().to_string() + "\n").map_err(|e| io(e, &p))?;
     }

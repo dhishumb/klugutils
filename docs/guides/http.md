@@ -152,7 +152,7 @@ from a shell) imports a collection; the format is detected:
 
 | Source | Detected by | Becomes |
 | --- | --- | --- |
-| Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key / `inherit` auth, pre / post scripts, docs as notes), `collection.bru`'s and each `folder.bru`'s auth, headers and vars (what the requests inherit); `environments/<name>.bru` into profile `<name>`'s `[http]` part; a template `environments/<name>.example.bru` (or `-example` / `_example`) fills profile `<name>` instead (see below) |
+| Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (query and path params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key / `inherit` auth, pre / post scripts, `tests`, `assert`, `vars:pre-request` / `vars:post-response`, `docs`), `collection.bru`'s and each `folder.bru`'s auth, headers, vars, pre / post scripts and tests (what the requests inherit); `environments/<name>.bru` into profile `<name>`'s `[http]` part; a template `environments/<name>.example.bru` (or `-example` / `_example`) fills profile `<name>` instead (see below) |
 | A curl command | a file whose text starts with `curl` (what `kludge http import --curl` writes) | one request in the `curl` collection (made when missing), named `METHOD /path` |
 | Postman v2.1 export | a `.json` with `info.schema` | folders, requests (query in params, disabled rows kept), raw / urlencoded / formdata / GraphQL bodies, bearer / basic / API-key auth (inherited from a folder), pre-request / test scripts, the collection's `variable` list |
 | OpenAPI 3 (YAML or JSON) | `openapi:` | one request per operation, the first tag as folder, `{{baseUrl}}` (the first server, a collection var) + the path with `{id}` as `{{id}}`, query / header parameters with their example, the JSON example as body, bearer / basic / API-key security as `{{token}}` / `{{username}}` / `{{apiKey}}` |
@@ -168,12 +168,16 @@ filled in), never overwriting one, after the real `sandbox`
 environment if the folder has both: `profile sandbox [http]: +2 from
 sandbox.example (template)`. A `sandbox.example` profile made by an
 earlier import is left alone - delete it in the Settings tab if you
-don't want it. Bruno blocks kludge does
-not map (`tests`, `assert`, `vars:pre-request`, other auth modes, ...)
-are kept in the request's notes, marked `[bru <block>] not imported`.
-Bruno scripts use Bruno's `bru` / `req` API: they are imported as the
-request's JavaScript pre / post scripts and run through `node` like any
-kludge script (the API is not emulated).
+don't want it. A Bruno block lands where it belongs: `tests` in the
+Scripts sub-tab's tests block, `assert` in the [Assert](#assert)
+sub-tab (Bruno's `res.status: eq 200` lines, a disabled `~` row as a
+`# ~...` comment), `vars:pre-request` / `vars:post-response` in the
+[Vars](#vars) sub-tab, `params:path` as `:id` rows in Params, `docs` in
+the [Docs](#docs) sub-tab. Only what kludge does not have (other auth
+modes such as `oauth2` / `awsv4`, unknown blocks) is kept in the
+request's notes, marked `[bru <block>] not imported`. Bruno scripts run
+as they do in Bruno, through kludge's `bru` / `req` / `res` / `test` /
+`expect` shim ([Scripts](#scripts)).
 
 `kludge http import --curl '<command>'` (or `--curl -` to read it from
 stdin) adds one request to the `curl` collection: the command is
@@ -263,8 +267,8 @@ Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
 
 ## Request pane
 
-The request body has seven sub-tabs: **Params · Headers · Body · Auth ·
-Settings · Scripts · Assert**.
+The request body has nine sub-tabs: **Params · Headers · Body · Auth ·
+Settings · Scripts · Assert · Vars · Docs**.
 
 | Key              | Action                          |
 | ---------------- | ------------------------------- |
@@ -292,6 +296,13 @@ Disabled rows are skipped on send.
 
 Headers / Params persist only when you press `S` to save the request.
 
+**Path params.** A Params row whose key starts with `:` is a path
+param: `:id` = `42` fills the `/:id` segment of the URL
+(`{{base}}/users/:id` -> `/users/42`) and is not sent in the query. Only
+whole `/:name` segments are filled, so a port (`{{host}}:8080`) is left
+alone; a disabled row leaves its segment as typed. Bruno's
+`params:path` imports as these rows and exports back.
+
 Collection vars are edited in the sidebar (see [Collection
 vars](#collection-vars)); they are the base at send time and the HTTP
 profile's vars override them.
@@ -309,6 +320,24 @@ auth = Bearer {{token}}
 
 …then `{{url}}/users` resolves to `https://api.example.com/v1/users`.
 Cycles cap at 8 passes and bail out — no infinite recursion.
+
+### Dynamic variables
+
+`{{$name}}` makes a fresh value on every send (each occurrence its own),
+after the pre-request scripts and over the profile values too (a profile
+var may hold `{{$uuid}}`). The request keeps the `{{$...}}` text.
+
+| Var | Value |
+| --- | --- |
+| `{{$timestamp}}` | Unix seconds |
+| `{{$isoTimestamp}}` | `2026-10-05T12:34:56.789Z` (UTC) |
+| `{{$uuid}}` / `{{$guid}}` / `{{$randomUUID}}` | a v4 UUID (`$randomUUID` is Postman's name) |
+| `{{$randomInt}}` / `{{$randomInt(1,6)}}` | 0..1000 / 1..6, both ends included |
+| `{{$randomString(12)}}` | 12 letters and digits (10 without a count) |
+| `{{$randomEmail}}` | `ada1234@example.com` |
+| `{{$randomName}}` | `Grace Hopper` |
+
+An unknown `{{$name}}` is sent as typed.
 
 ### Body
 
@@ -410,7 +439,7 @@ forward (`T` cycles back) through:
 | Bearer   | Adds `Authorization: Bearer <token>`.                                              |
 | Basic    | Adds `Authorization: Basic <base64(user:pass)>`.                                   |
 | API key  | Adds `<name>: <value>` either as a header or query param (toggle in-place).        |
-| OAuth 2.0 | Fetches an `access_token` via Client Credentials / Password / Authorization Code, then attaches `Authorization: Bearer <token>`. |
+| OAuth 2.0 | Fetches an `access_token` via Client Credentials / Password / Authorization Code / Refresh token, then attaches `Authorization: Bearer <token>`; refreshes it on send when it is about to expire. |
 
 Every value runs through env-var substitution — `{{api_token}}` works
 in the bearer field just like it does in the URL.
@@ -428,7 +457,7 @@ auth-generated ones (auth runs first, then user headers, last-wins).
 
 #### OAuth 2.0
 
-Three grants are supported. Set the **Grant** field with `Space`, then
+Four grants are supported. Set the **Grant** field with `Space`, then
 fill in the per-grant fields and press `f` to fetch tokens. After a
 successful fetch the `access_token` (and `refresh_token` when the
 server returns one) appears under the read-only fields and is
@@ -439,6 +468,7 @@ attached to outgoing requests as `Authorization: Bearer <token>`.
 | Client credentials  | Token URL, Client ID, Client secret, Scope                       |
 | Password            | Token URL, Client ID, Client secret, Username, Password, Scope   |
 | Authorization code  | Auth URL, Token URL, Client ID, Client secret, Redirect URI, Scope, PKCE, Auth code |
+| Refresh token       | Token URL, Client ID, Client secret, Scope, Refresh token (`e` on it: paste one you have) |
 
 For Authorization Code, the flow is paste-back:
 
@@ -457,7 +487,7 @@ For Authorization Code, the flow is paste-back:
 
 | Key (Auth → OAuth 2.0) | Action                                                  |
 | ---------------------- | ------------------------------------------------------- |
-| `Space` (on Grant)     | Cycle Client credentials / Password / Authorization code |
+| `Space` (on Grant)     | Cycle Client credentials / Password / Authorization code / Refresh token |
 | `Space` (on PKCE)      | Toggle PKCE on / off                                    |
 | `e` / `Enter`          | Edit the cursor field                                   |
 | `f`                    | Fetch token (any grant)                                 |
@@ -466,7 +496,19 @@ For Authorization Code, the flow is paste-back:
 
 Stored tokens are saved with the request (LanceDB `http/collections`
 table) and apply on subsequent kludge runs. Press `o` to clear them when
-they expire or when you want a fresh fetch. Vars substitution applies
+you want a fresh fetch.
+
+**Refresh on send.** When a send finds the token missing or within 30 s
+of `expires_at`, it gets a new one on the send worker before the request
+goes out: with a refresh token, the `refresh_token` grant (if that
+fails, a client-credentials / password config runs its own grant);
+without one, client credentials and password re-run their grant, an
+authorization-code config still needs `g` then `f` (the request goes
+with the old token and the status says why). One refresh is in flight
+per auth config: two sends at once (two tabs, a runner) share it. The
+new tokens land on the auth they came from - the request's, or the
+folder's / collection's it inherits (saved) - and the status line adds
+`| token refreshed`. Vars substitution applies
 to every OAuth field, so `client_id = {{prod_client_id}}` and similar
 work as expected.
 
@@ -476,44 +518,85 @@ the form body — most OAuth servers accept either.
 
 ### Scripts
 
-Two stacked blocks: **pre-request** (top) and **post-response** (bottom).
-Each block has a language tag (`[js]` / `[python]`).
+Three stacked blocks: **pre-request**, **post-response** and **tests**.
+Each script block has a language tag (`[js]` / `[python]`); tests run in
+the post script's language.
 
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
-| `j` / `k`      | Switch focus between pre and post                   |
-| `e` / `Enter`  | Edit the focused script in the vim buffer (js / py grammar) |
-| `t`            | Toggle language for the focused script (js/python)  |
+| `j` / `k`      | Move between pre, post and tests                    |
+| `e` / `Enter`  | Edit the focused block in the vim buffer (js / py grammar) |
+| `t`            | Toggle the language (js/python; on tests, the post script's) |
 
-When you press `s` (send), the worker:
+When you press `s` (send), the worker runs, in Bruno's order:
 
-1. Runs the pre-script (if any) with `KLUDGE_CTX` env var holding a
-   JSON blob: `{ phase: "pre", request, env }`.
-2. Optionally applies mutations from the script's stdout (see below).
-3. Substitutes `{{name}}` env vars in URL/headers/params/body.
-4. Sends via `reqwest`.
-5. Runs the post-script with the response added to the context.
-6. Optionally applies post mutations.
+1. the collection's pre-request script, each folder's (outer to inner),
+   the request's - with the request's `vars:pre-request` set first;
+2. dynamic vars, the OAuth token check, `{{name}}` substitution;
+3. the request;
+4. `vars:post-response`, then the request's post-response script, each
+   folder's (inner to outer), the collection's;
+5. the tests blocks in the same order (request, folders, collection);
+6. the [Assert](#assert) checks.
+
+Folder and collection scripts are JavaScript (Bruno's `script:*` and
+`tests` blocks in `collection.bru` / `folder.bru`; `e` on the collection
+or folder row in the tree edits them with the rest of its settings).
+Contiguous scripts of one language run in **one** process, so step 1 is
+usually a single `node`: a var the collection's script sets is there for
+the request's.
 
 To run a script kludge needs the matching binary on `$PATH`:
 - JS: `node`
 - Python: `python3`
 
-**Scripts stay external.** There is no embedded JavaScript engine: a
-script is a `node -e` / `python3 -c` child with the terminal's profile
-`[env]` part in its environment (plus `KLUDGE_CTX`), edited in the vim
-buffer with the JS / Python grammar. For what doesn't need a script, the
-[Assert sub-tab](#assert) checks a response and `x` in the response
-view ([Response tools](#response-tools)) copies a value into a profile
-var.
+**The Bruno shim.** Scripts stay external - there is no embedded
+JavaScript engine: each process is `node -e` / `python3 -c` with a
+small prelude in front of your code (kludge's `assets/bru.js` /
+`bru.py`) that defines Bruno's API over the [mutation
+contract](#script-mutation-contract). The terminal's profile `[env]`
+part is in its environment. What it covers:
+
+| Object | Calls |
+| --- | --- |
+| `bru` | `setVar` `getVar` `hasVar` `setEnvVar` `getEnvVar` `hasEnvVar` `getCollectionVar` `getFolderVar` `getRequestVar` `getEnvName` `getProcessEnv` `interpolate` `setNextRequest` `sleep` `cwd`, `bru.runner.setNextRequest` / `stopExecution` / `skipRequest` |
+| `req` | `getUrl` `setUrl` `getMethod` `setMethod` `getHeader` `getHeaders` `setHeader` `setHeaders` `deleteHeader` `getBody` `setBody` `getName` `getTimeout` `setTimeout`; `req.url` `req.method` `req.headers` `req.body` |
+| `res` (post / tests) | `getStatus` `getStatusText` `getHeader` `getHeaders` `getBody` `getResponseTime`; `res.status` `res.statusText` `res.headers` `res.body` `res.responseTime` (a JSON body is parsed) |
+| `test(name, fn)` | records a pass, or a failure with the error's message; `fn` may be `async` |
+| `expect(v)` | chai's chains: `to be been is that which and has have with at of does`, `not`, `deep`; `equal` / `eq` / `equals`, `eql`, `a` / `an(type)`, `property(name[, value])` (moves to the value), `include` / `contain`, `match`, `oneOf`, `above` / `gt`, `below` / `lt`, `least` / `gte`, `most` / `lte`, `within`, `lengthOf`; `.true` `.false` `.null` `.undefined` `.ok` `.exist` `.empty` |
+
+The Python prelude has the same names, camelCase and snake_case
+(`bru.setVar` and `bru.set_var`), `not_` for `not`, and `test` works as
+a decorator (`@test("name")`). Anything else of Bruno's API raises,
+naming the call: `bru.runRequest is not supported by kludge's Bruno
+shim`; `res` in a pre-request script says there is no response yet.
+
+`bru.setVar` and `bru.setEnvVar` both write the HTTP profile (kludge has
+no separate runtime-var layer) and reach the rest of this send at once.
+Test results show in the [Assert](#assert) sub-tab under the checks
+(`script tests`), count in the status line's `checks n/m`, and fail a
+runner step. A script that throws stops the scripts after it in that
+process (its stderr, with the script's label, is in the Logs sub-tab);
+the send goes on. `bru.runner.skipRequest()` in a pre-request script
+skips the send. The shim adds about 1 ms (node) to 2 ms (python3) to a
+script run (`probe_shim_overhead`; the process start itself is ~30 ms for
+node, ~15 ms for python3). The python shim is written once to
+`$TMPDIR/kludge-shim/kludge_bru_<hash>.py` and imported, so python keeps
+its bytecode.
+
+For what doesn't need a script, the [Assert sub-tab](#assert) checks a
+response, the [Vars](#vars) sub-tab copies a response value into a
+profile var, and `x` in the response view ([Response
+tools](#response-tools)) does it by hand.
 
 ### Assert
 
 One check per line; `#` lines and blank lines are skipped. `e` / `Enter`
 edits them in the vim buffer (`:wq` applies). They run on the send
-worker with every response (after the post script) and in the
-[runner](#runner); each line then shows `ok` or `FAIL` (with what it
-got), and the status line says `checks 3/4`.
+worker with every response (after the post scripts and tests) and in
+the [runner](#runner); each line then shows `ok` or `FAIL` (with what
+it got), and the status line says `checks 3/4`. The scripts' `test(...)`
+results follow under `script tests`.
 
 ```
 check    = subject op [value]
@@ -549,10 +632,62 @@ body.data.name == "Ada"
 body.errors !exists
 ```
 
+**Bruno's form** works too, line by line, mixed with kludge's: `subject:
+op [value]` with Bruno's subjects - `res.status`, `res.responseTime`,
+`res.body`, `res.body.a[0]`, `res.headers.x-id` /
+`res.headers["x-id"]` - and every operator Bruno has: `eq neq gt gte lt
+lte in notIn contains notContains length matches notMatches startsWith
+endsWith between isEmpty isNull isUndefined isDefined isTruthy isFalsy
+isJson isNumber isString isBoolean isArray` (the value-less ones take
+none; `in` / `notIn` take `a, b, c` or a JSON array, `between` two
+numbers, inclusive). Those words work on kludge lines as well
+(`body.name startsWith Ada`). Bruno's `assert` block imports as these
+lines and a `.bru` export writes every check in Bruno's form (`size`,
+which Bruno has no word for, is left out).
+
+```
+res.status: eq 200
+res.body.items: length 3
+res.body.user.email: isString
+res.headers.content-type: contains json
+res.status: in 200, 201
+res.responseTime: lt 500
+```
+
 The body is never parsed whole for this: a path is found by scanning
 each container on it once and only the value there is parsed - 20
 checks on a 100 KB body take about 0.5 ms (release; a
 `serde_json::Value` of that body alone is 0.75 ms).
+
+### Vars
+
+The request's own vars, as Bruno's two blocks (`e` / `Enter` edits them
+as `.bru` text in the vim buffer; `:w` refuses any other block):
+
+```
+vars:pre-request {
+  greeting: hi
+}
+
+vars:post-response {
+  token: res.body.token
+  userId: res.body.user.id
+}
+```
+
+`vars:pre-request` is set before the scripts, over every other `{{var}}`
+(collection, folders, profiles), for this request only. A
+`vars:post-response` value is a `res.` path - `res.body.<path>`,
+`res.headers.<name>`, `res.status`, `res.responseTime` - evaluated
+against the response (a string as is, anything else as JSON, nothing
+found = empty) and written into the HTTP profile before the post
+scripts run; any other value is set as written. `~name: value` is a
+disabled row.
+
+### Docs
+
+The request's notes as text - Bruno's `docs` block, imported and
+exported - `e` / `Enter` edits them in the vim buffer (markdown).
 
 ### Settings
 
@@ -590,32 +725,54 @@ copies them as `--max-time`, `-x` and `-k`.
 
 ### Script mutation contract
 
-Anything your script writes to **stdout** that parses as JSON (the
-whole stdout, or the last non-empty line) is treated as a mutation:
+The shim reports what the scripts changed as one stdout line,
+`__KLUDGE_SHIM__ {json}` (hidden from the Logs). A script that prints
+the JSON itself still works: anything on stdout that parses as JSON
+(the whole stdout, or the last non-empty line) is a mutation too, the
+shim's line merged over it.
 
 ```json
 {
   "set_vars":    { "k": "v" },
   "set_headers": { "Authorization": "Bearer ..." },
+  "remove_headers": ["X-Debug"],
   "set_url":     "https://...",
   "set_method":  "POST",
-  "set_body":    "..."
+  "set_body":    "...",
+  "set_timeout_ms": 5000,
+  "tests":       [{ "name": "ok", "pass": true, "message": "" }],
+  "next_request": "login",
+  "stop_run":    false,
+  "skip_request": false
 }
 ```
 
 | Mutation       | When it applies   | Effect                                            |
 | -------------- | ----------------- | ------------------------------------------------- |
-| `set_vars`     | pre or post       | merges into the active env, persisted to LanceDB  |
-| `set_headers`  | pre               | merges into the in-flight request headers         |
+| `set_vars`     | pre or post       | into this send's vars at once, and the HTTP profile (persisted) |
+| `set_headers` / `remove_headers` | pre | the in-flight request's headers (by name, any case) |
 | `set_url`      | pre               | replaces the URL                                  |
 | `set_method`   | pre               | replaces the method                               |
 | `set_body`     | pre               | replaces the body                                 |
+| `set_timeout_ms` | pre             | this send's timeout                               |
+| `tests`        | post / tests      | results beside the checks                         |
+| `next_request` / `stop_run` | any  | the runner's next step / the end of the run       |
+| `skip_request` | pre               | the request is not sent                           |
 
 Stdout / stderr appear under the response **Logs** sub-tab so you can
-debug.
+debug. The context is on the shim's stdin, and in `KLUDGE_CTX` while it
+is under 120 KB: `{ phase, cwd, request: { name, method, url, headers,
+params, body, timeout_ms }, env: { name, vars }, response?: { status,
+status_text, headers, body, json, time_ms } }`.
 
 Example post-script (Python) that captures an auth token from a login
-response and stashes it in the active profile:
+response and stashes it in the active profile - with the shim:
+
+```python
+bru.set_var("token", res.get_body()["access_token"])
+```
+
+or by hand, as before the shim:
 
 ```python
 import json, os
@@ -654,9 +811,13 @@ frame in release, however long the stream has run.
 `Enter` on a collection or folder in the tree asks `run N request(s) in
 api/users in order (sends them all)? (y/n)`; `y` runs them in tree order
 (each folder's subfolders, then its requests) on one worker. Each step
-is a full send - inheritance, the pre / post scripts, the checks - and a
-script's `set_vars` reach the steps after it (and the profile).
-WebSocket requests are skipped. The table takes the request and
+is a full send - inheritance, the pre / post scripts and tests, the
+checks - and a script's `set_vars` reach the steps after it (and the
+profile). `bru.setNextRequest("name")` jumps to that request (by name,
+the first in the run; its row shows the latest result) and
+`bru.setNextRequest(null)` / `bru.runner.stopExecution()` ends the run;
+a run stops after ten steps per request, so a loop ends. WebSocket
+requests are skipped. The table takes the request and
 response panes:
 
 ```

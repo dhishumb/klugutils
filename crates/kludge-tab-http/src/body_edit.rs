@@ -1,5 +1,8 @@
 //! Multi-line fields (the body, GraphQL variables, the pre / post
-//! scripts) in the shared vim `Buffer`, drawn over the request pane.
+//! scripts and tests, the checks, the request vars, the docs) in the
+//! shared vim `Buffer`, drawn over the request pane. The Vars sub-tab is
+//! edited as `.bru` blocks (`vars:pre-request` / `vars:post-response`)
+//! and parsed back on `:w`.
 //!
 //! The Profiles view's raw mode is the pattern: a host-persisted scratch
 //! buffer, the grammar by content (`json` / `graphql` / `js` / `py` /
@@ -67,6 +70,8 @@ impl HttpTab {
             EditTarget::PreScript => &self.pre_script,
             EditTarget::PostScript => &self.post_script,
             EditTarget::Asserts => &self.asserts,
+            EditTarget::TestsScript => &self.tests,
+            EditTarget::Docs => &self.notes,
             _ => return None,
         })
     }
@@ -78,6 +83,8 @@ impl HttpTab {
             EditTarget::PreScript => &mut self.pre_script,
             EditTarget::PostScript => &mut self.post_script,
             EditTarget::Asserts => &mut self.asserts,
+            EditTarget::TestsScript => &mut self.tests,
+            EditTarget::Docs => &mut self.notes,
             _ => return None,
         })
     }
@@ -97,6 +104,9 @@ impl HttpTab {
             EditTarget::PreScript => (lang_ext(self.pre_lang), false, "pre-request"),
             EditTarget::PostScript => (lang_ext(self.post_lang), false, "post-response"),
             EditTarget::Asserts => ("txt", false, "checks"),
+            EditTarget::TestsScript => (lang_ext(self.post_lang), false, "tests"),
+            EditTarget::Vars => ("bru", false, "vars"),
+            EditTarget::Docs => ("md", false, "docs"),
             EditTarget::Inherited => ("bru", false, "settings"),
             _ => ("txt", false, "field"),
         }
@@ -104,8 +114,13 @@ impl HttpTab {
 
     /// Open `target` (a multi-line field) in the vim buffer.
     pub(crate) fn open_body_editor(&mut self, target: EditTarget) {
-        let Some(text) = self.field_text(target).map(str::to_string) else {
-            return;
+        let text = if target == EditTarget::Vars {
+            crate::import::bruno::request_vars_text(&self.vars_pre, &self.vars_post)
+        } else {
+            let Some(text) = self.field_text(target).map(str::to_string) else {
+                return;
+            };
+            text
         };
         let (ext, json, label) = self.field_kind(target);
         let mut buffer = Box::new(Buffer::scratch_host_persisted(
@@ -232,10 +247,28 @@ impl HttpTab {
             return;
         }
         let target = ed.target;
-        let changed = self.field_text(target).is_some_and(|t| t != text);
-        if let Some(f) = self.field_mut(target) {
-            f.clone_from(&text);
-        }
+        let changed = if target == EditTarget::Vars {
+            match crate::import::bruno::parse_request_vars(&text) {
+                Ok((pre, post)) => {
+                    let changed = pre != self.vars_pre || post != self.vars_post;
+                    self.vars_pre = pre;
+                    self.vars_post = post;
+                    changed
+                }
+                Err(why) => {
+                    ed.buffer.status = Some((format!("not applied: {why}"), BufStatus::Error));
+                    self.set_status(format!("vars not applied: {why}"), StatusKind::Error);
+                    self.body_edit = Some(ed);
+                    return;
+                }
+            }
+        } else {
+            let changed = self.field_text(target).is_some_and(|t| t != text);
+            if let Some(f) = self.field_mut(target) {
+                f.clone_from(&text);
+            }
+            changed
+        };
         if changed {
             self.dirty = true;
         }

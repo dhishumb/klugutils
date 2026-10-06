@@ -53,11 +53,13 @@ another, so one window can talk to `dev` while the next talks to `prod`.
 GraphQL query and variables, cookies) resolves at send time from, in
 order of precedence:
 
-1. the active profile's `[http]` part,
-2. the active profile's `[env]` part,
-3. the `shared` profile, when one exists (make it with `n`) - `[http]`
+1. the request's own `vars:pre-request` (the HTTP tab's Vars sub-tab),
+2. the active profile's `[http]` part,
+3. the active profile's `[env]` part,
+4. the `shared` profile, when one exists (make it with `n`) - `[http]`
    then `[env]`: the place for values every profile has in common,
-4. the request's collection vars (the HTTP tab's Vars sub-tab).
+5. the folder's and the collection's vars (the collection's are edited
+   in the HTTP sidebar).
 
 An **empty** value: one of the seeded cloud keys left empty is unset -
 it neither substitutes as `""` nor hides the `shared` profile's or a
@@ -65,7 +67,8 @@ collection's value, so `{{AWS_REGION}}` stays visible as `{{AWS_REGION}}`
 until something sets it. Any other key you set to an empty value still
 substitutes as `""`, as before.
 
-Pre/post-script `mut:env:` updates are saved to the active profile (in
+Script updates (`bru.setVar` / `bru.setEnvVar`, a `set_vars` line) and
+`vars:post-response` values are saved to the active profile (in
 the part the key already lives in; a new key goes to `[http]`), and the
 cookie jar is kept with it.
 

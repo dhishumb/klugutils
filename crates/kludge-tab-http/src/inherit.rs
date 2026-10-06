@@ -30,13 +30,56 @@ pub struct FolderSettings {
     pub headers: Vec<KvPair>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vars: Vec<KvPair>,
+    /// `script:pre-request` (JavaScript), run around each request inside
+    /// (`scripts.rs` has the order).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pre_script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tests: String,
 }
 
 impl FolderSettings {
     /// Nothing to pass down.
     pub fn is_empty(&self) -> bool {
-        self.auth.is_unset() && self.headers.is_empty() && self.vars.is_empty()
+        self.auth.is_unset()
+            && self.headers.is_empty()
+            && self.vars.is_empty()
+            && self.pre_script.trim().is_empty()
+            && self.post_script.trim().is_empty()
+            && self.tests.trim().is_empty()
     }
+}
+
+/// One level's scripts: `(label, pre, post, tests)`.
+pub(crate) type ScriptLayer<'a> = (String, &'a str, &'a str, &'a str);
+
+/// The collection's scripts, then each folder's from the outermost down
+/// to `folder` (labels `collection` / `folder <path>`).
+pub(crate) fn script_layers<'a>(c: &'a Collection, folder: &str) -> Vec<ScriptLayer<'a>> {
+    let mut out: Vec<ScriptLayer<'a>> = vec![(
+        "collection".to_string(),
+        c.pre_script.as_str(),
+        c.post_script.as_str(),
+        c.tests.as_str(),
+    )];
+    let mut acc = String::new();
+    for seg in folder.split('/').filter(|s| !s.is_empty()) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        if let Some(f) = c.folder_settings.get(&acc) {
+            out.push((
+                format!("folder {acc}"),
+                f.pre_script.as_str(),
+                f.post_script.as_str(),
+                f.tests.as_str(),
+            ));
+        }
+    }
+    out
 }
 
 /// One level: its label (`(from <label>)`), auth, headers, vars.
@@ -80,6 +123,26 @@ pub(crate) fn auth_for(c: &Collection, folder: &str) -> Option<(Auth, String)> {
         .rev()
         .find(|l| !l.auth.is_unset())
         .map(|l| (l.auth.clone(), l.label))
+}
+
+/// Where an inheriting request's auth comes from: `Some("")` the
+/// collection, `Some(path)` a folder, `None` nowhere.
+pub(crate) fn auth_origin(c: &Collection, folder: &str) -> Option<String> {
+    let mut acc = String::new();
+    let mut found: Option<String> = (!c.auth.is_unset()).then(String::new);
+    for seg in folder.split('/').filter(|s| !s.is_empty()) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        if c.folder_settings
+            .get(&acc)
+            .is_some_and(|f| !f.auth.is_unset())
+        {
+            found = Some(acc.clone());
+        }
+    }
+    found
 }
 
 /// The headers a request in `folder` inherits (inner overriding outer),
@@ -154,6 +217,19 @@ pub(crate) fn effective(
     (headers, auth)
 }
 
+/// A collection's own settings as a [`FolderSettings`] (its `.bru` text,
+/// the tree's `e`).
+pub(crate) fn collection_settings(c: &Collection) -> FolderSettings {
+    FolderSettings {
+        auth: c.auth.clone(),
+        headers: c.headers.clone(),
+        vars: c.vars.clone(),
+        pre_script: c.pre_script.clone(),
+        post_script: c.post_script.clone(),
+        tests: c.tests.clone(),
+    }
+}
+
 /// Which collection / folder the tree's `e` is editing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SettingsFor {
@@ -217,11 +293,7 @@ impl HttpTab {
         };
         let c = &self.collections[col];
         let set = if folder.is_empty() {
-            FolderSettings {
-                auth: c.auth.clone(),
-                headers: c.headers.clone(),
-                vars: c.vars.clone(),
-            }
+            collection_settings(c)
         } else {
             c.folder_settings.get(&folder).cloned().unwrap_or_default()
         };
@@ -251,7 +323,9 @@ impl HttpTab {
     ) -> Result<String, String> {
         let body: String = text
             .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
+            // A comment is a `#` at column 0 (block text is indented, so a
+            // script's own `#` lines stay).
+            .filter(|l| !l.starts_with('#'))
             .collect::<Vec<_>>()
             .join("\n");
         let (set, notes) = crate::import::bruno::parse_settings(&body);
@@ -266,6 +340,9 @@ impl HttpTab {
             c.auth = set.auth;
             c.headers = set.headers;
             c.vars = set.vars;
+            c.pre_script = set.pre_script;
+            c.post_script = set.post_script;
+            c.tests = set.tests;
         } else if set.is_empty() {
             c.folder_settings.remove(&target.folder);
         } else {
@@ -304,6 +381,7 @@ mod tests {
                 auth: Auth::default(),
                 headers: vec![kv("x-team", "users", true), kv("X-Folder", "u", true)],
                 vars: vec![kv("a", "users", true)],
+                ..FolderSettings::default()
             },
         );
         let mut basic = Auth {
@@ -380,6 +458,9 @@ mod tests {
             auth: c.auth.clone(),
             headers: c.headers.clone(),
             vars: c.vars.clone(),
+            pre_script: "bru.setVar(\"a\", 1);\n#x".into(),
+            tests: "test(\"ok\", () => {});".into(),
+            ..FolderSettings::default()
         };
         let text = crate::import::bruno::settings_text(&set);
         assert!(text.contains("auth {\n  mode: bearer\n}"), "{text}");

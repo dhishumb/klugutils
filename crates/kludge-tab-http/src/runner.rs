@@ -1,10 +1,14 @@
 //! The runner: `Enter` on a collection or folder in the tree (after a
 //! `y/n`) runs every request in it, in tree order, on one tokio task.
 //!
-//! Each step is a full send (`execute`: pre script, send, post script,
-//! the Assert sub-tab's checks) with the step's inheritance applied; a
+//! Each step is a full send (`execute`: pre scripts, send, post scripts
+//! and tests, the Assert sub-tab's checks; script `test(...)` results
+//! are rows of the checks) with the step's inheritance applied; a
 //! script's `set_vars` reach the steps after it (and the profile, when
-//! the row lands). Rows arrive over a channel merged in `poll`; `Esc`
+//! the row lands). `bru.setNextRequest(name)` jumps to that request (by
+//! name, the first match in the run; its row is overwritten), `null` or
+//! `bru.runner.stopExecution()` ends the run; a run takes at most
+//! `MAX_STEPS_PER_REQUEST` steps per request, so a loop ends. Rows arrive over a channel merged in `poll`; `Esc`
 //! aborts the task. A step passes when it got a response and every check
 //! passed - with no checks, when the status is below 400.
 //!
@@ -34,6 +38,7 @@ use ratatui::{
 };
 
 use crate::asserts::{self, Outcome};
+use crate::scripts::Flow;
 use crate::tree::{TreeTarget, parent_of};
 use crate::{
     Collection, HttpTab, METHODS, Pane, Prompt, SendJob, SendMsg, SidebarRef, StatusKind, execute,
@@ -42,6 +47,8 @@ use crate::{
 
 /// Runs kept per session.
 const MAX_RUNS: usize = 20;
+/// `setNextRequest` loops end after this many steps per request.
+const MAX_STEPS_PER_REQUEST: usize = 10;
 
 /// Where a step is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +138,8 @@ pub(crate) enum RunMsg {
         url: String,
         headers: Vec<(String, String)>,
         env_updates: Vec<(String, String)>,
+        /// Boxed: rare, and it would make every row twice the size.
+        oauth: Option<Box<(crate::AuthSrc, Result<crate::oauth::Refreshed, String>)>>,
     },
     Finished(u128),
 }
@@ -203,12 +212,41 @@ pub(crate) fn requests_in_order(c: &Collection, root: &str) -> Vec<usize> {
     out
 }
 
+/// Where a run goes after step `i`: the next step, a named one, or the end.
+fn next_step(jobs: &[Option<SendJob>], i: usize, flow: &Flow) -> Option<usize> {
+    match flow {
+        Flow::Next => Some(i + 1),
+        Flow::Stop => None,
+        Flow::Goto(name) => {
+            let named = |exact: bool| {
+                jobs.iter().position(|j| {
+                    j.as_ref().is_some_and(|j| {
+                        if exact {
+                            j.name == *name
+                        } else {
+                            j.name.eq_ignore_ascii_case(name)
+                        }
+                    })
+                })
+            };
+            named(true).or_else(|| named(false)).or(Some(i + 1))
+        }
+    }
+}
+
 /// Run `jobs` in order; each step's script var updates reach the next.
 async fn run_all(tx: mpsc::Sender<RunMsg>, jobs: Vec<Option<SendJob>>) {
     let t0 = Instant::now();
     let mut updates: Vec<(String, String)> = Vec::new();
-    for (i, job) in jobs.into_iter().enumerate() {
-        let Some(mut job) = job else { continue };
+    let mut i = 0;
+    let mut steps = 0;
+    let max_steps = jobs.len().max(1) * MAX_STEPS_PER_REQUEST;
+    while i < jobs.len() && steps < max_steps {
+        steps += 1;
+        let Some(mut job) = jobs[i].clone() else {
+            i += 1;
+            continue;
+        };
         for (k, v) in &updates {
             job.env_vars.insert(k.clone(), v.clone());
         }
@@ -216,45 +254,64 @@ async fn run_all(tx: mpsc::Sender<RunMsg>, jobs: Vec<Option<SendJob>>) {
             return;
         }
         let t = Instant::now();
-        let msg = match execute(job, None).await {
+        let (msg, flow) = match execute(job, None).await {
             SendMsg::Done {
                 response,
                 env_updates,
+                oauth,
+                flow,
                 ..
             } => {
                 updates.extend(env_updates.iter().cloned());
-                RunMsg::Row {
-                    i,
-                    status: Some(response.status),
-                    ms: response.elapsed_ms,
-                    checks: response.checks,
-                    error: None,
-                    url: response.url,
-                    headers: response.headers,
-                    env_updates,
-                }
+                (
+                    RunMsg::Row {
+                        i,
+                        status: Some(response.status),
+                        ms: response.elapsed_ms,
+                        checks: response.checks,
+                        error: None,
+                        url: response.url,
+                        headers: response.headers,
+                        env_updates,
+                        oauth: oauth.map(Box::new),
+                    },
+                    flow,
+                )
             }
             SendMsg::Error {
                 message,
                 env_updates,
+                oauth,
+                flow,
                 ..
             } => {
                 updates.extend(env_updates.iter().cloned());
-                RunMsg::Row {
-                    i,
-                    status: None,
-                    ms: t.elapsed().as_millis(),
-                    checks: Vec::new(),
-                    error: Some(message),
-                    url: String::new(),
-                    headers: Vec::new(),
-                    env_updates,
-                }
+                (
+                    RunMsg::Row {
+                        i,
+                        status: None,
+                        ms: t.elapsed().as_millis(),
+                        checks: Vec::new(),
+                        error: Some(message),
+                        url: String::new(),
+                        headers: Vec::new(),
+                        env_updates,
+                        oauth: oauth.map(Box::new),
+                    },
+                    flow,
+                )
             }
-            _ => continue,
+            _ => {
+                i += 1;
+                continue;
+            }
         };
         if tx.send(msg).is_err() {
             return;
+        }
+        match next_step(&jobs, i, &flow) {
+            Some(n) => i = n,
+            None => break,
         }
     }
     let _ = tx.send(RunMsg::Finished(t0.elapsed().as_millis()));
@@ -405,7 +462,9 @@ impl HttpTab {
                     url,
                     headers,
                     env_updates,
+                    oauth,
                 } => {
+                    let key = report.rows.get(i).map(|r| r.key.clone());
                     if let Some(r) = report.rows.get_mut(i) {
                         r.state = match (&error, status) {
                             (Some(_), _) => RowState::Error,
@@ -428,6 +487,19 @@ impl HttpTab {
                         self.apply_set_cookies(&url, &headers);
                     }
                     self.apply_env_updates(env_updates);
+                    if oauth.is_some() {
+                        let at = key.and_then(|(c, f, n)| {
+                            let col = self.collections.iter().position(|x| x.name == c)?;
+                            let ri = self.collections[col]
+                                .requests
+                                .iter()
+                                .position(|r| r.folder == f && r.name == n)?;
+                            Some((col, ri))
+                        });
+                        if at.is_some() {
+                            self.apply_oauth_result(oauth.map(|b| *b), at);
+                        }
+                    }
                 }
                 RunMsg::Finished(total) => {
                     report.total_ms = Some(total);

@@ -1,0 +1,58 @@
+meta {
+  name: get user
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base}}/users/:id
+  body: none
+  auth: none
+}
+
+params:path {
+  id: 42
+}
+
+headers {
+  X-Order: {{order}}
+  X-Greeting: {{greeting}}
+}
+
+vars:pre-request {
+  greeting: hi
+}
+
+vars:post-response {
+  token: res.body.token
+  userName: res.body.user.name
+}
+
+assert {
+  res.status: eq 200
+  res.body.user.name: isString
+  ~res.status: eq 500
+}
+
+script:pre-request {
+  bru.setVar("order", bru.getVar("order") + "r-pre,");
+}
+
+script:post-response {
+  bru.setVar("order", bru.getVar("order") + "r-post,");
+}
+
+tests {
+  test("token is a string", () => {
+    expect(res.getBody().token).to.be.a("string");
+  });
+  test("deliberately failing", () => {
+    expect(res.getStatus()).to.equal(201);
+  });
+}
+
+docs {
+  # Get a user
+
+  Returns one user by id.
+}

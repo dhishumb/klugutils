@@ -19,6 +19,15 @@
 //! bare text, so `headers.x-count == 5` works); `<` and friends compare
 //! numbers; `contains` is a substring for text, a member for an array
 //! and a key for an object; `matches` is a regex over the text form.
+//!
+//! Bruno's `assert` lines work too: `res.status: eq 200` - a subject
+//! ending in `:` (`res.status`, `res.responseTime`, `res.body[path]`,
+//! `res.headers.<name>`) and Bruno's operators, which kludge lines may
+//! use as well: `eq neq gt gte lt lte in notIn contains notContains
+//! length matches notMatches startsWith endsWith between isEmpty isNull
+//! isUndefined isDefined isTruthy isFalsy isJson isNumber isString
+//! isBoolean isArray` (`in` / `between` take `a, b` or a JSON array).
+//! Script `test(...)` results join the outcomes with a `test: ` line.
 
 use serde_json::Value;
 
@@ -40,29 +49,108 @@ enum Op {
     NotMatches,
     Exists,
     Missing,
+    In,
+    NotIn,
+    Length,
+    StartsWith,
+    EndsWith,
+    Between,
+    IsEmpty,
+    IsNull,
+    IsTruthy,
+    IsFalsy,
+    IsJson,
+    IsNumber,
+    IsString,
+    IsBoolean,
+    IsArray,
 }
 
 impl Op {
+    /// The operator words: kludge's (`==`, `!contains`, ...) and Bruno's
+    /// (`eq`, `notContains`, `isDefined`, ...); either works on either
+    /// line form.
     fn parse(s: &str) -> Option<Op> {
         Some(match s {
-            "==" => Op::Eq,
-            "!=" => Op::Ne,
-            "<" => Op::Lt,
-            "<=" => Op::Le,
-            ">" => Op::Gt,
-            ">=" => Op::Ge,
+            "==" | "eq" => Op::Eq,
+            "!=" | "neq" => Op::Ne,
+            "<" | "lt" => Op::Lt,
+            "<=" | "lte" => Op::Le,
+            ">" | "gt" => Op::Gt,
+            ">=" | "gte" => Op::Ge,
             "contains" => Op::Contains,
-            "!contains" => Op::NotContains,
+            "!contains" | "notContains" => Op::NotContains,
             "matches" => Op::Matches,
-            "!matches" => Op::NotMatches,
-            "exists" => Op::Exists,
-            "!exists" => Op::Missing,
+            "!matches" | "notMatches" => Op::NotMatches,
+            "exists" | "isDefined" => Op::Exists,
+            "!exists" | "isUndefined" => Op::Missing,
+            "in" => Op::In,
+            "notIn" => Op::NotIn,
+            "length" => Op::Length,
+            "startsWith" => Op::StartsWith,
+            "endsWith" => Op::EndsWith,
+            "between" => Op::Between,
+            "isEmpty" => Op::IsEmpty,
+            "isNull" => Op::IsNull,
+            "isTruthy" => Op::IsTruthy,
+            "isFalsy" => Op::IsFalsy,
+            "isJson" => Op::IsJson,
+            "isNumber" => Op::IsNumber,
+            "isString" => Op::IsString,
+            "isBoolean" => Op::IsBoolean,
+            "isArray" => Op::IsArray,
             _ => return None,
         })
     }
 
+    /// Bruno's word for the operator (`.bru` export).
+    fn bruno(self) -> &'static str {
+        match self {
+            Op::Eq => "eq",
+            Op::Ne => "neq",
+            Op::Lt => "lt",
+            Op::Le => "lte",
+            Op::Gt => "gt",
+            Op::Ge => "gte",
+            Op::Contains => "contains",
+            Op::NotContains => "notContains",
+            Op::Matches => "matches",
+            Op::NotMatches => "notMatches",
+            Op::Exists => "isDefined",
+            Op::Missing => "isUndefined",
+            Op::In => "in",
+            Op::NotIn => "notIn",
+            Op::Length => "length",
+            Op::StartsWith => "startsWith",
+            Op::EndsWith => "endsWith",
+            Op::Between => "between",
+            Op::IsEmpty => "isEmpty",
+            Op::IsNull => "isNull",
+            Op::IsTruthy => "isTruthy",
+            Op::IsFalsy => "isFalsy",
+            Op::IsJson => "isJson",
+            Op::IsNumber => "isNumber",
+            Op::IsString => "isString",
+            Op::IsBoolean => "isBoolean",
+            Op::IsArray => "isArray",
+        }
+    }
+
     fn takes_value(self) -> bool {
-        !matches!(self, Op::Exists | Op::Missing)
+        !matches!(
+            self,
+            Op::Exists
+                | Op::Missing
+                | Op::IsEmpty
+                | Op::IsNull
+                | Op::IsTruthy
+                | Op::IsFalsy
+                | Op::IsJson
+                | Op::IsNumber
+                | Op::IsString
+                | Op::IsBoolean
+                | Op::IsArray
+        )
     }
 }
 
@@ -85,6 +173,8 @@ pub(crate) struct Check {
     /// The value as JSON when it parses as a literal.
     json: Option<Value>,
     re: Option<regex::Regex>,
+    /// `in` / `notIn` / `between`'s values.
+    list: Option<Vec<Value>>,
 }
 
 /// One line's result.
@@ -97,6 +187,9 @@ pub(crate) struct Outcome {
     pub detail: String,
 }
 
+/// The `line` of a script `test(...)` result among the checks.
+pub(crate) const TEST_PREFIX: &str = "test: ";
+
 /// The check lines of `text` (no comments, no blanks).
 pub(crate) fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
@@ -104,17 +197,23 @@ pub(crate) fn lines(text: &str) -> impl Iterator<Item = &str> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
-/// Parse one check.
+/// Parse one check: kludge's `subject op [value]` or Bruno's
+/// `res.subject: op [value]`.
 pub(crate) fn parse(line: &str) -> Result<Check, String> {
     let line = line.trim();
     let (subject_text, rest) = split_subject(line);
-    let subject = parse_subject(subject_text)?;
+    let subject = match subject_text.strip_suffix(':') {
+        Some(bru) => parse_bruno_subject(bru)?,
+        None => parse_subject(subject_text)?,
+    };
     let rest = rest.trim_start();
     let (op_text, value) = rest
         .split_once(char::is_whitespace)
         .map_or((rest, ""), |(a, b)| (a, b.trim()));
     if op_text.is_empty() {
-        return Err("no operator (== != < <= > >= contains matches exists)".into());
+        return Err(
+            "no operator (== != < <= > >= contains matches exists, or Bruno's eq neq ...)".into(),
+        );
     }
     let op = Op::parse(op_text).ok_or_else(|| format!("unknown operator `{op_text}`"))?;
     if op.takes_value() && value.is_empty() {
@@ -123,7 +222,7 @@ pub(crate) fn parse(line: &str) -> Result<Check, String> {
     if !op.takes_value() && !value.is_empty() {
         return Err(format!("`{op_text}` takes no value"));
     }
-    let json = serde_json::from_str::<Value>(value).ok();
+    let json = literal(value);
     let raw = match &json {
         Some(Value::String(s)) => s.clone(),
         _ => value.to_string(),
@@ -134,6 +233,13 @@ pub(crate) fn parse(line: &str) -> Result<Check, String> {
         }
         _ => None,
     };
+    let list = match op {
+        Op::In | Op::NotIn | Op::Between => Some(value_list(value)),
+        _ => None,
+    };
+    if op == Op::Between && list.as_ref().is_none_or(|l| l.len() != 2) {
+        return Err("`between` needs two values: between 1, 5".into());
+    }
     Ok(Check {
         line: line.to_string(),
         subject,
@@ -141,7 +247,113 @@ pub(crate) fn parse(line: &str) -> Result<Check, String> {
         raw,
         json,
         re,
+        list,
     })
+}
+
+/// A value as JSON: a literal (`200`, `"a"`, `true`), or a `'single'`
+/// quoted string.
+fn literal(value: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(value) {
+        return Some(v);
+    }
+    value
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .map(|v| Value::String(v.to_string()))
+}
+
+/// `in` / `between`'s values: a JSON array, or comma-separated literals.
+fn value_list(value: &str) -> Vec<Value> {
+    if let Ok(Value::Array(a)) = serde_json::from_str::<Value>(value) {
+        return a;
+    }
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| literal(s).unwrap_or_else(|| Value::String(s.to_string())))
+        .collect()
+}
+
+/// Bruno's subjects: `res.status`, `res.responseTime`, `res.body`,
+/// `res.body.a[0]`, `res.headers.x-id` / `res.headers["x-id"]`.
+fn parse_bruno_subject(s: &str) -> Result<Subject, String> {
+    let s = s.trim().replace("['", "[\"").replace("']", "\"]");
+    match s.as_str() {
+        "res.status" => return Ok(Subject::Status),
+        "res.responseTime" => return Ok(Subject::Time),
+        "res.body" => return Ok(Subject::Body(Vec::new())),
+        _ => {}
+    }
+    if let Some(name) = s.strip_prefix("res.headers.") {
+        return Ok(Subject::Header(name.to_ascii_lowercase()));
+    }
+    if let Some(p) = s.strip_prefix("res.headers") {
+        return match parse_path(p)?.as_slice() {
+            [Seg::Key(k)] => Ok(Subject::Header(k.to_ascii_lowercase())),
+            _ => Err(format!("`{s}`: one header name")),
+        };
+    }
+    if let Some(p) = s.strip_prefix("res.body")
+        && (p.starts_with('.') || p.starts_with('['))
+    {
+        return Ok(Subject::Body(parse_path(p)?));
+    }
+    Err(format!(
+        "unknown subject `{s}` (res.status, res.responseTime, res.body..., res.headers.<name>)"
+    ))
+}
+
+/// A check line in Bruno's `assert` form (`res.status: eq 200`) for a
+/// `.bru` export; `None` for what Bruno can't say (`size`) or a bad line.
+pub(crate) fn to_bruno(line: &str) -> Option<String> {
+    let c = parse(line).ok()?;
+    let subject = match &c.subject {
+        Subject::Status => "res.status".to_string(),
+        Subject::Time => "res.responseTime".to_string(),
+        Subject::Size => return None,
+        Subject::Header(h) => format!("res.headers.{h}"),
+        Subject::Body(p) => format!("res.body{}", path_text(p)),
+    };
+    let (_, rest) = split_subject(line.trim());
+    let value = rest
+        .trim_start()
+        .split_once(char::is_whitespace)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    Some(if c.op.takes_value() {
+        format!("{subject}: {} {value}", c.op.bruno())
+    } else {
+        format!("{subject}: {}", c.op.bruno())
+    })
+}
+
+fn path_text(p: &[Seg]) -> String {
+    let mut out = String::new();
+    for s in p {
+        match s {
+            Seg::Index(i) => out.push_str(&format!("[{i}]")),
+            Seg::Key(k)
+                if k.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$') =>
+            {
+                out.push('.');
+                out.push_str(k);
+            }
+            Seg::Key(k) => out.push_str(&format!("[{}]", Value::String(k.clone()))),
+        }
+    }
+    out
+}
+
+/// `res.body.token`, `res.headers.x-id`, `res.status`, `res.responseTime`
+/// against a response (a `vars:post-response` value); `None` when the
+/// path finds nothing or isn't a `res.` path.
+pub(crate) fn res_value(expr: &str, r: &Resp) -> Option<Value> {
+    let subject = parse_bruno_subject(expr).ok()?;
+    let json = crate::json::Index::new(r.body);
+    subject_value(&subject, r, &json)
 }
 
 /// Split at the first whitespace outside `["..."]`.
@@ -220,8 +432,8 @@ pub(crate) fn run_parsed(checks: &[Result<Check, (String, String)>], r: &Resp) -
         .collect()
 }
 
-fn eval(c: &Check, r: &Resp, json: &crate::json::Index) -> Outcome {
-    let got: Option<Value> = match &c.subject {
+fn subject_value(subject: &Subject, r: &Resp, json: &crate::json::Index) -> Option<Value> {
+    match subject {
         Subject::Status => Some(Value::from(r.status)),
         Subject::Time => Some(Value::from(r.time_ms as u64)),
         Subject::Size => Some(Value::from(r.size as u64)),
@@ -230,15 +442,49 @@ fn eval(c: &Check, r: &Resp, json: &crate::json::Index) -> Outcome {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| Value::String(v.clone())),
-        Subject::Body(p) if p.is_empty() => Some(Value::String(r.body.to_string())),
+        // Bruno's `res.body` is the parsed body when it is JSON.
+        Subject::Body(p) if p.is_empty() => Some(
+            serde_json::from_str::<Value>(r.body)
+                .ok()
+                .filter(|v| v.is_object() || v.is_array())
+                .unwrap_or_else(|| Value::String(r.body.to_string())),
+        ),
         // Only the value's own text is parsed (`json::Index`).
         Subject::Body(p) => json
             .get(p)
             .and_then(|range| serde_json::from_str(json.text(range)).ok()),
+    }
+}
+
+fn eval(c: &Check, r: &Resp, json: &crate::json::Index) -> Outcome {
+    let got: Option<Value> = match (&c.subject, c.op) {
+        // The whole body: parsed for the shape checks, else its text
+        // (`contains` / `matches` / `==` on the body).
+        (Subject::Body(p), Op::IsJson | Op::IsArray | Op::Length | Op::IsEmpty) if p.is_empty() => {
+            subject_value(&c.subject, r, json)
+        }
+        (Subject::Body(p), _) if p.is_empty() => Some(Value::String(r.body.to_string())),
+        (s, _) => subject_value(s, r, json),
+    };
+    let in_list = |v: &Value| {
+        c.list.as_ref().is_some_and(|l| {
+            l.iter().any(|e| {
+                let probe = Check {
+                    line: String::new(),
+                    subject: Subject::Status,
+                    op: Op::Eq,
+                    raw: text_of(e),
+                    json: Some(e.clone()),
+                    re: None,
+                    list: None,
+                };
+                equal(v, &probe)
+            })
+        })
     };
     let pass = match (&got, c.op) {
         (None, Op::Missing) => true,
-        (None, Op::Ne | Op::NotContains | Op::NotMatches) => true,
+        (None, Op::Ne | Op::NotContains | Op::NotMatches | Op::NotIn | Op::IsFalsy) => true,
         (None, _) => false,
         (Some(_), Op::Exists) => true,
         (Some(_), Op::Missing) => false,
@@ -257,6 +503,46 @@ fn eval(c: &Check, r: &Resp, json: &crate::json::Index) -> Outcome {
         (Some(v), Op::NotContains) => !contains(v, c),
         (Some(v), Op::Matches) => c.re.as_ref().is_some_and(|re| re.is_match(&text_of(v))),
         (Some(v), Op::NotMatches) => !c.re.as_ref().is_some_and(|re| re.is_match(&text_of(v))),
+        (Some(v), Op::In) => in_list(v),
+        (Some(v), Op::NotIn) => !in_list(v),
+        (Some(v), Op::Length) => {
+            let n = match v {
+                Value::String(s) => Some(s.chars().count()),
+                Value::Array(a) => Some(a.len()),
+                Value::Object(m) => Some(m.len()),
+                _ => None,
+            };
+            n.zip(number_value(&c.raw))
+                .is_some_and(|(n, want)| n as f64 == want)
+        }
+        (Some(v), Op::StartsWith) => text_of(v).starts_with(&c.raw),
+        (Some(v), Op::EndsWith) => text_of(v).ends_with(&c.raw),
+        (Some(v), Op::Between) => {
+            let bounds = c.list.as_deref().unwrap_or(&[]);
+            match (
+                number(v),
+                bounds.first().and_then(number),
+                bounds.get(1).and_then(number),
+            ) {
+                (Some(x), Some(lo), Some(hi)) => lo <= x && x <= hi,
+                _ => false,
+            }
+        }
+        (Some(v), Op::IsEmpty) => match v {
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(m) => m.is_empty(),
+            Value::Null => true,
+            _ => false,
+        },
+        (Some(v), Op::IsNull) => v.is_null(),
+        (Some(v), Op::IsTruthy) => truthy(v),
+        (Some(v), Op::IsFalsy) => !truthy(v),
+        (Some(v), Op::IsJson) => v.is_object() || v.is_array(),
+        (Some(v), Op::IsNumber) => v.is_number(),
+        (Some(v), Op::IsString) => v.is_string(),
+        (Some(v), Op::IsBoolean) => v.is_boolean(),
+        (Some(v), Op::IsArray) => v.is_array(),
     };
     let detail = if pass {
         String::new()
@@ -270,6 +556,17 @@ fn eval(c: &Check, r: &Resp, json: &crate::json::Index) -> Outcome {
         line: c.line.clone(),
         pass,
         detail,
+    }
+}
+
+/// JavaScript's truthiness.
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
     }
 }
 
@@ -411,6 +708,134 @@ nope == 1
         assert!(by("status ~ 200").starts_with("bad check: unknown operator"));
         assert!(by("nope == 1").starts_with("bad check: unknown subject"));
         assert_eq!(tally(&out), (18, 24));
+    }
+
+    /// Plan test 2: Bruno's `assert` grammar with every operator it has,
+    /// each once passing and once failing.
+    #[test]
+    fn every_bruno_operator_evaluates() {
+        let h = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-Id".to_string(), "4711".to_string()),
+        ];
+        let body = r#"{"id":7,"name":"Ada Lovelace","tags":["x","y"],"empty":"","none":null,"ok":true,"zero":0,"m":{"k":1},"list":[]}"#;
+        let r = resp(body, &h);
+        let pass = "\
+res.status: eq 200
+res.status: neq 404
+res.status: gt 199
+res.status: gte 200
+res.status: lt 201
+res.status: lte 200
+res.status: in 200, 201
+res.status: notIn 404, 500
+res.body.name: contains Lovelace
+res.body.name: notContains Babbage
+res.body.tags: length 2
+res.body.name: matches ^Ada
+res.body.name: notMatches ^Bob
+res.body.name: startsWith Ada
+res.body.name: endsWith lace
+res.body.id: between 1, 10
+res.body.empty: isEmpty
+res.body.none: isNull
+res.body.nope: isUndefined
+res.body.id: isDefined
+res.body.ok: isTruthy
+res.body.zero: isFalsy
+res.body.m: isJson
+res.body.id: isNumber
+res.body.name: isString
+res.body.ok: isBoolean
+res.body.tags: isArray
+res.body: isJson
+res.headers.x-id: eq 4711
+res.headers[\"content-type\"]: contains json
+res.responseTime: lt 1000
+res.body.name: eq \"Ada Lovelace\"
+res.body.tags[0]: eq 'x'
+res.body.list: isEmpty
+";
+        let out = run(pass, &r);
+        let failed: Vec<&Outcome> = out.iter().filter(|o| !o.pass).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert_eq!(out.len(), pass.lines().count());
+        let fail = "\
+res.status: eq 201
+res.status: neq 200
+res.status: gt 200
+res.status: gte 201
+res.status: lt 200
+res.status: lte 199
+res.status: in 201, 202
+res.status: notIn 200
+res.body.name: contains Babbage
+res.body.name: notContains Ada
+res.body.tags: length 3
+res.body.name: matches ^Bob
+res.body.name: notMatches ^Ada
+res.body.name: startsWith Bob
+res.body.name: endsWith Ada
+res.body.id: between 8, 10
+res.body.name: isEmpty
+res.body.id: isNull
+res.body.id: isUndefined
+res.body.nope: isDefined
+res.body.zero: isTruthy
+res.body.ok: isFalsy
+res.body.id: isJson
+res.body.name: isNumber
+res.body.id: isString
+res.body.id: isBoolean
+res.body.m: isArray
+";
+        let out = run(fail, &r);
+        let passed: Vec<&Outcome> = out.iter().filter(|o| o.pass).collect();
+        assert!(passed.is_empty(), "{passed:#?}");
+        assert_eq!(out.len(), fail.lines().count());
+        // Bad lines say why.
+        let out = run(
+            "res.status: between 1\nres.nope: eq 1\nres.status: isNull 3",
+            &r,
+        );
+        assert!(
+            out.iter().all(|o| o.detail.starts_with("bad check:")),
+            "{out:#?}"
+        );
+    }
+
+    /// kludge lines export to Bruno's form; what Bruno can't say doesn't.
+    #[test]
+    fn checks_convert_to_bruno() {
+        assert_eq!(
+            to_bruno("status == 200").as_deref(),
+            Some("res.status: eq 200")
+        );
+        assert_eq!(
+            to_bruno("body.items[0].id exists").as_deref(),
+            Some("res.body.items[0].id: isDefined")
+        );
+        assert_eq!(
+            to_bruno("headers.x-id matches ^\\d+$").as_deref(),
+            Some("res.headers.x-id: matches ^\\d+$")
+        );
+        assert_eq!(
+            to_bruno("time < 500ms").as_deref(),
+            Some("res.responseTime: lt 500ms")
+        );
+        assert_eq!(to_bruno("size > 10"), None);
+        assert_eq!(
+            to_bruno("res.body.a: isString").as_deref(),
+            Some("res.body.a: isString")
+        );
+        // A post-response var path.
+        let h = vec![("X-A".to_string(), "b".to_string())];
+        let r = resp(r#"{"token":"t","n":[1,{"x":2}]}"#, &h);
+        assert_eq!(res_value("res.body.token", &r), Some(Value::from("t")));
+        assert_eq!(res_value("res.body.n[1].x", &r), Some(Value::from(2)));
+        assert_eq!(res_value("res.headers.x-a", &r), Some(Value::from("b")));
+        assert_eq!(res_value("res.status", &r), Some(Value::from(200)));
+        assert_eq!(res_value("res.body.nope", &r), None);
     }
 
     #[test]

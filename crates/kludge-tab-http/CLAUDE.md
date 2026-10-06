@@ -98,8 +98,9 @@ field being edited (`insert_pasted_text`: a `curl ...` in the URL fills
 the request; single-line targets take `paste_line`, the body / scripts
 / cells `paste_text`). Nothing being edited: dropped.
 
-Bruno scripts land in pre / post script as JavaScript (run by `node`
-like any kludge script; the `bru` / `req` API is not emulated).
+Bruno scripts land in pre / post script as JavaScript and run through
+the Bruno shim (`scripts.rs`, below); `tests`, `assert`, `vars:*`,
+`params:path` and `docs` land in their own fields (the scripting pass).
 
 **Linking.** A linked import keeps `linked_path` (canonical) and each
 request's file + hash. `R` (or a re-import of the same path) re-reads the
@@ -114,7 +115,9 @@ folders; its events go into the tree channel and refresh the collection
 200 ms after the last one. The watcher is per session (and only polled
 while the tab is in front); two sessions refreshing write the same row.
 
-**Collection vars** (`coll_vars.rs`): no Vars sub-tab any more. On a
+**Collection vars** (`coll_vars.rs`): not a sub-tab (the request pane's
+`Vars` sub-tab is the request's own `vars:pre-request` /
+`vars:post-response`). On a
 collection row (or after `v` anywhere in it) the lower sidebar shows the
 collection's vars in `ProfileGrid::single` (`[vars]`, one section): `v`
 focuses, the grid's keys edit, `w` saves (a disabled var keeps its flag),
@@ -500,12 +503,20 @@ auth / headers / folder settings (the files are the source) and keeps
 kludge's vars.
 
 **Checks** (`asserts.rs`): `SavedRequest::asserts` (text, a slot field,
-in `request_of!` / `fill_from_request!`), the `Assert` sub-tab (last in
-`REQUEST_TABS`, so the old indexes hold), edited in the vim buffer
-(`EditTarget::Asserts`). Grammar in the module doc: `subject op
-[value]`; subjects `status` `time` `size` `body` `body<path>`
-`headers.<name>`; ops `== != < <= > >= contains !contains matches
-!matches exists !exists`. `run` happens in `execute` on the send worker
+in `request_of!` / `fill_from_request!`), the `Assert` sub-tab (after
+`Scripts` in `REQUEST_TABS`; `Vars` and `Docs` follow it, so the old
+indexes hold), edited in the vim buffer (`EditTarget::Asserts`).
+Grammar in the module doc: `subject op [value]`; subjects `status`
+`time` `size` `body` `body<path>` `headers.<name>`; ops `== != < <= > >=
+contains !contains matches !matches exists !exists`. Bruno's form
+(`res.status: eq 200`, a subject ending in `:`) and all of Bruno's
+operators parse too (`parse_bruno_subject`, `Op::parse` takes both
+vocabularies); `to_bruno` writes a line back for a `.bru` export
+(`size` has no Bruno word: dropped); `res_value` evaluates a
+`vars:post-response` path. Script `test(...)` results join
+`DoneResponse::checks` as outcomes whose `line` starts with
+`TEST_PREFIX` (`test: `); `render_asserts` lists them under `script
+tests`, the runner's report and `tally` count them like any check. `run` happens in `execute` on the send worker
 after the post script; `DoneResponse::checks` carries the outcomes. Body
 paths go through `json::Index` (each container on the path scanned once,
 only the value parsed) - a `serde_json::Value` of a 100 KB body alone
@@ -586,21 +597,90 @@ and_folder_settings_are_inherited` (fixture `bruno-inherit`),
 `test_support::serve` (a std-thread HTTP/1.1 server on 127.0.0.1:0) on
 `net_rt()` (a 2-worker runtime).
 
-## Pre / post scripts
+## Pre / post scripts (`scripts.rs`, the Bruno shim)
 
-`Scripts` request tab carries optional JS / Python snippets the
-runner pipes the working state into; output is parsed for
-`mut:env:NAME=value` / `mut:body=...` directives that mutate
-either the env vars or the working request before / after send.
-Logs surface in the `Logs` response tab.
+The Scripts sub-tab has three blocks: pre-request, post-response and
+tests (`ScriptField::{Pre, Post, Tests}`; `SavedRequest::tests` runs in
+`post_lang`). Collections and folders carry `pre_script` /
+`post_script` / `tests` too (`Collection`, `FolderSettings`; JavaScript,
+`collection.bru` / `folder.bru`'s blocks, edited by the tree's `e` with
+the rest of the settings: `settings_text` / `parse_settings`; a `#` at
+column 0 is a comment there, so a script's own `#` lines survive).
+
+`job_for` collects `scripts::Segment`s in Bruno's order -
+`inherit::script_layers` gives the collection then each folder outer to
+inner: pre = layers' pre, request pre; post = request post, layers' post
+inner to outer, request tests, layers' tests inner to outer.
+`execute` runs `scripts::groups` (contiguous runs of one language) one
+process each - `node -e assets/bru.js` / python3 importing
+`assets/bru.py` (`include_str!`; `py_module` writes it once to
+`$TMPDIR/kludge-shim/kludge_bru_<hash>.py` so python caches the
+bytecode - compiling it was ~3 ms a run - else `-c`) - with `{"ctx",
+"segments"}` on stdin (`KLUDGE_CTX` also set while the context is under
+120 KB). The python prelude imports neither `json` nor `re` up front
+(~12 ms here): it reads the payload, kludge's own serde_json output,
+with a builtins-free `eval` (JSON's literals and escapes are Python's
+once `true` / `false` / `null` are named; `json.loads` if that fails)
+and writes its line with `_dump`. Measured (`probe_shim_overhead`, the
+old `node -e` / `python3 -c` run against `run_group`, both through
+tokio): +1.1-1.3 ms node, +1.5-2.1 ms python3. The prelude runs each
+segment as an `AsyncFunction(bru, req, res, test, expect, require,
+console, process)` (python: `exec` with a fresh globals dict), so a
+syntax error is one segment's, and prints `__KLUDGE_SHIM__ {json}`
+(`ScriptMutations`) at the end when anything was set. `parse_output`
+strips that line from the Logs and merges it over the legacy
+last-line JSON, so pre-shim scripts work unchanged. Between groups the
+mutations apply (`apply_mutations_pre`: url / method / body / headers /
+timeout, `set_vars` into this send's `env_vars` and `env_updates`), so
+the next group's context sees them. Unknown API names throw through a
+`Proxy` (python: `__getattr__`) naming the call.
+
+Order in `execute`: pre groups -> `dynvars::expand_send` -> the OAuth
+check (`oauth::ensure_fresh`) -> `perform_send` -> `vars_post`
+(`post_var_value`) -> post groups (tests collected) -> `asserts::run` +
+the tests as outcomes. `SendMsg::{Done, Error}` carry `oauth` and
+`flow` (`scripts::Flow`: `setNextRequest`, `stopExecution`);
+`skip_request` returns an `Error` before the send. Request vars:
+`vars_pre` folds into `env_vars` in `job_for` over everything else;
+`vars_post` are `(name, res.path)` pairs. Both are slot fields, edited
+as `.bru` blocks (`EditTarget::Vars`, `bruno::request_vars_text` /
+`parse_request_vars`; another block refuses the `:w`).
+
+Path params are Params rows named `:id` (`resolve_path_params` in
+`job_for`: whole `/:name` segments only, the rows leave the query), so
+the send, the runner and `yc` agree. `{{$...}}` dynamic vars
+(`dynvars.rs`) expand once per send, after the pre scripts, over the
+request and the `env_vars` values; the tab's fields keep the text.
+
+Logs surface in the `Logs` response tab (each group's stdout; a
+`[js]` / `[python]` header when a phase ran more than one process).
+Scripts run with the session's child env (`SessionCtx::child_env`).
+`bru.cwd()` is the linked collection's folder, else `ctx.cwd()`.
 
 ## Auth
 
-`Auth` request tab supports `None` / `Bearer` / `Basic` /
-`ApiKey` (header or query) / `OAuth2` (client credentials,
-authorization code, password, refresh_token). OAuth tokens
-persist on the auth struct so subsequent sends in the same slot
-reuse them.
+`Auth` request tab supports `None` / `Inherit` / `Bearer` / `Basic` /
+`ApiKey` (header or query) / `OAuth2` (grants: client credentials,
+password, authorization code, refresh token - `OAuthGrant::RefreshToken`,
+whose Refresh token field is editable). OAuth tokens persist on the auth
+struct so later sends reuse them; `f` fetches by hand (`fetch_oauth_token`,
+`oauth::refresh_form` for the refresh-token grant).
+
+**Refresh on send** (`oauth.rs`): `execute` calls `ensure_fresh` when the
+auth is OAuth2 and `needs_token` (no access token, or `expires_at - 30
+s` passed): a refresh token -> the `refresh_token` grant (failing that,
+client credentials / password re-run their grant); none -> those two
+re-run, refresh-token can't, authorization code returns an error (the
+send goes on with the old token). A process-wide map of per-config
+`tokio::sync::Mutex<Option<Refreshed>>` (key: token URL, client, grant,
+scope, user) keeps one refresh in flight: a waiter takes the token the
+first got when it differs from its own and is still good. The result
+rides `SendMsg::Done::oauth` with the `AuthSrc` (`Request`, `Folder`,
+`Collection`; `inherit::auth_origin`), and `apply_oauth_result` puts it
+there - the live request (a clean tab also saves it into the stored
+request, a dirty one just stays dirty), or the folder's / collection's
+auth, saved; a runner row applies it to the step's stored request. The
+status adds `| token refreshed` (or `| token refresh failed: ...`).
 
 ## The `?` Here section (`HttpTab::here`)
 
@@ -634,3 +714,33 @@ a new one is created lowercase with the empty cloud keys. Tests:
 `import::tests::an_uppercase_environment_merges_into_the_lowercase_profile`,
 kludge-core `picker_tests::help_opens_on_the_here_section` /
 `the_palette_sets_the_app_or_pins_the_http_profile`.
+
+## Scripting pass (vs Bruno)
+
+Plan `docs/plans/http-scripting.md`. Sub-tabs `Vars` (request vars) and
+`Docs` (`SavedRequest::notes`, `EditTarget::Docs`, markdown grammar)
+after `Assert`; the Here table's response line no longer advertises a
+Timeline sub-tab (there is none: `RESPONSE_TABS` is Body / Headers /
+Cookies / Logs). The runner follows `Flow` (`next_step`: by name, exact
+then any case; at most `MAX_STEPS_PER_REQUEST` steps per request);
+`SendJob` / `WorkingState` are `Clone` so a step can run again.
+
+Tests: `scripts::tests` (plan test 1: the node and python shims -
+`bru.setVar`, `req.setHeader`, `res.getBody().token`, a passing and a
+failing `test`, unknown calls named, the legacy JSON line; both skip
+with a message when the interpreter is missing; `#[ignore]` probe
+`probe_shim_overhead`), `asserts::tests::every_bruno_operator_evaluates`
+/ `checks_convert_to_bruno`, `dynvars::tests` (plan test 5),
+`oauth::tests` (plan test 4: one refresh for two concurrent sends,
+client-credentials re-fetch, auth code asks), `url_split_tests::
+path_params_fill_their_segments`, and `scripting_tests` end to end over
+the `bruno-scripted` fixture (plan tests 2, 3, 4, 5, 6: nothing in the
+notes and an export round trip; `/users/:id` -> `/users/42`, the request
+var sent, `res.body.token` into the profile, the asserts; collection
+pre -> folder pre -> request pre -> request -> request post -> folder
+post -> collection post (node); `setNextRequest` in a run (node); a
+refresh before the send; the refresh-token grant in the form; two sends'
+`$uuid`s; the Docs / Vars sub-tabs' `e` and the `docs` export). kludge-core's
+glyph guard: `http:docs-subtab`, `http:vars-subtab`,
+`http:scripts-tests-block`, `http:assert-script-tests`
+(`show_scripting_sample`).

@@ -6,6 +6,77 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading
+
+Nothing to do. Scripts now run through a Bruno shim in front of the
+`node` / `python3` you already have; a script that prints its own
+`{"set_vars": ...}` line works as before. Bruno collections imported
+before this release keep their `tests` / `assert` / `vars:*` /
+`params:path` blocks in the request notes: re-import (or `R` on a
+linked one) to get them into the new fields.
+
+### Added
+
+- **HTTP: Bruno scripts run.** Pre / post scripts and a new **tests**
+  block (Scripts sub-tab: `j` / `k` move between pre, post and tests)
+  run with Bruno's API: `bru.setVar` / `getVar` / `setEnvVar` /
+  `getEnvVar` / `getProcessEnv` / `interpolate` / `setNextRequest` /
+  `sleep` / `cwd`, `req.getUrl` / `setUrl` / `getMethod` / `setMethod`
+  / `getHeader(s)` / `setHeader` / `deleteHeader` / `getBody` /
+  `setBody` / `getName` / `getTimeout` / `setTimeout`, `res.getStatus` /
+  `getHeader(s)` / `getBody` / `getResponseTime` / `status` / `body` /
+  `headers`, `test(name, fn)` and a chai-style `expect` (`to.equal`,
+  `eql`, `be.a`, `have.property`, `include`, `match`, `be.oneOf`,
+  `above` / `below`, `.true` / `.false` / `.null` / `.undefined`,
+  `not`, ...). Still external processes (no embedded engine): a prelude
+  is put in front of the script, about 1-2 ms over the interpreter's
+  own start (~30 ms node, ~15 ms python3). The Python prelude has the
+  same names in camelCase and snake_case. A Bruno call kludge doesn't cover fails naming it
+  (`bru.runRequest is not supported by kludge's Bruno shim`). Test
+  results show in the Assert sub-tab under the checks, count in the
+  status line's `checks n/m` and fail a runner step.
+- **HTTP: collection and folder scripts.** `collection.bru` /
+  `folder.bru`'s `script:pre-request`, `script:post-response` and
+  `tests` run around every request inside, in Bruno's order: collection
+  pre, folder pre, request pre, the request, request post, folder post,
+  collection post, then the tests the same way. `e` on a collection or
+  folder in the tree edits them with its other settings. Scripts of one
+  language in a row share one process.
+- **HTTP: Bruno import completeness.** `assert` blocks become Assert
+  lines in Bruno's own grammar (`res.status: eq 200`), which the Assert
+  sub-tab now understands with every Bruno operator (`eq neq gt gte lt
+  lte in notIn contains notContains length matches notMatches
+  startsWith endsWith between isEmpty isNull isUndefined isDefined
+  isTruthy isFalsy isJson isNumber isString isBoolean isArray`);
+  `vars:pre-request` / `vars:post-response` land in a new **Vars**
+  sub-tab (post-response values like `res.body.token` are set into the
+  profile after the response - no script needed); `params:path` become
+  `:id` Params rows that fill the URL's `/:id` segment; `tests` land in
+  the tests block; `docs` in a new **Docs** sub-tab (`e` edits). All of
+  them export back to `.bru`.
+- **HTTP: OAuth 2.0 tokens refresh themselves.** A send whose token is
+  missing or within 30 s of expiry gets a new one first: the
+  `refresh_token` grant when there is a refresh token, else client
+  credentials / password run again (authorization code still asks).
+  One refresh is in flight per auth config, so two tabs or a runner
+  share it. The status says `token refreshed`. A new **Refresh token**
+  grant takes a refresh token you already have.
+- **HTTP: dynamic variables.** `{{$timestamp}}`, `{{$isoTimestamp}}`,
+  `{{$uuid}}` / `{{$guid}}` / `{{$randomUUID}}`, `{{$randomInt}}` /
+  `{{$randomInt(1,6)}}`, `{{$randomString(n)}}`, `{{$randomEmail}}`,
+  `{{$randomName}}` - a fresh value per send.
+- **HTTP runner:** `bru.setNextRequest("name")` jumps, `null` (or
+  `bru.runner.stopExecution()`) ends the run.
+
+### Fixed
+
+- **HTTP:** `S` on a request now saves its Assert checks too (they were
+  only kept by the request strip).
+- **HTTP docs:** the response pane's `?` no longer lists a Timeline
+  sub-tab (there is none), and the crate guide's OAuth grant list
+  matches the code (it named a `refresh_token` grant that did not
+  exist; it does now).
+
 ## [3.22.0] — 2026-10-05
 
 ### Upgrading

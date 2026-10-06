@@ -4420,6 +4420,23 @@ mod glyph_guard_tests {
             );
             out.push(("http:runner-table".into(), buf));
             press(&mut app, KeyCode::Char('q'), NONE);
+
+            // The scripting pass: Docs, Vars, the Scripts tests block and
+            // the Assert sub-tab's script-test results.
+            for (sub, name, want) in [
+                ("Docs", "http:docs-subtab", "Returns one user by id."),
+                ("Vars", "http:vars-subtab", "vars:post-response"),
+                ("Scripts", "http:scripts-tests-block", "tests (test / expect)"),
+                ("Assert", "http:assert-script-tests", "script tests"),
+            ] {
+                let tab = app.tabs[http].as_any_mut().unwrap();
+                let h = tab.downcast_mut::<HttpTab>().unwrap();
+                h.show_scripting_sample(sub);
+                let buf = snapshot(&mut app, W, H);
+                let t = screen_text(&buf);
+                assert!(t.contains(want), "{name}: {t}");
+                out.push((name.into(), buf));
+            }
         }
 
         app.open_at(OpenTarget {

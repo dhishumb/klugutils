@@ -44,6 +44,10 @@ macro_rules! request_of {
             pre_lang: $s.pre_lang,
             post_lang: $s.post_lang,
             asserts: $s.asserts.clone(),
+            tests: $s.tests.clone(),
+            notes: $s.notes.clone(),
+            vars_pre: $s.vars_pre.clone(),
+            vars_post: $s.vars_post.clone(),
             ..$crate::SavedRequest::default()
         }
     };
@@ -82,6 +86,10 @@ macro_rules! fill_from_request {
         $d.pre_lang = r.pre_lang;
         $d.post_lang = r.post_lang;
         $d.asserts = r.asserts.clone();
+        $d.tests = r.tests.clone();
+        $d.notes = r.notes.clone();
+        $d.vars_pre = r.vars_pre.clone();
+        $d.vars_post = r.vars_post.clone();
     }};
 }
 
@@ -90,15 +98,20 @@ mod body_edit;
 mod coll_vars;
 mod conn;
 mod curl;
+mod dynvars;
 #[cfg(test)]
 mod extras_tests;
+#[cfg(test)]
+mod scripting_tests;
 pub mod import;
 mod inherit;
 mod json;
+mod oauth;
 mod profiles;
 mod resp_tools;
 mod response;
 mod runner;
+mod scripts;
 mod stream;
 mod tabs;
 #[cfg(test)]
@@ -108,7 +121,7 @@ use profiles::{ProfFocus, ProfIo, SideView};
 use tree::{TreeState, TreeTarget};
 
 const REQUEST_TABS: &[&str] = &[
-    "Params", "Headers", "Body", "Auth", "Settings", "Scripts", "Assert",
+    "Params", "Headers", "Body", "Auth", "Settings", "Scripts", "Assert", "Vars", "Docs",
 ];
 const RESPONSE_TABS: &[&str] = &["Body", "Headers", "Cookies", "Logs"];
 /// The `g` prefix's second keys (the which-key sheet).
@@ -167,6 +180,10 @@ macro_rules! with_http_slot_fields {
             ; pre_lang: copy
             ; post_lang: copy
             ; asserts: take
+            ; tests: take
+            ; notes: take
+            ; vars_pre: take
+            ; vars_post: take
             ; current: opt
             ; dirty: copy
             ; edit_target: opt
@@ -285,6 +302,8 @@ impl Default for UrlField {
 enum ScriptField {
     Pre,
     Post,
+    /// The `tests` block (run after the post script, in its language).
+    Tests,
 }
 
 impl Default for ScriptField {
@@ -410,6 +429,17 @@ pub struct SavedRequest {
     /// (`D` diffs the current response against one).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<Example>,
+    /// Bruno's `tests` block: `test(...)` calls run after the post script
+    /// (in the post script's language; `scripts.rs`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tests: String,
+    /// `vars:pre-request`: set before the request (over the profile).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars_pre: Vec<KvPair>,
+    /// `vars:post-response`: `name: res.body.token` paths (or plain
+    /// text) set into the profile after the response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars_post: Vec<KvPair>,
 }
 
 /// A response saved as a named example on its request.
@@ -580,6 +610,9 @@ pub enum OAuthGrant {
     ClientCredentials,
     Password,
     AuthorizationCode,
+    /// A refresh token you already have: `f` (or a send, when the token
+    /// expired) trades it for an access token.
+    RefreshToken,
 }
 
 impl OAuthGrant {
@@ -588,13 +621,15 @@ impl OAuthGrant {
             Self::ClientCredentials => "Client credentials",
             Self::Password => "Password",
             Self::AuthorizationCode => "Authorization code",
+            Self::RefreshToken => "Refresh token",
         }
     }
     fn next(self) -> Self {
         match self {
             Self::ClientCredentials => Self::Password,
             Self::Password => Self::AuthorizationCode,
-            Self::AuthorizationCode => Self::ClientCredentials,
+            Self::AuthorizationCode => Self::RefreshToken,
+            Self::RefreshToken => Self::ClientCredentials,
         }
     }
 }
@@ -695,6 +730,16 @@ pub struct Collection {
     /// inherit (`inherit.rs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub folder_settings: BTreeMap<String, inherit::FolderSettings>,
+    /// `collection.bru`'s `script:pre-request` (JavaScript): runs before
+    /// every request's own, ahead of the folders'.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pre_script: String,
+    /// `script:post-response`: after every request's and its folders'.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_script: String,
+    /// `tests`: after every request's and its folders' tests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tests: String,
 }
 
 impl Collection {
@@ -899,6 +944,14 @@ fn oauth_visible_fields(grant: OAuthGrant) -> Vec<OAuthField> {
                 OAuthField::AuthCode,
             ]);
         }
+        OAuthGrant::RefreshToken => {
+            v.extend([
+                OAuthField::TokenUrl,
+                OAuthField::ClientId,
+                OAuthField::ClientSecret,
+                OAuthField::Scope,
+            ]);
+        }
     }
     v.extend(common_bottom);
     v
@@ -932,6 +985,13 @@ enum EditTarget {
     SettingsMaxRedirects,
     /// The Assert sub-tab's checks (the vim buffer).
     Asserts,
+    /// The Scripts sub-tab's `tests` block.
+    TestsScript,
+    /// The Vars sub-tab (`vars:pre-request` / `vars:post-response` as
+    /// `.bru` blocks).
+    Vars,
+    /// The Docs sub-tab (`SavedRequest::notes`).
+    Docs,
     /// A collection's / folder's inherited settings (the tree's `e`; the
     /// buffer knows which, `BodyEdit::settings`).
     Inherited,
@@ -1023,12 +1083,18 @@ enum SendMsg {
         pre_log: ScriptOutput,
         post_log: ScriptOutput,
         env_updates: Vec<(String, String)>,
+        /// A token refreshed before the request (or why it failed).
+        oauth: Option<(AuthSrc, Result<oauth::Refreshed, String>)>,
+        /// `bru.setNextRequest` / `stopExecution` (the runner's).
+        flow: scripts::Flow,
     },
     Error {
         message: String,
         pre_log: ScriptOutput,
         post_log: ScriptOutput,
         env_updates: Vec<(String, String)>,
+        oauth: Option<(AuthSrc, Result<oauth::Refreshed, String>)>,
+        flow: scripts::Flow,
     },
 }
 
@@ -1036,9 +1102,13 @@ enum SendMsg {
 /// every profile.
 type EnvLoad = (u64, Result<Vec<EnvProfile>, String>);
 
-struct ScriptSpec {
-    lang: ScriptLang,
-    code: String,
+/// Where a send's auth came from: refreshed OAuth tokens go back there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuthSrc {
+    Request,
+    /// A folder's settings (by path).
+    Folder(String),
+    Collection,
 }
 
 pub struct HttpTab {
@@ -1121,6 +1191,13 @@ pub struct HttpTab {
     post_lang: ScriptLang,
     /// The Assert sub-tab's text (one check per line).
     asserts: String,
+    /// The Scripts sub-tab's `tests` block.
+    tests: String,
+    /// The Docs sub-tab (the request's notes).
+    notes: String,
+    /// The Vars sub-tab.
+    vars_pre: Vec<KvPair>,
+    vars_post: Vec<KvPair>,
     current: Option<SidebarRef>,
     dirty: bool,
 
@@ -1272,6 +1349,10 @@ struct RequestSlot {
     pre_lang: ScriptLang,
     post_lang: ScriptLang,
     asserts: String,
+    tests: String,
+    notes: String,
+    vars_pre: Vec<KvPair>,
+    vars_post: Vec<KvPair>,
     current: Option<SidebarRef>,
     dirty: bool,
     edit_target: Option<EditTarget>,
@@ -1381,6 +1462,10 @@ impl HttpTab {
             pre_lang: ScriptLang::Js,
             post_lang: ScriptLang::Js,
             asserts: String::new(),
+            tests: String::new(),
+            notes: String::new(),
+            vars_pre: Vec::new(),
+            vars_post: Vec::new(),
             current: None,
             dirty: false,
             sidebar_cursor: 0,
@@ -1557,6 +1642,43 @@ impl HttpTab {
             .iter()
             .position(|t| *t == "Assert")
             .unwrap_or(0);
+    }
+
+    /// The request pane on sub-tab `tab` with sample docs, request vars,
+    /// tests and script-test results. For kludge-core's glyph guard.
+    #[doc(hidden)]
+    pub fn show_scripting_sample(&mut self, tab: &str) {
+        self.notes = "# Get a user\n\nReturns one user by id.".into();
+        self.vars_pre = vec![KvPair {
+            key: "greeting".into(),
+            value: "hi".into(),
+            enabled: true,
+            secret: false,
+        }];
+        self.vars_post = vec![KvPair {
+            key: "token".into(),
+            value: "res.body.token".into(),
+            enabled: true,
+            secret: false,
+        }];
+        self.tests = "test(\"status\", () => expect(res.getStatus()).to.equal(200));".into();
+        self.asserts = "res.status: eq 200".into();
+        if let ResponseState::Done(d) = &mut self.response {
+            d.checks = vec![
+                asserts::Outcome {
+                    line: "res.status: eq 200".into(),
+                    pass: true,
+                    detail: String::new(),
+                },
+                asserts::Outcome {
+                    line: format!("{}status", asserts::TEST_PREFIX),
+                    pass: false,
+                    detail: "expected 500 to equal 200".into(),
+                },
+            ];
+        }
+        self.focused = Pane::Request;
+        self.request_tab = REQUEST_TABS.iter().position(|t| *t == tab).unwrap_or(0);
     }
 
     /// A streamed response with `chunks` arrived so far (nothing sent).
@@ -1948,6 +2070,11 @@ impl HttpTab {
             r.post_script = self.post_script.clone();
             r.pre_lang = self.pre_lang;
             r.post_lang = self.post_lang;
+            r.asserts = self.asserts.clone();
+            r.tests = self.tests.clone();
+            r.notes = self.notes.clone();
+            r.vars_pre = self.vars_pre.clone();
+            r.vars_post = self.vars_post.clone();
         }
         let label = format!(
             "{}/{}",
@@ -2132,6 +2259,11 @@ impl HttpTab {
                     follow_redirects: self.follow_redirects,
                     max_redirects: self.max_redirects,
                     body_variables: self.body_variables.clone(),
+                    asserts: self.asserts.clone(),
+                    tests: self.tests.clone(),
+                    notes: self.notes.clone(),
+                    vars_pre: self.vars_pre.clone(),
+                    vars_post: self.vars_post.clone(),
                     folder,
                     ..SavedRequest::default()
                 };
@@ -2484,6 +2616,16 @@ impl HttpTab {
                 "Assert" => {
                     if matches!(code, KeyCode::Char('e') | KeyCode::Enter) {
                         self.start_edit(EditTarget::Asserts);
+                    }
+                }
+                "Vars" => {
+                    if matches!(code, KeyCode::Char('e') | KeyCode::Enter) {
+                        self.start_edit(EditTarget::Vars);
+                    }
+                }
+                "Docs" => {
+                    if matches!(code, KeyCode::Char('e') | KeyCode::Enter) {
+                        self.start_edit(EditTarget::Docs);
                     }
                 }
                 _ => {}
@@ -2855,7 +2997,9 @@ impl HttpTab {
             }
             KeyCode::Char('e') | KeyCode::Enter => {
                 let f = fields[cur];
-                if f.is_editable_text() {
+                let refresh_grant = f == OAuthField::RefreshToken
+                    && self.auth.oauth.grant == OAuthGrant::RefreshToken;
+                if f.is_editable_text() || refresh_grant {
                     self.start_edit(EditTarget::OAuth(f));
                 }
             }
@@ -2916,18 +3060,32 @@ impl HttpTab {
 
     fn handle_scripts_normal_key(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Char('j') | KeyCode::Down => self.script_field = ScriptField::Post,
-            KeyCode::Char('k') | KeyCode::Up => self.script_field = ScriptField::Pre,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.script_field = match self.script_field {
+                    ScriptField::Pre => ScriptField::Post,
+                    _ => ScriptField::Tests,
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.script_field = match self.script_field {
+                    ScriptField::Tests => ScriptField::Post,
+                    _ => ScriptField::Pre,
+                }
+            }
             KeyCode::Char('e') | KeyCode::Enter => {
                 self.start_edit(match self.script_field {
                     ScriptField::Pre => EditTarget::PreScript,
                     ScriptField::Post => EditTarget::PostScript,
+                    ScriptField::Tests => EditTarget::TestsScript,
                 });
             }
             KeyCode::Char('t') => {
                 match self.script_field {
                     ScriptField::Pre => self.pre_lang = self.pre_lang.next(),
-                    ScriptField::Post => self.post_lang = self.post_lang.next(),
+                    // Tests run in the post script's language.
+                    ScriptField::Post | ScriptField::Tests => {
+                        self.post_lang = self.post_lang.next()
+                    }
                 }
                 self.dirty = true;
             }
@@ -2992,6 +3150,9 @@ impl HttpTab {
                 | EditTarget::PreScript
                 | EditTarget::PostScript
                 | EditTarget::Asserts
+                | EditTarget::TestsScript
+                | EditTarget::Vars
+                | EditTarget::Docs
         ) {
             self.open_body_editor(target);
             return;
@@ -3023,6 +3184,9 @@ impl HttpTab {
             EditTarget::SettingsTimeout
             | EditTarget::SettingsMaxRedirects
             | EditTarget::Asserts
+            | EditTarget::TestsScript
+            | EditTarget::Vars
+            | EditTarget::Docs
             | EditTarget::Inherited => return None,
             EditTarget::KvCell { which, row, column } => {
                 self.kv_cell_buf(which, row, column)?.as_str()
@@ -3073,6 +3237,9 @@ impl HttpTab {
             EditTarget::SettingsTimeout
             | EditTarget::SettingsMaxRedirects
             | EditTarget::Asserts
+            | EditTarget::TestsScript
+            | EditTarget::Vars
+            | EditTarget::Docs
             | EditTarget::Inherited => 0,
             EditTarget::KvCell { which, row, column } => self
                 .kv_cell_buf(which, row, column)
@@ -3198,7 +3365,11 @@ impl HttpTab {
             EditTarget::SettingsTimeout => self.edit_settings_number(code, true),
             EditTarget::SettingsMaxRedirects => self.edit_settings_number(code, false),
             // In the vim buffer, never the one-line editor.
-            EditTarget::Asserts | EditTarget::Inherited => self.edit_target = None,
+            EditTarget::Asserts
+            | EditTarget::TestsScript
+            | EditTarget::Vars
+            | EditTarget::Docs
+            | EditTarget::Inherited => self.edit_target = None,
         }
     }
 
@@ -3326,6 +3497,9 @@ impl HttpTab {
             EditTarget::SettingsTimeout
             | EditTarget::SettingsMaxRedirects
             | EditTarget::Asserts
+            | EditTarget::TestsScript
+            | EditTarget::Vars
+            | EditTarget::Docs
             | EditTarget::Inherited => {}
         }
     }
@@ -3902,6 +4076,11 @@ impl HttpTab {
         };
         let mut r = request_of!(self);
         r.folder = folder;
+        if let Some(SidebarRef::Request { col, req }) = self.current
+            && let Some(saved) = self.collections.get(col).and_then(|c| c.requests.get(req))
+        {
+            r.name = saved.name.clone();
+        }
         self.job_for(col, &r)
     }
 
@@ -3911,26 +4090,62 @@ impl HttpTab {
     fn job_for(&self, col: Option<usize>, r: &SavedRequest) -> SendJob {
         let c = col.and_then(|i| self.collections.get(i));
         let (headers, auth) = inherit::effective(c, &r.folder, &r.headers, &r.auth);
-        let env_vars = self.vars_map_for(col, &r.folder);
+        let auth_src = match (r.auth.kind, c) {
+            (AuthKind::Inherit, Some(c)) => match inherit::auth_origin(c, &r.folder) {
+                Some(f) if f.is_empty() => AuthSrc::Collection,
+                Some(f) => AuthSrc::Folder(f),
+                None => AuthSrc::Request,
+            },
+            _ => AuthSrc::Request,
+        };
+        let mut env_vars = self.vars_map_for(col, &r.folder);
+        // `vars:pre-request`: the request's own, over everything else.
+        for p in r.vars_pre.iter().filter(|p| p.enabled && !p.key.is_empty()) {
+            let v = apply_vars(&p.value, &env_vars);
+            env_vars.insert(p.key.clone(), v);
+        }
         let env_name = self
             .active_env
             .and_then(|i| self.envs.get(i))
             .map(|e| e.name.clone())
             .unwrap_or_default();
-        let url = r.url.trim().to_string();
+        // `:id` path params fill their URL segments and leave the query.
+        let (url, params) = resolve_path_params(r.url.trim(), &r.params);
         let cookies = self.cookies_for_url(&apply_vars(&url, &env_vars));
-        let script = |code: &str, lang: ScriptLang| {
-            (!code.trim().is_empty()).then(|| ScriptSpec {
-                lang,
-                code: code.to_string(),
-            })
-        };
+        // Bruno's order: collection, folders (outer to inner), request
+        // before; the request, folders (inner to outer), collection after;
+        // then the tests blocks the same way.
+        let layers = c
+            .map(|c| inherit::script_layers(c, &r.folder))
+            .unwrap_or_default();
+        let js = ScriptLang::Js;
+        let mut pre: Vec<scripts::Segment> = layers
+            .iter()
+            .filter_map(|(l, p, _, _)| scripts::Segment::new(format!("{l} pre-request"), js, p))
+            .collect();
+        pre.extend(scripts::Segment::new("request pre-request", r.pre_lang, &r.pre_script));
+        let mut post: Vec<scripts::Segment> = Vec::new();
+        post.extend(scripts::Segment::new("request post-response", r.post_lang, &r.post_script));
+        post.extend(layers.iter().rev().filter_map(|(l, _, p, _)| {
+            scripts::Segment::new(format!("{l} post-response"), js, p)
+        }));
+        post.extend(scripts::Segment::new("request tests", r.post_lang, &r.tests));
+        post.extend(
+            layers
+                .iter()
+                .rev()
+                .filter_map(|(l, _, _, t)| scripts::Segment::new(format!("{l} tests"), js, t)),
+        );
+        let cwd = c
+            .map(|c| c.linked_path.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| self.ctx.cwd().to_string_lossy().into_owned());
         SendJob {
             state: WorkingState {
                 method: r.method.clone(),
                 url,
                 headers,
-                params: r.params.clone(),
+                params,
                 body: r.body.clone(),
                 body_kind: r.body_kind,
                 body_content_type: r.body_content_type.clone(),
@@ -3943,10 +4158,19 @@ impl HttpTab {
             conn: self.conn_for(r.timeout_ms, r.follow_redirects, r.max_redirects),
             env_name,
             env_vars,
-            pre_script: script(&r.pre_script, r.pre_lang),
-            post_script: script(&r.post_script, r.post_lang),
+            pre,
+            post,
+            vars_post: r
+                .vars_post
+                .iter()
+                .filter(|p| p.enabled && !p.key.is_empty())
+                .map(|p| (p.key.clone(), p.value.clone()))
+                .collect(),
             child_env: self.ctx.child_env(),
             checks: r.asserts.clone(),
+            name: r.name.clone(),
+            cwd,
+            auth_src,
         }
     }
 
@@ -4184,6 +4408,8 @@ impl HttpTab {
                     pre_log,
                     post_log,
                     env_updates,
+                    oauth,
+                    ..
                 } => {
                     let (passed, total) = asserts::tally(&response.checks);
                     let checks = if total > 0 {
@@ -4191,12 +4417,13 @@ impl HttpTab {
                     } else {
                         String::new()
                     };
+                    let token = self.apply_oauth_result(oauth, None);
                     self.set_status(
                         format!(
-                            "{} {} | {} ms{checks}",
+                            "{} {} | {} ms{checks}{token}",
                             response.status, response.status_text, response.elapsed_ms
                         ),
-                        if passed < total {
+                        if passed < total || token.starts_with(" | token refresh failed") {
                             StatusKind::Error
                         } else {
                             StatusKind::Info
@@ -4232,8 +4459,11 @@ impl HttpTab {
                     pre_log,
                     post_log,
                     env_updates,
+                    oauth,
+                    ..
                 } => {
-                    self.set_status(format!("send failed: {message}"), StatusKind::Error);
+                    let token = self.apply_oauth_result(oauth, None);
+                    self.set_status(format!("send failed: {message}{token}"), StatusKind::Error);
                     self.response = ResponseState::Error(message);
                     self.script_logs = ScriptLogs {
                         pre: pre_log,
@@ -4246,6 +4476,68 @@ impl HttpTab {
             }
         }
         any
+    }
+
+    /// A send's token refresh: the new tokens onto the auth they came from
+    /// (the live request's - or, for a runner step, `req`'s saved one - or
+    /// the folder's / collection's it inherits, saved); the status suffix.
+    pub(crate) fn apply_oauth_result(
+        &mut self,
+        oauth: Option<(AuthSrc, Result<oauth::Refreshed, String>)>,
+        req: Option<(usize, usize)>,
+    ) -> String {
+        let Some((src, res)) = oauth else {
+            return String::new();
+        };
+        let r = match res {
+            Ok(r) => r,
+            Err(e) => return format!(" | token refresh failed: {e}"),
+        };
+        let col = match req {
+            Some((col, _)) => Some(col),
+            None => self.current_place().map(|(c, _)| c),
+        };
+        match src {
+            AuthSrc::Request => match req {
+                Some((col, ri)) => {
+                    if let Some(saved) = self.collections.get_mut(col).and_then(|c| c.requests.get_mut(ri)) {
+                        r.apply(&mut saved.auth.oauth);
+                        let _ = self.save_collection(col);
+                    }
+                }
+                None => {
+                    r.apply(&mut self.auth.oauth);
+                    // A clean tab stays clean: the saved request gets the
+                    // tokens too.
+                    match self.current {
+                        Some(SidebarRef::Request { col, req }) if !self.dirty => {
+                            if let Some(saved) =
+                                self.collections.get_mut(col).and_then(|c| c.requests.get_mut(req))
+                            {
+                                r.apply(&mut saved.auth.oauth);
+                                let _ = self.save_collection(col);
+                            }
+                        }
+                        _ => self.dirty = true,
+                    }
+                }
+            },
+            AuthSrc::Collection | AuthSrc::Folder(_) => {
+                if let Some(col) = col
+                    && let Some(c) = self.collections.get_mut(col)
+                {
+                    let auth = match &src {
+                        AuthSrc::Folder(f) => c.folder_settings.get_mut(f).map(|s| &mut s.auth),
+                        _ => Some(&mut c.auth),
+                    };
+                    if let Some(a) = auth {
+                        r.apply(&mut a.oauth);
+                        let _ = self.save_collection(col);
+                    }
+                }
+            }
+        }
+        " | token refreshed".into()
     }
 
     /// Merge sends that finished in request tabs that aren't in front
@@ -4398,6 +4690,16 @@ impl HttpTab {
                 if !scope.is_empty() {
                     form.push(("scope".into(), scope));
                 }
+            }
+            OAuthGrant::RefreshToken => {
+                if self.auth.oauth.refresh_token.trim().is_empty() {
+                    self.set_status(
+                        "oauth: paste a refresh token first (Refresh token field)".into(),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+                form = oauth::refresh_form(&self.auth.oauth, &env_vars);
             }
             OAuthGrant::AuthorizationCode => {
                 let raw_code = apply_vars(&self.auth.oauth.auth_code, &env_vars);
@@ -4906,7 +5208,11 @@ impl Tab for HttpTab {
                     ("Bksp", "del digit"),
                 ],
                 EditTarget::OAuth(_) => vec![("Esc/Enter", "stop"), ("type", "input")],
-                EditTarget::Asserts | EditTarget::Inherited => vec![("Esc", "stop")],
+                EditTarget::Asserts
+                | EditTarget::TestsScript
+                | EditTarget::Vars
+                | EditTarget::Docs
+                | EditTarget::Inherited => vec![("Esc", "stop")],
             };
         }
         let mut v = HTTP_GLOBAL_HINTS.to_vec();
@@ -5011,12 +5317,18 @@ impl Tab for HttpTab {
                         }
                     }
                     "Scripts" => {
-                        v.push(("j/k", "pre/post"));
+                        v.push(("j/k", "pre/post/tests"));
                         v.push(("e/Enter", "edit"));
                         v.push(("t", "lang"));
                     }
                     "Assert" => {
                         v.push(("e/Enter", "edit checks"));
+                    }
+                    "Vars" => {
+                        v.push(("e/Enter", "edit request vars"));
+                    }
+                    "Docs" => {
+                        v.push(("e/Enter", "edit docs"));
                     }
                     _ => {}
                 }
@@ -5724,6 +6036,16 @@ impl HttpTab {
                 frame.render_widget(block, v[1]);
                 self.render_asserts(frame, inner);
             }
+            "Vars" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_vars(frame, inner);
+            }
+            "Docs" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_docs(frame, inner);
+            }
             _ => {}
         }
     }
@@ -5767,6 +6089,10 @@ impl HttpTab {
                 "  subjects: status time size body[.path] headers.<name> | ops: == != < <= > >= contains matches exists !exists",
                 dim,
             ));
+            lines.push(Line::styled(
+                "  or Bruno's: res.status: eq 200 | res.body.id: isNumber | res.headers.x-id: matches ^\\d+$",
+                dim,
+            ));
         }
         for raw in self.asserts.lines() {
             let t = raw.trim();
@@ -5788,6 +6114,31 @@ impl HttpTab {
                 spans.push(Span::styled(format!("   {}", o.detail), dim));
             }
             lines.push(Line::from(spans));
+        }
+        // The scripts' `test(...)` results (the Scripts sub-tab's tests
+        // blocks and the folders' / collection's).
+        let tests: Vec<&asserts::Outcome> = results
+            .iter()
+            .filter(|o| o.line.starts_with(asserts::TEST_PREFIX))
+            .collect();
+        if !tests.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("script tests", dim.italic()));
+            for o in tests {
+                let (mark, color) = if o.pass {
+                    ("ok  ", Color::LightGreen)
+                } else {
+                    ("FAIL", Color::LightRed)
+                };
+                let mut spans = vec![
+                    Span::styled(format!(" {mark} "), Style::default().fg(color).bold()),
+                    Span::raw(o.line[asserts::TEST_PREFIX.len()..].to_string()),
+                ];
+                if !o.pass {
+                    spans.push(Span::styled(format!("   {}", o.detail), dim));
+                }
+                lines.push(Line::from(spans));
+            }
         }
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
     }
@@ -6661,12 +7012,17 @@ impl HttpTab {
     }
 
     fn render_scripts(&self, frame: &mut Frame, area: Rect) {
-        let halves =
-            Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).split(area);
+        let halves = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+        ])
+        .split(area);
 
         let pane_focused = self.focused == Pane::Request;
         let pre_focused = pane_focused && self.script_field == ScriptField::Pre;
         let post_focused = pane_focused && self.script_field == ScriptField::Post;
+        let tests_focused = pane_focused && self.script_field == ScriptField::Tests;
         let editing_pre = self.edit_target == Some(EditTarget::PreScript);
         let editing_post = self.edit_target == Some(EditTarget::PostScript);
 
@@ -6688,6 +7044,71 @@ impl HttpTab {
             post_focused,
             editing_post,
         );
+        render_script_block(
+            frame,
+            halves[2],
+            "tests (test / expect)",
+            self.post_lang,
+            &self.tests,
+            tests_focused,
+            false,
+        );
+    }
+
+    /// The Vars sub-tab: `vars:pre-request` (set before the request, over
+    /// the profile) and `vars:post-response` (set into the profile after
+    /// it; `res.body.token` paths).
+    fn render_vars(&self, frame: &mut Frame, area: Rect) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let key = Style::default().fg(Color::LightCyan);
+        let mut lines: Vec<Line<'static>> = vec![Line::styled(
+            "request vars as .bru blocks (e / Enter edits)",
+            dim.italic(),
+        )];
+        for (title, help, rows) in [
+            (
+                "vars:pre-request",
+                "set before the request, over the profile",
+                &self.vars_pre,
+            ),
+            (
+                "vars:post-response",
+                "set into the profile after the response: res.body.<path>, res.headers.<name>, res.status",
+                &self.vars_post,
+            ),
+        ] {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(title.to_string(), Style::default().fg(Color::LightMagenta).bold()),
+                Span::styled(format!("  {help}"), dim),
+            ]));
+            if rows.is_empty() {
+                lines.push(Line::styled("  (none)", dim));
+            }
+            for p in rows.iter() {
+                let style = if p.enabled { key } else { dim };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {}{}", if p.enabled { "" } else { "~" }, p.key), style),
+                    Span::styled(": ".to_string(), dim),
+                    Span::raw(p.value.clone()),
+                ]));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    }
+
+    /// The Docs sub-tab: the request's notes as text.
+    fn render_docs(&self, frame: &mut Frame, area: Rect) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut lines: Vec<Line<'static>> =
+            vec![Line::styled("docs (e / Enter edits; Bruno's docs block)", dim.italic())];
+        lines.push(Line::raw(""));
+        if self.notes.trim().is_empty() {
+            lines.push(Line::styled("(no docs)", dim));
+        } else {
+            lines.extend(self.notes.lines().map(|l| Line::raw(l.to_string())));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
     }
 
     fn render_response_status(&self, frame: &mut Frame, area: Rect) {
@@ -8333,7 +8754,7 @@ const HTTP_RESPONSE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "Tab / H / L",
         "sub-tab",
-        "Body / Headers / Cookies / Timeline / Logs ...",
+        "Body / Headers / Cookies / Logs",
     ),
     ("j / k  gg / G", "scroll", "Lines of the body; top / bottom"),
     ("h / l", "sideways", "Scroll left / right"),
@@ -8516,17 +8937,30 @@ fn load_collections(kv: &dyn KvStore) -> Vec<Collection> {
 
 /// Everything one send needs, snapshotted off the tab (a request tab's
 /// send, or one step of a runner).
+#[derive(Clone)]
 struct SendJob {
     state: WorkingState,
     cookies: Vec<(String, String)>,
     conn: conn::Conn,
     env_name: String,
     env_vars: BTreeMap<String, String>,
-    pre_script: Option<ScriptSpec>,
-    post_script: Option<ScriptSpec>,
+    /// Pre-request scripts in Bruno's order (collection, folders outer to
+    /// inner, the request).
+    pre: Vec<scripts::Segment>,
+    /// Post-response scripts (the request, folders inner to outer, the
+    /// collection), then the tests blocks in the same order.
+    post: Vec<scripts::Segment>,
+    /// `vars:post-response`: `(name, res.path or text)`.
+    vars_post: Vec<(String, String)>,
     child_env: Vec<(String, String)>,
     /// The Assert sub-tab's text.
     checks: String,
+    /// The request's name (`req.getName()`; the runner's `setNextRequest`).
+    name: String,
+    /// `bru.cwd()`: a linked collection's folder, else the session's.
+    cwd: String,
+    /// Where `state.auth` came from.
+    auth_src: AuthSrc,
 }
 
 /// Run `job` and send its result; a streamed body's head and chunks go
@@ -8536,41 +8970,93 @@ async fn run_send_pipeline(tx: mpsc::Sender<SendMsg>, job: SendJob) {
     let _ = tx.send(msg);
 }
 
-/// The pre script, the send, the post script and the checks. `stream`
-/// gets a chunked / SSE body as it arrives (`stream.rs`).
+/// A `vars:post-response` value: a `res.` path's value (a string as is,
+/// anything else as JSON; nothing found = ""), else the text itself (a
+/// JSON string unquoted).
+fn post_var_value(expr: &str, r: &asserts::Resp) -> String {
+    let e = expr.trim();
+    if e.starts_with("res.") {
+        return match asserts::res_value(e, r) {
+            Some(serde_json::Value::String(s)) => s,
+            Some(v) => v.to_string(),
+            None => String::new(),
+        };
+    }
+    match serde_json::from_str::<serde_json::Value>(e) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => e.to_string(),
+    }
+}
+
+/// The pre-request scripts, the token check, the send, the post-response
+/// vars, scripts and tests, and the checks. `stream` gets a chunked / SSE
+/// body as it arrives (`stream.rs`).
 async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMsg {
     let SendJob {
         mut state,
         cookies,
-        conn,
+        mut conn,
         env_name,
-        env_vars,
-        pre_script,
-        post_script,
+        mut env_vars,
+        pre,
+        post,
+        vars_post,
         child_env,
         checks,
+        name,
+        cwd,
+        auth_src,
     } = job;
     let mut env_updates: Vec<(String, String)> = Vec::new();
+    let mut flow = scripts::Flow::Next;
 
-    let pre_log = if let Some(spec) = pre_script {
-        let lang = spec.lang;
-        let ctx = build_pre_context(&env_name, &env_vars, &state);
-        let raw = run_script_async(spec, ctx, child_env.clone()).await;
-        let mut out = ScriptOutput {
-            ran: true,
-            lang: Some(lang),
-            stdout: raw.stdout.clone(),
-            stderr: raw.stderr.clone(),
-            status: raw.status,
-        };
-        if let Some(mut_set) = parse_mutations(&raw.stdout) {
-            apply_mutations_pre(&mut state, &mut env_updates, mut_set);
-            out.stdout.push_str("\n[applied script mutations]\n");
+    let mut pre_log = ScriptOutput::default();
+    for (lang, segs) in scripts::groups(&pre) {
+        let ctx = scripts::context(&scripts::CtxIn {
+            phase: "pre",
+            name: &name,
+            env_name: &env_name,
+            env_vars: &env_vars,
+            state: &state,
+            timeout_ms: conn.timeout_ms,
+            cwd: &cwd,
+            res: None,
+        });
+        let raw = scripts::run_group(lang, &segs, &ctx, &child_env).await;
+        let (shown, m) = scripts::parse_output(&raw.stdout);
+        pre_log.add(lang, &raw, &shown, m.is_some());
+        if let Some(m) = m {
+            flow = flow.after(&m);
+            let skip = m.skip_request;
+            apply_mutations_pre(&mut state, &mut env_vars, &mut env_updates, &mut conn, m);
+            if skip {
+                return SendMsg::Error {
+                    message: "skipped by the script (bru.runner.skipRequest)".into(),
+                    pre_log,
+                    post_log: ScriptOutput::default(),
+                    env_updates,
+                    oauth: None,
+                    flow,
+                };
+            }
         }
-        out
-    } else {
-        ScriptOutput::default()
-    };
+    }
+
+    // `{{$uuid}}` and friends: a fresh value per send.
+    dynvars::expand_send(&mut state, &mut env_vars);
+
+    // An OAuth token about to expire is refreshed here, before the send.
+    let mut oauth = None;
+    if state.auth.kind == AuthKind::OAuth2 {
+        match oauth::ensure_fresh(&state.auth.oauth, &env_vars).await {
+            Ok(Some(r)) => {
+                r.apply(&mut state.auth.oauth);
+                oauth = Some((auth_src.clone(), Ok(r)));
+            }
+            Ok(None) => {}
+            Err(e) => oauth = Some((auth_src.clone(), Err(e))),
+        }
+    }
 
     let send_outcome = perform_send(&state, &env_vars, &cookies, &conn, stream).await;
 
@@ -8586,38 +9072,59 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
                 size_bytes,
                 doc,
             } = resp;
-
-            let post_log = if let Some(spec) = post_script {
-                let lang = spec.lang;
-                let ctx =
-                    build_post_context(&env_name, &env_vars, &state, status, &headers, &body);
-                let raw = run_script_async(spec, ctx, child_env.clone()).await;
-                let mut out = ScriptOutput {
-                    ran: true,
-                    lang: Some(lang),
-                    stdout: raw.stdout.clone(),
-                    stderr: raw.stderr.clone(),
-                    status: raw.status,
-                };
-                if let Some(mut_set) = parse_mutations(&raw.stdout) {
-                    apply_mutations_post(&mut env_updates, mut_set);
-                    out.stdout.push_str("\n[applied script mutations]\n");
-                }
-                out
-            } else {
-                ScriptOutput::default()
+            let r = asserts::Resp {
+                status,
+                time_ms: elapsed_ms,
+                size: size_bytes,
+                headers: &headers,
+                body: &body,
             };
-            // The checks, here on the worker.
-            let checks = asserts::run(
-                &checks,
-                &asserts::Resp {
-                    status,
-                    time_ms: elapsed_ms,
-                    size: size_bytes,
-                    headers: &headers,
-                    body: &body,
-                },
-            );
+
+            // `vars:post-response`, before the post scripts (Bruno's order).
+            for (k, expr) in &vars_post {
+                let v = post_var_value(expr, &r);
+                env_vars.insert(k.clone(), v.clone());
+                env_updates.push((k.clone(), v));
+            }
+
+            let mut post_log = ScriptOutput::default();
+            let mut tests: Vec<scripts::ShimTest> = Vec::new();
+            for (lang, segs) in scripts::groups(&post) {
+                let ctx = scripts::context(&scripts::CtxIn {
+                    phase: "post",
+                    name: &name,
+                    env_name: &env_name,
+                    env_vars: &env_vars,
+                    state: &state,
+                    timeout_ms: conn.timeout_ms,
+                    cwd: &cwd,
+                    res: Some(scripts::ResCtx {
+                        status,
+                        status_text: &status_text,
+                        headers: &headers,
+                        body: &body,
+                        time_ms: elapsed_ms,
+                    }),
+                });
+                let raw = scripts::run_group(lang, &segs, &ctx, &child_env).await;
+                let (shown, m) = scripts::parse_output(&raw.stdout);
+                post_log.add(lang, &raw, &shown, m.is_some());
+                if let Some(mut m) = m {
+                    flow = flow.after(&m);
+                    tests.append(&mut m.tests);
+                    for (k, v) in m.set_vars {
+                        env_vars.insert(k.clone(), v.clone());
+                        env_updates.push((k, v));
+                    }
+                }
+            }
+            // The checks, here on the worker; then the script tests.
+            let mut checks = asserts::run(&checks, &r);
+            checks.extend(tests.into_iter().map(|t| asserts::Outcome {
+                line: format!("{}{}", asserts::TEST_PREFIX, t.name),
+                pass: t.pass,
+                detail: t.message,
+            }));
 
             let final_resp = DoneResponse {
                 method: state.method.clone(),
@@ -8638,6 +9145,8 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
                 pre_log,
                 post_log,
                 env_updates,
+                oauth,
+                flow,
             }
         }
         Err(message) => SendMsg::Error {
@@ -8645,10 +9154,13 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
             pre_log,
             post_log: ScriptOutput::default(),
             env_updates,
+            oauth,
+            flow,
         },
     }
 }
 
+#[derive(Clone)]
 struct WorkingState {
     method: String,
     url: String,
@@ -8975,125 +9487,14 @@ async fn perform_send(
     })
 }
 
-#[derive(Default, Clone)]
-struct RawScriptOutput {
-    stdout: String,
-    stderr: String,
-    status: i32,
-}
-
-async fn run_script_async(
-    spec: ScriptSpec,
-    ctx_json: String,
-    child_env: Vec<(String, String)>,
-) -> RawScriptOutput {
-    use std::process::Stdio;
-    let (program, flag) = match spec.lang {
-        ScriptLang::Js => ("node", "-e"),
-        ScriptLang::Python => ("python3", "-c"),
-    };
-    let mut cmd = tokio::process::Command::new(program);
-    // The session's profile env first; `KLUDGE_CTX` is ours.
-    kludge_tab_api::apply_env(cmd.as_std_mut(), &child_env);
-    let result = cmd
-        .arg(flag)
-        .arg(&spec.code)
-        .env("KLUDGE_CTX", &ctx_json)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await;
-    match result {
-        Ok(out) => RawScriptOutput {
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            status: out.status.code().unwrap_or(-1),
-        },
-        Err(e) => RawScriptOutput {
-            stdout: String::new(),
-            stderr: format!("spawn '{program}' failed: {e}"),
-            status: -1,
-        },
-    }
-}
-
-fn build_pre_context(
-    env_name: &str,
-    env_vars: &BTreeMap<String, String>,
-    state: &WorkingState,
-) -> String {
-    let ctx = serde_json::json!({
-        "phase": "pre",
-        "request": serialize_request(state),
-        "env": { "name": env_name, "vars": env_vars },
-    });
-    serde_json::to_string(&ctx).unwrap_or_else(|_| "{}".into())
-}
-
-fn build_post_context(
-    env_name: &str,
-    env_vars: &BTreeMap<String, String>,
-    state: &WorkingState,
-    status: u16,
-    headers: &[(String, String)],
-    body: &str,
-) -> String {
-    let parsed_body: Option<serde_json::Value> = serde_json::from_str(body).ok();
-    let ctx = serde_json::json!({
-        "phase": "post",
-        "request": serialize_request(state),
-        "env": { "name": env_name, "vars": env_vars },
-        "response": {
-            "status": status,
-            "headers": headers.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
-            "body": body,
-            "json": parsed_body,
-        },
-    });
-    serde_json::to_string(&ctx).unwrap_or_else(|_| "{}".into())
-}
-
-fn serialize_request(state: &WorkingState) -> serde_json::Value {
-    serde_json::json!({
-        "method": state.method,
-        "url": state.url,
-        "headers": state.headers,
-        "params": state.params,
-        "body": state.body,
-    })
-}
-
-#[derive(Deserialize, Default)]
-struct ScriptMutations {
-    #[serde(default)]
-    set_vars: BTreeMap<String, String>,
-    #[serde(default)]
-    set_headers: BTreeMap<String, String>,
-    #[serde(default)]
-    set_url: Option<String>,
-    #[serde(default)]
-    set_method: Option<String>,
-    #[serde(default)]
-    set_body: Option<String>,
-}
-
-fn parse_mutations(stdout: &str) -> Option<ScriptMutations> {
-    if let Ok(m) = serde_json::from_str::<ScriptMutations>(stdout.trim()) {
-        return Some(m);
-    }
-    let last = stdout
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .last()?;
-    serde_json::from_str::<ScriptMutations>(last).ok()
-}
-
+/// A pre-request script's changes: onto the request, the vars this send
+/// resolves with (and the profile, `env_updates`) and the timeout.
 fn apply_mutations_pre(
     state: &mut WorkingState,
+    env_vars: &mut BTreeMap<String, String>,
     env_updates: &mut Vec<(String, String)>,
-    m: ScriptMutations,
+    conn: &mut conn::Conn,
+    m: scripts::ScriptMutations,
 ) {
     if let Some(u) = m.set_url {
         state.url = u;
@@ -9104,8 +9505,18 @@ fn apply_mutations_pre(
     if let Some(b) = m.set_body {
         state.body = b;
     }
+    if let Some(ms) = m.set_timeout_ms {
+        conn.timeout_ms = ms;
+    }
+    for k in &m.remove_headers {
+        state.headers.retain(|h| !h.key.eq_ignore_ascii_case(k));
+    }
     for (k, v) in m.set_headers {
-        if let Some(p) = state.headers.iter_mut().find(|p| p.key == k) {
+        if let Some(p) = state
+            .headers
+            .iter_mut()
+            .find(|p| p.key.eq_ignore_ascii_case(&k))
+        {
             p.value = v;
             p.enabled = true;
         } else {
@@ -9118,19 +9529,69 @@ fn apply_mutations_pre(
         }
     }
     for (k, v) in m.set_vars {
+        env_vars.insert(k.clone(), v.clone());
         env_updates.push((k, v));
     }
 }
 
-fn apply_mutations_post(env_updates: &mut Vec<(String, String)>, m: ScriptMutations) {
-    for (k, v) in m.set_vars {
-        env_updates.push((k, v));
+/// `:name` segments of `url` filled from the `:name` params (enabled
+/// ones), which leave the query; `(url, the query params)`.
+fn resolve_path_params(url: &str, params: &[KvPair]) -> (String, Vec<KvPair>) {
+    let (path_params, query): (Vec<KvPair>, Vec<KvPair>) =
+        params.iter().cloned().partition(|p| p.key.starts_with(':'));
+    if path_params.is_empty() {
+        return (url.to_string(), query);
     }
+    let (head, tail) = match url.find(['?', '#']) {
+        Some(i) => url.split_at(i),
+        None => (url, ""),
+    };
+    let segs: Vec<String> = head
+        .split('/')
+        .map(|seg| {
+            match seg.strip_prefix(':').and_then(|name| {
+                path_params
+                    .iter()
+                    .find(|p| p.enabled && &p.key[1..] == name)
+            }) {
+                Some(p) => p.value.clone(),
+                None => seg.to_string(),
+            }
+        })
+        .collect();
+    (segs.join("/") + tail, query)
 }
 
 #[cfg(test)]
 mod url_split_tests {
     use super::split_url_parts;
+
+    /// `:name` segments only: a port or a `{{host}}:8080` is left alone,
+    /// a disabled path param leaves its segment, the query keeps the rest.
+    #[test]
+    fn path_params_fill_their_segments() {
+        let kv = |k: &str, v: &str, on: bool| super::KvPair {
+            key: k.into(),
+            value: v.into(),
+            enabled: on,
+            secret: false,
+        };
+        let params = vec![
+            kv(":id", "42", true),
+            kv(":org", "acme", true),
+            kv(":off", "x", false),
+            kv("page", "1", true),
+        ];
+        let (url, rest) = super::resolve_path_params(
+            "http://{{host}}:8080/orgs/:org/users/:id/:off?x=:id#:id",
+            &params,
+        );
+        assert_eq!(url, "http://{{host}}:8080/orgs/acme/users/42/:off?x=:id#:id");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].key, "page");
+        let (url, _) = super::resolve_path_params("https://x/:id", &[]);
+        assert_eq!(url, "https://x/:id");
+    }
 
     #[test]
     fn full_url_with_query_and_fragment() {
@@ -9565,8 +10026,9 @@ mod poll_tests {
         keys(&mut t, "\x1b");
         assert_eq!(t.prof_focus, ProfFocus::List);
 
-        // No Vars sub-tab: collection vars live in the sidebar now.
-        assert!(!REQUEST_TABS.contains(&"Vars"));
+        // Collection vars live in the sidebar; the Vars sub-tab holds the
+        // request's own (`vars:pre-request` / `vars:post-response`).
+        assert!(t.vars_pre.is_empty() && t.vars_post.is_empty());
     }
 
     /// Two selections per session: `Enter` sets the app profile (`@`;
@@ -9763,17 +10225,22 @@ mod poll_tests {
             .enable_all()
             .build()
             .unwrap();
-        let spec = ScriptSpec {
-            lang: ScriptLang::Python,
-            code:
-                "import os; print(os.environ.get('KLUDGE_T_VAR', '-'), os.environ.get('HOME', '-'))"
-                    .into(),
-        };
+        let seg = scripts::Segment::new(
+            "request pre-request",
+            ScriptLang::Python,
+            "import os; print(os.environ.get('KLUDGE_T_VAR', '-'), os.environ.get('HOME', '-'))",
+        )
+        .unwrap();
         let env = vec![
             ("KLUDGE_T_VAR".to_string(), "from-profile".to_string()),
             ("HOME".to_string(), String::new()),
         ];
-        let out = rt.block_on(run_script_async(spec, "{}".into(), env));
+        let out = rt.block_on(scripts::run_group(
+            ScriptLang::Python,
+            &[&seg],
+            &serde_json::json!({}),
+            &env,
+        ));
         assert_eq!(
             out.stdout.trim(),
             "from-profile -",
