@@ -6,6 +6,16 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.25.0] — 2026-10-05
+
+### Upgrading
+
+`git pull && git checkout v3.25.0 && ./scripts/install.sh --upgrade`. Auto-indent
+and auto-pairs are on by default in the Editor (`[editor] auto_indent` /
+`auto_pairs = false` to turn them off); `[editor] format_on_save` is off
+until you set it. Project-wide replace is `F2` in the search modal's Text
+mode; the jump list is `<leader> [` / `<leader> ]`.
+
 ### Upgrading
 
 Nothing to do. Two `[editor]` keys default on - `auto_indent` and
