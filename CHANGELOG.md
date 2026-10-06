@@ -6,6 +6,57 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading
+
+Nothing to do. Two `[editor]` keys default on - `auto_indent` and
+`auto_pairs` (set them `false` to type as before) - and
+`format_on_save = false` is new (`true` or `["rs", "py"]` to turn it
+on). The jump list walks with `<leader> [` / `<leader> ]`, not the
+`<leader> o` / `<leader> i` the plan named: those stay the debug panel
+and focus-chat.
+
+### Added
+
+- **Editor daily-driver pass.** Insert mode: auto-indent on `Enter` /
+  `o` / `O` (copy the indent, one level more after `{ ( [` or a Python /
+  YAML `:`, `{|}` splits into three lines, tabs kept in a tab-indented
+  file) and auto-pairs for `( [ { " ' `` ` ``` (type over the closer,
+  `Backspace` removes an empty pair; `'` alone after a letter and in
+  Rust, Markdown pairs backticks only). Editor only; host editors keep
+  their behaviour.
+- **Comments, surround, objects, substitute** in every vim box: `gcc` /
+  `gc{motion}` / visual `gc` (comment syntax from the grammar's scope;
+  HTML / CSS wrap per line); vim-surround `ys{motion}{char}`,
+  `yss{char}`, `cs{old}{new}`, `ds{char}`, visual `S{char}` (tags with
+  `t` / `<`); text objects `ip` / `ap`, `it` / `at`, `ia` / `aa`;
+  `:s/pat/rep/[gci]` with `%`, `'<,'>` (from visual `:`), `N,M` ranges,
+  `&` / `\1` captures and a `y/n/a/q/l` confirm. Each one undoes in one
+  step.
+- **Registers, macros, marks, jumps, visual block**: `"a` / `"A` /
+  `"0` / `"_` / `"+` (the default stays the system clipboard), `:reg`;
+  `q{a-z}` ... `q` and `@{a-z}` / `@@` (`recording @a` in the
+  modeline); `m{a-z}`, global `m{A-Z}` kept in the workspace, `'x` /
+  `` `x `` / `''`; a per-tab jump list (`G` `gg` searches `%` `]d` `:N`
+  go-to-def references) on `<leader> [` / `<leader> ]`; visual block on
+  `<leader> v` (`I` `A` `d` `c` `y` `$`).
+- **LSP**: `<leader> r n` rename across files (unopened files written,
+  open buffers one undo each), `<leader> r r` / `gr` references,
+  `<leader> r f` format (`[editor] format_on_save`), `<leader> r s` /
+  `<leader> r S` document / workspace symbols, `<leader> r d`
+  diagnostics list, `]d` / `[d`. Results open in a filterable picker; a
+  server without the capability says so on the status line.
+- **Project replace** in the search modal's Text mode: `F2`, type the
+  replacement, `Enter` previews `old -> new` per hit, `Space` excludes a
+  hit, `Enter` applies through the Editor (`N files, M replacements`).
+
+### Internal
+
+- edtui patches (`KLUDGE-PATCH: daily-driver`): `EditorState::capture_undo`,
+  `Target::Span`, `pub use Selection`.
+- `regex` is now a direct dependency of kludge-buffer (already in the
+  tree via kludge-core / ignore - no new crate); `lsp-types` of
+  kludge-tab-editor (already in the tree).
+
 ## [3.24.0] — 2026-10-05
 
 ### Upgrading

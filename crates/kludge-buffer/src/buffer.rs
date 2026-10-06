@@ -23,6 +23,10 @@ use crate::decorations::{self, IndentWidth, RenderOpts, ScreenMap};
 use crate::folds::{FoldSource, FoldView};
 use crate::shared::SharedDocs;
 use crate::vim::{Command, KeyState, Outcome, normalize, plain_char};
+
+#[path = "daily.rs"]
+mod daily;
+pub use daily::LspAnswer;
 use kludge_lsp::LspDoc;
 use kludge_tab_api::TabAction;
 
@@ -115,6 +119,9 @@ pub struct Buffer {
     pub fold: FoldView,
     /// Counts, operator-pending, find-char and `.` (see `crate::vim`).
     keys: KeyState,
+    /// The daily-driver state: auto-indent / pairs, registers, marks,
+    /// jumps, macros, block mode, `:s` confirm, LSP requests.
+    x: daily::Extras,
     /// Bumped on every real text change. Folds and `.` key on it — the
     /// over-set `decor_dirty` would recompute on cursor moves.
     text_rev: u64,
@@ -236,7 +243,7 @@ impl Buffer {
             .map(|s| s.to_lowercase());
         let lsp_doc = lsp.open_doc(&path, &content);
         let git_branch = detect_git_branch(&path);
-        Ok(Self {
+        Ok(Self::installed(Self {
             editor: EditorState::new(Lines::from(content.as_str())),
             handler: EditorEventHandler::vim_mode(),
             path,
@@ -277,7 +284,8 @@ impl Buffer {
             text_rev: 0,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
-        })
+            x: daily::Extras::default(),
+        }))
     }
 
     /// Open `path` without an LSP — used by inline modals (commit message,
@@ -293,7 +301,7 @@ impl Buffer {
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase());
-        Ok(Self {
+        Ok(Self::installed(Self {
             editor: EditorState::new(Lines::from(content.as_str())),
             handler: EditorEventHandler::vim_mode(),
             path,
@@ -329,7 +337,8 @@ impl Buffer {
             text_rev: 0,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
-        })
+            x: daily::Extras::default(),
+        }))
     }
 
     /// Build a scratch buffer whose `:w` / `:wq` / `ZZ` flow goes
@@ -346,6 +355,7 @@ impl Buffer {
         let mut b = Self::scratch(label);
         b.host_persistence = true;
         b.editor = EditorState::new(Lines::from(initial_text.as_str()));
+        b.reinstall_registers();
         b.decor_dirty = true;
         // What the text is now — otherwise the first key of any kind
         // reads as a text change.
@@ -360,6 +370,7 @@ impl Buffer {
     pub fn scratch_with_text(label: String, text: &str, ext: Option<String>) -> Self {
         let mut b = Self::scratch(label);
         b.editor = EditorState::new(Lines::from(text));
+        b.reinstall_registers();
         b.decor_dirty = true;
         b.last_sent_text = text.to_string();
         b.original_text = text.to_string();
@@ -512,7 +523,7 @@ impl Buffer {
     /// (the label-style path isn't a sensible filename); use `:w <path>`
     /// to give it a name and save.
     pub fn scratch(label: String) -> Self {
-        Self {
+        Self::installed(Self {
             editor: EditorState::new(Lines::from("")),
             handler: EditorEventHandler::vim_mode(),
             path: PathBuf::from(label),
@@ -548,7 +559,8 @@ impl Buffer {
             text_rev: 0,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
-        }
+            x: daily::Extras::default(),
+        })
     }
 
     /// True for `:new` / `:enew` buffers with no on-disk path. Public
@@ -567,6 +579,8 @@ impl Buffer {
         self.git_branch = detect_git_branch(&label_path);
         self.path = label_path;
         self.editor = EditorState::new(Lines::from(text.as_str()));
+        self.reinstall_registers();
+        self.x.reset_view();
         self.decor_dirty = true;
         self.text_rev += 1;
         let enabled = self.fold.enabled;
@@ -660,7 +674,15 @@ impl Buffer {
         // `.` records the keys of each change: from a key that arrives
         // with the buffer settled in normal mode, to the next time it's
         // settled again.
-        let record = !self.keys.replaying && matches!(event, Event::Key(k) if k.is_press());
+        let record = !self.keys.replaying
+            && !self.x.macro_playing
+            && matches!(event, Event::Key(k) if k.is_press());
+        if let Event::Key(k) = event
+            && k.is_press()
+            && !self.x.macro_playing
+        {
+            self.x.macro_rec.push(normalize(k));
+        }
         if record {
             if self.settled() {
                 self.keys.dot.start(self.text_rev);
@@ -883,6 +905,16 @@ impl Buffer {
             self.editor.mode = EditorMode::Normal;
         }
 
+        // `:s///c` asks per match; it owns every key until it's done.
+        if self.x.subst.is_some() {
+            self.subst_confirm_key(key);
+            return EditOutcome::Continue;
+        }
+        // Visual block mode's own keys (`I` `A` `d` `c` `y` `$` `o` Esc).
+        if self.block_key(key) {
+            return EditOutcome::Continue;
+        }
+
         if let Some(buf) = self.command.as_mut() {
             match key.code {
                 KeyCode::Char(c) => buf.push(c),
@@ -904,8 +936,21 @@ impl Buffer {
 
         // A pending vim sequence owns the next key: `f:` finds a colon,
         // it doesn't open the command line.
+        // `:` from visual mode works on the selected lines (`:'<,'>s/...`).
+        if matches!(self.editor.mode, EditorMode::Visual)
+            && !self.keys.vim.is_pending()
+            && key.code == KeyCode::Char(':')
+        {
+            self.visual_to_command();
+            return EditOutcome::Continue;
+        }
         if matches!(self.editor.mode, EditorMode::Normal) && !self.keys.vim.is_pending() {
             match key.code {
+                // `q` while recording stops the macro.
+                KeyCode::Char('q') if self.x.macro_rec.recording().is_some() => {
+                    self.stop_macro();
+                    return EditOutcome::Continue;
+                }
                 KeyCode::Char(':') => {
                     self.command = Some(":".into());
                     self.z_pending = false;
@@ -943,6 +988,7 @@ impl Buffer {
         let new_text = String::from(self.editor.lines.clone());
         let text_changed = new_text != self.last_sent_text;
         if text_changed {
+            self.shift_marks(&new_text);
             self.text_rev += 1;
             // Only a text change: consuming `decor_dirty` rescans the
             // bracket table and re-hashes the syntax prefix, both
@@ -1020,9 +1066,36 @@ impl Buffer {
         match self.editor.mode {
             EditorMode::Normal | EditorMode::Visual => {
                 let visual = self.editor.mode == EditorMode::Visual;
+                let before = self.editor.cursor;
+                let mode_before = self.editor.mode;
                 match self.keys.vim.feed(key, visual) {
                     Outcome::Pending | Outcome::Cancelled => {}
-                    Outcome::Run(cmd) => self.run_command(cmd, key),
+                    Outcome::Run(cmd) => {
+                        let jump = daily::is_jump(&cmd, key);
+                        let reg = self.keys.vim.take_register();
+                        let yank = daily::is_yank(&cmd, key);
+                        let routed = reg.is_some() || yank;
+                        if routed {
+                            self.x.registers.begin(reg, yank);
+                        }
+                        self.run_command(cmd, key);
+                        if routed {
+                            self.x.registers.end();
+                        }
+                        if jump && self.editor.cursor != before {
+                            self.note_jump(before);
+                        }
+                    }
+                }
+                if mode_before != EditorMode::Search && self.editor.mode == EditorMode::Search {
+                    self.x.search_origin = Some(before);
+                }
+                if self.x.block.is_some() {
+                    if self.editor.mode == EditorMode::Visual {
+                        self.editor.selection = None;
+                    } else {
+                        self.x.block = None;
+                    }
                 }
             }
             EditorMode::Insert => {
@@ -1042,6 +1115,9 @@ impl Buffer {
                         self.open_folds_touching(a, b);
                     }
                 }
+                if self.insert_hook(key) {
+                    return;
+                }
                 self.handler.on_key_event(*key, &mut self.editor);
             }
             EditorMode::Search => {
@@ -1049,6 +1125,17 @@ impl Buffer {
                     self.keys.jumped = true;
                 }
                 self.handler.on_key_event(*key, &mut self.editor);
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(from) = self.x.search_origin.take()
+                            && self.editor.cursor != from
+                        {
+                            self.note_jump(from);
+                        }
+                    }
+                    KeyCode::Esc => self.x.search_origin = None,
+                    _ => {}
+                }
             }
         }
     }
@@ -1087,6 +1174,9 @@ impl Buffer {
                     count
                 };
                 self.feed_edtui(key, count);
+                if normal && matches!(plain_char(key), Some('o' | 'O')) {
+                    self.auto_indent_open_line(plain_char(key) == Some('o'));
+                }
             }
             Command::Move { motion, count } => {
                 if matches!(
@@ -1125,6 +1215,7 @@ impl Buffer {
             Command::Z(c) => self.z_command(c),
             Command::FoldEdge { end } => self.fold_edge(end),
             Command::Dot { count } => self.repeat_last_change(count),
+            other => self.run_daily(other),
         }
     }
 
@@ -1730,7 +1821,11 @@ impl Buffer {
                 None
             };
             if let Some(row) = target_row {
+                let from = self.editor.cursor;
                 self.jump_to(row, 0);
+                if self.editor.cursor != from {
+                    self.note_jump(from);
+                }
                 return EditOutcome::Continue;
             }
         }
@@ -1858,6 +1953,10 @@ impl Buffer {
                 self.replace_current_line(&new_line, new_col);
                 EditOutcome::Continue
             }
+            ":reg" | ":registers" => {
+                self.status = Some((self.x.registers.listing(), StatusKind::Info));
+                EditOutcome::Continue
+            }
             ":link" | ":ln" | ":K" => {
                 // Insert `[text](url)` at the cursor and place the
                 // caret on the `t` of `text` so the user can
@@ -1865,7 +1964,14 @@ impl Buffer {
                 self.insert_link_template();
                 EditOutcome::Continue
             }
-            other => EditOutcome::Command(other.to_string()),
+            other => {
+                if let Some(rest) = other.strip_prefix(':')
+                    && self.try_substitute(rest)
+                {
+                    return EditOutcome::Continue;
+                }
+                EditOutcome::Command(other.to_string())
+            }
         }
     }
 
@@ -1969,6 +2075,7 @@ impl Buffer {
                     format!("\"{}\" written", self.path.display()),
                     StatusKind::Info,
                 ));
+                self.after_save();
                 true
             }
             Err(e) => {
@@ -2150,7 +2257,7 @@ impl Buffer {
         // Style-only decorations ride in as highlights. Built against the
         // buffer's own highlights (diagnostics, DAP) so those keep
         // priority.
-        let extra = if opts.highlight_pass_needed() {
+        let mut extra = if opts.highlight_pass_needed() {
             let ext = self.syntax_ext.clone();
             decorations::decoration_highlights(
                 &self.editor,
@@ -2164,6 +2271,10 @@ impl Buffer {
         } else {
             Vec::new()
         };
+
+        // Block-mode rectangle and the `:s///c` match: style-only overlays,
+        // only while those modes are up.
+        extra.extend(self.daily_highlights());
 
         // Syntax spans + overlays flattened into one disjoint set for the
         // window, swapped in for the render and swapped back out after so
@@ -2309,6 +2420,7 @@ impl Buffer {
         let mode_label = match self.editor.mode {
             EditorMode::Normal => ("NORMAL", Color::LightCyan),
             EditorMode::Insert => ("INSERT", Color::LightGreen),
+            EditorMode::Visual if self.x.block.is_some() => ("V-BLOCK", Color::LightYellow),
             EditorMode::Visual => ("VISUAL", Color::LightYellow),
             EditorMode::Search => ("SEARCH", Color::LightMagenta),
         };
@@ -2345,6 +2457,14 @@ impl Buffer {
             format!("{row}:{col}"),
             Style::default().fg(Color::DarkGray),
         ));
+
+        if let Some(r) = self.x.macro_rec.recording() {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("recording @{r}"),
+                Style::default().fg(Color::LightRed).bold(),
+            ));
+        }
 
         // Git branch.
         if let Some(branch) = &self.git_branch {
@@ -4283,17 +4403,34 @@ mod vim_fold_tests {
         }
         // The kludge-buffer grammar only ever matches plain characters:
         // with Ctrl or Alt, every key it knows falls through untouched.
-        for c in "0123456789gzfFtT;,GrdcyJ.YSCsD<>".chars() {
-            for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
-                let mut v = crate::vim::VimKeys::default();
-                let got = v.feed(&KeyEvent::new(KeyCode::Char(c), m), false);
-                assert_eq!(
-                    got,
-                    Outcome::Run(Command::PassThrough { count: 1 }),
-                    "{c} with {m:?}"
-                );
-                assert!(!v.is_pending());
+        // Includes the daily-driver keys: `"` registers, `m` `'` `` ` ``
+        // marks, `q` `@` macros, `[` `]` (`]d`), and visual `i` `a` `S`.
+        for (keys, visual) in [
+            ("0123456789gzfFtT;,GrdcyJ.YSCsD<>\"mq@'`[]", false),
+            ("iaSg\"", true),
+        ] {
+            for c in keys.chars() {
+                for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                    let mut v = crate::vim::VimKeys::default();
+                    let got = v.feed(&KeyEvent::new(KeyCode::Char(c), m), visual);
+                    assert_eq!(
+                        got,
+                        Outcome::Run(Command::PassThrough { count: 1 }),
+                        "{c} with {m:?}"
+                    );
+                    assert!(!v.is_pending());
+                }
             }
+        }
+        // Second keys too: `gc`, `ys`, `]d` with Ctrl don't complete.
+        for (first, second) in [('g', 'c'), ('y', 's'), (']', 'd'), ('"', 'a')] {
+            let mut v = crate::vim::VimKeys::default();
+            v.feed(&KeyEvent::new(KeyCode::Char(first), KeyModifiers::NONE), false);
+            let got = v.feed(&KeyEvent::new(KeyCode::Char(second), KeyModifiers::CONTROL), false);
+            assert!(
+                matches!(got, Outcome::Cancelled | Outcome::Pending),
+                "{first}{second} with Ctrl: {got:?}"
+            );
         }
         for token in crate::vim::Z_KEYS {
             assert!(token.chars().all(|c| c.is_ascii_graphic()), "{token}");
@@ -4942,3 +5079,7 @@ mod paste_tests {
         assert_eq!(r.text(), "x");
     }
 }
+
+#[cfg(test)]
+#[path = "daily_tests.rs"]
+mod daily_tests;

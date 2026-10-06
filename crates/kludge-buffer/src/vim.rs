@@ -1,6 +1,9 @@
 //! The key-level vim grammar edtui's exact-sequence keymap can't
 //! express: counts, operator-pending (`d{motion}`, `ci(`), find-char
-//! (`f{c}`, `;`, `,`), `r{c}`, the `g` and `z` prefixes, and `.`.
+//! (`f{c}`, `;`, `,`), `r{c}`, the `g` and `z` prefixes, `.`, and the
+//! daily-driver set: `gc` comments, vim-surround (`ys` `cs` `ds`, visual
+//! `S`), the `ip` / `it` / `ia` objects, registers (`"x`), marks (`m`,
+//! `'`, `` ` ``), macros (`q`, `@`), `]d` / `[d` and `gr`.
 //!
 //! Pure state machines. [`VimKeys::feed`] turns one key into an
 //! [`Outcome`]; the buffer runs the resulting [`Command`] against edtui
@@ -10,13 +13,23 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::actions::kludge::{Find, Motion, Operator, Target, TextObject};
 
+use crate::surround::Wrap;
+use crate::textobj::KObject;
+
 /// The `z` chord's second keys, for the which-key sheet and the help.
 pub const Z_KEYS: &[&str] = &[
     "a", "o", "c", "v", "R", "M", "j", "k", "J", "K", "z", "t", "b",
 ];
 
-/// What a completed key sequence asks the buffer to do.
+/// What an operator acts on: one of edtui's targets, or a kludge object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpTarget {
+    Edtui(Target),
+    K { obj: KObject, around: bool },
+}
+
+/// What a completed key sequence asks the buffer to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Not ours: feed the key to edtui, `count` times as one undo group.
     PassThrough {
@@ -29,6 +42,13 @@ pub enum Command {
     Operate {
         op: Operator,
         target: Target,
+        count: usize,
+    },
+    /// `d` / `c` / `y` / `>` / `<` over a kludge object (`dip`, `cit`).
+    KOperate {
+        op: Operator,
+        obj: KObject,
+        around: bool,
         count: usize,
     },
     Replace {
@@ -51,10 +71,62 @@ pub enum Command {
     Dot {
         count: Option<usize>,
     },
+    /// `gc{motion}` / `gcc`: toggle comments over the lines it covers.
+    Comment {
+        target: OpTarget,
+        count: usize,
+    },
+    /// Visual `gc`.
+    CommentVisual,
+    /// `ys{motion}{char}` / `yss{char}`.
+    SurroundAdd {
+        target: OpTarget,
+        count: usize,
+        with: Wrap,
+    },
+    /// `cs{old}{new}`.
+    SurroundChange {
+        old: char,
+        new: Wrap,
+    },
+    /// `ds{char}`.
+    SurroundDelete(char),
+    /// Visual `S{char}`.
+    SurroundVisual(Wrap),
+    /// Visual `i…` / `a…` with an edtui object.
+    SelectObject {
+        object: TextObject,
+        around: bool,
+    },
+    /// Visual `ip` / `at` / `ia` …
+    SelectK {
+        obj: KObject,
+        around: bool,
+    },
+    /// `m{c}`.
+    Mark(char),
+    /// `'{c}` (`exact = false`) / `` `{c} ``.
+    GotoMark {
+        mark: char,
+        exact: bool,
+    },
+    /// `q{a-z}`: start recording.
+    MacroStart(char),
+    /// `@{a-z}` / `@@` (`'@'`).
+    MacroPlay {
+        reg: char,
+        count: usize,
+    },
+    /// `]d` (`next`) / `[d`: the next / previous diagnostic, wrapping.
+    DiagJump {
+        next: bool,
+    },
+    /// `gr`: LSP references.
+    References,
 }
 
 /// The result of feeding one key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Consumed; waiting for more keys.
     Pending,
@@ -63,23 +135,72 @@ pub enum Outcome {
     Run(Command),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// An operator: one of edtui's, or a kludge one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnyOp {
+    E(Operator),
+    Comment,
+    Surround,
+}
+
+impl AnyOp {
+    fn doubled(self) -> char {
+        match self {
+            Self::E(op) => op.key(),
+            Self::Comment => 'c',
+            Self::Surround => 's',
+        }
+    }
+}
+
+/// What a tag being typed (`<div>`) is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TagFor {
+    Add(OpTarget, usize),
+    Change(char),
+    Visual,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Pending {
     #[default]
     None,
     G,
     Z,
-    /// `[` (`false`) or `]` (`true`) waiting for its `z`.
+    /// `[` (`false`) or `]` (`true`) waiting for its `z` / `d`.
     Bracket(bool),
     Find {
         forward: bool,
         till: bool,
     },
     Replace,
-    Op(Operator),
-    OpG(Operator),
-    OpObject(Operator, bool),
-    OpFind(Operator, bool, bool),
+    Op(AnyOp),
+    OpG(AnyOp),
+    OpObject(AnyOp, bool),
+    OpFind(AnyOp, bool, bool),
+    /// `ys{target}` waiting for the wrap character.
+    SurroundWith(OpTarget, usize),
+    /// `cs` waiting for the old character, then the new one.
+    SurroundOld,
+    SurroundNew(char),
+    /// `ds` waiting for its character.
+    SurroundDel,
+    /// Visual `S` waiting for its character.
+    VisualSurround,
+    /// A tag after `t` / `<`, up to `>` or Enter.
+    Tag(TagFor, String),
+    /// Visual `i` / `a` waiting for the object.
+    VisualObject(bool),
+    /// `"` waiting for the register.
+    Register,
+    /// `m` waiting for the mark.
+    Mark,
+    /// `'` (`false`) / `` ` `` (`true`) waiting for the mark.
+    GotoMark(bool),
+    /// `q` waiting for the register.
+    MacroRec,
+    /// `@` waiting for the register.
+    MacroPlay,
 }
 
 /// Counts, operator-pending and the other multi-key forms.
@@ -89,6 +210,8 @@ pub struct VimKeys {
     op_count: Option<usize>,
     pending: Pending,
     last_find: Option<Find>,
+    /// The register a `"x` prefix named, for the command that follows.
+    register: Option<char>,
 }
 
 /// `Some(c)` for a character key with no modifier beyond Shift.
@@ -156,11 +279,18 @@ fn motion_for(key: &KeyEvent, c: Option<char>) -> Option<Motion> {
     })
 }
 
+/// Whether `c` may name a mark (`a-z A-Z`, and `'` / `` ` `` for the
+/// position before the last jump).
+fn is_mark(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '\'' || c == '`'
+}
+
 impl VimKeys {
-    /// True while a count, operator, find or prefix waits for more keys.
+    /// True while a count, operator, find, prefix or register waits for
+    /// more keys.
     #[must_use]
     pub fn is_pending(&self) -> bool {
-        self.count.is_some() || self.pending != Pending::None
+        self.count.is_some() || self.pending != Pending::None || self.register.is_some()
     }
 
     /// True while `z` waits for its second key — the which-key level.
@@ -174,6 +304,12 @@ impl VimKeys {
         self.count = None;
         self.op_count = None;
         self.pending = Pending::None;
+        self.register = None;
+    }
+
+    /// The register a `"x` prefix named for the command just completed.
+    pub fn take_register(&mut self) -> Option<char> {
+        self.register.take()
     }
 
     fn total(&mut self) -> usize {
@@ -192,6 +328,44 @@ impl VimKeys {
         Some(Motion::RepeatFind(if reverse { f.reversed() } else { f }))
     }
 
+    /// The command an operator and a resolved target make. Surround
+    /// still needs its character, so it goes pending.
+    fn finish(&mut self, op: AnyOp, target: OpTarget, count: usize) -> Outcome {
+        match (op, target) {
+            (AnyOp::E(op), OpTarget::Edtui(target)) => Outcome::Run(Command::Operate { op, target, count }),
+            (AnyOp::E(op), OpTarget::K { obj, around }) => Outcome::Run(Command::KOperate {
+                op,
+                obj,
+                around,
+                count,
+            }),
+            (AnyOp::Comment, target) => Outcome::Run(Command::Comment { target, count }),
+            (AnyOp::Surround, target) => {
+                self.pending = Pending::SurroundWith(target, count);
+                Outcome::Pending
+            }
+        }
+    }
+
+    /// A wrap character after `ys…` / `cs?` / visual `S`: `t` and `<` start
+    /// a tag, anything else wraps as itself.
+    fn wrap_char(&mut self, c: char, then: TagFor) -> Outcome {
+        if c == 't' || c == '<' {
+            self.pending = Pending::Tag(then, String::new());
+            return Outcome::Pending;
+        }
+        self.run_wrap(then, Wrap::Char(c))
+    }
+
+    fn run_wrap(&mut self, then: TagFor, with: Wrap) -> Outcome {
+        self.reset();
+        Outcome::Run(match then {
+            TagFor::Add(target, count) => Command::SurroundAdd { target, count, with },
+            TagFor::Change(old) => Command::SurroundChange { old, new: with },
+            TagFor::Visual => Command::SurroundVisual(with),
+        })
+    }
+
     /// Feed one key in normal (`visual = false`) or visual mode.
     pub fn feed(&mut self, key: &KeyEvent, visual: bool) -> Outcome {
         let c = plain_char(key);
@@ -208,6 +382,22 @@ impl VimKeys {
         match pending {
             Pending::None => self.feed_idle(key, c, visual),
             Pending::G => {
+                // `gc` keeps the count for its motion (`3gcc`, `gc3j`).
+                match c {
+                    Some('c') if visual => {
+                        self.reset();
+                        return Outcome::Run(Command::CommentVisual);
+                    }
+                    Some('c') => {
+                        self.pending = Pending::Op(AnyOp::Comment);
+                        return Outcome::Pending;
+                    }
+                    Some('r') if !visual => {
+                        self.reset();
+                        return Outcome::Run(Command::References);
+                    }
+                    _ => {}
+                }
                 let explicit = self.count.is_some();
                 let n = self.total();
                 match c {
@@ -231,7 +421,10 @@ impl VimKeys {
                         spaces: false,
                         count: n,
                     }),
-                    _ => Outcome::Cancelled,
+                    _ => {
+                        self.reset();
+                        Outcome::Cancelled
+                    }
                 }
             }
             Pending::Z => match c {
@@ -248,6 +441,7 @@ impl VimKeys {
                 self.reset();
                 match c {
                     Some('z') => Outcome::Run(Command::FoldEdge { end }),
+                    Some('d') => Outcome::Run(Command::DiagJump { next: end }),
                     _ => Outcome::Cancelled,
                 }
             }
@@ -284,41 +478,150 @@ impl VimKeys {
                     Some('g') => Motion::FirstRow,
                     Some('e') => Motion::WordEndBackward { big: false },
                     Some('E') => Motion::WordEndBackward { big: true },
-                    _ => return Outcome::Cancelled,
+                    _ => {
+                        self.reset();
+                        return Outcome::Cancelled;
+                    }
                 };
                 let count = if matches!(motion, Motion::GotoLine(_) | Motion::FirstRow) {
                     1
                 } else {
                     n
                 };
-                Outcome::Run(Command::Operate {
-                    op,
-                    target: Target::Motion(motion),
-                    count,
-                })
+                self.finish(op, OpTarget::Edtui(Target::Motion(motion)), count)
             }
             Pending::OpObject(op, around) => {
                 let n = self.total();
+                if let Some(obj) = c.and_then(KObject::from_key) {
+                    return self.finish(op, OpTarget::K { obj, around }, n);
+                }
                 match c.and_then(TextObject::from_key) {
-                    Some(object) => Outcome::Run(Command::Operate {
-                        op,
-                        target: Target::Object { object, around },
-                        count: n,
-                    }),
-                    None => Outcome::Cancelled,
+                    Some(object) => self.finish(op, OpTarget::Edtui(Target::Object { object, around }), n),
+                    None => {
+                        self.reset();
+                        Outcome::Cancelled
+                    }
                 }
             }
             Pending::OpFind(op, forward, till) => match c {
                 Some(ch) => {
                     let f = self.find(forward, till, ch);
                     let n = self.total();
-                    Outcome::Run(Command::Operate {
-                        op,
-                        target: Target::Motion(Motion::Find(f)),
-                        count: n,
-                    })
+                    self.finish(op, OpTarget::Edtui(Target::Motion(Motion::Find(f))), n)
                 }
                 None => {
+                    self.reset();
+                    Outcome::Cancelled
+                }
+            },
+            Pending::SurroundWith(target, count) => match c {
+                Some(ch) => self.wrap_char(ch, TagFor::Add(target, count)),
+                None => {
+                    self.reset();
+                    Outcome::Cancelled
+                }
+            },
+            Pending::SurroundOld => match c {
+                Some(ch) => {
+                    self.pending = Pending::SurroundNew(ch);
+                    Outcome::Pending
+                }
+                None => {
+                    self.reset();
+                    Outcome::Cancelled
+                }
+            },
+            Pending::SurroundNew(old) => match c {
+                Some(ch) => self.wrap_char(ch, TagFor::Change(old)),
+                None => {
+                    self.reset();
+                    Outcome::Cancelled
+                }
+            },
+            Pending::SurroundDel => {
+                self.reset();
+                match c {
+                    Some(ch) => Outcome::Run(Command::SurroundDelete(ch)),
+                    None => Outcome::Cancelled,
+                }
+            }
+            Pending::VisualSurround => match c {
+                Some(ch) => self.wrap_char(ch, TagFor::Visual),
+                None => {
+                    self.reset();
+                    Outcome::Cancelled
+                }
+            },
+            Pending::Tag(then, mut buf) => match (key.code, c) {
+                (KeyCode::Enter, _) | (_, Some('>')) => self.run_wrap(then, Wrap::Tag(buf)),
+                (KeyCode::Backspace, _) => {
+                    buf.pop();
+                    self.pending = Pending::Tag(then, buf);
+                    Outcome::Pending
+                }
+                (_, Some(ch)) => {
+                    buf.push(ch);
+                    self.pending = Pending::Tag(then, buf);
+                    Outcome::Pending
+                }
+                _ => {
+                    self.reset();
+                    Outcome::Cancelled
+                }
+            },
+            Pending::VisualObject(around) => {
+                self.reset();
+                if let Some(obj) = c.and_then(KObject::from_key) {
+                    return Outcome::Run(Command::SelectK { obj, around });
+                }
+                match c.and_then(TextObject::from_key) {
+                    Some(object) => Outcome::Run(Command::SelectObject { object, around }),
+                    None => Outcome::Cancelled,
+                }
+            }
+            Pending::Register => match c {
+                Some(ch) if crate::registers::is_register(ch) => {
+                    self.register = if ch == '"' { None } else { Some(ch) };
+                    // `""` is the unnamed register: nothing left pending.
+                    if self.register.is_some() {
+                        Outcome::Pending
+                    } else {
+                        Outcome::Cancelled
+                    }
+                }
+                _ => {
+                    self.reset();
+                    Outcome::Cancelled
+                }
+            },
+            Pending::Mark => {
+                self.reset();
+                match c {
+                    Some(ch) if ch.is_ascii_alphabetic() => Outcome::Run(Command::Mark(ch)),
+                    _ => Outcome::Cancelled,
+                }
+            }
+            Pending::GotoMark(exact) => {
+                self.reset();
+                match c {
+                    Some(ch) if is_mark(ch) => Outcome::Run(Command::GotoMark { mark: ch, exact }),
+                    _ => Outcome::Cancelled,
+                }
+            }
+            Pending::MacroRec => {
+                self.reset();
+                match c {
+                    Some(ch) if ch.is_ascii_alphabetic() => Outcome::Run(Command::MacroStart(ch)),
+                    _ => Outcome::Cancelled,
+                }
+            }
+            Pending::MacroPlay => match c {
+                Some(ch) if ch.is_ascii_alphabetic() || ch == '@' => {
+                    let n = self.total();
+                    self.reset();
+                    Outcome::Run(Command::MacroPlay { reg: ch, count: n })
+                }
+                _ => {
                     self.reset();
                     Outcome::Cancelled
                 }
@@ -374,13 +677,46 @@ impl VimKeys {
                     count: 1,
                 })
             }
+            Some('"') => {
+                self.pending = Pending::Register;
+                Outcome::Pending
+            }
+            Some(ch @ ('i' | 'a')) if visual => {
+                self.count = None;
+                self.pending = Pending::VisualObject(ch == 'a');
+                Outcome::Pending
+            }
+            Some('S') if visual => {
+                self.count = None;
+                self.pending = Pending::VisualSurround;
+                Outcome::Pending
+            }
+            Some('m') if !visual => {
+                self.count = None;
+                self.pending = Pending::Mark;
+                Outcome::Pending
+            }
+            Some(ch @ ('\'' | '`')) if !visual => {
+                self.count = None;
+                self.pending = Pending::GotoMark(ch == '`');
+                Outcome::Pending
+            }
+            Some('q') if !visual => {
+                self.count = None;
+                self.pending = Pending::MacroRec;
+                Outcome::Pending
+            }
+            Some('@') if !visual => {
+                self.pending = Pending::MacroPlay;
+                Outcome::Pending
+            }
             Some('r') if !visual => {
                 self.pending = Pending::Replace;
                 Outcome::Pending
             }
             Some(ch @ ('d' | 'c' | 'y' | '>' | '<')) if !visual => {
                 if let Some(op) = Operator::from_key(ch) {
-                    self.pending = Pending::Op(op);
+                    self.pending = Pending::Op(AnyOp::E(op));
                 }
                 Outcome::Pending
             }
@@ -420,7 +756,7 @@ impl VimKeys {
         }
     }
 
-    fn feed_operator(&mut self, op: Operator, key: &KeyEvent, c: Option<char>) -> Outcome {
+    fn feed_operator(&mut self, op: AnyOp, key: &KeyEvent, c: Option<char>) -> Outcome {
         if let Some(d @ '0'..='9') = c
             && (d != '0' || self.op_count.is_some())
         {
@@ -428,14 +764,28 @@ impl VimKeys {
             self.pending = Pending::Op(op);
             return Outcome::Pending;
         }
+        // vim-surround hangs off the edtui operators: `ys`, `cs`, `ds`.
+        if c == Some('s') {
+            match op {
+                AnyOp::E(Operator::Yank) => {
+                    self.pending = Pending::Op(AnyOp::Surround);
+                    return Outcome::Pending;
+                }
+                AnyOp::E(Operator::Change) => {
+                    self.pending = Pending::SurroundOld;
+                    return Outcome::Pending;
+                }
+                AnyOp::E(Operator::Delete) => {
+                    self.pending = Pending::SurroundDel;
+                    return Outcome::Pending;
+                }
+                _ => {}
+            }
+        }
         match c {
-            Some(ch) if ch == op.key() || ch == '_' => {
+            Some(ch) if ch == op.doubled() || (ch == '_' && matches!(op, AnyOp::E(_))) => {
                 let n = self.total();
-                return Outcome::Run(Command::Operate {
-                    op,
-                    target: Target::Lines,
-                    count: n,
-                });
+                return self.finish(op, OpTarget::Edtui(Target::Lines), n);
             }
             Some('g') => {
                 self.pending = Pending::OpG(op);
@@ -453,12 +803,11 @@ impl VimKeys {
             Some(ch @ (';' | ',')) => {
                 let n = self.total();
                 return match self.repeat_find(ch == ',') {
-                    Some(m) => Outcome::Run(Command::Operate {
-                        op,
-                        target: Target::Motion(m),
-                        count: n,
-                    }),
-                    None => Outcome::Cancelled,
+                    Some(m) => self.finish(op, OpTarget::Edtui(Target::Motion(m)), n),
+                    None => {
+                        self.reset();
+                        Outcome::Cancelled
+                    }
                 };
             }
             Some('G') => {
@@ -469,22 +818,14 @@ impl VimKeys {
                 } else {
                     Motion::LastRow
                 };
-                return Outcome::Run(Command::Operate {
-                    op,
-                    target: Target::Motion(motion),
-                    count: 1,
-                });
+                return self.finish(op, OpTarget::Edtui(Target::Motion(motion)), 1);
             }
             _ => {}
         }
         match motion_for(key, c) {
             Some(m) => {
                 let n = self.total();
-                Outcome::Run(Command::Operate {
-                    op,
-                    target: Target::Motion(m),
-                    count: n,
-                })
+                self.finish(op, OpTarget::Edtui(Target::Motion(m)), n)
             }
             None => {
                 self.reset();
@@ -560,7 +901,8 @@ fn excluded(keys: &[KeyEvent]) -> bool {
         None => true,
         Some(k) => {
             k.code == KeyCode::Char('r') && k.modifiers.contains(KeyModifiers::CONTROL)
-                || matches!(plain_char(k), Some('u' | 'U' | '.' | ':'))
+                // Macros (`q` `@`) and marks aren't changes `.` repeats.
+                || matches!(plain_char(k), Some('u' | 'U' | '.' | ':' | 'q' | '@' | 'm'))
         }
     }
 }

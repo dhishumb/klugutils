@@ -967,6 +967,10 @@ pub enum Target {
         object: TextObject,
         around: bool,
     },
+    // KLUDGE-PATCH: daily-driver — a span the host resolved itself (the
+    // paragraph / tag / argument objects in kludge-buffer's textobj.rs).
+    /// A span resolved by the caller.
+    Span(Span),
 }
 
 /// Resolve the span `op` + `target` would act on, without changing
@@ -984,6 +988,16 @@ pub fn operator_span(
     }
     let cur = clamp_normal(&state.lines, state.cursor);
     match target {
+        // KLUDGE-PATCH: daily-driver
+        Target::Span(span) => {
+            if matches!(op, Operator::Indent | Operator::Outdent) {
+                return Some(Span {
+                    linewise: true,
+                    ..span
+                });
+            }
+            Some(span)
+        }
         Target::Lines => {
             let end = (cur.row + count - 1).min(lines_len - 1);
             Some(Span {

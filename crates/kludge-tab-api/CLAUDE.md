@@ -107,6 +107,12 @@ tab crates don't have to learn the whole app shell to compile.
   the editor's `open_scratch_text`, over `Buffer::scratch_with_text`: a
   clean buffer, `:w <path>` saves it). A build without the editor drops
   it. Posted by the HTTP response view's `o`.
+- **`Tab::apply_replace(&ReplaceSpec) -> Option<String>`** - the search
+  modal's project replace (`ReplaceSpec { pattern, literal, replacement,
+  files: Vec<ReplaceFile { path, rows }> }`), routed by the shell to the
+  `Editor`-role tab, which applies it (open buffers one undo step each,
+  another session's dirty copy through the shared store, unopened files
+  written) and returns `N files, M replacements`. Default: `None`.
 - **`Tab::claims_tab_key()`** — when true, a plain `Tab` / `Shift+Tab`
   goes to the tab instead of cycling kludge's tabs (`Alt+Tab` still
   cycles). The HTTP tab claims it while its request or response pane

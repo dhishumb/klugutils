@@ -36,6 +36,16 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tower::ServiceBuilder;
 
 use super::lang::ServerSpec;
+use super::{LspReply, SymbolEntry};
+use lsp_types::{
+    DocumentFormattingParams, DocumentSymbol, DocumentSymbolClientCapabilities,
+    DocumentSymbolParams, DocumentSymbolResponse, DynamicRegistrationClientCapabilities,
+    FormattingOptions, Location, OneOf, ReferenceContext, ReferenceParams,
+    RenameClientCapabilities, RenameParams, SymbolInformation, SymbolKind, TextEdit,
+    WorkspaceClientCapabilities, WorkspaceEdit, WorkspaceEditClientCapabilities,
+    WorkspaceSymbolClientCapabilities, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+};
+
 
 /// Commands the editor sends into a per-server actor.
 pub enum ServerCmd {
@@ -97,6 +107,141 @@ pub enum ServerCmd {
     /// Idle for too long: `shutdown` + `exit`, then stop the actor (which
     /// drops — and so kills — the child if it hasn't exited).
     Shutdown,
+    /// `textDocument/rename`.
+    Rename {
+        uri: Url,
+        position: Position,
+        new_name: String,
+        response_tx: std_mpsc::Sender<LspReply<Option<WorkspaceEdit>>>,
+    },
+    /// `textDocument/references` (declaration included).
+    References {
+        uri: Url,
+        position: Position,
+        response_tx: std_mpsc::Sender<LspReply<Vec<Location>>>,
+    },
+    /// `textDocument/formatting`.
+    Formatting {
+        uri: Url,
+        tab_size: u32,
+        insert_spaces: bool,
+        response_tx: std_mpsc::Sender<LspReply<Vec<TextEdit>>>,
+    },
+    /// `textDocument/documentSymbol`, flattened.
+    DocumentSymbols {
+        uri: Url,
+        response_tx: std_mpsc::Sender<LspReply<Vec<SymbolEntry>>>,
+    },
+    /// `workspace/symbol`.
+    WorkspaceSymbols {
+        query: String,
+        response_tx: std_mpsc::Sender<LspReply<Vec<SymbolEntry>>>,
+    },
+}
+
+/// The optional requests a server may or may not provide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cap {
+    Rename,
+    References,
+    Formatting,
+    DocumentSymbol,
+    WorkspaceSymbol,
+}
+
+impl Cap {
+    /// The name the status line uses (`this server has no rename`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::References => "references",
+            Self::Formatting => "formatting",
+            Self::DocumentSymbol => "document symbols",
+            Self::WorkspaceSymbol => "workspace symbols",
+        }
+    }
+}
+
+fn one_of<T>(o: &Option<OneOf<bool, T>>) -> bool {
+    match o {
+        None | Some(OneOf::Left(false)) => false,
+        Some(_) => true,
+    }
+}
+
+/// Whether `caps` (the `initialize` answer) offers `cap`.
+pub fn advertises(caps: &ServerCapabilities, cap: Cap) -> bool {
+    match cap {
+        Cap::Rename => one_of(&caps.rename_provider),
+        Cap::References => one_of(&caps.references_provider),
+        Cap::Formatting => one_of(&caps.document_formatting_provider),
+        Cap::DocumentSymbol => one_of(&caps.document_symbol_provider),
+        Cap::WorkspaceSymbol => one_of(&caps.workspace_symbol_provider),
+    }
+}
+
+/// Flatten a `documentSymbol` answer (nested or flat) into rows.
+pub fn flatten_symbols(uri: &Url, resp: DocumentSymbolResponse) -> Vec<SymbolEntry> {
+    fn walk(out: &mut Vec<SymbolEntry>, uri: &Url, syms: Vec<DocumentSymbol>, depth: usize) {
+        for s in syms {
+            out.push(SymbolEntry {
+                name: s.name,
+                kind: kind_label(s.kind),
+                depth,
+                uri: uri.clone(),
+                line: s.selection_range.start.line,
+                character: s.selection_range.start.character,
+                container: None,
+            });
+            if let Some(ch) = s.children {
+                walk(out, uri, ch, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match resp {
+        DocumentSymbolResponse::Nested(v) => walk(&mut out, uri, v, 0),
+        DocumentSymbolResponse::Flat(v) => out.extend(v.into_iter().map(info_entry)),
+    }
+    out
+}
+
+#[allow(deprecated)]
+fn info_entry(s: SymbolInformation) -> SymbolEntry {
+    SymbolEntry {
+        name: s.name,
+        kind: kind_label(s.kind),
+        depth: 0,
+        uri: s.location.uri,
+        line: s.location.range.start.line,
+        character: s.location.range.start.character,
+        container: s.container_name,
+    }
+}
+
+/// A short ASCII label for a symbol kind.
+pub fn kind_label(k: SymbolKind) -> String {
+    let s = match k {
+        SymbolKind::FILE => "file",
+        SymbolKind::MODULE => "mod",
+        SymbolKind::NAMESPACE => "ns",
+        SymbolKind::PACKAGE => "pkg",
+        SymbolKind::CLASS => "class",
+        SymbolKind::METHOD => "method",
+        SymbolKind::PROPERTY => "prop",
+        SymbolKind::FIELD => "field",
+        SymbolKind::CONSTRUCTOR => "ctor",
+        SymbolKind::ENUM => "enum",
+        SymbolKind::INTERFACE => "trait",
+        SymbolKind::FUNCTION => "fn",
+        SymbolKind::VARIABLE => "var",
+        SymbolKind::CONSTANT => "const",
+        SymbolKind::STRUCT => "struct",
+        SymbolKind::ENUM_MEMBER => "variant",
+        SymbolKind::TYPE_PARAMETER => "type",
+        _ => "sym",
+    };
+    s.to_string()
 }
 
 /// What the server told us about folding at `initialize`.
@@ -126,6 +271,9 @@ pub struct ServerHandle {
     folding: Arc<AtomicU8>,
 }
 
+/// What the server answered to `initialize`, for the capability checks.
+type Caps = Arc<Mutex<Option<ServerCapabilities>>>;
+
 impl ServerHandle {
     /// `Some(false)` once the server said it can't fold; `None` while
     /// it's still starting.
@@ -144,6 +292,8 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
     let subs: DiagSubs = Arc::new(Mutex::new(HashMap::new()));
     let folding = Arc::new(AtomicU8::new(FOLD_UNKNOWN));
     let folding_for_actor = folding.clone();
+    let caps: Caps = Arc::new(Mutex::new(None));
+    let caps_for_actor = caps.clone();
 
     let subs_for_router = subs.clone();
     rt.spawn(async move {
@@ -234,20 +384,21 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
         });
 
         match init_server(&mut server, &root).await {
-            Ok(caps) => {
-                let v = if advertises_folding(&caps) {
+            Ok(c) => {
+                let v = if advertises_folding(&c) {
                     FOLD_YES
                 } else {
                     FOLD_NO
                 };
                 folding_for_actor.store(v, Ordering::Relaxed);
+                *caps_for_actor.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
             }
             Err(_) => {
                 folding_for_actor.store(FOLD_NO, Ordering::Relaxed);
                 return;
             }
         }
-        run_actor(server, &mut cmd_rx, subs, folding_for_actor).await;
+        run_actor(server, &mut cmd_rx, subs, folding_for_actor, caps_for_actor).await;
         // Give a server that got `exit` a moment to leave on its own;
         // dropping `child` after that kills it (`kill_on_drop`).
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -294,7 +445,34 @@ async fn init_server(
                 line_folding_only: Some(true),
                 ..FoldingRangeClientCapabilities::default()
             }),
+            rename: Some(RenameClientCapabilities {
+                dynamic_registration: Some(false),
+                prepare_support: Some(false),
+                ..RenameClientCapabilities::default()
+            }),
+            references: Some(DynamicRegistrationClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            formatting: Some(DynamicRegistrationClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            document_symbol: Some(DocumentSymbolClientCapabilities {
+                dynamic_registration: Some(false),
+                hierarchical_document_symbol_support: Some(true),
+                ..DocumentSymbolClientCapabilities::default()
+            }),
             ..Default::default()
+        }),
+        workspace: Some(WorkspaceClientCapabilities {
+            workspace_edit: Some(WorkspaceEditClientCapabilities {
+                document_changes: Some(true),
+                ..WorkspaceEditClientCapabilities::default()
+            }),
+            symbol: Some(WorkspaceSymbolClientCapabilities {
+                dynamic_registration: Some(false),
+                ..WorkspaceSymbolClientCapabilities::default()
+            }),
+            ..WorkspaceClientCapabilities::default()
         }),
         ..ClientCapabilities::default()
     };
@@ -321,9 +499,160 @@ async fn run_actor(
     cmd_rx: &mut mpsc::UnboundedReceiver<ServerCmd>,
     subs: DiagSubs,
     folding: Arc<AtomicU8>,
+    caps: Caps,
 ) {
+    let offers = |cap: Cap| -> bool {
+        caps.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|c| advertises(c, cap))
+    };
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
+            ServerCmd::Rename {
+                uri,
+                position,
+                new_name,
+                response_tx,
+            } => {
+                if !offers(Cap::Rename) {
+                    let _ = response_tx.send(LspReply::Unsupported(Cap::Rename.label()));
+                    continue;
+                }
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = RenameParams {
+                        text_document_position: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            position,
+                        },
+                        new_name,
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                    };
+                    let r = match s.rename(params).await {
+                        Ok(v) => LspReply::Ok(v),
+                        Err(e) => LspReply::Failed(e.to_string()),
+                    };
+                    let _ = response_tx.send(r);
+                });
+            }
+            ServerCmd::References {
+                uri,
+                position,
+                response_tx,
+            } => {
+                if !offers(Cap::References) {
+                    let _ = response_tx.send(LspReply::Unsupported(Cap::References.label()));
+                    continue;
+                }
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = ReferenceParams {
+                        text_document_position: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            position,
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                        context: ReferenceContext {
+                            include_declaration: true,
+                        },
+                    };
+                    let r = match s.references(params).await {
+                        Ok(v) => LspReply::Ok(v.unwrap_or_default()),
+                        Err(e) => LspReply::Failed(e.to_string()),
+                    };
+                    let _ = response_tx.send(r);
+                });
+            }
+            ServerCmd::Formatting {
+                uri,
+                tab_size,
+                insert_spaces,
+                response_tx,
+            } => {
+                if !offers(Cap::Formatting) {
+                    let _ = response_tx.send(LspReply::Unsupported(Cap::Formatting.label()));
+                    continue;
+                }
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = DocumentFormattingParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        options: FormattingOptions {
+                            tab_size,
+                            insert_spaces,
+                            ..FormattingOptions::default()
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                    };
+                    let r = match s.formatting(params).await {
+                        Ok(v) => LspReply::Ok(v.unwrap_or_default()),
+                        Err(e) => LspReply::Failed(e.to_string()),
+                    };
+                    let _ = response_tx.send(r);
+                });
+            }
+            ServerCmd::DocumentSymbols { uri, response_tx } => {
+                if !offers(Cap::DocumentSymbol) {
+                    let _ = response_tx.send(LspReply::Unsupported(Cap::DocumentSymbol.label()));
+                    continue;
+                }
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = DocumentSymbolParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    };
+                    let r = match s.document_symbol(params).await {
+                        Ok(v) => LspReply::Ok(v.map(|v| flatten_symbols(&uri, v)).unwrap_or_default()),
+                        Err(e) => LspReply::Failed(e.to_string()),
+                    };
+                    let _ = response_tx.send(r);
+                });
+            }
+            ServerCmd::WorkspaceSymbols { query, response_tx } => {
+                if !offers(Cap::WorkspaceSymbol) {
+                    let _ = response_tx.send(LspReply::Unsupported(Cap::WorkspaceSymbol.label()));
+                    continue;
+                }
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = WorkspaceSymbolParams {
+                        query,
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    };
+                    let r = match s.symbol(params).await {
+                        Ok(Some(WorkspaceSymbolResponse::Flat(v))) => {
+                            LspReply::Ok(v.into_iter().map(info_entry).collect())
+                        }
+                        Ok(Some(WorkspaceSymbolResponse::Nested(v))) => LspReply::Ok(
+                            v.into_iter()
+                                .map(|w| {
+                                    let (uri, range) = match w.location {
+                                        OneOf::Left(l) => (l.uri, Some(l.range)),
+                                        OneOf::Right(u) => (u.uri, None),
+                                    };
+                                    SymbolEntry {
+                                        name: w.name,
+                                        kind: kind_label(w.kind),
+                                        depth: 0,
+                                        uri,
+                                        line: range.map_or(0, |r| r.start.line),
+                                        character: range.map_or(0, |r| r.start.character),
+                                        container: w.container_name,
+                                    }
+                                })
+                                .collect(),
+                        ),
+                        Ok(None) => LspReply::Ok(Vec::new()),
+                        Err(e) => LspReply::Failed(e.to_string()),
+                    };
+                    let _ = response_tx.send(r);
+                });
+            }
             ServerCmd::Shutdown => {
                 let _ = tokio::time::timeout(Duration::from_secs(2), server.shutdown(())).await;
                 let _ = server.exit(());

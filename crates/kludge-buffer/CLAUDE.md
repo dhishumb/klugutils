@@ -132,6 +132,68 @@ where they get undo capture and the yank register for free.
   walks edtui's `kludge_key_sequences()` and feeds the grammar's keys
   with Ctrl / Alt to prove they fall through.
 
+## Daily-driver keys (`src/daily.rs` + the pure modules)
+
+`daily.rs` is a child module of `buffer.rs` (`#[path]`), so it reaches
+`Buffer`'s private fields; its state is one field, `Buffer::x:
+daily::Extras`. The logic lives in pure modules with their own tests;
+`daily.rs` only wires them to keys. Nothing here runs per render.
+
+| Module | What |
+| --- | --- |
+| `indent.rs` | `plan_enter(row, col, unit, ext)` (Enter: copy indent, +1 after `{ ( [` / `:` in py/yaml, `{|}` -> three lines, blank-row indent dropped), `open_line_indent` (`o` / `O`), `indent_unit` (tab vs `detect_indent_width` spaces) |
+| `pairs.rs` | `on_char(c, prev, next, ext, next_is_auto) -> Pair / StepOver / Plain`, `on_backspace`; `'` skipped after a word char and in `rs`; Markdown pairs only `` ` `` |
+| `comment.rs` | `style_for(scope, ext)`: table keyed by syntect scope (`source.rust` -> `//`), extension fallback; `toggle(lines, style)` (all commented -> uncomment, else comment at min indent; blank lines untouched; HTML / CSS wrap per line) |
+| `surround.rs` | `delimiters` (opener pads, closer tight, `b B r a` aliases, tags), `add`, `delete_pair`, `replace_pair`, `quote_positions` |
+| `textobj.rs` | `KObject::{Paragraph, Tag, Argument}` -> edtui `Span`; `elements` (tag matcher, quotes / comments aware), `enclosing_element` |
+| `substitute.rs` | `parse` (`:s` / `%` / `'<,'>` / `N,M` / `.,$`, flags `g c i`, any delimiter, empty pattern = last `/`), `hits`, `expand` (`&`, `\1`, `\r`), `apply` |
+| `registers.rs` | `Registers` (an `Rc` store; the Editor shares one) + `RegisterClipboard`, the `ClipboardTrait` installed on edtui: `begin(reg, yanking)` / `end()` around each command route edtui's yank / put; unnamed / `+` / `*` = the system clipboard (made lazily), `a-z`, `A-Z` append, `0` last yank, `_` blackhole; macros kept here |
+| `marks.rs`, `jumps.rs`, `macros.rs` | local marks (shifted by `changed_rows` on each text change), `MarkRequest` for `A-Z` (the host keeps those), `JumpList<L>` (back / forward / dedupe per line / cap), `MacroRecorder` |
+| `block.rs` | `Block` (anchor + `$`), `Rect`, `yank` / `delete` / `insert` on rectangles |
+| `edits.rs` | `CharEdit` + `apply`, `from_lsp` (UTF-16), `replace_rows` / `search_regex` (project replace) |
+
+Wiring, in `buffer.rs`:
+
+- **Clipboard.** Every constructor goes through `Buffer::installed`,
+  which puts `RegisterClipboard` on the `EditorState`; anything that
+  rebuilds the state calls `reinstall_registers`. A test that calls
+  `editor.set_clipboard(..)` afterwards simply opts out of registers.
+- **`dispatch_key`** takes the register a `"x` prefix named
+  (`VimKeys::take_register`) and calls `registers.begin` / `end` around
+  `run_command`; records a jump origin when `daily::is_jump` and the
+  cursor moved (`take_jumps()` for the host; `''` uses
+  `last_jump_from`); remembers where a `/` search started.
+- **Insert mode** runs `insert_hook` before edtui (auto-indent,
+  auto-pairs, finishing a block insert on `Esc`). Off by default:
+  `set_auto_edit(indent, pairs)` - only the Editor turns it on.
+- **New commands** (`Command::Comment`, `Surround*`, `KOperate`,
+  `SelectK`, `Mark`, `GotoMark`, `MacroStart` / `MacroPlay`,
+  `DiagJump`, `References`) go to `run_daily`. Each edit takes one
+  `EditorState::capture_undo()` snapshot (the vendor patch below), so it
+  undoes in one step; macro replay feeds `handle_event` with
+  `macro_playing` set (no `.` recording, no re-recording).
+- **Ex commands**: `:reg`; anything else that parses as `:s` runs
+  `try_substitute` (rebuilds the text once, `commit_text_change` does
+  the bookkeeping). `:'<,'>` is filled in by `:` from visual mode.
+  `:s///c` keeps a `SubstConfirm` that owns every key until done.
+- **Block mode** (`start_block`, the Editor's `<leader> v`): edtui stays
+  in visual mode with no selection (motions work), `block_key` handles
+  `I A c d x y $ o Esc`, and `daily_highlights` paints the rectangle
+  (and the `:s///c` match) into the render's `extra` highlights.
+- **LSP requests** (`request_rename / references / format /
+  document_symbols / workspace_symbols`): answers drain in
+  `poll_lsp_requests` (the host's `Tab::poll`) as `LspAnswer`s; a
+  formatting answer is applied here (one undo; skipped when the text
+  moved since the request). `set_format_on_save(true)` asks for
+  formatting after a successful `:w` and writes again when it lands.
+  `]d` / `[d` read the doc's diagnostics.
+- `apply_char_edits` / `apply_lsp_edits` / `set_text_undoable` are the
+  host's way in for cross-file edits (rename, project replace).
+
+Tests: `daily_tests` (plan tests 1-6, 9; `percent_s_on_ten_thousand_lines_is_fast`
+prints `PROBE :%s`, `auto_edit_probe_typing_p99` is `#[ignore]`d) plus
+each module's own.
+
 ## Folds (`src/folds.rs`)
 
 - `FoldRange { start, end }` — inclusive, 0-based; `start` is the
@@ -196,8 +258,8 @@ edtui 0.11.3, copied from crates.io with its LICENSE (MIT), wired in by
 `Cargo.toml`, and a workspace member so `cargo test --workspace` runs
 its tests. Not vendored: `examples/`, `resources/`, `.github/`,
 `Cargo.lock` (the `[[example]]` entries are dropped from its
-`Cargo.toml`). Every change carries a `KLUDGE-PATCH: folding` or
-`KLUDGE-PATCH: motions` comment.
+`Cargo.toml`). Every change carries a `KLUDGE-PATCH: folding`,
+`KLUDGE-PATCH: motions` or `KLUDGE-PATCH: daily-driver` comment.
 
 **Folding** — hidden rows, nothing else:
 
@@ -210,6 +272,14 @@ its tests. Not vendored: `examples/`, `resources/`, `.github/`,
 | `actions/motion.rs` | `MoveUp` / `MoveDown` step with `next_visible` |
 | `events/mouse.rs` | click-to-row and wheel scroll count visible rows |
 | `lib.rs` | `pub use state::hidden::HiddenRows` |
+
+**Daily-driver** (`KLUDGE-PATCH: daily-driver`) — additive:
+
+| Where | What |
+| ----- | ---- |
+| `state/undo.rs` | `pub fn capture_undo()`: kludge-side edits (comment, surround, `:s`, block mode, LSP edits) take a snapshot like edtui's own actions, honouring undo groups |
+| `actions/kludge.rs` | `Target::Span(Span)` and its `operator_span` arm: an operator over a span kludge resolved (`dip`, `cit`, `daa`) |
+| `lib.rs` | `pub use state::selection::Selection` (visual `ip` / `it` / `ia`) |
 
 **Motions** — additive:
 
@@ -233,7 +303,9 @@ objects are the multi-line kludge ones.
 1. `cp -R ~/.cargo/registry/src/index.crates.io-*/edtui-<new>/src` into
    a scratch dir; diff `vendor/edtui/src` against the *old* upstream
    (`edtui-0.11.3`) to get the kludge hunks: `diff -ru <old>/src
-   vendor/edtui/src`. Every hunk should contain `KLUDGE-PATCH`.
+   vendor/edtui/src`. Every hunk should contain `KLUDGE-PATCH`
+   (`folding`, `motions` or `daily-driver`).
+
 2. Replace `vendor/edtui` with the new release (keep its LICENSE, drop
    `examples/` / `resources/` and the `[[example]]` tables), then
    re-apply the hunks. `hidden.rs` and `kludge.rs` copy over whole.

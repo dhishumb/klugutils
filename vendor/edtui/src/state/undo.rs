@@ -65,6 +65,14 @@ impl EditorState {
         self.undo.push(editor_state);
     }
 
+    // KLUDGE-PATCH: daily-driver — kludge-side edits (comment toggle,
+    // surround, `:s`, block mode, LSP edits) take one undo snapshot the
+    // same way edtui's own actions do; honours an open undo group.
+    /// Take an undo snapshot of the current text and cursor.
+    pub fn capture_undo(&mut self) {
+        self.capture();
+    }
+
     pub fn undo(&mut self) {
         if let Some(prev) = self.undo.pop() {
             let current = UndoState {

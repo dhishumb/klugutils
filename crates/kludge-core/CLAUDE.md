@@ -690,6 +690,7 @@ also narrows rg's search path); Semantic / Ask filter inside
 | `S-Up` / `S-Down` | Scroll the preview |
 | `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source |
 | `F2` (Ask) | Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn |
+| `F2` (Text) | Project replace (`SearchModal::replace: Option<ReplaceState>`): a `=> replacement` after the query; typing edits it (`$1` groups; regex-crate syntax), `Enter` reviews - the results become `+`/`-` `old -> new` rows, `Space` excludes / includes the selected hit, `Enter` returns `SearchKeyOutcome::Replace(ReplaceSpec)` and the shell calls the Editor's `Tab::apply_replace` and brings it forward; `Esc` steps back (review -> typing -> closed). `R` was the plan's key, but every printable key is query text in this modal. Test: `text_mode_replace_previews_excludes_and_builds_the_spec`; glyph screen `search:replace` |
 | `F6` | Root form: search another folder (see **The root**) |
 | `F7` | Filter form: types / include globs / exclude globs / path prefix |
 | `i` (Semantic / Ask) | Only while the results say `no index for <root> (press i to index it)`: index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |

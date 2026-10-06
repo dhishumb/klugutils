@@ -64,6 +64,31 @@ pub enum SearchKeyOutcome {
     /// Close the modal, focus chat, and queue this Ask as context for
     /// the session's next turn (`F2` on a finished answer).
     SendToChat(AskContext),
+    /// Close the modal and apply this project replace in the Editor
+    /// (`Enter` in the Text-mode replace preview).
+    Replace(kludge_tab_api::ReplaceSpec),
+}
+
+/// Text mode's project replace: `F2` opens it over the hits. While
+/// typing, keys edit the replacement; `Enter` switches to reviewing, where
+/// `Space` excludes / includes the selected hit and `Enter` applies.
+pub struct ReplaceState {
+    pub text: String,
+    pub reviewing: bool,
+    /// Indexes into `TextState::hits` left out.
+    pub excluded: HashSet<usize>,
+    /// The query as the search ran it (`None`: it doesn't compile).
+    re: Option<regex::Regex>,
+    pattern: grep::TextPattern,
+}
+
+impl ReplaceState {
+    /// `line` with the replacement applied (`None` when unchanged).
+    pub fn preview(&self, line: &str) -> Option<String> {
+        let re = self.re.as_ref()?;
+        let new = re.replace_all(line, self.text.as_str()).into_owned();
+        (new != line).then_some(new)
+    }
 }
 
 /// A selection to open: an absolute path and a 1-based position.
@@ -209,6 +234,8 @@ pub struct SearchModal {
     pub indexing: Option<IndexJob>,
     /// A one-line note for the footer: the last index run, a bad root.
     pub notice: Option<String>,
+    /// Text mode's project replace, while open.
+    pub replace: Option<ReplaceState>,
 }
 
 impl SearchModal {
@@ -268,6 +295,7 @@ impl SearchModal {
             filter: PathFilter::default(),
             indexing: None,
             notice: None,
+            replace: None,
         };
         m.reparse();
         m.fire_due(now);
@@ -793,6 +821,7 @@ impl SearchModal {
     }
 
     fn on_edit(&mut self, now: Instant) {
+        self.replace = None;
         self.generation += 1;
         self.last_edit = Some(now);
         self.selected = 0;
@@ -812,6 +841,7 @@ impl SearchModal {
     }
 
     fn set_mode(&mut self, mode: SearchMode, now: Instant) {
+        self.replace = None;
         self.mode = mode;
         self.selected = 0;
         self.preview_scroll = 0;
@@ -854,6 +884,9 @@ impl SearchModal {
         if self.overlay.is_some() {
             self.overlay_key(&key);
             return SearchKeyOutcome::Consumed;
+        }
+        if self.replace.is_some() {
+            return self.replace_key(&key);
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
@@ -904,6 +937,10 @@ impl SearchModal {
                 {
                     return SearchKeyOutcome::SendToChat(c);
                 }
+                // Text mode: replace across the hits.
+                if self.mode == SearchMode::Text {
+                    self.open_replace();
+                }
             }
             KeyCode::Backspace => {
                 if self.query.pop().is_some() {
@@ -925,10 +962,119 @@ impl SearchModal {
         SearchKeyOutcome::Consumed
     }
 
+    /// `F2` in Text mode: open the replace line over the current hits.
+    pub fn open_replace(&mut self) {
+        if self.text.hits.is_empty() || self.text.rx.is_some() {
+            self.notice = Some("replace: wait for the search to finish with hits".into());
+            return;
+        }
+        let pattern = grep::text_pattern(self.query_text());
+        let re = kludge_buffer::edits::search_regex(&pattern.pattern, pattern.literal).ok();
+        self.replace = Some(ReplaceState {
+            text: String::new(),
+            reviewing: false,
+            excluded: HashSet::new(),
+            re,
+            pattern,
+        });
+    }
+
+    /// The replace the preview would apply: included hits, grouped by
+    /// file, as 0-based rows.
+    pub fn replace_spec(&self) -> Option<kludge_tab_api::ReplaceSpec> {
+        let r = self.replace.as_ref()?;
+        let mut files: Vec<kludge_tab_api::ReplaceFile> = Vec::new();
+        for (i, h) in self.text.hits.iter().enumerate() {
+            if r.excluded.contains(&i) {
+                continue;
+            }
+            let row = (h.line as usize).saturating_sub(1);
+            match files.iter_mut().find(|f| f.path == h.path) {
+                Some(f) => {
+                    if !f.rows.contains(&row) {
+                        f.rows.push(row);
+                    }
+                }
+                None => files.push(kludge_tab_api::ReplaceFile {
+                    path: h.path.clone(),
+                    rows: vec![row],
+                }),
+            }
+        }
+        Some(kludge_tab_api::ReplaceSpec {
+            pattern: r.pattern.pattern.clone(),
+            literal: r.pattern.literal,
+            replacement: r.text.clone(),
+            files,
+        })
+    }
+
+    fn replace_key(&mut self, key: &KeyEvent) -> SearchKeyOutcome {
+        let reviewing = self.replace.as_ref().is_some_and(|r| r.reviewing);
+        match key.code {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Esc if reviewing => {
+                if let Some(r) = self.replace.as_mut() {
+                    r.reviewing = false;
+                }
+            }
+            KeyCode::Esc => self.replace = None,
+            KeyCode::Enter if reviewing => {
+                if let Some(spec) = self.replace_spec() {
+                    if spec.files.is_empty() {
+                        self.notice = Some("replace: every hit is excluded".into());
+                        return SearchKeyOutcome::Consumed;
+                    }
+                    return SearchKeyOutcome::Replace(spec);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(r) = self.replace.as_mut() {
+                    r.reviewing = true;
+                }
+            }
+            KeyCode::Char(' ') if reviewing => {
+                let i = self.selected;
+                if let Some(r) = self.replace.as_mut()
+                    && i < self.text.hits.len()
+                    && !r.excluded.remove(&i)
+                {
+                    r.excluded.insert(i);
+                }
+            }
+            KeyCode::Backspace if !reviewing => {
+                if let Some(r) = self.replace.as_mut() {
+                    r.text.pop();
+                }
+            }
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
+            KeyCode::Char(c) if !reviewing => {
+                if let Some(r) = self.replace.as_mut() {
+                    r.text.push(c);
+                }
+            }
+            _ => {}
+        }
+        SearchKeyOutcome::Consumed
+    }
+
     /// A terminal paste: its first line extends the query (or the open
     /// root / filter form's field).
     pub fn paste(&mut self, text: &str) {
+        if let Some(r) = self.replace.as_mut()
+            && !r.reviewing
+        {
+            r.text.push_str(&kludge_tab_api::paste_line(text));
+            return;
+        }
         match self.overlay.as_mut() {
+
             Some(Overlay::Root(f)) => f.paste(text),
             Some(Overlay::Filter(f)) => f.paste(text),
             None => {
@@ -1417,6 +1563,60 @@ mod tests {
             }
             other => panic!("expected Open, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_mode_replace_previews_excludes_and_builds_the_spec() {
+        let dir = test_dir("replace");
+        std::fs::write(dir.join("a.txt"), "foo(1)\nx\nfoo(2)\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo(3)\n").unwrap();
+        let s = test_services();
+        let mut m = SearchModal::new(
+            crate::app::search_deps(&s, kludge_tab_api::SessionCtx::from_process_env()),
+            dir.clone(),
+            SearchMode::Text,
+            Some("foo(".into()),
+        );
+        m.force_inproc = true;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (m.text.rx.is_some() || m.text.hits.len() < 3) && Instant::now() < deadline {
+            m.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(m.text.hits.len(), 3);
+        m.text.hits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        assert_eq!(m.handle_key(key(KeyCode::F(2))), SearchKeyOutcome::Consumed);
+        assert!(m.replace.is_some(), "F2 opens the replace line in Text mode");
+        for c in "bar(".chars() {
+            m.handle_key(key(KeyCode::Char(c)));
+        }
+        let r = m.replace.as_ref().unwrap();
+        assert_eq!(r.preview("foo(1)").as_deref(), Some("bar(1)"), "literal query, old -> new");
+        // Typing: Space is text. Enter switches to reviewing.
+        m.handle_key(key(KeyCode::Enter));
+        assert!(m.replace.as_ref().unwrap().reviewing);
+        m.handle_key(key(KeyCode::Down));
+        m.handle_key(key(KeyCode::Char(' ')));
+        assert!(m.replace.as_ref().unwrap().excluded.contains(&1), "Space excludes the hit");
+        let SearchKeyOutcome::Replace(spec) = m.handle_key(key(KeyCode::Enter)) else {
+            panic!("Enter applies");
+        };
+        assert_eq!(spec.pattern, "foo(");
+        assert!(spec.literal);
+        assert_eq!(spec.replacement, "bar(");
+        let rows: Vec<(String, Vec<usize>)> = spec
+            .files
+            .iter()
+            .map(|f| (f.path.file_name().unwrap().to_string_lossy().into_owned(), f.rows.clone()))
+            .collect();
+        assert_eq!(rows, vec![("a.txt".to_string(), vec![0]), ("b.txt".to_string(), vec![0])]);
+        // Esc backs out of reviewing, then closes the replace line.
+        let mut m2 = m;
+        m2.handle_key(key(KeyCode::Esc));
+        assert!(!m2.replace.as_ref().unwrap().reviewing);
+        m2.handle_key(key(KeyCode::Esc));
+        assert!(m2.replace.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

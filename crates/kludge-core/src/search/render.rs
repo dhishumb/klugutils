@@ -165,10 +165,16 @@ fn query_line(m: &SearchModal) -> Line<'static> {
         SearchMode::Ask => " ? ",
         _ => " > ",
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(prompt, Style::default().fg(ACCENT).bold()),
         Span::styled(m.query.clone(), Style::default().bold()),
-    ])
+    ];
+    // Text mode's replace line rides after the query: `=> replacement`.
+    if let Some(r) = &m.replace {
+        spans.push(Span::styled("  => ", Style::default().fg(Color::LightYellow).bold()));
+        spans.push(Span::styled(r.text.clone(), Style::default().bold()));
+    }
+    Line::from(spans)
 }
 
 fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
@@ -242,7 +248,15 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
         (None, None) => timing,
     };
     let left = format!(" {count} | {} | {timing}", m.backend());
-    let keys = if m.can_send_to_chat() {
+    let keys = if let Some(r) = &m.replace {
+        if r.reviewing {
+            "Space exclude | Up/Down select | Enter apply | Esc edit "
+        } else {
+            "type replacement ($1 groups) | Enter review | Esc cancel "
+        }
+    } else if m.mode == SearchMode::Text && !m.text.hits.is_empty() {
+        "F2 replace | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
+    } else if m.can_send_to_chat() {
         "F2 send to chat | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
     } else {
         "Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
@@ -269,7 +283,52 @@ fn footer_spans(left: String, keys: &'static str, width: usize) -> Vec<Span<'sta
     spans
 }
 
+/// Text mode's replace preview: one row per hit, `+` / `-` for included /
+/// excluded, then `old -> new` (the line as it is, and as it would be).
+fn render_replace_rows(m: &SearchModal, r: &super::ReplaceState, frame: &mut Frame, area: Rect) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    let top = scroll_top(m.selected, m.text.hits.len(), h);
+    let lines: Vec<Line<'static>> = m
+        .text
+        .hits
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(h)
+        .map(|(i, hit)| {
+            let out = r.excluded.contains(&i);
+            let mark = if out { "- " } else { "+ " };
+            let loc = format!("{}:{}", rel(m, &hit.path), hit.line);
+            let old = hit.preview.trim().to_string();
+            let new = r
+                .preview(&hit.preview)
+                .map(|n| n.trim().to_string())
+                .unwrap_or_else(|| old.clone());
+            let room = w.saturating_sub(loc.chars().count() + 4);
+            let half = room.saturating_sub(4) / 2;
+            let sel = i == m.selected;
+            let base = if sel {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let dim = if out { Color::DarkGray } else { Color::Gray };
+            Line::from(vec![
+                Span::styled(mark, base.fg(if out { Color::DarkGray } else { Color::LightGreen })),
+                Span::styled(loc, base.fg(ACCENT)),
+                Span::styled("  ", base),
+                Span::styled(fit(&old, half), base.fg(dim)),
+                Span::styled(" -> ", base.fg(Color::DarkGray)),
+                Span::styled(fit(&new, half), base.fg(if out { Color::DarkGray } else { Color::LightYellow })),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 fn message(frame: &mut Frame, area: Rect, text: &str) {
+
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!(" {text}"),
@@ -341,6 +400,10 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                     "no matches".into()
                 };
                 return message(frame, area, &msg);
+            }
+            if let Some(r) = &m.replace {
+                // The preview: `+` included / `-` excluded, old -> new.
+                return render_replace_rows(m, r, frame, area);
             }
             m.text
                 .hits

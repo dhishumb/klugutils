@@ -50,6 +50,19 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   pyright, gopls and typescript-language-server all advertise
   `foldingRangeProvider: true`. The Editor requests on open and 500 ms
   after edits, and drains in `Tab::poll`.
+- **Rename / references / formatting / symbols** (`LspDoc::request_rename`,
+  `request_references`, `request_formatting`, `request_document_symbols`,
+  `request_workspace_symbols`; `poll_*` each). Same actor / channel
+  pattern; answers are `LspReply<T>`: `Ok`, `Unsupported(label)` (the
+  server's `initialize` answer, kept in the actor as `Caps`, lacks the
+  provider - `advertises(caps, Cap)`; the editor shows one status line)
+  or `Failed`. The client advertises rename, references, formatting,
+  hierarchical document symbols, workspace symbols and
+  `workspaceEdit.documentChanges`. `flatten_symbols` turns nested
+  `DocumentSymbol`s into `SymbolEntry { name, kind, depth, uri, line,
+  character }`. `LspManager::set_spec_override` (public: tests and
+  isolated runs) serves every extension with one `ServerSpec` - the
+  editor's fake-server tests use it.
 - **UTF-16 ↔ char**: `char_col_to_utf16` / `utf16_col_to_char` /
   `lsp_range_to_char_range` round-trip between edtui's char-based
   cursor and the LSP spec's UTF-16 positions. Applied at every

@@ -3524,6 +3524,7 @@ dependencies = [
  "kludge-tab-api",
  "lsp-types",
  "ratatui",
+ "regex",
  "serde",
  "serde_json",
  "syntect",
@@ -3724,9 +3725,11 @@ dependencies = [
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
+ "lsp-types",
  "ratatui",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -417,6 +417,43 @@ pub struct EditorConfig {
     /// drop their render caches (syntax spans, bracket tables, previews).
     /// They rebuild on the first frame after reattach. `0` = never.
     pub detached_shed_minutes: u64,
+    /// Indent new lines on Enter / `o` / `O` (copy the indent, one more
+    /// after `{ ( [`, or `:` in Python / YAML; `{|}` splits in three).
+    pub auto_indent: bool,
+    /// Insert the closing `) ] } " ' \`` as the opener is typed; type over
+    /// it, Backspace removes an empty pair.
+    pub auto_pairs: bool,
+    /// LSP formatting after `:w`: `true`, `false`, or a list of
+    /// extensions (`["rs", "py"]`).
+    pub format_on_save: FormatOnSave,
+}
+
+/// `[editor] format_on_save`: off, on for every file, or on for the
+/// listed extensions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FormatOnSave {
+    All(bool),
+    Exts(Vec<String>),
+}
+
+impl Default for FormatOnSave {
+    fn default() -> Self {
+        Self::All(false)
+    }
+}
+
+impl FormatOnSave {
+    /// Whether a file with extension `ext` is formatted on save.
+    pub fn applies_to(&self, ext: Option<&str>) -> bool {
+        match self {
+            Self::All(on) => *on,
+            Self::Exts(list) => ext.is_some_and(|e| {
+                list.iter()
+                    .any(|x| x.trim_start_matches('.').eq_ignore_ascii_case(e))
+            }),
+        }
+    }
 }
 
 impl EditorConfig {
@@ -448,6 +485,9 @@ impl Default for EditorConfig {
             wrap: true,
             fold_gutter: true,
             detached_shed_minutes: 5,
+            auto_indent: true,
+            auto_pairs: true,
+            format_on_save: FormatOnSave::default(),
         }
     }
 }
@@ -1368,6 +1408,16 @@ fold_gutter        = true
 # its render caches (syntax spans, bracket tables, previews). They
 # rebuild on the first frame after you reattach. 0 = never.
 detached_shed_minutes = 5
+# Indent new lines on Enter / o / O: copy the indent, one level more
+# after { ( [ (or `:` in Python / YAML); Enter between {} makes three
+# lines.
+auto_indent        = true
+# Close ( [ { " ' ` as you type them; type over the closer, Backspace
+# removes an empty pair. ' is left alone after a letter and in Rust.
+auto_pairs         = true
+# LSP formatting after :w - true, false, or extensions: ["rs", "py"].
+format_on_save     = false
+
 
 # Language servers (rust-analyzer, pyright, gopls, ...), one per
 # (language, project root), started when a file needs one.
@@ -1956,6 +2006,26 @@ mod tests {
 
     /// Every editor-decoration field defaults as documented, and
     /// DEFAULT_TOML's `[editor]` block agrees with those defaults.
+    /// `auto_indent` / `auto_pairs` default on, `format_on_save` takes a
+    /// bool or an extension list; DEFAULT_TOML agrees.
+    #[test]
+    fn editing_aids_and_format_on_save() {
+        let d = EditorConfig::default();
+        assert!(d.auto_indent && d.auto_pairs);
+        assert!(!d.format_on_save.applies_to(Some("rs")));
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        assert_eq!(cfg.editor.auto_indent, d.auto_indent);
+        assert_eq!(cfg.editor.format_on_save, d.format_on_save);
+        let on: Config = toml::from_str("[editor]\nformat_on_save = true\n").unwrap();
+        assert!(on.editor.format_on_save.applies_to(None));
+        let list: Config =
+            toml::from_str("[editor]\nformat_on_save = [\"rs\", \".py\"]\nauto_pairs = false\n").unwrap();
+        assert!(list.editor.format_on_save.applies_to(Some("rs")));
+        assert!(list.editor.format_on_save.applies_to(Some("py")));
+        assert!(!list.editor.format_on_save.applies_to(Some("go")));
+        assert!(!list.editor.auto_pairs && list.editor.auto_indent);
+    }
+
     #[test]
     fn editor_decoration_defaults() {
         let d = EditorConfig::default();

@@ -840,6 +840,16 @@ impl App {
                 self.search = None;
                 self.open_at(t);
             }
+            SearchKeyOutcome::Replace(spec) => {
+                // The Editor applies it: open buffers as one undo step
+                // each, unopened files written. Bring it forward so the
+                // summary and the changed buffers are in view.
+                self.search = None;
+                if let Some(&idx) = self.roles.get(&TabRole::Editor) {
+                    self.tabs[idx].apply_replace(&spec);
+                    self.activate(idx);
+                }
+            }
             SearchKeyOutcome::SendToChat(c) => {
                 // Per-session queue on the view — no chat lock, nothing
                 // in the shared transcript until the user sends.
@@ -4507,6 +4517,25 @@ mod glyph_guard_tests {
         press(&mut app, KeyCode::Char('e'), NONE);
         out.push(("editor+sidebar".into(), snapshot(&mut app, W, H)));
         press(&mut app, KeyCode::Esc, NONE);
+        // The daily-driver states: the location picker (references /
+        // symbols / diagnostics, with a non-ASCII label), the rename
+        // prompt and visual block mode.
+        if let Some(&ed) = app.roles.get(&TabRole::Editor) {
+            let tab = app.tabs[ed].as_any_mut().unwrap();
+            tab.downcast_mut::<EditorTab>().unwrap().show_sample_picker();
+        }
+        out.push(("editor:picker".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
+        for c in [' ', 'r', 'n'] {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        out.push(("editor:rename".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
+        for c in [' ', 'v', 'j', 'l'] {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        out.push(("editor:block".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
 
         // Cloud: every view not configured (no keys in the profile), then
         // the three views over the mocks - lists, details, the filter
@@ -4932,6 +4961,28 @@ mod glyph_guard_tests {
             m.indexing = Some(job);
         }
         out.push(("search:indexing".into(), snapshot(&mut app, W, H)));
+        // Text mode's replace preview (F2), reviewing, one hit excluded.
+        if let Some(m) = app.search.as_mut() {
+            m.indexing = None;
+            m.mode = SearchMode::Text;
+            m.text.rx = None;
+            m.text.hits = (1..6)
+                .map(|i| crate::search::grep::GrepHit {
+                    path: m.root.join("src/main.rs"),
+                    line: i,
+                    col: 1,
+                    preview: format!("let foo_{i} = foo(\"caf\u{e9}\");"),
+                })
+                .collect();
+            m.open_replace();
+        }
+        for c in "bar".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        press(&mut app, KeyCode::Down, NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        out.push(("search:replace".into(), snapshot(&mut app, W, H)));
         app.search = None;
 
         // Process popup, filtered to nothing: process names are the
@@ -5045,7 +5096,10 @@ mod glyph_guard_tests {
             "search:chips",
             "search:semantic-empty",
             "search:indexing",
+            "search:replace",
+            "editor:picker",
             "process",
+
         ];
         for (name, buf) in &screens {
             let n = buf.content().iter().filter(|c| c.bg == bg).count();

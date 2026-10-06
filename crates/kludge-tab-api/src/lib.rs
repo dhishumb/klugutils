@@ -216,8 +216,27 @@ pub enum SearchMode {
     Ask,
 }
 
+/// One file of a project replace: the 0-based rows whose matches change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceFile {
+    pub path: PathBuf,
+    pub rows: Vec<usize>,
+}
+
+/// A project-wide replace from the search modal's Text mode: every match
+/// of `pattern` (a regex, or a literal when `literal`) on the chosen rows
+/// becomes `replacement` (regex-crate syntax: `$1`, `${name}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceSpec {
+    pub pattern: String,
+    pub literal: bool,
+    pub replacement: String,
+    pub files: Vec<ReplaceFile>,
+}
+
 /// Action a tab can request the app shell to perform between events.
 pub enum TabAction {
+
     /// Tear down the TUI, run a child process synchronously, then restore it.
     SuspendAndRun {
         program: String,
@@ -434,6 +453,14 @@ pub trait Tab {
     /// the `ext` grammar ([`TabAction::OpenScratch`]). Only the Editor
     /// tab implements it; the default ignores the request.
     fn open_scratch(&mut self, _name: &str, _text: &str, _ext: &str) {}
+
+    /// Apply the search modal's project replace (`Enter` in its replace
+    /// preview). Only the Editor tab implements it - open buffers take the
+    /// change as one undo step, unopened files are written - and returns
+    /// the summary (`N files, M replacements`); the default ignores it.
+    fn apply_replace(&mut self, _spec: &ReplaceSpec) -> Option<String> {
+        None
+    }
 
     /// Polled by the app shell after each event. If `Some`, the shell
     /// performs the action and may invoke `after_resume` afterwards.

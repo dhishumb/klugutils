@@ -66,7 +66,11 @@ no-op.
   left of the line numbers; folding keys work either way), and
   `detached_shed_minutes` (5; 0 = never: how long a session may sit
   with no client before `App::tick_attach` calls `Tab::shed_caches`;
-  `EditorConfig::detached_shed()` gives the `Option<Duration>`). New keys
+  `EditorConfig::detached_shed()` gives the `Option<Duration>`), the
+  insert-mode aids `auto_indent` / `auto_pairs` (both `true`) and
+  `format_on_save` (`FormatOnSave`, untagged: `false` (default) / `true`
+  / `["rs", "py"]`; `applies_to(ext)`; test
+  `editing_aids_and_format_on_save`). New keys
   go in `EditorConfig`, its `Default`, `DEFAULT_TOML`'s `[editor]`
   block, and `editor_decoration_defaults` — that test keeps the three
   in agreement.

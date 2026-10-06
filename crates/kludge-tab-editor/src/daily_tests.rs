@@ -1,0 +1,668 @@
+//! Plan tests 7-10 (editor daily-driver pass) at the tab level: project
+//! replace through `apply_replace`, the LSP group against a fake server
+//! (a Python script; skipped without `python3`), the jump list, global
+//! marks across a workspace reload, and the `?` modal listing every new
+//! key.
+use super::*;
+use kludge_lsp::ServerSpec;
+use kludge_storage::StorageResult;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+type Rows = BTreeMap<(String, Vec<u8>), Vec<u8>>;
+
+#[derive(Default)]
+struct MemKv(Mutex<Rows>);
+
+impl KvStore for MemKv {
+    fn get(&self, t: &str, k: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(&(t.to_string(), k.to_vec()))
+            .cloned())
+    }
+    fn put(&self, t: &str, k: &[u8], v: &[u8]) -> StorageResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert((t.to_string(), k.to_vec()), v.to_vec());
+        Ok(())
+    }
+    fn delete(&self, t: &str, k: &[u8]) -> StorageResult<()> {
+        self.0.lock().unwrap().remove(&(t.to_string(), k.to_vec()));
+        Ok(())
+    }
+    fn iter(&self, t: &str, skip: usize, limit: usize) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((tt, _), _)| tt == t)
+            .skip(skip)
+            .take(limit)
+            .map(|((_, k), v)| (k.clone(), v.clone()))
+            .collect())
+    }
+    fn iter_keys(&self, t: &str, skip: usize, limit: usize) -> StorageResult<Vec<Vec<u8>>> {
+        Ok(self
+            .iter(t, skip, limit)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
+    }
+    fn len(&self, t: &str) -> StorageResult<usize> {
+        Ok(self.iter(t, 0, usize::MAX)?.len())
+    }
+    fn clear(&self, t: &str) -> StorageResult<()> {
+        self.0.lock().unwrap().retain(|(tt, _), _| tt != t);
+        Ok(())
+    }
+    fn tables(&self) -> StorageResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn flush(&self) -> StorageResult<()> {
+        Ok(())
+    }
+}
+
+/// A language server offering rename / references / formatting / both
+/// symbol requests, with one diagnostic per line 0 and 1 on open.
+const FAKE: &str = r#"
+import sys, json
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+def send(msg):
+    b = json.dumps(msg).encode()
+    out.write(b'Content-Length: %d\r\n\r\n' % len(b) + b)
+    out.flush()
+def rng(l, a, b):
+    return {'start': {'line': l, 'character': a}, 'end': {'line': l, 'character': b}}
+while True:
+    headers = {}
+    while True:
+        line = inp.readline()
+        if not line:
+            sys.exit(0)
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.split(b':', 1)
+        headers[k.strip().lower()] = v.strip()
+    body = json.loads(inp.read(int(headers[b'content-length'])))
+    m = body.get('method')
+    p = body.get('params') or {}
+    uri = (p.get('textDocument') or {}).get('uri', '')
+    buri = uri.rsplit('/', 1)[0] + '/b.fake'
+    if m == 'initialize':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'capabilities': {
+            'textDocumentSync': 1, 'renameProvider': True, 'referencesProvider': True,
+            'documentFormattingProvider': True, 'documentSymbolProvider': True,
+            'workspaceSymbolProvider': True}}})
+    elif m == 'shutdown':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
+    elif m == 'exit':
+        sys.exit(0)
+    elif m == 'textDocument/didOpen' and uri.endswith('a.fake'):
+        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri, 'diagnostics': [
+            {'range': rng(0, 3, 6), 'message': 'first', 'severity': 1},
+            {'range': rng(1, 0, 3), 'message': 'second', 'severity': 2}]}})
+    elif m == 'textDocument/rename':
+        n = p['newName']
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'changes': {
+            uri: [{'range': rng(0, 3, 6), 'newText': n}, {'range': rng(1, 0, 3), 'newText': n}],
+            buri: [{'range': rng(0, 0, 3), 'newText': n}]}}})
+    elif m == 'textDocument/references':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': [
+            {'uri': uri, 'range': rng(0, 3, 6)}, {'uri': buri, 'range': rng(0, 0, 3)}]})
+    elif m == 'textDocument/formatting':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': [{'range': rng(0, 0, 0), 'newText': '// fmt\n'}]})
+    elif m == 'textDocument/documentSymbol':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': [{'name': 'foo', 'kind': 12,
+            'range': rng(0, 0, 11), 'selectionRange': rng(0, 3, 6),
+            'children': [{'name': 'inner', 'kind': 13, 'range': rng(0, 9, 10), 'selectionRange': rng(0, 9, 10)}]}]})
+    elif m == 'workspace/symbol':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': [{'name': 'foo', 'kind': 12,
+            'location': {'uri': 'file:///tmp/b.fake', 'range': rng(0, 0, 3)}}]})
+    elif 'id' in body:
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
+"#;
+
+/// A server that only syncs text: every optional request is missing.
+const BARE: &str = r#"
+import sys, json
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+def send(msg):
+    b = json.dumps(msg).encode()
+    out.write(b'Content-Length: %d\r\n\r\n' % len(b) + b)
+    out.flush()
+while True:
+    headers = {}
+    while True:
+        line = inp.readline()
+        if not line:
+            sys.exit(0)
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.split(b':', 1)
+        headers[k.strip().lower()] = v.strip()
+    body = json.loads(inp.read(int(headers[b'content-length'])))
+    m = body.get('method')
+    if m == 'initialize':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'capabilities': {'textDocumentSync': 1}}})
+    elif m == 'exit':
+        sys.exit(0)
+    elif 'id' in body:
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
+"#;
+
+fn have_python() -> bool {
+    std::process::Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+struct Fx {
+    tab: EditorTab,
+    dir: PathBuf,
+    kv: Arc<MemKv>,
+    _rt: tokio::runtime::Runtime,
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kludge-ed-daily-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::canonicalize(dir).unwrap()
+}
+
+fn fixture(name: &str, server: Option<&'static str>) -> Fx {
+    let dir = scratch_dir(name);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut lsp = LspManager::new(rt.handle().clone());
+    if let Some(script) = server {
+        lsp.set_spec_override(Some(ServerSpec {
+            language_id: "fake",
+            program: "python3",
+            args: Box::leak(Box::new(["-c", script])),
+            root_markers: &[],
+        }));
+    }
+    let kv = Arc::new(MemKv::default());
+    let tab = EditorTab::new(
+        Arc::new(lsp),
+        Arc::new(Config::default()),
+        kv.clone(),
+        None,
+        SessionCtx::new(dir.clone(), "sh".into()),
+        kludge_buffer::new_shared_docs(),
+    );
+    Fx {
+        tab,
+        dir,
+        kv,
+        _rt: rt,
+    }
+}
+
+fn key(tab: &mut EditorTab, code: KeyCode) {
+    let m = match code {
+        KeyCode::Char(c) if c.is_uppercase() => KeyModifiers::SHIFT,
+        _ => KeyModifiers::NONE,
+    };
+    tab.handle_event(&Event::Key(KeyEvent::new(code, m)));
+}
+
+fn keys(tab: &mut EditorTab, s: &str) {
+    for c in s.chars() {
+        key(tab, KeyCode::Char(c));
+    }
+}
+
+/// Poll until `done` (or ten seconds).
+fn settle(tab: &mut EditorTab, done: impl Fn(&EditorTab) -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        tab.poll();
+        if done(tab) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn active_text(tab: &EditorTab) -> String {
+    tab.active_buffer().map(Buffer::text).unwrap_or_default()
+}
+
+fn buf_status(tab: &EditorTab) -> String {
+    tab.active_buffer()
+        .and_then(|b| b.status.as_ref().map(|s| s.0.clone()))
+        .unwrap_or_default()
+}
+
+// ---- 7. project replace ---------------------------------------------------
+
+#[test]
+fn project_replace_hits_an_open_dirty_buffer_and_an_unopened_file() {
+    let mut f = fixture("replace", None);
+    let a = f.dir.join("a.txt");
+    let b = f.dir.join("b.txt");
+    fs::write(&a, "foo one\nfoo two\nfoo three").unwrap();
+    fs::write(&b, "x foo\nfoo y").unwrap();
+    f.tab.open_path(&a);
+    // Dirty it first: the replace must land on the unsaved text.
+    keys(&mut f.tab, "GA!");
+    key(&mut f.tab, KeyCode::Esc);
+    assert!(f.tab.active_buffer().unwrap().dirty);
+    let spec = kludge_tab_api::ReplaceSpec {
+        pattern: "foo".into(),
+        literal: false,
+        replacement: "bar".into(),
+        files: vec![
+            // Row 1 excluded in the preview: only rows 0 and 2.
+            kludge_tab_api::ReplaceFile {
+                path: a.clone(),
+                rows: vec![0, 2],
+            },
+            kludge_tab_api::ReplaceFile {
+                path: b.clone(),
+                rows: vec![0, 1],
+            },
+        ],
+    };
+    let msg = f.tab.apply_replace(&spec).unwrap();
+    assert_eq!(msg, "2 files, 4 replacements");
+    assert_eq!(active_text(&f.tab), "bar one\nfoo two\nbar three!");
+    assert_eq!(
+        fs::read_to_string(&b).unwrap(),
+        "x bar\nbar y",
+        "the unopened file is written"
+    );
+    assert_eq!(
+        fs::read_to_string(&a).unwrap(),
+        "foo one\nfoo two\nfoo three",
+        "the open buffer is not saved behind the user's back"
+    );
+    keys(&mut f.tab, "u");
+    assert_eq!(
+        active_text(&f.tab),
+        "foo one\nfoo two\nfoo three!",
+        "one undo per buffer"
+    );
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+// ---- 8. LSP -------------------------------------------------------------------
+
+fn lsp_fixture(name: &str) -> Option<(Fx, PathBuf, PathBuf)> {
+    if !have_python() {
+        eprintln!("skipped: no python3");
+        return None;
+    }
+    let f = fixture(name, Some(FAKE));
+    let a = f.dir.join("a.fake");
+    let b = f.dir.join("b.fake");
+    fs::write(&a, "fn foo() {}\nfoo();").unwrap();
+    fs::write(&b, "foo();\n").unwrap();
+    Some((f, a, b))
+}
+
+#[test]
+fn rename_applies_across_files_including_an_unopened_one() {
+    let Some((mut f, a, b)) = lsp_fixture("rename") else {
+        return;
+    };
+    f.tab.open_path(&a);
+    f.tab.active_buffer_mut().unwrap().editor.cursor = edtui::Index2::new(0, 3);
+    keys(&mut f.tab, " rn");
+    assert_eq!(
+        f.tab.rename_prompt.as_deref(),
+        Some("foo"),
+        "prefilled with the symbol"
+    );
+    for _ in 0..3 {
+        key(&mut f.tab, KeyCode::Backspace);
+    }
+    keys(&mut f.tab, "bar");
+    key(&mut f.tab, KeyCode::Enter);
+    assert!(
+        settle(&mut f.tab, |t| active_text(t) == "fn bar() {}\nbar();"),
+        "open buffer renamed: {:?} / {:?}",
+        active_text(&f.tab),
+        f.tab.status.as_ref().map(|s| s.0.clone())
+    );
+    assert_eq!(
+        fs::read_to_string(&b).unwrap(),
+        "bar();\n",
+        "unopened file written"
+    );
+    assert!(
+        f.tab
+            .status
+            .as_ref()
+            .is_some_and(|s| s.0.contains("3 edit(s) in 2 file(s)"))
+    );
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn references_pick_and_jump_records_the_jump() {
+    let Some((mut f, a, b)) = lsp_fixture("refs") else {
+        return;
+    };
+    f.tab.open_path(&a);
+    f.tab.active_buffer_mut().unwrap().editor.cursor = edtui::Index2::new(0, 3);
+    keys(&mut f.tab, "gr");
+    assert!(
+        settle(&mut f.tab, |t| t.picker.is_some()),
+        "{:?}",
+        buf_status(&f.tab)
+    );
+    let p = f.tab.picker.as_ref().unwrap();
+    assert_eq!(p.items.len(), 2);
+    assert_eq!(p.items[1].label, "foo();");
+    key(&mut f.tab, KeyCode::Down);
+    key(&mut f.tab, KeyCode::Enter);
+    assert!(f.tab.picker.is_none());
+    assert_eq!(f.tab.active_buffer().unwrap().path, b);
+    assert_eq!(f.tab.jump_entries(), vec![(a.clone(), 0, 3)]);
+    keys(&mut f.tab, " [");
+    assert_eq!(
+        f.tab.active_buffer().unwrap().path,
+        a,
+        "<leader> [ goes back"
+    );
+    keys(&mut f.tab, " ]");
+    assert_eq!(
+        f.tab.active_buffer().unwrap().path,
+        b,
+        "<leader> ] forward again"
+    );
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn formatting_symbols_and_format_on_save_filter() {
+    let Some((mut f, a, _b)) = lsp_fixture("fmt") else {
+        return;
+    };
+    f.tab.open_path(&a);
+    keys(&mut f.tab, " rf");
+    assert!(
+        settle(&mut f.tab, |t| active_text(t).starts_with("// fmt\n")),
+        "{}",
+        buf_status(&f.tab)
+    );
+    keys(&mut f.tab, "u");
+    assert_eq!(
+        active_text(&f.tab),
+        "fn foo() {}\nfoo();",
+        "formatting undoes in one step"
+    );
+
+    keys(&mut f.tab, " rs");
+    assert!(settle(&mut f.tab, |t| t.picker.is_some()));
+    let labels: Vec<String> = f
+        .tab
+        .picker
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.label.clone())
+        .collect();
+    assert_eq!(labels, vec!["foo", "  inner"]);
+    key(&mut f.tab, KeyCode::Esc);
+
+    f.tab.active_buffer_mut().unwrap().editor.cursor = edtui::Index2::new(0, 3);
+    keys(&mut f.tab, " rS");
+    assert!(settle(&mut f.tab, |t| t.picker.is_some()));
+    assert!(
+        f.tab.picker.as_ref().unwrap().items[0]
+            .detail
+            .contains("b.fake:1")
+    );
+    key(&mut f.tab, KeyCode::Esc);
+
+    // format_on_save = ["rs"]: a .fake file is left alone on :w.
+    f.tab.format_on_save = kludge_config::FormatOnSave::Exts(vec!["rs".into()]);
+    for b in f.tab.buffers.iter_mut() {
+        prep(b, &f.tab.registers, true, true, &f.tab.format_on_save);
+    }
+    keys(&mut f.tab, ":w");
+    key(&mut f.tab, KeyCode::Enter);
+    idle(&mut f.tab, Duration::from_millis(300));
+    assert_eq!(fs::read_to_string(&a).unwrap(), "fn foo() {}\nfoo();");
+    // ["fake"]: formatted and written again.
+    f.tab.format_on_save = kludge_config::FormatOnSave::Exts(vec!["fake".into()]);
+    for b in f.tab.buffers.iter_mut() {
+        prep(b, &f.tab.registers, true, true, &f.tab.format_on_save);
+    }
+    keys(&mut f.tab, ":w");
+    key(&mut f.tab, KeyCode::Enter);
+    let path = a.clone();
+    assert!(settle(&mut f.tab, move |_| fs::read_to_string(&path)
+        .is_ok_and(|t| t.starts_with("// fmt"))));
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+/// Keep polling for `d` (an answer that must *not* arrive).
+fn idle(tab: &mut EditorTab, d: Duration) {
+    let t0 = Instant::now();
+    while t0.elapsed() < d {
+        tab.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn diagnostics_list_and_bracket_d_wraps() {
+    let Some((mut f, a, _b)) = lsp_fixture("diag") else {
+        return;
+    };
+    f.tab.open_path(&a);
+    // Diagnostics drain in `refresh_lsp` (the render path); do it here.
+    for _ in 0..500 {
+        if let Some(b) = f.tab.active_buffer_mut() {
+            b.refresh_lsp();
+            if b.lsp.as_ref().is_some_and(|d| d.diagnostics().len() == 2) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        f.tab
+            .active_buffer()
+            .and_then(|b| b.lsp.as_ref())
+            .map(|d| d.diagnostics().len()),
+        Some(2)
+    );
+    keys(&mut f.tab, "]d");
+    assert_eq!(f.tab.cursor(), Some((0, 3)));
+    keys(&mut f.tab, "]d");
+    assert_eq!(f.tab.cursor(), Some((1, 0)));
+    keys(&mut f.tab, "]d");
+    assert_eq!(f.tab.cursor(), Some((0, 3)), "]d wraps");
+    keys(&mut f.tab, "[d");
+    assert_eq!(f.tab.cursor(), Some((1, 0)), "[d wraps back");
+    keys(&mut f.tab, " rd");
+    let p = f.tab.picker.as_ref().expect("diagnostics picker");
+    assert_eq!(p.items.len(), 2);
+    assert!(p.items[0].label.starts_with("E first"));
+    key(&mut f.tab, KeyCode::Down);
+    key(&mut f.tab, KeyCode::Up);
+    key(&mut f.tab, KeyCode::Enter);
+    assert_eq!(f.tab.cursor(), Some((0, 3)));
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn a_server_without_the_capability_says_so() {
+    if !have_python() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let mut f = fixture("bare", Some(BARE));
+    let a = f.dir.join("a.fake");
+    fs::write(&a, "fn foo() {}").unwrap();
+    f.tab.open_path(&a);
+    f.tab.active_buffer_mut().unwrap().editor.cursor = edtui::Index2::new(0, 3);
+    keys(&mut f.tab, " rn");
+    key(&mut f.tab, KeyCode::Enter);
+    assert!(
+        settle(&mut f.tab, |t| buf_status(t)
+            == "LSP: this server has no rename"),
+        "{}",
+        buf_status(&f.tab)
+    );
+    keys(&mut f.tab, " rf");
+    assert!(settle(&mut f.tab, |t| buf_status(t)
+        == "LSP: this server has no formatting"));
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+// ---- 9. jump list, global marks ---------------------------------------------
+
+#[test]
+fn jump_list_walks_and_global_marks_survive_a_workspace_reload() {
+    let mut f = fixture("marks", None);
+    let a = f.dir.join("a.txt");
+    let b = f.dir.join("b.txt");
+    let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+    fs::write(&a, &text).unwrap();
+    fs::write(&b, "  other\n").unwrap();
+    f.tab.open_path(&a);
+    keys(&mut f.tab, "5G");
+    keys(&mut f.tab, "G");
+    assert_eq!(
+        f.tab.jump_entries().iter().map(|l| l.1).collect::<Vec<_>>(),
+        vec![0, 4]
+    );
+    keys(&mut f.tab, " [");
+    assert_eq!(f.tab.cursor().map(|c| c.0), Some(4));
+    keys(&mut f.tab, " [");
+    assert_eq!(f.tab.cursor().map(|c| c.0), Some(0));
+    keys(&mut f.tab, " ]");
+    assert_eq!(f.tab.cursor().map(|c| c.0), Some(4));
+
+    keys(&mut f.tab, "llmA");
+    f.tab.open_path(&b);
+    keys(&mut f.tab, "'A");
+    assert_eq!(f.tab.active_buffer().unwrap().path, a);
+    assert_eq!(
+        f.tab.cursor(),
+        Some((4, 0)),
+        "'A: the line, first non-blank"
+    );
+    f.tab.open_path(&b);
+    keys(&mut f.tab, "`A");
+    assert_eq!(f.tab.cursor(), Some((4, 2)), "`A: exact");
+
+    keys(&mut f.tab, ":wsave w1");
+    key(&mut f.tab, KeyCode::Enter);
+    f.tab.global_marks.clear();
+    keys(&mut f.tab, ":wload w1");
+    key(&mut f.tab, KeyCode::Enter);
+    assert_eq!(
+        f.tab.global_marks.get(&'A'),
+        Some(&(a.clone(), 4, 2)),
+        "global mark persisted"
+    );
+    assert!(f.kv.len(WORKSPACES_TREE).unwrap() >= 1);
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn registers_are_shared_across_buffers() {
+    let mut f = fixture("regs", None);
+    let a = f.dir.join("a.txt");
+    let b = f.dir.join("b.txt");
+    fs::write(&a, "alpha\n").unwrap();
+    fs::write(&b, "beta\n").unwrap();
+    f.tab.open_path(&a);
+    keys(&mut f.tab, "\"qyy");
+    f.tab.open_path(&b);
+    keys(&mut f.tab, "\"qp");
+    assert_eq!(active_text(&f.tab), "beta\nalpha\n");
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+// ---- 10. the `?` modal lists every new key ------------------------------------
+
+#[test]
+fn help_lists_every_new_key() {
+    let f = fixture("help", None);
+    let mut all = String::new();
+    for s in f.tab.help_sections() {
+        for (k, d) in s.bindings {
+            all.push_str(k);
+            all.push(' ');
+            all.push_str(d);
+            all.push('\n');
+        }
+    }
+    for rows in [
+        EDITOR_NORMAL_HERE,
+        EDITOR_INSERT_HERE,
+        EDITOR_VISUAL_HERE,
+        EDITOR_BLOCK_HERE,
+    ] {
+        for (k, _, d) in rows {
+            all.push_str(&format!("{k} {d}\n"));
+        }
+    }
+    for want in [
+        "gcc",
+        "gc{motion}",
+        "ys{motion}{char}",
+        "yss{char}",
+        "cs{old}{new}",
+        "ds{char}",
+        "S{char}",
+        "ip / ap",
+        "it / at",
+        "ia / aa",
+        ":s/pat/rep/",
+        "\"{a-z}",
+        "\"{A-Z}",
+        "\"0",
+        "\"_",
+        ":reg",
+        "q{a-z}",
+        "@{a-z} / @@",
+        "m{a-z}",
+        "m{A-Z}",
+        "'' / ``",
+        "]d / [d",
+        "gr",
+        "<leader> r n",
+        "<leader> r r",
+        "<leader> r f",
+        "<leader> r s",
+        "<leader> r S",
+        "<leader> r d",
+        "<leader> [",
+        "<leader> v",
+        "auto_pairs",
+        "auto_indent",
+    ] {
+        assert!(all.contains(want), "`{want}` missing from the ? modal");
+    }
+    let leader: Vec<&str> = LEADER_TREE.iter().map(|(c, _)| *c).collect();
+    for want in ["r n", "r r", "r f", "r s", "r S", "r d", "v", "[", "]"] {
+        assert!(leader.contains(&want), "`{want}` missing from LEADER_TREE");
+    }
+    let sheet = leader_sheet(' ', false, &["r"]);
+    assert_eq!(
+        sheet.entries.len(),
+        6,
+        "the which-key sheet lists the lsp group"
+    );
+}

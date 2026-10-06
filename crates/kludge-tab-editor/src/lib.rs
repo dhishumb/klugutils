@@ -33,8 +33,17 @@ use ratatui::{
 use serde::{Deserialize, Serialize};
 
 use kludge_buffer::{
-    Buffer, EditOutcome, IndentWidth, RenderOpts, StatusKind, WhitespaceMode, shared::SharedDocs,
+    Buffer, EditOutcome, IndentWidth, LspAnswer, RenderOpts, StatusKind, WhitespaceMode, edits,
+    jumps::JumpList, marks::MarkRequest, registers::Registers, shared::SharedDocs,
 };
+
+mod daily;
+mod lsp_ui;
+use daily::{EDITOR_BLOCK_HERE, EDITOR_LSP_PICKER_HERE, EDITOR_RENAME_HERE, prep, same_line};
+use lsp_ui::{PickItem, PickOutcome, Picker};
+
+/// A cross-file location: path, 0-based row and char column.
+type JumpLoc = (PathBuf, usize, usize);
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_dap::{
@@ -239,6 +248,24 @@ pub struct EditorTab {
     /// reads that blob to know which files to open, so letting it go
     /// stale means it opens the wrong set.
     workspace_dirty: bool,
+    /// `[editor] auto_indent` / `auto_pairs` / `format_on_save`, handed
+    /// to every buffer this tab opens.
+    auto_indent: bool,
+    auto_pairs: bool,
+    format_on_save: kludge_config::FormatOnSave,
+    /// One register store for every buffer this tab opens, so `"ayy` in
+    /// one file and `"ap` in another work together.
+    registers: Registers,
+    /// Cross-file jump list: `<leader> [` back, `<leader> ]` forward.
+    jumps: JumpList<JumpLoc>,
+    /// `m{A-Z}` marks (file + position), saved in the workspace blob.
+    global_marks: BTreeMap<char, JumpLoc>,
+    /// The references / symbols / diagnostics picker, when open.
+    picker: Option<Picker>,
+    /// `<leader> r n`: the new name being typed, prefilled.
+    rename_prompt: Option<String>,
+    /// Two-stage chord state: true after `<leader> r` (LSP).
+    leader_r_pending: bool,
 }
 
 /// What one `:set` argument did to the decoration options.
@@ -599,6 +626,15 @@ impl EditorTab {
             ctx,
             docs,
             workspace_dirty: false,
+            auto_indent: config.editor.auto_indent,
+            auto_pairs: config.editor.auto_pairs,
+            format_on_save: config.editor.format_on_save.clone(),
+            registers: Registers::new(),
+            jumps: JumpList::new(100),
+            global_marks: BTreeMap::new(),
+            picker: None,
+            rename_prompt: None,
+            leader_r_pending: false,
         };
         tab.refresh_breakpoint_markers();
         tab
@@ -619,6 +655,7 @@ impl EditorTab {
             Ok(mut buf) => {
                 // Folding is an Editor feature; host editors leave it off.
                 buf.set_folding(true);
+                self.prep_buffer(&mut buf);
                 self.buffers.push(buf);
                 self.workspace_dirty = true;
                 Some(self.buffers.len() - 1)
@@ -632,6 +669,12 @@ impl EditorTab {
 
     fn set_status(&mut self, msg: String, kind: StatusKind) {
         self.status = Some((msg, kind));
+    }
+
+    /// What every buffer this tab opens gets: the shared registers and the
+    /// `[editor]` editing aids.
+    fn prep_buffer(&self, buf: &mut Buffer) {
+        prep(buf, &self.registers, self.auto_indent, self.auto_pairs, &self.format_on_save);
     }
 
     /// Apply one `:set <arg>` against the decoration options. Returns
@@ -666,6 +709,7 @@ impl EditorTab {
         };
         let mut buf = Buffer::scratch(label);
         buf.set_folding(true);
+        self.prep_buffer(&mut buf);
         self.buffers.push(buf);
         self.workspace_dirty = true;
         let buf_idx = self.buffers.len() - 1;
@@ -697,6 +741,7 @@ impl EditorTab {
         let ext = (!ext.is_empty()).then(|| ext.to_string());
         let mut buf = Buffer::scratch_with_text(label, text, ext);
         buf.set_folding(true);
+        self.prep_buffer(&mut buf);
         self.buffers.push(buf);
         self.workspace_dirty = true;
         let buf_idx = self.buffers.len() - 1;
@@ -784,6 +829,9 @@ impl EditorTab {
         }
         let jumped = !jumps.is_empty();
         for j in jumps {
+            if let Some(here) = self.here_loc() {
+                self.jumps.push(here, same_line);
+            }
             self.open_or_focus(j.path);
             if let Some(buf) = self.active_buffer_mut() {
                 buf.jump_to(j.line as usize, j.col as usize);
@@ -1472,6 +1520,11 @@ impl EditorTab {
                 .current_project_root
                 .as_ref()
                 .map(|p| p.display().to_string()),
+            marks: self
+                .global_marks
+                .iter()
+                .map(|(c, (p, r, col))| (c.to_string(), (p.display().to_string(), *r, *col)))
+                .collect(),
         };
         match serde_json::to_vec(&data) {
             Ok(bytes) => match kv.put(WORKSPACES_TREE, name.as_bytes(), &bytes) {
@@ -1636,6 +1689,11 @@ impl EditorTab {
         } else {
             self.explorer = None;
         }
+        self.global_marks = data
+            .marks
+            .iter()
+            .filter_map(|(c, (p, r, col))| Some((c.chars().next()?, (PathBuf::from(p), *r, *col))))
+            .collect();
         self.current_workspace = Some(name.to_string());
         // Restore the auto-workspace's project root so future
         // `open_path` calls within this project don't trigger a
@@ -1853,6 +1911,7 @@ impl Tab for EditorTab {
 
     fn poll(&mut self) -> bool {
         let jumped = self.consume_pending_jumps();
+        let lsp = self.poll_lsp_answers();
         self.drain_dap_events();
         let synced = self.sync_shared_docs();
         // LSP folding ranges: drained (and the debounced request fired)
@@ -1869,7 +1928,7 @@ impl Tab for EditorTab {
         // that need repainting, so keep drawing while it's active. An
         // idle editor (static file, no debugger) returns false → the
         // shell skips its render, which is the whole point.
-        jumped || synced || folds || self.dap_session.is_some()
+        jumped || lsp || synced || folds || self.dap_session.is_some()
     }
 
     /// Detached long enough: every buffer drops its render caches
@@ -1888,6 +1947,12 @@ impl Tab for EditorTab {
         self.fold_gutter = config.editor.fold_gutter;
         self.render_opts = render_opts_from_config(config);
         self.configured = render_opts_from_config(config);
+        self.auto_indent = config.editor.auto_indent;
+        self.auto_pairs = config.editor.auto_pairs;
+        self.format_on_save = config.editor.format_on_save.clone();
+        for b in self.buffers.iter_mut() {
+            prep(b, &self.registers, self.auto_indent, self.auto_pairs, &self.format_on_save);
+        }
         self.set_status(
             "config reloaded: [editor] decorations applied".into(),
             StatusKind::Info,
@@ -1989,6 +2054,9 @@ impl Tab for EditorTab {
         if self.dap_exception_picker.is_some() {
             self.render_exception_picker(frame, area);
         }
+        if let Some(p) = self.picker.as_ref() {
+            p.render(frame, area);
+        }
     }
 
     fn captures_input(&self) -> bool {
@@ -1998,6 +2066,7 @@ impl Tab for EditorTab {
         // normally so the user can leave a stuck-empty tab.
         self.layout.is_some()
             || self.command.is_some()
+            || self.picker.is_some()
             || self.explorer_focused
             || self.dap_picker.is_some()
             || self.dap_exception_picker.is_some()
@@ -2010,6 +2079,57 @@ impl Tab for EditorTab {
         }
         let Event::Key(key) = event else { return };
         if !key.is_press() {
+            return;
+        }
+
+        // The references / symbols / diagnostics picker owns every key.
+        if let Some(p) = self.picker.as_mut() {
+            match p.handle_key(key) {
+                PickOutcome::Consumed => {}
+                PickOutcome::Close => self.picker = None,
+                PickOutcome::Jump(it) => {
+                    self.picker = None;
+                    if let Some(here) = self.here_loc() {
+                        self.jumps.push(here, same_line);
+                    }
+                    self.goto_loc(&(it.path, it.line, it.col));
+                }
+            }
+            return;
+        }
+        // `<leader> r n`: typing the new name.
+        if let Some(name) = self.rename_prompt.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.rename_prompt = None;
+                    self.set_status("rename cancelled".into(), StatusKind::Info);
+                }
+                KeyCode::Enter => {
+                    let name = self.rename_prompt.take().unwrap_or_default();
+                    if name.trim().is_empty() {
+                        self.set_status("rename: empty name".into(), StatusKind::Error);
+                    } else if let Some(buf) = self.active_buffer_mut() {
+                        buf.request_rename(name.trim());
+                    }
+                }
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    name.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+        // Two-stage LSP chord — `<leader> r` set this.
+        if self.leader_r_pending {
+            self.leader_r_pending = false;
+            self.handle_leader_r_key(key.code);
             return;
         }
 
@@ -2271,7 +2391,17 @@ impl Tab for EditorTab {
 
         // Forward to the active buffer.
         let Some(buf) = self.active_buffer_mut() else { return };
-        match buf.handle_event(event) {
+        let outcome = buf.handle_event(event);
+        let path = buf.path.clone();
+        let origins = buf.take_jumps();
+        let marks = buf.take_mark_requests();
+        for from in origins {
+            self.jumps.push((path.clone(), from.row, from.col), same_line);
+        }
+        for m in marks {
+            self.global_mark(&path, m);
+        }
+        match outcome {
             EditOutcome::Continue => {}
             EditOutcome::Quit { force } => self.close_active_buffer(force),
             EditOutcome::QuitAndRun(action) => {
@@ -2385,6 +2515,10 @@ impl Tab for EditorTab {
         self.buffers.len()
     }
 
+
+    fn apply_replace(&mut self, spec: &kludge_tab_api::ReplaceSpec) -> Option<String> {
+        Some(self.apply_project_replace(spec))
+    }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         if let Some(action) = self.pending_action.take() {
@@ -2624,6 +2758,18 @@ impl Tab for EditorTab {
                         "Inside / around: `w` `W` `\"` `'` `` ` `` `(` `b` `{` `B` `[` `<` - `diw` `ci\"` `da(`, and in visual mode",
                     ),
                     (
+                        "ip / ap",
+                        "Paragraph (around: with the blank lines after it) - `dip` `vap` `gcip`",
+                    ),
+                    (
+                        "it / at",
+                        "Inside / around an HTML / XML element, innermost first - `cit` `dat` `2it`",
+                    ),
+                    (
+                        "ia / aa",
+                        "A function argument (around: with its comma) - `daa` `cia`",
+                    ),
+                    (
                         "> / < {motion}",
                         "Indent / outdent lines: `>>` `<<` `3>>`, visual `>` `<`",
                     ),
@@ -2657,7 +2803,87 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
+                title: "Vim - comment, surround, substitute",
+                bindings: vec![
+                    ("gcc", "Toggle the line's comment (`3gcc` three lines)"),
+                    (
+                        "gc{motion}",
+                        "Toggle comments over a motion / object: `gc3j` `gcip` `gcG`; visual `gc`",
+                    ),
+                    (
+                        "ys{motion}{char}",
+                        "Surround: `ysiw)` -> (word), `ysiw(` -> ( word ), `ysiwt` then a tag (`em>`)",
+                    ),
+                    ("yss{char}", "Surround the whole line"),
+                    ("cs{old}{new}", "Change the surrounding pair: `cs\"'`, `cs)]`, `cst<p>`"),
+                    ("ds{char}", "Delete the surrounding pair: `ds(` `ds\"` `dst`"),
+                    ("S{char} (visual)", "Surround the selection"),
+                    (
+                        ":s/pat/rep/[gci]",
+                        "Substitute on the line; `:%s` all, `:'<,'>s` the selection, `:N,Ms` lines. Rust regex; `&` and `\\1` in rep",
+                    ),
+                    (
+                        "c flag",
+                        "Ask per match: y yes, n no, a all the rest, q quit, l this one and quit",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Vim - registers, macros, marks, jumps",
+                bindings: vec![
+                    (
+                        "\"{a-z}",
+                        "Use a named register for the next yank / delete / put (`\"ayy` `\"ap`)",
+                    ),
+                    ("\"{A-Z}", "Append to the register (`\"Ayy`)"),
+                    ("\"0", "The last yank (a delete doesn't touch it)"),
+                    ("\"_", "The blackhole: delete without touching the clipboard"),
+                    ("\"+ / \"*", "The system clipboard (also the default register)"),
+                    (":reg", "List the registers"),
+                    ("q{a-z} ... q", "Record a macro (the modeline says `recording @a`)"),
+                    ("@{a-z} / @@", "Replay it (`3@a`), or the last one again"),
+                    ("m{a-z}", "Set a buffer mark"),
+                    ("m{A-Z}", "Set a global mark (file + position, kept in the workspace)"),
+                    ("'{x} / `{x}", "Jump to the mark's line / exact position"),
+                    ("'' / ``", "Back to where the last jump started"),
+                    (
+                        "<leader> [ / <leader> ]",
+                        "Back / forward through the jump list (G gg / n * % ]d :N go-to-def references)",
+                    ),
+                    (
+                        "<leader> v",
+                        "Visual block: I / A insert on every row, d c y the rectangle, $ to the ends",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Editor - LSP",
+                bindings: vec![
+                    ("<leader> r n", "Rename the symbol (prompt prefilled; every file)"),
+                    ("<leader> r r / gr", "References in a picker (type to filter, Enter jumps)"),
+                    ("<leader> r f", "Format the buffer (`[editor] format_on_save` after :w)"),
+                    ("<leader> r s", "Document symbols (outline) picker"),
+                    ("<leader> r S", "Workspace symbols for the word under the cursor"),
+                    ("<leader> r d", "Diagnostics of every open buffer; Enter jumps"),
+                    ("]d / [d", "Next / previous diagnostic in the buffer, wrapping"),
+                ],
+            },
+            HelpSection {
+                title: "Editor - insert-mode aids",
+                bindings: vec![
+                    (
+                        "( [ { \" ' `",
+                        "Auto-pairs (`[editor] auto_pairs`): typing the closer steps over it, Backspace removes an empty pair; ' stays alone after a letter and in Rust; Markdown pairs backticks only",
+                    ),
+                    (
+                        "Enter / o / O",
+                        "Auto-indent (`[editor] auto_indent`): copy the indent, one more after { ( [ (`:` in Python / YAML), {|} splits in three",
+                    ),
+                ],
+            },
+            HelpSection {
                 title: "Editor - workspace search",
+
                 bindings: vec![
                     ("<leader> f", "Workspace search modal - Files mode (fuzzy path)"),
                     ("<leader> /", "Workspace search modal - Text mode (grep)"),
@@ -2750,6 +2976,9 @@ impl Tab for EditorTab {
         {
             return Some(z_sheet());
         }
+        if self.leader_r_pending {
+            return Some(leader_sheet(self.leader_char, false, &["r"]));
+        }
         let path = leader_level(
             self.leader_pending,
             self.leader_w_pending,
@@ -2769,6 +2998,7 @@ impl Tab for EditorTab {
             self.leader_w_pending = false;
             self.leader_d_pending = false;
             self.leader_t_pending = false;
+            self.leader_r_pending = false;
             return owned;
         }
         let buf = self.active_buf_idx().and_then(|i| self.buffers.get(i));
@@ -2816,6 +3046,15 @@ impl EditorTab {
         if self.dap_picker.is_some() || self.dap_exception_picker.is_some() {
             return ("Here: debug picker", EDITOR_PICKER_HERE);
         }
+        if self.picker.is_some() {
+            return ("Here: location picker", EDITOR_LSP_PICKER_HERE);
+        }
+        if self.rename_prompt.is_some() {
+            return ("Here: rename prompt", EDITOR_RENAME_HERE);
+        }
+        if self.active_buffer().is_some_and(Buffer::in_block_mode) {
+            return ("Here: visual block", EDITOR_BLOCK_HERE);
+        }
         if self.explorer_focused {
             return ("Here: explorer sidebar", EDITOR_EXPLORER_HERE);
         }
@@ -2859,6 +3098,45 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete / yank the line, put after the cursor (the system clipboard)",
     ),
     ("za zM zR", "fold", "Toggle the fold / close all / open all"),
+    (
+        "gcc / gc{motion}",
+        "comment",
+        "Toggle line comments (gc3j, gcip; count: 3gcc)",
+    ),
+    (
+        "ys cs ds",
+        "surround",
+        "Surround: ysiw) add, cs\"' change, ds( delete, cst<p> tags",
+    ),
+    (
+        "\"a / \"A / \"0 / \"_",
+        "registers",
+        "Named register, append, last yank, blackhole (\"ayy, \"ap); :reg lists them",
+    ),
+    (
+        "q{a-z} / @{a-z}",
+        "macros",
+        "Record a macro (q stops), replay it (3@a, @@ again)",
+    ),
+    (
+        "m{a-z} / 'x / `x",
+        "marks",
+        "Set a mark (m{A-Z}: global), jump to its line / exact spot; '' back",
+    ),
+    ("]d / [d", "diagnostic", "Next / previous diagnostic, wrapping"),
+    ("gr", "references", "LSP references in a picker"),
+    (
+        "<leader> r",
+        "lsp",
+        "n rename, r references, f format, s / S symbols, d diagnostics",
+    ),
+    (
+        "<leader> [ / ]",
+        "jump list",
+        "Back / forward through the jump list (vim's Ctrl-O / Ctrl-I)",
+    ),
+    ("<leader> v", "block", "Visual block mode (vim's Ctrl-V)"),
+    (":s/a/b/g", "substitute", ":s :%s :'<,'>s :N,Ms; flags g c i"),
     ("<leader> d", "definition", "Go to definition (LSP)"),
     (
         "<leader> a",
@@ -2906,6 +3184,16 @@ const EDITOR_INSERT_HERE: &[kludge_tab_api::HereKey] = &[
         "complete",
         "Accept the completion item when the popup is up",
     ),
+    (
+        "( [ { \" ' `",
+        "pairs",
+        "Auto-pairs: the closer goes in too; type it to step over, Backspace removes both",
+    ),
+    (
+        "Enter",
+        "indent",
+        "Auto-indent: copy the indent, one more after { ( [; between {} three lines",
+    ),
     ("PgUp / PgDn", "page", "Page up / down"),
     (
         "F4",
@@ -2925,6 +3213,9 @@ const EDITOR_VISUAL_HERE: &[kludge_tab_api::HereKey] = &[
     ("d / x", "delete", "Delete the selection"),
     ("c", "change", "Delete the selection and insert"),
     ("> / <", "indent", "Indent / outdent the selected lines"),
+    ("gc", "comment", "Toggle comments on the selected lines"),
+    ("S{char}", "surround", "Surround the selection: S\" S) St<div>"),
+    (":", "command", "An ex command over the selection (:'<,'>s/a/b/)"),
     (
         "i... / a...",
         "object",
@@ -3046,7 +3337,17 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("D w", "focus watches"),
     ("D x", "exception filters"),
     ("D z", "zoom focused pane"),
+    ("r n", "rename symbol"),
+    ("r r", "references"),
+    ("r f", "format buffer"),
+    ("r s", "document symbols"),
+    ("r S", "workspace symbols"),
+    ("r d", "diagnostics list"),
+    ("v", "visual block"),
+    ("[", "jump back"),
+    ("]", "jump forward"),
 ];
+
 
 /// The leader chords that mean something while the explorer sidebar has
 /// focus — a strict subset (`handle_leader_key_explorer`), so the sheet
@@ -3060,7 +3361,12 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
 ];
 
 /// Group names for the two-stage chords, keyed by the prefix path.
-const LEADER_GROUPS: &[(&str, &str)] = &[("w", "workspace"), ("D", "debug"), ("t", "test")];
+const LEADER_GROUPS: &[(&str, &str)] = &[
+    ("w", "workspace"),
+    ("D", "debug"),
+    ("t", "test"),
+    ("r", "lsp"),
+];
 
 impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
@@ -3227,6 +3533,34 @@ impl EditorTab {
                 if let Some(buf) = self.active_buffer_mut() {
                     buf.request_code_actions();
                 }
+                true
+            }
+            // `<leader> r ...` — the LSP group: rename, references,
+            // format, symbols, diagnostics.
+            KeyCode::Char('r') => {
+                self.leader_r_pending = true;
+                self.set_status(
+                    "lsp: n rename | r references | f format | s symbols | S workspace symbols | d diagnostics | Esc"
+                        .into(),
+                    StatusKind::Info,
+                );
+                true
+            }
+            // `<leader> v` — visual block (vim's Ctrl-V).
+            KeyCode::Char('v') => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    buf.start_block();
+                }
+                true
+            }
+            // `<leader> [` / `<leader> ]` — walk the jump list (vim's
+            // Ctrl-O / Ctrl-I; `<leader> o` / `i` were taken).
+            KeyCode::Char('[') => {
+                self.jump_back();
+                true
+            }
+            KeyCode::Char(']') => {
+                self.jump_forward();
                 true
             }
             _ => false,
@@ -3509,6 +3843,16 @@ impl EditorTab {
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
+        if let Some(name) = &self.rename_prompt {
+            let line = Line::from(vec![
+                Span::styled(" rename to: ", Style::default().fg(Color::LightCyan)),
+                Span::styled(name.clone(), Style::default().fg(Color::White).bold()),
+            ]);
+            let w = line.width() as u16;
+            frame.render_widget(Paragraph::new(line), area);
+            kludge_tab_api::place_cursor(frame, area, area.x.saturating_add(w), area.y);
+            return;
+        }
         let line = if let Some(cmd) = &self.command {
             Line::from(vec![Span::styled(
                 cmd.clone(),
@@ -4310,6 +4654,9 @@ struct WorkspaceData {
     /// file from that project is opened again.
     #[serde(default)]
     project_root: Option<String>,
+    /// `m{A-Z}` marks: letter -> (path, row, col).
+    #[serde(default)]
+    marks: BTreeMap<String, (String, usize, usize)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -6776,3 +7123,6 @@ mod short_path_tests {
         let _ = short_path(Path::new("/ééééééééééééééé"), 6);
     }
 }
+
+#[cfg(test)]
+mod daily_tests;

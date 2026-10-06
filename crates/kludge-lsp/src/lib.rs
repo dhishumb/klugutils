@@ -17,8 +17,10 @@ use std::{
 
 use lsp_types::{
     CodeActionOrCommand, CodeActionResponse, CompletionItem, CompletionResponse, Diagnostic,
-    FoldingRange, GotoDefinitionResponse, Hover, Location, Position, Range, SignatureHelp, Url,
+    FoldingRange, GotoDefinitionResponse, Hover, Location, Position, Range, SignatureHelp,
+    TextEdit, Url, WorkspaceEdit,
 };
+
 use tokio::runtime::Handle;
 
 mod lang;
@@ -27,6 +29,32 @@ mod server;
 pub use lang::{ServerSpec, server_for_ext, workspace_root};
 
 use server::{ServerCmd, ServerHandle, spawn_server};
+pub use server::{Cap, advertises};
+
+/// An answer to one of the optional requests (rename, references,
+/// formatting, symbols): the value, "the server has no such capability"
+/// (the editor shows a one-line status, not an error), or a failure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LspReply<T> {
+    Ok(T),
+    /// The server didn't advertise it; the label names it (`rename`).
+    Unsupported(&'static str),
+    Failed(String),
+}
+
+/// One symbol from `documentSymbol` (flattened, `depth` = nesting) or
+/// `workspace/symbol`. Positions are LSP's (0-based line, UTF-16 column).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolEntry {
+    pub name: String,
+    /// Short ASCII kind (`fn`, `struct`, `method`, ...).
+    pub kind: String,
+    pub depth: usize,
+    pub uri: Url,
+    pub line: u32,
+    pub character: u32,
+    pub container: Option<String>,
+}
 
 /// Per-URI bookkeeping for documents that are open in one or more
 /// views. `refs` counts live [`LspDoc`] handles; `version` is the
@@ -87,8 +115,7 @@ pub struct LspManager {
     /// Stop a server this long after its last document closed. `None`
     /// keeps servers for the life of the process.
     idle_after: Mutex<Option<Duration>>,
-    /// Replaces the extension table in tests (a fake server).
-    #[cfg(test)]
+    /// Replaces the extension table (a fake server in tests).
     spec_override: Option<ServerSpec>,
 }
 
@@ -99,7 +126,6 @@ impl LspManager {
             servers: Arc::new(Mutex::new(Servers::default())),
             docs: Arc::new(Mutex::new(HashMap::new())),
             idle_after: Mutex::new(None),
-            #[cfg(test)]
             spec_override: None,
         }
     }
@@ -169,8 +195,13 @@ impl LspManager {
         });
     }
 
+    /// Serve every extension with `spec` instead of the built-in table.
+    /// For tests (a fake server script) and isolated runs only.
+    pub fn set_spec_override(&mut self, spec: Option<ServerSpec>) {
+        self.spec_override = spec;
+    }
+
     fn spec_for(&self, ext: &str) -> Option<ServerSpec> {
-        #[cfg(test)]
         if let Some(spec) = &self.spec_override {
             return Some(spec.clone());
         }
@@ -260,6 +291,11 @@ impl LspManager {
             sig_help_rx: None,
             code_action_rx: None,
             folding_rx: None,
+            rename_rx: None,
+            references_rx: None,
+            formatting_rx: None,
+            doc_symbols_rx: None,
+            ws_symbols_rx: None,
         })
     }
 }
@@ -285,6 +321,144 @@ pub struct LspDoc {
     sig_help_rx: Option<std_mpsc::Receiver<Option<SignatureHelp>>>,
     code_action_rx: Option<std_mpsc::Receiver<Option<CodeActionResponse>>>,
     folding_rx: Option<std_mpsc::Receiver<Option<Vec<FoldingRange>>>>,
+    rename_rx: Option<std_mpsc::Receiver<LspReply<Option<WorkspaceEdit>>>>,
+    references_rx: Option<std_mpsc::Receiver<LspReply<Vec<Location>>>>,
+    formatting_rx: Option<std_mpsc::Receiver<LspReply<Vec<TextEdit>>>>,
+    doc_symbols_rx: Option<std_mpsc::Receiver<LspReply<Vec<SymbolEntry>>>>,
+    ws_symbols_rx: Option<std_mpsc::Receiver<LspReply<Vec<SymbolEntry>>>>,
+}
+
+/// Take a reply off `rx` if one arrived; a dead actor reads as a failure.
+fn poll_reply<T>(rx: &mut Option<std_mpsc::Receiver<LspReply<T>>>) -> Option<LspReply<T>> {
+    let r = rx.as_ref()?;
+    match r.try_recv() {
+        Ok(v) => {
+            *rx = None;
+            Some(v)
+        }
+        Err(std_mpsc::TryRecvError::Empty) => None,
+        Err(std_mpsc::TryRecvError::Disconnected) => {
+            *rx = None;
+            Some(LspReply::Failed("language server went away".into()))
+        }
+    }
+}
+
+impl LspDoc {
+    /// This document's URI.
+    pub fn uri(&self) -> &Url {
+        &self.uri
+    }
+
+    /// `textDocument/rename` at `(line, character)` to `new_name`.
+    pub fn request_rename(&mut self, line: u32, character: u32, new_name: String) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::Rename {
+                uri: self.uri.clone(),
+                position: Position { line, character },
+                new_name,
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.rename_rx = Some(rx);
+        }
+    }
+
+    /// The rename answer, once it arrived.
+    pub fn poll_rename(&mut self) -> Option<LspReply<Option<WorkspaceEdit>>> {
+        poll_reply(&mut self.rename_rx)
+    }
+
+    /// `textDocument/references` at `(line, character)`.
+    pub fn request_references(&mut self, line: u32, character: u32) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::References {
+                uri: self.uri.clone(),
+                position: Position { line, character },
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.references_rx = Some(rx);
+        }
+    }
+
+    /// The references answer, once it arrived.
+    pub fn poll_references(&mut self) -> Option<LspReply<Vec<Location>>> {
+        poll_reply(&mut self.references_rx)
+    }
+
+    /// `textDocument/formatting` with the buffer's indent.
+    pub fn request_formatting(&mut self, tab_size: u32, insert_spaces: bool) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::Formatting {
+                uri: self.uri.clone(),
+                tab_size,
+                insert_spaces,
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.formatting_rx = Some(rx);
+        }
+    }
+
+    /// The formatting answer, once it arrived.
+    pub fn poll_formatting(&mut self) -> Option<LspReply<Vec<TextEdit>>> {
+        poll_reply(&mut self.formatting_rx)
+    }
+
+    /// `textDocument/documentSymbol`.
+    pub fn request_document_symbols(&mut self) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::DocumentSymbols {
+                uri: self.uri.clone(),
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.doc_symbols_rx = Some(rx);
+        }
+    }
+
+    /// The document-symbol answer, once it arrived.
+    pub fn poll_document_symbols(&mut self) -> Option<LspReply<Vec<SymbolEntry>>> {
+        poll_reply(&mut self.doc_symbols_rx)
+    }
+
+    /// `workspace/symbol` for `query`.
+    pub fn request_workspace_symbols(&mut self, query: String) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::WorkspaceSymbols {
+                query,
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.ws_symbols_rx = Some(rx);
+        }
+    }
+
+    /// The workspace-symbol answer, once it arrived.
+    pub fn poll_workspace_symbols(&mut self) -> Option<LspReply<Vec<SymbolEntry>>> {
+        poll_reply(&mut self.ws_symbols_rx)
+    }
 }
 
 impl LspDoc {

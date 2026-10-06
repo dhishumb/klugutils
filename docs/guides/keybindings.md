@@ -245,6 +245,14 @@ Notes). Bare keys only.
 | Indent       | `>>` / `<<`, `3>>`, `>j`, visual `>` / `<` |
 | Small edits  | `r{c}`, `~`, `P`, `J` / `gJ` |
 | Redo         | `U` (`Ctrl+R` too, if it reaches kludge) |
+| Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip` `gcG`), visual `gc` |
+| Surround     | `ys{motion}{char}` (`ysiw)` `ysiw(` `ysiwt` + tag), `yss{char}`, `cs{old}{new}` (`cs"'` `cst<p>`), `ds{char}`, visual `S{char}` |
+| More objects | `ip` / `ap` paragraph, `it` / `at` tag, `ia` / `aa` argument (`dip` `cit` `daa`) |
+| Substitute   | `:s/pat/rep/[g][c][i]`, `:%s`, `:'<,'>s` (`:` from visual), `:N,Ms`; Rust regex, `&` / `\1` in rep; `c` asks `y/n/a/q/l` |
+| Registers    | `"a` named, `"A` append, `"0` last yank, `"_` blackhole, `"+` / `"*` clipboard (the default); `:reg` |
+| Macros       | `q{a-z}` ... `q` record, `@{a-z}` replay (`3@a`), `@@` again |
+| Marks        | `m{a-z}` local, `m{A-Z}` global (Editor: file + position, kept in the workspace), `'x` line / `` `x `` exact, `''` back |
+| Insert aids  | Auto-pairs `( [ { " ' `` ` ``` and auto-indent on `Enter` / `o` / `O` (Editor only; `[editor] auto_pairs` / `auto_indent`) |
 
 ### Splits + leader chords
 
@@ -258,6 +266,8 @@ Notes). Bare keys only.
 | `<leader> e`              | Toggle the explorer sidebar             |
 | `<leader> w n` / `<leader> w p` | Cycle workspaces                  |
 | `<leader> 1..9`           | Jump to top-level kludge tab N (state preserved) |
+| `<leader> v`              | Visual block (vim's Ctrl-V): `I` / `A` on every row, `d` `c` `y` the rectangle, `$` to each end |
+| `<leader> [` / `<leader> ]` | Back / forward through the jump list (vim's Ctrl-O / Ctrl-I) |
 
 ### Test + ship workflow
 
@@ -277,6 +287,13 @@ Notes). Bare keys only.
 | `Enter` (popup open)         | Accept selected item                         |
 | `Esc` (popup open)           | Dismiss popup                                |
 | `(` and `,` (insert)         | Auto-trigger signature help                  |
+| `<leader> r n`               | Rename the symbol (prompt prefilled; every file, unopened ones written) |
+| `<leader> r r` / `gr`        | References picker (type filters, `Enter` jumps) |
+| `<leader> r f`               | Format the buffer; `[editor] format_on_save = true \| ["rs"]` after `:w` |
+| `<leader> r s` / `<leader> r S` | Document / workspace symbols picker      |
+| `<leader> r d`               | Diagnostics of every open buffer             |
+| `]d` / `[d`                  | Next / previous diagnostic, wrapping         |
+
 
 Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 
@@ -490,7 +507,7 @@ sources); `Tab` / `S-Tab` switch mode and keep the query.
 | `F6` | Search another folder: a path, `~/...`, or relative to the current root (`..` works); `Up` / `Down` recall this session's last 8 roots |
 | `F7` | Filter form: types, include globs, exclude globs, path prefix — kept for the session |
 | `i` | When Semantic / Ask says `no index for <root> (press i to index it)`: index it, with `indexing N/M files` in the footer, then re-run |
-| `F2` | (Ask) send the finished answer to chat as context |
+| `F2` | (Ask) send the finished answer to chat as context. (Text) project replace: type the replacement (`$1` groups), `Enter` reviews the `old -> new` preview, `Space` excludes / includes a hit, `Enter` applies in the Editor (open buffers one undo each, other files written; `N files, M replacements`), `Esc` steps back |
 | `Esc` | Close |
 
 Filter tokens in the query narrow every mode and show as chips in the

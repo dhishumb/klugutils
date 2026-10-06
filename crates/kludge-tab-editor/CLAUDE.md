@@ -171,6 +171,14 @@ them, not just this tab.
 | Indent       | `>>` / `<<` with a count, visual `>` / `<`; one `tab_width` of spaces, a tab in a tab-indented file |
 | Small edits  | `r{c}` (`3rx`), `~` (`3~`), `P`, `J` (vim join, one space) / `gJ` (no space) |
 | Redo         | `U` (Helix-style; vim's line-undo `U` is dropped). `Ctrl+R` still works if it gets through. |
+| Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip`), visual `gc` |
+| Surround     | `ys{motion}{char}`, `yss{char}`, `cs{old}{new}`, `ds{char}`, visual `S{char}`; `t` / `<` take a tag |
+| More objects | `ip` / `ap`, `it` / `at`, `ia` / `aa` (kludge-buffer `textobj.rs`) |
+| Substitute   | `:s` `:%s` `:'<,'>s` `:N,Ms`, flags `g c i` (`c` asks `y/n/a/q/l`) |
+| Registers    | `"a` `"A` `"0` `"_` `"+` `"*`; `:reg`. One store for every buffer in the tab (`EditorTab::registers`, handed out by `prep`) |
+| Macros       | `q{a-z}` ... `q`, `@{a-z}` (`3@a`), `@@` |
+| Marks        | `m{a-z}` buffer-local; `m{A-Z}` global, kept in `global_marks` and the workspace blob (`WorkspaceData::marks`); `'x` / `` `x ``; `''` |
+| Diagnostics  | `]d` / `[d` (wrapping) |
 
 `K` (hover), `:`, `Z` (`ZZ` / `ZQ`) and the leader chords are
 unchanged. While a count / operator / find is pending the tab doesn't
@@ -178,7 +186,51 @@ take the next key as its own (`Buffer::awaiting_key` gates
 `is_normal_mode`), so `f<Space>` finds a space instead of arming the
 leader.
 
+## Daily-driver: LSP group, jump list, block mode (`src/daily.rs`)
+
+| Key | Action |
+| --- | --- |
+| `<leader> r n` | Rename: `rename_prompt` (status line, prefilled with `Buffer::word_under_cursor`), `Enter` -> `Buffer::request_rename` |
+| `<leader> r r` / `gr` | References -> the location picker (`lsp_ui::Picker`) |
+| `<leader> r f` | Format (`Buffer::request_format`; applied in the buffer, one undo) |
+| `<leader> r s` / `<leader> r S` | Document / workspace symbols picker |
+| `<leader> r d` | Diagnostics of every open buffer in the picker |
+| `<leader> v` | Visual block (`Buffer::start_block`) |
+| `<leader> [` / `<leader> ]` | Jump list back / forward |
+
+- **Answers drain in `Tab::poll`** (`poll_lsp_answers` ->
+  `Buffer::poll_lsp_requests`), never in `render`. A rename's
+  `WorkspaceEdit` (`changes` or `documentChanges`) goes through
+  `edit_path` per file: an open buffer takes it as one undo step
+  (`set_text_undoable`, published to the shared store); a file another
+  session has dirty is updated in the store (its view adopts it); else
+  the disk file is written (and a clean store copy kept in step).
+  `Tab::apply_replace` (the search modal's project replace) uses the
+  same path. A server without the capability -> one status line.
+- **The picker** owns every key while open (typing filters, `Up` /
+  `Down` / `PgUp` / `PgDn`, `Enter` jumps and records the jump, `Esc`);
+  it is drawn last, over everything, ASCII only (`ascii_clip`).
+- **Jump list**: `JumpList<(PathBuf, row, col)>`, 100 entries, one per
+  line. Pushed from each buffer's `take_jumps()` after every key (`G`
+  `gg` `{n}G` `/` `n N * # %` `]d` `:N` `''`), by go-to-definition
+  (`consume_pending_jumps`), a picker jump and a global-mark jump.
+  `<leader> o` / `<leader> i` (vim's Ctrl-O / Ctrl-I spelling in the
+  plan) were already the debug panel and focus-chat, hence `[` / `]`.
+- **Editing aids**: `prep(buf, ..)` gives every buffer the shared
+  registers, `[editor] auto_indent` / `auto_pairs` and
+  `format_on_save.applies_to(ext)`; `config_changed` re-applies it.
+- Here tables: `EDITOR_LSP_PICKER_HERE`, `EDITOR_RENAME_HERE`,
+  `EDITOR_BLOCK_HERE`; `LEADER_TREE` / `LEADER_GROUPS` have the `r`
+  group, `v`, `[`, `]` (the `r` level is `leader_r_pending`).
+- Tests: `daily_tests` - project replace on an open dirty buffer and an
+  unopened file (undo per buffer), rename / references / formatting /
+  symbols / `format_on_save` list / diagnostics + `]d` against a fake
+  Python server (skipped without `python3`), a server without the
+  capability, jump list + global marks across `:wsave` / `:wload`,
+  shared registers, and `help_lists_every_new_key`.
+
 ## Decorations
+
 
 VS Code's reading aids, all inheriting the terminal palette. Built from
 `[editor]` at construction (see
