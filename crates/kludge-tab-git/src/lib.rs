@@ -27,13 +27,21 @@ use kludge_buffer::{Buffer, EditOutcome};
 use kludge_config::Config;
 use kludge_storage::KvStore;
 use kludge_tab_api::{
-    Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet,
-    which_key_rows,
+    Attachment, ChatContext, Form, FormOutcome, HelpSection, SessionCtx, Tab, TabAction, TabRole,
+    WhichKeySheet, which_key_rows,
 };
 
 mod git;
 pub mod layout;
+mod ops;
+#[cfg(test)]
+mod parity_tests;
 mod review;
+
+use ops::{
+    log::LogQuery,
+    remote::{PullMode, PushMode},
+};
 
 use review::{Cmd as ReviewCmd, FileDiff, FileEntry, Listing, PrRef, ReviewTarget, ReviewUi};
 
@@ -43,7 +51,6 @@ use git::{
     repo::display_label,
 };
 
-const LOG_COUNT: usize = 50;
 /// The PR pane re-runs `gh pr list` at most this often (or on `R`).
 const PR_REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// The Preview's body when no Status file or Log commit exists.
@@ -183,6 +190,66 @@ pub struct GitTab {
     ahead_behind: Option<(u32, u32)>,
     /// The `gh` binary (tests point it at one that doesn't exist).
     gh_program: &'static str,
+    /// What the Log pane lists (`/` search, `f` path, `M` merges).
+    log_query: LogQuery,
+    /// Rows the Log asks for: one `ops::log::PAGE`, plus one per `G` /
+    /// scroll past the end.
+    log_limit: usize,
+    /// The last load filled `log_limit`: there may be more.
+    log_more: bool,
+    /// The Branches pane's `remotes/` fold is open.
+    remotes_open: bool,
+    /// A one-line prompt / choice popup (push, pull, new branch, ...).
+    form: Option<(Form, FormPurpose)>,
+    /// `rebase` / `merge` / `cherry-pick` in progress (every refresh).
+    in_progress: Option<&'static str>,
+    /// A merge / rebase / pull stopped on conflicts: open the resolve
+    /// popup on the first conflicted file once the refresh lands.
+    open_conflict_after_refresh: bool,
+    /// A `Refresh`'s two halves (branches + status, the Log page) have
+    /// landed; `finish_refresh` runs once both have.
+    refresh_got_panes: bool,
+    refresh_got_log: bool,
+    /// Where `y` copies to (the system clipboard; tests swap it).
+    clipboard: fn(&str) -> Result<(), String>,
+    /// The text `y` copied last (for the status line and tests).
+    last_copied: Option<String>,
+}
+
+/// The system clipboard (`arboard`).
+fn system_clipboard(text: &str) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.set_text(text.to_string()))
+        .map_err(|e| format!("clipboard: {e}"))
+}
+
+/// What a submitted [`Form`] does.
+#[derive(Clone, Debug)]
+enum FormPurpose {
+    /// `n` in Branches: create (and check out) a branch at `from`.
+    NewBranch { from: String },
+    /// `R` in Branches.
+    RenameBranch { old: String },
+    /// `D` in Branches: the branch name typed to confirm `-D`.
+    ForceDelete { name: String },
+    /// `m` in Branches: merge `branch` (the `--no-ff` toggle).
+    Merge { branch: String },
+    /// `P`: the push mode choice.
+    Push { branch: String, remote: String },
+    /// `--force-with-lease` chosen: the branch name typed to confirm.
+    ForcePush { branch: String },
+    /// `p`: the pull mode choice.
+    Pull,
+    /// `n` in Stashes: message + flags.
+    StashPush,
+    /// `r` in Stashes.
+    StashRename { idx: usize },
+    /// `/` in Log.
+    LogSearch,
+    /// `f` in Log.
+    LogPath,
+    /// `x` in the rebase planner: an `exec` line after the cursor row.
+    RebaseExec,
 }
 
 /// State for the conflict-resolve popup (`M` in the Status pane on a
@@ -265,12 +332,16 @@ struct RebaseRow {
     action: RebaseAction,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RebaseAction {
     Pick,
     Squash,
     Fixup,
     Drop,
+    /// Stop after this commit to amend it (`Y` continues).
+    Edit,
+    /// An `exec <command>` line (the row's `subject` is the command).
+    Exec,
 }
 
 impl RebaseAction {
@@ -280,6 +351,8 @@ impl RebaseAction {
             RebaseAction::Squash => "squash",
             RebaseAction::Fixup => "fixup",
             RebaseAction::Drop => "drop",
+            RebaseAction::Edit => "edit",
+            RebaseAction::Exec => "exec",
         }
     }
 
@@ -289,6 +362,8 @@ impl RebaseAction {
             RebaseAction::Squash => "squash ",
             RebaseAction::Fixup => "fixup  ",
             RebaseAction::Drop => "drop   ",
+            RebaseAction::Edit => "edit   ",
+            RebaseAction::Exec => "exec   ",
         }
     }
 
@@ -298,8 +373,30 @@ impl RebaseAction {
             RebaseAction::Squash => Color::LightCyan,
             RebaseAction::Fixup => Color::LightMagenta,
             RebaseAction::Drop => Color::LightRed,
+            RebaseAction::Edit => Color::LightYellow,
+            RebaseAction::Exec => Color::LightBlue,
         }
     }
+}
+
+/// git's todo file for the planner's rows: one `<action> <sha> <subject>`
+/// line per commit (`drop` kept so the intent survives a resume), one
+/// `exec <command>` line per exec row.
+fn rebase_todo(rows: &[RebaseRow]) -> String {
+    let mut todo = String::new();
+    for row in rows {
+        if row.action == RebaseAction::Exec {
+            todo.push_str(&format!("exec {}\n", row.subject));
+        } else {
+            todo.push_str(&format!(
+                "{} {} {}\n",
+                row.action.keyword(),
+                row.sha_short,
+                row.subject
+            ));
+        }
+    }
+    todo
 }
 
 /// State for the blame popup (`gb` chord in the Diff pane).
@@ -331,6 +428,10 @@ enum BodyKind {
     /// Commit message at `.git/COMMIT_EDITMSG`. Saved file is fed straight
     /// to `git commit -F`.
     Commit { msg_path: PathBuf },
+    /// `a` in Status: HEAD's message, fed to `git commit --amend -F`.
+    Amend { msg_path: PathBuf },
+    /// `r` in Log: `sha`'s message, fed to `ops::commit::reword`.
+    Reword { sha: String, msg_path: PathBuf },
     /// PR approve / comment / create. Saved file is processed the same way
     /// as the previous suspend-to-$EDITOR flow (strip comments, etc.).
     Pr(PendingPrAction),
@@ -362,11 +463,6 @@ enum StashMode {
     Loading,
     /// Stash list visible.
     List,
-    /// Inline single-line prompt for the new-stash message, opened
-    /// via `n`. `Esc` cancels; `Enter` fires `GitOp::StashPush` with
-    /// the buffer (empty buffer is OK — git uses the auto "WIP on
-    /// <branch>" label).
-    EnterMessage { buf: String },
 }
 
 enum PrMode {
@@ -432,8 +528,38 @@ enum PrActionKind {
 
 #[derive(Clone)]
 enum PendingConfirm {
-    Discard(String),
-    Checkout(String),
+    /// `y` dispatches `op`; the footer shows `prompt`.
+    Op { prompt: String, op: GitOp },
+    /// Amending a commit that is already on its upstream.
+    AmendPushed { edit: bool, message: String },
+    /// `d` in the review: discard `patch` from file `file`.
+    ReviewDiscard {
+        file: usize,
+        patch: String,
+        what: String,
+    },
+}
+
+impl PendingConfirm {
+    fn prompt(&self) -> String {
+        match self {
+            PendingConfirm::Op { prompt, .. } => prompt.clone(),
+            PendingConfirm::AmendPushed { .. } => {
+                "HEAD is already pushed - amend anyway (needs a force push) ? ".into()
+            }
+            PendingConfirm::ReviewDiscard { what, .. } => {
+                format!("discard the {what} from the work tree ? ")
+            }
+        }
+    }
+}
+
+/// A row of the Branches pane: a branch (index into `branches`) or the
+/// `remotes/` fold header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchRow {
+    Branch(usize),
+    Remotes,
 }
 
 /// The Status row or Log row the Preview shows.
@@ -555,6 +681,17 @@ impl GitTab {
             stash_cursor: 0,
             ahead_behind: None,
             gh_program: "gh",
+            log_query: LogQuery::default(),
+            log_limit: ops::log::PAGE,
+            log_more: false,
+            remotes_open: false,
+            form: None,
+            in_progress: None,
+            open_conflict_after_refresh: false,
+            refresh_got_panes: false,
+            refresh_got_log: false,
+            clipboard: system_clipboard,
+            last_copied: None,
         };
         if let Some(name) = tab.current_repo().map(|r| r.name.clone()) {
             tab.diff.set("(preview)", &format!("loading {name}..."));
@@ -600,6 +737,59 @@ impl GitTab {
                             clamp_cursor(&mut self.stash_cursor, self.stash_pane.len());
                         }
                         GitOutcome::AheadBehind(ab) => self.ahead_behind = ab,
+                        GitOutcome::InProgress(p) => self.in_progress = p,
+                        GitOutcome::AmendChecked {
+                            edit,
+                            pushed,
+                            message,
+                        } => {
+                            if pushed {
+                                self.pending_confirm =
+                                    Some(PendingConfirm::AmendPushed { edit, message });
+                            } else {
+                                self.proceed_amend(edit, message);
+                            }
+                        }
+                        GitOutcome::RewordMessage { sha, message } => match message {
+                            Ok(m) => self.open_reword_editor(sha, m),
+                            Err(e) => self.last_status_msg = Some(e),
+                        },
+                        GitOutcome::LogPage {
+                            query,
+                            limit,
+                            rows,
+                            refresh,
+                        } => {
+                            if query == self.log_query && limit == self.log_limit {
+                                match rows {
+                                    Ok(rows) => self.set_log_rows(rows),
+                                    Err(e) => self.last_status_msg = Some(e),
+                                }
+                            }
+                            if refresh {
+                                self.refresh_got_log = true;
+                                self.finish_refresh();
+                            } else if self.focus == Pane::Log {
+                                // A new query / page: the Preview follows
+                                // the cursor commit.
+                                self.preview_follow(Pane::Log);
+                            }
+                        }
+                        GitOutcome::Conflict(msg) => {
+                            self.last_status_msg = Some(msg);
+                            self.open_conflict_after_refresh = true;
+                            self.dispatch(GitOp::Refresh);
+                        }
+                        GitOutcome::Discarded(r) => {
+                            match r {
+                                Ok(m) => {
+                                    self.last_status_msg = Some(m);
+                                    self.dispatch(GitOp::Refresh);
+                                }
+                                Err(e) => self.last_status_msg = Some(e),
+                            }
+                            self.load_preview();
+                        }
                         GitOutcome::ReviewListed { token, result } => {
                             self.merge_review_listing(token, result)
                         }
@@ -611,7 +801,10 @@ impl GitTab {
                             file,
                             result,
                         } => self.merge_review_applied(token, file, result),
-                        GitOutcome::Refreshed { mut branches, status, commits } => {
+                        GitOutcome::Refreshed {
+                            mut branches,
+                            status,
+                        } => {
                             // Pin the current branch to the top of the
                             // list. Rest stays in the order git emits
                             // (which is mostly alphabetical).
@@ -623,11 +816,11 @@ impl GitTab {
                             }
                             self.branches = branches;
                             self.status = status;
-                            self.commits = commits;
-                            clamp_cursor(&mut self.branch_cursor, self.branches.len());
+                            let n_rows = self.branch_rows().len();
+                            clamp_cursor(&mut self.branch_cursor, n_rows);
                             clamp_cursor(&mut self.status_cursor, self.status.len());
-                            clamp_cursor(&mut self.log_cursor, self.commits.len());
-                            self.preview_after_refresh();
+                            self.refresh_got_panes = true;
+                            self.finish_refresh();
                         }
                         GitOutcome::Diff { label, body } => {
                             self.diff.set(label, &body);
@@ -758,18 +951,29 @@ impl GitTab {
         match op {
             GitOp::Refresh => {
                 self.refresh_side_panes(&repo, false);
+                let (query, limit) = (self.log_query.clone(), self.log_limit);
+                // The Log page runs beside branches + status and lands on
+                // its own, so the Status pane never waits for the graph.
+                self.in_flight = self.in_flight.saturating_add(1);
+                let (log_tx, log_path) = (tx.clone(), repo.path.clone());
+                self.spawn_git(async move {
+                    let rows = ops::log::load(&log_path, &query, limit).await;
+                    let _ = log_tx.send(GitOutcome::LogPage {
+                        query,
+                        limit,
+                        rows,
+                        refresh: true,
+                    });
+                });
                 self.spawn_git(async move {
                     let path = repo.path.clone();
-                    let (b, s, c) = tokio::join!(
+                    let (b, s) = tokio::join!(
                         gitcmd::branches(path.clone()),
                         gitcmd::status(path.clone()),
-                        gitcmd::log(path, LOG_COUNT),
                     );
-                    let outcome = match (b, s, c) {
-                        (Ok(branches), Ok(status), Ok(commits)) => {
-                            GitOutcome::Refreshed { branches, status, commits }
-                        }
-                        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => GitOutcome::Error(e),
+                    let outcome = match (b, s) {
+                        (Ok(branches), Ok(status)) => GitOutcome::Refreshed { branches, status },
+                        (Err(e), _) | (_, Err(e)) => GitOutcome::Error(e),
                     };
                     let _ = tx.send(outcome);
                 });
@@ -856,20 +1060,90 @@ impl GitTab {
                     });
                 });
             }
-            GitOp::Push => {
+            GitOp::PushWith { mode, branch } => {
                 self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::push(repo.path.clone()).await {
-                        Ok(msg) => GitOutcome::Done(msg),
-                        Err(e) => GitOutcome::Error(e),
+                    let remote = ops::remote::default_remote(&repo.path).await;
+                    let r = ops::remote::push(&repo.path, mode, &remote, &branch).await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::PullWith(mode) => {
+                self.spawn_git(async move {
+                    let r = ops::remote::pull(&repo.path, mode).await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::Fetch => {
+                self.spawn_git(async move {
+                    let r = ops::remote::fetch(&repo.path).await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::BranchWrite { args, ok } => {
+                self.spawn_git(async move {
+                    let r = ops::branch::write(&repo.path, args, ok).await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::Integrate { args, what } => {
+                self.spawn_git(async move {
+                    let r = ops::branch::integrate(&repo.path, args, what).await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::AmendCheck { edit } => {
+                self.spawn_git(async move {
+                    let (pushed, message) = tokio::join!(
+                        ops::commit::head_is_pushed(&repo.path),
+                        ops::commit::message(&repo.path, "HEAD"),
+                    );
+                    let _ = tx.send(match message {
+                        Ok(message) => GitOutcome::AmendChecked {
+                            edit,
+                            pushed,
+                            message,
+                        },
+                        Err(e) => GitOutcome::Error(format!("amend: {e}")),
                     });
                 });
             }
-            GitOp::Pull => {
+            GitOp::Amend { msg_file } => {
                 self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::pull(repo.path.clone()).await {
-                        Ok(msg) => GitOutcome::Done(msg),
-                        Err(e) => GitOutcome::Error(e),
+                    let r = ops::commit::amend(&repo.path, msg_file.as_deref()).await;
+                    if let Some(f) = &msg_file {
+                        let _ = std::fs::remove_file(f);
+                    }
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::RewordLoad { sha } => {
+                self.spawn_git(async move {
+                    let message = ops::commit::message(&repo.path, &sha).await;
+                    let _ = tx.send(GitOutcome::RewordMessage { sha, message });
+                });
+            }
+            GitOp::Reword { sha, msg_file } => {
+                self.spawn_git(async move {
+                    let r = ops::commit::reword(&repo.path, &sha, &msg_file).await;
+                    let _ = std::fs::remove_file(&msg_file);
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::LoadLog { query, limit } => {
+                self.spawn_git(async move {
+                    let rows = ops::log::load(&repo.path, &query, limit).await;
+                    let _ = tx.send(GitOutcome::LogPage {
+                        query,
+                        limit,
+                        rows,
+                        refresh: false,
                     });
+                });
+            }
+            GitOp::DiscardPatch { patch } => {
+                self.spawn_git(async move {
+                    let r = ops::commit::discard_patch(&repo.path, &patch).await;
+                    let _ = tx.send(GitOutcome::Discarded(r));
                 });
             }
             GitOp::PrList => {
@@ -928,36 +1202,22 @@ impl GitTab {
                     let _ = tx.send(GitOutcome::Diff { label, body });
                 });
             }
-            GitOp::StashPush(msg) => {
+            GitOp::StashPush(opts) => {
                 self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::stash_push(repo.path.clone(), msg).await {
-                        Ok(m) => GitOutcome::Done(m),
-                        Err(e) => GitOutcome::Error(e),
-                    });
+                    let r = ops::stash::push(&repo.path, &opts).await;
+                    let _ = tx.send(done_or_conflict(r));
                 });
             }
-            GitOp::StashPop => {
+            GitOp::StashEntry { verb, idx } => {
                 self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::stash_pop(repo.path.clone()).await {
-                        Ok(m) => GitOutcome::Done(m),
-                        Err(e) => GitOutcome::Error(e),
-                    });
+                    let r = ops::stash::entry(&repo.path, verb, idx).await;
+                    let _ = tx.send(done_or_conflict(r));
                 });
             }
-            GitOp::StashApply(idx) => {
+            GitOp::StashRename { idx, message } => {
                 self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::stash_apply(repo.path.clone(), idx).await {
-                        Ok(m) => GitOutcome::Done(m),
-                        Err(e) => GitOutcome::Error(e),
-                    });
-                });
-            }
-            GitOp::StashDrop(idx) => {
-                self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::stash_drop(repo.path.clone(), idx).await {
-                        Ok(m) => GitOutcome::Done(m),
-                        Err(e) => GitOutcome::Error(e),
-                    });
+                    let r = ops::stash::rename(&repo.path, idx, &message).await;
+                    let _ = tx.send(done_or_conflict(r));
                 });
             }
             GitOp::ApplyPatch { patch, reverse } => {
@@ -1005,28 +1265,33 @@ impl GitTab {
             }
             GitOp::RebaseExecute { base_sha, todo } => {
                 self.spawn_git(async move {
-                    let _ = tx.send(
-                        match gitcmd::rebase_execute(repo.path.clone(), base_sha, todo).await {
-                            Ok(m) => GitOutcome::Done(m),
-                            Err(e) => GitOutcome::Error(e),
-                        },
-                    );
+                    let r = gitcmd::rebase_execute(repo.path.clone(), base_sha, todo).await;
+                    let r = r.map_err(|e| {
+                        if ops::says_conflict(&e) {
+                            format!("rebase: conflicts - resolve with M, Y continue, N abort ({e})")
+                        } else {
+                            e
+                        }
+                    });
+                    let _ = tx.send(done_or_conflict(r));
                 });
             }
             GitOp::RebaseContinue => {
                 self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::rebase_continue(repo.path.clone()).await {
-                        Ok(m) => GitOutcome::Done(m),
-                        Err(e) => GitOutcome::Error(e),
+                    let r = ops::commit::continue_op(&repo.path).await.map_err(|e| {
+                        if ops::says_conflict(&e) {
+                            format!("{e} - conflicts: resolve with M, Y continue, N abort")
+                        } else {
+                            e
+                        }
                     });
+                    let _ = tx.send(done_or_conflict(r));
                 });
             }
             GitOp::RebaseAbort => {
                 self.spawn_git(async move {
-                    let _ = tx.send(match gitcmd::rebase_abort(repo.path.clone()).await {
-                        Ok(m) => GitOutcome::Done(m),
-                        Err(e) => GitOutcome::Error(e),
-                    });
+                    let r = ops::commit::abort_op(&repo.path).await;
+                    let _ = tx.send(done_or_conflict(r));
                 });
             }
             GitOp::PrReviewThreads(number) => {
@@ -1163,7 +1428,7 @@ impl GitTab {
     /// `git rebase -i <sha>`. If no commit is selected, nothing
     /// happens.
     fn open_rebase_for_log_cursor(&mut self) {
-        let Some(commit) = self.commits.get(self.log_cursor).cloned() else {
+        let Some(commit) = self.log_commit().cloned() else {
             return;
         };
         if self.current_repo().is_none() {
@@ -1201,30 +1466,27 @@ impl GitTab {
             self.close_rebase();
             return;
         }
-        if matches!(ui.rows.first().map(|r| r.action), Some(RebaseAction::Squash | RebaseAction::Fixup)) {
+        let first_commit = ui
+            .rows
+            .iter()
+            .find(|r| !matches!(r.action, RebaseAction::Exec | RebaseAction::Drop))
+            .map(|r| r.action);
+        if matches!(
+            first_commit,
+            Some(RebaseAction::Squash | RebaseAction::Fixup)
+        ) {
             self.last_status_msg = Some(
                 "rebase: the first commit cannot be squash/fixup - pick something else"
                     .into(),
             );
             return;
         }
-        let mut todo = String::new();
-        let mut kept = 0;
-        for row in &ui.rows {
-            if matches!(row.action, RebaseAction::Drop) {
-                // git's "drop" line is required (not omitted) so the
-                // planner intent is preserved across resume.
-                todo.push_str(&format!("drop {} {}\n", row.sha_short, row.subject));
-                continue;
-            }
-            kept += 1;
-            todo.push_str(&format!(
-                "{} {} {}\n",
-                row.action.keyword(),
-                row.sha_short,
-                row.subject
-            ));
-        }
+        let todo = rebase_todo(&ui.rows);
+        let kept = ui
+            .rows
+            .iter()
+            .filter(|r| !matches!(r.action, RebaseAction::Drop | RebaseAction::Exec))
+            .count();
         if kept == 0 {
             self.last_status_msg =
                 Some("rebase: every row is `drop` - pick or undo at least one".into());
@@ -1734,6 +1996,13 @@ impl GitTab {
         self.stash_pane.clear();
         self.stash_cursor = 0;
         self.ahead_behind = None;
+        // Another repo: the Log starts unfiltered on one page.
+        self.log_query = LogQuery::default();
+        self.log_limit = ops::log::PAGE;
+        self.log_more = false;
+        self.remotes_open = false;
+        self.in_progress = None;
+        self.form = None;
         self.dispatch(GitOp::Refresh);
     }
 
@@ -1748,6 +2017,7 @@ impl GitTab {
             PreviewSource::Log(i) => self
                 .commits
                 .get(i)
+                .filter(|c| !c.is_connector())
                 .map(|c| format!("commit:{}", c.sha_short)),
         }
     }
@@ -1785,7 +2055,7 @@ impl GitTab {
                 }
             }
             PreviewSource::Log(i) => {
-                if let Some(c) = self.commits.get(i).cloned() {
+                if let Some(c) = self.commits.get(i).filter(|c| !c.is_connector()).cloned() {
                     let label = format!("show: {}", c.sha_short);
                     self.diff.set(label, &format!("loading {}...", c.sha_short));
                     self.dispatch(GitOp::LoadShow {
@@ -1872,20 +2142,43 @@ impl GitTab {
             return;
         }
         if let Some(f) = self.status.get(self.status_cursor).cloned() {
-            self.pending_confirm = Some(PendingConfirm::Discard(f.path));
+            let prompt = if f.kind == StatusKind::Untracked {
+                format!("delete untracked `{}` ? ", f.path)
+            } else {
+                format!("discard `{}` ? ", f.path)
+            };
+            self.confirm(prompt, GitOp::Discard(f.path));
         }
     }
 
+    /// `Enter` in Branches: check out the local branch, or a remote one
+    /// as a tracking branch (its local namesake when that exists).
     fn checkout_at_cursor(&mut self) {
-        let Some(b) = self.branches.get(self.branch_cursor).cloned() else { return };
+        let Some(b) = self.branch_at_cursor() else {
+            return;
+        };
         if b.current {
             self.last_status_msg = Some(format!("already on {}", b.name));
             return;
         }
-        if !self.status.is_empty() {
-            self.pending_confirm = Some(PendingConfirm::Checkout(b.name));
+        let op = if b.remote {
+            let local = ops::branch::local_name_of(&b.name).to_string();
+            let exists = self.branches.iter().any(|x| !x.remote && x.name == local);
+            GitOp::BranchWrite {
+                args: ops::branch::checkout_remote_argv(&b.name, exists),
+                ok: if exists {
+                    format!("checked out {local}")
+                } else {
+                    format!("checked out {local} tracking {}", b.name)
+                },
+            }
         } else {
-            self.dispatch(GitOp::Checkout(b.name));
+            GitOp::Checkout(b.name.clone())
+        };
+        if !self.status.is_empty() {
+            self.confirm(format!("checkout `{}` (working tree dirty) ? ", b.name), op);
+        } else {
+            self.dispatch(op);
         }
     }
 
@@ -2262,7 +2555,7 @@ impl GitTab {
     /// The focused left pane's `(cursor, len)`.
     fn cursor_len(&self, pane: Pane) -> (usize, usize) {
         match pane {
-            Pane::Branches => (self.branch_cursor, self.branches.len()),
+            Pane::Branches => (self.branch_cursor, self.branch_rows().len()),
             Pane::Status => (self.status_cursor, self.status.len()),
             Pane::Log => (self.log_cursor, self.commits.len()),
             Pane::Prs => (self.pr_pane.cursor, self.pr_pane.list.len()),
@@ -2294,6 +2587,10 @@ impl GitTab {
         }
         let new = (old as i32 + delta).rem_euclid(len as i32) as usize;
         *cursor = new;
+        if pane == Pane::Log {
+            self.fix_log_cursor(delta > 0);
+        }
+        let new = self.cursor_len(pane).0;
         if old != new {
             self.preview_follow(pane);
         }
@@ -2318,6 +2615,9 @@ impl GitTab {
                 };
                 if let Some(c) = self.cursor_mut(pane) {
                     *c = land;
+                }
+                if pane == Pane::Log {
+                    self.fix_log_cursor(dir == layout::Dir::Down);
                 }
                 self.set_focus(pane);
             }
@@ -2428,12 +2728,16 @@ impl GitTab {
     fn refresh_side_panes(&mut self, repo: &Repo, force_prs: bool) {
         let tx = self.tx.clone();
         let path = repo.path.clone();
-        self.in_flight = self.in_flight.saturating_add(2);
+        self.in_flight = self.in_flight.saturating_add(3);
         self.spawn_git(async move {
-            let (st, ab) =
-                tokio::join!(gitcmd::stash_list(path.clone()), gitcmd::ahead_behind(path));
+            let ip = ops::commit::in_progress(&path);
+            let (st, ab) = tokio::join!(
+                gitcmd::stash_list(path.clone()),
+                gitcmd::ahead_behind(path.clone()),
+            );
             let _ = tx.send(GitOutcome::StashPane(st.unwrap_or_default()));
             let _ = tx.send(GitOutcome::AheadBehind(ab));
+            let _ = tx.send(GitOutcome::InProgress(ip));
         });
         self.refresh_pr_pane(repo, force_prs);
     }
@@ -2679,6 +2983,13 @@ impl GitTab {
                     .map(|s| s.entry.path.clone());
                 self.open_review(target, select);
             }
+            ReviewCmd::Discard { file, patch, what } => {
+                let prompt = PendingConfirm::ReviewDiscard { file, patch, what };
+                if let Some(ui) = self.review.as_mut() {
+                    ui.message = Some(format!("{} y/N", prompt.prompt()));
+                }
+                self.pending_confirm = Some(prompt);
+            }
             ReviewCmd::Stage {
                 file,
                 patch,
@@ -2709,6 +3020,36 @@ impl GitTab {
         }
     }
 
+    /// A confirmed `d` in the review: reverse-apply `patch` to the work
+    /// tree, then re-list and re-diff that one file.
+    fn run_review_discard(&mut self, file: usize, patch: String) {
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            return;
+        };
+        let Some(ui) = self.review.as_mut() else {
+            return;
+        };
+        let Some(entry) = ui.doc.sections.get(file).map(|s| s.entry.clone()) else {
+            return;
+        };
+        ui.message = Some("discarding...".into());
+        let (target, token, tx) = (ui.target.clone(), ui.token, self.tx.clone());
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.spawn_git(async move {
+            let result = async {
+                let msg = ops::commit::discard_patch(&repo, &patch).await?;
+                let fresh = review::diff::relist(&repo, &target, &entry).await?;
+                Ok((msg, fresh))
+            }
+            .await;
+            let _ = tx.send(GitOutcome::ReviewApplied {
+                token,
+                file,
+                result,
+            });
+        });
+    }
+
     /// `Enter` in the default view: open the review on what's under
     /// the cursor of the focused pane.
     fn open_review_for_focus(&mut self) {
@@ -2720,7 +3061,7 @@ impl GitTab {
                 }
             }
             Pane::Log => {
-                if let Some(c) = self.commits.get(self.log_cursor).cloned() {
+                if let Some(c) = self.log_commit().cloned() {
                     self.open_review(ReviewTarget::Commit(c.sha_short), None);
                 }
             }
@@ -2751,6 +3092,886 @@ impl GitTab {
     }
 }
 
+/// The lazygit-parity keys: branches, remotes, log, amend / reword,
+/// stash, discard, copy. Every write goes through `dispatch` (a
+/// `GitOp` on the worker); destructive ones confirm first.
+impl GitTab {
+    /// The Branches pane's rows: local branches, then (when any exist)
+    /// the `remotes/` fold header and, while it is open, the remotes.
+    fn branch_rows(&self) -> Vec<BranchRow> {
+        let mut rows: Vec<BranchRow> = Vec::with_capacity(self.branches.len() + 1);
+        let mut remotes = Vec::new();
+        for (i, b) in self.branches.iter().enumerate() {
+            if b.remote {
+                remotes.push(BranchRow::Branch(i));
+            } else {
+                rows.push(BranchRow::Branch(i));
+            }
+        }
+        if !remotes.is_empty() {
+            rows.push(BranchRow::Remotes);
+            if self.remotes_open {
+                rows.extend(remotes);
+            }
+        }
+        rows
+    }
+
+    /// The branch under the Branches cursor (`None` on the fold header).
+    fn branch_at_cursor(&self) -> Option<Branch> {
+        match self.branch_rows().get(self.branch_cursor)? {
+            BranchRow::Branch(i) => self.branches.get(*i).cloned(),
+            BranchRow::Remotes => None,
+        }
+    }
+
+    /// The checked-out branch's name, when HEAD is on one.
+    fn head_branch(&self) -> Option<Branch> {
+        self.branches.iter().find(|b| b.current).cloned()
+    }
+
+    /// The remote a `-u` push names: `origin` when a remote branch lives
+    /// there (or none is known), else the first remote seen.
+    fn push_remote(&self) -> String {
+        let remotes: Vec<&str> = self
+            .branches
+            .iter()
+            .filter(|b| b.remote)
+            .filter_map(|b| b.name.split_once('/').map(|(r, _)| r))
+            .collect();
+        if remotes.is_empty() || remotes.contains(&"origin") {
+            "origin".into()
+        } else {
+            remotes[0].to_string()
+        }
+    }
+
+    /// Both halves of a refresh are in: settle the Preview (it may fall
+    /// back to the Log's head commit) and open the resolve popup when a
+    /// merge / rebase just stopped on conflicts.
+    fn finish_refresh(&mut self) {
+        if !(self.refresh_got_panes && self.refresh_got_log) {
+            return;
+        }
+        self.refresh_got_panes = false;
+        self.refresh_got_log = false;
+        self.preview_after_refresh();
+        if std::mem::take(&mut self.open_conflict_after_refresh)
+            && let Some(i) = self
+                .status
+                .iter()
+                .position(|f| f.kind == StatusKind::Conflict)
+        {
+            self.status_cursor = i;
+            self.set_focus(Pane::Status);
+            self.open_resolve_for_cursor();
+        }
+    }
+
+    /// Replace the Log rows (a refresh or a page), keeping the cursor on
+    /// a commit row.
+    fn set_log_rows(&mut self, rows: Vec<Commit>) {
+        self.log_more = ops::log::commit_count(&rows) >= self.log_limit;
+        self.commits = rows;
+        clamp_cursor(&mut self.log_cursor, self.commits.len());
+        self.fix_log_cursor(true);
+    }
+
+    /// Move the Log cursor off a graph connector row: down first when
+    /// `down` (else up), then the other way.
+    fn fix_log_cursor(&mut self, down: bool) {
+        let n = self.commits.len();
+        let on_connector =
+            |c: usize, rows: &[Commit]| rows.get(c).is_some_and(Commit::is_connector);
+        if !on_connector(self.log_cursor, &self.commits) {
+            return;
+        }
+        let fwd = (self.log_cursor + 1..n).find(|&i| !self.commits[i].is_connector());
+        let back = (0..self.log_cursor)
+            .rev()
+            .find(|&i| !self.commits[i].is_connector());
+        let pick = if down { fwd.or(back) } else { back.or(fwd) };
+        if let Some(i) = pick {
+            self.log_cursor = i;
+        }
+    }
+
+    /// The commit under the Log cursor (never a connector row).
+    fn log_commit(&self) -> Option<&Commit> {
+        self.commits
+            .get(self.log_cursor)
+            .filter(|c| !c.is_connector())
+    }
+
+    /// `G` / `j` past the last row: ask for the next page.
+    fn log_load_more(&mut self) -> bool {
+        if !self.log_more {
+            return false;
+        }
+        self.log_limit += ops::log::PAGE;
+        self.log_more = false;
+        self.dispatch(GitOp::LoadLog {
+            query: self.log_query.clone(),
+            limit: self.log_limit,
+        });
+        self.last_status_msg = Some(format!("loading {} log rows...", self.log_limit));
+        true
+    }
+
+    /// The Log query changed: back to one page, cursor on top.
+    fn reload_log(&mut self) {
+        self.log_limit = ops::log::PAGE;
+        self.log_cursor = 0;
+        self.dispatch(GitOp::LoadLog {
+            query: self.log_query.clone(),
+            limit: self.log_limit,
+        });
+        let what = self.log_query.describe();
+        self.last_status_msg = Some(if what.is_empty() {
+            "log: all commits".into()
+        } else {
+            format!("log:{what}")
+        });
+    }
+
+    /// `y`: copy `text`, and say what was copied.
+    fn copy(&mut self, text: String, what: &str) {
+        self.last_status_msg = Some(match (self.clipboard)(&text) {
+            Ok(()) => format!("copied {what}: {text}"),
+            Err(e) => e,
+        });
+        self.last_copied = Some(text);
+    }
+
+    /// Open `form` for `purpose`.
+    fn open_form(&mut self, form: Form, purpose: FormPurpose) {
+        self.form = Some((form, purpose));
+    }
+
+    fn handle_form_key(&mut self, key: &KeyEvent) {
+        let Some((form, _)) = self.form.as_mut() else {
+            return;
+        };
+        match form.handle_key(key) {
+            FormOutcome::Continue => {}
+            FormOutcome::Cancel => {
+                self.form = None;
+                self.last_status_msg = Some("cancelled".into());
+            }
+            FormOutcome::Submit => {
+                if let Some((form, purpose)) = self.form.take() {
+                    self.submit_form(form, purpose);
+                }
+            }
+        }
+    }
+
+    fn submit_form(&mut self, form: Form, purpose: FormPurpose) {
+        let v0 = form.value(0).trim().to_string();
+        match purpose {
+            FormPurpose::NewBranch { from } => {
+                if v0.is_empty() {
+                    self.last_status_msg = Some("new branch: no name given".into());
+                    return;
+                }
+                self.dispatch(GitOp::BranchWrite {
+                    args: ops::branch::new_argv(&v0, &from),
+                    ok: format!("created {v0} at {from} and checked it out"),
+                });
+            }
+            FormPurpose::RenameBranch { old } => {
+                if v0.is_empty() || v0 == old {
+                    self.last_status_msg = Some("rename: unchanged".into());
+                    return;
+                }
+                self.dispatch(GitOp::BranchWrite {
+                    args: ops::branch::rename_argv(&old, &v0),
+                    ok: format!("renamed {old} -> {v0}"),
+                });
+            }
+            FormPurpose::ForceDelete { name } => {
+                if v0 != name {
+                    self.last_status_msg =
+                        Some(format!("-D cancelled: typed {v0:?}, not {name:?}"));
+                    return;
+                }
+                self.dispatch(GitOp::BranchWrite {
+                    args: ops::branch::delete_argv(&name, true),
+                    ok: format!("deleted {name} (-D)"),
+                });
+            }
+            FormPurpose::Merge { branch } => {
+                let no_ff = form.is_on(0);
+                self.dispatch(GitOp::Integrate {
+                    args: ops::branch::merge_argv(&branch, no_ff),
+                    what: format!("merge {branch}"),
+                });
+                self.last_status_msg = Some(format!("merging {branch}..."));
+            }
+            FormPurpose::Push { branch, remote } => {
+                let mode = PushMode::ALL
+                    .into_iter()
+                    .find(|m| m.label(&remote, &branch) == form.value(0))
+                    .unwrap_or(PushMode::Plain);
+                if mode == PushMode::ForceWithLease {
+                    let f = Form::new(format!("force push {branch} - type its name"), "push")
+                        .field("branch", "");
+                    self.open_form(f, FormPurpose::ForcePush { branch });
+                    return;
+                }
+                self.dispatch(GitOp::PushWith { mode, branch });
+                self.last_status_msg = Some(format!("pushing ({})...", mode.label(&remote, "")));
+            }
+            FormPurpose::ForcePush { branch } => {
+                if v0 != branch {
+                    self.last_status_msg = Some(format!(
+                        "force push cancelled: typed {v0:?}, not {branch:?}"
+                    ));
+                    return;
+                }
+                self.dispatch(GitOp::PushWith {
+                    mode: PushMode::ForceWithLease,
+                    branch,
+                });
+                self.last_status_msg = Some("pushing (--force-with-lease)...".into());
+            }
+            FormPurpose::Pull => {
+                let mode = PullMode::from_label(form.value(0));
+                self.dispatch(GitOp::PullWith(mode));
+                self.last_status_msg = Some(format!("pulling ({})...", mode.label()));
+            }
+            FormPurpose::StashPush => {
+                let opts = ops::stash::PushOpts {
+                    message: v0,
+                    keep_index: form.is_on(1),
+                    include_untracked: form.is_on(2),
+                    staged: form.is_on(3),
+                };
+                self.dispatch(GitOp::StashPush(opts));
+                self.close_stashes();
+            }
+            FormPurpose::StashRename { idx } => {
+                if v0.is_empty() {
+                    self.last_status_msg = Some("rename: empty message".into());
+                    return;
+                }
+                self.dispatch(GitOp::StashRename { idx, message: v0 });
+                self.close_stashes();
+            }
+            FormPurpose::LogSearch => {
+                self.log_query.search = (!v0.is_empty()).then_some(v0);
+                self.reload_log();
+            }
+            FormPurpose::LogPath => {
+                self.log_query.path = (!v0.is_empty()).then_some(v0);
+                self.reload_log();
+            }
+            FormPurpose::RebaseExec => {
+                if v0.is_empty() {
+                    return;
+                }
+                if let Some(ui) = self.rebase.as_mut() {
+                    let at = if ui.rows.is_empty() {
+                        0
+                    } else {
+                        ui.cursor.min(ui.rows.len() - 1) + 1
+                    };
+                    ui.rows.insert(
+                        at,
+                        RebaseRow {
+                            sha_short: String::new(),
+                            subject: v0,
+                            action: RebaseAction::Exec,
+                        },
+                    );
+                    ui.cursor = at;
+                }
+            }
+        }
+    }
+
+    /// Ask `y/N` before dispatching `op`.
+    fn confirm(&mut self, prompt: String, op: GitOp) {
+        self.pending_confirm = Some(PendingConfirm::Op { prompt, op });
+    }
+
+    /// `a` / `A` in Status: check whether HEAD is pushed first.
+    fn start_amend(&mut self, edit: bool) {
+        if self.commits.is_empty() {
+            self.last_status_msg = Some("amend: no commits yet".into());
+            return;
+        }
+        self.dispatch(GitOp::AmendCheck { edit });
+        self.last_status_msg = Some("amend: checking HEAD...".into());
+    }
+
+    /// The amend, once HEAD is known unpushed or the user said `y`:
+    /// `--no-edit` at once, or the message editor on HEAD's message.
+    fn proceed_amend(&mut self, edit: bool, message: String) {
+        if !edit {
+            self.dispatch(GitOp::Amend { msg_file: None });
+            self.last_status_msg = Some("amending (--no-edit)...".into());
+            return;
+        }
+        let path = ops::scratch_path("amend-msg");
+        if let Err(e) = std::fs::write(&path, message.trim_end().to_string() + "\n") {
+            self.last_status_msg = Some(format!("amend: {e}"));
+            return;
+        }
+        let branch = self
+            .head_branch()
+            .map(|b| b.name)
+            .unwrap_or_else(|| "(detached)".into());
+        self.open_body_modal(
+            path.clone(),
+            format!("amend | {branch}"),
+            BodyKind::Amend { msg_path: path },
+        );
+    }
+
+    /// `r` in Log, once the message is loaded.
+    fn open_reword_editor(&mut self, sha: String, message: String) {
+        let path = ops::scratch_path("reword-msg");
+        if let Err(e) = std::fs::write(&path, message.trim_end().to_string() + "\n") {
+            self.last_status_msg = Some(format!("reword: {e}"));
+            return;
+        }
+        let short: String = sha.chars().take(8).collect();
+        self.open_body_modal(
+            path.clone(),
+            format!("reword | {short}"),
+            BodyKind::Reword {
+                sha,
+                msg_path: path,
+            },
+        );
+    }
+
+    /// The edited message, `#` lines stripped, written back for `-F`;
+    /// `None` (and the file removed) when it is empty.
+    fn take_message(&mut self, path: &std::path::Path, what: &str) -> Option<()> {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let body: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if body.trim().is_empty() {
+            self.last_status_msg = Some(format!("{what} aborted (empty message)"));
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        if let Err(e) = std::fs::write(path, body.trim_end().to_string() + "\n") {
+            self.last_status_msg = Some(format!("{what}: {e}"));
+            return None;
+        }
+        Some(())
+    }
+
+    /// Keys that mean something only in the focused pane. Returns whether
+    /// the key was taken; the rest fall through to the tab-wide keys.
+    fn handle_pane_key(&mut self, code: KeyCode) -> bool {
+        match self.focus {
+            Pane::Status => self.status_key(code),
+            Pane::Branches => self.branches_key(code),
+            Pane::Log => self.log_key(code),
+            Pane::Stashes => self.stash_pane_key(code),
+            Pane::Prs | Pane::Diff => false,
+        }
+    }
+
+    fn status_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('a') => self.start_amend(true),
+            KeyCode::Char('A') => self.start_amend(false),
+            KeyCode::Char('y') => {
+                if let Some(f) = self.status.get(self.status_cursor).cloned() {
+                    self.copy(f.path, "path");
+                }
+            }
+            KeyCode::Char('o') => {
+                if let (Some(f), Some(repo)) = (
+                    self.status.get(self.status_cursor).cloned(),
+                    self.current_repo().map(|r| r.path.clone()),
+                ) {
+                    self.pending_action = Some(TabAction::OpenAt {
+                        path: repo.join(f.path),
+                        line: None,
+                        col: None,
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn branches_key(&mut self, code: KeyCode) -> bool {
+        let row = self.branch_rows().get(self.branch_cursor).copied();
+        let b = self.branch_at_cursor();
+        match code {
+            KeyCode::Enter if row == Some(BranchRow::Remotes) => {
+                self.remotes_open = !self.remotes_open;
+            }
+            KeyCode::Enter => self.checkout_at_cursor(),
+            KeyCode::Char('n') => {
+                let from = b
+                    .map(|b| b.name)
+                    .or_else(|| self.head_branch().map(|b| b.name))
+                    .unwrap_or_else(|| "HEAD".into());
+                let f = Form::new(format!("new branch from {from}"), "create").field("name", "");
+                self.open_form(f, FormPurpose::NewBranch { from });
+            }
+            KeyCode::Char(c @ ('d' | 'D')) => {
+                let Some(b) = b else { return true };
+                if b.current {
+                    self.last_status_msg =
+                        Some(format!("{} is checked out - switch branches first", b.name));
+                } else if b.remote {
+                    self.last_status_msg =
+                        Some("remote branch - delete it with `git push --delete`".into());
+                } else if c == 'd' {
+                    self.confirm(
+                        format!("delete branch `{}` (-d) ? ", b.name),
+                        GitOp::BranchWrite {
+                            args: ops::branch::delete_argv(&b.name, false),
+                            ok: format!("deleted {}", b.name),
+                        },
+                    );
+                } else {
+                    let f = Form::new(format!("force delete {} - type its name", b.name), "delete")
+                        .field("branch", "");
+                    self.open_form(f, FormPurpose::ForceDelete { name: b.name });
+                }
+            }
+            KeyCode::Char('R') => {
+                let Some(b) = b.filter(|b| !b.remote) else {
+                    self.last_status_msg = Some("rename: pick a local branch".into());
+                    return true;
+                };
+                let f =
+                    Form::new(format!("rename {}", b.name), "rename").field("new name", &b.name);
+                self.open_form(f, FormPurpose::RenameBranch { old: b.name });
+            }
+            KeyCode::Char('m') => {
+                let Some(b) = b.filter(|b| !b.current) else {
+                    self.last_status_msg = Some("merge: pick another branch".into());
+                    return true;
+                };
+                let head = self
+                    .head_branch()
+                    .map(|h| h.name)
+                    .unwrap_or_else(|| "HEAD".into());
+                let f = Form::new(format!("merge {} into {head}", b.name), "merge")
+                    .toggle("--no-ff", false);
+                self.open_form(f, FormPurpose::Merge { branch: b.name });
+            }
+            KeyCode::Char('b') => {
+                let Some(b) = b.filter(|b| !b.current) else {
+                    self.last_status_msg = Some("rebase: pick another branch".into());
+                    return true;
+                };
+                let head = self
+                    .head_branch()
+                    .map(|h| h.name)
+                    .unwrap_or_else(|| "HEAD".into());
+                self.confirm(
+                    format!("rebase {head} onto `{}` ? ", b.name),
+                    GitOp::Integrate {
+                        args: ops::branch::rebase_argv(&b.name),
+                        what: format!("rebase onto {}", b.name),
+                    },
+                );
+            }
+            KeyCode::Char('f') => {
+                self.dispatch(GitOp::Fetch);
+                self.last_status_msg = Some("fetching (--all --prune)...".into());
+            }
+            KeyCode::Char('u') => {
+                let Some(head) = self.head_branch() else {
+                    self.last_status_msg = Some("upstream: HEAD is detached".into());
+                    return true;
+                };
+                let Some(b) = b.filter(|b| !b.current) else {
+                    self.last_status_msg = Some("upstream: pick the branch to track".into());
+                    return true;
+                };
+                self.dispatch(GitOp::BranchWrite {
+                    args: ops::branch::set_upstream_argv(&b.name),
+                    ok: format!("{} now tracks {}", head.name, b.name),
+                });
+            }
+            KeyCode::Char('y') => {
+                if let Some(b) = b {
+                    self.copy(b.name, "branch name");
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn log_key(&mut self, code: KeyCode) -> bool {
+        let c = self.log_commit().cloned();
+        match code {
+            KeyCode::Char('j') | KeyCode::Down
+                if self.log_more && self.log_cursor + 1 >= self.commits.len() =>
+            {
+                self.log_load_more();
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.log_cursor = self.commits.len().saturating_sub(1);
+                self.fix_log_cursor(false);
+                self.preview_follow(Pane::Log);
+                self.log_load_more();
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.log_cursor = 0;
+                self.fix_log_cursor(true);
+                self.preview_follow(Pane::Log);
+            }
+            KeyCode::Char('r') => {
+                let Some(c) = c else { return true };
+                self.dispatch(GitOp::RewordLoad {
+                    sha: c.sha_or_short(),
+                });
+                self.last_status_msg = Some(format!("reword {}...", c.sha_short));
+            }
+            KeyCode::Char('c') => {
+                let Some(c) = c else { return true };
+                self.confirm(
+                    format!("check out {} (detached HEAD) ? ", c.sha_short),
+                    GitOp::BranchWrite {
+                        args: ops::commit::checkout_detached_argv(&c.sha_or_short()),
+                        ok: format!("HEAD detached at {}", c.sha_short),
+                    },
+                );
+            }
+            KeyCode::Char('y') => {
+                if let Some(c) = c {
+                    self.copy(c.sha_short, "SHA");
+                }
+            }
+            KeyCode::Char('Y') if self.in_progress.is_some() => return false,
+            KeyCode::Char('Y') => {
+                if let Some(c) = c {
+                    self.copy(c.sha_or_short(), "full SHA");
+                }
+            }
+            KeyCode::Char('/') => {
+                let cur = self.log_query.search.clone().unwrap_or_default();
+                let f = Form::new(
+                    "search log: text = message, s/text = -S, a/name = author (empty clears)",
+                    "search",
+                )
+                .field("search", &cur);
+                self.open_form(f, FormPurpose::LogSearch);
+            }
+            KeyCode::Char('f') => {
+                let cur = self
+                    .log_query
+                    .path
+                    .clone()
+                    .or_else(|| self.status.get(self.status_cursor).map(|f| f.path.clone()))
+                    .unwrap_or_default();
+                let f = Form::new(
+                    "file history: path, follows renames (empty clears)",
+                    "filter",
+                )
+                .field("path", &cur);
+                self.open_form(f, FormPurpose::LogPath);
+            }
+            KeyCode::Char('M') => {
+                self.log_query.no_merges = !self.log_query.no_merges;
+                self.reload_log();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The stash a pane / popup key acts on.
+    fn stash_key(&mut self, code: KeyCode, idx: Option<usize>, message: Option<String>) -> bool {
+        match code {
+            KeyCode::Char('n') => {
+                let f = Form::new("stash push", "stash")
+                    .field("message", "")
+                    .toggle("--keep-index", false)
+                    .toggle("--include-untracked", false)
+                    .toggle("--staged (only what is staged)", false);
+                self.open_form(f, FormPurpose::StashPush);
+            }
+            KeyCode::Char(c @ ('a' | 'p')) => {
+                let Some(idx) = idx else { return true };
+                let verb = if c == 'a' { "apply" } else { "pop" };
+                self.dispatch(GitOp::StashEntry { verb, idx });
+                self.close_stashes();
+            }
+            KeyCode::Char('d') => {
+                let Some(idx) = idx else { return true };
+                self.confirm(
+                    format!("drop stash@{{{idx}}} ? "),
+                    GitOp::StashEntry { verb: "drop", idx },
+                );
+            }
+            KeyCode::Char('r') => {
+                let Some(idx) = idx else { return true };
+                let f = Form::new(
+                    format!("rename stash@{{{idx}}} (git: drop + store; it becomes stash@{{0}})"),
+                    "rename",
+                )
+                .field("message", &message.unwrap_or_default());
+                self.open_form(f, FormPurpose::StashRename { idx });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn stash_pane_key(&mut self, code: KeyCode) -> bool {
+        let st = self.stash_pane.get(self.stash_cursor).cloned();
+        self.stash_key(code, st.as_ref().map(|s| s.idx), st.map(|s| s.message))
+    }
+
+    /// `P`: the push popup (`-u` preselected without an upstream).
+    fn open_push(&mut self) {
+        let Some(head) = self.head_branch() else {
+            self.last_status_msg = Some("push: HEAD is detached".into());
+            return;
+        };
+        let remote = self.push_remote();
+        let labels: Vec<String> = PushMode::ALL
+            .iter()
+            .map(|m| m.label(&remote, &head.name))
+            .collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let pre = if head.upstream.is_none() {
+            &labels[2]
+        } else {
+            &labels[0]
+        };
+        let title = match &head.upstream {
+            Some(u) => format!("push {} -> {u}", head.name),
+            None => format!("push {} (no upstream yet)", head.name),
+        };
+        let f = Form::new(title, "push").choice("mode", &refs, pre);
+        self.open_form(
+            f,
+            FormPurpose::Push {
+                branch: head.name,
+                remote,
+            },
+        );
+    }
+
+    /// `p`: the pull popup.
+    fn open_pull(&mut self) {
+        let labels: Vec<&str> = PullMode::ALL.iter().map(|m| m.label()).collect();
+        let f = Form::new("pull", "pull").choice("mode", &labels, PullMode::FfOnly.label());
+        self.open_form(f, FormPurpose::Pull);
+    }
+
+    /// `d` in the Preview: discard the hunk under the cursor (or the `V`
+    /// lines) from the work tree, after `y/N`.
+    fn discard_in_preview(&mut self) {
+        let label = self.diff.label().to_string();
+        let unstaged_diff = label.starts_with("diff: ") && !label.starts_with("diff: staged ");
+        if !unstaged_diff {
+            self.last_status_msg =
+                Some("discard: preview an unstaged file from Status first".into());
+            return;
+        }
+        match self.diff.discard_patch() {
+            Ok((patch, what)) => {
+                self.diff.visual = None;
+                self.confirm(
+                    format!("discard the {what} from the work tree ? "),
+                    GitOp::DiscardPatch { patch },
+                );
+            }
+            Err(e) => self.last_status_msg = Some(e),
+        }
+    }
+
+    /// `o` in the Preview: the file under the cursor at its new-side line.
+    fn open_from_preview(&mut self) {
+        let (Some(file), Some(repo)) = (
+            self.diff.current_file_path(),
+            self.current_repo().map(|r| r.path.clone()),
+        ) else {
+            self.last_status_msg = Some("open: cursor must be inside a hunk".into());
+            return;
+        };
+        self.pending_action = Some(TabAction::OpenAt {
+            path: repo.join(file),
+            line: self.diff.current_new_line(),
+            col: None,
+        });
+    }
+}
+
+/// The Status pane's keys (Here + `?`).
+const STATUS_KEYS: &[(&str, &str)] = &[
+    ("h/l Left/Right", "move between columns / Preview"),
+    ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
+    ("Enter", "review the file's changes"),
+    ("s/u", "stage / unstage the file"),
+    (
+        "d",
+        "discard the file's changes (untracked: delete it); y/N",
+    ),
+    ("+/U", "stage all / unstage all"),
+    ("c", "commit (inline editor, LLM draft)"),
+    (
+        "a",
+        "amend HEAD, editing its message (warns when HEAD is pushed)",
+    ),
+    (
+        "A",
+        "amend HEAD with what is staged, message kept (--no-edit)",
+    ),
+    ("y", "copy the file's path"),
+    ("o", "open the file in the Editor"),
+    ("M", "resolve the conflicted (U/U) file"),
+    ("P/p", "push / pull popup"),
+    ("H/T", "PRs / stash popup"),
+    ("Y/N", "continue / abort a rebase or merge"),
+    ("r/R", "repo / refresh"),
+];
+
+/// The Branches pane's keys.
+const BRANCH_KEYS: &[(&str, &str)] = &[
+    ("h/l Left/Right", "move between columns / Preview"),
+    ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
+    (
+        "Enter",
+        "check out (a remote branch as a tracking branch); on `remotes/` open / close the fold",
+    ),
+    (
+        "n",
+        "new branch from the cursor branch (prompt; checked out)",
+    ),
+    ("d", "delete the branch (-d; y/N; not the checked-out one)"),
+    ("D", "force delete (-D; type the branch name to confirm)"),
+    ("R", "rename the branch (prompt)"),
+    ("m", "merge it into HEAD (prompt with a --no-ff toggle)"),
+    ("b", "rebase HEAD onto it (y/N)"),
+    ("f", "fetch --all --prune"),
+    ("u", "set HEAD's upstream to it"),
+    ("y", "copy the branch name"),
+    ("P/p", "push / pull popup"),
+    ("H", "PRs (list / create)"),
+];
+
+/// The Log pane's keys.
+const LOG_KEYS: &[(&str, &str)] = &[
+    ("h/l Left/Right", "move between columns / Preview"),
+    (
+        "j/k Down/Up",
+        "cursor (past the last row: the next 200 commits)",
+    ),
+    ("Enter", "review the commit"),
+    ("g/G", "top / bottom (G loads 200 more)"),
+    (
+        "r",
+        "reword the commit (HEAD: amend --only; older: rebase -i)",
+    ),
+    ("I", "interactive rebase from the cursor commit"),
+    ("/", "search: text = message, s/text = -S, a/name = author"),
+    ("f", "file history: filter by a path (--follow)"),
+    ("M", "show / hide merge commits"),
+    ("y", "copy the short SHA"),
+    (
+        "Y",
+        "copy the full SHA (continues a rebase / merge in progress)",
+    ),
+    ("c", "check out the commit (detached HEAD; y/N)"),
+    ("N", "abort a rebase / merge in progress"),
+    ("P/p", "push / pull popup"),
+    ("R", "refresh"),
+];
+
+/// The Stashes pane's keys.
+const STASH_PANE_KEYS: &[(&str, &str)] = &[
+    (
+        "j/k Down/Up",
+        "select stash; past the edge -> pane below / above",
+    ),
+    ("Enter", "review the stash"),
+    ("a", "apply this stash"),
+    ("p", "pop this stash"),
+    ("d", "drop this stash (y/N)"),
+    (
+        "n",
+        "stash push: message, --keep-index, --include-untracked, --staged",
+    ),
+    ("r", "rename (git: drop + store; it becomes stash@{0})"),
+    ("T", "stash popup"),
+    ("h/l Left/Right", "move between columns / Preview"),
+];
+
+/// The stash popup's keys (`T`).
+const STASH_POPUP_KEYS: &[(&str, &str)] = &[
+    ("j/k", "select"),
+    ("Enter / l / D", "show the stash's diff in the Preview"),
+    ("a / p", "apply / pop the selected stash"),
+    ("d", "drop the selected stash (y/N)"),
+    (
+        "n",
+        "stash push: message, --keep-index, --include-untracked, --staged",
+    ),
+    ("r", "rename (git: drop + store; it becomes stash@{0})"),
+    ("R", "refresh the list"),
+    ("q / Esc", "close"),
+];
+
+/// The Preview pane's keys.
+const PREVIEW_KEYS: &[(&str, &str)] = &[
+    ("j/k g/G PgDn/PgUp", "scroll"),
+    ("]/[", "next / previous hunk"),
+    ("s/u", "stage / unstage the hunk"),
+    (
+        "d",
+        "discard the hunk from the work tree (y/N; index untouched)",
+    ),
+    (
+        "V then d",
+        "discard just the selected lines (Esc drops the selection)",
+    ),
+    ("o", "open the file in the Editor at this line"),
+    ("za zM zR", "fold one / all / none"),
+    ("gb", "blame"),
+    ("h Left", "-> left column"),
+    ("r/R", "repo / refresh"),
+];
+
+/// The interactive-rebase planner's keys.
+const REBASE_KEYS: &[(&str, &str)] = &[
+    (
+        "I (Log)",
+        "open the planner with the cursor commit as the base",
+    ),
+    ("j/k", "row"),
+    ("J/K", "move the row down / up"),
+    (
+        "p/s/f/d",
+        "pick / squash / fixup / drop (d on an exec line removes it)",
+    ),
+    ("e", "edit: stop after the commit to amend it (Y continues)"),
+    ("x", "add an `exec <command>` line after the row (prompt)"),
+    ("Enter", "execute: `git rebase -i` with this todo"),
+    ("Y / N", "rebase --continue / --abort"),
+    ("q/Esc", "cancel (no rebase started)"),
+];
+
+/// Keys inside a prompt / choice popup (push, pull, new branch, ...).
+const FORM_KEYS: &[(&str, &str)] = &[
+    ("Enter", "submit"),
+    ("Tab / Down, S-Tab / Up", "next / previous field"),
+    ("Space / Left / Right", "flip a toggle, cycle a choice"),
+    ("Esc", "cancel"),
+];
+
 /// Chords the review view answers, for the which-key sheet.
 const REVIEW_CHORDS: &[(&str, &str)] = &[
     ("z c", "collapse file"),
@@ -2761,6 +3982,16 @@ const REVIEW_CHORDS: &[(&str, &str)] = &[
     ("] f", "next file"),
     ("[ f", "previous file"),
 ];
+
+/// A write's result as an outcome: an error that says it stopped on
+/// conflicts becomes `Conflict` (the resolve popup opens).
+fn done_or_conflict(r: Result<String, String>) -> GitOutcome {
+    match r {
+        Ok(m) => GitOutcome::Done(m),
+        Err(e) if e.contains("conflicts") => GitOutcome::Conflict(e),
+        Err(e) => GitOutcome::Error(e),
+    }
+}
 
 fn clamp_cursor(cursor: &mut usize, len: usize) {
     if len == 0 {
@@ -2924,6 +4155,9 @@ impl Tab for GitTab {
         }
         if let Some(ui) = self.review.as_mut() {
             review::render::render(ui, frame, area);
+            if let Some((form, _)) = &self.form {
+                form.render(frame, frame.area());
+            }
             if self.body_modal.is_some() {
                 self.render_body_modal(frame, frame.area());
             }
@@ -2959,13 +4193,17 @@ impl Tab for GitTab {
         if self.rebase.is_some() {
             self.render_rebase(frame, frame.area());
         }
+        if let Some((form, _)) = &self.form {
+            form.render(frame, frame.area());
+        }
         if self.body_modal.is_some() {
             self.render_body_modal(frame, frame.area());
         }
     }
 
     fn captures_input(&self) -> bool {
-        self.review.is_some()
+        self.form.is_some()
+            || self.review.is_some()
             || self.dropdown_open
             || self.pending_confirm.is_some()
             || self.prs.is_some()
@@ -2990,6 +4228,36 @@ impl Tab for GitTab {
         // to its inner kludge editor. Quit outcomes drive finalize.
         if self.body_modal.is_some() {
             self.handle_body_modal(event);
+            return;
+        }
+
+        // A prompt / choice popup (push, pull, new branch, ...).
+        if self.form.is_some() {
+            self.handle_form_key(key);
+            return;
+        }
+
+        // y/N: before the review and the popups, which can ask too.
+        if let Some(confirm) = self.pending_confirm.take() {
+            let yes = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'));
+            if let Some(ui) = self.review.as_mut() {
+                ui.message = None;
+            }
+            if !yes {
+                let msg = "cancelled".to_string();
+                match self.review.as_mut() {
+                    Some(ui) => ui.message = Some(msg),
+                    None => self.last_status_msg = Some(msg),
+                }
+                return;
+            }
+            match confirm {
+                PendingConfirm::Op { op, .. } => self.dispatch(op),
+                PendingConfirm::AmendPushed { edit, message } => self.proceed_amend(edit, message),
+                PendingConfirm::ReviewDiscard { file, patch, .. } => {
+                    self.run_review_discard(file, patch)
+                }
+            }
             return;
         }
 
@@ -3026,23 +4294,6 @@ impl Tab for GitTab {
         // Interactive-rebase planner popup.
         if self.rebase.is_some() {
             self.handle_rebase_key(key.code);
-            return;
-        }
-
-        if let Some(confirm) = self.pending_confirm.clone() {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.pending_confirm = None;
-                    match confirm {
-                        PendingConfirm::Discard(p) => self.dispatch(GitOp::Discard(p)),
-                        PendingConfirm::Checkout(b) => self.dispatch(GitOp::Checkout(b)),
-                    }
-                }
-                _ => {
-                    self.pending_confirm = None;
-                    self.last_status_msg = Some("cancelled".into());
-                }
-            }
             return;
         }
 
@@ -3199,11 +4450,34 @@ impl Tab for GitTab {
                     self.diff_g_pending = true;
                     return;
                 }
+                // Discard the hunk / the `V` lines from the work tree.
+                KeyCode::Char('d') if key.modifiers.is_empty() => {
+                    self.discard_in_preview();
+                    return;
+                }
+                KeyCode::Char('V') => {
+                    self.diff.toggle_visual();
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.diff.visual = None;
+                    return;
+                }
+                KeyCode::Char('o') => {
+                    self.open_from_preview();
+                    return;
+                }
                 _ => {
                     self.diff.handle_event(event);
                     return;
                 }
             }
+        }
+
+        // Pane-specific keys first (Branches' `n d D R m b f u`, Log's
+        // `r c / f M`, ...); the rest are the tab-wide keys below.
+        if self.handle_pane_key(key.code) {
+            return;
         }
 
         match key.code {
@@ -3226,7 +4500,7 @@ impl Tab for GitTab {
             KeyCode::Char('k') | KeyCode::Up => self.step_vertical(layout::Dir::Up),
             KeyCode::Char('s') => self.stage_at_cursor(),
             KeyCode::Char('u') => self.unstage_at_cursor(),
-            KeyCode::Char('A') => {
+            KeyCode::Char('+') => {
                 self.dispatch(GitOp::StageAll);
                 self.last_status_msg = Some("staging all...".into());
             }
@@ -3236,14 +4510,8 @@ impl Tab for GitTab {
             }
             KeyCode::Char('d') => self.discard_at_cursor(),
             KeyCode::Char('c') => self.start_commit(),
-            KeyCode::Char('P') => {
-                self.dispatch(GitOp::Push);
-                self.last_status_msg = Some("pushing...".into());
-            }
-            KeyCode::Char('p') => {
-                self.dispatch(GitOp::Pull);
-                self.last_status_msg = Some("pulling...".into());
-            }
+            KeyCode::Char('P') => self.open_push(),
+            KeyCode::Char('p') => self.open_pull(),
             KeyCode::Char('H') => self.open_prs(),
             KeyCode::Char('T') => self.open_stashes(),
             KeyCode::Char('M') => self.open_resolve_for_cursor(),
@@ -3282,6 +4550,12 @@ impl Tab for GitTab {
                 (":q! / ZQ", "abort"),
             ];
         }
+        if self.form.is_some() {
+            return FORM_KEYS.to_vec();
+        }
+        if self.pending_confirm.is_some() {
+            return vec![("y", "confirm"), ("n/Esc", "cancel")];
+        }
         if self.review.is_some() {
             return review::KEYS
                 .iter()
@@ -3296,9 +4570,6 @@ impl Tab for GitTab {
                 ("Enter", "open"),
                 ("Esc", "cancel"),
             ];
-        }
-        if self.pending_confirm.is_some() {
-            return vec![("y", "confirm"), ("n/Esc", "cancel")];
         }
         if self.error.is_some() {
             return vec![("r", "rescan after editing config")];
@@ -3321,13 +4592,10 @@ impl Tab for GitTab {
             ];
         }
         if self.rebase.is_some() {
-            return vec![
-                ("j/k", "row"),
-                ("J/K", "reorder"),
-                ("p/s/f/d", "pick/squash/fixup/drop"),
-                ("x / Enter", "execute"),
-                ("q/Esc", "cancel"),
-            ];
+            return REBASE_KEYS.to_vec();
+        }
+        if self.stashes.is_some() {
+            return STASH_POPUP_KEYS.to_vec();
         }
         if let Some(ui) = self.prs.as_ref() {
             return match &ui.mode {
@@ -3357,65 +4625,19 @@ impl Tab for GitTab {
             };
         }
         match self.focus {
-            Pane::Status => vec![
-                ("h/l Left/Right", "move between columns / Preview"),
-                ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
-                ("Enter", "review the file's changes"),
-                ("s/u/d", "stage/unstage/discard"),
-                ("A/U", "stage all / unstage all"),
-                ("c", "commit"),
-                ("P/p", "push/pull"),
-                ("H/T", "PRs / stash"),
-                ("M", "resolve conflict"),
-                ("r/R", "repo/refresh"),
-            ],
-            Pane::Branches => vec![
-                ("h/l Left/Right", "move between columns / Preview"),
-                ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
-                ("Enter", "checkout"),
-                ("L", "-> Log"),
-                ("c", "commit"),
-                ("P/p", "push/pull"),
-                ("H", "PRs (list/create)"),
-                ("r/R", "repo/refresh"),
-            ],
-            Pane::Log => vec![
-                ("h/l Left/Right", "move between columns / Preview"),
-                ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
-                ("Enter", "review the commit"),
-                ("B", "-> Branches"),
-                ("c", "commit"),
-                ("I", "interactive rebase"),
-                ("Y/N", "rebase --continue / --abort"),
-                ("P/p", "push/pull"),
-                ("H", "PRs (list/create)"),
-                ("r/R", "repo/refresh"),
-            ],
+            Pane::Status => STATUS_KEYS.to_vec(),
+            Pane::Branches => BRANCH_KEYS.to_vec(),
+            Pane::Log => LOG_KEYS.to_vec(),
             Pane::Prs => vec![
                 ("j/k Down/Up", "select PR; past the top -> pane above"),
                 ("Enter", "review the PR (base..head)"),
                 ("H", "PR popup (create / approve / comment)"),
                 ("R", "refresh (gh pr list)"),
+                ("P/p", "push / pull popup"),
                 ("h/l Left/Right", "move between columns / Preview"),
             ],
-            Pane::Stashes => vec![
-                (
-                    "j/k Down/Up",
-                    "select stash; past the edge -> pane below / above",
-                ),
-                ("Enter", "review the stash"),
-                ("T", "stash popup (new / apply / pop / drop)"),
-                ("h/l Left/Right", "move between columns / Preview"),
-            ],
-            Pane::Diff => vec![
-                ("j/k g/G PgDn/PgUp", "scroll"),
-                ("]/[", "next/prev hunk"),
-                ("s/u", "stage/unstage hunk"),
-                ("za zM zR", "fold one / all / none"),
-                ("gb", "blame"),
-                ("h Left", "-> left column"),
-                ("r/R", "repo/refresh"),
-            ],
+            Pane::Stashes => STASH_PANE_KEYS.to_vec(),
+            Pane::Diff => PREVIEW_KEYS.to_vec(),
         }
     }
 
@@ -3429,6 +4651,10 @@ impl Tab for GitTab {
     fn help_here(&self) -> HelpSection {
         let title = if self.body_modal.is_some() {
             "Here: message editor"
+        } else if self.form.is_some() {
+            "Here: prompt"
+        } else if self.pending_confirm.is_some() {
+            "Here: confirm"
         } else if self.review.is_some() {
             return HelpSection {
                 title: "Here: review view",
@@ -3436,8 +4662,6 @@ impl Tab for GitTab {
             };
         } else if self.dropdown_open {
             "Here: repo dropdown"
-        } else if self.pending_confirm.is_some() {
-            "Here: confirm"
         } else if self.error.is_some() {
             "Here: no repo"
         } else if self.blame.is_some() {
@@ -3446,6 +4670,8 @@ impl Tab for GitTab {
             "Here: conflict resolution"
         } else if self.rebase.is_some() {
             "Here: interactive rebase"
+        } else if self.stashes.is_some() {
+            "Here: stash popup"
         } else if let Some(ui) = self.prs.as_ref() {
             match ui.mode {
                 PrMode::List => "Here: PR list",
@@ -3475,14 +4701,17 @@ impl Tab for GitTab {
                 title: "Git tab - navigation",
                 bindings: vec![
                     ("r", "Open the repo dropdown (j/k/Enter/Esc inside)"),
-                    ("R", "Refresh status / branches / log for the active repo"),
+                    (
+                        "R",
+                        "Refresh status / branches / log for the active repo (in Branches: rename)",
+                    ),
                     (
                         "h / l (Left / Right)",
                         "Move pane focus geometrically. Under 180 cols: any left-column pane -> Preview; `h` from the Preview returns to the left pane last active. From 180 cols (three columns): Branches / Log <-> Status / Stashes / PRs <-> Preview, landing on the pane level with the cursor row.",
                     ),
                     (
                         "B / S / L / D",
-                        "Direct shortcut: focus Branches, Status, Log, Preview",
+                        "Direct shortcut: focus Branches, Status, Log, Preview (in Branches `D` is force delete)",
                     ),
                     ("O / Z", "Focus the PRs / Stashes pane"),
                     (
@@ -3506,23 +4735,49 @@ impl Tab for GitTab {
                 bindings: review::KEYS.to_vec(),
             },
             HelpSection {
-                title: "Git tab - staging & commit",
+                title: "Git tab - Status pane",
+                bindings: STATUS_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - Branches pane",
+                bindings: BRANCH_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - Log pane",
+                bindings: LOG_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - Stashes pane",
+                bindings: STASH_PANE_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - Preview pane",
+                bindings: PREVIEW_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - push / pull",
                 bindings: vec![
-                    ("s", "Stage the file at the cursor (Status pane)"),
-                    ("u", "Unstage"),
-                    ("A", "Stage everything (`git add -A`)"),
-                    ("U", "Unstage everything (`git restore --staged .`)"),
-                    ("d", "Discard (y/N confirm)"),
-                    ("c", "Commit - inline kludge editor on .git/COMMIT_EDITMSG; :wq runs `git commit -F`, :q! aborts"),
+                    (
+                        "P",
+                        "Push popup: push / --force-with-lease (type the branch name to confirm) / -u <remote> <branch> (preselected without an upstream)",
+                    ),
+                    (
+                        "p",
+                        "Pull popup: ff-only / rebase / merge (`--no-rebase`); conflicts open the resolve popup",
+                    ),
+                    (
+                        "f (Branches)",
+                        "Fetch every remote, pruning deleted branches (`git fetch --all --prune`)",
+                    ),
+                    (
+                        "Y / N",
+                        "Continue / abort a rebase, merge or cherry-pick in progress (the header says which)",
+                    ),
                 ],
             },
             HelpSection {
-                title: "Git tab - branches & remote",
-                bindings: vec![
-                    ("Enter (Branches)", "Check out the selected branch (y/N confirm if working tree is dirty)"),
-                    ("P", "Push (`git push`)"),
-                    ("p", "Pull (`git pull --ff-only`)"),
-                ],
+                title: "Git tab - prompts",
+                bindings: FORM_KEYS.to_vec(),
             },
             HelpSection {
                 title: "Git tab - pull requests (requires `gh`)",
@@ -3542,48 +4797,26 @@ impl Tab for GitTab {
                 ],
             },
             HelpSection {
-                title: "Git tab - diff pane",
-                bindings: vec![
-                    ("] / [", "Next / previous hunk"),
-                    ("s / u (Diff)", "Stage / unstage the hunk under the cursor (`git apply --cached [--reverse]`)"),
-                    ("za / zo / zc", "Toggle / open / close the hunk fold under the cursor"),
-                    ("zM / zR", "Fold all / unfold all"),
-                    ("gb", "Blame the file under the cursor (`git blame --date=short`)"),
-                ],
-            },
-            HelpSection {
-                title: "Git tab - stash",
-                bindings: vec![
-                    ("T", "Open the stash popup"),
-                    ("n (in popup)", "Create a stash from current changes (inline message prompt)"),
-                    ("Enter / l / D", "Show selected stash diff in the Diff pane"),
-                    ("a / p", "Apply selected / pop top-most"),
-                    ("d", "Drop the selected stash"),
-                    ("R", "Refresh list"),
-                ],
+                title: "Git tab - stash popup",
+                bindings: STASH_POPUP_KEYS.to_vec(),
             },
             HelpSection {
                 title: "Git tab - interactive rebase",
-                bindings: vec![
-                    ("I (Log)", "Open the rebase planner using the cursor commit as the base (rebase = commits after it)"),
-                    ("j/k", "Move row cursor"),
-                    ("J / K", "Reorder: move the current row down / up"),
-                    ("p / s / f / d", "Pick / squash / fixup / drop the current commit"),
-                    ("x or Enter", "Execute: writes the todo + runs `git rebase --interactive <base>` (auto-accepts combined messages; reword via the editor tab after)"),
-                    ("Y", "`git rebase --continue` - call after resolving conflicts with `M`"),
-                    ("N", "`git rebase --abort` - bail out of the in-progress rebase"),
-                    ("q / Esc", "Cancel the planner (no rebase started)"),
-                ],
+                bindings: REBASE_KEYS.to_vec(),
             },
             HelpSection {
                 title: "Git tab - conflict resolution",
                 bindings: vec![
-                    ("M (Status, on a U/U file)", "Open the resolve popup"),
+                    (
+                        "M (Status, on a U/U file)",
+                        "Open the resolve popup (opens by itself when a merge / rebase / pull stops on conflicts)",
+                    ),
                     ("j/k or ]/[ (in popup)", "Next / previous hunk"),
                     ("o / t / b", "Pick ours / theirs / both for the current hunk"),
                     ("u", "Undo the choice for the current hunk"),
                     ("w / Enter", "Write the resolved file + `git add`"),
                     ("q / Esc", "Cancel without writing"),
+                    ("Y / N", "Continue / abort the rebase or merge"),
                 ],
             },
         ]
@@ -3632,7 +4865,7 @@ impl Tab for GitTab {
                 }
             }
             Pane::Log => {
-                if let Some(c) = self.commits.get(self.log_cursor) {
+                if let Some(c) = self.log_commit() {
                     attachments.push(Attachment::Text {
                         label: format!("commit {}: {}", c.sha_short, c.subject),
                         body: format!(
@@ -3686,6 +4919,16 @@ impl GitTab {
                 Style::default().fg(Color::LightYellow),
             ));
         }
+        if let Some(op) = self.in_progress {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("{} in progress - Y continue / N abort", op.to_uppercase()),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightYellow)
+                    .bold(),
+            ));
+        }
         if self.in_flight > 0 {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
@@ -3718,7 +4961,7 @@ impl GitTab {
         };
         layout::PaneCounts {
             files: self.status.len(),
-            branches: self.branches.len(),
+            branches: self.branch_rows().len(),
             commits: self.commits.len(),
             stashes: self.stash_pane.len(),
             prs,
@@ -3816,27 +5059,63 @@ impl GitTab {
 
     fn render_branches(&self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Branches;
-        let items: Vec<ListItem> = self
-            .branches
+        let rows = self.branch_rows();
+        let n_remote = self.branches.iter().filter(|b| b.remote).count();
+        let dim = Style::default().fg(Color::DarkGray);
+        let items: Vec<ListItem> = rows
             .iter()
-            .map(|b| {
-                let mark = if b.current { "* " } else { "  " };
-                let style = if b.current {
-                    Style::default().fg(Color::LightGreen).bold()
-                } else {
-                    Style::default().fg(Color::Gray)
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(mark, style),
-                    Span::styled(b.name.clone(), style),
-                ]))
+            .map(|row| match row {
+                BranchRow::Remotes => {
+                    let mark = if self.remotes_open { "- " } else { "+ " };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(mark, dim),
+                        Span::styled(
+                            format!("remotes/ ({n_remote})"),
+                            Style::default().fg(Color::LightBlue),
+                        ),
+                    ]))
+                }
+                BranchRow::Branch(i) => {
+                    let b = &self.branches[*i];
+                    let mark = if b.current {
+                        "* "
+                    } else if b.remote {
+                        "    "
+                    } else {
+                        "  "
+                    };
+                    let style = if b.current {
+                        Style::default().fg(Color::LightGreen).bold()
+                    } else if b.remote {
+                        Style::default().fg(Color::LightBlue)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    let mut spans = vec![
+                        Span::styled(mark, style),
+                        Span::styled(b.name.clone(), style),
+                    ];
+                    let track = ops::branch::track_label(b);
+                    if !track.is_empty() {
+                        let c = if b.gone {
+                            Color::LightRed
+                        } else {
+                            Color::LightYellow
+                        };
+                        spans.push(Span::styled(format!(" {track}"), Style::default().fg(c)));
+                    }
+                    if let Some(u) = &b.upstream {
+                        spans.push(Span::styled(format!(" -> {u}"), dim));
+                    }
+                    ListItem::new(Line::from(spans))
+                }
             })
             .collect();
         let block = pane_block(" Branches ", focused);
         let list = List::new(items).block(block).highlight_style(highlight(focused));
         let mut state = ListState::default();
-        if !self.branches.is_empty() {
-            state.select(Some(self.branch_cursor.min(self.branches.len() - 1)));
+        if !rows.is_empty() {
+            state.select(Some(self.branch_cursor.min(rows.len() - 1)));
         }
         frame.render_stateful_widget(list, area, &mut state);
     }
@@ -3932,22 +5211,42 @@ impl GitTab {
 
     fn render_log(&self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Log;
+        let graph_style = Style::default().fg(Color::LightMagenta);
         let items: Vec<ListItem> = self
             .commits
             .iter()
             .map(|c| {
-                let line = Line::from(vec![
-                    Span::styled(
+                let mut spans = Vec::with_capacity(6);
+                if !c.graph.is_empty() {
+                    spans.push(Span::styled(format!("{} ", c.graph), graph_style));
+                }
+                if !c.is_connector() {
+                    spans.push(Span::styled(
                         c.sha_short.clone(),
                         Style::default().fg(Color::LightYellow),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(c.subject.clone(), Style::default().fg(Color::Gray)),
-                ]);
-                ListItem::new(line)
+                    ));
+                    spans.push(Span::raw(" "));
+                    if !c.refs.is_empty() {
+                        spans.push(Span::styled(
+                            format!("({}) ", c.refs),
+                            Style::default().fg(Color::LightCyan),
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        c.subject.clone(),
+                        Style::default().fg(Color::Gray),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
-        let block = pane_block(" Log ", focused);
+        let n = ops::log::commit_count(&self.commits);
+        let title = format!(
+            " Log {n}{}{} ",
+            if self.log_more { "+" } else { "" },
+            self.log_query.describe()
+        );
+        let block = pane_block(&title, focused);
         let list = List::new(items).block(block).highlight_style(highlight(focused));
         let mut state = ListState::default();
         if !self.commits.is_empty() {
@@ -3966,12 +5265,7 @@ impl GitTab {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let line = if let Some(confirm) = &self.pending_confirm {
-            let prompt = match confirm {
-                PendingConfirm::Discard(p) => format!("discard `{p}` ? "),
-                PendingConfirm::Checkout(b) => {
-                    format!("checkout `{b}` (working tree dirty) ? ")
-                }
-            };
+            let prompt = confirm.prompt();
             Line::from(vec![
                 Span::styled(
                     format!(" {prompt}"),
@@ -4013,8 +5307,8 @@ impl GitTab {
         if let Some(ui) = self.review.as_mut() {
             return ui.paste(text);
         }
-        if let Some(StashMode::EnterMessage { buf }) = self.stashes.as_mut().map(|s| &mut s.mode) {
-            buf.push_str(&kludge_tab_api::paste_line(text));
+        if let Some((form, _)) = self.form.as_mut() {
+            form.paste(text);
         }
     }
 
@@ -4053,6 +5347,23 @@ impl GitTab {
     fn finalize_body_modal(&mut self, modal: BodyModal) {
         match modal.kind {
             BodyKind::Commit { msg_path } => self.finalize_commit(msg_path),
+            BodyKind::Amend { msg_path } => {
+                if self.take_message(&msg_path, "amend").is_some() {
+                    self.dispatch(GitOp::Amend {
+                        msg_file: Some(msg_path),
+                    });
+                    self.last_status_msg = Some("amending...".into());
+                }
+            }
+            BodyKind::Reword { sha, msg_path } => {
+                if self.take_message(&msg_path, "reword").is_some() {
+                    self.dispatch(GitOp::Reword {
+                        sha,
+                        msg_file: msg_path,
+                    });
+                    self.last_status_msg = Some("rewording...".into());
+                }
+            }
             BodyKind::Pr(action) => self.finalize_pr_action(action),
         }
     }
@@ -4062,6 +5373,10 @@ impl GitTab {
             BodyKind::Commit { msg_path } => {
                 let _ = std::fs::remove_file(&msg_path);
                 self.last_status_msg = Some("commit aborted".into());
+            }
+            BodyKind::Amend { msg_path } | BodyKind::Reword { msg_path, .. } => {
+                let _ = std::fs::remove_file(&msg_path);
+                self.last_status_msg = Some("aborted".into());
             }
             BodyKind::Pr(action) => {
                 let _ = std::fs::remove_file(&action.body_file);
@@ -4285,31 +5600,7 @@ impl GitTab {
 
     fn handle_stash_key(&mut self, code: KeyCode) {
         let Some(ui) = self.stashes.as_mut() else { return };
-        // Inline message prompt intercepts everything except Esc/Enter.
-        if let StashMode::EnterMessage { buf } = &mut ui.mode {
-            match code {
-                KeyCode::Esc => {
-                    ui.mode = StashMode::List;
-                }
-                KeyCode::Enter => {
-                    let msg = std::mem::take(buf);
-                    ui.mode = StashMode::Loading;
-                    self.dispatch(GitOp::StashPush(msg));
-                    // Refresh after the push lands. Done message
-                    // shows in the status bar; list reloads when
-                    // the user re-opens the popup. For now, close
-                    // so the user immediately sees the status.
-                    self.close_stashes();
-                }
-                KeyCode::Backspace => {
-                    buf.pop();
-                }
-                KeyCode::Char(c) => buf.push(c),
-                _ => {}
-            }
-            return;
-        }
-        // Common navigation across all non-prompt modes.
+        // Common navigation across all modes.
         match code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.close_stashes();
@@ -4326,6 +5617,13 @@ impl GitTab {
         // Lightweight in-place mutations stay scoped to this borrow.
         let list_len = ui.list.len();
         let selected_idx = ui.list.get(ui.cursor).map(|s| s.idx);
+        let selected_msg = ui.list.get(ui.cursor).map(|s| s.message.clone());
+        if self.stash_key(code, selected_idx, selected_msg) {
+            return;
+        }
+        let Some(ui) = self.stashes.as_mut() else {
+            return;
+        };
         match code {
             KeyCode::Char('j') | KeyCode::Down => {
                 if list_len > 0 {
@@ -4341,9 +5639,6 @@ impl GitTab {
                 ui.mode = StashMode::Loading;
                 self.dispatch(GitOp::StashList);
             }
-            KeyCode::Char('n') => {
-                ui.mode = StashMode::EnterMessage { buf: String::new() };
-            }
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('D') => {
                 if let Some(idx) = selected_idx {
                     self.diff
@@ -4353,33 +5648,6 @@ impl GitTab {
                         Some(format!("stash@{{{idx}}}: loading diff into Diff pane..."));
                     self.close_stashes();
                     self.set_focus(Pane::Diff);
-                }
-            }
-            KeyCode::Char('a') => {
-                if let Some(idx) = selected_idx {
-                    self.dispatch(GitOp::StashApply(idx));
-                    self.close_stashes();
-                }
-            }
-            KeyCode::Char('p') => {
-                // Pop the *most recent* stash (git's default).
-                // Cursor doesn't matter — `git stash pop` always
-                // operates on stash@{0}.
-                self.dispatch(GitOp::StashPop);
-                self.close_stashes();
-            }
-            KeyCode::Char('d') => {
-                if let Some(idx) = selected_idx {
-                    // No y/N confirm for v1 — dropping a stash is
-                    // recoverable via reflog for ~30 days, and the
-                    // popup already requires `T` + `d` so there's
-                    // no accidental path.
-                    self.dispatch(GitOp::StashDrop(idx));
-                    // Refresh list in place.
-                    if let Some(ui) = self.stashes.as_mut() {
-                        ui.mode = StashMode::Loading;
-                    }
-                    self.dispatch(GitOp::StashList);
                 }
             }
             _ => {}
@@ -4721,7 +5989,14 @@ impl GitTab {
             }
             _ => {}
         }
-        if loading || count == 0 {
+        if loading {
+            return;
+        }
+        if count == 0 {
+            if code == KeyCode::Char('x') {
+                let f = Form::new("exec (runs in the repo)", "add").field("command", "");
+                self.open_form(f, FormPurpose::RebaseExec);
+            }
             return;
         }
         match code {
@@ -4768,13 +6043,34 @@ impl GitTab {
             KeyCode::Char('s') => self.set_rebase_action(cursor, RebaseAction::Squash),
             KeyCode::Char('f') => self.set_rebase_action(cursor, RebaseAction::Fixup),
             KeyCode::Char('d') => self.set_rebase_action(cursor, RebaseAction::Drop),
-            KeyCode::Char('x') | KeyCode::Enter => self.commit_rebase(),
+            KeyCode::Char('e') => self.set_rebase_action(cursor, RebaseAction::Edit),
+            KeyCode::Char('x') => {
+                let f = Form::new(
+                    "exec after this row (runs in the repo; a failure stops the rebase)",
+                    "add",
+                )
+                .field("command", "");
+                self.open_form(f, FormPurpose::RebaseExec);
+            }
+            KeyCode::Enter => self.commit_rebase(),
             _ => {}
         }
     }
 
     fn set_rebase_action(&mut self, idx: usize, action: RebaseAction) {
         if let Some(ui) = self.rebase.as_mut() {
+            // An exec row has no commit: `d` removes it, the rest ignore it.
+            if ui
+                .rows
+                .get(idx)
+                .is_some_and(|r| r.action == RebaseAction::Exec)
+            {
+                if action == RebaseAction::Drop {
+                    ui.rows.remove(idx);
+                    ui.cursor = idx.min(ui.rows.len().saturating_sub(1));
+                }
+                return;
+            }
             if let Some(row) = ui.rows.get_mut(idx) {
                 row.action = action;
             }
@@ -4791,7 +6087,7 @@ impl GitTab {
         let area = centered(full, 88, 80);
         kludge_tab_api::overlay::clear(frame, area);
         let title = format!(
-            " Rebase | base {} | {} | p/s/f/d | J/K reorder | x execute | q close ",
+            " Rebase | base {} | {} | p/s/f/d/e | x exec | J/K reorder | Enter execute | q close ",
             ui.base_sha, ui.base_subject,
         );
         let block = Block::default()
@@ -4809,7 +6105,7 @@ impl GitTab {
                 Style::default().fg(Color::DarkGray),
             ),
             None => Span::styled(
-                "p pick | s squash | f fixup | d drop | J/K reorder | x or Enter execute | note: combined messages auto-accept; reword via editor after",
+                "p pick | s squash | f fixup | d drop | e edit | x exec line | J/K reorder | Enter execute | reword: r in Log",
                 Style::default().fg(Color::DarkGray),
             ),
         };
@@ -4840,12 +6136,14 @@ impl GitTab {
                 } else {
                     Style::default().fg(Color::Gray)
                 };
+                let sha = if row.action == RebaseAction::Exec {
+                    String::new()
+                } else {
+                    format!("{} ", row.sha_short)
+                };
                 ListItem::new(Line::from(vec![
                     Span::styled(row.action.label(), action_style),
-                    Span::styled(
-                        format!("{} ", row.sha_short),
-                        Style::default().fg(Color::LightYellow),
-                    ),
+                    Span::styled(sha, Style::default().fg(Color::LightYellow)),
                     Span::styled(row.subject.clone(), subject_style),
                 ]))
             })
@@ -4863,10 +6161,10 @@ impl GitTab {
         kludge_tab_api::overlay::clear(frame, area);
         let title = match &ui.mode {
             StashMode::Loading => " Stashes | loading... ".to_string(),
-            StashMode::List => format!(" Stashes ({}) | j/k | Enter diff | n new | a apply | p pop | d drop | R refresh | q close ", ui.list.len()),
-            StashMode::EnterMessage { .. } => {
-                " New stash | type message | Enter save | Esc cancel ".to_string()
-            }
+            StashMode::List => format!(
+                " Stashes ({}) | j/k | Enter diff | n new | a apply | p pop | d drop | r rename | R refresh | q close ",
+                ui.list.len()
+            ),
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -4919,15 +6217,6 @@ impl GitTab {
                 let list = List::new(items)
                     .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
                 frame.render_stateful_widget(list, inner, &mut state);
-            }
-            StashMode::EnterMessage { buf } => {
-                let line = Line::from(vec![
-                    Span::styled(" message: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(buf.clone(), Style::default().fg(Color::White).bold()),
-                ]);
-                let col = line.width();
-                frame.render_widget(Paragraph::new(line), inner);
-                kludge_tab_api::place_cursor_at_col(frame, inner, col);
             }
         }
     }
@@ -5549,6 +6838,8 @@ pub(crate) struct DiffView {
     /// Two-keystroke chord state for `gg` and `z*`.
     pending_g: bool,
     pending_z: bool,
+    /// `V`: the anchor line of a line selection (to the cursor), for `d`.
+    visual: Option<usize>,
 }
 
 impl DiffView {
@@ -5565,6 +6856,7 @@ impl DiffView {
             viewport_h: 1,
             pending_g: false,
             pending_z: false,
+            visual: None,
         };
         v.set(label, body);
         v
@@ -5584,6 +6876,7 @@ impl DiffView {
         self.folded.clear();
         self.pending_g = false;
         self.pending_z = false;
+        self.visual = None;
 
         // Pass 1: classify each line. `seen_diff` distinguishes the
         // commit-message preamble (4-space-indented body) from in-diff
@@ -5828,6 +7121,128 @@ impl DiffView {
         Some(out)
     }
 
+    /// `V`: start (or drop) a line selection at the cursor.
+    pub fn toggle_visual(&mut self) {
+        self.visual = match self.visual {
+            Some(_) => None,
+            None => Some(self.cursor),
+        };
+    }
+
+    /// The new-side line number (1-based) under the cursor, from its
+    /// hunk header and the lines above it in the hunk.
+    pub fn current_new_line(&self) -> Option<u32> {
+        let h = self.cursor_hunk()?;
+        let start = self.hunks[h];
+        let (_, new_start) = parse_hunk_header(&self.lines[start].text)?;
+        let mut line = new_start.0;
+        for l in &self.lines[start + 1..self.cursor.max(start + 1)] {
+            if matches!(l.kind, DiffKind::Context | DiffKind::Add) {
+                line += 1;
+            }
+        }
+        Some(line.max(1))
+    }
+
+    /// The patch `d` discards: the hunk under the cursor, or just the
+    /// `V`-selected lines inside one hunk, as a reverse-mode patch for
+    /// `git apply --reverse` on the work tree (its new side is the work
+    /// tree: unselected additions stay as context, unselected removals
+    /// are dropped). Returns `(patch, "hunk" | "N line(s)")`.
+    pub fn discard_patch(&self) -> Result<(String, String), String> {
+        let h = self
+            .cursor_hunk()
+            .ok_or("cursor is not in a hunk (move with ]/[)")?;
+        let start = self.hunks[h];
+        let end = (start + 1..self.lines.len())
+            .find(|&i| {
+                matches!(self.lines[i].kind, DiffKind::HunkHeader)
+                    || self.lines[i].text.starts_with("diff --git")
+            })
+            .unwrap_or(self.lines.len());
+        let header_start = (0..start)
+            .rev()
+            .find(|&i| self.lines[i].text.starts_with("diff --git"))
+            .ok_or("no file header above the hunk")?;
+        let sel = match self.visual {
+            Some(a) => {
+                let (lo, hi) = (a.min(self.cursor), a.max(self.cursor));
+                if lo < start || hi >= end {
+                    return Err("selection spans hunks - one hunk at a time".into());
+                }
+                Some((lo, hi))
+            }
+            None => None,
+        };
+        let picked = |i: usize| sel.is_none_or(|(lo, hi)| lo <= i && i <= hi);
+        let mut body: Vec<String> = Vec::new();
+        let (mut old_n, mut new_n, mut changed) = (0u32, 0u32, 0usize);
+        let mut last_kept = true;
+        for i in start + 1..end {
+            let l = &self.lines[i];
+            match l.kind {
+                DiffKind::Add if picked(i) => {
+                    body.push(l.text.clone());
+                    new_n += 1;
+                    changed += 1;
+                    last_kept = true;
+                }
+                DiffKind::Add => {
+                    body.push(format!(" {}", &l.text[1..]));
+                    old_n += 1;
+                    new_n += 1;
+                    last_kept = true;
+                }
+                DiffKind::Delete if picked(i) => {
+                    body.push(l.text.clone());
+                    old_n += 1;
+                    changed += 1;
+                    last_kept = true;
+                }
+                DiffKind::Delete => last_kept = false,
+                _ if l.text.starts_with('\\') => {
+                    if last_kept {
+                        body.push(l.text.clone());
+                    }
+                }
+                _ => {
+                    body.push(l.text.clone());
+                    old_n += 1;
+                    new_n += 1;
+                    last_kept = true;
+                }
+            }
+        }
+        if changed == 0 {
+            return Err("no changed lines selected".into());
+        }
+        let ((old_start, _), (new_start, _)) = {
+            let (o, n) =
+                parse_hunk_header(&self.lines[start].text).ok_or("unreadable hunk header")?;
+            (o, n)
+        };
+        let mut out = String::new();
+        for l in &self.lines[header_start..start] {
+            if matches!(l.kind, DiffKind::HunkHeader) {
+                break;
+            }
+            out.push_str(&l.text);
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "@@ -{old_start},{old_n} +{new_start},{new_n} @@\n"
+        ));
+        for l in body {
+            out.push_str(&l);
+            out.push('\n');
+        }
+        let what = match sel {
+            Some(_) => format!("{changed} line(s)"),
+            None => "hunk".into(),
+        };
+        Ok((out, what))
+    }
+
     pub fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
@@ -5987,6 +7402,15 @@ impl DiffView {
             DiffKind::Other => Style::default().fg(Color::DarkGray),
         };
 
+        let selected = self.visual.is_some_and(|a| {
+            let (lo, hi) = (a.min(self.cursor), a.max(self.cursor));
+            lo <= idx && idx <= hi
+        });
+        let style = if selected {
+            style.bg(Color::Rgb(40, 40, 60))
+        } else {
+            style
+        };
         let mut spans = vec![gutter, Span::styled(line.text.clone(), style)];
 
         // For hunk headers, append a `▸ +N -M` (folded) or `▾ +N -M`
@@ -6006,6 +7430,20 @@ impl DiffView {
         }
         Line::from(spans)
     }
+}
+
+/// `@@ -a,b +c,d @@` -> `((a, b), (c, d))` (a missing count is 1).
+fn parse_hunk_header(text: &str) -> Option<((u32, u32), (u32, u32))> {
+    let rest = text.strip_prefix("@@ -")?;
+    let (old, rest) = rest.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let range = |s: &str| -> Option<(u32, u32)> {
+        match s.split_once(',') {
+            Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+            None => Some((s.parse().ok()?, 1)),
+        }
+    };
+    Some((range(old)?, range(new)?))
 }
 
 /// Classify one diff line by its prefix. `seen_diff` is true once we've
@@ -7468,6 +8906,7 @@ mod layout_render_tests {
             .map(|n| Branch {
                 name: (*n).into(),
                 current: *n == "main",
+                ..Branch::default()
             })
             .collect();
         t.commits = (0..40)
@@ -7476,6 +8915,7 @@ mod layout_render_tests {
                 subject: format!("commit {i}"),
                 author: "a".into(),
                 date: "2026-01-01".into(),
+                ..Commit::default()
             })
             .collect();
         t.pr_pane.list = serde_json::from_str::<Vec<Pr>>(
@@ -8355,6 +9795,47 @@ mod review_probes {
             .trim()
             .parse()
             .unwrap_or(0)
+    }
+
+    /// Status refresh on this repo: `select_repo` (which clears the
+    /// panes and dispatches `GitOp::Refresh`) until branches and the log
+    /// are back. Median of 15.
+    #[test]
+    #[ignore]
+    fn probe_refresh_time_kludge_repo() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let mut t = tab_on(&root);
+        let idx = t.repo_idx.unwrap();
+        let mut times = Vec::new();
+        let mut panes = Vec::new();
+        for _ in 0..15 {
+            let t0 = Instant::now();
+            t.select_repo(idx);
+            let mut panes_at = None;
+            while t.commits.is_empty() || t.branches.is_empty() {
+                t.poll();
+                if panes_at.is_none() && !t.branches.is_empty() {
+                    panes_at = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let all = t0.elapsed().as_secs_f64() * 1000.0;
+            times.push(all);
+            panes.push(panes_at.unwrap_or(all));
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        panes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "PROBE refresh: branches + status median {:.1} ms; with the log median {:.1} ms, min {:.1}, max {:.1} ({} log rows)",
+            panes[panes.len() / 2],
+            times[times.len() / 2],
+            times[0],
+            times[times.len() - 1],
+            t.commits.len()
+        );
     }
 
     /// Open time: Enter on a 50-file commit of this repo to first frame.

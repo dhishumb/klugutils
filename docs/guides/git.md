@@ -64,13 +64,90 @@ cursor.
 | `h` / `l` | Preview -> the left pane you were last in / left column -> Preview (three columns: column to column) |
 | `j` / `k` | Move the cursor |
 | `Enter` | Review what's under the cursor (Status file, Log commit, PR, stash); on a branch, check it out |
-| `s` / `u` / `d`, `A` / `U` | Stage / unstage / discard the file; all files |
+| `s` / `u` / `d`, `+` / `U` | Stage / unstage / discard the file; stage all / unstage all |
 | `c` | Commit (inline editor, LLM draft) |
-| `P` / `p` | Push / pull |
+| `P` / `p` | Push / pull popup |
 | `H` / `T` | PR popup (create / approve / comment / threads) / stash popup |
-| `I`, `Y` / `N` | Interactive rebase; continue / abort |
+| `I`, `Y` / `N` | Interactive rebase; continue / abort a rebase or merge |
 | `M` | Resolve a conflicted file |
 | `r` / `R` | Repo dropdown / refresh |
+
+Some keys mean something else in one pane - `?` lists the focused
+pane's keys first. The sections below are per pane.
+
+### Commits (Status and Log)
+
+- `a` in Status amends HEAD: the editor opens on its message, `:wq`
+  runs `git commit --amend` with what is staged. `A` amends keeping the
+  message (`--no-edit`). Amending a commit that is already on its
+  upstream asks first - you'd need a force push.
+- `r` in Log rewords the commit under the cursor: the editor opens on
+  its message. HEAD is amended (staged changes stay staged); an older
+  commit goes through `git rebase -i` with that commit marked `reword`,
+  the way lazygit does it (a dirty tree is autostashed). Merge commits
+  can't be reworded.
+- The rebase planner (`I`) adds `e` (stop after a commit to amend it;
+  `Y` continues) and `x` (an `exec <command>` line after the row);
+  `Enter` runs it.
+
+### Branches
+
+The pane lists local branches with `^ahead v behind` against their
+upstream and `-> origin/x`, then a `+ remotes/ (N)` row: `Enter` opens
+the remote branches.
+
+| Key | Action |
+| --- | ------ |
+| `Enter` | Check out; a remote branch becomes a local branch tracking it |
+| `n` | New branch from the cursor branch (checked out) |
+| `d` / `D` | Delete (`-d`, y/N) / force delete (`-D`, type the branch name) |
+| `R` | Rename |
+| `m` | Merge into HEAD (a `--no-ff` toggle in the prompt) |
+| `b` | Rebase HEAD onto it |
+| `f` | `git fetch --all --prune` |
+| `u` | Make it HEAD's upstream |
+| `y` | Copy the name |
+
+`P` asks how to push: plain, `--force-with-lease` (you type the branch
+name to confirm) or `-u origin <branch>` (picked for you when the
+branch has no upstream). `p` asks how to pull: ff-only, rebase or
+merge. A merge, rebase or pull that stops on conflicts opens the
+resolve popup on the first conflicted file; `Y` continues, `N` aborts,
+and the header says `REBASE in progress` / `MERGE in progress` until
+it's done.
+
+### Log
+
+The Log is `git log --graph --all`: every branch, merges included, the
+graph drawn in plain ASCII. It loads 200 commits; `G` (or moving past
+the last row) loads 200 more.
+
+| Key | Action |
+| --- | ------ |
+| `/` | Search: `text` searches messages, `s/text` the changes (`-S`), `a/name` authors; empty clears |
+| `f` | One file's history, across renames |
+| `M` | Show / hide merge commits |
+| `y` / `Y` | Copy the short / full SHA |
+| `c` | Check the commit out (detached HEAD, y/N) |
+| `r` | Reword |
+| `g` / `G` | Top / bottom |
+
+### Stashes
+
+In the Stashes pane (and the `T` popup) every key acts on the stash
+under the cursor: `a` apply, `p` pop, `d` drop (y/N), `n` stash push
+(message, `--keep-index`, `--include-untracked`, `--staged`), `r`
+rename. git can't rename a stash, so `r` drops it and stores the same
+commit again with the new message - it comes back as `stash@{0}`.
+
+### Discarding parts of a file
+
+In the Preview of an unstaged file, `d` discards the hunk under the
+cursor from the work tree; `V` selects lines first, so `V` ... `d`
+discards just those. The same keys work in the unstaged review. Both
+ask y/N and leave the index alone. `d` on an untracked file in Status
+deletes it (it asks first). `o` in the Preview or Status opens the file
+in the Editor.
 
 ## Review view
 
@@ -147,6 +224,7 @@ viewed marks, search — works the same either way.
 | `y` | Yank the line |
 | `s` / `u` | Stage the hunk (unstaged review) / unstage it (staged review) |
 | `V`, then `s` / `u` | Stage / unstage only the selected lines |
+| `d`, `V` then `d` | Discard the hunk / the selected lines from the work tree (unstaged review; y/N; the index is untouched) |
 | `t` | Unified / side by side (remembered for the session) |
 | `h` / `l` | File list / diff; in split, scroll both halves sideways (`h` at the left edge goes to the list) |
 | `j` / `k`, `Enter`, `v`, `c` (file list) | Move, jump to the file, toggle viewed, collapse |

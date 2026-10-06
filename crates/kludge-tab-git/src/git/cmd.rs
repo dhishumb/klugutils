@@ -93,18 +93,52 @@ pub enum StatusKind {
     Other,
 }
 
-#[derive(Clone, Debug)]
+/// One local or remote branch (`ops::branch::parse_branches`).
+#[derive(Clone, Debug, Default)]
 pub struct Branch {
+    /// Short name: `main`, or `origin/main` for a remote branch.
     pub name: String,
     pub current: bool,
+    /// Under `refs/remotes/` (listed under the `remotes/` fold).
+    pub remote: bool,
+    /// `%(upstream:short)`, when one is set.
+    pub upstream: Option<String>,
+    /// Ahead / behind the upstream (`%(upstream:track)`).
+    pub ahead: u32,
+    pub behind: u32,
+    /// The upstream is gone (deleted on the remote, pruned).
+    pub gone: bool,
 }
 
-#[derive(Clone, Debug)]
+/// One Log row: a commit, or (empty `sha_short`) a graph connector line.
+#[derive(Clone, Debug, Default)]
 pub struct Commit {
     pub sha_short: String,
+    /// The full id (empty on a connector row).
+    pub sha: String,
     pub subject: String,
     pub author: String,
     pub date: String,
+    /// The `--graph` prefix (`*`, `| *`, `|\`), ASCII.
+    pub graph: String,
+    /// `%D` decorations: `HEAD -> main, origin/main, tag: v1`.
+    pub refs: String,
+}
+
+impl Commit {
+    /// A graph connector row (no commit; the cursor skips it).
+    pub fn is_connector(&self) -> bool {
+        self.sha_short.is_empty()
+    }
+
+    /// The full id when known, else the short one.
+    pub fn sha_or_short(&self) -> String {
+        if self.sha.is_empty() {
+            self.sha_short.clone()
+        } else {
+            self.sha.clone()
+        }
+    }
 }
 
 /// One async git task the Git tab dispatches to the runtime. The result
@@ -120,8 +154,53 @@ pub enum GitOp {
     UnstageAll,
     Discard(String),
     Checkout(String),
-    Push,
-    Pull,
+    /// `P`'s popup: push `branch` in `mode`.
+    PushWith {
+        mode: crate::ops::remote::PushMode,
+        branch: String,
+    },
+    /// `p`'s popup: pull in `mode`.
+    PullWith(crate::ops::remote::PullMode),
+    /// `f` in Branches: `git fetch --all --prune`.
+    Fetch,
+    /// A branch write (`n` / `d` / `D` / `R` / `u` / remote checkout /
+    /// detached checkout): run `args`, report `ok`.
+    BranchWrite {
+        args: Vec<String>,
+        ok: String,
+    },
+    /// `m` / `b` in Branches: a merge or rebase; conflicts come back as
+    /// `GitOutcome::Conflict`.
+    Integrate {
+        args: Vec<String>,
+        what: String,
+    },
+    /// `a` / `A` in Status: is HEAD pushed? -> `GitOutcome::AmendChecked`.
+    AmendCheck {
+        edit: bool,
+    },
+    /// `git commit --amend` with `msg_file`, or `--no-edit` (`None`).
+    Amend {
+        msg_file: Option<PathBuf>,
+    },
+    /// `r` in Log: fetch `sha`'s message -> `GitOutcome::RewordMessage`.
+    RewordLoad {
+        sha: String,
+    },
+    /// Give `sha` the message in `msg_file` (`ops::commit::reword`).
+    Reword {
+        sha: String,
+        msg_file: PathBuf,
+    },
+    /// Reload the Log pane: the first `limit` rows of `query`.
+    LoadLog {
+        query: crate::ops::log::LogQuery,
+        limit: usize,
+    },
+    /// Reverse-apply `patch` to the work tree (discard a hunk / lines).
+    DiscardPatch {
+        patch: String,
+    },
     PrList,
     PrView(u64),
     /// Fetch a PR's cumulative diff via `gh pr diff <n>` and route it
@@ -132,16 +211,18 @@ pub enum GitOp {
     StashList,
     /// `git stash show -p stash@{idx}` — diff for the detail view.
     StashShow(usize),
-    /// `git stash push -m <msg>` (msg may be empty for the default
-    /// "WIP on <branch>" label). Triggered from the popup's `n` flow.
-    StashPush(String),
-    /// `git stash pop` — apply the most recent stash and drop it.
-    /// Bound to `p` in the popup.
-    StashPop,
-    /// `git stash apply stash@{idx}` — apply without dropping.
-    StashApply(usize),
-    /// `git stash drop stash@{idx}` — delete without applying.
-    StashDrop(usize),
+    /// `git stash push` with the popup's message and flags.
+    StashPush(crate::ops::stash::PushOpts),
+    /// `git stash pop|apply|drop stash@{idx}` — the cursor's entry.
+    StashEntry {
+        verb: &'static str,
+        idx: usize,
+    },
+    /// Rename `stash@{idx}` (drop + store with the new message).
+    StashRename {
+        idx: usize,
+        message: String,
+    },
     /// Pipe `patch` to `git apply --cached` (and `--reverse` when
     /// `reverse` is true). Used by hunk-level staging from the
     /// Diff pane: `s` stages forward, `u` unstages.
@@ -185,10 +266,12 @@ pub enum GitOp {
 
 #[derive(Debug)]
 pub enum GitOutcome {
+    /// Branches + status from a `Refresh`; its Log page arrives on its
+    /// own (`LogPage { refresh: true }`), so a slow graph never holds
+    /// the Status pane back.
     Refreshed {
         branches: Vec<Branch>,
         status: Vec<FileStatus>,
-        commits: Vec<Commit>,
     },
     Diff {
         label: String,
@@ -218,6 +301,32 @@ pub enum GitOutcome {
     StashPane(Vec<Stash>),
     /// `(ahead, behind)` of the current branch vs its upstream.
     AheadBehind(Option<(u32, u32)>),
+    /// What is in progress (`rebase` / `merge` / `cherry-pick`).
+    InProgress(Option<&'static str>),
+    /// `AmendCheck`'s answer, with HEAD's message for the editor.
+    AmendChecked {
+        edit: bool,
+        pushed: bool,
+        message: String,
+    },
+    /// `RewordLoad`'s answer.
+    RewordMessage {
+        sha: String,
+        message: Result<String, String>,
+    },
+    /// `LoadLog`'s answer, or a `Refresh`'s Log page (`refresh`); rows
+    /// for a query / limit that changed since are dropped.
+    LogPage {
+        query: crate::ops::log::LogQuery,
+        limit: usize,
+        rows: Result<Vec<Commit>, String>,
+        refresh: bool,
+    },
+    /// A merge / rebase / pull / reword stopped on conflicts: the tab
+    /// refreshes and opens the resolve popup on the first conflict.
+    Conflict(String),
+    /// A worktree discard landed: refresh and reload the Preview.
+    Discarded(Result<String, String>),
     /// The review view's file list (numstat + viewed marks). `token`
     /// names the review it was fetched for; stale ones are dropped.
     ReviewListed {
@@ -370,88 +479,9 @@ fn status_from_xy(xy: &str) -> StatusKind {
     }
 }
 
+/// Local and remote branches with ahead / behind (`ops::branch`).
 pub async fn branches(repo: PathBuf) -> Result<Vec<Branch>, String> {
-    let out = spawn_cmd("git")
-        .args([
-            "for-each-ref",
-            "--format=%(HEAD) %(refname:short)",
-            "refs/heads",
-        ])
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git branches failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text
-        .lines()
-        .filter_map(|l| {
-            let mut parts = l.splitn(2, ' ');
-            let head = parts.next()?;
-            let name = parts.next()?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            Some(Branch {
-                name,
-                current: head.trim() == "*",
-            })
-        })
-        .collect())
-}
-
-pub async fn log(repo: PathBuf, n: usize) -> Result<Vec<Commit>, String> {
-    let out = spawn_cmd("git")
-        .args([
-            "log",
-            "--no-merges",
-            "--date=short",
-            &format!("-n{n}"),
-            "--pretty=format:%h\x1f%s\x1f%an\x1f%ad",
-        ])
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git: {e}"))?;
-    if !out.status.success() {
-        // A repo with no commits yet (unborn HEAD) has an empty log.
-        let head = spawn_cmd("git")
-            .args(["rev-parse", "--verify", "-q", "HEAD"])
-            .current_dir(&repo)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if head.is_ok_and(|s| s.code() == Some(1)) {
-            return Ok(Vec::new());
-        }
-        return Err(format!(
-            "git log failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text
-        .lines()
-        .filter_map(|l| {
-            let mut parts = l.split('\x1f');
-            Some(Commit {
-                sha_short: parts.next()?.to_string(),
-                subject: parts.next()?.to_string(),
-                author: parts.next()?.to_string(),
-                date: parts.next()?.to_string(),
-            })
-        })
-        .collect())
+    crate::ops::branch::list(&repo).await
 }
 
 pub async fn diff_file(repo: PathBuf, path: String, staged: bool) -> Result<String, String> {
@@ -562,18 +592,6 @@ pub async fn discard(repo: PathBuf, path: String) -> Result<String, String> {
 pub async fn checkout(repo: PathBuf, branch: String) -> Result<String, String> {
     run_git(&repo, &["checkout", &branch]).await?;
     Ok(format!("checked out {branch}"))
-}
-
-pub async fn push(repo: PathBuf) -> Result<String, String> {
-    let out = run_git(&repo, &["push"]).await?;
-    let line = out.lines().last().unwrap_or("pushed");
-    Ok(format!("push: {line}"))
-}
-
-pub async fn pull(repo: PathBuf) -> Result<String, String> {
-    let out = run_git(&repo, &["pull", "--ff-only"]).await?;
-    let line = out.lines().last().unwrap_or("pulled");
-    Ok(format!("pull: {line}"))
 }
 
 // ---- PR support (via the `gh` CLI) ----------------------------------
@@ -1135,7 +1153,8 @@ pub fn parse_stash_line(line: &str) -> Option<Stash> {
     let idx_part = head.strip_prefix("stash@{")?.strip_suffix('}')?;
     let idx: usize = idx_part.parse().ok()?;
     // `WIP on <branch>: <subject>` or `On <branch>: <msg>`
-    let (branch_part, message_part) = rest.split_once(": ")?;
+    // A `git stash store -m <msg>` entry has no branch part: keep it.
+    let (branch_part, message_part) = rest.split_once(": ").unwrap_or(("", rest));
     let branch = branch_part
         .strip_prefix("WIP on ")
         .or_else(|| branch_part.strip_prefix("On "))
@@ -1184,78 +1203,6 @@ pub async fn stash_show(repo: PathBuf, idx: usize) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-pub async fn stash_push(repo: PathBuf, msg: String) -> Result<String, String> {
-    // `git stash push` (no -m) uses the auto "WIP on <branch>" label.
-    // With -m it uses the supplied message. Mirror that behaviour.
-    let mut cmd = spawn_cmd("git");
-    cmd.arg("stash").arg("push");
-    if !msg.trim().is_empty() {
-        cmd.arg("-m").arg(&msg);
-    }
-    let out = cmd
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git stash push: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let out_s = String::from_utf8_lossy(&out.stdout);
-        return Err(format!(
-            "git stash push failed: {}",
-            if err.trim().is_empty() {
-                out_s.trim().to_string()
-            } else {
-                err.trim().to_string()
-            }
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    Ok(stdout
-        .lines()
-        .next()
-        .map(|l| format!("stash: {}", l.trim()))
-        .unwrap_or_else(|| "stash: pushed".to_string()))
-}
-
-pub async fn stash_pop(repo: PathBuf) -> Result<String, String> {
-    let out = spawn_cmd("git")
-        .args(["stash", "pop"])
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git stash pop: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git stash pop failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok("stash: popped".to_string())
-}
-
-pub async fn stash_apply(repo: PathBuf, idx: usize) -> Result<String, String> {
-    let r = format!("stash@{{{idx}}}");
-    let out = spawn_cmd("git")
-        .args(["stash", "apply", &r])
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git stash apply: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git stash apply {r} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(format!("stash: applied {r}"))
 }
 
 /// Pipe `patch` to `git apply --cached` to stage just the hunks the
@@ -1469,43 +1416,6 @@ pub async fn rebase_execute(
     })
 }
 
-pub async fn rebase_continue(repo: PathBuf) -> Result<String, String> {
-    let out = spawn_cmd("git")
-        .args(["rebase", "--continue"])
-        .current_dir(&repo)
-        .env("GIT_EDITOR", "true")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git rebase --continue: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "rebase --continue: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok("rebase continued".into())
-}
-
-pub async fn rebase_abort(repo: PathBuf) -> Result<String, String> {
-    let out = spawn_cmd("git")
-        .args(["rebase", "--abort"])
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git rebase --abort: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "rebase --abort: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok("rebase aborted".into())
-}
-
 /// Resolve `owner/name` for the active repo via `gh repo view`. Used
 /// to build `gh api repos/{owner}/{name}/...` URLs for the review
 /// endpoints (`gh api` doesn't have a `--repo` flag that does this
@@ -1670,25 +1580,6 @@ pub fn pr_review_reply_with_file(
         ));
     }
     Ok(format!("PR #{number}: replied to thread"))
-}
-
-pub async fn stash_drop(repo: PathBuf, idx: usize) -> Result<String, String> {
-    let r = format!("stash@{{{idx}}}");
-    let out = spawn_cmd("git")
-        .args(["stash", "drop", &r])
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git stash drop: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git stash drop {r} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(format!("stash: dropped {r}"))
 }
 
 #[cfg(test)]

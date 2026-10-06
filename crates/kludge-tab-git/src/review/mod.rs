@@ -120,6 +120,13 @@ pub enum Cmd {
         patch: String,
         reverse: bool,
     },
+    /// `d`: reverse-apply this patch to the work tree (discard the hunk
+    /// or the selected lines of file `file`); the tab confirms first.
+    Discard {
+        file: usize,
+        patch: String,
+        what: String,
+    },
     /// Persist `viewed`.
     SaveViewed,
     /// Re-list and re-diff everything.
@@ -753,6 +760,49 @@ impl ReviewUi {
                 return None;
             }
         }
+        let (sec, patch, what) = self.selected_patch(reverse)?;
+        self.message = Some(format!(
+            "{} {what}...",
+            if reverse { "unstaging" } else { "staging" }
+        ));
+        Some(Cmd::Stage {
+            file: sec,
+            patch,
+            reverse,
+        })
+    }
+
+    /// `d`: discard the hunk under the cursor, or the `V` lines, from
+    /// the work tree. Only in the unstaged work-tree review; the patch
+    /// is built against the work-tree side (reverse mode) so it applies
+    /// with `git apply --reverse`, leaving the index alone.
+    fn discard(&mut self) -> Option<Cmd> {
+        if self.target.worktree_staged() != Some(false) {
+            self.message = Some("discard works in the unstaged work-tree review".into());
+            return None;
+        }
+        let untracked = self
+            .doc
+            .sections
+            .get(self.cursor.0)
+            .is_some_and(|s| s.entry.status == '?');
+        if untracked {
+            self.message = Some("untracked file - delete it with `d` in Status".into());
+            return None;
+        }
+        let (sec, patch, what) = self.selected_patch(true)?;
+        Some(Cmd::Discard {
+            file: sec,
+            patch,
+            what,
+        })
+    }
+
+    /// The patch for the hunk under the cursor, or the `V` selection
+    /// inside one hunk: `(section, patch, "hunk" | "N line(s)")`.
+    /// Clears the selection; sets `message` and returns `None` when
+    /// there is nothing to act on.
+    fn selected_patch(&mut self, reverse: bool) -> Option<(usize, String, String)> {
         let (sec, local) = self.cursor;
         let s = &self.doc.sections[sec];
         let Some(d) = s.diff.clone() else {
@@ -782,7 +832,7 @@ impl ReviewUi {
                         let h = s.hunk_of(&row);
                         if hunk.is_some() && hunk != h {
                             self.message =
-                                Some("selection spans hunks - stage one hunk at a time".into());
+                                Some("selection spans hunks - one hunk at a time".into());
                             return None;
                         }
                         hunk = h;
@@ -819,15 +869,7 @@ impl ReviewUi {
                 } else {
                     "hunk".into()
                 };
-                self.message = Some(format!(
-                    "{} {what}...",
-                    if reverse { "unstaging" } else { "staging" }
-                ));
-                Some(Cmd::Stage {
-                    file: sec,
-                    patch: p,
-                    reverse,
-                })
+                Some((sec, p, what))
             }
             Err(e) => {
                 self.message = Some(e);
@@ -1022,6 +1064,7 @@ impl ReviewUi {
             }
             KeyCode::Char('s') => return self.stage(false).into_iter().collect(),
             KeyCode::Char('u') => return self.stage(true).into_iter().collect(),
+            KeyCode::Char('d') => return self.discard().into_iter().collect(),
             KeyCode::Char('x') => {
                 let (sec, local) = self.cursor;
                 if let RowKind::Fold { run, .. } = self.doc.sections[sec].row(local) {
@@ -1074,6 +1117,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "Stage / unstage the hunk (work-tree reviews; `u` in the staged review)",
     ),
     ("V then s / u", "Stage / unstage just the selected lines"),
+    (
+        "d, V then d",
+        "Discard the hunk / the selected lines from the work tree (unstaged review; y/N confirm; the index is untouched)",
+    ),
     (
         "h / l, Enter",
         "File list / diff; Enter or l on a file jumps to it",

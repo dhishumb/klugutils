@@ -292,13 +292,25 @@ Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 | `]` / `[` (Diff)         | Next / previous hunk                    |
 | `za` / `zM` / `zR` (Diff)| Toggle fold / fold all / unfold all     |
 | `gb` (Diff)              | Blame popup for the file under cursor   |
-| `A` / `U`                | Stage all / unstage all                 |
+| `+` / `U`                | Stage all / unstage all                 |
 | `c`                      | Commit — inline kludge-editor on `.git/COMMIT_EDITMSG`; `:wq` runs `git commit -F`, `:q!` aborts |
-| `T`                      | Stash popup (`n` new · `a` apply · `p` pop · `d` drop · `R` refresh) |
+| `a` / `A` (Status)       | Amend HEAD editing its message / keeping it (`--no-edit`); asks when HEAD is pushed |
+| `y` / `o` (Status)       | Copy the path / open the file in the Editor |
+| `T`                      | Stash popup (`n` push form · `a` apply · `p` pop · `d` drop · `r` rename · `R` refresh) |
+| `a` / `p` / `d` / `n` / `r` (Stashes) | Apply / pop / drop (y/N) / push form / rename the cursor stash |
 | `M` (Status)             | Conflict resolve popup on a `U/U` row (`o`/`t`/`b` per hunk · `u` undo · `w` write & stage) |
-| `I` (Log)                | Interactive rebase planner (`p`/`s`/`f`/`d` actions · `J`/`K` reorder · `x` execute) |
-| `Y` / `N`                | `git rebase --continue` / `--abort` (works anywhere; useful after `M` resolves a paused step) |
-| `P` / `p`                | Push / pull (`--ff-only`)               |
+| `I` (Log)                | Interactive rebase planner (`p`/`s`/`f`/`d`/`e` actions · `x` exec line · `J`/`K` reorder · `Enter` execute) |
+| `Y` / `N`                | Continue / abort the rebase or merge in progress (works anywhere) |
+| `P` / `p`                | Push popup (plain · `--force-with-lease`, name typed · `-u origin <branch>`) / pull popup (ff-only · rebase · merge) |
+| `Enter` (Branches)       | Check out; a remote branch (under the `remotes/` fold) as a tracking branch |
+| `n` `d` `D` `R` (Branches) | New branch from the cursor / delete (-d, y/N) / force delete (-D, type the name) / rename |
+| `m` `b` `f` `u` `y` (Branches) | Merge into HEAD (`--no-ff` toggle) / rebase onto / fetch --all --prune / set HEAD's upstream / copy name |
+| `r` (Log)                | Reword the commit (HEAD: amend; older: scripted `rebase -i`) |
+| `/` `f` `M` (Log)        | Search (`text`, `s/text` = -S, `a/name`) / file history (`--follow`) / merges on-off |
+| `g` / `G` (Log)          | Top / bottom (`G` loads the next 200 commits) |
+| `y` / `Y` / `c` (Log)    | Copy short / full SHA / check out detached (y/N) |
+| `d`, `V` then `d` (Diff) | Discard the hunk / the selected lines from the work tree (y/N; index untouched) |
+| `o` (Diff)               | Open the file in the Editor at the cursor's line |
 | `H`                      | Open the PR popup (requires `gh`)       |
 
 PR popup keys (after `H`):

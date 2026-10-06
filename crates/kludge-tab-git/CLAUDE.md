@@ -293,6 +293,7 @@ write it just queued.
 | `o` | Open in the Editor at the new-side line (`TabAction::OpenAt`) |
 | `y` | Yank the line |
 | `s` / `u`, `V` | Stage / unstage the hunk or the selected lines |
+| `d`, `V` then `d` | Discard the hunk / lines from the work tree (unstaged review, `y/N`) |
 | `h` / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it |
 | `t` | Unified / side by side (remembered for the session; unified under a 120-col diff pane) |
 | `h` / `l` (split) | Scroll both halves sideways; `h` at column 0 goes to the file list |
@@ -346,8 +347,8 @@ pool). New spawns: use `spawn_cmd` / `spawn_std`, never
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `r`            | Open the repo dropdown                  |
-| `R`            | Refresh status / branches / log         |
+| `r`            | Open the repo dropdown (Log: reword; Stashes: rename) |
+| `R`            | Refresh status / branches / log (Branches: rename) |
 | `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Preview |
 | `O` / `Z`      | Focus PRs / Stashes                     |
 | `h` / `l` (`Left` / `Right`) | Two columns: Preview -> last left pane / left column -> Preview. Three (>= 180 cols): column 1 <-> column 2 <-> Preview, landing level with the cursor row |
@@ -370,38 +371,197 @@ summaries.
 | `Home` / `End`          | Top / bottom                          |
 | `Ctrl-d` / `Ctrl-u`     | Half-page down / up                   |
 | `Ctrl-f` / `Ctrl-b`, `PgDn` / `PgUp` | Full page down / up      |
+| `d`                     | Discard the hunk from the work tree (`y/N`) |
+| `V` then `d`, `Esc`     | Discard just the selected lines; `Esc` drops the selection |
+| `o`                     | Open the file in the Editor at the cursor's line |
 | `za`                    | Toggle the hunk under the cursor      |
 | `zo` / `zc`             | Open / close the hunk under the cursor |
 | `zM` / `zR`             | Fold all / unfold all                 |
 | `B` / `S` / `L`         | Leave the diff pane (focus Branches/Status/Log) |
 
-## Staging & commit
+## Pane keys (lazygit parity, v3.23)
+
+`handle_event` asks `handle_pane_key` first: a key that means
+something only in the focused pane (`status_key`, `branches_key`,
+`log_key`, `stash_pane_key`; the Preview's in its own block) is taken
+there, the rest fall through to the tab-wide keys. So a pane key
+shadows a tab-wide one **in that pane only**: `R` renames in Branches
+(refresh everywhere else), `D` force-deletes in Branches (focus Preview
+elsewhere), `r` rewords in Log / renames in Stashes (repo dropdown
+elsewhere), `c` checks a commit out in Log (commit elsewhere), `p`
+pops in Stashes (pull elsewhere), `M` toggles merges in Log (resolve
+elsewhere), `Y` copies the full SHA in Log unless a rebase / merge is
+in progress (then it continues, as everywhere). Each pane's table is
+one `const` (`STATUS_KEYS`, `BRANCH_KEYS`, `LOG_KEYS`,
+`STASH_PANE_KEYS`, `PREVIEW_KEYS`, `REBASE_KEYS`, `STASH_POPUP_KEYS`,
+`FORM_KEYS`) feeding both `hints()` (the `?` Here section) and
+`help_sections()`, so they can't drift; the test
+`parity_tests::every_new_key_is_in_here_and_the_help_modal` holds every
+key to both and to no Ctrl / Alt.
+
+**Operations live in `src/ops/`** - `branch.rs` (listing + writes),
+`remote.rs` (push / pull / fetch), `log.rs` (the graph listing),
+`commit.rs` (amend, reword, detached checkout, the work-tree discard,
+continue / abort), `stash.rs`. Each is a pure argv builder (unit-
+tested) plus an async runner through `ops::run` / `run_raw`, which use
+`cmd::spawn_cmd` (so the session's child env applies). The tab
+dispatches them as `GitOp`s (`BranchWrite { args, ok }`, `Integrate`,
+`PushWith`, `PullWith`, `Fetch`, `AmendCheck`, `Amend`, `RewordLoad`,
+`Reword`, `LoadLog`, `DiscardPatch`, `StashPush`, `StashEntry`,
+`StashRename`) on the worker and merges the `GitOutcome` in `poll`;
+`done_or_conflict` turns an error that says `conflicts` into
+`GitOutcome::Conflict`. Prompts and choice popups are one
+`kludge_tab_api::Form` at a time (`GitTab::form` with a `FormPurpose`);
+confirms are `PendingConfirm::Op { prompt, op }` (`y` dispatches the
+op), handled ahead of the review and the popups, so any of them can
+ask.
+
+**Safety.** Destructive ops confirm: discard / delete untracked,
+branch `-d`, rebase onto, detached checkout, stash drop, a hunk / line
+discard (`y/N`); force push and `-D` need the branch name typed into a
+form; amending a commit already on its upstream (`ops::commit::
+head_is_pushed`: an ancestor of `@{upstream}`, or without one on any
+remote branch) asks first (`PendingConfirm::AmendPushed`). A merge /
+rebase / pull / reword that stops on conflicts comes back as
+`Conflict`: the tab refreshes and opens the resolve popup on the first
+`U/U` file (`open_conflict_after_refresh`); `Y` / `N` continue / abort
+whatever is in progress (`ops::commit::in_progress` reads
+`rebase-merge` / `rebase-apply` / `MERGE_HEAD` / `CHERRY_PICK_HEAD`
+via one `git rev-parse --git-path ...` per refresh; the header shows
+`REBASE in progress - Y continue / N abort`).
+
+## Staging & commit (Status pane)
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `s` (Status)   | Stage the file at the cursor (`git add`) |
-| `u` (Status)   | Unstage (`git restore --staged`, falls back to `git reset HEAD`) |
-| `A` (Status)   | Stage all (`git add -A`)                |
-| `U` (Status)   | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`) |
-| `d` (Status)   | Discard (`y/N` confirm). Tracked → `git restore`; untracked → `rm`. |
-| `c`            | Commit — opens an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` (vim modes, no shell-out). `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts. Empty (post-comment-strip) message aborts. |
+| `s` / `u`      | Stage / unstage the file at the cursor  |
+| `+`            | Stage all (`git add -A`) - was `A` before v3.23 |
+| `U`            | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`) |
+| `d`            | Discard (`y/N`). Tracked -> `git restore`; untracked -> delete (the prompt says `delete untracked`) |
+| `c`            | Commit - an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` with an LLM draft. `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts |
+| `a`            | Amend HEAD: the editor opens on HEAD's message (a temp file); `:wq` runs `git commit --amend -F` (takes what is staged); `#` lines and an empty message abort |
+| `A`            | Amend HEAD keeping its message (`--amend --no-edit`) |
+| `y`            | Copy the file's path                    |
+| `o`            | Open the file in the Editor (`TabAction::OpenAt`) |
 
 Status pane uses a two-glyph `XY` column (left = staged / index,
 right = unstaged / working tree) backed by `FileStatus.xy`. The
 title bar shows live counts (`staged N | unstaged M`) so the user
 can verify what `git commit` would pick up at a glance.
 
-## Branches & remote
+## Branches pane
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `Enter` (Branches) | Check out the selected branch. `y/N` confirm if the working tree has uncommitted changes. |
-| `P`            | Push (`git push`)                       |
-| `p`            | Pull (`git pull --ff-only`)             |
+`ops::branch::list` runs `for-each-ref refs/heads refs/remotes` with
+`%(upstream:short)` and `%(upstream:track)`: locals first, then remote
+branches (a remote's `HEAD` symref skipped). Rows (`branch_rows`) are
+the locals, then a `+ remotes/ (N)` fold header (`- ` when open,
+`remotes_open`) and, open, the remotes indented. A local row shows its
+ahead / behind (`^1 v2`, `gone`) and `-> <upstream>`.
+
+| Key | Action |
+| --- | ------ |
+| `Enter` | Check out (`y/N` when the tree is dirty). A remote branch checks out as a tracking branch (`checkout --track origin/x`), or its local namesake when one exists. On the fold header: open / close |
+| `n` | New branch from the cursor branch (form), checked out (`checkout -b <name> <from>`) |
+| `d` | Delete (`branch -d`, `y/N`); refused for the checked-out branch and remote branches |
+| `D` | Force delete (`branch -D`): type the branch name to confirm |
+| `R` | Rename (form prefilled with the name) |
+| `m` | Merge the cursor branch into HEAD (form with a `--no-ff` toggle; `--no-edit`) |
+| `b` | Rebase HEAD onto the cursor branch (`y/N`) |
+| `f` | `git fetch --all --prune` |
+| `u` | Set HEAD's upstream to the cursor branch (`branch --set-upstream-to`) |
+| `y` | Copy the branch name |
+
+## Push / pull (anywhere but the Stashes pane's `p`)
+
+| Key | Action |
+| --- | ------ |
+| `P` | Push form, a choice: `push` / `--force-with-lease` (then type the branch name) / `-u <remote> <branch>` - preselected when HEAD has no upstream. The remote is `origin` when it exists, else the first one |
+| `p` | Pull form, a choice: `ff-only` (default) / `rebase` / `merge` (`--no-rebase --no-edit`) |
 
 After any successful write op, the tab refreshes status/branches/log
 so the UI reflects the new state. Failures land in the footer
 status line.
+
+## Log pane
+
+`ops::log::load` runs `git log --graph --all --decorate=short
+--format=%x1f%h%x1f%H%x1f%an%x1f%ad%x1f%D%x1f%s -n<limit>`. git's
+graph is ASCII already (`* | / \ _`); a line without the `\x1f`
+separator is a connector row (`Commit::is_connector`, empty
+`sha_short`) that the cursor skips (`fix_log_cursor`; `log_commit()`
+never returns one). Rows show `graph sha (refs) subject`. The title is
+` Log <n>[+] <filter> `, `+` while `log_more` (the last load filled
+`log_limit`).
+
+**Paging** reloads, it doesn't `--skip`: `G` (or `j` past the last row
+while `log_more`) adds `ops::log::PAGE` (200) to `log_limit` and
+re-runs with `-n<limit>`, so the graph's lanes stay continuous across
+pages. A refresh keeps the loaded limit. `LogPage` results for an old
+query / limit are dropped.
+
+| Key | Action |
+| --- | ------ |
+| `g` / `G` | Top / bottom (`G` loads 200 more) |
+| `r` | Reword: the editor opens on the commit's message; HEAD -> `commit --amend --only -F` (staged changes stay staged), older -> `rebase -i --autostash <sha>^` (`--root` for a root commit) with a `GIT_SEQUENCE_EDITOR` script that turns the todo's first `pick` into `reword` and a `GIT_EDITOR` script that writes the message - lazygit's way. Merge commits are refused |
+| `/` | Search form: `text` = `--grep` (any case), `s/text` = `-S`, `a/name` = `--author`; empty clears |
+| `f` | File history form (prefilled with the Status cursor's path): `--follow -- <path>`, no `--graph` / `--all`; empty clears |
+| `M` | Show / hide merges (`--no-merges`) |
+| `y` / `Y` | Copy the short / full SHA (`Y` continues instead while a rebase / merge is in progress) |
+| `c` | Check out the commit detached (`checkout --detach`, `y/N`) |
+| `Enter` / `I` | Review the commit / the rebase planner, as before |
+
+## Stashes (pane and the `T` popup)
+
+| Key | Action |
+| --- | ------ |
+| `a` / `p` | Apply / pop the **cursor** stash (`stash apply|pop stash@{n}`) |
+| `d` | Drop it (`y/N`) |
+| `n` | Stash push form: message, `--keep-index`, `--include-untracked`, `--staged` |
+| `r` | Rename: git has none, so `ops::stash::rename` drops the entry and `git stash store`s its commit again with `On <branch>: <message>` - it becomes `stash@{0}`, and the status line says so |
+
+## Discard (Preview and review)
+
+`d` on a hunk in the Preview (an unstaged `diff: <path>` only) or in the
+unstaged work-tree review, `V` then `d` for lines: a reverse-mode patch
+(its new side is the work tree: unselected additions kept as context,
+unselected removals dropped - `DiffView::discard_patch` /
+`review::diff::hunk_patch(.., reverse = true)`) piped to `git apply
+--reverse` **without** `--cached`, after `y/N`. The index is untouched.
+The review re-lists and re-diffs the file (`run_review_discard`), the
+Preview reloads (`GitOutcome::Discarded`). Untracked files are
+discarded with `d` in Status. `o` in the Preview opens the file at the
+cursor's new-side line (`DiffView::current_new_line`).
+
+## Copy
+
+`y` copies the branch name (Branches), the path (Status) or the short
+SHA (Log; `Y` the full one) through `GitTab::clipboard` (arboard; tests
+swap in a no-op) and says `copied <what>: <text>`; `last_copied` keeps
+it.
+
+## Interactive rebase
+
+`I` in the Log pane opens the rebase planner. Base = the commit
+under the cursor; the planner walks `<base>..HEAD` and lets the user
+pick / squash / fixup / drop / edit each commit and add `exec` lines.
+`Enter` runs `git rebase --interactive <base>` with
+`GIT_SEQUENCE_EDITOR` injecting the planner's todo (`rebase_todo`;
+`.git/kludge-rebase-todo`) and `GIT_EDITOR=true` auto-accepting
+combined squash messages. An `edit` stops the rebase (the header says
+so); amend (`a` / `A`) and `Y` continues.
+
+| Key                    | Action                                |
+| ---------------------- | ------------------------------------- |
+| `I` (Log)              | Open the planner for the cursor commit as base |
+| `j` / `k` (in popup)   | Move row cursor                       |
+| `J` / `K`              | Reorder: move current row down / up   |
+| `p` / `s` / `f` / `d`  | Set action (pick / squash / fixup / drop); `d` on an exec line removes it |
+| `e`                    | Edit: stop after this commit to amend it |
+| `x`                    | Add an `exec <command>` line after the row (form) - was "execute" before v3.23 |
+| `Enter`                | Execute the rebase                    |
+| `q` / `Esc`            | Cancel (no rebase started)            |
+| `Y` (any focus)        | Continue the rebase / merge in progress |
+| `N` (any focus)        | Abort it                              |
 
 ## Pull requests (via `gh`)
 
@@ -427,26 +587,6 @@ live in `lib.rs::handle_pr_key`, the data fetches in
 | `o` (detail)          | `gh pr view --web`                                |
 | `h` / `Backspace`     | Back (detail → list, threads → detail)            |
 | `q` / `Esc`           | Close                                             |
-
-## Interactive rebase
-
-`I` in the Log pane opens the rebase planner. Base = the commit
-under the cursor; the planner walks `<base>..HEAD` and lets the user
-pick / squash / fixup / drop each commit. Execute runs
-`git rebase --interactive <base>` with `GIT_SEQUENCE_EDITOR`
-injecting the planner's todo file (`.git/kludge-rebase-todo`) and
-`GIT_EDITOR=true` auto-accepting combined squash messages.
-
-| Key                    | Action                                |
-| ---------------------- | ------------------------------------- |
-| `I` (Log)              | Open the planner for the cursor commit as base |
-| `j` / `k` (in popup)   | Move row cursor                       |
-| `J` / `K`              | Reorder: move current row down / up   |
-| `p` / `s` / `f` / `d`  | Set action (pick / squash / fixup / drop) |
-| `x` / `Enter`          | Execute the rebase                    |
-| `q` / `Esc`            | Cancel (no rebase started)            |
-| `Y` (any focus)        | `git rebase --continue` after `M` resolves |
-| `N` (any focus)        | `git rebase --abort`                  |
 
 ## Blame view
 

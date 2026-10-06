@@ -26,7 +26,7 @@ fn is_real_repo(dir: &Path) -> bool {
 /// (`<workdir>/.git` is a text file `gitdir: <path>`), and bare
 /// repos (`workdir` itself contains HEAD + objects/). Returns None
 /// for everything else.
-fn resolve_gitdir(workdir: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_gitdir(workdir: &Path) -> Option<PathBuf> {
     let g = workdir.join(".git");
     if g.is_dir() {
         return g.join("HEAD").is_file().then_some(g);

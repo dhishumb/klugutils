@@ -3893,7 +3893,9 @@ mod glyph_guard_tests {
             });
             out.push(("git:log+diff".into(), buf));
 
-            // The commit-message editor, with its (failing) draft.
+            // The commit-message editor, with its (failing) draft. From
+            // Status: `c` in the Log pane checks out the commit instead.
+            press(&mut app, KeyCode::Char('S'), NONE);
             press(&mut app, KeyCode::Char('c'), NONE);
             let buf = settle(&mut app, 5, |t| !t.contains("drafting via"));
             out.push(("git:commit".into(), buf));
@@ -3948,6 +3950,62 @@ mod glyph_guard_tests {
                 settle(&mut app, 1, |t| t.contains("[+]")),
             ));
             press(&mut app, KeyCode::Char('q'), NONE);
+
+            // The push popup (no upstream yet: `-u` preselected).
+            press(&mut app, KeyCode::Char('P'), NONE);
+            out.push((
+                "git:push-form".into(),
+                settle(&mut app, 1, |t| t.contains("no upstream yet")),
+            ));
+            press(&mut app, KeyCode::Esc, NONE);
+
+            // A merge in the history: the Log draws `git log --graph`'s
+            // connector rows. Plumbing only, so the guard workspace's
+            // index and work tree stay as they are.
+            let plumb = |args: &[&str]| -> Option<String> {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_AUTHOR_NAME", "guard")
+                    .env("GIT_AUTHOR_EMAIL", "guard@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "guard")
+                    .env("GIT_COMMITTER_EMAIL", "guard@example.invalid")
+                    .output()
+                    .ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            };
+            let merged = plumb(&[
+                "commit-tree",
+                "HEAD~1^{tree}",
+                "-p",
+                "HEAD~1",
+                "-m",
+                "side work",
+            ])
+            .and_then(|side| {
+                plumb(&[
+                    "commit-tree",
+                    "HEAD^{tree}",
+                    "-p",
+                    "HEAD",
+                    "-p",
+                    &side,
+                    "-m",
+                    "Merge branch 'side'",
+                ])
+            })
+            .and_then(|m| plumb(&["update-ref", "refs/heads/main", &m]));
+            assert!(merged.is_some(), "guard merge");
+            press(&mut app, KeyCode::Char('L'), NONE);
+            press(&mut app, KeyCode::Char('R'), NONE);
+            let buf = settle(&mut app, 5, |t| {
+                t.contains("Merge branch") && t.contains("|/")
+            });
+            assert!(screen_text(&buf).contains("|/"), "{}", screen_text(&buf));
+            out.push(("git:log-graph".into(), buf));
         }
 
         // HTTP: a collection, a request with a URL (query params) and

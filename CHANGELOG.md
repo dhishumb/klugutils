@@ -6,6 +6,44 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Git tab: lazygit parity.** Amend (`a` edits HEAD's message, `A`
+  keeps it; a pushed HEAD asks first) and reword (`r` in Log: HEAD by
+  `--amend --only`, an older commit by a scripted `rebase -i`); the
+  rebase planner gains `e` (edit) and `x` (an exec line). Branches: `n`
+  new from the cursor, `d` / `D` delete (`-D` needs the name typed),
+  `R` rename, `m` merge (`--no-ff` toggle), `b` rebase onto, `f` fetch
+  `--all --prune`, `u` set upstream, remote branches under a `remotes/`
+  fold (`Enter` checks one out as a tracking branch), `^ahead v behind`
+  on every row. `P` / `p` open push (plain / `--force-with-lease` with
+  the name typed / `-u origin <branch>`, preselected without an
+  upstream) and pull (ff-only / rebase / merge) popups. The Log is
+  `git log --graph --all --decorate` in ASCII, paged by 200 (`G`),
+  merges included (`M` hides them), `/` searches (`--grep`, `s/` for
+  `-S`, `a/` for the author), `f` filters by a path (`--follow`), `y` /
+  `Y` copy the SHA, `c` checks a commit out detached. Stashes act on the
+  cursor entry (`a` / `p` / `d`), `n` pushes with a message and
+  `--keep-index` / `--include-untracked` / `--staged`, `r` renames (drop
+  + store). `d` in the Preview or the unstaged review discards the hunk,
+  `V` ... `d` the selected lines, from the work tree only. `y` copies a
+  branch name / path / SHA. A merge, rebase or pull that stops on
+  conflicts opens the resolve popup; `Y` / `N` continue / abort a merge
+  as well as a rebase, and the header says what is in progress.
+
+### Changed
+
+- Git tab keys that moved: stage all is `+` (`A` amends in Status); the
+  rebase planner executes on `Enter` (`x` adds an exec line). Pane keys
+  shadow tab-wide ones in that pane only: `R` renames in Branches, `D`
+  force-deletes there, `r` rewords in Log and renames in Stashes, `c`
+  checks out a commit in Log, `p` pops in Stashes, `M` toggles merges in
+  Log. The stash popup's `p` pops the selected stash, not `stash@{0}`,
+  and `d` asks first. The Log lists every branch with merges (it was
+  HEAD's first 50 non-merge commits).
+- A Git refresh lands branches + status and the Log page separately,
+  so a slow graph never holds the Status pane back.
+
 ## [3.23.0] — 2026-10-05
 
 ### Upgrading
