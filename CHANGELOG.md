@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.23.0] — 2026-10-05
+
 ### Upgrading
 
 Nothing to do. Scripts now run through a Bruno shim in front of the
