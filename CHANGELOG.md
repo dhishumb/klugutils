@@ -6,6 +6,14 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.24.0] — 2026-10-05
+
+### Upgrading
+
+Nothing to do. Two Git keys moved: stage-all is `+` (was `A`, now
+amend --no-edit) and the rebase planner runs on `Enter` (`x` adds an
+exec line).
+
 ### Added
 
 - **Git tab: lazygit parity.** Amend (`a` edits HEAD's message, `A`
