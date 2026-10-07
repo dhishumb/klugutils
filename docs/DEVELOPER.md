@@ -39,7 +39,7 @@ bit us on the way here.
 
 | File             | Responsibility                                                                                |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| `main.rs`        | App entry, Dioxus component tree, popup keybind/keydown handling, tray menu wiring            |
+| `main.rs`        | App entry, instance lock, Dioxus tree (search + Clips/Secrets tabs), keydown handling, tray    |
 | `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`), JSON I/O    |
 | `clipboard.rs`   | `Entry`, `State`, `Snapshot`, `SlotItem`; capture watcher; pin/unpin; save-as-secret; persist |
 | `secrets.rs`     | `SecretRef`, keyring v4 store init, per-id keychain CRUD, encrypted metadata I/O              |
@@ -161,9 +161,13 @@ cdhash and change every build. See gotcha #7.
 ### Settings as a view
 
 The popup hosts two views inside one Dioxus tree, switched by a
-`Signal<View>`. `View::Clipboard` renders the search bar + list;
-`View::Settings` renders `settings::SettingsPanel` with the same root
-container. We do **not** open a second native window (we tried; new
+`Signal<View>`. `View::Clipboard` renders the search field, the
+`clips · secrets` tab switch (`Signal<Tab>`, toggled by `Tab`) and the
+list; `View::Settings` renders `settings::SettingsPanel` with the same
+root container. The list is deliberately chrome-free: one `ClipRow` /
+`SecretRow` per item, a 2px left bar for pinned rows, a hairline between
+the pinned block and the rest, and nothing else. Slot hotkeys are not
+labelled in the UI; `Snapshot::nth` defines their order. We do **not** open a second native window (we tried; new
 webviews silently die on macOS unless force-shown post-init, see "Gotchas"
 below).
 

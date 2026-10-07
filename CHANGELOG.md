@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.2.0 — 2026-10-06
+
+**Compact popup.** Same features, a fraction of the chrome. The popup is
+now a search field over a list of one-line clips, with Secrets on their
+own tab.
+
+- Removed: the header bar (title, item count, Settings button), the
+  bordered `⌘⇧N` slot badges, `#id` labels, per-row character counts, the
+  📌 / 🔒 emoji, the `(hidden)` suffix, the uppercase section headers,
+  and the keybind-hint placeholder. Settings is reached with `⌘,`.
+- **Clips / Secrets tabs.** `Tab` (or clicking the tab name) switches.
+  Pinned clips sit at the top of the Clips tab with a 2px accent bar and
+  a hairline below them. The Secrets tab lists labels only.
+- Flat material: solid background, hairline border, 8px radius, 12px text,
+  3px row padding. No backdrop blur. About twice as many rows fit in the
+  same window.
+- Placeholder is `Search`; in save-secret mode it reads `Name this
+  secret, then ⏎`. A dim `paused` sits next to the tabs while capture is
+  paused.
+- Slot hotkeys `⌘⇧1`–`⌘⇧9` still work with the same ordering (pinned,
+  recent, secrets); they are just not drawn.
+- Internals: `SectionHeader`, `HistoryRow`, `Row`, `orig_idx` and the
+  section-jump logic are gone; rows take `Arc<str>` directly.
+
 ## v1.1.0 — 2026-10-05
 
 Memory audit + installer rework. No on-disk format changes; `config.json`

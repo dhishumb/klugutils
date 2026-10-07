@@ -31,22 +31,24 @@ you reuse, and stash the sensitive ones in the OS keychain.
 ## Why
 
 Most clipboard managers are GUI-first, mouse-first, and store history as
-plaintext on disk. Hoarder is keyboard-first (the popup is just a search bar
-+ list), tray-resident (no Dock icon, no Cmd-Tab clutter), and persists
-history **encrypted at rest** with a per-install key in `~/.hoarder/.key`.
+plaintext on disk. Hoarder is keyboard-first (the popup is a search field
+over a list of one-line clips, nothing else), tray-resident (no Dock icon,
+no Cmd-Tab clutter), and persists history **encrypted at rest** with a
+per-install key in `~/.hoarder/.key`.
 
 ## Features
 
 - **Global hotkey popup** — `Cmd+Shift+V` (rebindable) opens a focused
   search palette on the right edge of your screen.
-- **Slot hotkeys** — `Cmd+Shift+1` through `Cmd+Shift+9` paste a specific
-  history slot directly, no UI.
+- **Slot hotkeys** — `Cmd+Shift+1` through `Cmd+Shift+9` paste the Nth
+  row directly, no UI.
 - **Search-as-you-type** filtering with `↑↓` navigation and `Enter` to
   paste.
-- **Pinned section** — `Cmd+P` to pin/unpin; survives FIFO eviction and
-  app restarts.
-- **Secrets section** — `Cmd+E` to move an item out of history into the
-  OS keychain. Values are fetched on demand, never persisted in plaintext.
+- **Pinned clips** — `Cmd+P` to pin/unpin; pinned rows sit at the top with
+  a thin accent bar and survive FIFO eviction and restarts.
+- **Secrets tab** — `Cmd+E` moves a clip out of history into the OS
+  keychain; `Tab` switches to the Secrets tab to paste one. Values are
+  fetched on demand, never persisted in plaintext.
 - **In-popup Settings** — `Cmd+,` swaps the popup to a settings panel
   (theme, colors, layout, history size, hotkey, autostart, capture pause,
   password-manager skip).
@@ -86,7 +88,7 @@ Skip with `HOARDER_SKIP_CODESIGN=1`; skip the .app with
 `HOARDER_SKIP_MACAPP=1`. `./scripts/install.sh --help` lists every knob.
 
 ```bash
-hoarder --version   # → hoarder 1.1.0
+hoarder --version   # → hoarder 1.2.0
 ```
 
 ### Upgrading
@@ -137,7 +139,7 @@ open -a Hoarder     # or: hoarder &
 
 A tray icon appears in the menubar: left-click toggles the popup,
 right-click offers *Quit Hoarder*. Settings lives inside the popup via
-**`⌘,`** or the Settings button.
+**`⌘,`**.
 
 To start automatically on login: open Settings → Startup → "Launch at
 login".
@@ -181,7 +183,7 @@ small:
 
 ## Status
 
-**v1.1.0** — macOS verified; Linux / Windows code paths exist but aren't
+**v1.2.0** — macOS verified; Linux / Windows code paths exist but aren't
 tested. See [CHANGELOG](CHANGELOG.md) for known limitations.
 
 ## License

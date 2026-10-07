@@ -242,7 +242,7 @@ Next steps:
 
 Keybinds (full reference: docs/USER_GUIDE.md):
   ⌘⇧V        toggle popup          ⌘⇧1..9   paste slot N directly
-  ↑↓ / ⏎     select / paste        Tab      next section
+  ↑↓ / ⏎     select / paste        Tab      clips ⇄ secrets
   ⌘P         pin / unpin           ⌘E       save selected as a Secret
   ⌘⌫         delete selected secret
 

@@ -9,6 +9,7 @@ mod secrets;
 mod settings;
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clipboard::{Entry, EntryKind};
@@ -29,37 +30,39 @@ use dioxus::prelude::*;
 
 const THEME_CSS: &str = r#"<style>
 :root {
-  --hoarder-bg: rgba(40, 40, 42, 0.80);
-  --hoarder-fg: rgba(255, 255, 255, 0.92);
-  --hoarder-fg-secondary: rgba(255, 255, 255, 0.55);
-  --hoarder-fg-tertiary: rgba(255, 255, 255, 0.35);
+  --hoarder-bg: rgba(30, 30, 32, 0.97);
+  --hoarder-fg: rgba(255, 255, 255, 0.90);
+  --hoarder-fg-secondary: rgba(255, 255, 255, 0.50);
+  --hoarder-fg-tertiary: rgba(255, 255, 255, 0.30);
   --hoarder-border: rgba(255, 255, 255, 0.10);
-  --hoarder-hover: rgba(255, 255, 255, 0.06);
+  --hoarder-hover: rgba(255, 255, 255, 0.05);
   --hoarder-input-bg: rgba(255, 255, 255, 0.06);
   --hoarder-input-border: rgba(255, 255, 255, 0.12);
-  --hoarder-accent: rgba(10, 132, 255, 0.32);
-  --hoarder-accent-border: rgba(10, 132, 255, 0.60);
+  --hoarder-accent: rgba(10, 132, 255, 0.28);
+  --hoarder-accent-border: rgba(10, 132, 255, 0.90);
   --hoarder-badge-bg: rgba(255, 255, 255, 0.08);
   --hoarder-badge-border: rgba(255, 255, 255, 0.10);
 }
 @media (prefers-color-scheme: light) {
   :root {
-    --hoarder-bg: rgba(248, 248, 250, 0.85);
-    --hoarder-fg: rgba(0, 0, 0, 0.85);
-    --hoarder-fg-secondary: rgba(0, 0, 0, 0.55);
-    --hoarder-fg-tertiary: rgba(0, 0, 0, 0.40);
+    --hoarder-bg: rgba(250, 250, 250, 0.98);
+    --hoarder-fg: rgba(0, 0, 0, 0.86);
+    --hoarder-fg-secondary: rgba(0, 0, 0, 0.50);
+    --hoarder-fg-tertiary: rgba(0, 0, 0, 0.32);
     --hoarder-border: rgba(0, 0, 0, 0.10);
     --hoarder-hover: rgba(0, 0, 0, 0.04);
-    --hoarder-input-bg: rgba(255, 255, 255, 0.75);
+    --hoarder-input-bg: rgba(0, 0, 0, 0.04);
     --hoarder-input-border: rgba(0, 0, 0, 0.12);
-    --hoarder-accent: rgba(0, 110, 230, 0.18);
-    --hoarder-accent-border: rgba(0, 110, 230, 0.45);
-    --hoarder-badge-bg: rgba(0, 0, 0, 0.04);
+    --hoarder-accent: rgba(10, 132, 255, 0.16);
+    --hoarder-accent-border: rgba(10, 132, 255, 0.90);
+    --hoarder-badge-bg: rgba(0, 0, 0, 0.05);
     --hoarder-badge-border: rgba(0, 0, 0, 0.10);
   }
 }
 html, body { margin:0; padding:0; height:100%; overflow:hidden; background:transparent !important; }
 input::placeholder { color: var(--hoarder-fg-tertiary); }
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-thumb { background: var(--hoarder-border); border-radius: 3px; }
 </style>"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,33 +77,36 @@ enum View {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Clips,
+    Secrets,
+}
+
+impl Tab {
+    fn other(self) -> Tab {
+        match self {
+            Tab::Clips => Tab::Secrets,
+            Tab::Secrets => Tab::Clips,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum FilteredItem {
-    Entry {
-        entry: Entry,
-        kind: EntryKind,
-        orig_idx: usize,
-    },
-    Secret {
-        secret: SecretRef,
-        orig_idx: usize,
-    },
+    Entry { entry: Entry, kind: EntryKind },
+    Secret { secret: SecretRef },
 }
 
 impl FilteredItem {
-    fn orig_idx(&self) -> usize {
-        match self {
-            FilteredItem::Entry { orig_idx, .. } => *orig_idx,
-            FilteredItem::Secret { orig_idx, .. } => *orig_idx,
-        }
-    }
     fn key(&self) -> u64 {
         match self {
             FilteredItem::Entry { entry, .. } => entry.id,
-            FilteredItem::Secret { secret, .. } => secret.id,
+            FilteredItem::Secret { secret } => secret.id,
         }
     }
 }
+
 const SLOT_ACCELS: [&str; 9] = [
     "CmdOrCtrl+Shift+1",
     "CmdOrCtrl+Shift+2",
@@ -336,6 +342,7 @@ fn App() -> Element {
     let mut input = use_signal(String::new);
     let mut mode = use_signal(|| Mode::Search);
     let mut view = use_signal(|| View::Clipboard);
+    let mut tab = use_signal(|| Tab::Clips);
 
     use_future(move || async move {
         // Same trick as the config poller: `snapshot()` clones every entry
@@ -403,12 +410,15 @@ fn App() -> Element {
             cfg_read.text_color.clone(),
         ),
     };
+    let capture_paused = cfg_read.capture_paused;
     drop(cfg_read);
+    // Flat, solid, hairline-bordered. No blur, no header: the popup is a
+    // search field over a list and nothing else.
     let root_style = format!(
-        "font-family: -apple-system, system-ui, sans-serif; padding: 14px 16px; \
+        "font-family: -apple-system, system-ui, sans-serif; font-size: 12px; padding: 6px 8px 8px; \
          color: {fg}; background: {bg}; height: 100vh; box-sizing: border-box; \
-         outline: none; border-radius: 12px; display: flex; flex-direction: column; \
-         -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);"
+         outline: none; border-radius: 8px; border: 1px solid var(--hoarder-border); \
+         display: flex; flex-direction: column;"
     );
 
     let hide_window = {
@@ -423,6 +433,7 @@ fn App() -> Element {
 
     // Filter (Search mode) — in SaveSecret mode the input is the label, not a filter.
     let current_mode = *mode.read();
+    let current_tab = *tab.read();
     let input_str = input.read().clone();
     let q_trim: String = if matches!(current_mode, Mode::Search) {
         input_str.trim().to_lowercase()
@@ -431,45 +442,42 @@ fn App() -> Element {
     };
     let matches_text = |t: &str| q_trim.is_empty() || t.to_lowercase().contains(&q_trim);
 
+    // The visible list for the active tab. Clips: pinned first, then recent.
+    // Secrets: labels only.
     let snap_read = snap.read();
-    let total_count = snap_read.len();
+    let total_count = match current_tab {
+        Tab::Clips => snap_read.permanent.len() + snap_read.history.len(),
+        Tab::Secrets => snap_read.secrets.len(),
+    };
     let mut filtered: Vec<FilteredItem> = Vec::new();
-    {
-        let mut orig = 0usize;
-        for e in snap_read.permanent.iter() {
-            if matches_text(&e.text) {
+    match current_tab {
+        Tab::Clips => {
+            for e in snap_read.permanent.iter().filter(|e| matches_text(&e.text)) {
                 filtered.push(FilteredItem::Entry {
                     entry: e.clone(),
                     kind: EntryKind::Pinned,
-                    orig_idx: orig,
                 });
             }
-            orig += 1;
-        }
-        for e in snap_read.history.iter() {
-            if matches_text(&e.text) {
+            for e in snap_read.history.iter().filter(|e| matches_text(&e.text)) {
                 filtered.push(FilteredItem::Entry {
                     entry: e.clone(),
                     kind: EntryKind::Recent,
-                    orig_idx: orig,
                 });
             }
-            orig += 1;
         }
-        for s in snap_read.secrets.iter() {
-            if matches_text(&s.label) {
-                filtered.push(FilteredItem::Secret {
-                    secret: s.clone(),
-                    orig_idx: orig,
-                });
+        Tab::Secrets => {
+            for s in snap_read.secrets.iter().filter(|s| matches_text(&s.label)) {
+                filtered.push(FilteredItem::Secret { secret: s.clone() });
             }
-            orig += 1;
         }
     }
     drop(snap_read);
     let filtered_count = filtered.len();
-    // One shared list for the four keybind closures below. Each used to
-    // take its own `Vec` clone per render.
+    let pinned_count = filtered
+        .iter()
+        .filter(|i| matches!(i, FilteredItem::Entry { kind: EntryKind::Pinned, .. }))
+        .count();
+    // One shared list for the keybind closures below.
     let filtered = Rc::new(filtered);
 
     let paste_selected = {
@@ -486,7 +494,7 @@ fn App() -> Element {
                     FilteredItem::Entry { entry, .. } => {
                         paste::paste_text(entry.text.to_string()).await;
                     }
-                    FilteredItem::Secret { secret, .. } => match secrets::fetch(secret.id) {
+                    FilteredItem::Secret { secret } => match secrets::fetch(secret.id) {
                         Ok(value) => paste::paste_text(value).await,
                         Err(e) => eprintln!("hoarder: secret fetch failed: {e}"),
                     },
@@ -514,9 +522,7 @@ fn App() -> Element {
                 eprintln!("hoarder: nothing to save as secret");
                 return;
             };
-            mode.set(Mode::SaveSecret {
-                entry_id: entry.id,
-            });
+            mode.set(Mode::SaveSecret { entry_id: entry.id });
             input.set(String::new());
         }
     };
@@ -540,49 +546,24 @@ fn App() -> Element {
         let filtered = Rc::clone(&filtered);
         move || {
             let idx = *selected.peek();
-            let Some(FilteredItem::Secret { secret, .. }) = filtered.get(idx) else {
+            let Some(FilteredItem::Secret { secret }) = filtered.get(idx) else {
                 return;
             };
             clipboard::delete_secret(secret.id);
         }
     };
 
-    // Section-start indices in `filtered`. Used for Tab / Shift+Tab.
-    let section_starts: Vec<usize> = {
-        let mut v = Vec::new();
-        let mut last_kind: Option<u8> = None;
-        for (i, item) in filtered.iter().enumerate() {
-            let k = match item {
-                FilteredItem::Entry {
-                    kind: EntryKind::Pinned,
-                    ..
-                } => 0u8,
-                FilteredItem::Entry {
-                    kind: EntryKind::Recent,
-                    ..
-                } => 1u8,
-                FilteredItem::Secret { .. } => 2u8,
-            };
-            if last_kind != Some(k) {
-                v.push(i);
-                last_kind = Some(k);
-            }
-        }
-        v
+    let mut switch_tab = move || {
+        let next = tab.peek().other();
+        tab.set(next);
+        selected.set(0);
     };
 
     let sel = *selected.read();
 
-    let pause_label = if cfg_sig.read().capture_paused { "paused" } else { "" };
-    let (placeholder, header_label): (String, String) = match current_mode {
-        Mode::Search => (
-            "↑↓ row · Tab section · ⏎ paste · ⌘P pin · ⌘E secret · ⌘⌫ delete · ⌘, settings · Esc hide".into(),
-            "Hoarder".into(),
-        ),
-        Mode::SaveSecret { .. } => (
-            "Label for new secret (⏎ save · Esc cancel)".into(),
-            "New Secret".into(),
-        ),
+    let placeholder: &str = match current_mode {
+        Mode::Search => "Search",
+        Mode::SaveSecret { .. } => "Name this secret, then ⏎",
     };
 
     let current_view = *view.read();
@@ -590,7 +571,7 @@ fn App() -> Element {
     if current_view == View::Settings {
         return rsx! {
             div {
-                style: "{root_style}",
+                style: "{root_style} padding: 12px 14px;",
                 tabindex: "0",
                 autofocus: true,
                 onkeydown: move |e: KeyboardEvent| {
@@ -603,170 +584,141 @@ fn App() -> Element {
         };
     }
 
+    let tab_style = |t: Tab| {
+        if t == current_tab {
+            "color: var(--hoarder-fg); border-bottom: 1px solid var(--hoarder-accent-border);"
+        } else {
+            "color: var(--hoarder-fg-tertiary); border-bottom: 1px solid transparent;"
+        }
+    };
+
     rsx! {
         div {
             style: "{root_style}",
+            // Search field + tab switch on one line.
             div {
-                style: "display:flex; align-items:baseline; justify-content:space-between; \
-                        padding-bottom:8px; border-bottom:1px solid var(--hoarder-border);",
-                h1 { style: "margin:0; font-size:13px; font-weight:600; letter-spacing:0.04em; \
-                             text-transform:uppercase; opacity:0.7;", "{header_label}" }
-                div { style: "display:flex; gap:10px; align-items:center;",
-                    span { style: "font-size:11px; opacity:0.5; font-variant-numeric:tabular-nums;",
-                           if !pause_label.is_empty() {
-                               "{filtered_count} of {total_count} · {pause_label}"
-                           } else if filtered_count != total_count {
-                               "{filtered_count} of {total_count}"
-                           } else {
-                               "{total_count} items"
-                           }
-                    }
-                    button {
-                        r#type: "button",
-                        title: "Settings (⌘,)",
-                        style: "background:var(--hoarder-input-bg); border:1px solid var(--hoarder-input-border); \
-                                color:inherit; cursor:pointer; font-size:13px; \
-                                padding:3px 10px; border-radius:5px; line-height:1; \
-                                font-family:inherit; user-select:none;",
-                        onmousedown: move |_| view.set(View::Settings),
-                        "Settings"
+                style: "display:flex; align-items:center; gap:10px; \
+                        border-bottom:1px solid var(--hoarder-border); padding-bottom:4px;",
+                input {
+                    id: "hoarder-search",
+                    r#type: "text",
+                    autofocus: true,
+                    value: "{input_str}",
+                    placeholder: "{placeholder}",
+                    style: "flex:1; min-width:0; padding:4px 2px; background:transparent; border:none; \
+                            color:inherit; outline:none; font-size:12px; font-family:inherit;",
+                    oninput: move |e| input.set(e.value()),
+                    onkeydown: move |e: KeyboardEvent| {
+                        let m = e.modifiers();
+                        let cmd = m.contains(Modifiers::META) || m.contains(Modifiers::CONTROL);
+                        let in_save = matches!(*mode.peek(), Mode::SaveSecret { .. });
+                        match e.key() {
+                            Key::Escape => {
+                                if in_save {
+                                    mode.set(Mode::Search);
+                                    input.set(String::new());
+                                } else {
+                                    hide_window();
+                                }
+                            }
+                            Key::ArrowDown if !in_save => {
+                                e.prevent_default();
+                                let max = filtered_count.saturating_sub(1);
+                                let curr = *selected.peek();
+                                if curr < max { selected.set(curr + 1); }
+                            }
+                            Key::ArrowUp if !in_save => {
+                                e.prevent_default();
+                                let curr = *selected.peek();
+                                if curr > 0 { selected.set(curr - 1); }
+                            }
+                            // Tab / ⇧Tab: Clips ⇄ Secrets.
+                            Key::Tab if !in_save => {
+                                e.prevent_default();
+                                switch_tab();
+                            }
+                            Key::Enter => {
+                                e.prevent_default();
+                                // Copy mode out into a local so the peek() guard drops
+                                // BEFORE commit_save calls mode.set(...) — otherwise
+                                // generational_box panics with AlreadyBorrowed.
+                                let m_now = *mode.peek();
+                                match m_now {
+                                    Mode::Search => paste_selected(),
+                                    Mode::SaveSecret { entry_id } => commit_save(entry_id),
+                                }
+                            }
+                            Key::Backspace | Key::Delete if cmd && !in_save => {
+                                e.prevent_default();
+                                delete_secret_selected();
+                            }
+                            Key::Character(ref c) if cmd && !in_save && c.eq_ignore_ascii_case("p") => {
+                                e.prevent_default();
+                                toggle_pin_selected();
+                            }
+                            // ⌘, toggles Settings view (in-popup, no second window)
+                            Key::Character(ref c) if cmd && !in_save && c == "," => {
+                                e.prevent_default();
+                                view.set(View::Settings);
+                            }
+                            // Save-as-secret: ⌘E (E = encrypt).
+                            Key::Character(ref c) if cmd && !in_save && c.eq_ignore_ascii_case("e") => {
+                                e.prevent_default();
+                                enter_save_mode();
+                            }
+                            _ => {}
+                        }
+                    },
+                }
+                div {
+                    style: "display:flex; gap:8px; font-size:10px; letter-spacing:0.04em; \
+                            text-transform:uppercase; flex-shrink:0; user-select:none; padding-right:2px;",
+                    span { style: "cursor:pointer; padding-bottom:1px; {tab_style(Tab::Clips)}",
+                           onmousedown: move |_| { if *tab.peek() != Tab::Clips { switch_tab(); } },
+                           "clips" }
+                    span { style: "cursor:pointer; padding-bottom:1px; {tab_style(Tab::Secrets)}",
+                           onmousedown: move |_| { if *tab.peek() != Tab::Secrets { switch_tab(); } },
+                           "secrets" }
+                    if capture_paused {
+                        span { style: "color: var(--hoarder-fg-tertiary);", "paused" }
                     }
                 }
             }
-            input {
-                id: "hoarder-search",
-                r#type: "text",
-                autofocus: true,
-                value: "{input_str}",
-                placeholder: "{placeholder}",
-                style: "width:100%; padding:8px 4px; background:transparent; border:none; \
-                        color:inherit; outline:none; font-size:13px; font-family:inherit; \
-                        box-sizing:border-box; margin-top:4px;",
-                oninput: move |e| input.set(e.value()),
-                onkeydown: move |e: KeyboardEvent| {
-                    let m = e.modifiers();
-                    let in_save = matches!(*mode.peek(), Mode::SaveSecret { .. });
-                    match e.key() {
-                        Key::Escape => {
-                            if in_save {
-                                mode.set(Mode::Search);
-                                input.set(String::new());
-                            } else {
-                                hide_window();
-                            }
-                        }
-                        Key::ArrowDown if !in_save => {
-                            e.prevent_default();
-                            let max = filtered_count.saturating_sub(1);
-                            let curr = *selected.peek();
-                            if curr < max { selected.set(curr + 1); }
-                        }
-                        Key::ArrowUp if !in_save => {
-                            e.prevent_default();
-                            let curr = *selected.peek();
-                            if curr > 0 { selected.set(curr - 1); }
-                        }
-                        Key::Tab if !in_save && !section_starts.is_empty() => {
-                            e.prevent_default();
-                            let curr = *selected.peek();
-                            let next = if m.contains(Modifiers::SHIFT) {
-                                section_starts.iter().rev().find(|&&s| s < curr).copied()
-                                    .unwrap_or_else(|| *section_starts.last().unwrap())
-                            } else {
-                                section_starts.iter().find(|&&s| s > curr).copied()
-                                    .unwrap_or_else(|| section_starts[0])
-                            };
-                            selected.set(next);
-                        }
-                        Key::Enter => {
-                            e.prevent_default();
-                            // Copy mode out into a local so the peek() guard drops
-                            // BEFORE commit_save calls mode.set(...) — otherwise
-                            // generational_box panics with AlreadyBorrowed.
-                            let m_now = *mode.peek();
-                            match m_now {
-                                Mode::Search => paste_selected(),
-                                Mode::SaveSecret { entry_id } => commit_save(entry_id),
-                            }
-                        }
-                        Key::Backspace | Key::Delete
-                            if (m.contains(Modifiers::META) || m.contains(Modifiers::CONTROL))
-                                && !in_save =>
-                        {
-                            e.prevent_default();
-                            delete_secret_selected();
-                        }
-                        Key::Character(ref c)
-                            if c.eq_ignore_ascii_case("p")
-                                && (m.contains(Modifiers::META) || m.contains(Modifiers::CONTROL))
-                                && !in_save =>
-                        {
-                            e.prevent_default();
-                            toggle_pin_selected();
-                        }
-                        // ⌘, toggles Settings view (in-popup, no second window)
-                        Key::Character(ref c)
-                            if c == ","
-                                && (m.contains(Modifiers::META) || m.contains(Modifiers::CONTROL))
-                                && !in_save =>
-                        {
-                            e.prevent_default();
-                            view.set(View::Settings);
-                        }
-                        // Save-as-secret: ⌘E (E = encrypt). Less commonly bound globally
-                        // than ⌘⇧K and uses no Shift modifier so the popup intercepts cleanly.
-                        Key::Character(ref c)
-                            if c.eq_ignore_ascii_case("e")
-                                && (m.contains(Modifiers::META) || m.contains(Modifiers::CONTROL))
-                                && !in_save =>
-                        {
-                            e.prevent_default();
-                            enter_save_mode();
-                        }
-                        _ => {}
-                    }
-                },
-            }
+            // The list.
             div {
-                style: "flex:1; overflow-y:auto; margin-top:6px; padding-right:4px;",
+                style: "flex:1; overflow-y:auto; margin-top:4px;",
                 if filtered_count == 0 {
-                    div { style: "padding:24px 8px; opacity:0.45; font-size:13px; text-align:center;",
-                        if total_count == 0 {
-                            "Clipboard history is empty. Copy something."
-                        } else {
-                            "No matches."
+                    div { style: "padding:18px 6px; color: var(--hoarder-fg-tertiary); text-align:center;",
+                        match (current_tab, total_count) {
+                            (Tab::Clips, 0) => "Nothing copied yet.",
+                            (Tab::Secrets, 0) => "No secrets. Select a clip and press ⌘E.",
+                            _ => "No matches.",
                         }
                     }
                 }
-                {
-                    let pinned: Vec<(usize, FilteredItem)> = filtered.iter().enumerate()
-                        .filter(|(_, i)| matches!(i, FilteredItem::Entry { kind: EntryKind::Pinned, .. }))
-                        .map(|(i, it)| (i, it.clone())).collect();
-                    let recent: Vec<(usize, FilteredItem)> = filtered.iter().enumerate()
-                        .filter(|(_, i)| matches!(i, FilteredItem::Entry { kind: EntryKind::Recent, .. }))
-                        .map(|(i, it)| (i, it.clone())).collect();
-                    let secret_rows: Vec<(usize, FilteredItem)> = filtered.iter().enumerate()
-                        .filter(|(_, i)| matches!(i, FilteredItem::Secret { .. }))
-                        .map(|(i, it)| (i, it.clone())).collect();
-                    rsx! {
-                        if !pinned.is_empty() {
-                            SectionHeader { label: "Pinned" }
-                            for (flat_idx, item) in pinned.iter() {
-                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel, flat_idx: *flat_idx }
+                for (flat_idx, item) in filtered.iter().enumerate() {
+                    // Hairline between the pinned block and the rest.
+                    if flat_idx == pinned_count && pinned_count > 0 {
+                        div { style: "border-top:1px solid var(--hoarder-border); margin:3px 4px;" }
+                    }
+                    match item {
+                        FilteredItem::Entry { entry, kind } => rsx! {
+                            ClipRow {
+                                key: "{item.key()}",
+                                text: Arc::clone(&entry.text),
+                                pinned: matches!(kind, EntryKind::Pinned),
+                                selected: flat_idx == sel,
+                                flat_idx: flat_idx,
                             }
-                        }
-                        if !recent.is_empty() {
-                            SectionHeader { label: "Recent" }
-                            for (flat_idx, item) in recent.iter() {
-                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel, flat_idx: *flat_idx }
+                        },
+                        FilteredItem::Secret { secret } => rsx! {
+                            SecretRow {
+                                key: "{item.key()}",
+                                label: secret.label.clone(),
+                                selected: flat_idx == sel,
+                                flat_idx: flat_idx,
                             }
-                        }
-                        if !secret_rows.is_empty() {
-                            SectionHeader { label: "Secrets" }
-                            for (flat_idx, item) in secret_rows.iter() {
-                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel, flat_idx: *flat_idx }
-                            }
-                        }
+                        },
                     }
                 }
             }
@@ -774,125 +726,53 @@ fn App() -> Element {
     }
 }
 
+/// Shared row chrome: one line, ellipsised, accent background when selected.
+fn row_style(selected: bool, pinned: bool) -> String {
+    let bg = if selected {
+        "background: var(--hoarder-accent);"
+    } else {
+        ""
+    };
+    // Pinned rows get a 2px accent bar on the left instead of an icon.
+    let bar = if pinned {
+        "border-left: 2px solid var(--hoarder-accent-border); padding-left: 6px;"
+    } else {
+        "border-left: 2px solid transparent; padding-left: 6px;"
+    };
+    format!(
+        "display:block; padding:3px 6px; border-radius:4px; line-height:1.45; \
+         white-space:nowrap; overflow:hidden; text-overflow:ellipsis; {bar} {bg}"
+    )
+}
+
 #[component]
-fn SectionHeader(label: String) -> Element {
+fn ClipRow(text: Arc<str>, pinned: bool, selected: bool, flat_idx: usize) -> Element {
+    // One line: newlines and tabs collapse to a space, long text is cut by CSS.
+    let preview: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .take(200)
+        .collect();
     rsx! {
         div {
-            style: "padding:8px 8px 4px; font-size:10px; font-weight:600; \
-                    letter-spacing:0.08em; text-transform:uppercase; opacity:0.4;",
+            id: "hoarder-row-{flat_idx}",
+            style: "{row_style(selected, pinned)}",
+            title: "{preview}",
+            "{preview}"
+        }
+    }
+}
+
+#[component]
+fn SecretRow(label: String, selected: bool, flat_idx: usize) -> Element {
+    rsx! {
+        div {
+            id: "hoarder-row-{flat_idx}",
+            style: "{row_style(selected, false)}",
             "{label}"
         }
     }
 }
-
-#[component]
-fn Row(item: FilteredItem, selected: bool, flat_idx: usize) -> Element {
-    let orig = item.orig_idx();
-    let slot = if orig < 9 { Some(orig as u8 + 1) } else { None };
-    match item {
-        FilteredItem::Entry { entry, kind, .. } => rsx! {
-            HistoryRow {
-                entry: entry,
-                selected: selected,
-                slot: slot,
-                pinned: matches!(kind, EntryKind::Pinned),
-                flat_idx: flat_idx,
-            }
-        },
-        FilteredItem::Secret { secret, .. } => rsx! {
-            SecretRow { secret: secret, selected: selected, slot: slot, flat_idx: flat_idx }
-        },
-    }
-}
-
-#[component]
-fn SecretRow(secret: SecretRef, selected: bool, slot: Option<u8>, flat_idx: usize) -> Element {
-    let bg = if selected {
-        "background:var(--hoarder-accent); box-shadow:inset 0 0 0 1px var(--hoarder-accent-border);"
-    } else {
-        ""
-    };
-
-    #[cfg(target_os = "macos")]
-    let mod_prefix = "⌘⇧";
-    #[cfg(not(target_os = "macos"))]
-    let mod_prefix = "^⇧";
-
-    rsx! {
-        div {
-            id: "hoarder-row-{flat_idx}",
-            style: "display:flex; gap:8px; align-items:baseline; padding:6px 8px; \
-                    border-radius:6px; font-size:13px; line-height:1.3; \
-                    white-space:nowrap; overflow:hidden; {bg}",
-            if let Some(n) = slot {
-                span {
-                    style: "opacity:0.55; font-variant-numeric:tabular-nums; \
-                            font-family: ui-monospace, SFMono-Regular, monospace; font-size:10px; \
-                            flex-shrink:0; padding:1px 5px; border-radius:4px; \
-                            background:var(--hoarder-badge-bg); border:1px solid var(--hoarder-badge-border);",
-                    "{mod_prefix}{n}"
-                }
-            } else {
-                span { style: "opacity:0.35; font-variant-numeric:tabular-nums; \
-                               font-family: ui-monospace, SFMono-Regular, monospace; font-size:11px; flex-shrink:0;",
-                       "#{secret.id}" }
-            }
-            span { style:"flex-shrink:0;", "🔒" }
-            span { style: "overflow:hidden; text-overflow:ellipsis; flex:1; font-weight:500;", "{secret.label}" }
-            span { style: "opacity:0.4; font-size:11px; flex-shrink:0;", "(hidden)" }
-        }
-    }
-}
-
-#[component]
-fn HistoryRow(entry: Entry, selected: bool, slot: Option<u8>, pinned: bool, flat_idx: usize) -> Element {
-    let preview: String = entry
-        .text
-        .replace(['\n', '\t', '\r'], " ")
-        .chars()
-        .take(160)
-        .collect();
-    let len = entry.text.chars().count();
-    let bg = if selected {
-        "background:var(--hoarder-accent); box-shadow:inset 0 0 0 1px var(--hoarder-accent-border);"
-    } else {
-        ""
-    };
-
-    #[cfg(target_os = "macos")]
-    let mod_prefix = "⌘⇧";
-    #[cfg(not(target_os = "macos"))]
-    let mod_prefix = "^⇧";
-
-    rsx! {
-        div {
-            id: "hoarder-row-{flat_idx}",
-            style: "display:flex; gap:8px; align-items:baseline; padding:6px 8px; \
-                    border-radius:6px; font-size:13px; line-height:1.3; \
-                    white-space:nowrap; overflow:hidden; {bg}",
-            if let Some(n) = slot {
-                span {
-                    style: "opacity:0.55; font-variant-numeric:tabular-nums; \
-                            font-family: ui-monospace, SFMono-Regular, monospace; font-size:10px; \
-                            flex-shrink:0; padding:1px 5px; border-radius:4px; \
-                            background:var(--hoarder-badge-bg); border:1px solid var(--hoarder-badge-border);",
-                    "{mod_prefix}{n}"
-                }
-            } else {
-                span { style: "opacity:0.35; font-variant-numeric:tabular-nums; \
-                               font-family: ui-monospace, SFMono-Regular, monospace; font-size:11px; flex-shrink:0;",
-                       "#{entry.id}" }
-            }
-            span { style: "overflow:hidden; text-overflow:ellipsis; flex:1;", "{preview}" }
-            if pinned {
-                span { style: "opacity:0.55; font-size:11px; flex-shrink:0;", "📌" }
-            }
-            span { style: "opacity:0.35; font-size:11px; flex-shrink:0; \
-                           font-variant-numeric:tabular-nums;", "{len}" }
-        }
-    }
-}
-
 /// Terminate the process unconditionally. Uses `libc::_exit` on Unix so we
 /// skip the C-runtime `atexit` chain (some background threads / autorelease
 /// pools can hold up `std::process::exit` on macOS). Always returns `!`.

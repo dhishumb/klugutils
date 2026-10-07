@@ -4,21 +4,21 @@ A quick tour of every keybind, setting, and flow.
 
 ## The popup
 
-The popup is a small frameless window pinned to the top-right of your primary
-screen. It contains, from top to bottom:
+The popup is a small flat panel pinned to the top-right of your primary
+screen: a search field, a `clips · secrets` tab switch, and a list. That's
+all. There is no header, no toolbar and no per-row decoration.
 
-1. **Header** — title (`Hoarder` or `New Secret` depending on mode) + an
-   item count and a `Settings` button.
-2. **Search input** — autofocused; type to filter the list.
-3. **Scrollable list** with three sections (any of which may be empty):
-   - **Pinned** — items you've explicitly pinned, with a 📌 indicator
-   - **Recent** — the FIFO clipboard history, newest first
-   - **Secrets** — keychain-backed items, shown as 🔒 + label (the value
-     is hidden; only revealed by pasting)
+- **Clips** tab — pinned items first, marked with a thin blue bar on the
+  left, then a hairline, then the clipboard history newest-first. Each
+  row is one line of the text; newlines collapse to spaces and long text
+  is cut with an ellipsis (hover for the first 200 characters).
+- **Secrets** tab — one line per saved secret showing its label. The
+  value stays in the keychain until you paste it.
 
-Each row shows either a slot badge (`⌘⇧1`..`⌘⇧9` on the first 9 visible
-items) or the raw entry id, then a one-line preview, then the character
-count.
+`Tab` (or clicking the tab name) switches between the two. A dim `paused`
+appears next to the tabs while capture is paused. The slot hotkeys
+`⌘⇧1`–`⌘⇧9` still work but are not displayed: slot 1 is the first row of
+pinned-then-recent, and secrets follow after those.
 
 ## Keybinds
 
@@ -37,8 +37,9 @@ count.
 | `↑` / `↓`       | Move selection within the filtered list                                 |
 | `Enter`         | Paste the highlighted item (fetches from keychain if it's a secret)     |
 | `Esc`           | Hide the popup                                                          |
-| `Cmd+P`         | Pin / unpin the highlighted row                                         |
-| `Cmd+E`         | Convert the highlighted row into a Secret (enter Save-Secret mode)      |
+| `Tab` / `⇧Tab`  | Switch between the Clips and Secrets tabs                               |
+| `Cmd+P`         | Pin / unpin the highlighted clip                                        |
+| `Cmd+E`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Cmd+Backspace` | Delete the highlighted secret (also `Cmd+Forward-Delete`)               |
 | `Cmd+,`         | Switch popup to Settings view                                           |
 
@@ -54,7 +55,7 @@ count.
 
 - **Left-click** toggles the popup
 - **Right-click** opens the menu: `Quit Hoarder` (show / settings live on
-  the hotkeys above and the in-popup Settings button)
+  the hotkeys above and `⌘,`)
 
 ## Sections explained
 
@@ -75,16 +76,16 @@ off in Settings.
 
 ### Pinned
 
-Highlight any row in Recent and press `Cmd+P` to move it into the Pinned
-section. Pinned items live in `permanent.json` (also encrypted) and never
-get evicted by FIFO. Press `Cmd+P` on a Pinned row to un-pin (moves back
-to the front of Recent).
+Highlight any clip and press `Cmd+P` to pin it: it moves to the top block
+of the Clips tab with a blue bar on its left. Pinned items live in
+`permanent.json` (also encrypted) and never get evicted by FIFO. `Cmd+P`
+on a pinned row un-pins it (moves back to the front of Recent).
 
 ### Secrets
 
-Highlight a Recent/Pinned row and press `Cmd+E` to convert it into a
-Secret. The popup header switches to `New Secret`; type a label and press
-`Enter`. The value is removed from the encrypted JSON files and stored in
+Highlight a clip and press `Cmd+E` to convert it into a Secret. The search
+field becomes a name field (`Name this secret, then ⏎`); type a label and
+press `Enter`. The secret then shows up on the Secrets tab. The value is removed from the encrypted JSON files and stored in
 the **macOS Keychain** under service `Hoarder`, keyed by the entry id.
 Only metadata (id + label + timestamp) lives in `secrets.json`.
 
@@ -121,7 +122,7 @@ both the keychain entry and the metadata.
   also drops oversized items from the persisted history on the next
   launch.
 - **Pause capture** — when on, the clipboard watcher discards everything.
-  Existing history is preserved. The popup header shows a `paused` badge.
+  Existing history is preserved. A dim `paused` shows next to the tabs.
 - **Persist history across restarts** — on by default. Turning off deletes
   `history.json` immediately and keeps future captures in memory only.
 - **Skip password-manager copies** — on by default. Hoarder reads the

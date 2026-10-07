@@ -52,9 +52,6 @@ pub enum EntryKind {
 }
 
 impl Snapshot {
-    pub fn len(&self) -> usize {
-        self.permanent.len() + self.history.len() + self.secrets.len()
-    }
     pub fn nth(&self, idx: usize) -> Option<SlotItem> {
         let p = self.permanent.len();
         let h = self.history.len();
@@ -533,6 +530,5 @@ mod tests {
         assert!(matches!(snap.nth(1), Some(SlotItem::Entry(e)) if e.id == 2));
         assert!(matches!(snap.nth(2), Some(SlotItem::Secret(s)) if s.id == 3));
         assert!(snap.nth(3).is_none());
-        assert_eq!(snap.len(), 3);
     }
 }
