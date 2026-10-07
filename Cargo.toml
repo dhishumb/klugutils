@@ -1,6 +1,6 @@
 [package]
 name = "hoarder"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 build = "build.rs"
 description = "Tray-resident clipboard manager for macOS in Rust + Dioxus"

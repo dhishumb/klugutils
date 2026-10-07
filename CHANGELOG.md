@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.2.1 — 2026-10-06
+
+- **Fix: autostart registered the `.app` directory.** 1.2.0 passed the
+  bundle path to `auto-launch`, which writes a LaunchAgent plist that
+  launchd execs directly — a directory can't be exec'd, so login launch
+  was silently broken. Back to the executable path (the bundle's
+  `Info.plist` is still honoured). A recorded path that is not a regular
+  file is treated as stale and re-registered on the next launch, so
+  affected installs heal themselves.
+- **Fix: a dev build could hijack the login item.** The "follow the binary
+  when it moves" logic now only re-registers when the previously recorded
+  target no longer exists; running a second copy (`cargo run`,
+  `~/.local/bin/hoarder`) leaves the login item alone.
+- Global shortcut registration results, popup show/hide, and the computed
+  popup position are now logged to stderr. Registration errors used to be
+  discarded.
+
 ## v1.2.0 — 2026-10-06
 
 **Compact popup.** Same features, a fraction of the chrome. The popup is

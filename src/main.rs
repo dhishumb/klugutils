@@ -296,29 +296,33 @@ fn App() -> Element {
         // Leak once at startup — the binding is fixed for the app lifetime (rebinding requires restart).
         let accel: &'static str =
             Box::leak(config::get().toggle_hotkey.clone().into_boxed_str());
-        let _ = use_global_shortcut(accel, move |state| {
+        let res = use_global_shortcut(accel, move |state| {
             if matches!(state, HotKeyState::Pressed) {
+                eprintln!("hoarder: toggle hotkey pressed");
                 toggle_popup(&window);
             }
         });
+        report_shortcut(accel, res.is_err().then(|| format!("{:?}", res.as_ref().err())));
     }
 
     for (slot, accel) in SLOT_ACCELS.iter().enumerate() {
         let window = window.clone();
-        let _ = use_global_shortcut(*accel, move |state| {
+        let res = use_global_shortcut(*accel, move |state| {
             if matches!(state, HotKeyState::Pressed) {
                 paste_slot(slot, &window);
             }
         });
+        report_shortcut(accel, res.is_err().then(|| format!("{:?}", res.as_ref().err())));
     }
 
     // Global Cmd/Ctrl+Shift+Q to quit, as a third escape hatch.
-    let _ = use_global_shortcut("CmdOrCtrl+Shift+Q", move |state| {
+    let res = use_global_shortcut("CmdOrCtrl+Shift+Q", move |state| {
         if matches!(state, HotKeyState::Pressed) {
             eprintln!("hoarder: quit (hotkey)");
             quit_now();
         }
     });
+    report_shortcut("CmdOrCtrl+Shift+Q", res.is_err().then(|| format!("{:?}", res.as_ref().err())));
 
     {
         let window = window.clone();
@@ -773,6 +777,17 @@ fn SecretRow(label: String, selected: bool, flat_idx: usize) -> Element {
         }
     }
 }
+/// Log a global-shortcut registration result once (first render only).
+/// Registration errors used to be discarded with `let _ =`, which made a
+/// silently dead hotkey impossible to diagnose from the log.
+fn report_shortcut(accel: &str, err: Option<String>) {
+    let accel = accel.to_string();
+    use_hook(move || match err {
+        Some(e) => eprintln!("hoarder: FAILED to register global shortcut {accel}: {e}"),
+        None => eprintln!("hoarder: registered global shortcut {accel}"),
+    });
+}
+
 /// Terminate the process unconditionally. Uses `libc::_exit` on Unix so we
 /// skip the C-runtime `atexit` chain (some background threads / autorelease
 /// pools can hold up `std::process::exit` on macOS). Always returns `!`.
@@ -805,8 +820,10 @@ fn paste_slot(slot: usize, window: &DesktopContext) {
 
 fn toggle_popup(ctx: &DesktopContext) {
     if ctx.is_visible() {
+        eprintln!("hoarder: popup hide");
         ctx.set_visible(false);
     } else {
+        eprintln!("hoarder: popup show");
         // Snapshot the currently-focused app BEFORE we steal focus, so we can
         // restore it before pasting. Must happen before set_focus.
         focus::capture_prev_app();
@@ -855,5 +872,11 @@ fn position_top_right(window: &Window) {
     let x = mon_x + mon_w - (cfg.popup_width as f64) - (cfg.margin_right as f64);
     let y = mon_y + (cfg.margin_top as f64);
 
+    eprintln!(
+        "hoarder: position popup at ({x:.0}, {y:.0}) size {}x{} on monitor {:?} origin ({mon_x:.0}, {mon_y:.0}) {mon_w:.0}w scale {scale}",
+        cfg.popup_width,
+        cfg.popup_height,
+        monitor.name()
+    );
     window.set_outer_position(LogicalPosition::new(x, y));
 }
