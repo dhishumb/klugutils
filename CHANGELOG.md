@@ -26,6 +26,11 @@ All notable changes to plyterm will be documented here. Format adapted from
   tab's split pane is no longer rebuilt at the window's width. A
   zero-sized window (a display going away on lock) no longer rounds to
   a 1×1 PTY. Protocol 12; the daemon restarts on first launch.
+- **A renamed tab shows its name, not `2:name`.** The tab bar kept the
+  index in front of the name you gave it, and nothing you typed could
+  remove it. Unnamed tabs still read `Tab 2`; a named one reads as the
+  name alone. The sessions picker keeps `Tab 2: name`, since there
+  the number is what `⌘g 2` jumps to.
 
 ## [1.5.1] — 2026-09-27
 

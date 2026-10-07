@@ -1490,11 +1490,12 @@ impl Renderer {
                 }
                 spans.push((p_start..text.len(), 2));
                 // Label (truncated). Unnamed tabs carry their index as
-                // the name, which would print as "1:1" — show "Tab 1".
+                // the name — show "Tab 1". A tab the user named shows
+                // just that name: the index is what the name replaced.
                 let label = if s.name.is_empty() || s.name == (i + 1).to_string() {
                     format!("Tab {}", i + 1)
                 } else {
-                    format!("{}:{}", i + 1, s.name)
+                    s.name.clone()
                 };
                 let display: String = if label.chars().count() > TAB_NAME_MAX {
                     let mut t: String = label.chars().take(TAB_NAME_MAX - 1).collect();
