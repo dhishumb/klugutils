@@ -6,6 +6,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.26.0] — 2026-10-06
+
+Supersedes the work-side 3.25.1-3.25.5 (see `work/PORTED.md`): at work,
+check out this tag and re-apply only the `crates/kludge-oauth/src/presets.rs`
+overlay from the stash.
+
 ### Upgrading
 
 Nothing to do. Requests without a token preset send exactly as before;
