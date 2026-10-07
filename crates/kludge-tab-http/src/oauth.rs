@@ -17,11 +17,296 @@
 //! the first one got. The new tokens come back with the response
 //! (`SendMsg::Done::oauth`) and land on the auth they came from - the
 //! request's, or the folder's / collection's it inherits.
+//!
+//! **Token presets** (`kludge-oauth`): a request whose `Auth::preset`
+//! names one gets `Authorization: Bearer <token>` from [`preset_token`]
+//! instead of its own auth. The preset is resolved against the session's
+//! merged HTTP profile on the UI thread (`HttpTab::job_for`); the token is
+//! fetched here on the worker, under the same per-key lock as a refresh,
+//! and cached in the shared table [`TOKENS_TABLE`] keyed by
+//! `PresetConfig::cache_key`. A manual OAuth config's tokens are cached
+//! there too, under [`manual_cache_key`]. Every write or delete bumps
+//! [`tokens_generation`]. The token itself never leaves the worker except
+//! inside the request: what comes back to the tab is a [`PresetOutcome`].
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use kludge_oauth::PresetConfig;
+use kludge_storage::KvStore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use crate::{OAuth2State, OAuthGrant, OAuthMsg, apply_vars, now_secs};
+
+/// The shared token cache: key = a preset's `cache_key()` or a manual
+/// config's [`manual_cache_key`], value = a [`CachedToken`] as JSON.
+pub(crate) const TOKENS_TABLE: &str = kludge_storage::HTTP_OAUTH_TOKENS_TABLE;
+
+static TOKENS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Bumped on every write to [`TOKENS_TABLE`]; a session's memo of token
+/// expiries is dropped when it moves.
+pub(crate) fn tokens_generation() -> u64 {
+    TOKENS_GEN.load(Ordering::SeqCst)
+}
+
+fn bump_tokens() {
+    TOKENS_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// One cached token.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedToken {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    /// Unix seconds; 0 = no expiry known.
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub fetched_at: i64,
+}
+
+impl std::fmt::Debug for CachedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("access_token", &kludge_oauth::MASK)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl CachedToken {
+    fn still_good(&self, now: i64) -> bool {
+        !self.access_token.is_empty()
+            && if self.expires_at > 0 {
+                self.expires_at - EARLY_SECS > now
+            } else {
+                now - self.fetched_at < NO_EXPIRY_REUSE_SECS
+            }
+    }
+}
+
+/// The cached token under `key` (sync: call off the async workers).
+pub(crate) fn cached_token(kv: &dyn KvStore, key: &str) -> Option<CachedToken> {
+    let bytes = kv.get(TOKENS_TABLE, key.as_bytes()).ok().flatten()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Store `t` under `key` and bump the generation.
+pub(crate) fn store_token(kv: &dyn KvStore, key: &str, t: &CachedToken) {
+    if let Ok(bytes) = serde_json::to_vec(t) {
+        let _ = kv.put(TOKENS_TABLE, key.as_bytes(), &bytes);
+        bump_tokens();
+    }
+}
+
+/// Drop the cached tokens under `keys` (here and in the in-flight memo);
+/// how many rows there were.
+pub(crate) fn forget_tokens(kv: &dyn KvStore, keys: &[String]) -> usize {
+    let mut n = 0;
+    for k in keys {
+        if kv.get(TOKENS_TABLE, k.as_bytes()).ok().flatten().is_some() {
+            n += 1;
+        }
+        let _ = kv.delete(TOKENS_TABLE, k.as_bytes());
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(k);
+    }
+    bump_tokens();
+    n
+}
+
+/// The in-flight lock's key for a manual config: token URL, client,
+/// grant, scope and user.
+fn inflight_key(o: &OAuth2State, vars: &BTreeMap<String, String>) -> String {
+    format!(
+        "{}\n{}\n{:?}\n{}\n{}",
+        apply_vars(&o.token_url, vars),
+        apply_vars(&o.client_id, vars),
+        o.grant,
+        apply_vars(&o.scope, vars),
+        apply_vars(&o.username, vars)
+    )
+}
+
+/// Forget the last token a manual config's refresh got (`o`), so the
+/// next send can't take it from the in-flight memo.
+pub(crate) fn forget_inflight(o: &OAuth2State, vars: &BTreeMap<String, String>) {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&inflight_key(o, vars));
+}
+
+/// `manual:<sha256 of the resolved config>` for a manual OAuth 2.0 auth:
+/// token URL, client, secret, grant, scope, user and password.
+pub(crate) fn manual_cache_key(o: &OAuth2State, vars: &BTreeMap<String, String>) -> String {
+    let mut h = Sha256::new();
+    let grant = format!("{:?}", o.grant);
+    for s in [
+        apply_vars(&o.token_url, vars),
+        apply_vars(&o.client_id, vars),
+        apply_vars(&o.client_secret, vars),
+        grant,
+        apply_vars(&o.scope, vars),
+        apply_vars(&o.username, vars),
+        apply_vars(&o.password, vars),
+    ] {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("manual:{hex}")
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+/// A manual config's cached token, read on the worker (a blocking task:
+/// the store `block_on`s).
+pub(crate) async fn manual_cached(kv: Arc<dyn KvStore>, key: String) -> Option<Refreshed> {
+    let t = blocking(move || cached_token(&*kv, &key)).await.flatten()?;
+    t.still_good(now_secs()).then_some(Refreshed {
+        access_token: t.access_token,
+        refresh_token: t.refresh_token,
+        expires_at: t.expires_at,
+        fetched_at: t.fetched_at,
+    })
+}
+
+/// Cache a manual config's refreshed token.
+pub(crate) async fn manual_store(kv: Arc<dyn KvStore>, key: String, r: &Refreshed) {
+    let t = CachedToken {
+        access_token: r.access_token.clone(),
+        refresh_token: r.refresh_token.clone(),
+        expires_at: r.expires_at,
+        fetched_at: r.fetched_at,
+    };
+    let _ = blocking(move || store_token(&*kv, &key, &t)).await;
+}
+
+/// What a send (or `f`) did about its preset token - never the token.
+/// `Debug` leaves the cache key out (it hashes the secrets).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PresetOutcome {
+    pub name: String,
+    pub cache_key: String,
+    /// Unix seconds (0 = unknown).
+    pub expires_at: i64,
+    /// Fetched now (false: the cached one was still good).
+    pub fetched: bool,
+}
+
+impl std::fmt::Debug for PresetOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresetOutcome")
+            .field("name", &self.name)
+            .field("expires_at", &self.expires_at)
+            .field("fetched", &self.fetched)
+            .finish()
+    }
+}
+
+/// POST `req`; the body of a 2xx answer. Errors keep the status and the
+/// server's OAuth `error` (scrubbed of the config's secrets), never the
+/// body.
+async fn send_token_request(
+    cfg: &PresetConfig,
+    req: kludge_oauth::TokenRequest,
+) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("client: {e}"))?;
+    let method = req
+        .method
+        .parse::<reqwest::Method>()
+        .map_err(|e| format!("method: {e}"))?;
+    let mut b = client.request(method, &req.url).body(req.body);
+    for (k, v) in &req.headers {
+        b = b.header(k, v);
+    }
+    let resp = b
+        .send()
+        .await
+        .map_err(|e| cfg.scrub(&format!("token request: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("token response: {e}"))?
+        .to_vec();
+    if !status.is_success() {
+        let why = kludge_oauth::parse_token_response(&bytes)
+            .err()
+            .filter(|e| e.starts_with("token endpoint:"))
+            .map(|e| format!(" ({})", cfg.scrub(&e)))
+            .unwrap_or_default();
+        return Err(format!("token endpoint answered {}{why}", status.as_u16()));
+    }
+    Ok(bytes)
+}
+
+/// The preset's token: the cached one while it is good (unless `force`),
+/// else a refresh (when a refresh token is cached) or the preset's grant,
+/// stored back. One fetch in flight per cache key. Returns the token
+/// (for the request only) and what happened.
+pub(crate) async fn preset_token(
+    cfg: &PresetConfig,
+    kv: Arc<dyn KvStore>,
+    force: bool,
+) -> Result<(String, PresetOutcome), String> {
+    let key = cfg.cache_key();
+    let slot = {
+        let mut map = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key.clone()).or_default().clone()
+    };
+    let _held = slot.lock().await;
+    let outcome = |t: &CachedToken, fetched: bool| PresetOutcome {
+        name: cfg.name().to_string(),
+        cache_key: key.clone(),
+        expires_at: t.expires_at,
+        fetched,
+    };
+    let kv2 = kv.clone();
+    let k2 = key.clone();
+    let cached = blocking(move || cached_token(&*kv2, &k2)).await.flatten();
+    if !force
+        && let Some(t) = cached.as_ref()
+        && t.still_good(now_secs())
+    {
+        return Ok((t.access_token.clone(), outcome(t, false)));
+    }
+    let refresh = cached
+        .as_ref()
+        .map(|t| t.refresh_token.clone())
+        .filter(|r| !r.is_empty());
+    let mut body = None;
+    if let Some(r) = &refresh {
+        body = send_token_request(cfg, cfg.refresh_request(r)).await.ok();
+    }
+    let body = match body {
+        Some(b) => b,
+        None => send_token_request(cfg, cfg.request()).await?,
+    };
+    let tok = cfg.parse_response(&body)?;
+    let now = now_secs();
+    let t = CachedToken {
+        access_token: tok.access_token,
+        refresh_token: tok.refresh_token.or(refresh).unwrap_or_default(),
+        expires_at: tok.expires_in.map(|s| now + s as i64).unwrap_or(0),
+        fetched_at: now,
+    };
+    let (kv2, k2, t2) = (kv.clone(), key.clone(), t.clone());
+    let _ = blocking(move || store_token(&*kv2, &k2, &t2)).await;
+    Ok((t.access_token.clone(), outcome(&t, true)))
+}
 
 /// Tokens are refreshed this long before they expire.
 pub(crate) const EARLY_SECS: i64 = 30;
@@ -182,12 +467,7 @@ pub(crate) async fn ensure_fresh(
     }
     let client_id = apply_vars(&o.client_id, vars);
     let client_secret = apply_vars(&o.client_secret, vars);
-    let key = format!(
-        "{token_url}\n{client_id}\n{:?}\n{}\n{}",
-        o.grant,
-        apply_vars(&o.scope, vars),
-        apply_vars(&o.username, vars)
-    );
+    let key = inflight_key(o, vars);
     let slot = {
         let mut map = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(key).or_default().clone()
@@ -228,6 +508,392 @@ pub(crate) async fn ensure_fresh(
     }?;
     *last = Some(got.clone());
     Ok(Some(got))
+}
+
+/// `exp in 54m` / `expired` for a Unix-seconds expiry (0 = "").
+fn exp_text(expires_at: i64, now: i64) -> String {
+    if expires_at <= 0 {
+        return String::new();
+    }
+    let s = expires_at - now;
+    if s <= 0 {
+        "expired".into()
+    } else if s < 60 {
+        format!("exp in {s}s")
+    } else if s < 3600 {
+        format!("exp in {}m", s / 60)
+    } else {
+        format!("exp in {}h", s / 3600)
+    }
+}
+
+// ---- token presets in the tab ------------------------------------------
+
+use kludge_oauth::{MissingKey, Preset};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+
+use crate::{AuthKind, HttpTab, StatusKind};
+
+impl HttpTab {
+    /// Every preset as this session's HTTP profile resolves it (the
+    /// active profile over `shared`; never the process environment).
+    pub(crate) fn preset_statuses(
+        &self,
+    ) -> Vec<(&'static Preset, Result<PresetConfig, MissingKey>)> {
+        let vars = self.active_env_vars_map();
+        kludge_oauth::presets()
+            .iter()
+            .map(|p| (p, PresetConfig::from_profile(p.name, &vars)))
+            .collect()
+    }
+
+    /// The names of the presets whose required keys all resolve.
+    fn configured_presets(&self) -> Vec<&'static str> {
+        self.preset_statuses()
+            .into_iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(p, _)| p.name)
+            .collect()
+    }
+
+    /// Preset `name` resolved for a send (`None`: no preset).
+    pub(crate) fn preset_config_for(&self, name: &str) -> Option<Result<PresetConfig, String>> {
+        if name.is_empty() {
+            return None;
+        }
+        Some(
+            PresetConfig::from_profile(name, &self.active_env_vars_map())
+                .map_err(|e| format!("preset {name}: {e}")),
+        )
+    }
+
+    /// The Headers tab shows the virtual `Authorization` row: a preset is
+    /// set, or one could be.
+    pub(crate) fn preset_row_visible(&self) -> bool {
+        !self.auth.preset.is_empty() || !self.configured_presets().is_empty()
+    }
+
+    /// `Space` on a preset row: off -> each configured preset -> off.
+    pub(crate) fn cycle_preset(&mut self) {
+        let names = self.configured_presets();
+        if names.is_empty() && self.auth.preset.is_empty() {
+            let why = self
+                .preset_statuses()
+                .into_iter()
+                .find_map(|(p, r)| r.err().map(|e| format!("{}: {e}", p.name)))
+                .unwrap_or_else(|| "no presets".into());
+            self.set_status(
+                format!("no token preset is configured ({why})"),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let next = if self.auth.preset.is_empty() {
+            names.first().copied().unwrap_or_default()
+        } else {
+            match names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(&self.auth.preset))
+            {
+                Some(i) => names.get(i + 1).copied().unwrap_or_default(),
+                None => "",
+            }
+        };
+        self.auth.preset = next.to_string();
+        self.dirty = true;
+        let msg = if next.is_empty() {
+            "token preset: off".to_string()
+        } else {
+            format!("token preset: {next} (f fetches, o clears)")
+        };
+        self.set_status(msg, StatusKind::Info);
+    }
+
+    /// `f` with a preset set: fetch its token now (past the cache).
+    pub(crate) fn fetch_preset_token(&mut self) {
+        if self.preset_rx.is_some() {
+            self.set_status("preset: fetch already in flight".into(), StatusKind::Info);
+            return;
+        }
+        let Some(cfg) = self.preset_config_for(&self.auth.preset.clone()) else {
+            return;
+        };
+        let cfg = match cfg {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_status(e, StatusKind::Error);
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.preset_rx = Some(rx);
+        let kv = self.kv.clone();
+        self.set_status(
+            format!("preset {}: fetching a token", cfg.name()),
+            StatusKind::Info,
+        );
+        self.rt.spawn(async move {
+            let r = preset_token(&cfg, kv, true)
+                .await
+                .map(|(_, out)| out)
+                .map_err(|e| format!("preset {}: {e}", cfg.name()));
+            let _ = tx.send(r);
+        });
+    }
+
+    /// `o`: clear the request's tokens - the manual ones on its auth and
+    /// the shared cache's rows for its preset and its manual config.
+    pub(crate) fn clear_request_tokens(&mut self) {
+        let mut keys = Vec::new();
+        if self.auth.kind == AuthKind::OAuth2 && !self.auth.oauth.token_url.trim().is_empty() {
+            let vars = self.merged_vars_map();
+            keys.push(manual_cache_key(&self.auth.oauth, &vars));
+            forget_inflight(&self.auth.oauth, &vars);
+        }
+        if let Some(Ok(cfg)) = self.preset_config_for(&self.auth.preset.clone()) {
+            keys.push(cfg.cache_key());
+        }
+        let o = &mut self.auth.oauth;
+        if !o.access_token.is_empty() || !o.refresh_token.is_empty() || o.expires_at != 0 {
+            self.dirty = true;
+        }
+        o.access_token.clear();
+        o.refresh_token.clear();
+        o.expires_at = 0;
+        o.last_state.clear();
+        o.last_code_verifier.clear();
+        for k in &keys {
+            self.preset_memo.remove(k);
+        }
+        let n = forget_tokens(&*self.kv, &keys);
+        self.set_status(
+            format!("oauth: cleared tokens ({n} cached)"),
+            StatusKind::Info,
+        );
+    }
+
+    /// A moved token generation (a fetch or a clear anywhere) drops the
+    /// expiry memo; whether it did. Runs in `poll` before the drains.
+    pub(crate) fn sync_token_generation(&mut self) -> bool {
+        let g = tokens_generation();
+        if g == self.preset_gen {
+            return false;
+        }
+        self.preset_gen = g;
+        let had = !self.preset_memo.is_empty();
+        self.preset_memo.clear();
+        had
+    }
+
+    /// Merge an `f` preset fetch. Returns whether one arrived.
+    pub(crate) fn drain_preset(&mut self) -> bool {
+        let Some(rx) = self.preset_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(out)) => {
+                self.preset_rx = None;
+                let exp = exp_text(out.expires_at, now_secs());
+                self.preset_memo
+                    .insert(out.cache_key.clone(), out.expires_at);
+                self.set_status(
+                    format!("preset {}: token fetched ({exp})", out.name),
+                    StatusKind::Info,
+                );
+                true
+            }
+            Ok(Err(e)) => {
+                self.preset_rx = None;
+                self.set_status(e, StatusKind::Error);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.preset_rx = None;
+                false
+            }
+        }
+    }
+
+    /// A send's preset outcome: the memo, and the status suffix.
+    pub(crate) fn note_preset(&mut self, out: Option<PresetOutcome>) -> String {
+        let Some(out) = out else {
+            return String::new();
+        };
+        self.preset_memo
+            .insert(out.cache_key.clone(), out.expires_at);
+        if out.fetched {
+            format!(" | {} preset token fetched", out.name)
+        } else {
+            format!(" | {} preset token", out.name)
+        }
+    }
+
+    /// The selected preset's expiry as this session last saw it.
+    fn preset_expiry_text(&self, cfg: &PresetConfig) -> String {
+        self.preset_memo
+            .get(&cfg.cache_key())
+            .map(|e| exp_text(*e, now_secs()))
+            .unwrap_or_default()
+    }
+
+    /// Keys on the Headers tab's virtual `Authorization` row. `true`: taken.
+    pub(crate) fn handle_preset_row_key(&mut self, code: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::KeyCode;
+        if !self.preset_row_visible() {
+            self.preset_row_focus = false;
+            return false;
+        }
+        if !self.preset_row_focus {
+            if matches!(code, KeyCode::Char('k') | KeyCode::Up) && self.headers_cursor == 0 {
+                self.preset_row_focus = true;
+                return true;
+            }
+            return false;
+        }
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.preset_row_focus = false;
+                true
+            }
+            KeyCode::Char(' ') => {
+                self.cycle_preset();
+                true
+            }
+            KeyCode::Char('f') if !self.auth.preset.is_empty() => {
+                self.fetch_preset_token();
+                true
+            }
+            KeyCode::Char('o') => {
+                self.clear_request_tokens();
+                true
+            }
+            KeyCode::Char('a') => {
+                self.preset_row_focus = false;
+                false
+            }
+            // Up (to the URL bar), sub-tab and column keys go on.
+            KeyCode::Char('k' | 'h' | 'l' | 'H' | 'L')
+            | KeyCode::Up
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right => false,
+            _ => true,
+        }
+    }
+
+    /// The Headers tab's virtual row: `Authorization  Bearer ********
+    /// (JWT preset)` when a preset is set, else what `Space` offers.
+    pub(crate) fn preset_header_line(&self) -> Line<'static> {
+        let selected = self.preset_row_focus && self.focused == crate::Pane::Request;
+        let prefix = Span::styled(
+            if selected { "> " } else { "  " },
+            Style::default()
+                .fg(if selected {
+                    Color::LightMagenta
+                } else {
+                    Color::DarkGray
+                })
+                .bold(),
+        );
+        let dim = Style::default().fg(Color::DarkGray);
+        let on = !self.auth.preset.is_empty();
+        let mut spans = vec![
+            prefix,
+            Span::styled(
+                if on { " [x] " } else { " [ ] " },
+                Style::default().fg(if on {
+                    Color::LightGreen
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("{:<20}", "Authorization"),
+                if on {
+                    Style::default().fg(Color::LightBlue)
+                } else {
+                    dim
+                },
+            ),
+            Span::raw(" "),
+        ];
+        if on {
+            spans.push(Span::styled(
+                format!("Bearer {}", kludge_oauth::MASK),
+                Style::default().fg(Color::LightYellow),
+            ));
+            spans.push(Span::styled(
+                format!("  ({} preset)", self.auth.preset),
+                dim.italic(),
+            ));
+            match self.preset_config_for(&self.auth.preset) {
+                Some(Ok(cfg)) => {
+                    let exp = self.preset_expiry_text(&cfg);
+                    if !exp.is_empty() {
+                        spans.push(Span::styled(format!("  token {exp}"), dim));
+                    }
+                }
+                Some(Err(e)) => {
+                    spans.push(Span::styled(
+                        format!("  {e}"),
+                        Style::default().fg(Color::LightRed),
+                    ));
+                }
+                None => {}
+            }
+        } else {
+            let names = self.configured_presets().join(" / ");
+            spans.push(Span::styled(
+                format!("(token preset off - Space: {names})"),
+                dim.italic(),
+            ));
+        }
+        Line::from(spans)
+    }
+
+    /// The Auth tab's `Preset token` row (OAuth 2.0): the value, and when
+    /// selected, each preset with what it still needs (greyed).
+    pub(crate) fn preset_auth_spans(
+        &self,
+        selected: bool,
+    ) -> (Vec<Span<'static>>, Vec<Line<'static>>) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut spans = Vec::new();
+        if self.auth.preset.is_empty() {
+            spans.push(Span::styled("off", dim.bold()));
+        } else {
+            spans.push(Span::styled(
+                self.auth.preset.clone(),
+                Style::default().fg(Color::LightYellow).bold(),
+            ));
+            if let Some(Ok(cfg)) = self.preset_config_for(&self.auth.preset) {
+                let exp = self.preset_expiry_text(&cfg);
+                if !exp.is_empty() {
+                    spans.push(Span::styled(format!("  token {exp}"), dim));
+                }
+            }
+            spans.push(Span::styled("  (replaces the fields below)", dim.italic()));
+        }
+        spans.push(Span::styled("  (Space to cycle)", dim.italic()));
+        let mut extra = Vec::new();
+        if selected {
+            for (p, r) in self.preset_statuses() {
+                let line = match r {
+                    Ok(_) => Line::from(vec![
+                        Span::raw(format!("                  {:<10} ", p.name)),
+                        Span::styled("ready", Style::default().fg(Color::LightGreen)),
+                    ]),
+                    Err(e) => Line::styled(format!("                  {:<10} {e}", p.name), dim),
+                };
+                extra.push(line);
+            }
+        }
+        (spans, extra)
+    }
 }
 
 #[cfg(test)]

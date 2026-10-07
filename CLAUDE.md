@@ -121,6 +121,7 @@ kludge-lsp/              # async-lsp wrapper, server actor, lang registry
 kludge-dap/              # DAP client — protocol, framing, manager actor, config
 kludge-config/           # `config` document schema + parsing (text in, `Config` out)
 kludge-agents/           # ACP/ollama/echo/copilot/aider router + EmbeddingClient + coder Index
+kludge-oauth/            # OAuth token presets: the preset table (the overlay file), profile-key resolution, cache key. Pure: no HTTP, no storage
 kludge-tab-explorer/     # core (files / yazi-style)
 kludge-tab-editor/       # core (multi-buffer + splits + LSP + breakpoints)
 kludge-tab-git/          # core (lazygit-flavored + gh PRs)
@@ -176,6 +177,8 @@ are touched:
   schema, profile overlay, `DEFAULT_TOML`
 - [`kludge-profiles`](crates/kludge-profiles/CLAUDE.md) — the pure
   profile model (`http` + `env` parts), `.env` text, the secret rule
+- [`kludge-oauth`](crates/kludge-oauth/CLAUDE.md) — OAuth token
+  presets: the overlay table, `PresetConfig`, the cache key
 - [`kludge-tab-api`](crates/kludge-tab-api/CLAUDE.md) — Tab trait,
   TabAction, ChatContext, Attachment, HelpSection, TabRole, the compact
   form and the shared profile grid

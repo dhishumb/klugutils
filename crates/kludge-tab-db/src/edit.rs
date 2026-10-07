@@ -14,8 +14,8 @@
 //!
 //! Refused outright ([`refused_table`]): the coder index tables (derived
 //! from files), `notes/items` (the Notes view keeps the embedding in step)
-//! and `cloud/creds` (secret temporary credentials). Refused per row
-//! ([`editable_text`]): a payload that is not UTF-8 text.
+//! and `cloud/creds` / `http/oauth_tokens` (secret credentials / tokens).
+//! Refused per row ([`editable_text`]): a payload that is not UTF-8 text.
 
 use std::sync::Arc;
 
@@ -94,6 +94,8 @@ pub(crate) fn refused_table(table: &str) -> Option<&'static str> {
         Some("edit in the Notes view (1)")
     } else if table == CLOUD_CREDS_TABLE {
         Some("secret temporary credentials: kludge cloud logout removes them")
+    } else if table == kludge_storage::HTTP_OAUTH_TOKENS_TABLE {
+        Some("secret OAuth tokens: o on the request in the HTTP tab clears them")
     } else {
         None
     }
@@ -273,6 +275,7 @@ mod tests {
             Some("edit in the Notes view (1)")
         );
         assert!(refused_table("cloud/creds").is_some());
+        assert!(refused_table("http/oauth_tokens").is_some());
         assert_eq!(refused_table("http/collections"), None);
     }
 }

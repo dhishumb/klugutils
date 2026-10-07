@@ -4505,6 +4505,33 @@ mod glyph_guard_tests {
                 assert!(t.contains(want), "{name}: {t}");
                 out.push((name.into(), buf));
             }
+
+            // Token presets: the Auth tab's Preset token row (with the
+            // presets listed under it) and the Headers tab's virtual
+            // Authorization row.
+            for (sub, name, want) in [
+                (
+                    "Auth",
+                    "http:auth-preset-row",
+                    "set PWD_OAUTH_URL in the HTTP profile",
+                ),
+                (
+                    "Headers",
+                    "http:headers-virtual-auth",
+                    "Bearer ********  (JWT preset)",
+                ),
+            ] {
+                let tab = app.tabs[http].as_any_mut().unwrap();
+                let h = tab.downcast_mut::<HttpTab>().unwrap();
+                h.show_preset_sample(sub);
+                let buf = snapshot(&mut app, W, H);
+                let t = screen_text(&buf);
+                assert!(
+                    t.contains(want) && !t.contains("sample-secret"),
+                    "{name}: {t}"
+                );
+                out.push((name.into(), buf));
+            }
         }
 
         app.open_at(OpenTarget {

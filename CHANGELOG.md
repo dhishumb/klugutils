@@ -6,6 +6,41 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading
+
+Nothing to do. Requests without a token preset send exactly as before;
+a preset is off until you pick one, and only presets whose profile keys
+are set are offered.
+
+### Added
+
+- **OAuth token presets** (ported from the work clone, v3.25.2-v3.25.5).
+  A named token endpoint configured from the HTTP profile
+  (`JWT_OAUTH_URL` or `JWT_OAUTH_HOST` + `JWT_OAUTH_TOKEN_PATH`,
+  `_CLIENT_ID`, `_CLIENT_SECRET`, `_SCOPE`, `_USERNAME`, `_PASSWORD`)
+  instead of the Auth form. Pick one on **Auth -> OAuth 2.0 -> Preset
+  token** or on the new masked virtual `Authorization` row at the top of
+  **Headers** (`Space` cycles off / each configured preset; the others
+  are listed greyed with the key they miss). A send fetches a missing or
+  expiring token on the worker (one fetch per configuration) and sends
+  it as `Bearer`; `f` fetches, `o` clears. The token lives only in the
+  shared cache `http/oauth_tokens` (masked in the DB browser), keyed by
+  a hash of every resolved input; the request stores just the preset's
+  name, which a Bruno export writes as `kludge:oauth_preset` in `meta`
+  and an import reads back. The engine and a neutral table (`JWT`,
+  `Password`) are the new `kludge-oauth` crate; a deployment's own
+  presets are one overlay file, `crates/kludge-oauth/src/presets.rs`
+  (see `docs/guides/http.md`, Token presets).
+- Manual OAuth 2.0 configs share refreshed tokens through the same cache
+  (keyed by a config hash), so a second tab or terminal with the same
+  config takes the token instead of fetching again.
+
+### Internal
+
+- New workspace crate `kludge-oauth` (deps `serde`, `serde_json`,
+  `sha2` - all already in the tree; no new crate downloaded).
+  `kludge_storage::HTTP_OAUTH_TOKENS_TABLE` joins `MASKED_TABLES`.
+
 ## [3.25.0] — 2026-10-05
 
 ### Upgrading

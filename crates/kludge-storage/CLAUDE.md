@@ -215,6 +215,13 @@ Tables are owned by the tab that uses them:
   their values as `********`) and `cloud_creds_generation()` /
   `bump_cloud_creds_generation()` (`cloud_creds.rs`; bumped after every
   removal so sessions drop their in-memory copies).
+- `http/oauth_tokens` (the HTTP tab's OAuth token cache,
+  `kludge_tab_http::oauth`): one JSON row per configuration, key =
+  `preset:<name>:<sha256>` (a token preset's `PresetConfig::cache_key`)
+  or `manual:<sha256>` (a manual OAuth config), value `{access_token,
+  refresh_token, expires_at, fetched_at}`. Secrets, so in
+  `MASKED_TABLES` and refused by the DB view's `e`; this crate owns only
+  the name (`HTTP_OAUTH_TOKENS_TABLE`).
 
 The DB tab discovers these via `KvStore::tables()` so anything new
 shows up automatically.

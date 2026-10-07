@@ -9,7 +9,7 @@
 //!
 //! | block | lands in |
 //! | --- | --- |
-//! | `meta` | `name`, `type` (`graphql` = GraphQL body), `seq` (order) |
+//! | `meta` | `name`, `type` (`graphql` = GraphQL body), `seq` (order), `kludge:oauth_preset` (the request's token preset, kludge's own line) |
 //! | `get` / `post` / `put` / `patch` / `delete` / `head` / `options` | method, `url`, `body` (which body block is live), `auth` |
 //! | `params:query` | params (the URL keeps no query) |
 //! | `params:path` | params named `:id` (a `:id` URL segment takes the value on send) |
@@ -129,6 +129,21 @@ fn dict(b: &Block) -> Vec<(String, String, bool)> {
         .collect()
 }
 
+/// A `kludge:<name>: value` line in `meta` (kludge's own keys; the
+/// dictionary split at the first `:` reads it as key `kludge`).
+fn kludge_meta(b: &Block, name: &str) -> Option<String> {
+    dict(b).into_iter().find_map(|(k, v, _)| {
+        (k == "kludge")
+            .then(|| {
+                v.strip_prefix(name)?
+                    .strip_prefix(':')
+                    .map(|v| v.trim().to_string())
+            })
+            .flatten()
+            .filter(|v| !v.is_empty())
+    })
+}
+
 fn dict_get(b: &Block, key: &str) -> Option<String> {
     dict(b)
         .into_iter()
@@ -188,6 +203,7 @@ pub(crate) fn parse_bru(text: &str, fallback_name: &str) -> BruRequest {
     let mut graphql = false;
     let mut body_mode = String::from("none");
     let mut auth_mode = String::from("none");
+    let mut preset = String::new();
     let mut notes: Vec<String> = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
     let find = |name: &str| bs.iter().find(|b| b.name == name);
@@ -200,6 +216,7 @@ pub(crate) fn parse_bru(text: &str, fallback_name: &str) -> BruRequest {
         seq = dict_get(m, "seq")
             .and_then(|s| s.parse().ok())
             .unwrap_or(i64::MAX);
+        preset = kludge_meta(m, "oauth_preset").unwrap_or_default();
     }
     if let Some(mb) = bs.iter().find(|b| METHOD_BLOCKS.contains(&b.name.as_str())) {
         r.method = mb.name.to_ascii_uppercase();
@@ -308,6 +325,7 @@ pub(crate) fn parse_bru(text: &str, fallback_name: &str) -> BruRequest {
         Ok(a) => r.auth = a,
         Err(why) => notes.push(why),
     }
+    r.auth.preset = preset;
 
     if let Some(s) = find("script:pre-request") {
         r.pre_script = text_of(s);
@@ -766,19 +784,20 @@ fn one_line(s: &str) -> String {
 pub fn to_bru(r: &SavedRequest, seq: usize) -> String {
     let mut out = String::new();
     let graphql = r.body_kind == BodyKind::GraphQL;
-    push_dict(
-        &mut out,
-        "meta",
-        &[
-            ("name".into(), one_line(&r.name), true),
-            (
-                "type".into(),
-                if graphql { "graphql" } else { "http" }.into(),
-                true,
-            ),
-            ("seq".into(), seq.to_string(), true),
-        ],
-    );
+    let mut meta = vec![
+        ("name".into(), one_line(&r.name), true),
+        (
+            "type".into(),
+            if graphql { "graphql" } else { "http" }.into(),
+            true,
+        ),
+        ("seq".into(), seq.to_string(), true),
+    ];
+    // kludge's token preset (a name, never a token): Bruno ignores it.
+    if !r.auth.preset.is_empty() {
+        meta.push(("kludge:oauth_preset".into(), one_line(&r.auth.preset), true));
+    }
+    push_dict(&mut out, "meta", &meta);
     let method = r.method.to_ascii_lowercase();
     let method = if METHOD_BLOCKS.contains(&method.as_str()) {
         method

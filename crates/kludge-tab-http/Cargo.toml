@@ -40,3 +40,6 @@ yaml-rust = "0.4"
 notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
 # `[http] watch_linked` is read from the shared config (`Tab::config_changed`).
 kludge-config = { path = "../kludge-config" }
+# OAuth token presets (the table, profile-key resolution, the cache key).
+# In-repo and pure: serde / serde_json / sha2, all already here.
+kludge-oauth = { path = "../kludge-oauth" }

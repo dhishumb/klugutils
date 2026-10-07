@@ -107,6 +107,8 @@ pub mod import;
 mod inherit;
 mod json;
 mod oauth;
+#[cfg(test)]
+mod preset_tests;
 mod profiles;
 mod resp_tools;
 mod response;
@@ -557,6 +559,15 @@ pub struct Auth {
     pub api_key_in: ApiKeyLocation,
     #[serde(default)]
     pub oauth: OAuth2State,
+    /// A token preset by name (`kludge_oauth::PRESETS`): set, the request
+    /// sends `Authorization: Bearer <the preset's token>` instead of this
+    /// auth. Request state; the token lives in `http/oauth_tokens`.
+    #[serde(
+        default,
+        rename = "oauth_preset",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub preset: String,
 }
 
 impl Auth {
@@ -869,6 +880,8 @@ enum MultipartColumn {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OAuthField {
     Grant,
+    /// A named token preset (`kludge-oauth`): replaces the fields below.
+    Preset,
     TokenUrl,
     AuthUrl,
     ClientId,
@@ -887,6 +900,7 @@ impl OAuthField {
     fn label(self) -> &'static str {
         match self {
             Self::Grant => "Grant",
+            Self::Preset => "Preset token",
             Self::TokenUrl => "Token URL",
             Self::AuthUrl => "Auth URL",
             Self::ClientId => "Client ID",
@@ -904,13 +918,13 @@ impl OAuthField {
     fn is_editable_text(self) -> bool {
         !matches!(
             self,
-            Self::Grant | Self::Pkce | Self::AccessToken | Self::RefreshToken
+            Self::Grant | Self::Preset | Self::Pkce | Self::AccessToken | Self::RefreshToken
         )
     }
 }
 
 fn oauth_visible_fields(grant: OAuthGrant) -> Vec<OAuthField> {
-    let common_top = vec![OAuthField::Grant];
+    let common_top = vec![OAuthField::Grant, OAuthField::Preset];
     let common_bottom = vec![OAuthField::AccessToken, OAuthField::RefreshToken];
     let mut v = common_top;
     match grant {
@@ -1085,6 +1099,8 @@ enum SendMsg {
         env_updates: Vec<(String, String)>,
         /// A token refreshed before the request (or why it failed).
         oauth: Option<(AuthSrc, Result<oauth::Refreshed, String>)>,
+        /// The preset token this send used (never the token itself).
+        preset: Option<oauth::PresetOutcome>,
         /// `bru.setNextRequest` / `stopExecution` (the runner's).
         flow: scripts::Flow,
     },
@@ -1094,6 +1110,7 @@ enum SendMsg {
         post_log: ScriptOutput,
         env_updates: Vec<(String, String)>,
         oauth: Option<(AuthSrc, Result<oauth::Refreshed, String>)>,
+        preset: Option<oauth::PresetOutcome>,
         flow: scripts::Flow,
     },
 }
@@ -1288,6 +1305,17 @@ pub struct HttpTab {
     /// instead WS state lives at the tab level and any send
     /// (HTTP-or-WS) closes the existing connection first.
     ws_session: Option<WsSession>,
+
+    /// Token presets (`kludge-oauth`): the Headers tab's virtual
+    /// `Authorization` row has the keys (above the first header).
+    preset_row_focus: bool,
+    /// `f` on a preset: the fetch's outcome (never the token).
+    preset_rx: Option<mpsc::Receiver<Result<oauth::PresetOutcome, String>>>,
+    /// Token expiries this session has seen, by cache key; dropped when
+    /// `oauth::tokens_generation` moves (another session fetched or
+    /// cleared one).
+    preset_memo: std::collections::HashMap<String, i64>,
+    preset_gen: u64,
 }
 
 /// Active WebSocket session driving the response pane. The actual
@@ -1509,6 +1537,10 @@ impl HttpTab {
             slots: vec![RequestSlot::fresh()],
             active_slot: 0,
             ws_session: None,
+            preset_row_focus: false,
+            preset_rx: None,
+            preset_memo: std::collections::HashMap::new(),
+            preset_gen: oauth::tokens_generation(),
         };
         t.restore_strip();
         t
@@ -1677,6 +1709,39 @@ impl HttpTab {
                 },
             ];
         }
+        self.focused = Pane::Request;
+        self.request_tab = REQUEST_TABS.iter().position(|t| *t == tab).unwrap_or(0);
+    }
+
+    /// A sample profile whose `JWT` preset resolves (the `Password` one
+    /// misses keys), the request on preset `JWT`, and the request pane on
+    /// `Auth` (OAuth 2.0, the Preset token row selected) or `Headers`
+    /// (the virtual `Authorization` row selected). For kludge-core's
+    /// glyph guard; nothing is sent.
+    #[doc(hidden)]
+    pub fn show_preset_sample(&mut self, tab: &str) {
+        let var = |k: &str, v: &str| EnvVar {
+            key: k.into(),
+            value: v.into(),
+            secret: false,
+        };
+        self.envs = vec![Env {
+            name: "sample".into(),
+            http: vec![
+                var("JWT_OAUTH_HOST", "auth.example.test"),
+                var("JWT_OAUTH_CLIENT_ID", "sample-client"),
+                var("JWT_OAUTH_CLIENT_SECRET", "sample-secret"),
+            ],
+            env: Vec::new(),
+            cookies: Vec::new(),
+        }];
+        self.active_env = Some(0);
+        self.env_active = "sample".into();
+        self.auth.kind = AuthKind::OAuth2;
+        self.auth.preset = "JWT".into();
+        self.auth_cursor = 1;
+        self.preset_row_focus = true;
+        self.headers_cursor = 0;
         self.focused = Pane::Request;
         self.request_tab = REQUEST_TABS.iter().position(|t| *t == tab).unwrap_or(0);
     }
@@ -2572,7 +2637,9 @@ impl HttpTab {
     /// sub-tab shows (so it goes up to the URL bar).
     fn request_at_top(&self) -> bool {
         match REQUEST_TABS[self.request_tab] {
-            "Headers" => self.headers_cursor == 0,
+            "Headers" => {
+                self.headers_cursor == 0 && (self.preset_row_focus || !self.preset_row_visible())
+            }
             "Params" => self.params_cursor == 0,
             "Body" => match self.body_kind {
                 BodyKind::Form => self.form_cursor == 0,
@@ -2587,6 +2654,10 @@ impl HttpTab {
     }
 
     fn handle_request_key(&mut self, code: KeyCode) {
+        // The Headers tab's virtual `Authorization` row (token presets).
+        if REQUEST_TABS[self.request_tab] == "Headers" && self.handle_preset_row_key(code) {
+            return;
+        }
         match code {
             KeyCode::Char('H') | KeyCode::BackTab | KeyCode::Char('h') => {
                 self.step_request_tab(false)
@@ -2983,18 +3054,13 @@ impl HttpTab {
                     self.auth.oauth.pkce = !self.auth.oauth.pkce;
                     self.dirty = true;
                 }
+                OAuthField::Preset => self.cycle_preset(),
                 _ => {}
             },
+            // A preset's token, else the form's.
+            KeyCode::Char('f') if !self.auth.preset.is_empty() => self.fetch_preset_token(),
             KeyCode::Char('f') => self.fetch_oauth_token(),
-            KeyCode::Char('o') => {
-                self.auth.oauth.access_token.clear();
-                self.auth.oauth.refresh_token.clear();
-                self.auth.oauth.expires_at = 0;
-                self.auth.oauth.last_state.clear();
-                self.auth.oauth.last_code_verifier.clear();
-                self.dirty = true;
-                self.set_status("oauth: cleared tokens".into(), StatusKind::Info);
-            }
+            KeyCode::Char('o') => self.clear_request_tokens(),
             KeyCode::Char('e') | KeyCode::Enter => {
                 let f = fields[cur];
                 let refresh_grant = f == OAuthField::RefreshToken
@@ -3266,7 +3332,7 @@ impl HttpTab {
             OAuthField::AuthCode => &o.auth_code,
             OAuthField::AccessToken => &o.access_token,
             OAuthField::RefreshToken => &o.refresh_token,
-            OAuthField::Grant | OAuthField::Pkce => return None,
+            OAuthField::Grant | OAuthField::Preset | OAuthField::Pkce => return None,
         })
     }
 
@@ -3284,7 +3350,7 @@ impl HttpTab {
             OAuthField::AuthCode => &mut o.auth_code,
             OAuthField::AccessToken => &mut o.access_token,
             OAuthField::RefreshToken => &mut o.refresh_token,
-            OAuthField::Grant | OAuthField::Pkce => return None,
+            OAuthField::Grant | OAuthField::Preset | OAuthField::Pkce => return None,
         })
     }
 
@@ -4171,6 +4237,8 @@ impl HttpTab {
             name: r.name.clone(),
             cwd,
             auth_src,
+            preset: self.preset_config_for(&r.auth.preset),
+            kv: self.kv.clone(),
         }
     }
 
@@ -4409,6 +4477,7 @@ impl HttpTab {
                     post_log,
                     env_updates,
                     oauth,
+                    preset,
                     ..
                 } => {
                     let (passed, total) = asserts::tally(&response.checks);
@@ -4418,6 +4487,7 @@ impl HttpTab {
                         String::new()
                     };
                     let token = self.apply_oauth_result(oauth, None);
+                    let token = format!("{token}{}", self.note_preset(preset));
                     self.set_status(
                         format!(
                             "{} {} | {} ms{checks}{token}",
@@ -4460,9 +4530,11 @@ impl HttpTab {
                     post_log,
                     env_updates,
                     oauth,
+                    preset,
                     ..
                 } => {
                     let token = self.apply_oauth_result(oauth, None);
+                    let token = format!("{token}{}", self.note_preset(preset));
                     self.set_status(format!("send failed: {message}{token}"), StatusKind::Error);
                     self.response = ResponseState::Error(message);
                     self.script_logs = ScriptLogs {
@@ -4982,8 +5054,11 @@ impl Tab for HttpTab {
     /// in `render`, so a response landing while the window is idle still
     /// arrives and asks for a draw.
     fn poll(&mut self) -> bool {
+        // Before the drains: a fetch bumps the generation before its
+        // result is sent, so the memo it fills must not be dropped after.
+        let tokens = self.sync_token_generation();
         let send = self.drain_send();
-        let oauth = self.drain_oauth();
+        let oauth = self.drain_oauth() | self.drain_preset() | tokens;
         let ws = self.drain_ws();
         let env = self.merge_envs();
         let prof = self.drain_prof_io();
@@ -5260,6 +5335,12 @@ impl Tab for HttpTab {
                 v.push(("k (top)", "URL bar"));
                 match REQUEST_TABS[self.request_tab] {
                     "Headers" | "Params" => {
+                        if REQUEST_TABS[self.request_tab] == "Headers" && self.preset_row_focus {
+                            v.push(("Space", "token preset: off / next"));
+                            v.push(("f", "fetch the preset token"));
+                            v.push(("o", "clear tokens"));
+                            v.push(("j", "the headers"));
+                        }
                         v.push(("j/k", "row"));
                         v.push(("Left/Right", "key/value column"));
                         v.push(("a", "add"));
@@ -5309,7 +5390,7 @@ impl Tab for HttpTab {
                                 v.push(("Space", "header/query"));
                             }
                             if matches!(self.auth.kind, AuthKind::OAuth2) {
-                                v.push(("Space", "grant/pkce"));
+                                v.push(("Space", "grant/preset/pkce"));
                                 v.push(("f", "fetch"));
                                 v.push(("g", "auth url"));
                                 v.push(("o", "clear"));
@@ -6019,7 +6100,14 @@ impl HttpTab {
             "Headers" => {
                 let inner = block.inner(v[1]);
                 frame.render_widget(block, v[1]);
-                self.render_kv_table(frame, inner, KvWhich::Headers);
+                if self.preset_row_visible() {
+                    let rows =
+                        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(inner);
+                    frame.render_widget(Paragraph::new(self.preset_header_line()), rows[0]);
+                    self.render_kv_table(frame, rows[1], KvWhich::Headers);
+                } else {
+                    self.render_kv_table(frame, inner, KvWhich::Headers);
+                }
             }
             "Params" => {
                 let inner = block.inner(v[1]);
@@ -6891,6 +6979,19 @@ impl HttpTab {
             ],
             AuthKind::OAuth2 => self.render_oauth_lines(cursor, editing),
         };
+        let mut lines = lines;
+        if !self.auth.preset.is_empty() && self.auth.kind != AuthKind::OAuth2 {
+            lines.insert(
+                0,
+                Line::styled(
+                    format!(
+                        "token preset {} replaces this auth (Headers: Space on Authorization cycles it)",
+                        self.auth.preset
+                    ),
+                    Style::default().fg(Color::LightYellow).italic(),
+                ),
+            );
+        }
         kludge_tab_api::place_cursor_at_mark(frame, inner, &lines, true);
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
@@ -6920,6 +7021,13 @@ impl HttpTab {
                         "  (Space to cycle)",
                         Style::default().fg(Color::DarkGray).italic(),
                     ));
+                }
+                OAuthField::Preset => {
+                    let (more, below) = self.preset_auth_spans(selected);
+                    spans.extend(more);
+                    lines.push(Line::from(spans));
+                    lines.extend(below);
+                    continue;
                 }
                 OAuthField::Pkce => {
                     spans.push(Span::styled(
@@ -7005,7 +7113,7 @@ impl HttpTab {
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            "f fetch token | g generate auth URL (AuthCode) | o clear tokens",
+            "f fetch token (the preset's when set) | g generate auth URL (AuthCode) | o clear tokens",
             Style::default().fg(Color::DarkGray).italic(),
         )));
         lines
@@ -8961,6 +9069,11 @@ struct SendJob {
     cwd: String,
     /// Where `state.auth` came from.
     auth_src: AuthSrc,
+    /// The request's token preset, resolved against the session's HTTP
+    /// profile (`Err`: why it can't run - the send fails with it).
+    preset: Option<Result<kludge_oauth::PresetConfig, String>>,
+    /// The store, for the shared token cache (`http/oauth_tokens`).
+    kv: Arc<dyn KvStore>,
 }
 
 /// Run `job` and send its result; a streamed body's head and chunks go
@@ -9006,6 +9119,8 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
         name,
         cwd,
         auth_src,
+        preset,
+        kv,
     } = job;
     let mut env_updates: Vec<(String, String)> = Vec::new();
     let mut flow = scripts::Flow::Next;
@@ -9036,6 +9151,7 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
                     post_log: ScriptOutput::default(),
                     env_updates,
                     oauth: None,
+                    preset: None,
                     flow,
                 };
             }
@@ -9045,10 +9161,63 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
     // `{{$uuid}}` and friends: a fresh value per send.
     dynvars::expand_send(&mut state, &mut env_vars);
 
-    // An OAuth token about to expire is refreshed here, before the send.
+    // A token preset replaces the request's auth: its token (cached, or
+    // fetched now) goes out as `Bearer`. Without a token there is no
+    // point sending, so a failure fails the send.
     let mut oauth = None;
-    if state.auth.kind == AuthKind::OAuth2 {
-        match oauth::ensure_fresh(&state.auth.oauth, &env_vars).await {
+    let mut preset_out = None;
+    if let Some(p) = preset {
+        let fetched = match p {
+            Ok(cfg) => oauth::preset_token(&cfg, kv.clone(), false)
+                .await
+                .map_err(|e| format!("preset {}: {e}", cfg.name())),
+            Err(e) => Err(e),
+        };
+        match fetched {
+            Ok((token, out)) => {
+                state.auth = Auth {
+                    kind: AuthKind::OAuth2,
+                    oauth: OAuth2State {
+                        access_token: token,
+                        ..OAuth2State::default()
+                    },
+                    ..Auth::default()
+                };
+                preset_out = Some(out);
+            }
+            Err(message) => {
+                return SendMsg::Error {
+                    message,
+                    pre_log,
+                    post_log: ScriptOutput::default(),
+                    env_updates,
+                    oauth: None,
+                    preset: None,
+                    flow,
+                };
+            }
+        }
+    } else if state.auth.kind == AuthKind::OAuth2 {
+        // An OAuth token about to expire: another send's cached one for
+        // the same config, else refreshed here, before the send.
+        let o = &state.auth.oauth;
+        let key = (oauth::needs_token(o, now_secs()) && !o.token_url.trim().is_empty())
+            .then(|| oauth::manual_cache_key(o, &env_vars));
+        let shared = match &key {
+            Some(k) => oauth::manual_cached(kv.clone(), k.clone()).await,
+            None => None,
+        };
+        let res = match shared {
+            Some(r) => Ok(Some(r)),
+            None => {
+                let res = oauth::ensure_fresh(&state.auth.oauth, &env_vars).await;
+                if let (Ok(Some(r)), Some(k)) = (&res, &key) {
+                    oauth::manual_store(kv.clone(), k.clone(), r).await;
+                }
+                res
+            }
+        };
+        match res {
             Ok(Some(r)) => {
                 r.apply(&mut state.auth.oauth);
                 oauth = Some((auth_src.clone(), Ok(r)));
@@ -9146,6 +9315,7 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
                 post_log,
                 env_updates,
                 oauth,
+                preset: preset_out,
                 flow,
             }
         }
@@ -9155,6 +9325,7 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
             post_log: ScriptOutput::default(),
             env_updates,
             oauth,
+            preset: preset_out,
             flow,
         },
     }

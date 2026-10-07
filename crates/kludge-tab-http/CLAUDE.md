@@ -17,6 +17,10 @@ underneath.
   rows off-thread (`drain_tree` / `adopt_collections`, refs re-pointed by
   name, a load older than the tab's own last write dropped).
 - `http/history` — append-only request history (capped at 1024).
+- `http/oauth_tokens` — the OAuth token cache shared by every session:
+  token presets' tokens (key `preset:<name>:<sha256>`) and manual
+  configs' refreshed ones (`manual:<sha256>`). Masked in the DB view.
+  See [Auth](#auth).
 - `http/tabs` — the request strip, one row per session directory (key =
   `SessionCtx::cwd`): each tab's request by `(collection, folder, name)`,
   its working copy when dirty (or when it has no request), its sub-tabs,
@@ -681,6 +685,71 @@ there - the live request (a clean tab also saves it into the stored
 request, a dirty one just stays dirty), or the folder's / collection's
 auth, saved; a runner row applies it to the step's stored request. The
 status adds `| token refreshed` (or `| token refresh failed: ...`).
+Before refreshing, `execute` looks the config up in the shared token
+cache (`http/oauth_tokens`, key `oauth::manual_cache_key`: a SHA-256 of
+the resolved token URL, client, secret, grant, scope, user, password)
+and stores what it refreshed there, so another tab / session with the
+same config takes it. KV calls from the worker go through
+`spawn_blocking` (`LanceStore` `block_on`s, which panics on a runtime
+thread).
+
+**Token presets** (`oauth.rs` bottom half; the engine and table are the
+`kludge-oauth` crate - read its CLAUDE.md). `Auth::preset` (serde
+`oauth_preset`, skipped when empty) names one; it rides `auth`, so the
+slot / `request_of!` / strip / save paths needed nothing. Request state.
+`job_for` resolves it with `preset_config_for` against
+`active_env_vars_map()` (the merged HTTP profile, `shared` under it;
+collection vars do not apply; never `std::env`) into
+`SendJob::preset: Option<Result<PresetConfig, String>>`, and the job
+carries `kv`. `execute`, after `dynvars`: a preset replaces the auth -
+`oauth::preset_token(cfg, kv, false)` (the process-wide `IN_FLIGHT`
+lock per cache key, the cached row while `expires_at - 30 s` is ahead,
+else the cached refresh token's grant, else the preset's grant; stored
+back, `tokens_generation()` bumped) and `state.auth` becomes an OAuth2
+auth holding only that token; a failure (unresolved key, endpoint error)
+returns `SendMsg::Error` before the request. `SendMsg::{Done, Error}`
+carry `preset: Option<PresetOutcome { name, cache_key, expires_at,
+fetched }>` - never the token; `note_preset` puts the expiry in the
+per-session `preset_memo` and the status suffix (`| JWT preset token`
+/ `... fetched`). `preset_memo` is dropped when `tokens_generation()`
+moves (`sync_token_generation`, at the top of `poll` - before the
+drains, since a fetch bumps the generation before its result is sent). The token never reaches the
+collection row, the strip, history, the status or a `Debug` (the
+`CachedToken` / `PresetOutcome` / `kludge_oauth` `Debug`s are
+hand-written); `yc` leaves it out.
+
+UI: the OAuth 2.0 field list has `OAuthField::Preset` after `Grant`
+(`Space` -> `cycle_preset`: off -> each preset whose keys resolve ->
+off; selected, `preset_auth_spans` lists every preset under it, `ready`
+or greyed with its `MissingKey`); `f` with a preset set ->
+`fetch_preset_token` (past the cache, `preset_rx`), `o` ->
+`clear_request_tokens` (the auth's tokens, the manual and preset cache
+rows - `forget_tokens` - and the manual config's in-flight memo,
+`forget_inflight`). Headers: `preset_row_visible()` (a preset set,
+or one configured) draws `preset_header_line` above the table - `[x]
+Authorization  Bearer ********  (JWT preset)` (+ `token exp in ..` from
+the memo) or `(token preset off - Space: JWT / ...)`.
+`handle_preset_row_key` runs first in `handle_request_key` on Headers:
+`k` at row 0 sets `preset_row_focus`; on the row `Space` cycles, `f`
+fetches, `o` clears, `j` leaves, `k` / sub-tab keys pass (so
+`request_at_top` - row 0 *and* the row focused - goes to the URL bar),
+`a` leaves and adds, the rest are swallowed. Not a slot field (view
+state). Bruno: `to_bru` writes `kludge:oauth_preset: <name>` into
+`meta`, `parse_bru` reads it (`kludge_meta`: the dictionary splits at
+the first `:`, so the key is `kludge`).
+
+Tests: `preset_tests` (plan tests 2-3: the Auth row offers only
+configured presets and lists the rest with their key; the Headers row
+appears / cycles / disables and `k` / `j` around it; a send through
+`serve`'s fake token endpoint + API - `Bearer` injected, reused on the
+second send, re-fetched inside the margin, `o` clears, `f` fetches, a
+401 with the secret echoed is masked, a missing key fails the send, and
+no `tok-` / secret on the TestBackend screen, the status, history,
+collections or the strip; the preset saved with the request, not its
+token; Bruno `to_bru` / `parse_bru` and an `export_folder` -> `read`
+round trip; the `env::var` grep guard; the manual config cache shared
+by two tabs), kludge-core's glyph guard `http:auth-preset-row` /
+`http:headers-virtual-auth` (`show_preset_sample`).
 
 ## The `?` Here section (`HttpTab::here`)
 

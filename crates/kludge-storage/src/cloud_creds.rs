@@ -15,9 +15,17 @@ pub const CLOUD_CREDS_TABLE: &str = "cloud/creds";
 /// password, so the table is masked too.
 pub const CLOUD_VALKEY_TABLE: &str = "cloud/valkey";
 
+/// The HTTP tab's OAuth token cache (token presets and manual OAuth
+/// configs), one row per configuration hash: access / refresh tokens.
+pub const HTTP_OAUTH_TOKENS_TABLE: &str = "http/oauth_tokens";
+
 /// Tables whose values are secrets: the DB browser shows each value as
 /// `********` (`kludge db list` still counts the rows).
-pub const MASKED_TABLES: &[&str] = &[CLOUD_CREDS_TABLE, CLOUD_VALKEY_TABLE];
+pub const MASKED_TABLES: &[&str] = &[
+    CLOUD_CREDS_TABLE,
+    CLOUD_VALKEY_TABLE,
+    HTTP_OAUTH_TOKENS_TABLE,
+];
 
 /// The Notes tab's notes (a vector table: id + embedding + the note as
 /// JSON). Named here so the DB view can tell it apart without depending

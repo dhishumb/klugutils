@@ -1694,8 +1694,13 @@ fn render_key(key: &[u8]) -> String {
 
 fn decode_value(tree_name: &str, value: &[u8]) -> String {
     if MASKED.contains(&tree_name) {
+        let how = if tree_name == kludge_storage::HTTP_OAUTH_TOKENS_TABLE {
+            "`o` on the request in the HTTP tab clears it"
+        } else {
+            "`kludge cloud logout` removes it"
+        };
         return format!(
-            "{MASKED_VALUE}\n\n(secret: {} bytes, not shown; `kludge cloud logout` removes it)",
+            "{MASKED_VALUE}\n\n(secret: {} bytes, not shown; {how})",
             value.len()
         );
     }

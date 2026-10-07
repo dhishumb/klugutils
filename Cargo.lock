@@ -3638,6 +3638,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-oauth"
+version = "3.25.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "kludge-profiles"
 version = "3.25.0"
 dependencies = [
@@ -3781,6 +3790,7 @@ dependencies = [
  "futures-util",
  "kludge-buffer",
  "kludge-config",
+ "kludge-oauth",
  "kludge-storage",
  "kludge-tab-api",
  "notify",

@@ -488,11 +488,12 @@ For Authorization Code, the flow is paste-back:
 | Key (Auth → OAuth 2.0) | Action                                                  |
 | ---------------------- | ------------------------------------------------------- |
 | `Space` (on Grant)     | Cycle Client credentials / Password / Authorization code / Refresh token |
+| `Space` (on Preset token) | Cycle off / each configured [token preset](#token-presets) |
 | `Space` (on PKCE)      | Toggle PKCE on / off                                    |
 | `e` / `Enter`          | Edit the cursor field                                   |
-| `f`                    | Fetch token (any grant)                                 |
+| `f`                    | Fetch token (any grant; the preset's when one is set)  |
 | `g`                    | Generate auth URL → clipboard (Authorization code)     |
-| `o`                    | Clear stored access / refresh tokens                    |
+| `o`                    | Clear stored access / refresh tokens and their cache rows |
 
 Stored tokens are saved with the request (LanceDB `http/collections`
 table) and apply on subsequent kludge runs. Press `o` to clear them when
@@ -515,6 +516,86 @@ work as expected.
 The token fetch uses HTTP Basic auth for `client_id`/`client_secret`
 when both are set (RFC 6749 §2.3.1) in addition to including them in
 the form body — most OAuth servers accept either.
+
+A manual config's refreshed tokens also go into the shared token cache
+(`http/oauth_tokens`, keyed by a hash of the resolved config), so a
+second request tab or another terminal with the same config takes the
+token instead of fetching its own. `o` clears that row too.
+
+#### Token presets
+
+A **token preset** is a named OAuth token endpoint whose settings come
+from the HTTP profile instead of the Auth form, so one set of keys in a
+profile serves every request that names the preset. The presets
+themselves (name, grant, defaults, body shape) are a table in the
+`kludge-oauth` crate; the home build ships two neutral ones:
+
+| Preset     | Grant              | Profile keys (prefix)                   | Defaults |
+| ---------- | ------------------ | --------------------------------------- | -------- |
+| `JWT`      | client credentials | `JWT_OAUTH_*`                           | token path `/oauth/token`; TTL 1 h when the answer has no `expires_in` |
+| `Password` | password           | `PWD_OAUTH_*`                           | scope `openid`; `PWD_OAUTH_AUDIENCE` sent as `audience` when set; TTL 15 min |
+
+Keys (for prefix `JWT`; an empty value counts as unset):
+
+| Key | Needed |
+| --- | --- |
+| `JWT_OAUTH_URL` | the token URL - **or** `JWT_OAUTH_HOST` + `JWT_OAUTH_TOKEN_PATH` (a bare host gets `https://`; the URL wins when both are set) |
+| `JWT_OAUTH_CLIENT_ID` | always |
+| `JWT_OAUTH_CLIENT_SECRET` | client credentials: always; password: optional |
+| `JWT_OAUTH_USERNAME`, `JWT_OAUTH_PASSWORD` | password grant |
+| `JWT_OAUTH_SCOPE` | optional; overrides the preset's default scope |
+
+Values come from the session's HTTP profile with `shared` underneath
+(the `{{KEY}}` order: `http` over `env`, the active profile over
+`shared`) - never from the process environment.
+
+Two places pick the preset for a request (they set the same thing):
+
+- **Auth -> OAuth 2.0 -> Preset token** (the row under Grant). `Space`
+  cycles `off -> <each configured preset> -> off`. Only presets whose
+  required keys resolve are offered; with the row selected every preset
+  is listed under it, the others greyed with what they still need
+  (`Password   set PWD_OAUTH_USERNAME in the HTTP profile`).
+- **Headers -> the virtual `Authorization` row** at the top, shown when
+  any preset is configured (or one is set). `k` at the first header (or
+  on an empty table) moves onto it, `j` back to the headers, `k` again
+  to the URL bar. `Space` enables / cycles / disables the preset; it
+  reads `[x] Authorization  Bearer ********  (JWT preset)` - the token is
+  never drawn - with `token exp in 54m` once this session has seen it.
+  `f` fetches, `o` clears.
+
+With a preset set, the request's own auth is replaced: a send fetches
+the preset's token on the worker when there is none or it is within 30 s
+of expiring (with a cached refresh token the `refresh_token` grant is
+tried first), one fetch in flight per configuration, and sends
+`Authorization: Bearer <token>`. If the token can't be had, the send
+fails before the request goes out with the reason
+(`preset JWT: set JWT_OAUTH_CLIENT_ID in the HTTP profile`,
+`preset JWT: token endpoint answered 401 (token endpoint:
+invalid_client: ...)` with any secret the server echoed masked). The
+status line adds `| JWT preset token` (cached) or `| JWT preset token
+fetched`. `f` (Auth tab or the virtual row) fetches a fresh token past
+the cache; `o` clears the request's tokens and the cache entry.
+
+The token is kept only in the shared cache table `http/oauth_tokens`
+(key: the preset name plus a SHA-256 of every resolved input, secrets
+included, so two configurations never share a token and identical ones
+do); the request stores just the preset's name. The DB browser shows
+that table's values as `********`. The status, history, the rendered
+screen and errors never contain it, and `yc` (copy as curl) leaves the
+preset's header out. A `.bru` export writes the name as a
+`kludge:oauth_preset: JWT` line in `meta` (Bruno ignores it) and an
+import reads it back.
+
+**The overlay.** A deployment that needs its own presets (an
+organisation's token endpoints, scopes, payload shapes) replaces the one
+file `crates/kludge-oauth/src/presets.rs` and keeps that copy in its own
+clone (a stash or a local patch on top of each pull). Everything else -
+the resolution rules, the cache, the UI - stays shared. The file's header
+lists the rules an overlay must keep (names ASCII and unique, key
+prefixes uppercase and unique, no secrets in the compiled defaults);
+`cargo test -p kludge-oauth` checks them against whatever table is in
+place.
 
 ### Scripts
 

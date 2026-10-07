@@ -1,0 +1,3 @@
+| date | change | home version | notes |
+| --- | --- | --- | --- |
+| 2026-10-06 | OAuth token presets (work v3.25.2-v3.25.5): new `kludge-oauth` crate (engine + neutral `JWT` / `Password` table), Auth -> OAuth 2.0 `Preset token` row, Headers virtual `Authorization` row, shared `http/oauth_tokens` cache (manual configs too), Bruno `kludge:oauth_preset` | unreleased (after 3.25.0) | plan `docs/plans/port-oauth-presets.md`; the work clone overlays `crates/kludge-oauth/src/presets.rs` with its own table (keep it in the work stash); required / optional keys per grant re-derived from the plan (the spec's table was not in the handoff) |
