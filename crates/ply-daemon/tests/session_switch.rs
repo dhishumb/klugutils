@@ -76,6 +76,7 @@ async fn attach_switches_session_on_existing_connection() {
             ServerMsg::Attached { layout, .. } => layout.focused,
             other => panic!("expected Attached, got {other:?}"),
         };
+        let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap(); // PaneResized
         let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap(); // PaneReplay
 
         // Now switch to "beta" over the same connection.

@@ -80,12 +80,17 @@ async fn attach(
         ServerMsg::Attached { layout, .. } => layout.focused,
         other => panic!("expected Attached, got {other:?}"),
     };
-    // One PaneReplay per pane follows Attached.
+    // One PaneResized + PaneReplay per pane follows Attached.
     let mut replay = Vec::new();
-    if let Ok(Ok(ServerMsg::PaneReplay { bytes, .. })) =
-        timeout(Duration::from_secs(2), read_frame::<_, ServerMsg>(&mut r)).await
-    {
-        replay = bytes;
+    for _ in 0..2 {
+        match timeout(Duration::from_secs(2), read_frame::<_, ServerMsg>(&mut r)).await {
+            Ok(Ok(ServerMsg::PaneReplay { bytes, .. })) => {
+                replay = bytes;
+                break;
+            }
+            Ok(Ok(ServerMsg::PaneResized { .. })) => {}
+            _ => break,
+        }
     }
     (r, w, pane, replay)
 }

@@ -115,7 +115,8 @@ async fn split_layout_survives_daemon_restart() {
             }
             other => panic!("expected Attached, got {other:?}"),
         };
-        // Drain initial PaneReplay.
+        // Drain initial PaneResized + PaneReplay.
+        let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
         let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
 
         write_frame(

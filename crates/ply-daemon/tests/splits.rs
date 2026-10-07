@@ -89,7 +89,8 @@ async fn split_pane_emits_layout_with_two_leaves() {
             }
             other => panic!("expected Attached, got {other:?}"),
         };
-        // Drain the initial PaneReplay.
+        // Drain the initial PaneResized + PaneReplay.
+        let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
         let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
 
         // Ask for a vertical split (side-by-side).

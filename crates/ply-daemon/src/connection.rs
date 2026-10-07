@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -9,7 +10,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, broadcast};
 
-use crate::mux::{Mux, Session, SessionEvent};
+use crate::mux::{Mux, ScreenDump, Session, SessionEvent};
 
 pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<()> {
     let (mut reader, writer) = stream.into_split();
@@ -133,9 +134,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     },
                 )
                 .await?;
-                for (pane, bytes) in replays {
-                    send(&writer, &ServerMsg::PaneReplay { pane, bytes }).await?;
-                }
+                let floor = send_replays(&writer, replays).await?;
 
                 if let Some(t) = output_task.take() {
                     t.abort();
@@ -146,6 +145,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     writer_clone,
                     sess.clone(),
                     conn_id,
+                    floor,
                 )));
 
                 session = Some(sess);
@@ -648,9 +648,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             },
                         )
                         .await?;
-                        for (pane, bytes) in replays {
-                            send(&writer, &ServerMsg::PaneReplay { pane, bytes }).await?;
-                        }
+                        let floor = send_replays(&writer, replays).await?;
                         if let Some(t) = output_task.take() {
                             t.abort();
                         }
@@ -660,6 +658,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             writer_clone,
                             sess.clone(),
                             conn_id,
+                            floor,
                         )));
                         session = Some(sess);
                     }
@@ -687,16 +686,39 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
     Ok(())
 }
 
+/// Forward a session's events to one client. `floor` is, per pane, the
+/// sequence of the last dump this client was sent; events at or below it
+/// are already on the client's screen and are dropped, not forwarded.
 async fn pump_events(
     mut rx: broadcast::Receiver<SessionEvent>,
     writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
     session: Arc<Mutex<Session>>,
     conn_id: u64,
+    mut floor: HashMap<PaneId, u64>,
 ) {
     loop {
         match rx.recv().await {
-            Ok(SessionEvent::Output(pane, bytes)) => {
+            Ok(SessionEvent::Output { pane, seq, bytes }) => {
+                if already_replayed(&floor, pane, seq) {
+                    continue;
+                }
                 if send(&writer, &ServerMsg::PaneOutput { pane, bytes })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(SessionEvent::Resized {
+                pane,
+                seq,
+                rows,
+                cols,
+            }) => {
+                if already_replayed(&floor, pane, seq) {
+                    continue;
+                }
+                if send(&writer, &ServerMsg::PaneResized { pane, rows, cols })
                     .await
                     .is_err()
                 {
@@ -714,18 +736,10 @@ async fn pump_events(
             Ok(SessionEvent::PaneAdopted(pane)) => {
                 // The pane arrives with a screenful of output already on
                 // it, so send the same clean re-render an attach would.
-                let bytes = {
-                    let s = session.lock().await;
-                    s.panes
-                        .get(&pane)
-                        .and_then(|p| p.term.lock().ok().map(|t| t.dump_state()))
-                };
-                if let Some(bytes) = bytes
-                    && send(&writer, &ServerMsg::PaneReplay { pane, bytes })
-                        .await
-                        .is_err()
-                {
-                    break;
+                let dump = session.lock().await.panes.get(&pane).and_then(|p| p.dump());
+                match send_replays(&writer, dump.into_iter().collect()).await {
+                    Ok(f) => floor.extend(f),
+                    Err(_) => break,
                 }
             }
             Ok(SessionEvent::PaneExit(pane, status)) => {
@@ -740,15 +754,22 @@ async fn pump_events(
                 // We dropped output on the floor; the client's parser is
                 // now out of sync (possibly mid-escape). Resend a clean
                 // render of every pane rather than let it stay garbled.
+                // A layout change may have been among what was dropped,
+                // so the client gets a fresh one first. The dumps carry
+                // the sequence they reflect; whatever is still queued at
+                // or below it is applied on the daemon's screen already
+                // and must not land on the client's a second time.
                 tracing::warn!(skipped, "client lagged; resyncing from screen state");
-                let dumps = session.lock().await.screen_dumps();
-                for (pane, bytes) in dumps {
-                    if send(&writer, &ServerMsg::PaneReplay { pane, bytes })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                let (snap, dumps) = {
+                    let s = session.lock().await;
+                    (s.snapshot_for(conn_id), s.screen_dumps())
+                };
+                if send(&writer, &ServerMsg::Layout(snap)).await.is_err() {
+                    return;
+                }
+                match send_replays(&writer, dumps).await {
+                    Ok(f) => floor.extend(f),
+                    Err(_) => return,
                 }
                 continue;
             }
@@ -764,6 +785,45 @@ async fn send(
 ) -> Result<(), ProtocolError> {
     let mut w = writer.lock().await;
     write_frame(&mut *w, msg).await
+}
+
+/// Send each pane's clean re-render: the size first, so the client's
+/// replica is the shape the dump was rendered for (a hidden tab's split
+/// pane is not the window's size), then the dump. Returns the sequence
+/// each dump reflects, for `pump_events` to drop what it already covers.
+async fn send_replays(
+    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    dumps: Vec<ScreenDump>,
+) -> Result<HashMap<PaneId, u64>, ProtocolError> {
+    let mut floor = HashMap::with_capacity(dumps.len());
+    for d in dumps {
+        send(
+            writer,
+            &ServerMsg::PaneResized {
+                pane: d.pane,
+                rows: d.rows,
+                cols: d.cols,
+            },
+        )
+        .await?;
+        send(
+            writer,
+            &ServerMsg::PaneReplay {
+                pane: d.pane,
+                bytes: d.bytes,
+            },
+        )
+        .await?;
+        floor.insert(d.pane, d.seq);
+    }
+    Ok(floor)
+}
+
+/// Whether an event at `seq` is already part of the last dump this client
+/// got for `pane`. Sequences are per pane and only ever grow, so the
+/// first event past the floor is the first one the dump did not include.
+fn already_replayed(floor: &HashMap<PaneId, u64>, pane: PaneId, seq: u64) -> bool {
+    floor.get(&pane).is_some_and(|&f| seq <= f)
 }
 
 /// Describe a session from its saved layout, for the picker's session →
@@ -809,5 +869,22 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
         attached: false,
         panes: summaries(&flat),
         windows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_at_or_below_the_dump_are_dropped_and_later_ones_pass() {
+        let a = PaneId(1);
+        let b = PaneId(2);
+        let floor = HashMap::from([(a, 7)]);
+        assert!(already_replayed(&floor, a, 6));
+        assert!(already_replayed(&floor, a, 7));
+        assert!(!already_replayed(&floor, a, 8));
+        // A pane the client never got a dump for has nothing to drop.
+        assert!(!already_replayed(&floor, b, 1));
     }
 }

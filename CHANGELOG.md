@@ -4,6 +4,29 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A coding agent no longer comes back from a locked screen as a
+  heap of stale frames.** The GUI draws from its own copy of each
+  pane's terminal, fed by the daemon's output stream. Two things could
+  put that copy a step out of line with the daemon's: output that
+  arrived while a resize was in flight was wrapped at the old width on
+  one side and the new on the other, and a client that fell behind the
+  stream (a long lock, a busy spinner) was sent a clean re-render and
+  then the queued output the re-render already included, so it landed
+  twice. Claude Code and Copilot repaint only the lines they believe
+  changed, so once the copy drifted it never healed — quitting the
+  agent was the only way out. The daemon now publishes each chunk and
+  each resize from inside the same critical section that applied it,
+  stamps every event with a per-pane sequence, and a re-render tells
+  the client which sequence it reflects so the stale tail is dropped.
+  Every re-render is also preceded by the pane's size, so a hidden
+  tab's split pane is no longer rebuilt at the window's width. A
+  zero-sized window (a display going away on lock) no longer rounds to
+  a 1×1 PTY. Protocol 12; the daemon restarts on first launch.
+
 ## [1.5.1] — 2026-09-27
 
 ### Fixed

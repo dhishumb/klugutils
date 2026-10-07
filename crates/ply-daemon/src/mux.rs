@@ -25,7 +25,22 @@ const REPLAY_TRIM_HISTORY_ROWS: usize = 200;
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    Output(PaneId, Vec<u8>),
+    /// Bytes the pane's reader fed to the daemon-side terminal. `seq` is
+    /// the pane's screen sequence after the feed (see `Pane::seq`).
+    Output {
+        pane: PaneId,
+        seq: u64,
+        bytes: Vec<u8>,
+    },
+    /// The pane's terminal is now `rows × cols`. Published from the same
+    /// critical section as the resize, so a client resizes its replica at
+    /// exactly the point in the output stream the daemon did.
+    Resized {
+        pane: PaneId,
+        seq: u64,
+        rows: u16,
+        cols: u16,
+    },
     /// The layout changed; each client pulls its own view via
     /// `Session::snapshot_for`.
     Layout,
@@ -35,6 +50,16 @@ pub enum SessionEvent {
     /// again, so its clients are told to re-render it.
     PaneAdopted(PaneId),
     PaneExit(PaneId, Option<i32>),
+}
+
+/// A pane's screen as `Term::dump_state` renders it, with the size it was
+/// rendered for and the sequence it reflects (`Pane::seq`).
+pub struct ScreenDump {
+    pub pane: PaneId,
+    pub seq: u64,
+    pub rows: u16,
+    pub cols: u16,
+    pub bytes: Vec<u8>,
 }
 
 /// The optional half of `Pane::spawn_with`, so the common spawns can say
@@ -60,7 +85,6 @@ fn send_event(events: &Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>, e
 }
 
 pub struct Pane {
-    #[allow(dead_code)]
     pub id: PaneId,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
@@ -75,6 +99,15 @@ pub struct Pane {
     /// spawn, because a pane can be moved to a different session while
     /// its process keeps running — and its output has to follow it.
     events: Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>,
+    /// Screen sequence: bumped, with `term` locked, by every feed and
+    /// resize, and stamped on the event that publishes it. A dump taken
+    /// under the same lock records the sequence it reflects, so a client
+    /// that resyncs from the dump can drop the events still queued behind
+    /// it instead of applying them a second time. Feeding and publishing
+    /// outside one lock was how a lagged client's screen drifted from the
+    /// daemon's — and an Ink app (Claude Code, Copilot) repaints only the
+    /// lines it thinks changed, so the drift never healed.
+    seq: Arc<AtomicU64>,
 }
 
 impl Pane {
@@ -332,9 +365,11 @@ impl Pane {
         // daemon-side terminal and publishes Output. When the reader EOFs,
         // it waits on the child and publishes PaneExit.
         let events = Arc::new(std::sync::Mutex::new(events_tx));
+        let seq = Arc::new(AtomicU64::new(0));
         {
             let events = events.clone();
             let term = term.clone();
+            let seq = seq.clone();
             let child_slot = child_slot.clone();
             std::thread::Builder::new()
                 .name(format!("plyd-pty-reader-{}", id.0))
@@ -364,15 +399,30 @@ impl Pane {
                                         Err(_) => break,
                                     }
                                 }
-                                if let Ok(mut t) = term.lock() {
-                                    t.feed(&chunk);
-                                    // The client's parser answers queries
-                                    // and renders images; ours just keeps
-                                    // state, so drop those side channels.
-                                    let _ = t.take_responses();
-                                    let _ = t.drain_kitty_images();
-                                }
-                                send_event(&events, SessionEvent::Output(id, chunk));
+                                // Feed and publish under one lock: a dump
+                                // taken between the two would include the
+                                // chunk yet precede its event, and a client
+                                // resyncing from that dump would apply the
+                                // chunk twice (see `Pane::seq`).
+                                let mut t = match term.lock() {
+                                    Ok(t) => t,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                t.feed(&chunk);
+                                // The client's parser answers queries
+                                // and renders images; ours just keeps
+                                // state, so drop those side channels.
+                                let _ = t.take_responses();
+                                let _ = t.drain_kitty_images();
+                                let seq = seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                send_event(
+                                    &events,
+                                    SessionEvent::Output {
+                                        pane: id,
+                                        seq,
+                                        bytes: chunk,
+                                    },
+                                );
                             }
                             Err(_) => break,
                         }
@@ -398,6 +448,22 @@ impl Pane {
             child: child_slot,
             term,
             events,
+            seq,
+        })
+    }
+
+    /// A clean re-render of the screen, with the size it was rendered for
+    /// and the sequence it reflects, taken under the term lock so no feed
+    /// or resize can slip between the three.
+    pub fn dump(&self) -> Option<ScreenDump> {
+        let t = self.term.lock().ok()?;
+        let (rows, cols) = t.size();
+        Some(ScreenDump {
+            pane: self.id,
+            seq: self.seq.load(Ordering::Acquire),
+            rows,
+            cols,
+            bytes: t.dump_state(),
         })
     }
 
@@ -448,8 +514,24 @@ impl Pane {
     }
 
     pub async fn resize(&self, rows: u16, cols: u16) {
+        // Resize and publish under the term lock, as the reader does with
+        // output, so a client applies the resize at the same point in the
+        // stream the daemon did: bytes on either side of it wrap and
+        // clamp identically on both ends. The `Layout` that follows is
+        // computed when the client's pump gets to it, which can be after
+        // a further resize — it cannot be what sizes the replica.
         if let Ok(mut t) = self.term.lock() {
             t.resize(rows, cols);
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            send_event(
+                &self.events,
+                SessionEvent::Resized {
+                    pane: self.id,
+                    seq,
+                    rows,
+                    cols,
+                },
+            );
         }
         let m = self.master.lock().await;
         let _ = m.resize(PtySize {
@@ -975,11 +1057,8 @@ impl Session {
 
     /// A clean re-render of every pane's screen, for a client that is
     /// attaching or resyncing.
-    pub fn screen_dumps(&self) -> Vec<(PaneId, Vec<u8>)> {
-        self.panes
-            .iter()
-            .filter_map(|(id, p)| p.term.lock().ok().map(|t| (*id, t.dump_state())))
-            .collect()
+    pub fn screen_dumps(&self) -> Vec<ScreenDump> {
+        self.panes.values().filter_map(|p| p.dump()).collect()
     }
 }
 

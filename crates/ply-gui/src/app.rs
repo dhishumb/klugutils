@@ -1255,6 +1255,25 @@ impl ApplicationHandler<UserEvent> for App {
                 // reattach would unexpectedly clobber the clipboard.
                 state.window.request_redraw();
             }
+            UserEvent::Server(ServerMsg::PaneResized { pane, rows, cols }) => {
+                // The daemon's own term just took this size, and this
+                // message sits in the pane's stream exactly where it did,
+                // so the replica wraps what follows the same way. This is
+                // the one place a replica is resized: a Layout can arrive
+                // after a further resize and would put the replica a step
+                // ahead of the bytes still in flight.
+                let (fg, bg, cur) = (state.fg_rgb, state.bg_rgb, state.cursor_rgb);
+                let (sb_lines, default_cursor) = (state.scrollback_lines, state.default_cursor);
+                let parser = state.panes.entry(pane).or_insert_with(|| {
+                    let mut t = Term::new(rows, cols);
+                    t.set_palette_colors(fg, bg, cur);
+                    t.set_max_history(sb_lines);
+                    t.set_default_cursor_style(default_cursor);
+                    t
+                });
+                parser.resize(rows, cols);
+                state.window.request_redraw();
+            }
             UserEvent::Server(ServerMsg::PaneOutput { pane, bytes }) => {
                 let rows = state.layout_rows;
                 let cols = state.layout_cols;
@@ -1623,10 +1642,16 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
 
             WindowEvent::Resized(size) => {
-                state.renderer.resize(size);
-                let (cols, rows) = state.renderer.grid_size();
-                let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
-                state.window.request_redraw();
+                // A zero-sized window (a display going away on lock or
+                // sleep, a minimise) is not a size the shells should
+                // hear about: it would round to a 1×1 PTY and every TUI
+                // would rewrap itself into nonsense. The real size follows.
+                if size.width > 0 && size.height > 0 {
+                    state.renderer.resize(size);
+                    let (cols, rows) = state.renderer.grid_size();
+                    let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
+                    state.window.request_redraw();
+                }
             }
 
             WindowEvent::Focused(f) => {
@@ -2107,7 +2132,11 @@ impl State {
             layout.extend(self.floats.iter().map(|(p, r)| (*p, clamp_float(*r, rect))));
         }
 
-        // Resize each pane's parser to its computed rect.
+        // Make sure every laid-out pane has a parser. Its size is the
+        // daemon's call — `PaneResized` lands in the pane's output stream
+        // at the point the daemon resized — so the rect here only seeds a
+        // parser we have not heard about yet; resizing to it as well
+        // would race the bytes still in flight at the previous size.
         for (id, r) in &layout {
             let rows = r.h.max(1);
             let cols = r.w.max(1);
@@ -2115,14 +2144,13 @@ impl State {
             let bg = self.bg_rgb;
             let cur = self.cursor_rgb;
             let (sb_lines, default_cursor) = (self.scrollback_lines, self.default_cursor);
-            let parser = self.panes.entry(*id).or_insert_with(|| {
+            self.panes.entry(*id).or_insert_with(|| {
                 let mut t = Term::new(rows, cols);
                 t.set_palette_colors(fg, bg, cur);
                 t.set_max_history(sb_lines);
                 t.set_default_cursor_style(default_cursor);
                 t
             });
-            parser.resize(rows, cols);
         }
         // Drop parsers + renderer buffers for panes no longer in the tree.
         let stale: Vec<PaneId> = self

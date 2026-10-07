@@ -76,7 +76,9 @@ async fn daemon_handshake_attach_and_echo() {
         match read_frame::<_, ServerMsg>(&mut r).await.unwrap() {
             ServerMsg::Attached { layout, .. } => {
                 let pane = layout.focused;
-                // Drain the PaneReplay frame the daemon sends right after Attached.
+                // Drain the PaneResized + PaneReplay frames the daemon
+                // sends right after Attached.
+                let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
                 let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
                 // Send an obvious command and look for the echo.
                 write_frame(

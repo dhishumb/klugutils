@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
 /// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes; 9 = SplitPaneIn;
 /// 10 = per-tab pane lists in SessionInfo; 11 = MovePaneTo.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -431,6 +431,17 @@ pub enum ServerMsg {
     },
     /// Generic success reply for request/response style messages.
     Ack,
+    /// The daemon resized this pane's terminal. Sent at the exact point in
+    /// the pane's output stream where the daemon applied it, so the
+    /// client's replica wraps and clamps the bytes on either side the same
+    /// way the daemon's did; the `Layout` that follows carries the same
+    /// size. One also precedes every `PaneReplay`, so the replica is the
+    /// shape the dump was rendered for.
+    PaneResized {
+        pane: PaneId,
+        rows: u16,
+        cols: u16,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

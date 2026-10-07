@@ -208,10 +208,17 @@ The daemon's `Session` holds:
 - `events_tx: broadcast::Sender<SessionEvent>` — what the GUI
   subscribes to.
 
-A pane's PTY reader thread loops on `read` and broadcasts
-`Output(id, bytes)`. The GUI's tokio task receives, forwards as
-`ServerMsg::PaneOutput`, and the GUI's main thread feeds it into
-the appropriate `Term` parser.
+A pane's PTY reader thread loops on `read`, feeds the daemon-side
+`Term`, and broadcasts `Output { pane, seq, bytes }` — feed and
+publish under the one term lock, so events are in the order the
+daemon's screen saw them. `Pane::resize` publishes `Resized` the same
+way, and a dump (`Pane::dump`) records the `seq` it reflects. A client
+that attaches, or falls behind the broadcast, gets `PaneResized` +
+`PaneReplay` per pane and its connection task then drops queued events
+at or below that `seq` — nothing is applied twice. The rest is
+forwarded as `ServerMsg::PaneOutput` / `PaneResized`, and the GUI's
+main thread feeds its per-pane `Term` replica; `PaneResized` is the
+only thing that sizes a replica, never the `Layout` that follows it.
 
 Persistence: `Storage` (redb) saves layouts (`postcard::to_allocvec`
 of `LayoutSnapshot`, including per-pane cwd) on every mutation and

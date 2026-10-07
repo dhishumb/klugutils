@@ -79,6 +79,7 @@ async fn shell_exit_emits_pane_exit() {
             ServerMsg::Attached { layout, .. } => layout.focused,
             other => panic!("expected Attached, got {other:?}"),
         };
+        let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap(); // initial PaneResized
         let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap(); // initial PaneReplay
 
         // Tell the shell to exit.
