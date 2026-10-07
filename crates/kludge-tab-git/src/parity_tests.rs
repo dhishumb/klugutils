@@ -327,7 +327,7 @@ fn branch_keys_new_rename_delete_merge() {
     // m: merge feature into main with --no-ff.
     focus_branch(&mut t, "feature");
     press(&mut t, 'm');
-    key(&mut t, KeyCode::Char(' ')); // the --no-ff toggle
+    key(&mut t, KeyCode::Char('t')); // the --no-ff toggle
     key(&mut t, KeyCode::Enter);
     assert!(wait(&mut t, 10, |_| git(
         &d,
@@ -615,7 +615,7 @@ fn stash_pane_keys_act_on_the_cursor_entry() {
     typ(&mut t, "wip");
     key(&mut t, KeyCode::Down);
     key(&mut t, KeyCode::Down);
-    key(&mut t, KeyCode::Char(' '));
+    key(&mut t, KeyCode::Char('t'));
     key(&mut t, KeyCode::Enter);
     assert!(wait(&mut t, 10, |t| t.stash_pane.len() == 1));
     assert!(!d.join("u.txt").exists());
@@ -783,7 +783,7 @@ fn every_new_key_is_in_here_and_the_help_modal() {
     for k in ["e", "x", "Enter"] {
         assert!(REBASE_KEYS.iter().any(|(rk, _)| *rk == k));
     }
-    assert!(all.contains(&"Space / Left / Right"));
+    assert!(all.contains(&"t / Left / Right"));
     // No Ctrl / Alt anywhere in the new tables.
     for (k, _) in STATUS_KEYS
         .iter()

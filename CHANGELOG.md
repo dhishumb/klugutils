@@ -6,6 +6,53 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading
+
+`Space` is the leader in every tab now and nothing else, so a few keys
+moved (the `?` modal's Here section lists them):
+
+| Where | Was | Now |
+| --- | --- | --- |
+| Files | `Space` mark | `m` (and `M` marks every entry) |
+| HTTP URL bar | `Space` / `m` method | `m`, or `Enter` on the method |
+| HTTP Headers / Params / Form body / Multipart | `Space` toggles the row | `m` |
+| HTTP Headers, token-preset row | `Space` cycles | `t` / `Enter` |
+| HTTP Settings, Follow redirects | `Space` | `t` / `Enter` |
+| HTTP Auth: API key placement, OAuth grant / preset / PKCE | `Space` | `Enter` / `e` (`t` stays the auth kind) |
+| Every form (Git, Cloud, Settings...) toggle / choice | `Space` / `Left` / `Right` | `t` / `Left` / `Right` (`y` / `n` unchanged) |
+| Cloud export choices | `Space` / `Right` | `t` / `Right` |
+| Editor | `<leader> p` previous pane | `<leader> N` (`<leader> p` is the profile picker) |
+| Editor DAP exception filters | `Space` / `Enter` | `t` / `Enter` |
+| Search modal replace review | `Space` excludes a hit | `t` |
+
+The HTTP collections tree starts collapsed; `[http] tree_start =
+"open"` brings back the old start, `"remember"` keeps it as you left it.
+
+### Changed
+
+- **One leader, the same chords in every tab.** `<leader> f` / `/`
+  search, `c` / `s` chat / terminal, `i` focus chat, `p` / `P` the
+  profile picker, `?` help, `1`..`9` a tab - from a list, the Git review,
+  a full-size Cloud detail or HTTP response, the HTTP runner, the
+  Settings history, an editor buffer. A tab's bare key stays its own
+  (`f` fetches a token in HTTP Auth, `p` pulls in Git); `<leader> p` in
+  Git used to replay the leader and pull. One table and state machine,
+  `kludge_tab_api::leader` (`Leader`, `GlobalChord`,
+  `GLOBAL_LEADER_TREE`); `Tab::allows_leader` lets a tab that captures
+  keys without typing take the chords; the editor delegates them. `Esc`
+  after the leader always cancels. The which-key sheet lists the same
+  chords in every tab (the editor's explorer sidebar too).
+- **No tab binds a bare `Space`** (table above). The rule is in
+  `CLAUDE.md`; `key_scan::no_bare_space_bindings` enforces it.
+
+### Added
+
+- **HTTP tree starts collapsed**, with `zR` / `zM` (open / close every
+  collection and folder) and `za` (fold the row) in the tree, and
+  `[http] tree_start = "collapsed" | "open" | "remember"` (`remember`:
+  per collection, in `http/ui`).
+- Files: `M` marks every entry in the directory (again: unmarks).
+
 ## [3.26.0] — 2026-10-06
 
 Supersedes the work-side 3.25.1-3.25.5 (see `work/PORTED.md`): at work,

@@ -32,13 +32,16 @@ focused one.
 
 ## Multi-select
 
-Press `Space` to toggle a mark on the cursor entry. Marked entries get a
-`*` sigil and can be passed in bulk to yank/cut. The cursor advances on
-mark so you can mark a run by hammering `Space`.
+Press `m` to toggle a mark on the cursor entry (it was `Space`, which
+is the leader in every tab now). Marked entries get a `*` sigil and can
+be passed in bulk to yank/cut. The cursor advances on mark so you can
+mark a run by hammering `m`; `M` marks every entry in the directory
+(again: unmarks them).
 
 | Key      | Action                                          |
 | -------- | ----------------------------------------------- |
-| `Space`  | Toggle mark on entry · advances cursor          |
+| `m`      | Toggle mark on entry · advances cursor          |
+| `M`      | Mark every entry here; again unmarks them       |
 | `u`      | Clear all marks                                 |
 
 ## Yank / cut / paste

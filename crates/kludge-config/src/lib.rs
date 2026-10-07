@@ -93,6 +93,21 @@ pub struct HttpConfig {
     /// Re-read a linked Bruno folder when its files change (a watcher per
     /// session with the HTTP tab open). Off: `R` in the sidebar re-reads.
     pub watch_linked: bool,
+    /// How the collections tree starts when the tab opens.
+    pub tree_start: TreeStart,
+}
+
+/// `[http] tree_start`: the collections tree when the HTTP tab opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TreeStart {
+    /// Every collection and folder closed.
+    #[default]
+    Collapsed,
+    /// Every collection and folder open.
+    Open,
+    /// As it was left: per collection, in `http/ui`.
+    Remember,
 }
 
 /// `[cloud]` - the Cloud tab.
@@ -1432,6 +1447,10 @@ idle_shutdown_minutes = 10
 # or `kludge http import <dir> --link`) re-reads on `R`. true also
 # watches the folder and re-reads it when its files change.
 watch_linked = false
+# The collections tree when the tab opens: "collapsed" (every collection
+# and folder closed), "open", or "remember" (as you left it, per
+# collection). zR / zM in the tree open / close everything.
+tree_start = "collapsed"
 
 # Cloud tab - Valkey / S3 / DynamoDB, with the active profile's
 # credentials (AWS_REGION + AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or
@@ -1944,6 +1963,22 @@ mod tests {
         let cfg: Config =
             toml::from_str("[search]\nexclude = [\"target/\", \"*.lock\"]\n").unwrap();
         assert_eq!(cfg.search.exclude, vec!["target/", "*.lock"]);
+    }
+
+    #[test]
+    fn http_tree_start_defaults_to_collapsed_and_parses() {
+        assert_eq!(Config::default().http.tree_start, TreeStart::Collapsed);
+        let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert_eq!(shipped.http.tree_start, TreeStart::Collapsed);
+        for (text, want) in [
+            ("open", TreeStart::Open),
+            ("remember", TreeStart::Remember),
+            ("collapsed", TreeStart::Collapsed),
+        ] {
+            let cfg: Config = toml::from_str(&format!("[http]\ntree_start = \"{text}\"\n")).unwrap();
+            assert_eq!(cfg.http.tree_start, want);
+        }
+        assert!(toml::from_str::<Config>("[http]\ntree_start = \"sideways\"\n").is_err());
     }
 
     #[test]

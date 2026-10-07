@@ -47,7 +47,9 @@ fn seeded(rt: &tokio::runtime::Runtime) -> (HttpTab, Arc<dyn KvStore>) {
         },
     )
     .unwrap();
-    let t = HttpTab::new(kv.clone(), rt.handle().clone(), &SessionCtx::default());
+    let mut t = HttpTab::new(kv.clone(), rt.handle().clone(), &SessionCtx::default());
+    // These tests walk the tree: start it open (`[http] tree_start`).
+    t.apply_tree_start(kludge_config::TreeStart::Open);
     (t, kv)
 }
 
@@ -433,4 +435,108 @@ fn the_collections_sidebar_sample() {
             .all(|c| c.is_ascii() || ('\u{2500}'..='\u{259F}').contains(&c)),
         "{side}"
     );
+}
+
+/// `alpha` (folder `f1` with `r1`, root `r2`) and `beta`, as a fresh tab
+/// sees them: no `tree_start` applied yet.
+fn fresh(rt: &tokio::runtime::Runtime, kv: &Arc<dyn KvStore>) -> HttpTab {
+    HttpTab::new(kv.clone(), rt.handle().clone(), &SessionCtx::default())
+}
+
+fn seeded_kv() -> Arc<dyn KvStore> {
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let alpha = Collection {
+        name: "alpha".into(),
+        folders: vec!["f1".into()],
+        requests: vec![req_in("f1", "r1"), req_in("", "r2")],
+        ..Collection::default()
+    };
+    import::save_row(&*kv, &alpha).unwrap();
+    import::save_row(
+        &*kv,
+        &Collection {
+            name: "beta".into(),
+            requests: vec![req_in("", "b1")],
+            ..Collection::default()
+        },
+    )
+    .unwrap();
+    kv
+}
+
+/// Plan test 5: the tree starts collapsed (every collection and folder
+/// closed); `zR` opens all, `zM` closes all, `za` folds the row; `open`
+/// starts it open.
+#[test]
+fn the_tree_starts_collapsed_and_zr_zm_open_and_close_all() {
+    let rt = rt();
+    let kv = seeded_kv();
+    let mut t = fresh(&rt, &kv);
+    assert_eq!(
+        t.tree_rows(),
+        vec![
+            SidebarRow::Collection { col: 0 },
+            SidebarRow::Collection { col: 1 }
+        ],
+        "collapsed on open"
+    );
+    t.apply_tree_start(kludge_config::TreeStart::Collapsed);
+    assert_eq!(t.tree_rows().len(), 2, "collapsed is the default");
+    keys(&mut t, "zR");
+    // alpha, f1, r1, r2, beta, b1.
+    assert_eq!(t.tree_rows().len(), 6, "zR opens every folder");
+    assert!(!t.tree.z_pending);
+    // The cursor on r1 (inside f1): zM closes all, the cursor on alpha.
+    cursor_on(&mut t, SidebarRow::Request { col: 0, req: 0 });
+    keys(&mut t, "z");
+    let sheet = t.which_key().expect("z is pending");
+    assert_eq!(sheet.level, "http/z");
+    assert!(sheet.entries.iter().any(|e| e.key == "R"));
+    keys(&mut t, "M");
+    assert_eq!(t.tree_rows().len(), 2, "zM closes every folder");
+    assert_eq!(t.cursor_row(), Some(SidebarRow::Collection { col: 0 }));
+    // za on alpha: open it - its folder stays closed.
+    keys(&mut t, "za");
+    assert_eq!(t.tree_rows().len(), 4, "alpha, f1 (closed), r2, beta");
+    // z then Esc cancels; z then another key is that key.
+    keys(&mut t, "z\x1b");
+    assert!(!t.tree.z_pending && t.which_key().is_none());
+    // `open` opens it at the start.
+    let mut u = fresh(&rt, &kv);
+    u.apply_tree_start(kludge_config::TreeStart::Open);
+    assert_eq!(u.tree_rows().len(), 6);
+    // Applied once: a later config reload doesn't refold.
+    u.apply_tree_start(kludge_config::TreeStart::Collapsed);
+    assert_eq!(u.tree_rows().len(), 6);
+}
+
+/// Plan test 5: `remember` writes a collection's folds to `http/ui` when a
+/// key changes them, and a new tab in `remember` mode finds them again.
+#[test]
+fn remember_round_trips_the_folds_through_http_ui() {
+    let rt = rt();
+    let kv = seeded_kv();
+    let mut t = fresh(&rt, &kv);
+    t.apply_tree_start(kludge_config::TreeStart::Remember);
+    assert_eq!(t.tree_rows().len(), 2, "no rows yet: collapsed");
+    // Open alpha (Enter on a collection folds it open) and its folder.
+    cursor_on(&mut t, SidebarRow::Collection { col: 0 });
+    keys(&mut t, "l");
+    cursor_on(&mut t, SidebarRow::Folder { col: 0, folder: 0 });
+    keys(&mut t, "l");
+    assert_eq!(t.tree_rows().len(), 5, "alpha, f1, r1, r2, beta");
+    let row = kv.get(crate::tree::TREE_UI, b"alpha").unwrap().expect("written");
+    let row: crate::tree::FoldRow = serde_json::from_slice(&row).unwrap();
+    assert!(row.open && row.closed.is_empty(), "{row:?}");
+    assert!(
+        kv.get(crate::tree::TREE_UI, b"beta").unwrap().is_none(),
+        "only the changed collection is written"
+    );
+    let mut u = fresh(&rt, &kv);
+    u.apply_tree_start(kludge_config::TreeStart::Remember);
+    assert_eq!(u.tree_rows(), t.tree_rows(), "the folds come back");
+    // Not in `collapsed` mode, which never reads them.
+    let mut w = fresh(&rt, &kv);
+    w.apply_tree_start(kludge_config::TreeStart::Collapsed);
+    assert_eq!(w.tree_rows().len(), 2);
 }

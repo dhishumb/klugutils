@@ -19,6 +19,7 @@ use ratatui::{Frame, layout::Rect};
 
 pub mod cursor;
 pub mod form;
+pub mod leader;
 pub mod overlay;
 pub mod paste;
 pub mod profile_grid;
@@ -28,6 +29,7 @@ pub use cursor::{
     without_cursor,
 };
 pub use form::{FieldKind, Form, FormOutcome};
+pub use leader::{GLOBAL_LEADER_TREE, GlobalChord, Leader, LeaderOutcome, leader_label};
 pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
 pub use whichkey::{
@@ -338,8 +340,8 @@ pub enum TabAction {
     /// by the Cloud tab's "not configured" screens (`e`). A build without
     /// that tab ignores it.
     OpenTabAt { name: String, target: String },
-    /// Open the shell's profile picker (`<leader> P`), for the editor,
-    /// which owns the leader while a buffer is open.
+    /// Open the shell's profile picker (`<leader> p` / `<leader> P`), for
+    /// the editor, which owns the leader while a buffer is open.
     OpenProfilePicker,
 }
 
@@ -417,6 +419,18 @@ pub trait Tab {
     /// every key to the tab. Used while a modal editor or similar focused
     /// UI is active inside the tab.
     fn captures_input(&self) -> bool {
+        false
+    }
+
+    /// While [`Tab::captures_input`] is true, whether the shell still runs
+    /// the global `<leader>` chords ([`leader::GLOBAL_LEADER_TREE`]) ahead
+    /// of the tab: true when the tab captures for its own keys but nothing
+    /// is being typed (a full-size viewer, the Git review, a history
+    /// list). Every other key still goes to the tab. False while a text
+    /// field, a form, a vim buffer or a confirm has the keys, and for a
+    /// tab that owns the leader itself (the editor). Called on the key
+    /// path: no I/O. Default: `false`.
+    fn allows_leader(&self) -> bool {
         false
     }
 

@@ -41,7 +41,30 @@ tab crates don't have to learn the whole app shell to compile.
   the Settings tab opens `profile:<name>`. Posted by the Cloud tab's
   "not configured" `e`. Default `open_target`: ignore.
 - **`TabAction::OpenProfilePicker`** — the shell's profile picker, for
-  the editor's `<leader> P` (it owns the leader in a buffer).
+  the editor's `<leader> p` / `<leader> P` (it owns the leader in a
+  buffer).
+- **`leader`** — the global `<leader>` chords, one table and one state
+  machine for every tab. `GLOBAL_LEADER_TREE` (`?` `/` `1-9` `c` `f`
+  `i` `p` `P` `s`: the which-key rows), `GlobalChord` (`of(&KeyEvent)`,
+  `of_code(KeyCode)`, `action() -> TabAction`), `Leader { key, pending,
+  synthetic }` with `feed(&KeyEvent) -> LeaderOutcome { Consumed |
+  Global(GlobalChord) | Replay(leader, key) | Pass }` (`Esc` cancels,
+  the leader twice stays armed, a non-chord key replays the typed
+  leader - a `keys`-armed synthetic one is dropped instead), `sheet()`,
+  `take()` (a paste mid-chord), `arm_synthetic` / `cancel` / `set_key`;
+  `leader_label`. Pure, unit-tested here. The shell's `App` holds one
+  per session; the editor calls `GlobalChord::of_code` from its own
+  leader handler.
+- **`Tab::allows_leader()`** — while `captures_input()` is true, whether
+  the shell still runs the global leader ahead of the tab (every other
+  key still goes to the tab): true where the tab captures for its own
+  keys but nothing is typed - the Git review (no `/` search, no chord,
+  no popup), the Cloud tab's full-size detail, the HTTP runner / full
+  response / diff, the Settings history and copy-to picker. False while
+  a field, a form, a vim buffer, a confirm or a chord prefix has the
+  keys, and for the editor (it owns the leader). Default `false`. The
+  `keys` pin treats a tab that allows the leader like one that doesn't
+  capture (the shell arms its own leader).
 - **`Tab::profile_pin_label` / `Tab::pin_profile`** — a tab with a
   profile of its own (the HTTP tab's `{{KEY}}` one) returns
   `Some("HTTP")`: the palette then offers "Set HTTP profile...", and the
@@ -172,12 +195,13 @@ tab crates don't have to learn the whole app shell to compile.
   focused field's cursor cell, after the horizontal scroll; after the
   last `*` in a masked field) - the host decides what submit means.
   Two more field kinds: `toggle(label, on)` (drawn `[x]` / `[ ]`;
-  `Space` / `Left` / `Right` flip, `y` on, `n` off; `is_on(i)` /
+  `t` / `Left` / `Right` flip, `y` on, `n` off - never `Space`, the
+  leader; `is_on(i)` /
   `set_on`; the cursor on the box's `x` cell) and `choice(label,
-  options, selected)` (drawn `[aws] manual`; `Space` / `Right` next,
+  options, selected)` (drawn `[aws] manual`; `t` / `Right` next,
   `Left` previous; `value(i)` is the chosen option; the cursor on its
   first letter); typing and pastes into either are ignored, and while
-  one is focused the hint reads `Space flips   Enter <verb>   Tab next
+  one is focused the hint reads `t flips   Enter <verb>   Tab next
   Esc cancel`. `set_disabled(i, Some(note))` draws a field as its note
   (a toggle keeps its box: `[x] note`), ignores its keys and pastes,
   and `Tab` / `S-Tab` skip it (`None` enables). `set_status(msg)` draws

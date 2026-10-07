@@ -565,6 +565,19 @@ impl ExplorerTab {
         }
     }
 
+    /// `M`: mark every entry of this directory; when they all are already,
+    /// unmark them.
+    fn mark_all(&mut self) {
+        let here: Vec<PathBuf> = self.entries.iter().map(|e| self.cwd.join(&e.name)).collect();
+        if !here.is_empty() && here.iter().all(|p| self.marked.contains(p)) {
+            for p in &here {
+                self.marked.remove(p);
+            }
+        } else {
+            self.marked.extend(here);
+        }
+    }
+
     fn clear_marks(&mut self) {
         if !self.marked.is_empty() {
             let n = self.marked.len();
@@ -1001,7 +1014,7 @@ impl Tab for ExplorerTab {
                 ("e", "$EDITOR"),
                 ("o", "OS open"),
                 ("Y", "copy path"),
-                ("Space", "mark"),
+                ("m", "mark"),
                 ("y/x/p", "yank/cut/paste"),
                 ("a", "new"),
                 ("dd", "del"),
@@ -1097,7 +1110,8 @@ impl Tab for ExplorerTab {
             HelpSection {
                 title: "Files - file ops",
                 bindings: vec![
-                    ("Space", "Toggle mark on entry (advances cursor)"),
+                    ("m", "Toggle mark on entry (advances cursor)"),
+                    ("M", "Mark every entry here (again: unmark them)"),
                     ("u", "Clear all marks"),
                     ("y", "Yank (copy) marked entries, or cursor entry"),
                     ("x", "Cut marked entries, or cursor entry"),
@@ -1223,7 +1237,8 @@ impl Tab for ExplorerTab {
                 self.refresh();
             }
             KeyCode::Char('R') => self.refresh(),
-            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('m') => self.toggle_mark(),
+            KeyCode::Char('M') => self.mark_all(),
             KeyCode::Char('u') => self.clear_marks(),
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('x') => self.cut(),
@@ -2087,6 +2102,39 @@ mod shed_tests {
         assert!(matches!(tab.preview, Preview::Text(_)));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// `m` marks (was `Space`, which is only the leader now) and steps
+    /// down; `M` marks every entry, again unmarks them; a bare Space
+    /// reaching the tab does nothing.
+    #[test]
+    fn m_marks_and_capital_m_marks_all() {
+        let dir = std::env::temp_dir().join(format!("kludge-explorer-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(dir.join(f), "x\n").unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lsp = Arc::new(LspManager::new(rt.handle().clone()));
+        let ctx = SessionCtx::new(dir.clone(), "sh".into());
+        let mut tab = ExplorerTab::new(Picker::halfblocks(), lsp, ctx, new_shared_docs());
+        let press = |tab: &mut ExplorerTab, c: char| {
+            tab.handle_event(&Event::Key(crossterm::event::KeyEvent::new(KeyCode::Char(c), crossterm::event::KeyModifiers::NONE)));
+        };
+        press(&mut tab, ' ');
+        assert!(tab.marked.is_empty(), "Space is not a mark");
+        assert_eq!(tab.cursor, 0);
+        press(&mut tab, 'm');
+        assert_eq!(tab.marked.len(), 1);
+        assert_eq!(tab.cursor, 1, "m steps down");
+        press(&mut tab, 'M');
+        assert_eq!(tab.marked.len(), 3, "M marks every entry");
+        press(&mut tab, 'M');
+        assert!(tab.marked.is_empty(), "M again unmarks them");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 impl ExplorerTab {
@@ -2121,10 +2169,11 @@ const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "Focus the preview: a read-only vim viewer over the file",
     ),
     (
-        "Space",
+        "m",
         "mark",
         "Toggle the mark on the entry (and step down)",
     ),
+    ("M", "mark all", "Mark every entry here; again unmarks them"),
     (
         "y / x / p",
         "yank / cut / paste",

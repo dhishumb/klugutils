@@ -397,32 +397,52 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |
 | `<leader> /`   | Workspace search modal, Text (grep) mode |
 | `i`            | Focus chat input                        |
-| `<leader> i` (editor) | Focus chat input from inside a buffer    |
+| `<leader> i`   | Focus chat input - every tab, an editor buffer included |
 | `Esc`          | Defocus chat input → return to tab      |
 | `<leader> c`   | Cycle chat: collapsed → normal → maximized (alias: `\`) |
 | `<leader> s`   | Cycle inline terminal: hidden → normal → maximized (alias: `` ` ``) |
-| `<leader> P`   | Profile picker: `@` on this session's app profile, `Enter` sets it, `Esc` cancels (the editor answers it too; `p` is its previous pane). Palette: "Set app profile..." everywhere, "Set HTTP profile..." (a pin) in the HTTP tab |
+| `<leader> p` / `<leader> P` | Profile picker: `@` on this session's app profile, `Enter` sets it, `Esc` cancels (the editor answers it too; its previous pane is `<leader> N`). Palette: "Set app profile..." everywhere, "Set HTTP profile..." (a pin) in the HTTP tab |
 | `!`            | Suspend to `$SHELL` (exit shell to return) |
 | `~`            | Toggle the system / process popup overlay |
 
 `<leader>` is the global chord prefix (`[editor] leader`, space by
-default). The shell owns it for tabs that don't capture input; the
-editor owns it when buffers are open and posts `TabAction::CycleChat` /
-`CycleTerminal` back, so the same chord works either way.
+default), and **its chords mean the same thing in every tab**: `f` /
+`/` search, `c` / `s` cycle chat / terminal, `i` focus chat, `p` / `P`
+the profile picker, `?` help, `1`..`9` tab N. One table and one state
+machine, `kludge_tab_api::leader` (`GLOBAL_LEADER_TREE`, `Leader`,
+`GlobalChord`). The shell runs it for every tab that doesn't capture
+input **and** for every tab that captures without typing
+(`Tab::allows_leader`: the Git review, a full-size Cloud detail or HTTP
+response, the HTTP runner, the Settings history); the editor owns the
+leader in a buffer for its own tree (splits, `D` debug, `r` LSP...)
+and delegates these through `GlobalChord::of_code`, posting the same
+`TabAction`s. A tab's bare key stays the tab's: bare `f` fetches a
+token in HTTP Auth, bare `p` pulls in Git; `<leader> f` / `<leader> p`
+are search / the picker there as everywhere.
+
+**No tab binds a bare `Space`.** It is the leader and nothing else
+outside a text field or a vim buffer (where Space is text or a
+motion). Toggles and cycles are `t` (or `Enter` where it means
+"choose", or where `t` is already the kind cycle), row marks / `[x]`
+checkboxes `m` (Files mark, HTTP key / value rows). The
+`key_scan::no_bare_space_bindings` guard (kludge-core) fails on any
+`Char(' ')` used as a key pattern in `crates/*/src` outside
+`kludge-buffer`.
 
 The prefix is **speculative**: pressing it arms a pending state and the
-shell waits for the second key. `c`/`s` complete the chord; anything
-else means the leader was the tab's own binding, so the shell replays
-one leader keystroke to the tab and then handles the key. That is why
-`Space` still marks on the Files tab, and why tabs bind the bare key
-normally — no opt-out is needed.
+shell waits for the second key. A chord key acts; `Esc` cancels; the
+leader again stays armed; anything else means the leader was not a
+chord, so the shell replays one leader keystroke to the tab and then
+handles the key - harmless, since no tab binds Space. No opt-out is
+needed.
 
 Pause with a prefix pending and the **which-key sheet** opens over the
 bottom of the tab after `[editor] which_key_delay_ms` (300 ms; `0`
 opens at once), listing every key that means something from here. Walk
 deeper and it follows; complete the chord and it closes. While it is
-up, `Esc` closes it *without* replaying the leader; typed fast, nothing
-changes. Tabs report their pending level via `Tab::which_key`.
+up (or not), `Esc` cancels the chord without replaying the leader. The
+shell's sheet lists the global chords in every tab; tabs with chords
+of their own report their pending level via `Tab::which_key`.
 
 Chat and the inline terminal both start hidden; a fresh session is all
 tab.
@@ -497,11 +517,14 @@ them, generalised. Check these before claiming daemon code works.
   opt-out.** `Tab::reserves_key` was removed in v3.0: the shell can't
   know a second key is coming, so it arms a pending state, and on any
   non-chord key replays one leader keystroke to the tab before handling
-  that key. Tabs bind the bare key normally (Files' `Space` marks, and
-  HTTP's six bare-Space bindings still fire). A tab that owns the
-  leader itself (the editor, in normal mode) must also report its
-  pending level from `Tab::which_key`, or the sheet goes blind there.
-  When touching chords: `grep -rn "Char(' ')" crates/*/src`.
+  that key. Tabs bind the bare key normally - except `Space`, which no
+  tab binds (the guard `no_bare_space_bindings`). A tab that captures
+  input without typing must answer `Tab::allows_leader`, or the global
+  chords go dead there; a tab that owns the leader itself (the editor,
+  in normal mode) must delegate the global chords
+  (`GlobalChord::of_code`) and report its pending level from
+  `Tab::which_key`, or the sheet goes blind there. When touching
+  chords: `grep -rn "Char(' ')" crates/*/src`.
 - **Never `.lock().unwrap()` on daemon-shared state.** Use
   `.lock().unwrap_or_else(|e| e.into_inner())`. `catch_unwind` keeps
   the daemon alive after a session panics, so a poisoned mutex would
@@ -568,7 +591,7 @@ them, generalised. Check these before claiming daemon code works.
   responder, and leftover bytes get parsed as phantom key events that
   eat the first real keystroke. That makes `printf`-driven chord tests
   flaky and non-reproducible. Extract the resolution to a pure function
-  (`resolve_leader` is the pattern) and test that; use the pty only for
+  (`kludge_tab_api::leader::Leader` is the pattern) and test that; use the pty only for
   a corroborating smoke check. And `cargo build` before running the
   binary — `cargo check`/`cargo test` won't refresh `target/debug` in
   a way you can rely on for a manual run, and a stale binary invents

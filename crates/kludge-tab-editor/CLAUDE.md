@@ -76,7 +76,7 @@ search-backward motion.
 | `:only`                   | Close all panes except the active one   |
 | `<leader> h/j/k/l`        | Geometric pane focus (leader = `space` by default; configurable) |
 | `<leader> Tab` / `<leader> S-Tab` | Depth-first cycle through **panes** (works in maximized too) |
-| `<leader> n` / `<leader> p` | Same as above (n / p = next / previous pane) |
+| `<leader> n` / `<leader> N` | Same as above (next / previous pane; `<leader> p` is the profile picker, as in every tab) |
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
 | `<leader> z`              | Toggle maximize the active pane         |
 | `<leader> 1..9`           | Jump to top-level kludge tab N. Editor state (open buffers, splits, explorer, workspace) is kept — switching back returns you exactly where you were. |
@@ -382,6 +382,16 @@ insert (`EDITOR_INSERT_HERE`), visual (`EDITOR_VISUAL_HERE`), `/` search
 h/j/k/l P 1..9`, the debug F-keys, `<leader> ?`). Titles `Here:
 <state>`.
 
-`<leader> P` (and in the explorer sidebar) posts
-`TabAction::OpenProfilePicker` - the shell's profile picker; `p` stays
-"previous pane". Both trees list it (`every_leader_chord_is_declared`).
+**The uniform leader.** `handle_leader_key` / `handle_leader_key_explorer`
+first ask `kludge_tab_api::GlobalChord::of_code(code)`: the global chords
+(`f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`) post the same `TabAction` the
+shell performs in every other tab (`GlobalChord::action`), so `<leader>
+p` / `<leader> P` open the shell's profile picker here too
+(`TabAction::OpenProfilePicker`) - the previous pane moved from
+`<leader> p` to `<leader> N` (`<leader> w` was the plan's choice, but `w`
+is the workspace group: `w n` / `w p`). Both trees list every global
+chord (`the_global_chords_are_on_both_editor_trees`); the explorer
+sidebar's sheet now has them too. The DAP exception-filter picker
+toggles with `t` / `Enter` (was `Space` / `Enter`). The editor owns its
+leader, so `Tab::allows_leader` stays `false`. Test:
+`daily_tests::leader_p_is_the_picker_and_capital_n_the_previous_pane`.

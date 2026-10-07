@@ -666,3 +666,46 @@ fn help_lists_every_new_key() {
         "the which-key sheet lists the lsp group"
     );
 }
+
+// ---- uniform leader -------------------------------------------------------
+
+/// The uniform leader in a buffer: `<leader> p` / `P` post the profile
+/// picker, `<leader> N` is the previous pane (moved from `p`), `<leader>
+/// n` the next, and the global chords post their actions.
+#[test]
+fn leader_p_is_the_picker_and_capital_n_the_previous_pane() {
+    let mut f = fixture("uniform-leader", None);
+    let a = f.dir.join("a.txt");
+    fs::write(&a, "one\n").unwrap();
+    f.tab.open_path(&a);
+    f.tab.split_active(SplitDir::Vertical, None);
+    let first = f.tab.active_leaf;
+    for c in ['p', 'P'] {
+        keys(&mut f.tab, " ");
+        key(&mut f.tab, KeyCode::Char(c));
+        assert!(
+            matches!(f.tab.take_pending_action(), Some(TabAction::OpenProfilePicker)),
+            "<leader> {c}"
+        );
+        assert_eq!(f.tab.active_leaf, first, "<leader> {c} moves no pane");
+    }
+    keys(&mut f.tab, " ");
+    key(&mut f.tab, KeyCode::Char('N'));
+    assert_ne!(f.tab.active_leaf, first, "<leader> N moved to the previous pane");
+    keys(&mut f.tab, " n");
+    assert_eq!(f.tab.active_leaf, first, "<leader> n comes back");
+    for c in ['f', '/', 'i', '2', 'c', 's', '?'] {
+        keys(&mut f.tab, " ");
+        key(&mut f.tab, KeyCode::Char(c));
+        let got = f.tab.take_pending_action();
+        let ok = match c {
+            'f' | '/' => matches!(got, Some(TabAction::OpenSearch { .. })),
+            'i' => matches!(got, Some(TabAction::FocusChat)),
+            'c' => matches!(got, Some(TabAction::CycleChat)),
+            's' => matches!(got, Some(TabAction::CycleTerminal)),
+            '?' => matches!(got, Some(TabAction::OpenHelp)),
+            _ => matches!(got, Some(TabAction::SwitchTab(1))),
+        };
+        assert!(ok, "<leader> {c}");
+    }
+}

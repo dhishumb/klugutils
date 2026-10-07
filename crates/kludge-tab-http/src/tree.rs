@@ -16,8 +16,14 @@
 //! `d` delete (confirm), `n` / `N` new request / folder, `J` / `K`
 //! reorder within the folder, `y` / `p` yank / paste a request (an
 //! in-tab slot, not the clipboard), `I` import, `X` export to a new
-//! Bruno folder, `R` refresh a linked collection. Names are asked for in
-//! the compact `kludge_tab_api::Form`.
+//! Bruno folder, `R` refresh a linked collection, `zR` / `zM` open /
+//! close everything, `za` fold the row. Names are asked for in the compact
+//! `kludge_tab_api::Form`.
+//!
+//! The tree starts as `[http] tree_start` says: `collapsed` (the
+//! default: every collection and folder closed), `open`, or `remember`
+//! (each collection's folds as left, a row per collection in `http/ui`,
+//! written when a key changes them).
 //!
 //! All file work (import, export, refresh reads) runs on
 //! `kludge-http-tree` threads and comes back through one channel, merged
@@ -27,13 +33,14 @@
 //! `import::collections_generation`, and a tab that sees another
 //! writer's bump re-reads the rows off-thread.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use kludge_storage::EnvStore;
+use kludge_config::TreeStart;
 use kludge_tab_api::{Form, FormOutcome};
 use ratatui::{
     Frame,
@@ -143,6 +150,11 @@ pub(crate) struct TreeState {
     pub select_after: Option<String>,
     /// `[http] watch_linked`.
     pub watch_linked: bool,
+    /// `[http] tree_start`, and whether the first config has applied it.
+    pub start: TreeStart,
+    pub start_applied: bool,
+    /// `z` pressed in the tree: `zR` / `zM` / `za` next.
+    pub z_pending: bool,
     watcher: Option<notify::RecommendedWatcher>,
     watched: Vec<String>,
     /// The last refresh's duration (read, merge, save), for the probe.
@@ -168,6 +180,9 @@ impl TreeState {
             reload_wanted: false,
             select_after: None,
             watch_linked: false,
+            start: TreeStart::Collapsed,
+            start_applied: false,
+            z_pending: false,
             watcher: None,
             watched: Vec::new(),
             last_refresh: None,
@@ -298,6 +313,156 @@ impl HttpTab {
             }
             SidebarRow::Request { col, req } => TreeTarget::Request(col, req),
         })
+    }
+
+    /// `zR` (`open`) / `zM`: open or close every collection and folder.
+    /// The cursor stays on its row's collection when that row hides.
+    pub(crate) fn fold_all(&mut self, open: bool) {
+        let col = self.cursor_row().map(|r| match r {
+            SidebarRow::Collection { col }
+            | SidebarRow::Folder { col, .. }
+            | SidebarRow::Request { col, .. } => col,
+        });
+        self.expanded.fill(open);
+        self.tree.collapsed.clear();
+        if !open {
+            for c in &self.collections {
+                for f in &c.folders {
+                    self.tree.collapsed.insert((c.name.clone(), f.clone()));
+                }
+            }
+            if let Some(col) = col
+                && let Some(i) = self
+                    .tree_rows()
+                    .iter()
+                    .position(|r| *r == SidebarRow::Collection { col })
+            {
+                self.sidebar_cursor = i;
+            }
+        }
+        self.clamp_cursor();
+    }
+
+    /// Close collection `col` and every folder in it (a collection first
+    /// seen while the tree starts collapsed).
+    fn fold_collection(&mut self, col: usize) {
+        let Some(c) = self.collections.get(col) else {
+            return;
+        };
+        for f in &c.folders {
+            self.tree.collapsed.insert((c.name.clone(), f.clone()));
+        }
+        if let Some(e) = self.expanded.get_mut(col) {
+            *e = false;
+        }
+    }
+
+    /// `za`: fold / unfold the collection or folder under the cursor.
+    pub(crate) fn fold_cursor_row(&mut self) {
+        match self.cursor_row() {
+            Some(SidebarRow::Collection { col }) => {
+                if let Some(e) = self.expanded.get_mut(col) {
+                    *e = !*e;
+                }
+            }
+            Some(SidebarRow::Folder { col, folder }) => self.toggle_folder(col, folder),
+            _ => {}
+        }
+        self.clamp_cursor();
+    }
+
+    /// A key after `z` in the tree. `true`: the chord took it.
+    pub(crate) fn tree_z_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('R') => self.fold_all(true),
+            KeyCode::Char('M') => self.fold_all(false),
+            KeyCode::Char('a') => self.fold_cursor_row(),
+            KeyCode::Esc => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// Apply `[http] tree_start` once, at the first config: `collapsed`
+    /// is how `HttpTab::new` left the tree, `open` opens it, `remember`
+    /// reads each collection's row from `http/ui`.
+    pub(crate) fn apply_tree_start(&mut self, start: TreeStart) {
+        self.tree.start = start;
+        if std::mem::replace(&mut self.tree.start_applied, true) {
+            return;
+        }
+        match start {
+            TreeStart::Collapsed => {}
+            TreeStart::Open => self.fold_all(true),
+            TreeStart::Remember => {
+                for col in 0..self.collections.len() {
+                    self.restore_folds(col);
+                }
+                self.clamp_cursor();
+            }
+        }
+    }
+
+    /// `remember`: collection `col`'s folds from its `http/ui` row; no
+    /// row leaves it collapsed.
+    fn restore_folds(&mut self, col: usize) {
+        let Some(name) = self.collections.get(col).map(|c| c.name.clone()) else {
+            return;
+        };
+        let Ok(Some(bytes)) = self.kv.get(TREE_UI, name.as_bytes()) else {
+            return;
+        };
+        let Ok(row) = serde_json::from_slice::<FoldRow>(&bytes) else {
+            return;
+        };
+        if let Some(e) = self.expanded.get_mut(col) {
+            *e = row.open;
+        }
+        let c = &self.collections[col];
+        for f in &c.folders {
+            let k = (c.name.clone(), f.clone());
+            if row.closed.contains(f) {
+                self.tree.collapsed.insert(k);
+            } else {
+                self.tree.collapsed.remove(&k);
+            }
+        }
+    }
+
+    /// Every collection's folds: open, and its closed folders.
+    pub(crate) fn fold_snapshot(&self) -> BTreeMap<String, FoldRow> {
+        self.collections
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let closed = c
+                    .folders
+                    .iter()
+                    .filter(|f| self.tree.collapsed.contains(&(c.name.clone(), (*f).clone())))
+                    .cloned()
+                    .collect();
+                let open = self.expanded.get(i).copied().unwrap_or(false);
+                (c.name.clone(), FoldRow { open, closed })
+            })
+            .collect()
+    }
+
+    /// `remember`: write the `http/ui` rows of the collections whose folds
+    /// differ from `before` (one key's worth of change).
+    pub(crate) fn save_changed_folds(&mut self, before: &BTreeMap<String, FoldRow>) {
+        let after = self.fold_snapshot();
+        let mut wrote = false;
+        for (name, row) in &after {
+            if before.get(name) == Some(row) {
+                continue;
+            }
+            if let Ok(json) = serde_json::to_vec(row) {
+                wrote |= self.kv.put(TREE_UI, name.as_bytes(), &json).is_ok();
+            }
+        }
+        if wrote {
+            let _ = self.kv.flush();
+        }
     }
 
     /// Toggle a folder row's fold.
@@ -1433,11 +1598,24 @@ impl HttpTab {
             .collect();
         let keys = self.capture_refs();
         self.collections = collections;
+        let open = self.tree.start == TreeStart::Open;
         self.expanded = self
             .collections
             .iter()
-            .map(|c| prev.get(&c.name).copied().unwrap_or(true))
+            .map(|c| prev.get(&c.name).copied().unwrap_or(open))
             .collect();
+        // A collection this tab hasn't seen starts as the tree does.
+        if !open {
+            let new: Vec<usize> = (0..self.collections.len())
+                .filter(|&i| !prev.contains_key(&self.collections[i].name))
+                .collect();
+            for col in new {
+                self.fold_collection(col);
+                if self.tree.start == TreeStart::Remember {
+                    self.restore_folds(col);
+                }
+            }
+        }
         self.restore_refs(keys, &|k| k);
         self.clamp_cursor();
         if let Some(n) = self.tree.select_after.take()
@@ -1561,3 +1739,14 @@ impl HttpTab {
 
 #[cfg(test)]
 mod tests;
+
+/// `http/ui`: one row per collection (key = its name) for `[http]
+/// tree_start = "remember"`.
+pub(crate) const TREE_UI: &str = "http/ui";
+
+/// A collection's folds as `remember` stores them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FoldRow {
+    pub open: bool,
+    pub closed: BTreeSet<String>,
+}

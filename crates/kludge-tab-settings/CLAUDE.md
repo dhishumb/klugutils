@@ -90,7 +90,9 @@ whole document from the clipboard (validated with the real parser ->
 history kept by the store), `R` raw, `u` history, `/` filter (`Esc`
 clears), `w` save. `q` is the shell's quit here, like every tab.
 Every other state (a form, the filter, confirm, raw, history, a
-pending `z`) captures input.
+pending `z`) captures input. The history list and the `c` copy-to
+picker type nothing, so they answer `Tab::allows_leader`: the global
+`<leader>` chords (search, the picker, `<leader> N`...) work there.
 
 `grid::merge_fragment(doc, table, text)`: parse (`line N: ...` on a
 failure, nothing changes); if the fragment is rooted at `table` (its

@@ -530,7 +530,7 @@ impl ExportForm {
             KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % fields,
             KeyCode::BackTab | KeyCode::Up => self.field = (self.field + fields - 1) % fields,
             KeyCode::Left if self.field > 0 => self.cycle(true),
-            KeyCode::Right | KeyCode::Char(' ') if self.field > 0 => self.cycle(false),
+            KeyCode::Right | KeyCode::Char('t') if self.field > 0 => self.cycle(false),
             KeyCode::Backspace if self.field == 0 => {
                 self.path.pop();
             }

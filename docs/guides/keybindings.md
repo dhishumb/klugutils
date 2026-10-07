@@ -24,17 +24,28 @@ the categories. There is no hint bar.
 | `F3`           | Workspace search modal, from anywhere               |
 | `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
 | `i`            | Focus chat input                                    |
+| `<leader> i`   | Focus chat input — from every tab, an editor buffer included |
+| `<leader> f` / `<leader> /` | Workspace search modal, Files / Text mode — every tab |
 | `Esc`          | Leave chat / terminal focus                         |
 | `<leader> c`   | Cycle chat pane: collapsed → normal → maximized (alias: `\`) |
 | `<leader> s`   | Cycle inline pty terminal: hidden → normal → maximized, state preserved (alias: `` ` ``) |
-| `<leader> P`   | Profile picker: `@` = this terminal's app profile, `Enter` sets it, `Esc` cancels (also in an editor buffer; F4 > "Set app profile...", and in the HTTP tab "Set HTTP profile..." pins one for `{{KEY}}`) |
+| `<leader> p` / `<leader> P` | Profile picker: `@` = this terminal's app profile, `Enter` sets it, `Esc` cancels (also in an editor buffer; F4 > "Set app profile...", and in the HTTP tab "Set HTTP profile..." pins one for `{{KEY}}`) |
 | `!`            | Suspend kludge to `$SHELL`                          |
 | `~`            | Toggle the system / process popup                   |
 
 `<leader>` is the global chord prefix — `[editor] leader`, space by
-default — and works from every tab, including inside an editor buffer.
-The exception is the Files tab, where `Space` marks the entry under the
-cursor; use the `\` / `` ` `` aliases there.
+default — and its chords (`f` `/` `c` `s` `i` `p` `P` `?` `1`–`9`) mean
+the same in **every tab**: on a list, in the Git review, over a
+full-size Cloud detail or HTTP response, in the Settings history, and
+inside an editor buffer (normal mode). Only a text field, a form or a
+vim buffer in insert mode takes `Space` as text. A tab's bare key stays
+its own: `f` fetches a token in HTTP Auth, `p` pulls in Git, while
+`<leader> f` / `<leader> p` are search / the picker there too.
+
+**No tab binds a bare `Space`** — it is the leader and nothing else.
+Toggles and cycles are `t` (or `Enter` on a choice row), row marks and
+`[x]` checkboxes `m`. Pause after `Space` and the which-key sheet lists
+the chords; `Esc` cancels.
 
 Chat and the inline terminal both start hidden.
 
@@ -91,7 +102,8 @@ searches back (`F1` still opens help); leave it (`h` at column 0, `Esc`,
 
 | Key       | Action                                              |
 | --------- | --------------------------------------------------- |
-| `Space`   | Toggle mark on entry · advances cursor              |
+| `m`       | Toggle mark on entry · advances cursor (was `Space`) |
+| `M`       | Mark every entry here; again unmarks them           |
 | `u`       | Clear all marks                                     |
 | `y`       | Yank (copy) marked entries, or cursor entry        |
 | `x`       | Cut marked entries, or cursor entry                 |
@@ -142,8 +154,13 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | --------------- | ----------------------------------------------------- |
 | `j` / `k` / `g` / `G` | Up · down · top · bottom (over flattened tree)  |
 | `Enter` / `l` / `Right` / `o` | Collection: expand · Request: load     |
+| `zR` / `zM` / `za` | Open every collection and folder / close them all / fold the row |
 | `h` / `Left`    | Fold the open collection / folder, else the parent row |
 | `a`             | New request in cursor's collection                    |
+
+The tree starts collapsed - every collection and folder closed.
+`[http] tree_start = "open"` starts it open, `"remember"` as you left
+it (per collection).
 | `r`             | Rename                                                |
 | `dd`            | Delete (with confirm)                                 |
 
@@ -154,7 +171,7 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `h` / `←`       | Focus method (the bar's left end)                     |
 | `l` / `→`       | Focus URL field (the right end)                       |
 | `j` / `↓`       | Down to the request pane                              |
-| `Space` / `m`   | Cycle method forward                                  |
+| `m` / `Enter` (on the method) | Cycle method forward (was `Space` / `m`) |
 | `M`             | Cycle method back                                     |
 | `e` / `Enter`   | Edit URL                                              |
 
@@ -170,7 +187,7 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | Key             | Action                                                 |
 | --------------- | ------------------------------------------------------ |
 | `j` / `k` / `g` / `G` | Move row cursor                                  |
-| `Space`         | Toggle the cursor row's enabled flag                   |
+| `m`             | Toggle the cursor row's enabled flag (was `Space`)     |
 | `a`             | Add a new row (drops into editing the key)             |
 | `dd`            | Delete the cursor row                                  |
 | `←` / `→`       | Key / value column; past either one, the sub-tab       |
@@ -183,10 +200,21 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | Key             | Action                                                 |
 | --------------- | ------------------------------------------------------ |
 | `t` / `T`       | Cycle body kind: None → Raw → JSON → Form → Multipart → GraphQL |
+| `m`             | (Form / Multipart) toggle the row's enabled flag       |
 | `e` / `Enter`   | Start editing (or `q` in GraphQL mode)                 |
 | `v`             | (GraphQL mode) edit variables JSON                     |
 | (editing) `Enter` | Insert newline                                       |
 | (editing) `Esc`   | Stop editing                                         |
+
+### Auth / Settings sub-tabs, the Headers token-preset row
+
+| Key             | Action                                                 |
+| --------------- | ------------------------------------------------------ |
+| `t` / `T`       | (Auth) cycle the auth kind                             |
+| `Enter` / `e`   | (Auth) on a choice row: API key Header / Query, OAuth grant, token preset, PKCE (was `Space`); on a text field: edit it |
+| `f`             | (Auth OAuth) fetch a token (bare `f`; `<leader> f` is search) |
+| `t` / `Enter`   | (Headers, the virtual `Authorization` row) token preset: off / next (was `Space`) |
+| `t` / `Enter`   | (Settings, row 1) toggle Follow redirects (was `Space`) |
 
 ### Scripts sub-tab
 
@@ -293,7 +321,7 @@ Notes). Bare keys only.
 | ------------------------- | --------------------------------------- |
 | `:sp` / `:vsp` / `:only`  | Horiz / vert split / collapse to one    |
 | `<leader> h/j/k/l`        | Geometric pane focus                    |
-| `<leader> n` / `<leader> p` / `<leader> Tab` / `<leader> S-Tab` | Cycle through panes |
+| `<leader> n` / `<leader> N` / `<leader> Tab` / `<leader> S-Tab` | Next / previous pane (`<leader> p` is the profile picker, as in every tab) |
 | `<leader> z`              | Toggle maximize active pane             |
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching divider     |
 | `<leader> e`              | Toggle the explorer sidebar             |
@@ -544,7 +572,7 @@ sources); `Tab` / `S-Tab` switch mode and keep the query.
 | `F6` | Search another folder: a path, `~/...`, or relative to the current root (`..` works); `Up` / `Down` recall this session's last 8 roots |
 | `F7` | Filter form: types, include globs, exclude globs, path prefix — kept for the session |
 | `i` | When Semantic / Ask says `no index for <root> (press i to index it)`: index it, with `indexing N/M files` in the footer, then re-run |
-| `F2` | (Ask) send the finished answer to chat as context. (Text) project replace: type the replacement (`$1` groups), `Enter` reviews the `old -> new` preview, `Space` excludes / includes a hit, `Enter` applies in the Editor (open buffers one undo each, other files written; `N files, M replacements`), `Esc` steps back |
+| `F2` | (Ask) send the finished answer to chat as context. (Text) project replace: type the replacement (`$1` groups), `Enter` reviews the `old -> new` preview, `t` excludes / includes a hit, `Enter` applies in the Editor (open buffers one undo each, other files written; `N files, M replacements`), `Esc` steps back |
 | `Esc` | Close |
 
 Filter tokens in the query narrow every mode and show as chips in the

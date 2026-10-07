@@ -534,7 +534,7 @@ The tab bar's `profile:<name>` is this terminal's active profile (see
 [Tab 6 — Settings](#tab-6--settings)): what `{{KEY}}` resolves from in
 the HTTP tab, and the environment (its `[env]` part) of what this
 terminal spawns. Each terminal has its own. Switch it from any tab with
-`<leader> P` — the **profile picker** (`@` marks the current one,
+`<leader> p` (or `<leader> P`) — the **profile picker** (`@` marks the current one,
 `Enter` sets it, `Esc` cancels) — or the palette's "Set app profile...";
 in the HTTP tab the palette also has "Set HTTP profile...", which pins a
 profile for `{{KEY}}` there only. Profile names are case-insensitive

@@ -250,7 +250,7 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
     let left = format!(" {count} | {} | {timing}", m.backend());
     let keys = if let Some(r) = &m.replace {
         if r.reviewing {
-            "Space exclude | Up/Down select | Enter apply | Esc edit "
+            "t exclude | Up/Down select | Enter apply | Esc edit "
         } else {
             "type replacement ($1 groups) | Enter review | Esc cancel "
         }

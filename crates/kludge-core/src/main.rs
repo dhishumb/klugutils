@@ -13,6 +13,8 @@ mod glyph_probe;
 #[cfg(test)]
 mod glyph_scan;
 mod help;
+#[cfg(test)]
+mod key_scan;
 #[cfg(feature = "tab-http")]
 mod http_cmd;
 mod init;

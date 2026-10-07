@@ -169,11 +169,14 @@ pub(crate) fn tab_with_requests(
         c.requests.push(r);
     }
     crate::import::save_row(&*kv, &c).unwrap();
-    crate::HttpTab::new(
+    let mut t = crate::HttpTab::new(
         kv,
         rt.handle().clone(),
         &kludge_tab_api::SessionCtx::default(),
-    )
+    );
+    // These tests walk the tree: start it open (`[http] tree_start`).
+    t.apply_tree_start(kludge_config::TreeStart::Open);
+    t
 }
 
 /// A request the test server read.

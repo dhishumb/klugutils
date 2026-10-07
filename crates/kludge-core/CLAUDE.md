@@ -531,7 +531,8 @@ is text. `F1` is the route that survives a text input; it's checked in
 the `GLOBAL_KEYS` table (`global_key`). The old `Alt+?` / `Alt+/`
 routes are gone — Alt belongs to the window manager. `<leader> ?` is
 the second: the shell
-resolves it through `resolve_leader` → `LeaderOutcome::Help`, and the
+resolves it through its `Leader` (`kludge_tab_api::leader`) →
+`GlobalChord::Help`, and the
 editor — which owns `<leader>` while a buffer is open — posts
 `TabAction::OpenHelp` for the same chord.
 
@@ -590,15 +591,16 @@ ollama down, model missing) silently leaves the modal fuzzy-only.
 | `Enter`              | search | Back to browse, query kept           |
 | `Esc`                | search | Clear the query, back to browse      |
 
-## Profile picker (`<leader> P`)
+## Profile picker (`<leader> p` / `<leader> P`)
 
 `crates/kludge-core/src/profile_picker.rs`, `App::profile_picker:
 Option<ProfilePicker>` — per session, like every overlay. Opened by the
-shell's `<leader> P` (`LeaderOutcome::ProfilePicker`; `P` in
-`GLOBAL_LEADER_TREE`), the editor's `<leader> P` (it owns the leader in
-a buffer, `p` is its previous pane, so it posts
-`TabAction::OpenProfilePicker`; `P` is in its `LEADER_TREE` and
-`EXPLORER_LEADER_TREE`), the palette's "Set app profile..." /
+shell's `<leader> p` / `<leader> P` (`GlobalChord::ProfilePicker`;
+both in `GLOBAL_LEADER_TREE`), the editor's (it owns the leader in a
+buffer and posts `TabAction::OpenProfilePicker` through
+`GlobalChord::of_code`; its previous pane moved from `p` to `N`; both
+are in its `LEADER_TREE` and `EXPLORER_LEADER_TREE`), the palette's
+"Set app profile..." /
 `profile.pick` (`PickFor::App`) and "Set HTTP profile..."
 (`PickFor::Pin("HTTP")`). The names are read with `EnvStore::list` on a
 `kludge-profile-list` thread and merged in `poll_async` (`loading...`
@@ -620,7 +622,7 @@ Option<SearchModal>` beside `palette` / `help` — **per session**, never
 on `ChatPane` / `Services`: every result answers "for whom?".
 
 **Opening.** `<leader> f` (Files) and `<leader> /` (Text) — the shell
-resolves them in `resolve_leader`; the editor, which owns the leader
+resolves them through its `Leader`; the editor, which owns the leader
 with a buffer open, posts `TabAction::OpenSearch` for the same chords.
 `F3` opens Files from anywhere (`GLOBAL_KEYS`, next to F1 and F4 — an
 F-key because Ctrl collides with zellij and Alt with AeroSpace). Also the palette entry and the `search` keymap action.
@@ -690,7 +692,7 @@ also narrows rg's search path); Semantic / Ask filter inside
 | `S-Up` / `S-Down` | Scroll the preview |
 | `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source |
 | `F2` (Ask) | Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn |
-| `F2` (Text) | Project replace (`SearchModal::replace: Option<ReplaceState>`): a `=> replacement` after the query; typing edits it (`$1` groups; regex-crate syntax), `Enter` reviews - the results become `+`/`-` `old -> new` rows, `Space` excludes / includes the selected hit, `Enter` returns `SearchKeyOutcome::Replace(ReplaceSpec)` and the shell calls the Editor's `Tab::apply_replace` and brings it forward; `Esc` steps back (review -> typing -> closed). `R` was the plan's key, but every printable key is query text in this modal. Test: `text_mode_replace_previews_excludes_and_builds_the_spec`; glyph screen `search:replace` |
+| `F2` (Text) | Project replace (`SearchModal::replace: Option<ReplaceState>`): a `=> replacement` after the query; typing edits it (`$1` groups; regex-crate syntax), `Enter` reviews - the results become `+`/`-` `old -> new` rows, `t` excludes / includes the selected hit (was `Space`: no binding takes the leader key), `Enter` returns `SearchKeyOutcome::Replace(ReplaceSpec)` and the shell calls the Editor's `Tab::apply_replace` and brings it forward; `Esc` steps back (review -> typing -> closed). `R` was the plan's key, but every printable key is query text in this modal. Test: `text_mode_replace_previews_excludes_and_builds_the_spec`; glyph screen `search:replace` |
 | `F6` | Root form: search another folder (see **The root**) |
 | `F7` | Filter form: types / include globs / exclude globs / path prefix |
 | `i` (Semantic / Ask) | Only while the results say `no index for <root> (press i to index it)`: index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
@@ -774,7 +776,7 @@ Glyph-guard screens: `search`, `search:chips`, `search:root-form`,
 Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
 `should_fire`, `is_current`, `filter_to_root`, `parse_query`,
 `PathFilter`, `resolve_root`, `SearchSession::remember`, `build_ask_prompt`,
-`should_submit`, `can_send_to_chat`, `chat_context`, `resolve_leader`)
+`should_submit`, `can_send_to_chat`, `chat_context`, `kludge_tab_api::leader`)
 are unit-tested; `app.rs`'s
 `search_tests` drive a real `App` over `test_support::test_services()`
 (an isolated LanceDB in a temp dir) for key routing, `OpenAt`,
@@ -784,6 +786,28 @@ drive a `SearchModal` over isolated services with a fake embedder for
 the empty states, `i`, `F6`, `F7`, tokens on a monorepo fixture (Files
 and Text with both `rg` and in-process) and exclusions. `measure_idle_redraws_with_the_modal_open`
 (`#[ignore]`) runs the real session loop against a counting frontend.
+
+## The uniform leader (`App::leader`)
+
+`App::leader: kludge_tab_api::Leader` (per session) runs the global
+chords (`GLOBAL_LEADER_TREE`: `f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`)
+in `handle_event_inner`, after the F-key globals and the user keymap's
+safe globals: for a tab that doesn't capture input, and for one that
+does but `allows_leader()` (then every other key - `q`, digits, `Tab`,
+a replayed leader - goes to the tab, not the shell's built-ins).
+`Global(chord)` -> `run_global_chord`; `Replay(leader, key)` hands the
+tab the leader keystroke, then the key goes on; `Esc` cancels. The
+editor owns its own leader in a buffer and posts the same actions
+(`GlobalChord::action`). `handle_paste` replays a typed pending leader
+first (`Leader::take`). `toggle_which_key` (`keys`) arms the shell's
+leader for a tab that allows it, like one that doesn't capture. No tab
+binds a bare Space: `key_scan::no_bare_space_bindings` (this crate,
+`#[cfg(test)]`) reads every line of `crates/*/src` outside
+`kludge-buffer` and fails on a `Char(' ')` used as a key pattern.
+Tests: `uniform_leader_tests` (a probe tab that captures and allows /
+types; every chord; the sheet's rows in any tab; the HTTP tree vs an
+edited URL; Git `<leader> p` is the picker, not a pull; every tab at
+rest; the `?` modal lists every moved key), `key_scan`.
 
 ## Which-key sheet
 
@@ -822,12 +846,12 @@ Rules worth keeping:
   `Clear`ed + painted over the bottom of the tab-body chunk. The
   maximized chat / terminal branch draws no sheet — there's no tab body
   under it.
-- **`Esc` only changes meaning once the sheet is visible.** Then it
-  cancels the pending leader without replaying it
-  (`LeaderOutcome::CancelLeader`); before that, the old speculative
-  replay is unchanged, because nothing has changed for the user yet.
-- **Test it as a state machine, not through a pty** — `resolve_leader`
-  is the pattern. `which_key_rows`, `wk_transition`, `which_key_layout`,
+- **`Esc` cancels a pending leader** without replaying it, sheet up or
+  not (`Leader::feed` -> `Consumed`). It used to replay the leader
+  before the sheet was visible; with no tab binding a bare Space there
+  is nothing a replayed Space could mean.
+- **Test it as a state machine, not through a pty** — `kludge_tab_api::
+  leader::Leader` is the pattern. `which_key_rows`, `wk_transition`, `which_key_layout`,
   `which_key_lines` and `poll_timeout` are all pure.
 
 Config: `[editor] which_key_delay_ms` (300; `0` opens at once). Pinning

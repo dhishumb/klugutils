@@ -23,7 +23,10 @@ listing for directories).
 | `Y`            | Copy highlighted path to system clipboard|
 | `f`            | Fuzzy-find files under cwd via `fzf`    |
 | `/`            | Fuzzy-grep text under cwd via `fzf`     |
-| `y`            | Yank (copy) highlighted entry           |
+| `m`            | Toggle the mark on the entry (and step down) - was `Space`, which is only the leader now |
+| `M`            | Mark every entry here; again unmarks them |
+| `u`            | Clear every mark                        |
+| `y`            | Yank (copy) the marked entries, or the highlighted one |
 | `x`            | Cut highlighted entry                   |
 | `p`            | Paste yanked / cut entry into cwd       |
 | `a`            | Add file (or dir if name ends with `/`) |

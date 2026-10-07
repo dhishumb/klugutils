@@ -2088,6 +2088,12 @@ impl Tab for SettingsTab {
         self.pending.take()
     }
 
+    /// The history list and the copy-to picker are lists, nothing typed:
+    /// the global leader chords apply there.
+    fn allows_leader(&self) -> bool {
+        matches!(self.mode, Mode::History { .. } | Mode::EnvPick { .. })
+    }
+
     /// `profile:<name>` (`TabAction::OpenTabAt`, the Cloud tab's `e`):
     /// open that profile in the grid, asking first when the open document
     /// or profile has unsaved edits. Other targets are ignored.

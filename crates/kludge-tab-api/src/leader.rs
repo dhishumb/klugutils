@@ -1,0 +1,403 @@
+//! The global `<leader>` chords: one table, one state machine.
+//!
+//! Every tab answers the same chords after the leader (`Space` by
+//! default): `f` / `/` search, `c` / `s` cycle chat / terminal, `i`
+//! focus chat, `p` / `P` the profile picker, `?` help, `1`..`9` a tab.
+//! The shell runs [`Leader`] for every tab that doesn't capture input and
+//! for every tab that does but has nothing being typed
+//! ([`crate::Tab::allows_leader`]); the editor, which owns the leader in a
+//! buffer for its own chord tree, delegates these through
+//! [`GlobalChord::of_code`]. So `<leader> f` is search everywhere and a
+//! tab's bare `f` stays the tab's.
+//!
+//! No tab binds a bare `Space` (a guard test in `kludge-core` greps for
+//! it): the leader is the only thing `Space` means outside a text field
+//! or a vim buffer. Pure, so the whole machine is unit-tested here.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::{SearchMode, TabAction, WhichKeySheet, which_key_rows};
+
+/// The global chords as `(chord, desc)`, the canonical table behind the
+/// top-level which-key sheet. A tab with a leader tree of its own (the
+/// editor) lists every one of these in it too.
+pub const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
+    ("?", "keybinding help"),
+    ("/", "search text"),
+    ("1-9", "jump to tab"),
+    ("c", "cycle chat"),
+    ("f", "search files"),
+    ("i", "focus chat"),
+    ("p", "profile picker"),
+    ("P", "profile picker"),
+    ("s", "cycle terminal"),
+];
+
+/// One global chord, resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalChord {
+    /// `?` - the keybinding modal.
+    Help,
+    /// `f` - workspace search, Files mode.
+    SearchFiles,
+    /// `/` - workspace search, Text mode.
+    SearchText,
+    /// `c` - cycle the chat pane.
+    CycleChat,
+    /// `s` - cycle the inline terminal.
+    CycleTerminal,
+    /// `i` - focus the chat input.
+    FocusChat,
+    /// `p` / `P` - the profile picker.
+    ProfilePicker,
+    /// `1`..`9` - top-level tab N (0-based here).
+    Tab(usize),
+}
+
+impl GlobalChord {
+    /// The chord a key completes after the leader, if any. Only plain
+    /// keys (Shift allowed, for `?` / `P`).
+    pub fn of(key: &KeyEvent) -> Option<Self> {
+        if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            return None;
+        }
+        Self::of_code(key.code)
+    }
+
+    /// [`GlobalChord::of`] by key code alone, for a tab that sees only the
+    /// code (the editor's leader handler).
+    pub fn of_code(code: KeyCode) -> Option<Self> {
+        Some(match code {
+            KeyCode::Char('?') => Self::Help,
+            KeyCode::Char('f') => Self::SearchFiles,
+            KeyCode::Char('/') => Self::SearchText,
+            KeyCode::Char('c') => Self::CycleChat,
+            KeyCode::Char('s') => Self::CycleTerminal,
+            KeyCode::Char('i') => Self::FocusChat,
+            KeyCode::Char('p' | 'P') => Self::ProfilePicker,
+            KeyCode::Char(c @ '1'..='9') => Self::Tab(c as usize - '1' as usize),
+            _ => return None,
+        })
+    }
+
+    /// The [`TabAction`] a tab posts for this chord.
+    pub fn action(self) -> TabAction {
+        match self {
+            Self::Help => TabAction::OpenHelp,
+            Self::SearchFiles => TabAction::OpenSearch {
+                mode: SearchMode::Files,
+                query: None,
+                root: None,
+            },
+            Self::SearchText => TabAction::OpenSearch {
+                mode: SearchMode::Text,
+                query: None,
+                root: None,
+            },
+            Self::CycleChat => TabAction::CycleChat,
+            Self::CycleTerminal => TabAction::CycleTerminal,
+            Self::FocusChat => TabAction::FocusChat,
+            Self::ProfilePicker => TabAction::OpenProfilePicker,
+            Self::Tab(n) => TabAction::SwitchTab(n),
+        }
+    }
+}
+
+/// What a key means to the [`Leader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaderOutcome {
+    /// The leader took the key (armed, re-armed or cancelled); nothing
+    /// else sees it.
+    Consumed,
+    /// A global chord completed.
+    Global(GlobalChord),
+    /// A typed leader followed by a key that is no chord: hand the tab
+    /// the leader keystroke, then this key (the speculative rule).
+    Replay(KeyEvent, KeyEvent),
+    /// Not the leader's business: handle the key as usual.
+    Pass,
+}
+
+/// The `<leader>` state machine: armed by the leader key, resolved by the
+/// next one. Per session (the shell's `App` holds one).
+#[derive(Clone, Debug)]
+pub struct Leader {
+    key: char,
+    pending: bool,
+    /// Armed by the `keys` action rather than a keystroke: a non-chord
+    /// key then drops it instead of replaying a leader never typed.
+    synthetic: bool,
+}
+
+impl Leader {
+    /// A leader on `key` (`[editor] leader`, `' '` by default).
+    pub fn new(key: char) -> Self {
+        Self {
+            key,
+            pending: false,
+            synthetic: false,
+        }
+    }
+
+    /// The leader key.
+    pub fn key(&self) -> char {
+        self.key
+    }
+
+    /// Change the leader key (a config reload); drops a pending chord.
+    pub fn set_key(&mut self, key: char) {
+        self.key = key;
+        self.cancel();
+    }
+
+    /// A chord is pending.
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// The pending chord was armed by the `keys` action, not typed.
+    pub fn is_synthetic(&self) -> bool {
+        self.pending && self.synthetic
+    }
+
+    /// Arm without a keystroke (the `keys` action pins the sheet).
+    pub fn arm_synthetic(&mut self) {
+        self.pending = true;
+        self.synthetic = true;
+    }
+
+    /// Drop a pending chord.
+    pub fn cancel(&mut self) {
+        self.pending = false;
+        self.synthetic = false;
+    }
+
+    /// Drop a pending chord and return the leader keystroke to replay
+    /// when it was typed (a paste arrived mid-chord).
+    pub fn take(&mut self) -> Option<KeyEvent> {
+        let typed = self.pending && !self.synthetic;
+        self.cancel();
+        typed.then(|| self.event())
+    }
+
+    fn event(&self) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(self.key), KeyModifiers::NONE)
+    }
+
+    fn is_leader(&self, key: &KeyEvent) -> bool {
+        key.code == KeyCode::Char(self.key) && key.modifiers.is_empty()
+    }
+
+    /// Feed one key press. `Esc` cancels a pending chord; the leader
+    /// again keeps it armed.
+    pub fn feed(&mut self, key: &KeyEvent) -> LeaderOutcome {
+        if !self.pending {
+            if self.is_leader(key) {
+                self.pending = true;
+                self.synthetic = false;
+                return LeaderOutcome::Consumed;
+            }
+            return LeaderOutcome::Pass;
+        }
+        let synthetic = self.synthetic;
+        self.cancel();
+        if key.code == KeyCode::Esc {
+            return LeaderOutcome::Consumed;
+        }
+        if let Some(g) = GlobalChord::of(key) {
+            return LeaderOutcome::Global(g);
+        }
+        if self.is_leader(key) {
+            self.pending = true;
+            return LeaderOutcome::Consumed;
+        }
+        if synthetic {
+            LeaderOutcome::Pass
+        } else {
+            LeaderOutcome::Replay(self.event(), *key)
+        }
+    }
+
+    /// The which-key sheet of the pending chord: the global chords.
+    pub fn sheet(&self) -> Option<WhichKeySheet> {
+        if !self.pending {
+            return None;
+        }
+        let footer = if self.synthetic {
+            "Esc  cancel | other key  closes"
+        } else {
+            "Esc  cancel | other key  goes to the tab"
+        };
+        Some(WhichKeySheet {
+            level: "leader".into(),
+            title: leader_label(self.key),
+            footer: footer.into(),
+            entries: which_key_rows(GLOBAL_LEADER_TREE, &[], &[]),
+            pin: false,
+        })
+    }
+}
+
+/// How the leader key is spelled on a sheet: `Space` reads better than
+/// a blank.
+pub fn leader_label(leader: char) -> String {
+    if leader == ' ' {
+        "Space".into()
+    } else {
+        leader.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn k(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn armed() -> Leader {
+        let mut l = Leader::new(' ');
+        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
+        assert!(l.is_pending());
+        l
+    }
+
+    #[test]
+    fn each_chord_yields_its_global() {
+        let cases = [
+            ('?', GlobalChord::Help),
+            ('f', GlobalChord::SearchFiles),
+            ('/', GlobalChord::SearchText),
+            ('c', GlobalChord::CycleChat),
+            ('s', GlobalChord::CycleTerminal),
+            ('i', GlobalChord::FocusChat),
+            ('p', GlobalChord::ProfilePicker),
+            ('P', GlobalChord::ProfilePicker),
+        ];
+        for (c, want) in cases {
+            let mut l = armed();
+            assert_eq!(l.feed(&k(c)), LeaderOutcome::Global(want), "<leader> {c}");
+            assert!(!l.is_pending(), "<leader> {c} resolves");
+        }
+        // Shifted spellings (some terminals report `?` / `P` with SHIFT).
+        let mut l = armed();
+        let shifted = KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT);
+        assert_eq!(
+            l.feed(&shifted),
+            LeaderOutcome::Global(GlobalChord::ProfilePicker)
+        );
+    }
+
+    #[test]
+    fn p_and_capital_p_both_open_the_picker() {
+        for c in ['p', 'P'] {
+            assert!(matches!(
+                GlobalChord::of_code(KeyCode::Char(c)).map(GlobalChord::action),
+                Some(TabAction::OpenProfilePicker)
+            ));
+        }
+    }
+
+    #[test]
+    fn digits_map_to_tabs() {
+        for (i, c) in ('1'..='9').enumerate() {
+            let mut l = armed();
+            assert_eq!(l.feed(&k(c)), LeaderOutcome::Global(GlobalChord::Tab(i)));
+        }
+        let mut l = armed();
+        assert!(
+            matches!(l.feed(&k('0')), LeaderOutcome::Replay(..)),
+            "0 is no tab"
+        );
+        assert!(matches!(
+            GlobalChord::Tab(2).action(),
+            TabAction::SwitchTab(2)
+        ));
+    }
+
+    #[test]
+    fn a_non_chord_key_replays_the_leader_then_the_key() {
+        let mut l = armed();
+        assert_eq!(l.feed(&k('j')), LeaderOutcome::Replay(k(' '), k('j')));
+        assert!(!l.is_pending());
+        // Not pending: everything passes, the chord keys included.
+        assert_eq!(l.feed(&k('f')), LeaderOutcome::Pass);
+        assert_eq!(l.feed(&k('j')), LeaderOutcome::Pass);
+    }
+
+    #[test]
+    fn esc_cancels_and_the_leader_twice_stays_armed() {
+        let mut l = armed();
+        assert_eq!(
+            l.feed(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            LeaderOutcome::Consumed
+        );
+        assert!(!l.is_pending());
+        let mut l = armed();
+        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
+        assert!(l.is_pending());
+        assert_eq!(
+            l.feed(&k('c')),
+            LeaderOutcome::Global(GlobalChord::CycleChat)
+        );
+    }
+
+    #[test]
+    fn a_modified_key_is_neither_the_leader_nor_a_chord() {
+        let mut l = Leader::new(' ');
+        let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+        assert_eq!(l.feed(&ctrl_space), LeaderOutcome::Pass);
+        let mut l = armed();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(l.feed(&ctrl_c), LeaderOutcome::Replay(k(' '), ctrl_c));
+    }
+
+    #[test]
+    fn a_synthetic_leader_drops_instead_of_replaying() {
+        let mut l = Leader::new(' ');
+        l.arm_synthetic();
+        assert!(l.is_synthetic());
+        assert_eq!(l.feed(&k('j')), LeaderOutcome::Pass);
+        l.arm_synthetic();
+        assert_eq!(
+            l.feed(&k('c')),
+            LeaderOutcome::Global(GlobalChord::CycleChat)
+        );
+        l.arm_synthetic();
+        assert_eq!(l.take(), None, "nothing typed, nothing to replay");
+        let mut l = armed();
+        assert_eq!(l.take(), Some(k(' ')));
+        assert!(!l.is_pending());
+    }
+
+    #[test]
+    fn another_leader_key_works_too() {
+        let mut l = Leader::new(',');
+        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Pass);
+        assert_eq!(l.feed(&k(',')), LeaderOutcome::Consumed);
+        assert_eq!(
+            l.feed(&k('f')),
+            LeaderOutcome::Global(GlobalChord::SearchFiles)
+        );
+        assert_eq!(leader_label(','), ",");
+        assert_eq!(leader_label(' '), "Space");
+    }
+
+    #[test]
+    fn the_sheet_lists_every_chord() {
+        assert!(Leader::new(' ').sheet().is_none());
+        let sheet = armed().sheet().expect("pending");
+        assert_eq!(sheet.level, "leader");
+        assert_eq!(sheet.title, "Space");
+        let keys: Vec<&str> = sheet.entries.iter().map(|e| e.key.as_str()).collect();
+        for (chord, _) in GLOBAL_LEADER_TREE {
+            assert!(keys.contains(chord), "{chord} missing from {keys:?}");
+        }
+        // Every row resolves to a chord, and every chord key has a row.
+        for c in "?/cfispP123456789".chars() {
+            assert!(GlobalChord::of_code(KeyCode::Char(c)).is_some(), "{c}");
+        }
+        assert!(sheet.entries.iter().all(|e| !e.prefix));
+    }
+}

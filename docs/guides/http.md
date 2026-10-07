@@ -92,6 +92,13 @@ deep as you like) and requests. The currently-loaded request is marked
 `*`; `[+]` means unsaved edits; a collection linked to a Bruno folder
 says `[linked]`.
 
+The tree starts **collapsed** - every collection and folder closed -
+so a long list of collections fits. `zR` opens everything, `zM` closes
+everything, `za` folds the row under the cursor (vim's fold keys).
+`[http] tree_start` in the config picks the start: `"collapsed"` (the
+default), `"open"`, or `"remember"` (each collection as you left it,
+kept in the `http/ui` table).
+
 ```
 ┌ Collections | Profiles ────┐
 │- users-api  (3)  [linked]  │
@@ -258,7 +265,7 @@ carries or drops its settings.
 | --------------- | ------------------------------------------------------ |
 | `h` / `←`       | Focus method                                           |
 | `l` / `→`       | Focus URL field                                        |
-| `Space` / `m`   | Cycle method forward                                   |
+| `m` / `Enter` (method) | Cycle method forward                            |
 | `M`             | Cycle method back                                      |
 | `e` / `Enter`   | Edit URL (`Esc` or `Enter` to stop)                    |
 | `s` (any pane)  | Send the request                                       |
@@ -286,7 +293,7 @@ Disabled rows are skipped on send.
 | ------------ | ------------------------------------------------------- |
 | `j` / `k`    | Move cursor between rows                                |
 | `g` / `G`    | Top / bottom                                            |
-| `Space`      | Toggle the cursor row's enabled flag                    |
+| `m`          | Toggle the cursor row's enabled flag                    |
 | `a`          | Add a new row (drops you into editing the key)          |
 | `dd`         | Delete the cursor row                                   |
 | `Left` / `Right` | The key / value column (underlined); past either one, the previous / next sub-tab |
@@ -358,8 +365,8 @@ forward (`T` cycles back) through:
 | `t` / `T`                | Cycle kind forward / back                       |
 | (Raw) `c`                | Edit Content-Type                               |
 | (Raw / JSON / GraphQL) `e` / `Enter` | Open the body in the editor (below) |
-| (Form) `a` / `dd` / `Space` / `e` / `Enter` / `j` / `k` | Same KV editor as Headers/Params |
-| (Multipart) `a` / `dd` / `Space` / `e` / `Enter` / `j` / `k` | Add / delete / toggle / edit a part |
+| (Form) `a` / `dd` / `m` / `e` / `Enter` / `j` / `k` | Same KV editor as Headers/Params |
+| (Multipart) `a` / `dd` / `m` / `e` / `Enter` / `j` / `k` | Add / delete / toggle / edit a part |
 | (Multipart) `f` | Toggle the cursor row between text and file part |
 | (Multipart) `c` | Edit the cursor row's `Content-Type` (file parts) |
 | (Multipart-edit) `Tab` | Cycle Name → Value → Content-Type within the row |
@@ -450,14 +457,14 @@ in the bearer field just like it does in the URL.
 | `j` / `k`                | Move between fields                                 |
 | `e` / `Enter`            | Edit the focused field                              |
 | `Esc` / `Enter` (in edit) | Stop editing                                       |
-| (API key) `Space`        | Toggle Header ↔ Query for the API key placement     |
+| (API key) `Enter`        | Toggle Header ↔ Query for the API key placement     |
 
 User-set `Authorization` headers under the Headers sub-tab override
 auth-generated ones (auth runs first, then user headers, last-wins).
 
 #### OAuth 2.0
 
-Four grants are supported. Set the **Grant** field with `Space`, then
+Four grants are supported. Set the **Grant** field with `Enter`, then
 fill in the per-grant fields and press `f` to fetch tokens. After a
 successful fetch the `access_token` (and `refresh_token` when the
 server returns one) appears under the read-only fields and is
@@ -487,9 +494,9 @@ For Authorization Code, the flow is paste-back:
 
 | Key (Auth → OAuth 2.0) | Action                                                  |
 | ---------------------- | ------------------------------------------------------- |
-| `Space` (on Grant)     | Cycle Client credentials / Password / Authorization code / Refresh token |
-| `Space` (on Preset token) | Cycle off / each configured [token preset](#token-presets) |
-| `Space` (on PKCE)      | Toggle PKCE on / off                                    |
+| `Enter` (on Grant)     | Cycle Client credentials / Password / Authorization code / Refresh token |
+| `Enter` (on Preset token) | Cycle off / each configured [token preset](#token-presets) |
+| `Enter` (on PKCE)      | Toggle PKCE on / off                                    |
 | `e` / `Enter`          | Edit the cursor field                                   |
 | `f`                    | Fetch token (any grant; the preset's when one is set)  |
 | `g`                    | Generate auth URL → clipboard (Authorization code)     |
@@ -551,7 +558,7 @@ Values come from the session's HTTP profile with `shared` underneath
 
 Two places pick the preset for a request (they set the same thing):
 
-- **Auth -> OAuth 2.0 -> Preset token** (the row under Grant). `Space`
+- **Auth -> OAuth 2.0 -> Preset token** (the row under Grant). `Enter`
   cycles `off -> <each configured preset> -> off`. Only presets whose
   required keys resolve are offered; with the row selected every preset
   is listed under it, the others greyed with what they still need
@@ -559,7 +566,7 @@ Two places pick the preset for a request (they set the same thing):
 - **Headers -> the virtual `Authorization` row** at the top, shown when
   any preset is configured (or one is set). `k` at the first header (or
   on an empty table) moves onto it, `j` back to the headers, `k` again
-  to the URL bar. `Space` enables / cycles / disables the preset; it
+  to the URL bar. `t` (or `Enter`) enables / cycles / disables the preset; it
   reads `[x] Authorization  Bearer ********  (JWT preset)` - the token is
   never drawn - with `token exp in 54m` once this session has seen it.
   `f` fetches, `o` clears.
@@ -783,7 +790,7 @@ Per-request knobs that aren't a header or body:
 | Key             | Action                                          |
 | --------------- | ----------------------------------------------- |
 | `j` / `k`       | Move between rows                               |
-| `Space` (row 1) | Toggle "Follow redirects" on / off              |
+| `t` / `Enter` (row 1) | Toggle "Follow redirects" on / off        |
 | `e` / `Enter`   | Edit the cursor row's number (digits / `Esc`)   |
 
 These persist with `S` along with the rest of the request.
@@ -929,7 +936,7 @@ their `Set-Cookie`s reach the jar.
 ## WebSocket
 
 Pick **`WS`** from the method picker (cycle past the standard
-verbs with `Space` / `m`). On `s`, kludge upgrades to a
+verbs with `m` / `Enter`). On `s`, kludge upgrades to a
 WebSocket via `tokio-tungstenite` (rustls). The normal response
 pane is replaced with a streaming transcript:
 
@@ -1044,7 +1051,7 @@ bar then reads `profile:dev http:qa` and the sidebar title `Profiles
 (http: qa)` - and `=` makes it follow the app profile again (`Profiles
 (http: follows app)`). The pin lasts while the session does; it is not
 saved across restarts. The view's last line always lists these keys.
-From anywhere else, `<leader> P` (the profile picker) sets the app
+From anywhere else, `<leader> p` (the profile picker) sets the app
 profile, and the palette's "Set HTTP profile..." pins one for this tab.
 Profile names are lowercase: a Bruno environment called `QA` merges
 into `qa` on import.

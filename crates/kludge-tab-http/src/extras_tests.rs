@@ -52,6 +52,7 @@ fn setup(
     c.normalize();
     save_row(&*kv, &c).unwrap();
     let mut t = HttpTab::new(kv.clone(), rt.handle().clone(), &SessionCtx::default());
+    t.apply_tree_start(kludge_config::TreeStart::Open);
     let clip = MemClip::default();
     t.set_clip(Box::new(clip.clone()));
     t.profile_changed("dev");

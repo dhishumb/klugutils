@@ -403,6 +403,8 @@ fn history_restore_makes_a_new_history_entry() {
     settle(&mut f.tab);
     let s = screen(&mut f.tab);
     assert!(s.contains("history: config"), "{s}");
+    // A list, nothing typed: the shell's leader chords apply here.
+    assert!(f.tab.captures_input() && f.tab.allows_leader());
     assert!(s.contains("+1 -1"), "{s}");
     assert!(
         s.contains("-tab_width = 9 # spaces") && s.contains("+tab_width = 2 # spaces"),

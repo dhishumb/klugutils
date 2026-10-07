@@ -574,7 +574,7 @@ impl HttpTab {
         !self.auth.preset.is_empty() || !self.configured_presets().is_empty()
     }
 
-    /// `Space` on a preset row: off -> each configured preset -> off.
+    /// `Enter` (or `t` on the Headers row) on a preset row: off -> each configured preset -> off.
     pub(crate) fn cycle_preset(&mut self) {
         let names = self.configured_presets();
         if names.is_empty() && self.auth.preset.is_empty() {
@@ -757,7 +757,9 @@ impl HttpTab {
                 self.preset_row_focus = false;
                 true
             }
-            KeyCode::Char(' ') => {
+            // `t` / `Enter`: off -> each preset -> off (`Space` is the
+            // leader).
+            KeyCode::Char('t') | KeyCode::Enter => {
                 self.cycle_preset();
                 true
             }
@@ -785,7 +787,7 @@ impl HttpTab {
     }
 
     /// The Headers tab's virtual row: `Authorization  Bearer ********
-    /// (JWT preset)` when a preset is set, else what `Space` offers.
+    /// (JWT preset)` when a preset is set, else what `Enter` offers.
     pub(crate) fn preset_header_line(&self) -> Line<'static> {
         let selected = self.preset_row_focus && self.focused == crate::Pane::Request;
         let prefix = Span::styled(
@@ -848,7 +850,7 @@ impl HttpTab {
         } else {
             let names = self.configured_presets().join(" / ");
             spans.push(Span::styled(
-                format!("(token preset off - Space: {names})"),
+                format!("(token preset off - Enter: {names})"),
                 dim.italic(),
             ));
         }
@@ -878,7 +880,7 @@ impl HttpTab {
             }
             spans.push(Span::styled("  (replaces the fields below)", dim.italic()));
         }
-        spans.push(Span::styled("  (Space to cycle)", dim.italic()));
+        spans.push(Span::styled("  (Enter to cycle)", dim.italic()));
         let mut extra = Vec::new();
         if selected {
             for (p, r) in self.preset_statuses() {

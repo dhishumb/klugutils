@@ -65,6 +65,20 @@ Collections view:
 | `R` | re-read a linked collection |
 | `v` | the collection's vars grid (below) |
 | `H` / `L` | Collections / Profiles |
+| `zR` / `zM` / `za` | open / close every collection and folder; fold the row (`tree_z_key`, `z` pending -> the `http/z` which-key level, `Esc` cancels) |
+
+**How it starts** (`[http] tree_start`, `TreeStart`): `collapsed` (the
+default) - `HttpTab::new` closes every collection and folder
+(`fold_all(false)`); `open`; `remember` - each collection's folds come
+from its `http/ui` row (`FoldRow { open, closed }`, key = the
+collection's name), written by `save_changed_folds` after any key that
+changed them (`handle_key` diffs `fold_snapshot()` before / after; only
+in `remember`). Applied once, at the first `config_changed`
+(`apply_tree_start`); a collection that turns up later starts as the
+mode says (`adopt_collections`). Test helpers that walk the tree call
+`apply_tree_start(TreeStart::Open)`. Tests: `tree::tests::
+the_tree_starts_collapsed_and_zr_zm_open_and_close_all`,
+`remember_round_trips_the_folds_through_http_ui`.
 
 Shadowed in the Collections view only: global `y` (URL yank chord and
 `yc`; `Y` still works), `I` (curl from clipboard) and `v` (new profile). `E` stays
@@ -732,7 +746,7 @@ collection row, the strip, history, the status or a `Debug` (the
 hand-written); `yc` leaves it out.
 
 UI: the OAuth 2.0 field list has `OAuthField::Preset` after `Grant`
-(`Space` -> `cycle_preset`: off -> each preset whose keys resolve ->
+(`Enter` / `e` -> `cycle_preset`: off -> each preset whose keys resolve ->
 off; selected, `preset_auth_spans` lists every preset under it, `ready`
 or greyed with its `MissingKey`); `f` with a preset set ->
 `fetch_preset_token` (past the cache, `preset_rx`), `o` ->
@@ -741,9 +755,9 @@ rows - `forget_tokens` - and the manual config's in-flight memo,
 `forget_inflight`). Headers: `preset_row_visible()` (a preset set,
 or one configured) draws `preset_header_line` above the table - `[x]
 Authorization  Bearer ********  (JWT preset)` (+ `token exp in ..` from
-the memo) or `(token preset off - Space: JWT / ...)`.
+the memo) or `(token preset off - Enter: JWT / ...)`.
 `handle_preset_row_key` runs first in `handle_request_key` on Headers:
-`k` at row 0 sets `preset_row_focus`; on the row `Space` cycles, `f`
+`k` at row 0 sets `preset_row_focus`; on the row `t` / `Enter` cycle, `f`
 fetches, `o` clears, `j` leaves, `k` / sub-tab keys pass (so
 `request_at_top` - row 0 *and* the row focused - goes to the URL bar),
 `a` leaves and adds, the rest are swallowed. Not a slot field (view

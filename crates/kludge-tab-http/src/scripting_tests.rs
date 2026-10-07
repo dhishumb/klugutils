@@ -49,6 +49,7 @@ fn scripted_tab(rt: &tokio::runtime::Runtime, base: &str) -> (HttpTab, Arc<dyn K
     store.save(&dev).unwrap();
     import_into_store(&kv, &fixture("bruno-scripted"), false).unwrap();
     let mut t = HttpTab::new(kv.clone(), rt.handle().clone(), &SessionCtx::default());
+    t.apply_tree_start(kludge_config::TreeStart::Open);
     t.profile_changed("dev");
     assert!(settle(&mut t, |t| !t.env_loading()));
     (t, kv, store)
@@ -383,7 +384,7 @@ fn the_refresh_token_grant_is_in_the_auth_form() {
     t.auth.kind = AuthKind::OAuth2;
     t.auth_cursor = 0;
     for _ in 0..3 {
-        keys(&mut t, " ");
+        keys(&mut t, "\n");
     }
     assert_eq!(t.auth.oauth.grant, OAuthGrant::RefreshToken);
     let sc = screen(&mut t, 160, 40);

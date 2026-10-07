@@ -71,7 +71,7 @@ pub enum SearchKeyOutcome {
 
 /// Text mode's project replace: `F2` opens it over the hits. While
 /// typing, keys edit the replacement; `Enter` switches to reviewing, where
-/// `Space` excludes / includes the selected hit and `Enter` applies.
+/// `t` excludes / includes the selected hit and `Enter` applies.
 pub struct ReplaceState {
     pub text: String,
     pub reviewing: bool,
@@ -1036,7 +1036,7 @@ impl SearchModal {
                     r.reviewing = true;
                 }
             }
-            KeyCode::Char(' ') if reviewing => {
+            KeyCode::Char('t') if reviewing => {
                 let i = self.selected;
                 if let Some(r) = self.replace.as_mut()
                     && i < self.text.hits.len()
@@ -1597,8 +1597,8 @@ mod tests {
         m.handle_key(key(KeyCode::Enter));
         assert!(m.replace.as_ref().unwrap().reviewing);
         m.handle_key(key(KeyCode::Down));
-        m.handle_key(key(KeyCode::Char(' ')));
-        assert!(m.replace.as_ref().unwrap().excluded.contains(&1), "Space excludes the hit");
+        m.handle_key(key(KeyCode::Char('t')));
+        assert!(m.replace.as_ref().unwrap().excluded.contains(&1), "t excludes the hit");
         let SearchKeyOutcome::Replace(spec) = m.handle_key(key(KeyCode::Enter)) else {
             panic!("Enter applies");
         };

@@ -534,7 +534,11 @@ backward); `F1` opens help there.
   search `?` is a list-pane key now. `.` runs `json::value_range` on a
   `kludge-cloud-filter` thread drained in `poll` (`Detail::poll`).
   `f` full size draws the detail over the whole body; `captures_input`
-  is true then (so `q` reaches it). Every doc is laid out on a worker
+  is true then (so `q` reaches it), and so is `Tab::allows_leader`
+  while no modal / prompt / `/` / `.` line is up: the shell's global
+  `<leader>` chords still work over the full-size detail. The form and
+  export toggles / choices flip with `t` / `Left` / `Right` (never
+  `Space`, the leader everywhere). Every doc is laid out on a worker
   (`jobs::object_doc`, `JsonDoc::build`) except DynamoDB items (one
   item, on merge). Titles keep the state (`L3/40 json read-only | /q
   1/2 | raw`; `VISUAL read-only` / `V-LINE read-only` while selecting)
@@ -659,9 +663,9 @@ say `(stored)` with one command run), `poll_refreshes_before_expiry`
 `a_short_token_does_not_loop_the_login`; connections:
 `valkey_connections_list_connect_add_edit_remove` (the `[aws]` /
 `[manual]` sections and their order, `n`'s field form prefilled from
-the cursor's section - aws: a password, `IAM auth [ ]`, TLS locked -, `Space` on
+the cursor's section - aws: a password, `IAM auth [ ]`, TLS locked -, `t` on
 the section to manual, a bad port keeping the form open with the
-message, TLS flipped by `n` / `y` / `Space` and not by typing, the
+message, TLS flipped by `n` / `y` / `t` and not by typing, the
 stored fields, an aws one from a host alone (no IAM, no password), a taken alias refused;
 `e` prefilled with `********` and the password kept when untouched;
 the profile entry

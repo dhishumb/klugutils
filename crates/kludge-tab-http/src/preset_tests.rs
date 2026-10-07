@@ -87,16 +87,18 @@ fn the_auth_row_cycles_only_configured_presets() {
         "the unconfigured one says what it needs: {sc}"
     );
     keys(&mut t, " ");
+    assert_eq!(t.auth.preset, "", "Space is the leader, not a cycle");
+    keys(&mut t, "e");
     assert_eq!(t.auth.preset, "JWT");
     assert!(t.dirty);
-    keys(&mut t, " ");
+    keys(&mut t, "e");
     assert_eq!(t.auth.preset, "", "Password is not offered");
-    keys(&mut t, " ");
+    keys(&mut t, "e");
     assert_eq!(t.auth.preset, "JWT");
     // Configure Password: now it is in the cycle.
     set_var(&mut t, "PWD_OAUTH_USERNAME", "u");
     set_var(&mut t, "PWD_OAUTH_PASSWORD", "p-hidden");
-    keys(&mut t, " ");
+    keys(&mut t, "e");
     assert_eq!(t.auth.preset, "Password");
     let sc = screen(&mut t, 160, 40);
     assert!(sc.contains("replaces the fields below"), "{sc}");
@@ -104,14 +106,14 @@ fn the_auth_row_cycles_only_configured_presets() {
         !sc.contains("p-hidden") && !sc.contains("cs-hidden"),
         "{sc}"
     );
-    keys(&mut t, " ");
+    keys(&mut t, "e");
     assert_eq!(t.auth.preset, "");
-    // Nothing configured at all: Space says why.
+    // Nothing configured at all: Enter / e says why.
     let (mut t, _) = preset_tab(&rt, &[]);
     sub_tab(&mut t, "Auth");
     t.auth.kind = AuthKind::OAuth2;
     t.auth_cursor = 1;
-    keys(&mut t, " ");
+    keys(&mut t, "e");
     assert_eq!(t.auth.preset, "");
     assert!(
         status(&t).contains("set JWT_OAUTH_HOST") || status(&t).contains("set JWT_OAUTH_URL"),
@@ -121,7 +123,7 @@ fn the_auth_row_cycles_only_configured_presets() {
 }
 
 /// Plan test 2: the Headers tab's virtual `Authorization` row appears when
-/// a preset could be used, `Space` enables / cycles / disables it, and
+/// a preset could be used, `t` / `Enter` enables / cycles / disables it, and
 /// `k` / `j` move onto and off it.
 #[test]
 fn the_headers_virtual_row_appears_cycles_and_disables() {
@@ -138,11 +140,13 @@ fn the_headers_virtual_row_appears_cycles_and_disables() {
     }
     sub_tab(&mut t, "Headers");
     let sc = screen(&mut t, 160, 40);
-    assert!(sc.contains("(token preset off - Space: JWT)"), "{sc}");
+    assert!(sc.contains("(token preset off - Enter: JWT)"), "{sc}");
     keys(&mut t, "k");
     assert!(t.preset_row_focus);
     assert_eq!(t.focused, Pane::Request);
     keys(&mut t, " ");
+    assert_eq!(t.auth.preset, "", "Space is the leader, not a cycle");
+    keys(&mut t, "t");
     assert_eq!(t.auth.preset, "JWT");
     let sc = screen(&mut t, 160, 40);
     let row = sc.lines().find(|l| l.contains("Authorization")).unwrap();
@@ -150,7 +154,7 @@ fn the_headers_virtual_row_appears_cycles_and_disables() {
         row.contains(">  [x]  Authorization") && row.contains("Bearer ********  (JWT preset)"),
         "{row}"
     );
-    keys(&mut t, " ");
+    keys(&mut t, "t");
     assert_eq!(t.auth.preset, "", "only JWT is configured: back to off");
     keys(&mut t, "j");
     assert!(!t.preset_row_focus);

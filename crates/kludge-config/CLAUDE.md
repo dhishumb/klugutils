@@ -77,8 +77,11 @@ no-op.
 - `[explorer]`, `[notes]` — per-tab.
 - `[http]` — `watch_linked` (default `false`): the HTTP tab watches
   collections linked to Bruno folders and re-reads one when its files
-  change (`R` re-reads either way). Read through `Tab::config_changed`
-  (kludge-core calls it once when it builds the tab).
+  change (`R` re-reads either way); `tree_start` (`TreeStart`:
+  `"collapsed"` - the default -, `"open"`, `"remember"`): how the
+  collections tree starts, applied once at the first `config_changed`.
+  Read through `Tab::config_changed` (kludge-core calls it once when it
+  builds the tab).
 - `[cloud]` — `allow_writes` (default `false`): the Cloud tab's put /
   delete (`P` / `D`) run only when on, and confirm even then;
   `value_search_max_keys` (default 2000): how many listed keys the

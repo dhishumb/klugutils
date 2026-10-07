@@ -20,9 +20,11 @@ use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{
-    Attachment, HelpSection, SearchMode, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp,
-    WK_COL_GAP, which_key_layout, which_key_rows, wk_transition,
+    Attachment, GlobalChord, HelpSection, Leader, LeaderOutcome, SearchMode, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp,
+    WK_COL_GAP, which_key_layout, wk_transition,
 };
+#[cfg(test)]
+use kludge_tab_api::{GLOBAL_LEADER_TREE, which_key_rows};
 use kludge_tab_git::GitTab;
 #[cfg(feature = "tab-cloud")]
 use kludge_tab_cloud::CloudTab;
@@ -125,18 +127,13 @@ pub struct App {
     embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
     /// Runtime handle, for the modal's background embedding work.
     rt: tokio::runtime::Handle,
-    /// The global chord prefix, from `[editor] leader`. Shared with the
-    /// editor's own leader so there's one key to learn.
-    leader: char,
-    /// True between the leader key and the key it modifies. Only ever
-    /// set for tabs that don't capture input — inside an editor buffer
-    /// the editor owns the chord and posts a `TabAction` instead.
-    leader_pending: bool,
-    /// True when `leader_pending` was armed by the `keys` action rather
-    /// than by a real leader keystroke. A synthetic leader has nothing
-    /// to replay, so a non-chord key drops it instead of delivering a
-    /// phantom leader press to the tab.
-    leader_synthetic: bool,
+    /// The global `<leader>` chords (`kludge_tab_api::leader`), on the key
+    /// from `[editor] leader` (shared with the editor's own leader so
+    /// there's one key to learn). Runs for every tab that doesn't capture
+    /// input and for those that do but `allows_leader`; inside an editor
+    /// buffer the editor owns the chord and posts a `TabAction` instead.
+    /// Per session.
+    pub(crate) leader: Leader,
     /// The which-key sheet's clock. The shell owns exactly one; tabs
     /// only report *which level* they have pending (`Tab::which_key`),
     /// because an input-capturing tab's chord state is otherwise
@@ -180,18 +177,6 @@ pub struct App {
 /// A finished read of `name`'s `env` part (`None`: no such profile).
 type ChildEnvRead = (String, Result<Option<Vec<(String, String)>>, String>);
 
-/// The chords the shell itself handles after a bare `<leader>`, as the
-/// canonical table behind the top-level which-key sheet. Tabs that
-/// capture input own the leader themselves and declare their own tree.
-const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
-    ("?", "keybinding help"),
-    ("/", "search text"),
-    ("1-9", "jump to tab"),
-    ("c", "cycle chat"),
-    ("f", "search files"),
-    ("P", "profile picker"),
-    ("s", "cycle terminal"),
-];
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -513,7 +498,7 @@ impl App {
         // between is caught by the first `sync_config`, not missed.
         let config_gen = hub.generation();
         let config = hub.config();
-        let leader = config.editor.leader_char();
+        let leader = Leader::new(config.editor.leader_char());
         let rt_handle = rt.clone();
         let (embed_client, sysmon) = (embed.clone(), sysmon.clone());
         let keymap = hub.keymap();
@@ -680,8 +665,6 @@ impl App {
             embed: embed_client,
             rt: rt_handle,
             leader,
-            leader_pending: false,
-            leader_synthetic: false,
             which_key: WhichKey::new(Duration::from_millis(
                 config.editor.which_key_delay_ms,
             )),
@@ -715,7 +698,7 @@ impl App {
         }
         self.config_gen = generation;
         let cfg = hub.config();
-        self.leader = cfg.editor.leader_char();
+        self.leader.set_key(cfg.editor.leader_char());
         self.which_key
             .set_delay(Duration::from_millis(cfg.editor.which_key_delay_ms));
         self.shed_after = cfg.editor.detached_shed();
@@ -1547,23 +1530,8 @@ impl App {
     /// resolution meant `keys` from the palette re-pinned instead of
     /// closing (the palette's own open had already dropped the pin).
     fn which_key_pending(&self) -> Option<WhichKeySheet> {
-        if self.leader_pending {
-            let leader = leader_label(self.leader);
-            // A synthetic leader (the `keys` action) has no keystroke
-            // behind it, so a non-chord key drops it rather than
-            // replaying one — say so.
-            let footer = if self.leader_synthetic {
-                "Esc  cancel | other key  closes".to_string()
-            } else {
-                format!("Esc  cancel | other key  replays {leader}")
-            };
-            return Some(WhichKeySheet {
-                level: "leader".into(),
-                title: leader.clone(),
-                footer,
-                entries: which_key_rows(GLOBAL_LEADER_TREE, &[], &[]),
-                pin: false,
-            });
+        if let Some(sheet) = self.leader.sheet() {
+            return Some(sheet);
         }
         self.tabs[self.active].which_key()
     }
@@ -1575,18 +1543,17 @@ impl App {
         match pin_target(
             self.which_key.pinned(),
             self.which_key_pending().is_some(),
-            self.tabs[self.active].captures_input(),
+            self.tabs[self.active].captures_input() && !self.tabs[self.active].allows_leader(),
         ) {
             PinTarget::Unpin => {
                 self.which_key.clear();
-                self.leader_pending = false;
-                self.leader_synthetic = false;
+                self.leader.cancel();
                 self.tabs[self.active].which_key_pin(false);
                 return;
             }
             PinTarget::Tab => {
-                // The tab captures input, so the shell's leader block
-                // never runs and `leader_pending` here could not
+                // The tab captures input and owns its prefix, so the
+                // shell's leader never sees its keys and could not
                 // resolve. Ask the tab to arm its own prefix; if it
                 // won't (mid-command, a picker up), show nothing.
                 if !self.tabs[self.active].which_key_pin(true) {
@@ -1596,8 +1563,7 @@ impl App {
             PinTarget::Shell => {
                 // Nothing pending — arm the shell's own top level so there
                 // is something to show.
-                self.leader_pending = true;
-                self.leader_synthetic = true;
+                self.leader.arm_synthetic();
             }
             PinTarget::Nothing => {}
         }
@@ -1797,7 +1763,8 @@ impl App {
         // the user mapped them, so a remap of `a → help` doesn't
         // break typing inside an editor buffer. (Ctrl/Alt here are the
         // *user's* own bindings — kludge ships none.)
-        if self.tabs[self.active].captures_input() {
+        let captures = self.tabs[self.active].captures_input();
+        if captures {
             let is_safe_global = matches!(key.code, KeyCode::F(_))
                 || key
                     .modifiers
@@ -1808,109 +1775,41 @@ impl App {
                     return;
                 }
             }
-            self.tabs[self.active].handle_event(evt);
-            return;
+            // The tab has the keys for its own text (a field, a form, a
+            // vim buffer) or owns the leader itself (the editor).
+            if !self.tabs[self.active].allows_leader() {
+                self.tabs[self.active].handle_event(evt);
+                return;
+            }
         }
 
-        // Global leader chord (default: Space), on tabs that don't
-        // capture input. Inside an editor buffer the editor owns
-        // `<leader>` in normal mode and posts a `TabAction` back, so
-        // the toggle works there too.
+        // The global leader chords (`kludge_tab_api::leader`, default
+        // Space): on tabs that don't capture input, and on those that do
+        // but have nothing being typed (`Tab::allows_leader`). Inside an
+        // editor buffer the editor owns `<leader>` in normal mode and
+        // posts a `TabAction` for the same chords.
         //
-        // The leader is speculative: pressing it arms `leader_pending`
-        // and we wait for the next key. `c`/`s` toggle chat/terminal;
-        // anything else means the leader was *not* a chord prefix, so
-        // we replay it to the active tab as its own binding (Space =
-        // "mark" on the Files tab) and then let the key that followed
-        // be handled normally. That's why a lone Space still selects —
-        // it just resolves on your next keystroke, with no timeout.
-        let outcome = resolve_leader(
-            self.leader_pending,
-            self.leader,
-            key.code,
-            key.modifiers,
-            self.which_key.visible(),
-            self.leader_synthetic,
-        );
-        // Every outcome below either resolves the pending leader or
-        // re-arms it from a *real* keystroke, so the synthetic flag is
-        // spent either way.
-        self.leader_synthetic = false;
-        match outcome {
-            LeaderOutcome::CancelLeader => {
-                // The sheet is up, so the user can see they're mid-chord
-                // and Esc means "back out" — not "replay the leader as
-                // the tab's own key".
-                self.leader_pending = false;
+        // The leader is speculative: pressing it arms the pending state
+        // and the next key decides. A chord key acts; `Esc` cancels; any
+        // other key means the leader was not a chord prefix, so it is
+        // replayed to the tab and the key is handled normally. No tab
+        // binds a bare Space, so the replay is invisible today.
+        match self.leader.feed(key) {
+            LeaderOutcome::Consumed => return,
+            LeaderOutcome::Global(chord) => {
+                self.run_global_chord(chord);
                 return;
             }
-            LeaderOutcome::CycleChat => {
-                self.leader_pending = false;
-                self.cycle_chat_state();
-                return;
+            LeaderOutcome::Replay(leader, _) => {
+                self.tabs[self.active].handle_event(&Event::Key(leader));
             }
-            LeaderOutcome::CycleTerminal => {
-                self.leader_pending = false;
-                self.cycle_terminal_state();
-                return;
-            }
-            LeaderOutcome::Help => {
-                self.leader_pending = false;
-                self.open_help();
-                return;
-            }
-            LeaderOutcome::SearchFiles => {
-                self.leader_pending = false;
-                self.open_search(SearchMode::Files, None, None);
-                return;
-            }
-            LeaderOutcome::SearchText => {
-                self.leader_pending = false;
-                self.open_search(SearchMode::Text, None, None);
-                return;
-            }
-            LeaderOutcome::ProfilePicker => {
-                self.leader_pending = false;
-                self.open_profile_picker(PickFor::App);
-                return;
-            }
-            LeaderOutcome::JumpTab(idx) => {
-                self.leader_pending = false;
-                if idx < self.tabs.len() {
-                    self.activate(idx);
-                }
-                return;
-            }
-            LeaderOutcome::Arm => {
-                self.leader_pending = true;
-                return;
-            }
-            LeaderOutcome::ReplayLeaderThenArm => {
-                // Leader pressed twice: the first was "just select",
-                // the second re-arms. Deliver one leader keystroke to
-                // the tab (Space = mark on Files), stay armed.
-                self.replay_leader_to_tab();
-                self.leader_pending = true;
-                return;
-            }
-            LeaderOutcome::DropLeaderThenKey => {
-                // The leader was synthetic (the `keys` action), so there
-                // is no keystroke to replay — just drop it and let this
-                // key be handled normally.
-                self.leader_pending = false;
-                // fall through to normal handling of `key`
-            }
-            LeaderOutcome::ReplayLeaderThenKey => {
-                // Leader then a non-chord key: the leader was the tab's
-                // own binding; replay it, then fall through so this key
-                // is handled too.
-                self.leader_pending = false;
-                self.replay_leader_to_tab();
-                // fall through to normal handling of `key`
-            }
-            LeaderOutcome::PassThrough => {
-                self.leader_pending = false;
-            }
+            LeaderOutcome::Pass => {}
+        }
+        // A capturing tab gets every other key itself: the shell's plain
+        // built-ins (`q`, digits, `Tab`) are for tabs that don't capture.
+        if captures {
+            self.tabs[self.active].handle_event(evt);
+            return;
         }
 
         // The plain-key built-ins below are *plain*: with Ctrl or Alt
@@ -2003,8 +1902,8 @@ impl App {
         }
         // A pending leader was the tab's own key after all, as with any
         // non-chord key.
-        if std::mem::take(&mut self.leader_pending) && !std::mem::take(&mut self.leader_synthetic) {
-            self.replay_leader_to_tab();
+        if let Some(leader) = self.leader.take() {
+            self.tabs[self.active].handle_event(&Event::Key(leader));
         }
         self.tabs[self.active].handle_event(evt);
     }
@@ -2103,18 +2002,25 @@ impl App {
         self.chat_focused = true;
     }
 
-    /// `\` — cycle chat: Collapsed → Normal → Maximized → Collapsed.
-    /// Deliver a single leader keypress to the active tab as its own
-    /// binding (Space = "mark" on the Files tab). Used when a leader
-    /// press turned out not to start a chat/terminal chord.
-    fn replay_leader_to_tab(&mut self) {
-        let ev = Event::Key(crossterm::event::KeyEvent::new(
-            KeyCode::Char(self.leader),
-            KeyModifiers::NONE,
-        ));
-        self.tabs[self.active].handle_event(&ev);
+    /// Perform a completed global `<leader>` chord.
+    fn run_global_chord(&mut self, chord: GlobalChord) {
+        match chord {
+            GlobalChord::Help => self.open_help(),
+            GlobalChord::SearchFiles => self.open_search(SearchMode::Files, None, None),
+            GlobalChord::SearchText => self.open_search(SearchMode::Text, None, None),
+            GlobalChord::CycleChat => self.cycle_chat_state(),
+            GlobalChord::CycleTerminal => self.cycle_terminal_state(),
+            GlobalChord::FocusChat => self.focus_chat(),
+            GlobalChord::ProfilePicker => self.open_profile_picker(PickFor::App),
+            GlobalChord::Tab(idx) => {
+                if idx < self.tabs.len() {
+                    self.activate(idx);
+                }
+            }
+        }
     }
 
+    /// `\` — cycle chat: Collapsed → Normal → Maximized → Collapsed.
     fn cycle_chat_state(&mut self) {
         self.chat_state = match self.chat_state {
             ChatState::Collapsed => ChatState::Normal,
@@ -2269,15 +2175,6 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
 }
 
 
-/// How the leader key is spelled on the sheet — `Space` reads better
-/// than a blank.
-fn leader_label(leader: char) -> String {
-    if leader == ' ' {
-        "Space".into()
-    } else {
-        leader.to_string()
-    }
-}
 
 /// How long the event loop may block. `base` normally; less when a
 /// pending chord has the sheet due sooner, so it opens on time without
@@ -2366,13 +2263,6 @@ fn which_key_lines(sheet: &WhichKeySheet, layout: &WkLayout, width: u16) -> Vec<
 /// Static keymap reference shown in the `?` overlay. Pulled out of `App`
 /// so `build_help_text` can stitch it into the chat agent's system prompt
 /// without needing a constructed App.
-/// What a keypress means for the global `<leader>` chord.
-///
-/// Pure so the state machine can be unit-tested without a live `App`
-/// (the interactive path is at the mercy of terminal quirks — stray
-/// bytes from the image-capability probe, event batching — that make
-/// black-box testing unreliable).
-///
 /// What the `keys` action should do to arm a sheet, given the current
 /// state. Pure so the decision is testable without an `App` (which
 /// needs a runtime, a store and a live terminal to build).
@@ -2401,42 +2291,6 @@ fn pin_target(pinned: bool, sheet_present: bool, captures: bool) -> PinTarget {
     } else {
         PinTarget::Shell
     }
-}
-
-/// The contract, matching the way a vim leader behaves for a user:
-/// pressing the leader arms a pending state; the *next* key decides.
-/// `c`/`s` are the chord; the leader again means "the first press was
-/// just the tab's own key, and here's another"; anything else means
-/// the leader was the tab's key and this keypress is unrelated.
-#[derive(Debug, PartialEq, Eq)]
-enum LeaderOutcome {
-    CycleChat,
-    CycleTerminal,
-    /// `<leader> ?` — open the keybinding modal.
-    Help,
-    /// `<leader> f` — workspace search, Files mode.
-    SearchFiles,
-    /// `<leader> /` — workspace search, Text mode.
-    SearchText,
-    /// `<leader> P` — the profile picker.
-    ProfilePicker,
-    /// `<leader> 1..9` — jump to tab N (0-based index here).
-    JumpTab(usize),
-    /// Arm the pending state; wait for the next key.
-    Arm,
-    /// Replay the leader to the tab, then re-arm (leader pressed twice).
-    ReplayLeaderThenArm,
-    /// Replay the leader to the tab, then handle this key normally.
-    ReplayLeaderThenKey,
-    /// Drop a *synthetic* pending leader (armed by `keys`, never typed)
-    /// and handle this key normally. Nothing is replayed — the user
-    /// never pressed a leader, so the tab must not see one.
-    DropLeaderThenKey,
-    /// Not leader-related; handle this key normally.
-    PassThrough,
-    /// Esc with the which-key sheet up: drop the pending leader without
-    /// replaying it, and don't let the key reach the tab.
-    CancelLeader,
 }
 
 /// What a [`GLOBAL_KEYS`] entry does.
@@ -2488,51 +2342,10 @@ fn is_global_palette_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
     global_key(code, modifiers) == Some(GlobalKey::Palette)
 }
 
-/// `synthetic` marks a leader the `keys` action armed rather than the
-/// user typing it. Such a leader has no keystroke behind it, so any key
-/// that isn't a chord drops it silently instead of replaying a leader
-/// the user never pressed (which would e.g. mark the Files entry under
-/// the cursor).
-///
-/// `sheet_visible` is the which-key sheet's state. It only changes Esc:
-/// once the sheet is up the user is looking at a chord menu, so Esc
-/// closes it and stops there. Before the sheet appears nothing has
-/// changed for the user, so Esc keeps the old replay behaviour.
-fn resolve_leader(
-    pending: bool,
-    leader: char,
-    code: KeyCode,
-    modifiers: KeyModifiers,
-    sheet_visible: bool,
-    synthetic: bool,
-) -> LeaderOutcome {
-    let is_leader = code == KeyCode::Char(leader) && modifiers.is_empty();
-    if pending {
-        match code {
-            KeyCode::Esc if sheet_visible => LeaderOutcome::CancelLeader,
-            KeyCode::Char('c') => LeaderOutcome::CycleChat,
-            KeyCode::Char('s') => LeaderOutcome::CycleTerminal,
-            KeyCode::Char('?') => LeaderOutcome::Help,
-            KeyCode::Char('f') => LeaderOutcome::SearchFiles,
-            KeyCode::Char('/') => LeaderOutcome::SearchText,
-            KeyCode::Char('P') => LeaderOutcome::ProfilePicker,
-            KeyCode::Char(c @ '1'..='9') => LeaderOutcome::JumpTab(c as usize - '1' as usize),
-            _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
-            _ if synthetic => LeaderOutcome::DropLeaderThenKey,
-            _ => LeaderOutcome::ReplayLeaderThenKey,
-        }
-    } else if is_leader {
-        LeaderOutcome::Arm
-    } else {
-        LeaderOutcome::PassThrough
-    }
-}
-
 #[cfg(test)]
 mod leader_tests {
     use super::*;
 
-    const SP: char = ' ';
     fn ch(c: char) -> KeyCode {
         KeyCode::Char(c)
     }
@@ -2540,126 +2353,9 @@ mod leader_tests {
         KeyModifiers::NONE
     }
 
-    #[test]
-    fn leader_then_c_cycles_chat() {
-        assert_eq!(resolve_leader(false, SP, ch(' '), none(), false, false), LeaderOutcome::Arm);
-        assert_eq!(resolve_leader(true, SP, ch('c'), none(), false, false), LeaderOutcome::CycleChat);
-    }
-
-    #[test]
-    fn leader_then_s_cycles_terminal() {
-        assert_eq!(resolve_leader(true, SP, ch('s'), none(), false, false), LeaderOutcome::CycleTerminal);
-    }
-
-    #[test]
-    fn bare_leader_then_other_replays_then_handles_the_key() {
-        // Space then j on Files: mark (replayed space) + move (j).
-        assert_eq!(
-            resolve_leader(true, SP, ch('j'), none(), false, false),
-            LeaderOutcome::ReplayLeaderThenKey
-        );
-    }
-
-    #[test]
-    fn leader_twice_replays_then_rearms() {
-        assert_eq!(
-            resolve_leader(true, SP, ch(' '), none(), false, false),
-            LeaderOutcome::ReplayLeaderThenArm
-        );
-    }
-
-    #[test]
-    fn c_without_a_pending_leader_is_not_a_toggle() {
-        // Pressing c on its own must reach the tab, not open chat.
-        assert_eq!(resolve_leader(false, SP, ch('c'), none(), false, false), LeaderOutcome::PassThrough);
-    }
-
-    #[test]
-    fn leader_with_a_modifier_is_not_the_leader() {
-        // Ctrl+Space is not a leader press.
-        assert_eq!(
-            resolve_leader(false, SP, ch(' '), KeyModifiers::CONTROL, false, false),
-            LeaderOutcome::PassThrough
-        );
-    }
-
-    #[test]
-    fn a_non_space_leader_works_too() {
-        assert_eq!(resolve_leader(false, ',', ch(','), none(), false, false), LeaderOutcome::Arm);
-        assert_eq!(resolve_leader(true, ',', ch('c'), none(), false, false), LeaderOutcome::CycleChat);
-    }
-
-    #[test]
-    fn esc_with_the_sheet_up_cancels_without_replaying_the_leader() {
-        // Sheet visible: Esc closes it and stops there.
-        assert_eq!(
-            resolve_leader(true, SP, KeyCode::Esc, none(), true, false),
-            LeaderOutcome::CancelLeader
-        );
-        // Sheet not up yet (fast typing): unchanged from today — the
-        // leader was the tab's own key, so replay it and handle Esc.
-        assert_eq!(
-            resolve_leader(true, SP, KeyCode::Esc, none(), false, false),
-            LeaderOutcome::ReplayLeaderThenKey
-        );
-        // Esc with nothing pending is not leader business either way.
-        assert_eq!(
-            resolve_leader(false, SP, KeyCode::Esc, none(), true, false),
-            LeaderOutcome::PassThrough
-        );
-    }
-
-    #[test]
-    fn a_visible_sheet_does_not_change_any_other_key() {
-        assert_eq!(
-            resolve_leader(true, SP, ch('c'), none(), true, false),
-            LeaderOutcome::CycleChat
-        );
-        assert_eq!(
-            resolve_leader(true, SP, ch('j'), none(), true, false),
-            LeaderOutcome::ReplayLeaderThenKey
-        );
-    }
-
-    #[test]
-    fn a_synthetic_leader_drops_instead_of_replaying() {
-        // `keys` armed the leader — the user never pressed Space, so a
-        // non-chord key must not deliver one to the tab (which would
-        // mark the Files entry under the cursor).
-        assert_eq!(
-            resolve_leader(true, SP, ch('j'), none(), true, true),
-            LeaderOutcome::DropLeaderThenKey
-        );
-        // The chords still work from a pinned sheet.
-        assert_eq!(
-            resolve_leader(true, SP, ch('c'), none(), true, true),
-            LeaderOutcome::CycleChat
-        );
-        assert_eq!(
-            resolve_leader(true, SP, ch('s'), none(), true, true),
-            LeaderOutcome::CycleTerminal
-        );
-        // Esc closes the sheet, same as a typed leader.
-        assert_eq!(
-            resolve_leader(true, SP, KeyCode::Esc, none(), true, true),
-            LeaderOutcome::CancelLeader
-        );
-        // A real leader press on top of a synthetic one is a real
-        // keystroke: the tab gets it and we stay armed.
-        assert_eq!(
-            resolve_leader(true, SP, ch(' '), none(), true, true),
-            LeaderOutcome::ReplayLeaderThenArm
-        );
-    }
-
-    #[test]
-    fn a_typed_leader_still_replays() {
-        // The non-synthetic path is untouched.
-        assert_eq!(
-            resolve_leader(true, SP, ch('j'), none(), true, false),
-            LeaderOutcome::ReplayLeaderThenKey
-        );
-    }
+    // The `<leader>` state machine itself is `kludge_tab_api::leader`'s
+    // (its tests); the shell's wiring is tested through a real `App`
+    // (`uniform_leader_tests`).
 
     #[test]
     fn f1_opens_help_and_alt_does_not() {
@@ -2706,54 +2402,6 @@ mod leader_tests {
     }
 
     #[test]
-    fn leader_digit_jumps_to_the_tab() {
-        for (c, idx) in [('1', 0), ('3', 2), ('9', 8)] {
-            assert_eq!(
-                resolve_leader(true, SP, ch(c), none(), false, false),
-                LeaderOutcome::JumpTab(idx)
-            );
-            // From a pinned synthetic sheet too.
-            assert_eq!(
-                resolve_leader(true, SP, ch(c), none(), true, true),
-                LeaderOutcome::JumpTab(idx)
-            );
-        }
-        // `0` isn't a tab; with nothing pending a digit is the plain route.
-        assert_eq!(
-            resolve_leader(true, SP, ch('0'), none(), false, false),
-            LeaderOutcome::ReplayLeaderThenKey
-        );
-        assert_eq!(
-            resolve_leader(false, SP, ch('3'), none(), false, false),
-            LeaderOutcome::PassThrough
-        );
-    }
-
-    #[test]
-    fn leader_question_opens_help() {
-        assert_eq!(
-            resolve_leader(true, SP, ch('?'), none(), false, false),
-            LeaderOutcome::Help
-        );
-        // Shift is how `?` usually arrives.
-        assert_eq!(
-            resolve_leader(true, SP, ch('?'), KeyModifiers::SHIFT, false, false),
-            LeaderOutcome::Help
-        );
-        // A synthetic leader (the `keys` action) still resolves it —
-        // the chord is real even if the leader was not typed.
-        assert_eq!(
-            resolve_leader(true, SP, ch('?'), none(), true, true),
-            LeaderOutcome::Help
-        );
-        // With nothing pending it is the plain `?` route, untouched.
-        assert_eq!(
-            resolve_leader(false, SP, ch('?'), none(), false, false),
-            LeaderOutcome::PassThrough
-        );
-    }
-
-    #[test]
     fn pin_target_routes_by_who_owns_the_prefix() {
         // Pinned wins over everything — `keys` again closes.
         assert_eq!(pin_target(true, true, true), PinTarget::Unpin);
@@ -2785,7 +2433,8 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ),
                 ("~", "Toggle system / process popup"),
                 ("q", "Quit"),
-                ("i", "Focus chat input"),
+                ("i / <leader> i", "Focus chat input (the chord works in every tab, a buffer included)"),
+                ("Space", "The leader, in every tab - no tab binds a bare Space; toggles are t / m / Enter"),
                 ("Esc", "Defocus chat or terminal -> return to tab"),
                 (
                     "<leader> c",
@@ -2802,7 +2451,7 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("<leader> f / F3", "Workspace search - Files mode (F3 works from anywhere)"),
                 ("<leader> /", "Workspace search - Text (grep) mode"),
                 (
-                    "<leader> P",
+                    "<leader> p / P",
                     "Profile picker: @ marks this session's app profile; Enter sets it (also F4 > Set app profile...)",
                 ),
             ],
@@ -2979,7 +2628,7 @@ mod which_key_tests {
         let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
         let mut keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["/", "1-9", "?", "P", "c", "f", "s"]);
+        assert_eq!(keys, vec!["/", "1-9", "?", "P", "c", "f", "i", "p", "s"]);
         assert!(rows.iter().all(|e| !e.prefix));
     }
 
@@ -2991,20 +2640,14 @@ mod which_key_tests {
         let row = |k: &str| rows.iter().find(|e| e.key == k).map(|e| e.desc.clone());
         assert_eq!(row("f").as_deref(), Some("search files"));
         assert_eq!(row("/").as_deref(), Some("search text"));
-        let none = KeyModifiers::NONE;
-        assert_eq!(
-            resolve_leader(true, ' ', KeyCode::Char('f'), none, false, false),
-            LeaderOutcome::SearchFiles
-        );
-        assert_eq!(
-            resolve_leader(true, ' ', KeyCode::Char('/'), none, false, false),
-            LeaderOutcome::SearchText
-        );
+        let mut l = Leader::new(' ');
+        let k = |c| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        l.feed(&k(' '));
+        assert_eq!(l.feed(&k('f')), LeaderOutcome::Global(GlobalChord::SearchFiles));
+        l.feed(&k(' '));
+        assert_eq!(l.feed(&k('/')), LeaderOutcome::Global(GlobalChord::SearchText));
         // Not pending: a bare `f` / `/` is the tab's own key.
-        assert_eq!(
-            resolve_leader(false, ' ', KeyCode::Char('f'), none, false, false),
-            LeaderOutcome::PassThrough
-        );
+        assert_eq!(l.feed(&k('f')), LeaderOutcome::Pass);
     }
 
     #[test]
@@ -3017,8 +2660,8 @@ mod which_key_tests {
 
     #[test]
     fn the_leader_is_spelled_space() {
-        assert_eq!(leader_label(' '), "Space");
-        assert_eq!(leader_label(','), ",");
+        assert_eq!(kludge_tab_api::leader_label(' '), "Space");
+        assert_eq!(kludge_tab_api::leader_label(','), ",");
     }
 
     #[test]
@@ -3341,7 +2984,7 @@ mod search_tests {
         press(&mut app, KeyCode::Char('1'), NONE);
         assert_eq!(app.active, 1, "1 must not switch tabs");
         press(&mut app, KeyCode::Char(' '), NONE);
-        assert!(!app.leader_pending, "Space must not arm the leader");
+        assert!(!app.leader.is_pending(), "Space must not arm the leader");
         press(&mut app, KeyCode::Char('?'), NONE);
         assert!(app.help.is_none(), "? is query text here");
         press(&mut app, KeyCode::F(1), NONE);
@@ -3556,7 +3199,7 @@ mod search_tests {
         press(&mut app, KeyCode::Char(' '), NONE);
         press(&mut app, KeyCode::Char('3'), NONE);
         assert_eq!(app.active, 2);
-        assert!(!app.leader_pending);
+        assert!(!app.leader.is_pending());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6210,18 +5853,18 @@ mod config_reload_tests {
             "Services.config swapped"
         );
         assert_eq!(s.config().editor.tab_width, 7);
-        assert_eq!(a.leader, ',', "A applied it too");
+        assert_eq!(a.leader.key(), ',', "A applied it too");
 
         // B has not ticked: nothing yet.
         assert!(seen.lock().unwrap().is_empty());
-        assert_eq!(b.leader, ' ');
+        assert_eq!(b.leader.key(), ' ');
         assert!(b.poll_async(), "B owes a redraw for the new config");
         assert_eq!(
             *seen.lock().unwrap(),
             vec![7],
             "B's tabs got config_changed once"
         );
-        assert_eq!(b.leader, ',');
+        assert_eq!(b.leader.key(), ',');
         b.poll_async();
         assert_eq!(seen.lock().unwrap().len(), 1, "a generation applies once");
         let after = s
@@ -7159,11 +6802,11 @@ mod paste_tests {
     #[test]
     fn a_paste_with_the_leader_pending_replays_the_leader_first() {
         let (mut app, seen) = app_with_probe(false);
-        let leader = app.leader;
+        let leader = app.leader.key();
         press(&mut app, KeyCode::Char(leader), KeyModifiers::NONE);
-        assert!(app.leader_pending);
+        assert!(app.leader.is_pending());
         app.handle_event(&Event::Paste("x".into()));
-        assert!(!app.leader_pending);
+        assert!(!app.leader.is_pending());
         assert_eq!(
             *seen.lock().unwrap(),
             vec![format!("key:Char({leader:?})"), "paste:x".to_string()]
@@ -7294,5 +6937,266 @@ mod cursor_tests {
         app.process_open = false;
         assert!(cursor(&mut app).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The uniform leader: the same global chords (`kludge_tab_api::leader`)
+/// in every tab - one that doesn't capture input, one that captures but
+/// types nothing (`Tab::allows_leader`) - and none while a field has the
+/// keys.
+#[cfg(test)]
+mod uniform_leader_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    /// Records every key it is handed.
+    struct Probe {
+        seen: Arc<Mutex<Vec<String>>>,
+        captures: bool,
+        allows: bool,
+    }
+
+    impl Tab for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, e: &Event) {
+            if let Event::Key(k) = e {
+                self.seen.lock().unwrap().push(format!("{:?}", k.code));
+            }
+        }
+        fn captures_input(&self) -> bool {
+            self.captures
+        }
+        fn allows_leader(&self) -> bool {
+            self.allows
+        }
+    }
+
+    fn app_with_probe(captures: bool, allows: bool) -> (App, Arc<Mutex<Vec<String>>>) {
+        let dir = crate::search::test_dir("uniform-leader");
+        let mut app = test_app(test_services(), dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        app.tabs.push(Box::new(Probe {
+            seen: seen.clone(),
+            captures,
+            allows,
+        }));
+        app.active = app.tabs.len() - 1;
+        (app, seen)
+    }
+
+    fn chord(app: &mut App, c: char) {
+        press(app, KeyCode::Char(' '), NONE);
+        press(app, KeyCode::Char(c), NONE);
+    }
+
+    /// Every global chord from `tab`: search (`f`, `/`), the picker (`p`
+    /// and `P`), help, chat focus / cycle, the terminal and `1`..`9`.
+    fn every_chord_works(app: &mut App) {
+        let tab = app.active;
+        chord(app, 'f');
+        assert_eq!(app.search.as_ref().map(|m| m.mode), Some(SearchMode::Files), "<leader> f");
+        app.search = None;
+        chord(app, '/');
+        assert_eq!(app.search.as_ref().map(|m| m.mode), Some(SearchMode::Text), "<leader> /");
+        app.search = None;
+        for c in ['p', 'P'] {
+            chord(app, c);
+            assert!(app.profile_picker.is_some(), "<leader> {c}");
+            app.profile_picker = None;
+        }
+        chord(app, '?');
+        assert!(app.help.is_some(), "<leader> ?");
+        app.help = None;
+        let before = app.chat_state;
+        chord(app, 'c');
+        assert!(app.chat_state != before, "<leader> c");
+        chord(app, 'i');
+        assert!(app.chat_focused, "<leader> i");
+        press(app, KeyCode::Esc, NONE);
+        assert!(!app.chat_focused);
+        chord(app, '2');
+        assert_eq!(app.active, 1, "<leader> 2");
+        app.activate(tab);
+        assert!(!app.leader.is_pending());
+    }
+
+    /// A tab that captures input but types nothing gets the global chords
+    /// from the shell; every other key - `Esc`, `q`, digits, a non-chord
+    /// key after the leader - is still the tab's.
+    #[test]
+    fn a_capturing_tab_that_allows_the_leader_gets_the_chords() {
+        let (mut app, seen) = app_with_probe(true, true);
+        every_chord_works(&mut app);
+        assert!(seen.lock().unwrap().is_empty(), "the chords never reach the tab");
+        press(&mut app, KeyCode::Char('q'), NONE);
+        press(&mut app, KeyCode::Char('3'), NONE);
+        assert!(!app.quit, "q is the tab's");
+        chord(&mut app, 'j');
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["Char('q')", "Char('3')", "Char(' ')", "Char('j')"],
+            "a non-chord key replays the leader, then goes to the tab"
+        );
+        // `Esc` cancels a pending leader without the tab seeing it.
+        seen.lock().unwrap().clear();
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.leader.is_pending());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A tab with a field being typed into gets Space and the chord keys
+    /// as text.
+    #[test]
+    fn a_typing_tab_gets_space_and_the_chord_keys() {
+        let (mut app, seen) = app_with_probe(true, false);
+        chord(&mut app, 'f');
+        chord(&mut app, 'P');
+        assert!(app.search.is_none() && app.profile_picker.is_none());
+        assert!(!app.leader.is_pending());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["Char(' ')", "Char('f')", "Char(' ')", "Char('P')"]
+        );
+    }
+
+    /// The which-key sheet lists the global chords in any tab that takes
+    /// the shell's leader, capturing or not.
+    #[test]
+    fn the_sheet_shows_the_global_chords_everywhere() {
+        for (captures, allows) in [(false, false), (true, true)] {
+            let (mut app, _) = app_with_probe(captures, allows);
+            press(&mut app, KeyCode::Char(' '), NONE);
+            let sheet = app.which_key_pending().expect("the leader is pending");
+            let keys: Vec<&str> = sheet.entries.iter().map(|e| e.key.as_str()).collect();
+            for (k, _) in GLOBAL_LEADER_TREE {
+                assert!(keys.contains(k), "{k} missing: {keys:?}");
+            }
+            press(&mut app, KeyCode::Esc, NONE);
+            assert!(app.which_key_pending().is_none());
+        }
+    }
+
+    /// Plan test 2 for the HTTP tab: with the tree focused (no field) the
+    /// chords work; with the URL being edited they are text.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn the_http_tab_answers_the_chords_and_types_them_in_a_field() {
+        let dir = crate::search::test_dir("uniform-leader-http");
+        let mut app = test_app(test_services(), dir.clone());
+        app.activate_named("HTTP");
+        let http = app.active;
+        assert_eq!(app.tabs[http].name(), "HTTP");
+        assert!(!app.tabs[http].captures_input(), "the tree is focused");
+        every_chord_works(&mut app);
+        // `]` the request pane, `k` the URL bar, `l` the URL, `e` edit it.
+        for c in [']', 'k', 'l', 'e'] {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        assert!(app.tabs[http].captures_input(), "editing the URL");
+        for c in [' ', 'f', ' ', 'P', ' ', '2', ' ', 'c'] {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        assert!(app.search.is_none() && app.profile_picker.is_none());
+        assert_eq!(app.active, http);
+        assert!(!app.leader.is_pending());
+        let ctx = app.tabs[http].chat_context().map(|c| c.summary).unwrap_or_default();
+        assert!(ctx.contains(" f P 2 c"), "typed into the URL: {ctx}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The `?` modal lists every key that moved off a bare Space, and the
+    /// uniform chords: the global section, each tab's help sections and
+    /// its Here tables.
+    #[test]
+    fn the_help_modal_lists_every_moved_key() {
+        let dir = crate::search::test_dir("uniform-leader-help");
+        let app = test_app(test_services(), dir.clone());
+        let mut all: Vec<(String, String)> = Vec::new();
+        let mut add = |s: &HelpSection| {
+            for (k, d) in &s.bindings {
+                all.push((k.to_string(), d.to_string()));
+            }
+        };
+        for s in global_help_sections() {
+            add(&s);
+        }
+        for t in &app.tabs {
+            for s in t.help_sections() {
+                add(&s);
+            }
+            add(&t.help_here());
+        }
+        let has = |k: &str| all.iter().any(|(key, _)| key == k);
+        let mut want = vec![
+            "<leader> p / P",
+            "i / <leader> i",
+            "Space",
+            "m",
+            "M",
+            "<leader> n / N",
+            "t / Left / Right",
+        ];
+        if cfg!(feature = "tab-http") {
+            want.extend([
+                "m / Enter (method)",
+                "(KV) m",
+                "(Settings) t / Enter",
+                "(Auth API key) Enter",
+                "(Auth OAuth) Enter",
+                "(Headers token preset row) t / Enter",
+            ]);
+        }
+        for k in want {
+            assert!(has(k), "`{k}` is in no help section");
+        }
+        assert!(
+            !all.iter().any(|(k, _)| k.split(" / ").any(|p| p == "Space") && k != "Space"),
+            "a binding still names Space"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Git: bare `p` pulls, `<leader> p` is the profile picker (it used to
+    /// replay the leader and pull).
+    #[test]
+    fn git_leader_p_is_the_picker_not_a_pull() {
+        let dir = crate::search::test_dir("uniform-leader-git");
+        let mut app = test_app(test_services(), dir.clone());
+        app.activate(app.roles[&TabRole::Git]);
+        assert!(!app.tabs[app.active].captures_input());
+        chord(&mut app, 'p');
+        assert!(app.profile_picker.is_some());
+        assert!(!app.tabs[app.active].captures_input(), "no pull form opened");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every tab that the shell builds answers the chords when it isn't
+    /// typing (Notes, Settings, Cloud, the Files tab), and a bare Space
+    /// only arms the leader there.
+    #[test]
+    fn every_tab_answers_the_chords_at_rest() {
+        let dir = crate::search::test_dir("uniform-leader-all");
+        let mut app = test_app(test_services(), dir.clone());
+        for i in 0..app.tabs.len() {
+            if app.tabs[i].role() == TabRole::Editor {
+                continue; // the editor's own leader: `daily_tests`
+            }
+            app.activate(i);
+            if app.tabs[i].captures_input() && !app.tabs[i].allows_leader() {
+                continue;
+            }
+            press(&mut app, KeyCode::Char(' '), NONE);
+            assert!(app.leader.is_pending(), "{}: Space arms the leader", app.tabs[i].name());
+            press(&mut app, KeyCode::Char('f'), NONE);
+            assert!(app.search.is_some(), "{}: <leader> f", app.tabs[i].name());
+            app.search = None;
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

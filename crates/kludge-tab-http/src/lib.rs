@@ -133,6 +133,12 @@ const G_CHORDS: &[(&str, &str)] = &[
     ("g g", "top (the pane's g)"),
     ("g r", "the runner's results"),
 ];
+/// The Collections tree's `z` chord (vim's fold vocabulary).
+const Z_CHORDS: &[(&str, &str)] = &[
+    ("z R", "open every folder"),
+    ("z M", "close every folder"),
+    ("z a", "fold this row"),
+];
 const METHODS: &[&str] =
     &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
 
@@ -1444,7 +1450,9 @@ impl HttpTab {
     /// An HTTP tab over `kv`, running sends on `rt`, for the session `ctx`.
     pub fn new(kv: Arc<dyn KvStore>, rt: Handle, ctx: &SessionCtx) -> Self {
         let collections = load_collections(&*kv);
-        let expanded = vec![true; collections.len()];
+        // The tree starts collapsed (`[http] tree_start`, applied by the
+        // first `config_changed`, may open it or restore it).
+        let expanded = vec![false; collections.len()];
         let env_store = EnvStore::new(kv.clone());
 
         let mut t = Self {
@@ -1542,6 +1550,8 @@ impl HttpTab {
             preset_memo: std::collections::HashMap::new(),
             preset_gen: oauth::tokens_generation(),
         };
+        t.fold_all(false);
+        t.sidebar_cursor = 0;
         t.restore_strip();
         t
     }
@@ -2390,6 +2400,18 @@ impl HttpTab {
     }
 
     fn handle_key(&mut self, event: &Event) {
+        // `[http] tree_start = "remember"`: a key that changed the folds
+        // writes the collections it changed.
+        if self.tree.start == kludge_config::TreeStart::Remember {
+            let before = self.fold_snapshot();
+            self.handle_key_inner(event);
+            self.save_changed_folds(&before);
+        } else {
+            self.handle_key_inner(event);
+        }
+    }
+
+    fn handle_key_inner(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;
@@ -2445,6 +2467,23 @@ impl HttpTab {
         // then any other key) is the `g` the pane had (top), `Esc`
         // cancels. Not while a grid in the sidebar is mid-chord.
         let grid_busy = self.profiles_capture() || self.coll_vars_capture();
+        // `z` in the Collections tree: `zR` / `zM` open / close all, `za`
+        // folds the row; any other key cancels and is handled as usual.
+        if self.tree.z_pending {
+            self.tree.z_pending = false;
+            if self.tree_z_key(key.code) {
+                return;
+            }
+        } else if key.code == KeyCode::Char('z')
+            && key.modifiers == KeyModifiers::NONE
+            && self.focused == Pane::Sidebar
+            && self.side_view == SideView::Collections
+            && !self.coll_vars_focused()
+            && !self.g_pending
+        {
+            self.tree.z_pending = true;
+            return;
+        }
         if self.g_pending {
             self.g_pending = false;
             match key.code {
@@ -2615,7 +2654,13 @@ impl HttpTab {
             KeyCode::Char('h') | KeyCode::Left => self.url_field = UrlField::Method,
             KeyCode::Char('l') | KeyCode::Right => self.url_field = UrlField::Url,
             KeyCode::Char('j') | KeyCode::Down => self.focused = Pane::Request,
-            KeyCode::Char(' ') | KeyCode::Char('m') => {
+            // `m` / `Enter` on the method: next method (`Space` is the
+            // leader in every tab).
+            KeyCode::Char('m') => {
+                self.method_idx = (self.method_idx + 1) % METHODS.len();
+                self.dirty = true;
+            }
+            KeyCode::Enter if matches!(self.url_field, UrlField::Method) => {
                 self.method_idx = (self.method_idx + 1) % METHODS.len();
                 self.dirty = true;
             }
@@ -2769,7 +2814,9 @@ impl HttpTab {
                     self.set_kv_cursor(which, len - 1);
                 }
             }
-            KeyCode::Char(' ') => {
+            // `m`: the row's `[x]` (was `Space`; `t` is the body kind in a
+            // Form body, so the checkbox is `m` in every table).
+            KeyCode::Char('m') => {
                 if len > 0 {
                     self.toggle_kv_enabled(which, cur);
                 }
@@ -2907,11 +2954,12 @@ impl HttpTab {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.settings_cursor = self.settings_cursor.saturating_sub(1);
             }
-            KeyCode::Char(' ') => {
-                if self.settings_cursor == 1 {
-                    self.follow_redirects = !self.follow_redirects;
-                    self.dirty = true;
-                }
+            // `t` / `Enter` / `e` on Follow redirects: toggle it.
+            KeyCode::Char('t') | KeyCode::Char('e') | KeyCode::Enter
+                if self.settings_cursor == 1 =>
+            {
+                self.follow_redirects = !self.follow_redirects;
+                self.dirty = true;
             }
             KeyCode::Char('e') | KeyCode::Enter => {
                 let target = match self.settings_cursor {
@@ -3005,11 +3053,13 @@ impl HttpTab {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.auth_cursor = self.auth_cursor.saturating_sub(1);
             }
-            KeyCode::Char(' ') => {
-                if self.auth.kind == AuthKind::ApiKey && self.auth_cursor == 2 {
-                    self.auth.api_key_in = self.auth.api_key_in.toggled();
-                    self.dirty = true;
-                }
+            // `Enter` / `e` on the placement row: Header / Query (`t` is
+            // the auth kind here).
+            KeyCode::Char('e') | KeyCode::Enter
+                if self.auth.kind == AuthKind::ApiKey && self.auth_cursor == 2 =>
+            {
+                self.auth.api_key_in = self.auth.api_key_in.toggled();
+                self.dirty = true;
             }
             KeyCode::Char('e') | KeyCode::Enter => {
                 let target = match (self.auth.kind, self.auth_cursor) {
@@ -3049,19 +3099,27 @@ impl HttpTab {
                 }
             }
             KeyCode::Char('G') => self.auth_cursor = n - 1,
-            KeyCode::Char(' ') => match fields[cur] {
-                OAuthField::Grant => {
-                    self.auth.oauth.grant = self.auth.oauth.grant.next();
-                    self.auth_cursor = 0;
-                    self.dirty = true;
+            // `Enter` / `e` on a choice row: cycle the grant, the preset,
+            // flip PKCE (`t` is the auth kind here).
+            KeyCode::Char('e') | KeyCode::Enter
+                if matches!(
+                    fields[cur],
+                    OAuthField::Grant | OAuthField::Pkce | OAuthField::Preset
+                ) =>
+            {
+                match fields[cur] {
+                    OAuthField::Grant => {
+                        self.auth.oauth.grant = self.auth.oauth.grant.next();
+                        self.auth_cursor = 0;
+                        self.dirty = true;
+                    }
+                    OAuthField::Pkce => {
+                        self.auth.oauth.pkce = !self.auth.oauth.pkce;
+                        self.dirty = true;
+                    }
+                    _ => self.cycle_preset(),
                 }
-                OAuthField::Pkce => {
-                    self.auth.oauth.pkce = !self.auth.oauth.pkce;
-                    self.dirty = true;
-                }
-                OAuthField::Preset => self.cycle_preset(),
-                _ => {}
-            },
+            }
             // A preset's token, else the form's.
             KeyCode::Char('f') if !self.auth.preset.is_empty() => self.fetch_preset_token(),
             KeyCode::Char('f') => self.fetch_oauth_token(),
@@ -3747,7 +3805,7 @@ impl HttpTab {
                     self.multipart_cursor = len - 1;
                 }
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char('m') => {
                 if let Some(r) = self.body_multipart.get_mut(self.multipart_cursor) {
                     r.enabled = !r.enabled;
                     self.dirty = true;
@@ -4983,6 +5041,27 @@ impl Tab for HttpTab {
         self.pending.take()
     }
 
+    /// The runner's results, a full-size response and its diff capture
+    /// keys without anything being typed: the global leader chords still
+    /// apply there. Not while a field, a form, a buffer, a search / filter
+    /// line or a chord prefix has the keys.
+    fn allows_leader(&self) -> bool {
+        let typing = self.edit_target.is_some()
+            || self.body_edit.is_some()
+            || self.prompt.is_some()
+            || self.history_open
+            || self.tree.captures()
+            || self.coll_vars_capture()
+            || self.prof_raw.is_some()
+            || self.profiles_capture()
+            || self.ws_session.as_ref().is_some_and(|s| s.editing)
+            || self.resp_view.input.is_some()
+            || self.resp_view.filter_input.is_some()
+            || self.resp_form.is_some();
+        let chord = self.g_pending || self.tree.z_pending || self.yank_pending || self.dd_pending;
+        !typing && !chord
+    }
+
     /// `Tab` / `S-Tab` switch the sub-tabs of the request / response pane.
     fn claims_tab_key(&self) -> bool {
         matches!(self.focused, Pane::Request | Pane::Response) && self.ws_session.is_none()
@@ -5005,6 +5084,15 @@ impl Tab for HttpTab {
 
     /// `g` pending: its second keys for the shell's which-key sheet.
     fn which_key(&self) -> Option<kludge_tab_api::WhichKeySheet> {
+        if self.tree.z_pending {
+            return Some(kludge_tab_api::WhichKeySheet {
+                level: "http/z".into(),
+                title: "z  tree folds".into(),
+                footer: "Esc  cancel".into(),
+                entries: kludge_tab_api::which_key_rows(Z_CHORDS, &[], &["z"]),
+                pin: false,
+            });
+        }
         if !self.g_pending {
             return None;
         }
@@ -5060,8 +5148,11 @@ impl Tab for HttpTab {
     }
 
     /// `[http] watch_linked` may have changed.
+    /// `[http] tree_start` applies once, at the first call (app.rs calls it
+    /// right after construction).
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
         self.tree.watch_linked = config.http.watch_linked;
+        self.apply_tree_start(config.http.tree_start);
     }
 
 
@@ -5342,8 +5433,8 @@ impl Tab for HttpTab {
             Pane::Url => {
                 v.push(("h/l", "method/url"));
                 v.push(("j", "request pane"));
-                v.push(("Space", "method"));
-                v.push(("e/Enter", "edit"));
+                v.push(("m/M", "method"));
+                v.push(("e/Enter", "edit (method: next)"));
             }
             Pane::Request => {
                 v.push(("h/l Tab/H/L", "section"));
@@ -5351,7 +5442,7 @@ impl Tab for HttpTab {
                 match REQUEST_TABS[self.request_tab] {
                     "Headers" | "Params" => {
                         if REQUEST_TABS[self.request_tab] == "Headers" && self.preset_row_focus {
-                            v.push(("Space", "token preset: off / next"));
+                            v.push(("t/Enter", "token preset: off / next"));
                             v.push(("f", "fetch the preset token"));
                             v.push(("o", "clear tokens"));
                             v.push(("j", "the headers"));
@@ -5360,7 +5451,7 @@ impl Tab for HttpTab {
                         v.push(("Left/Right", "key/value column"));
                         v.push(("a", "add"));
                         v.push(("dd", "del"));
-                        v.push(("Space", "toggle"));
+                        v.push(("m", "toggle"));
                         v.push(("e/Enter", "edit"));
                     }
                     "Body" => {
@@ -5378,14 +5469,14 @@ impl Tab for HttpTab {
                                 v.push(("j/k", "row"));
                                 v.push(("a", "add"));
                                 v.push(("dd", "del"));
-                                v.push(("Space", "toggle"));
+                                v.push(("m", "toggle"));
                                 v.push(("e/Enter", "edit"));
                             }
                             BodyKind::Multipart => {
                                 v.push(("j/k", "row"));
                                 v.push(("a", "add"));
                                 v.push(("dd", "del"));
-                                v.push(("Space", "toggle"));
+                                v.push(("m", "toggle"));
                                 v.push(("f", "file/text"));
                                 v.push(("c", "type"));
                                 v.push(("e/Enter", "edit"));
@@ -5402,10 +5493,10 @@ impl Tab for HttpTab {
                             v.push(("j/k", "field"));
                             v.push(("e/Enter", "edit"));
                             if matches!(self.auth.kind, AuthKind::ApiKey) {
-                                v.push(("Space", "header/query"));
+                                v.push(("Enter", "header/query"));
                             }
                             if matches!(self.auth.kind, AuthKind::OAuth2) {
-                                v.push(("Space", "grant/preset/pkce"));
+                                v.push(("Enter", "grant/preset/pkce"));
                                 v.push(("f", "fetch"));
                                 v.push(("g", "auth url"));
                                 v.push(("o", "clear"));
@@ -5707,7 +5798,7 @@ impl Tab for HttpTab {
                 bindings: vec![
                     ("h / l, Left / Right", "Focus method / URL"),
                     ("j", "Down to the request pane (k at its top comes back)"),
-                    ("Space / m", "Cycle method forward"),
+                    ("m / Enter (method)", "Cycle method forward"),
                     ("M", "Cycle method back"),
                     ("e / Enter", "Edit URL"),
                 ],
@@ -5727,7 +5818,7 @@ impl Tab for HttpTab {
                     ("(KV) j/k", "Move row"),
                     ("(KV) a", "Add row"),
                     ("(KV) dd", "Delete row"),
-                    ("(KV) Space", "Toggle enabled"),
+                    ("(KV) m", "Toggle enabled"),
                     ("(KV) e / Enter", "Edit the cell under the column cursor"),
                     ("(KV-edit) Tab", "Swap key <-> value"),
                     ("(KV-edit) Esc / Enter", "Commit & stop"),
@@ -5746,15 +5837,17 @@ impl Tab for HttpTab {
                         "Re-indent JSON at 2 spaces (key order kept)",
                     ),
                     ("(body editor) q / Esc / :q!", "Close when clean / discard"),
-                    ("(Body Form) a / dd / Space / e / Enter", "KV editor"),
-                    ("(Body Multipart) a / dd / Space / e / Enter", "Part editor"),
+                    ("(Body Form) a / dd / m / e / Enter", "KV editor (m: enabled)"),
+                    ("(Body Multipart) a / dd / m / e / Enter", "Part editor (m: enabled)"),
                     ("(Body Multipart) f", "Toggle file / text"),
                     ("(Body Multipart) c", "Edit Content-Type"),
                     ("(Auth) t / T", "Cycle kind: None / Bearer / Basic / API key / OAuth 2.0"),
                     ("(Auth) j / k", "Move between fields"),
                     ("(Auth) e / Enter", "Edit focused field"),
-                    ("(Auth API key) Space", "Toggle Header / Query placement"),
-                    ("(Auth OAuth) Space", "Cycle grant / toggle PKCE on cursor row"),
+                    ("(Auth API key) Enter", "Toggle Header / Query placement (on its row)"),
+                    ("(Auth OAuth) Enter", "Cycle grant / preset, toggle PKCE (on its row)"),
+                    ("(Headers token preset row) t / Enter", "Token preset: off / next"),
+                    ("(Settings) t / Enter", "Toggle Follow redirects (on its row)"),
                     ("(Auth OAuth) f", "Fetch token (any grant)"),
                     ("(Auth OAuth) g", "Generate auth URL -> clipboard (AuthCode)"),
                     ("(Auth OAuth) o", "Clear stored access / refresh tokens"),
@@ -6619,7 +6712,7 @@ impl HttpTab {
                     .bold(),
             ),
             Span::styled(
-                "    (Space to toggle)",
+                "    (t to toggle)",
                 Style::default().fg(Color::DarkGray).italic(),
             ),
         ]));
@@ -6998,7 +7091,7 @@ impl HttpTab {
                         Style::default().fg(Color::LightYellow).bold(),
                     ),
                     Span::styled(
-                        "    (Space to toggle Header / Query)",
+                        "    (Enter to toggle Header / Query)",
                         Style::default().fg(Color::DarkGray).italic(),
                     ),
                 ]),
@@ -7011,7 +7104,7 @@ impl HttpTab {
                 0,
                 Line::styled(
                     format!(
-                        "token preset {} replaces this auth (Headers: Space on Authorization cycles it)",
+                        "token preset {} replaces this auth (Headers: t on Authorization cycles it)",
                         self.auth.preset
                     ),
                     Style::default().fg(Color::LightYellow).italic(),
@@ -7044,7 +7137,7 @@ impl HttpTab {
                         Style::default().fg(Color::LightYellow).bold(),
                     ));
                     spans.push(Span::styled(
-                        "  (Space to cycle)",
+                        "  (Enter to cycle)",
                         Style::default().fg(Color::DarkGray).italic(),
                     ));
                 }
@@ -7067,7 +7160,7 @@ impl HttpTab {
                             .bold(),
                     ));
                     spans.push(Span::styled(
-                        "  (Space to toggle)",
+                        "  (Enter to toggle)",
                         Style::default().fg(Color::DarkGray).italic(),
                     ));
                 }
@@ -8846,6 +8939,11 @@ const HTTP_TREE_HERE: &[kludge_tab_api::HereKey] = &[
         "h",
         "fold / parent",
         "Fold the open collection / folder, else go to the parent row",
+    ),
+    (
+        "zR / zM / za",
+        "open all / close all / fold",
+        "Open / close every collection and folder; fold the row ([http] tree_start: how it starts)",
     ),
     (
         "n / N",
@@ -10708,5 +10806,87 @@ mod nav_tests {
             "Right is l: never the request pane"
         );
         assert_eq!(t.tree_rows().len(), 3);
+    }
+
+    /// The keys that moved off a bare Space (the leader in every tab now):
+    /// `m` / `Enter` the method, `m` a key / value row's `[x]` (Headers,
+    /// Params, a Form body, a Multipart part), `t` / `Enter` Follow
+    /// redirects, `Enter` the API key placement and the OAuth grant /
+    /// PKCE. A Space reaching the tab does none of them.
+    #[test]
+    fn space_moved_to_t_m_and_enter() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        t.open_request_tab(0, 0);
+        t.focused = Pane::Url;
+        t.url_field = UrlField::Method;
+        let m0 = t.method_idx;
+        keys(&mut t, " ");
+        assert_eq!(t.method_idx, m0, "Space: no method change");
+        keys(&mut t, "m");
+        assert_eq!(t.method_idx, (m0 + 1) % METHODS.len());
+        keys(&mut t, "\n");
+        assert_eq!(t.method_idx, (m0 + 2) % METHODS.len(), "Enter on the method");
+        assert!(t.edit_target.is_none(), "Enter on the method edits nothing");
+
+        // Headers: `m` toggles the row's [x].
+        t.focused = Pane::Request;
+        t.request_tab = REQUEST_TABS.iter().position(|x| *x == "Headers").unwrap();
+        t.headers = vec![crate::import::kv("X-A", "1", true)];
+        t.headers_cursor = 0;
+        keys(&mut t, " ");
+        assert!(t.headers[0].enabled, "Space toggles nothing");
+        keys(&mut t, "m");
+        assert!(!t.headers[0].enabled);
+        // A Form body: `m` is the row, `t` stays the body kind.
+        t.request_tab = REQUEST_TABS.iter().position(|x| *x == "Body").unwrap();
+        t.body_kind = BodyKind::Form;
+        t.body_form = vec![crate::import::kv("a", "1", true)];
+        t.form_cursor = 0;
+        keys(&mut t, "m");
+        assert!(!t.body_form[0].enabled);
+        keys(&mut t, "t");
+        assert_eq!(t.body_kind, BodyKind::Form.next());
+        // Multipart: `m`.
+        t.body_kind = BodyKind::Multipart;
+        t.body_multipart = vec![MultipartRow::new()];
+        t.multipart_cursor = 0;
+        let on = t.body_multipart[0].enabled;
+        keys(&mut t, " ");
+        assert_eq!(t.body_multipart[0].enabled, on);
+        keys(&mut t, "m");
+        assert_eq!(t.body_multipart[0].enabled, !on);
+
+        // Settings: `t` / `Enter` on Follow redirects.
+        t.request_tab = REQUEST_TABS.iter().position(|x| *x == "Settings").unwrap();
+        t.settings_cursor = 1;
+        let follow = t.follow_redirects;
+        keys(&mut t, " ");
+        assert_eq!(t.follow_redirects, follow);
+        keys(&mut t, "t");
+        assert_eq!(t.follow_redirects, !follow);
+        keys(&mut t, "\n");
+        assert_eq!(t.follow_redirects, follow);
+
+        // Auth: `Enter` on the API key placement (`t` is the auth kind).
+        t.request_tab = REQUEST_TABS.iter().position(|x| *x == "Auth").unwrap();
+        t.auth.kind = AuthKind::ApiKey;
+        t.auth_cursor = 2;
+        let placement = t.auth.api_key_in;
+        keys(&mut t, " ");
+        assert_eq!(t.auth.api_key_in, placement);
+        keys(&mut t, "\n");
+        assert_eq!(t.auth.api_key_in, placement.toggled());
+        assert!(t.edit_target.is_none());
+        // OAuth: `Enter` on PKCE flips it.
+        t.auth.kind = AuthKind::OAuth2;
+        t.auth.oauth.grant = OAuthGrant::AuthorizationCode;
+        let fields = oauth_visible_fields(t.auth.oauth.grant);
+        t.auth_cursor = fields.iter().position(|f| *f == OAuthField::Pkce).unwrap();
+        let pkce = t.auth.oauth.pkce;
+        keys(&mut t, " ");
+        assert_eq!(t.auth.oauth.pkce, pkce);
+        keys(&mut t, "\n");
+        assert_eq!(t.auth.oauth.pkce, !pkce);
     }
 }

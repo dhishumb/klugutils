@@ -303,7 +303,14 @@ write it just queued.
 | `q` / `Esc` | Close (`Esc` first clears a `V` selection) |
 
 No Ctrl / Alt (the handler ignores both); `z`, `]`, `[` report their
-pending level through `Tab::which_key`.
+pending level through `Tab::which_key`. The review captures every key
+but types none, so it answers `Tab::allows_leader` (no `/` search, no
+pending chord, no popup over it): the shell's global `<leader>` chords
+work there (`review_tab_tests::the_review_lets_the_global_leader_through`).
+`<leader> p` is the profile picker in the Git tab as everywhere; bare
+`p` still pulls (it used to be `<leader> p` that pulled: the replayed
+leader, then `p`). Form toggles / choices flip with `t` / `Left` /
+`Right` (`FORM_KEYS`).
 
 The viewer rule's tests (plan test 7): `review::tests::the_review_diff_is_a_vim_viewer`
 (`/` and `?` search, `V j y` two rows, `i` inert, `w` / `v e y` a word,

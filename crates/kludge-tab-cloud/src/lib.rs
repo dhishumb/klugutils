@@ -2096,6 +2096,19 @@ impl Tab for CloudTab {
                 .is_some_and(|d| d.typing() || (d.view.full && base.focus == Focus::Detail))
     }
 
+    /// The full-size detail captures keys for its viewer but types none:
+    /// the global leader chords apply there. Not while a modal, a prompt
+    /// or the detail's own search / filter line has the keys.
+    fn allows_leader(&self) -> bool {
+        if !matches!(self.mode, Mode::Normal) {
+            return false;
+        }
+        let base = self.view_ref(self.view).base();
+        base.left.prompt.is_none()
+            && base.mid.prompt.is_none()
+            && base.detail.as_ref().is_some_and(|d| !d.typing())
+    }
+
     fn claims_digit_key(&self, c: char) -> bool {
         // The detail takes every digit as a count (a vim viewer).
         !self.captures_input() && (matches!(c, '1'..='3') || self.detail_focused())
@@ -2509,7 +2522,7 @@ const CLOUD_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
 const CLOUD_FORM_HERE: &[kludge_tab_api::HereKey] = &[
     ("type", "edit", "The field's text"),
     (
-        "Space / Left / Right",
+        "t / Left / Right",
         "flip",
         "A [x] toggle or a choice (section): flip it; y / n set a toggle",
     ),

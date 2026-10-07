@@ -464,7 +464,7 @@ struct WatchPrompt {
 
 /// Modal popup state for the exception-filter toggle UI. Opened
 /// via `<leader> D x`; lists every filter the adapter announced,
-/// with Space / Enter toggling and `Esc` / `q` closing.
+/// with `t` / Enter toggling and `Esc` / `q` closing.
 #[derive(Clone, Debug)]
 struct ExceptionPicker {
     cursor: usize,
@@ -2361,7 +2361,7 @@ impl Tab for EditorTab {
         }
 
         // Buffer cycling — Tab / S-Tab — VS Code style. Pane cycling is
-        // `<leader> Tab` / `<leader> S-Tab` (or `<leader> n` / `<leader> p`).
+        // `<leader> Tab` / `<leader> S-Tab` (or `<leader> n` / `<leader> N`).
         if matches!(key.code, KeyCode::Tab) && key.modifiers.is_empty() && self.is_normal_mode() {
             self.cycle_buffer(1);
             return;
@@ -2653,6 +2653,7 @@ impl Tab for EditorTab {
                     ("Tab / S-Tab", "Cycle leaves depth-first"),
                     ("Shift + Left/Right/Up/Down", "Resize nearest ancestor divider 5%"),
                     ("<leader> z", "Toggle maximize active pane"),
+                    ("<leader> n / N", "Next / previous pane (also <leader> Tab / S-Tab)"),
                 ],
             },
             HelpSection {
@@ -3155,10 +3156,11 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Focus the pane in that direction (:vsp / :sp split)",
     ),
     (
-        "<leader> P",
+        "<leader> p / P",
         "profile",
         "The profile picker: this session's app profile",
     ),
+    ("<leader> n / N", "next / prev pane", "Cycle the panes (also <leader> Tab / S-Tab)"),
     ("<leader> 1..9", "tab N", "Jump to kludge tab N"),
     (
         "F5 F9 F10 F11",
@@ -3266,7 +3268,7 @@ const EDITOR_EMPTY_HERE: &[kludge_tab_api::HereKey] = &[
         "find file",
         "The workspace search modal, Files mode",
     ),
-    ("<leader> P", "profile", "The profile picker"),
+    ("<leader> p / P", "profile", "The profile picker"),
     (":", "command line", "Any ex command"),
 ];
 
@@ -3310,12 +3312,13 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("c", "cycle chat pane"),
     ("s", "cycle inline terminal"),
     ("i", "focus chat input"),
+    ("p", "profile picker"),
     ("e", "toggle explorer sidebar"),
     ("z", "maximize active pane"),
     ("d", "go to definition"),
     ("a", "code actions"),
     ("n", "next pane"),
-    ("p", "previous pane"),
+    ("N", "previous pane"),
     ("P", "profile picker"),
     ("o", "toggle debug panel"),
     ("Tab", "next pane"),
@@ -3353,11 +3356,17 @@ const LEADER_TREE: &[(&str, &str)] = &[
 /// focus — a strict subset (`handle_leader_key_explorer`), so the sheet
 /// doesn't promise pane navigation that won't fire from there.
 const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
+    ("?", "keybinding help"),
+    ("f", "search files"),
+    ("/", "search text"),
     ("c", "cycle chat pane"),
     ("s", "cycle inline terminal"),
+    ("i", "focus chat input"),
+    ("p", "profile picker"),
+    ("P", "profile picker"),
+    ("1-9", "jump to kludge tab"),
     ("l", "leave explorer -> panes"),
     ("e", "toggle explorer sidebar"),
-    ("P", "profile picker"),
 ];
 
 /// Group names for the two-stage chords, keyed by the prefix path.
@@ -3371,51 +3380,14 @@ const LEADER_GROUPS: &[(&str, &str)] = &[
 impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
         let area = Rect::new(0, 0, 200, 60); // best-effort; resize-aware nav uses last frame's area
+        // The global chords (`f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`) mean
+        // what they mean in every tab: the shell runs them itself for tabs
+        // that don't own the leader, so we post the same action back.
+        if let Some(chord) = kludge_tab_api::GlobalChord::of_code(code) {
+            self.pending_action = Some(chord.action());
+            return true;
+        }
         match code {
-            // `<leader> c` / `<leader> s` — cycle the shell's chat pane
-            // and inline terminal. The app shell handles this chord
-            // itself for tabs that don't capture input; we're the tab
-            // that does, so we post the action back instead. Same keys
-            // either way.
-            KeyCode::Char('c') => {
-                self.pending_action = Some(TabAction::CycleChat);
-                true
-            }
-            KeyCode::Char('s') => {
-                self.pending_action = Some(TabAction::CycleTerminal);
-                true
-            }
-            // `<leader> ?` — the keybinding modal. Same reason as the
-            // chords above: a buffer swallows a bare `?` as text, so
-            // the reference is unreachable without a chord of our own.
-            KeyCode::Char('?') => {
-                self.pending_action = Some(TabAction::OpenHelp);
-                true
-            }
-            // `<leader> f` / `<leader> /` — the shell's workspace search
-            // modal (Files / Text). Same chords as the shell's own.
-            KeyCode::Char('f') => {
-                self.pending_action = Some(TabAction::OpenSearch {
-                    mode: SearchMode::Files,
-                    query: None,
-                    root: None,
-                });
-                true
-            }
-            KeyCode::Char('/') => {
-                self.pending_action = Some(TabAction::OpenSearch {
-                    mode: SearchMode::Text,
-                    query: None,
-                    root: None,
-                });
-                true
-            }
-            // `<leader> P` — the shell's profile picker (`p` is the
-            // previous pane here, so the picker is the capital).
-            KeyCode::Char('P') => {
-                self.pending_action = Some(TabAction::OpenProfilePicker);
-                true
-            }
             // `<leader> o` — toggle the debug-output panel that
             // tails ~/.kludge/dap.log entries plus the program's
             // own stdout/stderr (via DAP Output events).
@@ -3497,25 +3469,9 @@ impl EditorTab {
                 self.cycle_pane(1);
                 true
             }
-            KeyCode::BackTab | KeyCode::Char('p') => {
+            // `N` (was `p`, which is the profile picker in every tab now).
+            KeyCode::BackTab | KeyCode::Char('N') => {
                 self.cycle_pane(-1);
-                true
-            }
-            // <leader> 1..9 — jump to top-level kludge tab. The editor
-            // captures all input when a buffer is open, so the global
-            // `1..9` digit-jump can't fire on its own; this preserves
-            // per-tab state and lets the user move freely.
-            KeyCode::Char(c @ '1'..='9') => {
-                let idx = (c as usize) - ('1' as usize);
-                self.pending_action = Some(TabAction::SwitchTab(idx));
-                true
-            }
-            // <leader> i — focus the chat input. Same reason as the
-            // tab jumps: the editor captures `i` (insert mode) so the
-            // global `i = focus chat` shortcut can't fire. Pressing
-            // `i` again from chat returns to the editor via Esc.
-            KeyCode::Char('i') => {
-                self.pending_action = Some(TabAction::FocusChat);
                 true
             }
             // LSP go-to-definition (<leader> d). vim convention is `gd`,
@@ -3568,17 +3524,13 @@ impl EditorTab {
     }
 
     fn handle_leader_key_explorer(&mut self, code: KeyCode) -> bool {
+        // The global chords, as from a buffer pane, so the keys don't
+        // change meaning depending on where focus sits.
+        if let Some(chord) = kludge_tab_api::GlobalChord::of_code(code) {
+            self.pending_action = Some(chord.action());
+            return true;
+        }
         match code {
-            // Same shell-pane chords as the buffer panes, so the keys
-            // don't change meaning depending on where focus sits.
-            KeyCode::Char('c') => {
-                self.pending_action = Some(TabAction::CycleChat);
-                true
-            }
-            KeyCode::Char('s') => {
-                self.pending_action = Some(TabAction::CycleTerminal);
-                true
-            }
             KeyCode::Char('l') => {
                 // Return focus to the panes (first leaf).
                 self.explorer_focused = false;
@@ -3591,10 +3543,6 @@ impl EditorTab {
             }
             KeyCode::Char('e') => {
                 self.toggle_explorer();
-                true
-            }
-            KeyCode::Char('P') => {
-                self.pending_action = Some(TabAction::OpenProfilePicker);
                 true
             }
             _ => false,
@@ -5023,7 +4971,7 @@ impl EditorTab {
             }
             KeyCode::Char('g') | KeyCode::Home => picker.cursor = 0,
             KeyCode::Char('G') | KeyCode::End => picker.cursor = n - 1,
-            KeyCode::Char(' ') | KeyCode::Enter => {
+            KeyCode::Char('t') | KeyCode::Enter => {
                 // Toggle the filter under the cursor and push the
                 // new active set to the adapter.
                 let cursor = picker.cursor;
@@ -5063,7 +5011,7 @@ impl EditorTab {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(
-                " exception breakpoints | {}/{}  | Space/Enter toggle | Esc/q close ",
+                " exception breakpoints | {}/{}  | t/Enter toggle | Esc/q close ",
                 self.dap_active_exception_filters.len(),
                 self.dap_exception_filters.len()
             ))
@@ -6907,7 +6855,7 @@ mod which_key_tests {
     #[test]
     fn the_explorer_sidebar_shows_only_the_chords_it_handles() {
         let sheet = leader_sheet(' ', true, &[]);
-        assert_eq!(keys(&sheet), vec!["c", "e", "l", "P", "s"]);
+        assert_eq!(keys(&sheet), vec!["/", "1-9", "?", "c", "e", "f", "i", "l", "p", "P", "s"]);
     }
 
     #[test]
@@ -6935,12 +6883,28 @@ mod which_key_tests {
             .map(|(c, _)| c.split_whitespace().next().unwrap())
             .collect();
         for want in [
-            "c", "s", "i", "e", "z", "d", "a", "n", "p", "P", "o", "f", "/", "Tab", "1-9",
+            "c", "s", "i", "e", "z", "d", "a", "n", "N", "p", "P", "o", "f", "/", "Tab", "1-9",
             "h/j/k/l",
         ] {
             assert!(top.contains(&want), "`{want}` missing from LEADER_TREE");
         }
         assert!(LEADER_TREE.iter().all(|(_, d)| d.chars().count() <= 28));
+    }
+
+    /// The global chords (`kludge_tab_api::GLOBAL_LEADER_TREE`) are on
+    /// both of the editor's sheets, and `p` is the picker there too: the
+    /// previous pane moved to `N`.
+    #[test]
+    fn the_global_chords_are_on_both_editor_trees() {
+        for tree in [LEADER_TREE, EXPLORER_LEADER_TREE] {
+            let keys: Vec<&str> = tree.iter().map(|(c, _)| *c).collect();
+            for (chord, _) in kludge_tab_api::GLOBAL_LEADER_TREE {
+                assert!(keys.contains(chord), "`{chord}` missing from {keys:?}");
+            }
+        }
+        let desc = |k: &str| LEADER_TREE.iter().find(|(c, _)| *c == k).map(|(_, d)| *d);
+        assert_eq!(desc("p"), Some("profile picker"));
+        assert_eq!(desc("N"), Some("previous pane"));
     }
 }
 

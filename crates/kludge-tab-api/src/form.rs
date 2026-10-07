@@ -16,9 +16,10 @@
 //! focused field (its first line). The host owns what submitting means.
 //!
 //! Two more kinds: a **toggle** ([`Form::toggle`], drawn `[x]` / `[ ]`,
-//! flipped by `Space` / `Left` / `Right`, `y` on, `n` off) and a
+//! flipped by `t` / `Left` / `Right`, `y` on, `n` off) and a
 //! **choice** ([`Form::choice`], drawn `[aws] manual`, cycled by
-//! `Space` / `Left` / `Right`); typing into either is ignored. Any field
+//! `t` / `Left` / `Right`); typing into either is ignored - no form
+//! binds `Space` (the leader). Any field
 //! can be **disabled** ([`Form::set_disabled`]): drawn as its note, its
 //! keys ignored, `Tab` skips it. [`Form::set_status`] puts a message
 //! (a validation error) in place of the hint line until the next key.
@@ -72,12 +73,12 @@ impl FormField {
         }
     }
 
-    /// `Space` / `Left` / `Right` / `y` / `n` on a toggle or a choice.
+    /// `t` / `Left` / `Right` / `y` / `n` on a toggle or a choice.
     fn flip(&mut self, code: KeyCode) {
         match &self.kind {
             FieldKind::Text => {}
             FieldKind::Toggle => match code {
-                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => self.on = !self.on,
+                KeyCode::Char('t') | KeyCode::Left | KeyCode::Right => self.on = !self.on,
                 KeyCode::Char('y') => self.on = true,
                 KeyCode::Char('n') => self.on = false,
                 _ => {}
@@ -86,7 +87,7 @@ impl FormField {
                 let n = opts.len();
                 let at = opts.iter().position(|o| *o == self.text).unwrap_or(0);
                 let next = match code {
-                    KeyCode::Char(' ') | KeyCode::Right => (at + 1) % n,
+                    KeyCode::Char('t') | KeyCode::Right => (at + 1) % n,
                     KeyCode::Left => (at + n - 1) % n,
                     _ => return,
                 };
@@ -486,7 +487,7 @@ impl Form {
                 .is_some_and(|f| f.kind != FieldKind::Text && f.disabled.is_none());
             let hint = if flips {
                 format!(
-                    "  Space flips   Enter {}   Tab next   Esc cancel",
+                    "  t flips   Enter {}   Tab next   Esc cancel",
                     self.submit
                 )
             } else {
@@ -663,7 +664,7 @@ mod tests {
         let f = Form::new("edit", "set").field("value", &long);
         assert!(draw(&f, 60, 6).contains("END"));
     }
-    /// A toggle flips on `Space` / `Left` / `Right`, `y` sets, `n`
+    /// A toggle flips on `t` / `Left` / `Right` (never `Space`, the leader), `y` sets, `n`
     /// clears, typing is ignored; the cursor sits on the box's cell;
     /// `is_on` reads it. A choice cycles.
     #[test]
@@ -677,7 +678,8 @@ mod tests {
         f.handle_key(&key(KeyCode::Tab));
         assert_eq!(f.focus, 2);
         for (code, want) in [
-            (KeyCode::Char(' '), true),
+            (KeyCode::Char('t'), true),
+            (KeyCode::Char('t'), false),
             (KeyCode::Char(' '), false),
             (KeyCode::Right, true),
             (KeyCode::Left, false),
@@ -696,10 +698,10 @@ mod tests {
         let text = draw(&f, 60, 8);
         assert!(text.contains("TLS     [ ]"), "{text}");
         assert!(
-            text.contains("Space flips   Enter save   Tab next   Esc cancel"),
+            text.contains("t flips   Enter save   Tab next   Esc cancel"),
             "{text}"
         );
-        f.handle_key(&key(KeyCode::Char(' ')));
+        f.handle_key(&key(KeyCode::Char('t')));
         let text = draw(&f, 60, 8);
         assert!(text.contains("TLS     [x]") && glyphs_ok(&text), "{text}");
         // 60x8: rect 52 wide at x 4, 6 tall at y 1; inner (5, 2); label
@@ -709,7 +711,7 @@ mod tests {
         assert_eq!(f.handle_key(&key(KeyCode::Enter)), FormOutcome::Submit);
         assert!(f.is_on(2), "submit reads it");
 
-        // The choice: `[manual]`, cycled by Space / Left / Right.
+        // The choice: `[manual]`, cycled by t / Left / Right.
         f.handle_key(&key(KeyCode::BackTab));
         assert_eq!(f.focus, 1);
         let text = draw(&f, 60, 8);
@@ -718,7 +720,7 @@ mod tests {
         assert_eq!(at(&f), Some((5 + 7 + 2 + 5 + 1, 3)));
         typed(&mut f, "zz");
         assert_eq!(f.value(1), "manual", "typing is ignored");
-        f.handle_key(&key(KeyCode::Char(' ')));
+        f.handle_key(&key(KeyCode::Char('t')));
         assert_eq!(f.value(1), "aws");
         f.handle_key(&key(KeyCode::Left));
         assert_eq!(f.value(1), "manual");
@@ -749,7 +751,7 @@ mod tests {
         f.handle_key(&key(KeyCode::BackTab));
         assert_eq!(f.focus, 0);
         f.focus = 2;
-        f.handle_key(&key(KeyCode::Char(' ')));
+        f.handle_key(&key(KeyCode::Char('t')));
         assert!(f.is_on(2), "a disabled toggle does not flip");
         f.focus = 1;
         typed(&mut f, "zz");

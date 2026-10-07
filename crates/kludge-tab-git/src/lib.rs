@@ -3973,7 +3973,7 @@ const REBASE_KEYS: &[(&str, &str)] = &[
 const FORM_KEYS: &[(&str, &str)] = &[
     ("Enter", "submit"),
     ("Tab / Down, S-Tab / Up", "next / previous field"),
-    ("Space / Left / Right", "flip a toggle, cycle a choice"),
+    ("t / Left / Right", "flip a toggle, cycle a choice"),
     ("Esc", "cancel"),
 ];
 
@@ -4228,6 +4228,27 @@ impl Tab for GitTab {
             || self.rebase.is_some()
             || self.body_modal.is_some()
             || (self.focus == Pane::Diff && self.diff.typing())
+    }
+
+    /// The review view captures every key but types none: the global
+    /// leader chords apply there (`<leader> p` is the picker, bare `p`
+    /// stays the tab's). Not while its `/` search, a chord prefix or any
+    /// popup over it has the keys.
+    fn allows_leader(&self) -> bool {
+        let Some(r) = self.review.as_ref() else {
+            return false;
+        };
+        r.search.is_none()
+            && r.pending().is_none()
+            && self.form.is_none()
+            && !self.dropdown_open
+            && self.pending_confirm.is_none()
+            && self.prs.is_none()
+            && self.stashes.is_none()
+            && self.blame.is_none()
+            && self.resolve.is_none()
+            && self.rebase.is_none()
+            && self.body_modal.is_none()
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -9414,6 +9435,30 @@ mod review_tab_tests {
             .map(|l| l.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The review view captures every key but types none: the shell's
+    /// global leader chords run there (`allows_leader`), not while its
+    /// `/` search or a popup has the keys.
+    #[test]
+    fn the_review_lets_the_global_leader_through() {
+        let Some(d) = repo("review-leader") else {
+            return;
+        };
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(!t.captures_input() && !t.allows_leader());
+        t.review = Some(review::ReviewUi::new(
+            review::ReviewTarget::Commit("HEAD".into()),
+            1,
+            None,
+        ));
+        assert!(t.captures_input() && t.allows_leader());
+        t.review.as_mut().unwrap().search = Some(String::new());
+        assert!(!t.allows_leader(), "typing a search");
+        t.review.as_mut().unwrap().search = None;
+        t.dropdown_open = true;
+        assert!(!t.allows_leader(), "a popup over it");
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

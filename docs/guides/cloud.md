@@ -32,7 +32,7 @@ it out).
 
 Everything comes from the active profile (Settings tab > Profiles, or
 the HTTP tab's Profiles view; `profile:<name>` in the tab bar says which
-one, `<leader> P` switches it). The tab reads the profile's **env**
+one, `<leader> p` switches it). The tab reads the profile's **env**
 part; a key the env part doesn't set (or leaves empty) is looked up in
 its **http** part. Every profile already has the cloud keys in its env
 part, empty - `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD` (a secret),
@@ -351,7 +351,7 @@ The form:
 ```
 
 `Tab` / `S-Tab` move between fields (a disabled one is skipped);
-`Space`, `Left` / `Right` flip the section and the TLS / IAM boxes (`y`
+`t`, `Left` / `Right` flip the section and the TLS / IAM boxes (`y`
 / `n` set them); `Enter` saves. In `[aws]` TLS can't be turned off;
 turning **IAM auth** on disables the password (`- IAM token -`) and
 makes the user required (`user: IAM auth signs the token for a user`

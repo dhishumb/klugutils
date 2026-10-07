@@ -82,7 +82,7 @@ A server that doesn't offer a request says so on the status line
 
 In the search modal's Text mode (`<leader> /`), `F2` opens a replace
 line after the query. Type the replacement (`$1` for groups), `Enter`
-shows each hit as `old -> new`, `Space` excludes or includes the
+shows each hit as `old -> new`, `t` excludes or includes the
 selected hit, `Enter` applies it through the Editor: open buffers
 update (one undo each, not saved), other files are written, and the
 status line says `N files, M replacements`.

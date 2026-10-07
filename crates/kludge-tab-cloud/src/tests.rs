@@ -701,6 +701,7 @@ fn writes_are_refused_when_read_only() {
     t.config_changed(&Arc::new(cfg));
     press(&mut t, KeyCode::Char('D'));
     assert!(t.captures_input(), "now it confirms");
+    assert!(!t.allows_leader(), "a confirm keeps every key");
 }
 
 /// Plan test 6: with writes on, every write confirms; `n` cancels, `y`
@@ -1331,6 +1332,7 @@ fn detail_folds_searches_and_shows_raw() {
     // `f` full size: the lists are gone; `f` again brings them back.
     press(&mut t, KeyCode::Char('f'));
     assert!(t.captures_input(), "full size takes q");
+    assert!(t.allows_leader(), "nothing typed: the global leader chords apply");
     let s = screen(&mut t);
     assert!(
         s.contains("full size: f back") && !s.contains("buckets  2"),
@@ -1924,10 +1926,10 @@ fn valkey_connections_list_connect_add_edit_remove() {
         assert!(s.contains(want), "{want}: {s}");
     }
     assert!(!s.contains("IAM token") && !s.contains("n/a"), "{s}");
-    // alias, then `Space` on the section: manual - password and TLS open.
+    // alias, then `t` on the section: manual - password and TLS open.
     typ(&mut t, "Stage");
     press(&mut t, KeyCode::Tab);
-    typ(&mut t, " ");
+    typ(&mut t, "t");
     let s = screen(&mut t);
     assert!(
         s.contains("section     aws [manual]") && s.contains("TLS        [x]"),
@@ -1964,8 +1966,8 @@ fn valkey_connections_list_connect_add_edit_remove() {
     );
     press(&mut t, KeyCode::Tab);
     press(&mut t, KeyCode::Tab);
-    // TLS: `n` turns it off, typing does nothing, `y` back on, `Space` off.
-    typ(&mut t, "nqy ");
+    // TLS: `n` turns it off, typing does nothing, `y` back on, `t` off.
+    typ(&mut t, "nqyt");
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
     let names: Vec<(String, ConnAuth)> = t
@@ -2123,7 +2125,7 @@ fn the_aws_form_iam_toggle_locks_the_password_and_needs_a_user() {
     press(&mut t, KeyCode::Char('n'));
     typ(&mut t, "tok");
     press(&mut t, KeyCode::Tab);
-    typ(&mut t, " ");
+    typ(&mut t, "t");
     press(&mut t, KeyCode::Tab);
     typ(&mut t, "cache-3.x.cache.amazonaws.com");
     for _ in 0..3 {
@@ -2142,7 +2144,7 @@ fn the_aws_form_iam_toggle_locks_the_password_and_needs_a_user() {
     // To IAM (timeout, TLS - disabled, skipped - , IAM): on.
     press(&mut t, KeyCode::Tab);
     press(&mut t, KeyCode::Tab);
-    typ(&mut t, " ");
+    typ(&mut t, "t");
     let s = screen(&mut t);
     assert!(
         s.contains("password   [- IAM token -") && s.contains("IAM auth   [x]"),
@@ -2158,7 +2160,7 @@ fn the_aws_form_iam_toggle_locks_the_password_and_needs_a_user() {
     );
     assert!(store.list().unwrap().is_empty());
     // Off again: the password is back (the typed one kept); save.
-    typ(&mut t, " ");
+    typ(&mut t, "t");
     let s = screen(&mut t);
     assert!(
         !s.contains("IAM token") && s.contains("IAM auth   [ ]"),
@@ -2212,7 +2214,7 @@ fn the_aws_form_iam_toggle_locks_the_password_and_needs_a_user() {
     for _ in 0..3 {
         press(&mut t, KeyCode::Tab);
     }
-    typ(&mut t, " ");
+    typ(&mut t, "t");
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
     let c = store.get("tok").unwrap().unwrap();
@@ -2475,7 +2477,7 @@ fn the_connection_form_takes_a_cache_name_for_aws_iam() {
     assert!(s.contains("cache name [manual: n/a"), "{s}");
     typ(&mut t, "prod");
     press(&mut t, KeyCode::Tab);
-    typ(&mut t, " ");
+    typ(&mut t, "t");
     let s = screen(&mut t);
     assert!(s.contains("cache name [IAM auth only"), "aws, IAM off: {s}");
     press(&mut t, KeyCode::Tab);
@@ -2487,7 +2489,7 @@ fn the_connection_form_takes_a_cache_name_for_aws_iam() {
     for _ in 0..3 {
         press(&mut t, KeyCode::Tab);
     }
-    typ(&mut t, " ");
+    typ(&mut t, "t");
     let s = screen(&mut t);
     assert!(
         s.contains("IAM auth   [x]") && !s.contains("IAM auth only"),

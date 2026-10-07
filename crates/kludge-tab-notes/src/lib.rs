@@ -2246,6 +2246,12 @@ impl Tab for NotesTab {
         }
     }
 
+    /// The DB view's answer while it is in front; the Notes view captures
+    /// only to type (an editor, a filter, a prompt), so never there.
+    fn allows_leader(&self) -> bool {
+        self.db_front().is_some_and(|db| db.allows_leader())
+    }
+
     /// `1` / `2` are the views while nothing is being typed (`3`..`9`
     /// still jump kludge tabs).
     fn claims_digit_key(&self, c: char) -> bool {
