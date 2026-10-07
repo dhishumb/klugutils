@@ -53,6 +53,52 @@ The HTTP collections tree starts collapsed; `[http] tree_start =
   per collection, in `http/ui`).
 - Files: `M` marks every entry in the directory (again: unmarks).
 
+### Added
+
+- **DynamoDB queries.** `Q` in a table's items opens a query form built
+  from `DescribeTable`: the table or any GSI / LSI, the partition key's
+  value (typed by the attribute's declared type; `"..."` forces a
+  string), a sort-key condition (`= < <= > >= begins_with between`), a
+  filter, `limit` (100), `asc` / `desc`, consistent read (table and
+  LSIs). The results replace the scan (`orders (query)`), the pane's
+  bottom border and the status row say the condition and `Count` /
+  `ScannedCount`; `n` loads the next page (`LastEvaluatedKey`), `Q`
+  reopens the form as left, `Esc` goes back to the scan, `s` exports
+  what the query returns.
+- **Filter expressions typed with literals** (`filter_expr.rs`): `status
+  = "active" AND age > 30 AND contains(tags, "x")` - comparisons,
+  `BETWEEN`, `IN`, `AND` / `OR` / `NOT`, parentheses, `attribute_exists`
+  / `attribute_not_exists` / `attribute_type` / `begins_with` /
+  `contains` / `size`, dotted paths and `[n]`, string / number / bool /
+  null literals - parsed and sent as the placeholder form with every
+  name aliased (reserved words just work) and typed values; errors name
+  the column. In the query form's `filter`, and on `/` in the items
+  pane: text that parses scans with it as a `FilterExpression`
+  (`orders (filter)`), other text stays the local text filter and the
+  status row says it is not an expression.
+- **Typed Valkey values.** The detail shows a key in its shape: a hash
+  as `field | value`, a list / set as `index | value` and a sorted set
+  as `score | member` (200 at a time, `m` more: `LRANGE` / `SSCAN` /
+  `ZRANGE`), a stream's last 100 entries as `id | fields`
+  (`XREVRANGE`), a string as stored (pretty JSON). `Enter` on a row
+  opens its value full size, `.` filters the rows by field. The header
+  line adds the encoding, memory and length (each skipped when the
+  server refuses it); the key list shows a type badge (`str hash list
+  set zset strm`) and the TTL.
+- **Valkey `serverless` per connection**: an `[aws]` + IAM connection
+  has a `serverless` toggle (form; `kludge cloud valkey add ... --iam
+  --serverless`; row field `"serverless"`) that signs the IAM token
+  with `ResourceType=ServerlessCache`. The profile's
+  `VALKEY_SERVERLESS` still counts for a connection without it, and a
+  new form starts with it on when the profile sets it.
+
+### Changed
+
+- The DynamoDB items pane's bottom border shows the counts and what is
+  listed (`250/250 scanned  scan`). `TableStore::scan` takes the filter;
+  `QuerySpec` carries names, the filter, the order, consistent read and
+  the page size.
+
 ## [3.26.0] — 2026-10-06
 
 Supersedes the work-side 3.25.1-3.25.5 (see `work/PORTED.md`): at work,

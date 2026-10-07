@@ -33,6 +33,7 @@ pub mod connections;
 pub mod detail;
 pub mod dynamo;
 pub mod export;
+pub mod filter_expr;
 pub mod jobs;
 pub mod mock;
 pub mod s3;
@@ -502,7 +503,14 @@ impl CloudTab {
         let (title, c) = match old {
             Some(c) => (format!("edit Valkey connection {}", c.name), c),
             None => {
-                fresh = ValkeyConn::new("", section.unwrap_or(ConnAuth::Manual), "");
+                let mut n = ValkeyConn::new("", section.unwrap_or(ConnAuth::Manual), "");
+                // A profile that says `VALKEY_SERVERLESS=true` prefills it.
+                n.serverless = self
+                    .env
+                    .as_ref()
+                    .and_then(|e| e.flag("VALKEY_SERVERLESS"))
+                    .unwrap_or(false);
+                fresh = n;
                 ("add a Valkey connection".to_string(), &fresh)
             }
         };
@@ -521,7 +529,8 @@ impl CloudTab {
             .field("timeout ms", &c.timeout_ms.to_string())
             .toggle("TLS", c.tls)
             .toggle("IAM auth", c.iam)
-            .field("cache name", c.cache.as_deref().unwrap_or(""));
+            .field("cache name", c.cache.as_deref().unwrap_or(""))
+            .toggle("serverless", c.serverless);
         sync_conn_form(&mut form);
         self.mode = Mode::ConnForm {
             old: old.map(|c| c.name.clone()),
@@ -568,6 +577,8 @@ impl CloudTab {
         // aws + IAM: the cache the token is signed for (empty = the
         // host's first label).
         c.cache = c.iam.then(|| form.value(CACHE).to_string());
+        // aws + IAM: a serverless cache (the token's ResourceType).
+        c.serverless = c.iam && form.is_on(SERVERLESS);
         // Not in the form: a v1 URL's `/db` (or the CLI's `--db`) stays.
         c.db = stored.and_then(|s| s.db);
         let c = c.checked()?;
@@ -1180,10 +1191,15 @@ impl CloudTab {
                 }
             }
             Act::Form { kind, form } => {
-                if self.allow_writes {
+                if !kind.is_write() || self.allow_writes {
                     self.mode = Mode::Form { kind, form };
                 } else {
                     self.error = Some(READ_ONLY.into());
+                }
+            }
+            Act::Batch(acts) => {
+                for a in acts {
+                    self.act(a);
                 }
             }
             Act::Export(form) => {
@@ -1214,6 +1230,14 @@ impl CloudTab {
 
     fn submit_form(&mut self, kind: FormKind, form: Form) {
         match &kind {
+            FormKind::DdbQuery { .. } => match self.dynamo.submit_query(form) {
+                Ok(a) => self.act(a),
+                Err(b) => {
+                    let (e, mut form) = *b;
+                    form.set_status(e);
+                    self.mode = Mode::Form { kind, form };
+                }
+            },
             FormKind::S3Put { bucket } => {
                 let file = form.value(0).trim().to_string();
                 let mut key = form.value(1).trim().to_string();
@@ -1306,7 +1330,12 @@ impl CloudTab {
             Mode::Form { kind, mut form } => match form.handle_key(&key) {
                 FormOutcome::Submit => self.submit_form(kind, form),
                 FormOutcome::Cancel => self.note = Some("cancelled".into()),
-                FormOutcome::Continue => self.mode = Mode::Form { kind, form },
+                FormOutcome::Continue => {
+                    if let FormKind::DdbQuery { desc, .. } = &kind {
+                        views::dynamo::sync_query_form(&mut form, desc);
+                    }
+                    self.mode = Mode::Form { kind, form }
+                }
             },
             Mode::Export(mut form) => match form.key(&key) {
                 FormKey::Submit => self.submit_export(form),
@@ -1449,6 +1478,10 @@ impl CloudTab {
                 let a = self.view_ref(v).put();
                 return self.act(a);
             }
+            KeyCode::Char('Q') => {
+                let a = self.view_mut(v).query(focus);
+                return self.act(a);
+            }
             KeyCode::Char('?') if v == ViewId::Valkey => {
                 let base = self.valkey.base_mut();
                 base.focus = Focus::Middle;
@@ -1547,6 +1580,14 @@ impl CloudTab {
                 Some(_) => {}
                 None => self.note = Some("that is everything".into()),
             },
+            // DynamoDB: `n` is the next page too (`LastEvaluatedKey`).
+            KeyCode::Char('n') if f == Focus::Middle && v == ViewId::Dynamo => {
+                match self.view_ref(v).next_page() {
+                    Some(job) if !self.view_ref(v).base().paging => self.run(job),
+                    Some(_) => {}
+                    None => self.note = Some("that is everything".into()),
+                }
+            }
             _ => {}
         }
         if f == Focus::Middle
@@ -1642,6 +1683,12 @@ impl CloudTab {
                 if self.view_ref(v).base().loading == 0 {
                     self.note = Some(format!("reading from {}...", jobs::size(r.read)));
                     self.run(Job::S3Range(r));
+                }
+            }
+            DetailAct::MoreKv(key, at, len) => {
+                if self.view_ref(v).base().loading == 0 {
+                    self.note = Some(format!("reading more of {key}..."));
+                    self.run(Job::KvMore { key, at, len });
                 }
             }
         }
@@ -2246,6 +2293,10 @@ impl CloudTab {
     /// The focused pane / popup's "Here" table and its title.
     fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
         match &self.mode {
+            Mode::Form {
+                kind: FormKind::DdbQuery { .. },
+                ..
+            } => return ("Here: query form", CLOUD_QUERY_HERE),
             Mode::Form { .. } | Mode::ConnForm { .. } | Mode::Export(_) => {
                 return ("Here: form", CLOUD_FORM_HERE);
             }
@@ -2290,6 +2341,7 @@ mod conn_field {
     pub const TLS: usize = 7;
     pub const IAM: usize = 8;
     pub const CACHE: usize = 9;
+    pub const SERVERLESS: usize = 10;
 }
 
 /// The connection form after a key: `aws` has TLS on for good and an
@@ -2308,12 +2360,14 @@ fn sync_conn_form(form: &mut Form) {
         form.set_disabled(PASSWORD, note);
         let cache = (!form.is_on(IAM)).then_some("IAM auth only");
         form.set_disabled(CACHE, cache);
+        form.set_disabled(SERVERLESS, cache);
     } else {
         form.set_disabled(PASSWORD, None);
         form.set_disabled(TLS, None);
         form.set_on(IAM, false);
         form.set_disabled(IAM, Some("manual: n/a"));
         form.set_disabled(CACHE, Some("manual: n/a"));
+        form.set_disabled(SERVERLESS, Some("manual: n/a"));
     }
 }
 
@@ -2332,7 +2386,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "n",
         "add",
-        "Add a Valkey connection (alias, section, host, port, user, password, timeout, TLS, IAM auth, cache name), section from the cursor",
+        "Add a Valkey connection (alias, section, host, port, user, password, timeout, TLS, IAM auth, cache name, serverless), section from the cursor",
     ),
     (
         "e",
@@ -2414,17 +2468,31 @@ const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
 ];
 
 const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Items of the scan"),
+    ("j / k", "move", "Items of the scan / filter / query"),
     (
         "Enter / l",
         "open",
         "The item in the detail (r there: raw typed JSON)",
     ),
-    ("/", "filter", "Filter the items' JSON live"),
     (
-        "G / m",
+        "/",
+        "filter",
+        "Filter the items' JSON live; Enter on an expression (status = \"a\" AND age > 3) scans with it",
+    ),
+    (
+        "Q",
+        "query",
+        "Query the table or an index: key condition, filter, limit, order, consistent",
+    ),
+    (
+        "Esc",
+        "back to the scan",
+        "Clear the text filter, then the query / filter expression",
+    ),
+    (
+        "G / m / n",
         "load all / more",
-        "Keep loading batches / the next batch",
+        "Keep loading batches / the next batch (a query: the next page)",
     ),
     (
         "s",
@@ -2473,7 +2541,21 @@ const CLOUD_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
         "The value at a path (.a.b[0]; . alone clears)",
     ),
     ("r", "raw", "DynamoDB: raw attribute-typed JSON / plain"),
-    ("m", "more", "S3: read the next 1 MB"),
+    (
+        "m",
+        "more",
+        "S3: read the next 1 MB; a Valkey list / set / zset: the next 200",
+    ),
+    (
+        "Enter",
+        "open row",
+        "A Valkey hash / list / set / zset / stream row: its value full size (Esc back)",
+    ),
+    (
+        ". (table)",
+        "filter rows",
+        "A Valkey table: only the rows whose field / index / score / id holds the text",
+    ),
     (
         "h at col 0 / Backspace / Esc",
         "back",
@@ -2528,6 +2610,31 @@ const CLOUD_FORM_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("Tab / S-Tab", "next field", "Move between the fields"),
     ("Enter", "submit", "Save / run it"),
+    ("Esc", "cancel", "Nothing changes"),
+];
+
+const CLOUD_QUERY_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "Left / Right",
+        "choose",
+        "index (the table or a GSI / LSI), sort-key condition, order",
+    ),
+    (
+        "type",
+        "values",
+        "Key values (\"...\" forces a string; else the key's type), filter expression, limit",
+    ),
+    (
+        "y / n",
+        "consistent",
+        "Consistent read on / off (table and LSI)",
+    ),
+    ("Tab / S-Tab", "next field", "Move between the fields"),
+    (
+        "Enter",
+        "query",
+        "Run it: the items pane shows the results (n: next page)",
+    ),
     ("Esc", "cancel", "Nothing changes"),
 ];
 

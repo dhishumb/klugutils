@@ -15,12 +15,12 @@ use serde_json::Value;
 use crate::Backends;
 use crate::auth::CloudEnv;
 use crate::aws::{Access, CloudResult};
-use crate::detail::Ranged;
-use crate::dynamo::{self, ItemsPage, TableDesc, TablesPage};
+use crate::detail::{KvTable, Ranged};
+use crate::dynamo::{self, ItemSource, ItemsPage, TableDesc, TablesPage};
 use crate::export::{self, ExportSpec};
 use crate::s3::{self, Bucket, ListPage, ObjectMeta};
 use crate::scoped;
-use crate::valkey::{self, KeyDetail, ScanPage};
+use crate::valkey::{self, PageAt, ScanPage, Shape, Typed};
 
 /// Which of the three views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,8 +84,15 @@ pub enum Job {
     KvMeta {
         keys: Vec<String>,
     },
+    /// The key's value, typed (`valkey::inspect_typed`).
     KvInspect {
         key: String,
+    },
+    /// `m` in a typed collection: the page at `at`.
+    KvMore {
+        key: String,
+        at: PageAt,
+        len: Option<i64>,
     },
     /// `?`: which of `keys` hold `query` in their value.
     KvValueSearch {
@@ -119,10 +126,13 @@ pub enum Job {
     DdbOpen {
         table: String,
     },
-    DdbMore {
+    /// Items of `table` from `source` (a filtered scan, a query): the
+    /// first page (`start: None`, replacing the pane) or the next.
+    DdbItems {
         table: String,
         keys: Vec<(String, String)>,
-        start: Value,
+        source: ItemSource,
+        start: Option<Value>,
     },
     DdbPut {
         table: String,
@@ -149,6 +159,7 @@ impl Job {
             Job::KvScan { .. }
             | Job::KvMeta { .. }
             | Job::KvInspect { .. }
+            | Job::KvMore { .. }
             | Job::KvValueSearch { .. } => ViewId::Valkey,
             Job::S3Buckets
             | Job::S3List { .. }
@@ -174,7 +185,7 @@ impl Job {
     pub fn is_page(&self) -> bool {
         matches!(
             self,
-            Job::KvScan { .. } | Job::S3List { .. } | Job::DdbOpen { .. } | Job::DdbMore { .. }
+            Job::KvScan { .. } | Job::S3List { .. } | Job::DdbOpen { .. } | Job::DdbItems { .. }
         )
     }
 
@@ -197,9 +208,18 @@ pub enum Outcome {
     },
     /// `(key, type, ttl)` per key asked.
     KvMeta(Vec<(String, String, i64)>),
+    /// A key read typed: the facts, its doc laid out, and the table of a
+    /// collection.
     KvDetail {
-        detail: KeyDetail,
+        typed: Typed,
         doc: Arc<JsonDoc>,
+        table: Option<KvTable>,
+    },
+    /// The next page of a typed collection.
+    KvMore {
+        key: String,
+        shape: Shape,
+        next: Option<PageAt>,
     },
     /// Value-search hits since the last report; `done` on the last.
     KvValueHits {
@@ -239,11 +259,14 @@ pub enum Outcome {
         rows: Vec<String>,
         hay: Vec<String>,
     },
-    DdbMore {
+    /// Items from `source`; `append` = a next page.
+    DdbItems {
         table: String,
+        source: ItemSource,
         page: ItemsPage,
         rows: Vec<String>,
         hay: Vec<String>,
+        append: bool,
     },
     /// A write went through: the note, and the view should re-list.
     Written(String),
@@ -382,9 +405,23 @@ pub async fn execute(
             Outcome::KvMeta(out)
         }
         Job::KvInspect { key } => {
-            let detail = valkey::inspect(&*b.kv, a, &key).await?;
-            let doc = Arc::new(JsonDoc::build(&detail.body, &[]));
-            Outcome::KvDetail { detail, doc }
+            let typed = valkey::inspect_typed(&*b.kv, a, &key).await?;
+            let table = KvTable::from_typed(&typed);
+            let doc = match (&table, &typed.shape) {
+                (Some(t), _) => t.doc(),
+                (None, Shape::Text(s)) => JsonDoc::build(s, &[]),
+                (None, Shape::Other(s)) => JsonDoc::plain(s.clone(), "txt"),
+                (None, _) => JsonDoc::plain(String::new(), "txt"),
+            };
+            Outcome::KvDetail {
+                typed,
+                doc: Arc::new(doc),
+                table,
+            }
+        }
+        Job::KvMore { key, at, len } => {
+            let (shape, next) = valkey::typed_page(&*b.kv, a, &key, &at, len).await?;
+            Outcome::KvMore { key, shape, next }
         }
         Job::KvValueSearch {
             keys,
@@ -562,10 +599,11 @@ pub async fn execute(
                         "TableName": table,
                         "DescribeTable": scoped::hint(e, "dynamodb:DescribeTable", &table),
                     }),
+                    ..TableDesc::default()
                 },
                 Err(e) => return Err(e),
             };
-            let page = batch(b, a, &table, None)
+            let page = batch(b, a, &table, &ItemSource::default(), None)
                 .await
                 .map_err(|e| scoped::hint(e, "dynamodb:Scan", &table))?;
             let (rows, hay) = rows_of(&page.items, &desc.keys);
@@ -576,14 +614,28 @@ pub async fn execute(
                 hay,
             }
         }
-        Job::DdbMore { table, keys, start } => {
-            let page = batch(b, a, &table, Some(start)).await?;
+        Job::DdbItems {
+            table,
+            keys,
+            source,
+            start,
+        } => {
+            let append = start.is_some();
+            let perm = match source {
+                ItemSource::Query(_) => "dynamodb:Query",
+                ItemSource::Scan(_) => "dynamodb:Scan",
+            };
+            let page = batch(b, a, &table, &source, start)
+                .await
+                .map_err(|e| scoped::hint(e, perm, &table))?;
             let (rows, hay) = rows_of(&page.items, &keys);
-            Outcome::DdbMore {
+            Outcome::DdbItems {
                 table,
+                source,
                 page,
                 rows,
                 hay,
+                append,
             }
         }
         Job::DdbPut { table, item } => {
@@ -607,17 +659,26 @@ pub async fn execute(
     })
 }
 
-/// Scan pages until [`ITEMS_BATCH`] items (or the end): one "page" of
-/// the middle pane.
+/// One "page" of the middle pane: scan pages until [`ITEMS_BATCH`] items
+/// (or the end), through the source's filter; a query is one request of
+/// its own `Limit` (`n` asks for the next).
 async fn batch(
     b: &Backends,
     a: &Access,
     table: &str,
+    source: &ItemSource,
     mut start: Option<Value>,
 ) -> CloudResult<ItemsPage> {
+    let filter = match source {
+        ItemSource::Query(q) => return b.ddb.query(a, table, q, q.limit, start.as_ref()).await,
+        ItemSource::Scan(f) => f.as_deref(),
+    };
     let mut out = ItemsPage::default();
     for _ in 0..ITEMS_CALLS {
-        let p = b.ddb.scan(a, table, ITEMS_PAGE, start.as_ref()).await?;
+        let p = b
+            .ddb
+            .scan(a, table, filter, ITEMS_PAGE, start.as_ref())
+            .await?;
         out.count += p.count;
         out.scanned += p.scanned;
         out.items.extend(p.items);

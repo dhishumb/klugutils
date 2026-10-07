@@ -18,7 +18,8 @@ use super::{Act, Base, Focus, View, count};
 use crate::connections::{ConnAuth, ConnEntry};
 use crate::detail::Detail;
 use crate::export::{ExportForm, ExportSpec, Pending, file_name};
-use crate::jobs::{Job, Outcome, ViewId, ttl_text};
+use crate::jobs::{Job, Outcome, ViewId, size, ttl_text};
+use crate::valkey::{Typed, badge};
 
 /// A `?` value search.
 #[derive(Debug)]
@@ -101,6 +102,39 @@ impl Default for ValkeyView {
 
 fn namespace(key: &str) -> Option<String> {
     key.find(':').map(|i| format!("{}*", &key[..=i]))
+}
+
+/// A key's row: the type badge (blank until `TYPE` answers), the key,
+/// the TTL.
+pub fn key_row(key: &str, kind: Option<&str>, ttl: Option<i64>) -> String {
+    let b = kind.map(badge).unwrap_or("");
+    match ttl {
+        Some(t) => format!("{b:<4} {key}  {}", ttl_text(t)),
+        None => format!("{b:<4} {key}"),
+    }
+}
+
+/// The detail's header line: `type  ttl  encoding  memory  length`
+/// (what the server would not say is left out).
+pub fn meta_line(t: &Typed) -> String {
+    let mut parts = vec![t.kind.clone(), ttl_text(t.ttl)];
+    if let Some(e) = &t.encoding {
+        parts.push(e.clone());
+    }
+    if let Some(m) = t.memory {
+        parts.push(size(m.max(0) as u64));
+    }
+    if let Some(n) = t.len {
+        let unit = match t.kind.as_str() {
+            "string" => "bytes",
+            "hash" => "fields",
+            "stream" => "entries",
+            "zset" | "set" => "members",
+            _ => "items",
+        };
+        parts.push(format!("{n} {unit}"));
+    }
+    parts.join("  ")
 }
 
 impl ValkeyView {
@@ -240,10 +274,12 @@ impl ValkeyView {
             self.index.insert(k.clone(), base + i);
         }
         self.keys.extend(keys.iter().cloned());
+        let rows = keys.iter().map(|k| key_row(k, None, None)).collect();
+        let hay = keys;
         if append {
-            self.base.mid.extend(keys);
+            self.base.mid.extend_with(rows, hay);
         } else {
-            self.base.mid.set_rows(keys, false);
+            self.base.mid.set_rows_with(rows, hay, false);
         }
     }
 
@@ -501,21 +537,31 @@ impl View for ValkeyView {
             Outcome::KvMeta(m) => {
                 for (k, t, ttl) in m {
                     if let Some(&i) = self.index.get(&k) {
-                        self.base
-                            .mid
-                            .set_label(i, format!("{k}  {t}  {}", ttl_text(ttl)));
+                        self.base.mid.set_label(i, key_row(&k, Some(&t), Some(ttl)));
                     }
                 }
                 Act::None
             }
-            Outcome::KvDetail { detail, doc }
-                if self.open_key.as_deref() == Some(detail.key.as_str()) =>
+            Outcome::KvDetail { typed, doc, table }
+                if self.open_key.as_deref() == Some(typed.key.as_str()) =>
             {
-                let meta = format!("{}  {}", detail.kind, ttl_text(detail.ttl));
+                let meta = meta_line(&typed);
                 let full = self.base.detail.as_ref().is_some_and(|d| d.view.full);
-                let mut d = Detail::with_arc(detail.key, Some(meta), doc);
+                let mut d = Detail::with_arc(typed.key, Some(meta), doc);
+                if let Some(t) = table {
+                    d = d.with_table(t);
+                }
                 d.view.full = full;
                 self.base.detail = Some(d);
+                Act::None
+            }
+            Outcome::KvMore { key, shape, next } if self.open_key.as_deref() == Some(&key) => {
+                if let Some(d) = self.base.detail.as_mut() {
+                    d.more_rows(shape, next);
+                    if let Some((_, n)) = d.table_rows() {
+                        return Act::Note(format!("{n} read"));
+                    }
+                }
                 Act::None
             }
             Outcome::KvValueHits {

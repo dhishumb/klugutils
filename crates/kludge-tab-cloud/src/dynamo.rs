@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::BoxFut;
 use crate::aws::{Access, AwsRequest, CloudResult, split_endpoint};
+use crate::filter_expr::{Compiled, Cond};
 
 /// One page of `ListTables`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,15 +21,66 @@ pub struct TablesPage {
 }
 
 /// What `DescribeTable` says, trimmed.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableDesc {
     pub name: String,
     pub status: String,
     pub item_count: Option<u64>,
     /// `(attribute, HASH | RANGE)`, in key-schema order.
     pub keys: Vec<(String, String)>,
+    /// The global and local secondary indexes.
+    pub indexes: Vec<IndexDef>,
+    /// `AttributeDefinitions`: `(attribute, S | N | B)` of every key
+    /// attribute (the table's and the indexes').
+    pub attr_types: Vec<(String, String)>,
     /// The whole `Table` object, for the detail pane.
     pub raw: Value,
+}
+
+impl TableDesc {
+    /// The key schema of `index` (`None` = the table's own).
+    pub fn keys_of(&self, index: Option<&str>) -> Option<&[(String, String)]> {
+        match index {
+            None => Some(&self.keys),
+            Some(i) => self
+                .indexes
+                .iter()
+                .find(|x| x.name == i)
+                .map(|x| x.keys.as_slice()),
+        }
+    }
+
+    /// The declared type (`S` / `N` / `B`) of key attribute `attr`.
+    pub fn attr_type(&self, attr: &str) -> Option<&str> {
+        self.attr_types
+            .iter()
+            .find(|(a, _)| a == attr)
+            .map(|(_, t)| t.as_str())
+    }
+}
+
+/// A secondary index from `DescribeTable`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexDef {
+    pub name: String,
+    /// Global (`true`) or local.
+    pub global: bool,
+    /// `(attribute, HASH | RANGE)`.
+    pub keys: Vec<(String, String)>,
+}
+
+/// Where the middle pane's items come from: a scan (with a filter
+/// expression, or none) or a query.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemSource {
+    Scan(Option<Box<Compiled>>),
+    Query(Box<QuerySpec>),
+}
+
+impl Default for ItemSource {
+    fn default() -> Self {
+        ItemSource::Scan(None)
+    }
 }
 
 /// One page of `Scan` / `Query`.
@@ -42,14 +94,69 @@ pub struct ItemsPage {
     pub scanned: u64,
 }
 
-/// A `Query`: the key condition with its values.
+/// A `Query`: the key condition (and an optional filter) with the
+/// placeholders both use, the index, the order and the page size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuerySpec {
-    /// `pk = :pk AND begins_with(sk, :p)`.
+    /// `#k0 = :k0 AND begins_with(#k1, :k1)`.
     pub key_condition: String,
-    /// `{":pk": {"S": "a"}}`.
-    pub values: Value,
+    /// `FilterExpression` (`#n..` / `:v..` placeholders), if any.
+    pub filter: Option<String>,
+    /// `ExpressionAttributeNames` of both expressions.
+    pub names: Map<String, Value>,
+    /// `ExpressionAttributeValues` of both: `{":k0": {"S": "a"}}`.
+    pub values: Map<String, Value>,
     pub index: Option<String>,
+    /// `ScanIndexForward` (`false`: descending).
+    pub forward: bool,
+    pub consistent: bool,
+    /// `Limit`: items evaluated per request (one page).
+    pub limit: u32,
+    /// The parsed key condition and filter (the mocks evaluate them).
+    pub key_cond: Cond,
+    pub filter_cond: Option<Cond>,
+    /// What the pane footer says: `pk = "user#1" AND sk begins_with "o"`.
+    pub summary: String,
+}
+
+/// The `Scan` request body: `filter` as `FilterExpression`.
+pub fn scan_body(
+    table: &str,
+    filter: Option<&Compiled>,
+    limit: u32,
+    start: Option<&Value>,
+) -> Value {
+    let mut body = json!({ "TableName": table, "Limit": limit });
+    if let Some(f) = filter {
+        body["FilterExpression"] = json!(f.expression);
+        body["ExpressionAttributeNames"] = Value::Object(f.names.clone());
+        if !f.values.is_empty() {
+            body["ExpressionAttributeValues"] = Value::Object(f.values.clone());
+        }
+    }
+    with_start(body, start)
+}
+
+/// The `Query` request body.
+pub fn query_body(table: &str, q: &QuerySpec, limit: u32, start: Option<&Value>) -> Value {
+    let mut body = json!({
+        "TableName": table,
+        "Limit": limit,
+        "KeyConditionExpression": q.key_condition,
+        "ExpressionAttributeNames": q.names,
+        "ExpressionAttributeValues": q.values,
+        "ScanIndexForward": q.forward,
+    });
+    if let Some(i) = &q.index {
+        body["IndexName"] = json!(i);
+    }
+    if let Some(f) = &q.filter {
+        body["FilterExpression"] = json!(f);
+    }
+    if q.consistent {
+        body["ConsistentRead"] = json!(true);
+    }
+    with_start(body, start)
 }
 
 /// The DynamoDB operations the view uses.
@@ -62,11 +169,12 @@ pub trait TableStore: Send + Sync {
     ) -> BoxFut<'a, CloudResult<TablesPage>>;
     /// `DescribeTable`.
     fn describe<'a>(&'a self, a: &'a Access, table: &'a str) -> BoxFut<'a, CloudResult<TableDesc>>;
-    /// `Scan`, `limit` items from `start`.
+    /// `Scan`, `limit` items from `start` (through `filter`).
     fn scan<'a>(
         &'a self,
         a: &'a Access,
         table: &'a str,
+        filter: Option<&'a Compiled>,
         limit: u32,
         start: Option<&'a Value>,
     ) -> BoxFut<'a, CloudResult<ItemsPage>>;
@@ -129,25 +237,61 @@ pub fn parse_describe(body: &str) -> CloudResult<TableDesc> {
     if !t.is_object() {
         return Err("dynamodb: DescribeTable without a Table".into());
     }
-    Ok(TableDesc {
+    Ok(describe_table(t))
+}
+
+fn key_schema(v: &Value) -> Vec<(String, String)> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|k| {
+                    (
+                        k["AttributeName"].as_str().unwrap_or_default().to_string(),
+                        k["KeyType"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A [`TableDesc`] from a `Table` object (`DescribeTable`'s, or a
+/// fixture's): keys, indexes, attribute types.
+pub fn describe_table(t: &Value) -> TableDesc {
+    let mut indexes = Vec::new();
+    for (field, global) in [
+        ("GlobalSecondaryIndexes", true),
+        ("LocalSecondaryIndexes", false),
+    ] {
+        for i in t[field].as_array().into_iter().flatten() {
+            indexes.push(IndexDef {
+                name: i["IndexName"].as_str().unwrap_or_default().to_string(),
+                global,
+                keys: key_schema(&i["KeySchema"]),
+            });
+        }
+    }
+    TableDesc {
         name: t["TableName"].as_str().unwrap_or_default().to_string(),
         status: t["TableStatus"].as_str().unwrap_or_default().to_string(),
         item_count: t["ItemCount"].as_u64(),
-        keys: t["KeySchema"]
+        keys: key_schema(&t["KeySchema"]),
+        indexes,
+        attr_types: t["AttributeDefinitions"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .map(|k| {
+                    .map(|d| {
                         (
-                            k["AttributeName"].as_str().unwrap_or_default().to_string(),
-                            k["KeyType"].as_str().unwrap_or_default().to_string(),
+                            d["AttributeName"].as_str().unwrap_or_default().to_string(),
+                            d["AttributeType"].as_str().unwrap_or_default().to_string(),
                         )
                     })
                     .collect()
             })
             .unwrap_or_default(),
         raw: t.clone(),
-    })
+    }
 }
 
 /// Parse a `Scan` / `Query` response.
@@ -367,11 +511,12 @@ impl TableStore for RealDynamo {
         &'a self,
         a: &'a Access,
         table: &'a str,
+        filter: Option<&'a Compiled>,
         limit: u32,
         start: Option<&'a Value>,
     ) -> BoxFut<'a, CloudResult<ItemsPage>> {
         Box::pin(async move {
-            let body = with_start(json!({ "TableName": table, "Limit": limit }), start);
+            let body = scan_body(table, filter, limit, start);
             parse_items(&call(a, "Scan", body).await?)
         })
     }
@@ -385,16 +530,8 @@ impl TableStore for RealDynamo {
         start: Option<&'a Value>,
     ) -> BoxFut<'a, CloudResult<ItemsPage>> {
         Box::pin(async move {
-            let mut body = json!({
-                "TableName": table,
-                "Limit": limit,
-                "KeyConditionExpression": q.key_condition,
-                "ExpressionAttributeValues": q.values,
-            });
-            if let Some(i) = &q.index {
-                body["IndexName"] = json!(i);
-            }
-            parse_items(&call(a, "Query", with_start(body, start)).await?)
+            let body = query_body(table, q, limit, start);
+            parse_items(&call(a, "Query", body).await?)
         })
     }
 

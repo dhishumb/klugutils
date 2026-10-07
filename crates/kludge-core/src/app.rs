@@ -4386,7 +4386,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('1'), NONE);
             out.push((
                 "cloud:valkey-middle".into(),
-                settle(&mut app, 3, |t| t.contains("zset  ttl 90s")),
+                settle(&mut app, 3, |t| t.contains("zset leaderboard  ttl 90s")),
             ));
             press(&mut app, KeyCode::Char('['), NONE);
             out.push(("cloud:valkey-left".into(), snapshot(&mut app, W, H)));
@@ -4465,7 +4465,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char(']'), NONE);
             press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Enter, NONE);
-            let buf = settle(&mut app, 3, |t| t.contains("\"role\": \"admin\""));
+            let buf = settle(&mut app, 3, |t| t.contains("role  | admin"));
             out.push(("cloud:valkey".into(), buf));
             press(&mut app, KeyCode::Char('h'), NONE);
             press(&mut app, KeyCode::Char('/'), NONE);
@@ -4590,6 +4590,99 @@ mod glyph_guard_tests {
                 screen_text(&buf)
             );
             out.push(("cloud:dynamo-item-raw".into(), buf));
+
+            // The typed Valkey views (one key per shape), the DynamoDB
+            // query form and its results, a filter-expression scan (another
+            // profile name: the views start over).
+            {
+                let mocks = kludge_tab_cloud::mock::Mocks::typed();
+                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let c = t.downcast_mut::<CloudTab>().unwrap();
+                c.install_for_tests(mocks.backends(), configured_env("typed"));
+            }
+            press(&mut app, KeyCode::Char('1'), NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("strm events"));
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("field | value"));
+            out.push(("cloud:valkey-hash".into(), buf));
+            press(&mut app, KeyCode::Char('.'), NONE);
+            type_str(&mut app, "pre");
+            out.push((
+                "cloud:valkey-hash-rows-prompt".into(),
+                snapshot(&mut app, W, H),
+            ));
+            press(&mut app, KeyCode::Enter, NONE);
+            out.push(("cloud:valkey-hash-rows".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            type_str(&mut app, "jjj");
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("field prefs (Esc table)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-hash-value".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            for (name, done) in [
+                ("cloud:valkey-list", "job-000"),
+                ("cloud:valkey-set", "| m000"),
+                ("cloud:valkey-zset", "| p000"),
+                ("cloud:valkey-stream", "1700000000002-0 |"),
+            ] {
+                press(&mut app, KeyCode::Char('['), NONE);
+                type_str(&mut app, "j\n");
+                out.push((name.into(), settle(&mut app, 3, |t| t.contains(done))));
+            }
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('k'), NONE);
+            press(&mut app, KeyCode::Char('k'), NONE);
+            press(&mut app, KeyCode::Char('k'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("job-000"));
+            press(&mut app, KeyCode::Char('m'), NONE);
+            out.push((
+                "cloud:valkey-list-more".into(),
+                settle(&mut app, 3, |t| t.contains("400 of 450")),
+            ));
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('3'), NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("tables  2"));
+            press(&mut app, KeyCode::Enter, NONE);
+            out.push((
+                "cloud:dynamo-scan-counts".into(),
+                settle(&mut app, 3, |t| t.contains("250/250 scanned")),
+            ));
+            press(&mut app, KeyCode::Char('Q'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("query orders"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:dynamo-query-form".into(), buf));
+            press(&mut app, KeyCode::Up, NONE);
+            press(&mut app, KeyCode::Right, NONE);
+            press(&mut app, KeyCode::Down, NONE);
+            type_str(&mut app, "open");
+            out.push((
+                "cloud:dynamo-query-index-form".into(),
+                snapshot(&mut app, W, H),
+            ));
+            press(&mut app, KeyCode::Enter, NONE);
+            out.push((
+                "cloud:dynamo-query-results".into(),
+                settle(&mut app, 3, |t| t.contains("orders (query)  100 of ?")),
+            ));
+            press(&mut app, KeyCode::Esc, NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("orders  250"));
+            type_str(&mut app, "/status = \"open\"\n");
+            out.push((
+                "cloud:dynamo-filter-expression".into(),
+                settle(&mut app, 3, |t| t.contains("orders (filter)  125")),
+            ));
+            type_str(&mut app, "/c2\n");
+            out.push(("cloud:dynamo-filter-plain".into(), snapshot(&mut app, W, H)));
             for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
                 assert!(
                     !screen_text(buf).contains("mock-secret-do-not-show"),

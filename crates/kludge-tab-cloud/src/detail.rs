@@ -22,7 +22,200 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+use crate::valkey::{PageAt, Shape, Typed};
 use crate::window::{border, sanitize};
+
+/// Lines above a [`KvTable`]'s first row (the column names, a rule).
+pub const TABLE_HEAD: usize = 2;
+/// A cell longer than this is cut (`...`); `Enter` shows it whole.
+pub const CELL_MAX: usize = 80;
+/// The left column is at most this wide.
+const LEFT_MAX: usize = 40;
+
+/// A typed Valkey value as two columns - `field | value` (hash),
+/// `index | value` (list, set), `score | member` (zset), `id | fields`
+/// (stream) - laid out as the detail's text. `.` filters the rows by
+/// the left column; `Enter` opens a row's value full size; `m` reads
+/// the next page of a list / set / zset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvTable {
+    pub key: String,
+    pub kind: String,
+    pub cols: (&'static str, &'static str),
+    /// `(left, value)`, the value whole.
+    pub rows: Vec<(String, String)>,
+    /// `.`: the rows whose left column holds this (case ignored).
+    pub filter: String,
+    /// The rows listed, in order (all, or the filter's).
+    pub shown: Vec<usize>,
+    /// Where `m` continues.
+    pub next: Option<PageAt>,
+    /// The element count the server gave.
+    pub len: Option<i64>,
+}
+
+/// A value on one row: a multi-line JSON object or array compacted (one
+/// already on one line is kept as written, key order included), control
+/// characters escaped, cut at [`CELL_MAX`].
+pub fn cell(v: &str) -> String {
+    let one = match v.contains('\n') {
+        true => match serde_json::from_str::<serde_json::Value>(v) {
+            Ok(j) if j.is_object() || j.is_array() => j.to_string(),
+            _ => v.to_string(),
+        },
+        false => v.to_string(),
+    };
+    let mut out = String::with_capacity(one.len().min(CELL_MAX + 3));
+    let mut n = 0;
+    for c in one.chars() {
+        let esc = match c {
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            c if c.is_control() => ".",
+            _ => "",
+        };
+        let w = if esc.is_empty() { 1 } else { esc.len() };
+        if n + w > CELL_MAX {
+            out.push_str("...");
+            return out;
+        }
+        if esc.is_empty() {
+            out.push(c);
+        } else {
+            out.push_str(esc);
+        }
+        n += w;
+    }
+    out
+}
+
+impl KvTable {
+    /// The table for a collection (`None` for a string or a gone key).
+    pub fn from_typed(t: &Typed) -> Option<Self> {
+        let cols = match &t.shape {
+            Shape::Hash(_) => ("field", "value"),
+            Shape::List { .. } | Shape::Set(_) => ("index", "value"),
+            Shape::Zset { .. } => ("score", "member"),
+            Shape::Stream(_) => ("id", "fields"),
+            Shape::Text(_) | Shape::Other(_) => return None,
+        };
+        let mut table = Self {
+            key: t.key.clone(),
+            kind: t.kind.clone(),
+            cols,
+            rows: Vec::new(),
+            filter: String::new(),
+            shown: Vec::new(),
+            next: None,
+            len: t.len,
+        };
+        table.append(t.shape.clone(), t.next.clone());
+        Some(table)
+    }
+
+    /// Add a page's rows (`m`), and where the next one starts.
+    pub fn append(&mut self, shape: Shape, next: Option<PageAt>) {
+        let at = self.rows.len();
+        match shape {
+            Shape::Hash(p) => self.rows.extend(p),
+            Shape::List { start, items } => self.rows.extend(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| ((start + i as i64).to_string(), v)),
+            ),
+            Shape::Set(m) => self.rows.extend(
+                m.into_iter()
+                    .enumerate()
+                    .map(|(i, v)| ((at + i).to_string(), v)),
+            ),
+            Shape::Zset { items, .. } => self.rows.extend(items.into_iter().map(|(m, s)| (s, m))),
+            Shape::Stream(e) => self.rows.extend(e.into_iter().map(|(id, fv)| {
+                let obj: serde_json::Map<String, serde_json::Value> = fv
+                    .into_iter()
+                    .map(|(f, v)| (f, serde_json::Value::String(v)))
+                    .collect();
+                (id, serde_json::Value::Object(obj).to_string())
+            })),
+            Shape::Text(_) | Shape::Other(_) => {}
+        }
+        self.next = next;
+        self.refilter();
+    }
+
+    /// Apply `filter` (empty: every row).
+    pub fn set_filter(&mut self, f: &str) {
+        self.filter = f.trim().to_string();
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        let q = self.filter.to_lowercase();
+        self.shown = (0..self.rows.len())
+            .filter(|&i| q.is_empty() || self.rows[i].0.to_lowercase().contains(&q))
+            .collect();
+    }
+
+    /// The row on doc line `line`, if that line is one.
+    pub fn row_at(&self, line: usize) -> Option<usize> {
+        line.checked_sub(TABLE_HEAD)
+            .and_then(|i| self.shown.get(i).copied())
+    }
+
+    /// The table as the detail's text: the column names, a rule, a line
+    /// per shown row.
+    pub fn doc(&self) -> JsonDoc {
+        let width = self
+            .shown
+            .iter()
+            .map(|&i| self.rows[i].0.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(self.cols.0.len(), LEFT_MAX);
+        let mut t = String::with_capacity(self.shown.len() * 32 + 64);
+        let pad = |s: &str| {
+            let n = s.chars().count();
+            if n > width {
+                let cut: String = s.chars().take(width.saturating_sub(3)).collect();
+                format!("{cut}...")
+            } else {
+                format!("{s}{}", " ".repeat(width - n))
+            }
+        };
+        t.push_str(&format!("{} | {}\n", pad(self.cols.0), self.cols.1));
+        t.push_str(&format!(
+            "{}-+-{}\n",
+            "-".repeat(width),
+            "-".repeat(self.cols.1.len())
+        ));
+        if self.shown.is_empty() {
+            if self.filter.is_empty() {
+                t.push_str("(empty)");
+            } else {
+                t.push_str(&format!("(no {} holds `{}`)", self.cols.0, self.filter));
+            }
+        }
+        for (n, &i) in self.shown.iter().enumerate() {
+            let (l, v) = &self.rows[i];
+            if n > 0 {
+                t.push('\n');
+            }
+            t.push_str(&pad(&cell(l)));
+            t.push_str(" | ");
+            t.push_str(&cell(v));
+        }
+        JsonDoc::plain(t, "txt")
+    }
+}
+
+/// A row's value opened full size: what goes back on `Esc`.
+#[derive(Debug)]
+struct Zoom {
+    field: String,
+    doc: Arc<JsonDoc>,
+    view: DocView,
+}
 
 /// A `.` filter: the path, and its doc once laid out.
 #[derive(Debug)]
@@ -57,6 +250,9 @@ pub enum DetailAct {
     Error(String),
     /// `m`: read the next range.
     More(Ranged),
+    /// `m` on a Valkey list / set / zset: read the page at `.1` of key
+    /// `.0` (`.2` its length).
+    MoreKv(String, PageAt, Option<i64>),
 }
 
 /// The detail pane's content and view.
@@ -77,6 +273,10 @@ pub struct Detail {
     pub loading: bool,
     /// An S3 object read in ranges: what `m` continues from.
     pub ranged: Option<Ranged>,
+    /// A typed Valkey collection shown as a table.
+    pub table: Option<KvTable>,
+    /// `Enter` on a table row: its value, full size.
+    zoom: Option<Zoom>,
 }
 
 impl Detail {
@@ -110,7 +310,95 @@ impl Detail {
             filter_input: None,
             loading: false,
             ranged: None,
+            table: None,
+            zoom: None,
         }
+    }
+
+    /// Over a typed collection's table (its doc laid out on a worker).
+    pub fn with_table(mut self, table: KvTable) -> Self {
+        self.table = Some(table);
+        self
+    }
+
+    /// The table's rows shown, of all loaded (`None` without a table).
+    pub fn table_rows(&self) -> Option<(usize, usize)> {
+        self.table.as_ref().map(|t| (t.shown.len(), t.rows.len()))
+    }
+
+    /// A row's value is open full size.
+    pub fn zoomed(&self) -> bool {
+        self.zoom.is_some()
+    }
+
+    /// The next page of the table arrived: add it, keep the cursor.
+    pub fn more_rows(&mut self, shape: Shape, next: Option<PageAt>) {
+        let Some(t) = self.table.as_mut() else {
+            return;
+        };
+        t.append(shape, next);
+        let doc = Arc::new(t.doc());
+        if let Some(z) = self.zoom.as_mut() {
+            // Back from the zoom onto the longer table.
+            z.view = DocView::for_doc(&doc, false);
+            z.doc = doc;
+        } else {
+            self.replace(doc);
+        }
+    }
+
+    fn table_filter(&mut self, q: &str) -> DetailAct {
+        let Some(t) = self.table.as_mut() else {
+            return DetailAct::None;
+        };
+        t.set_filter(q);
+        let note = if t.filter.is_empty() {
+            "filter cleared".to_string()
+        } else {
+            format!(
+                "{} {} of {} hold `{}`",
+                t.shown.len(),
+                t.cols.0,
+                t.rows.len(),
+                t.filter
+            )
+        };
+        let doc = Arc::new(t.doc());
+        let full = self.view.full;
+        self.view = DocView::for_doc(&doc, full);
+        self.doc = doc;
+        DetailAct::Note(note)
+    }
+
+    fn zoom_in(&mut self) -> DetailAct {
+        let Some(t) = &self.table else {
+            return DetailAct::None;
+        };
+        let Some(i) = t.row_at(self.view.cursor) else {
+            return DetailAct::Note(format!("Enter on a row opens its {}", t.cols.1));
+        };
+        let (left, value) = &t.rows[i];
+        let field = format!("{} {left}", t.cols.0);
+        let doc = Arc::new(JsonDoc::build(value, &[]));
+        let view = std::mem::replace(&mut self.view, DocView::for_doc(&doc, true));
+        let old = std::mem::replace(&mut self.doc, doc);
+        let note = format!("{field}: Esc back to the table");
+        self.zoom = Some(Zoom {
+            field,
+            doc: old,
+            view,
+        });
+        DetailAct::Note(note)
+    }
+
+    fn zoom_out(&mut self) -> bool {
+        let Some(z) = self.zoom.take() else {
+            return false;
+        };
+        self.filter = None;
+        self.doc = z.doc;
+        self.view = z.view;
+        true
     }
 
     /// An error in the body's place.
@@ -263,6 +551,9 @@ impl Detail {
                 KeyCode::Esc => self.filter_input = None,
                 KeyCode::Enter => {
                     let q = self.filter_input.take().unwrap_or_default();
+                    if self.table.is_some() && self.zoom.is_none() {
+                        return self.table_filter(&q);
+                    }
                     return self.start_filter(&q);
                 }
                 KeyCode::Backspace => {
@@ -301,6 +592,23 @@ impl Detail {
                     let doc = self.doc();
                     self.view.to_end(&doc);
                     return DetailAct::None;
+                }
+                KeyCode::Enter if self.table.is_some() && self.zoom.is_none() => {
+                    return self.zoom_in();
+                }
+                KeyCode::Char('.') if self.table.is_some() && self.zoom.is_none() => {
+                    let q = self.table.as_ref().map(|t| t.filter.clone());
+                    self.filter_input = q;
+                    return DetailAct::None;
+                }
+                KeyCode::Char('m') if self.table.is_some() && self.zoom.is_none() => {
+                    let Some(t) = &self.table else {
+                        return DetailAct::None;
+                    };
+                    return match &t.next {
+                        Some(at) => DetailAct::MoreKv(t.key.clone(), at.clone(), t.len),
+                        None => DetailAct::Note(format!("the whole {} is read", t.kind)),
+                    };
                 }
                 KeyCode::Char('.') => {
                     if !self.base_doc().json {
@@ -358,6 +666,12 @@ impl Detail {
                 if self.clear_filter() {
                     return DetailAct::Note("filter cleared".into());
                 }
+                if self.zoom_out() {
+                    return DetailAct::None;
+                }
+                if self.table.as_ref().is_some_and(|t| !t.filter.is_empty()) {
+                    return self.table_filter("");
+                }
                 if self.view.full {
                     self.view.full = false;
                     return DetailAct::None;
@@ -389,6 +703,24 @@ impl Detail {
         }
         if self.show_raw {
             title.push_str(" | raw");
+        }
+        if let Some(z) = &self.zoom {
+            title.push_str(&format!(" | {} (Esc table)", z.field));
+        } else if let Some(t) = &self.table {
+            let total = t.len.map_or("?".to_string(), |n| n.to_string());
+            if t.filter.is_empty() {
+                title.push_str(&format!(" | {} of {total}", t.rows.len()));
+            } else {
+                title.push_str(&format!(
+                    " | .{} {}/{}",
+                    t.filter,
+                    t.shown.len(),
+                    t.rows.len()
+                ));
+            }
+            if t.next.is_some() {
+                title.push_str(" (m more)");
+            }
         }
         if let Some(r) = &self.ranged
             && r.read < r.size
@@ -444,7 +776,9 @@ impl Detail {
                 ..inner
             },
         );
+        let table = self.table.is_some() && self.zoom.is_none();
         let (lead, q, hint) = match (&self.filter_input, &self.view.input) {
+            (Some(q), _) if table => ("rows ", q, "  Enter filter (empty = all)  Esc cancel"),
             (Some(q), _) => ("filter ", q, "  Enter apply (. = all)  Esc cancel"),
             (None, Some(q)) => ("/", q, "  Enter search  Esc cancel"),
             _ => return,
@@ -537,6 +871,117 @@ mod tests {
         k(&mut d, 'l');
         assert_eq!(k(&mut d, 'h'), DetailAct::None);
         assert_eq!(k(&mut d, 'h'), DetailAct::Back);
+    }
+
+    /// A typed collection's table: the cells, `.` filtering the left
+    /// column, `Enter` opening a value full size and `Esc` back, the
+    /// viewer vocabulary over the table text, `m` asking for the next
+    /// page.
+    #[test]
+    fn a_kv_table_filters_zooms_and_pages() {
+        use crate::valkey::{Shape, Typed};
+        assert_eq!(cell("{\n  \"a\": 1\n}"), "{\"a\":1}");
+        assert_eq!(cell(r#"{"z":1,"a":2}"#), r#"{"z":1,"a":2}"#, "order kept");
+        assert_eq!(cell("a\tb\nc"), "a\\tb\\nc");
+        let long = cell(&"x".repeat(200));
+        assert!(
+            long.ends_with("...") && long.len() == CELL_MAX + 3,
+            "{long}"
+        );
+        let typed = Typed {
+            key: "h".into(),
+            kind: "hash".into(),
+            ttl: -1,
+            encoding: None,
+            memory: None,
+            len: Some(3),
+            shape: Shape::Hash(vec![
+                ("name".into(), "Ada".into()),
+                ("prefs".into(), "{\n \"a\": 1\n}".into()),
+                ("note".into(), "x".repeat(200)),
+            ]),
+            next: None,
+        };
+        let table = KvTable::from_typed(&typed).unwrap();
+        let mut d = Detail::with_doc("h", None, table.doc()).with_table(table);
+        let doc = d.doc();
+        assert_eq!(doc.line(0), "field | value");
+        assert_eq!(doc.line(1), "------+------");
+        assert_eq!(doc.line(3), "prefs | {\"a\":1}");
+        assert_eq!(
+            code(&mut d, KeyCode::Enter),
+            DetailAct::Note("Enter on a row opens its value".into())
+        );
+        // The viewer vocabulary over the table text.
+        k(&mut d, 'V');
+        k(&mut d, 'j');
+        assert_eq!(
+            k(&mut d, 'y'),
+            DetailAct::Copy("field | value\n------+------".into(), "2 line(s)".into())
+        );
+        assert_eq!(k(&mut d, 'i'), DetailAct::None, "i is inert");
+        // `.`: the rows whose field holds the text.
+        k(&mut d, '.');
+        for c in "PRE".chars() {
+            k(&mut d, c);
+        }
+        assert_eq!(
+            code(&mut d, KeyCode::Enter),
+            DetailAct::Note("1 field of 3 hold `PRE`".into())
+        );
+        assert_eq!(d.doc().lines(), 3);
+        assert_eq!(d.table_rows(), Some((1, 3)));
+        // `Enter` on the row: the value, pretty, full size; `Esc` back.
+        k(&mut d, 'j');
+        k(&mut d, 'j');
+        assert!(matches!(code(&mut d, KeyCode::Enter), DetailAct::Note(_)));
+        assert!(d.zoomed() && d.view.full);
+        assert_eq!(d.doc().text, "{\n  \"a\": 1\n}");
+        assert_eq!(
+            k(&mut d, 'm'),
+            DetailAct::Note("m reads more of a large S3 object".into())
+        );
+        assert_eq!(code(&mut d, KeyCode::Esc), DetailAct::None);
+        assert!(
+            !d.zoomed() && d.doc().lines() == 3,
+            "back on the filtered table"
+        );
+        assert_eq!(
+            code(&mut d, KeyCode::Esc),
+            DetailAct::Note("filter cleared".into())
+        );
+        assert_eq!(d.doc().lines(), 5);
+        assert_eq!(
+            k(&mut d, 'm'),
+            DetailAct::Note("the whole hash is read".into())
+        );
+        assert_eq!(code(&mut d, KeyCode::Esc), DetailAct::Back);
+        // A list with more: `m` asks for the page after.
+        let list = Typed {
+            kind: "list".into(),
+            len: Some(450),
+            shape: Shape::List {
+                start: 0,
+                items: vec!["a".into(); 200],
+            },
+            next: Some(PageAt::List(200)),
+            ..typed
+        };
+        let table = KvTable::from_typed(&list).unwrap();
+        let mut d = Detail::with_doc("l", None, table.doc()).with_table(table);
+        assert_eq!(
+            k(&mut d, 'm'),
+            DetailAct::MoreKv("h".into(), PageAt::List(200), Some(450))
+        );
+        d.more_rows(
+            Shape::List {
+                start: 200,
+                items: vec!["b".into(); 200],
+            },
+            Some(PageAt::List(400)),
+        );
+        assert_eq!(d.table_rows(), Some((400, 400)));
+        assert_eq!(d.doc().line(202), "200   | b");
     }
 
     fn wait_filter(d: &mut Detail) {

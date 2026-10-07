@@ -62,6 +62,9 @@ pub struct Pane {
     pub height: usize,
     /// How many row lines the last frame built (the windowing check).
     pub built: usize,
+    /// Drawn on the bottom border (a DynamoDB query's condition and
+    /// counts).
+    pub footer: Option<String>,
 }
 
 impl Pane {
@@ -205,13 +208,19 @@ impl Pane {
         if self.prompt.is_none() && !self.filter.is_empty() {
             title.push_str(&format!("  /{}", self.filter));
         }
-        let block = Block::default()
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .title(format!(
                 " {} ",
                 sanitize(&title, 0, area.width.saturating_sub(4) as usize)
             ))
             .border_style(border(focused));
+        if let Some(f) = &self.footer {
+            block = block.title_bottom(format!(
+                " {} ",
+                sanitize(f, 0, area.width.saturating_sub(4) as usize)
+            ));
+        }
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let typing = self.prompt.is_some() as usize;

@@ -290,13 +290,13 @@ A view that can't run shows what to set instead of a list.
 Valkey connections live in the app, not in a profile: the
 `cloud/valkey` table, one row per connection. You enter one field by
 field, the way the Redis VS Code extension asks: **alias, host, port,
-user, password, timeout, TLS, IAM auth, cache name** - no URL. The Valkey view's
+user, password, timeout, TLS, IAM auth, cache name, serverless** - no URL. The Valkey view's
 left pane lists them in two sections:
 
 | Section | user | password | TLS |
 | --- | --- | --- | --- |
 | `[aws]` | typed (optional) | **by default** typed (optional; masked): the cluster's `AUTH` password - an ElastiCache auth token. No AWS credentials are used (your session token is only for S3 / DynamoDB) | always on |
-| `[aws]` with **IAM auth `[x]`** | the IAM user: required in the form (a CLI row without `--user` takes the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials for the **cache name** (the replication group / serverless cache; empty = the host's first label; `VALKEY_SERVERLESS` from the profile) | always on |
+| `[aws]` with **IAM auth `[x]`** | the IAM user: required in the form (a CLI row without `--user` takes the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials for the **cache name** (the replication group / serverless cache; empty = the host's first label); **serverless `[x]`** signs it with `ResourceType=ServerlessCache` (off: the profile's `VALKEY_SERVERLESS`, for older setups) | always on |
 | `[manual]` | typed (optional) | typed (optional; masked) | the toggle |
 
 An empty user with a password sends `AUTH <password>`; a user and a
@@ -313,8 +313,8 @@ password `AUTH <user> <password>`; neither, no `AUTH` at all.
 user:*  12
 ```
 
-A row shows `alias  host:port[/db][ tls][ iam][ cache <name>]` - never
-the password.
+A row shows `alias  host:port[/db][ tls][ iam][ cache <name>][ serverless]`
+- never the password.
 
 A profile that still sets `VALKEY_URL` or `VALKEY_HOST` (legacy) adds
 the `profile` entry under the section its keys imply (`VALKEY_URL`:
@@ -346,6 +346,7 @@ The form:
 | TLS        [x] aws: always on                                     |
 | IAM auth   [ ]                                                    |
 | cache name [IAM auth only                                         |
+| serverless [ ] IAM auth only                                      |
 |  Enter save   Tab next field   Esc cancel                         |
 +-------------------------------------------------------------------+
 ```
@@ -358,9 +359,12 @@ makes the user required (`user: IAM auth signs the token for a user`
 when it is empty) and opens **cache name** - the ElastiCache cache the
 token is signed for, which is often not the endpoint's first label
 (`master.prod-cache-x...` is cache `prod-cache`); empty keeps the first
-label (what connections saved before the field do). Off again, the password
-is back and the cache name reads `IAM auth only`. In `[manual]` the
-IAM and cache name rows read `manual: n/a`. Saving checks the alias (non-empty, unique,
+label (what connections saved before the field do) - and **serverless**,
+for an ElastiCache Serverless cache (the token then carries
+`ResourceType=ServerlessCache`; a new form starts it on when the
+profile says `VALKEY_SERVERLESS=true`). Off again, the password
+is back and the cache name and serverless read `IAM auth only`. In `[manual]` the
+IAM, cache name and serverless rows read `manual: n/a`. Saving checks the alias (non-empty, unique,
 `letters digits - _ .`, not `profile`; stored lowercase), the host
 (non-empty, no scheme or path), the port (1..65535) and the timeout
 (100..120000 ms); a problem shows in the form's bottom line and the
@@ -376,6 +380,8 @@ printf '%s\n' "$TOKEN" | kludge cloud valkey add prod-cache --aws \
 kludge cloud valkey add iam-cache --aws --host cache-2.abc.cache.amazonaws.com --user app --iam
 kludge cloud valkey add prod --aws --host master.prod-cache-x.use1.cache.amazonaws.com \
     --user app --iam --cache prod-cache
+kludge cloud valkey add sls --aws --host my-cache-x1.serverless.use1.cache.amazonaws.com \
+    --user app --iam --serverless
 printf '%s\n' "$PW" | kludge cloud valkey add local --manual --host 127.0.0.1 \
     --user me --password-stdin [--tls|--no-tls] [--port 6379] [--timeout 5000] [--db 0]
 kludge cloud valkey add local redis://:secret@127.0.0.1:6379/0 --manual   # a url still works
@@ -385,10 +391,11 @@ kludge cloud valkey rm local
 A url is parsed into the same fields (with no `--aws` / `--manual` the
 url decides: `user:password@`, or a `redis[s]://` url with no user, is
 `manual`; a bare `host[:port]` or `rediss://user@host` is `aws`; `--iam`
-only with `--aws`, never with `--password-stdin`; `--cache <name>` only
-with `--aws --iam`). `list` prints alias, section, `host:port`, `tls` /
-`-`, `iam` / `-`, the user and `cache <name>` when set - never the
-password.
+only with `--aws`, never with `--password-stdin`; `--cache <name>` and
+`--serverless` only with `--aws --iam`). `list` prints alias, section,
+`host:port`, `tls` / `-`, `iam` / `-`, the user, `cache <name>` and
+`serverless` when set - never the password. The row's JSON has
+`"serverless": true` on such a connection; a row without it reads off.
 
 Connections saved by an earlier version (a stored `url`) keep working: they are
 read by parsing the url into the fields and written in the new shape on
@@ -460,10 +467,11 @@ configured service fails, or when nothing is configured at all; else 0.
 | `j` / `k`, arrows, `PgDn` / `PgUp`, `g` | Move |
 | `Enter` / `l` / `Right` | Drill in: a namespace, bucket or table fills the middle; a prefix descends; a key, object or item opens in the detail |
 | `h` / `Left` / `Backspace` | Middle: up a prefix (S3); at the top, back to the left pane. The parent's cursor and scroll come back |
-| `/` | Filter, live as you type: buckets / tables / namespaces by name, S3 prefixes and objects by name, DynamoDB items by **any attribute's text**, Valkey keys by name. `Enter` keeps it (shown in the title), `Esc` clears it. Valkey: `Enter` also makes it the server-side `SCAN MATCH` (a bare word is `*word*` inside the namespace; `user:*` as written), with the local filter kept on top |
+| `/` | Filter, live as you type: buckets / tables / namespaces by name, S3 prefixes and objects by name, DynamoDB items by **any attribute's text**, Valkey keys by name. `Enter` keeps it (shown in the title), `Esc` clears it. Valkey: `Enter` also makes it the server-side `SCAN MATCH` (a bare word is `*word*` inside the namespace; `user:*` as written), with the local filter kept on top. DynamoDB items: `Enter` on a **condition expression** (`status = "active" AND age > 30`) scans the table with it as a `FilterExpression` instead (see [DynamoDB queries](#dynamodb-queries-and-filter-expressions)) |
 | `?` | Valkey: search the **values** of the listed keys (`Enter` starts it) |
 | `G` | Middle: to the end, and keep loading pages until there are no more (`Esc` stops; 100,000 rows at most) |
-| `m` | Middle: the next page now. Reaching the end of the list loads it too |
+| `m` | Middle: the next page now. Reaching the end of the list loads it too (DynamoDB: `n` too) |
+| `Q` | DynamoDB items: the query form (see below) |
 | `y` | Copy the row: the key / namespace, `s3://bucket/key`, the table, the item as JSON |
 | `Esc` | Clear the filter (Valkey: and the `MATCH` pattern, and value-search hits) |
 
@@ -493,7 +501,9 @@ anything:
 | `f` | Full size: the detail takes the tab (`f`, `q` or `Esc` back) |
 | `.` | A JSON path filter: `.a.b[0]`, `["a b"]`; `.` alone (or `Esc`) clears it |
 | `r` | DynamoDB item: the raw, attribute-typed JSON (`{"S": "Ada"}`) instead of the plain one |
-| `m` | S3 object: read the next 1 MB |
+| `m` | S3 object: read the next 1 MB. A Valkey list / set / sorted set: the next 200 |
+| `Enter` | A Valkey table row (hash field, list / set element, sorted-set member, stream entry): its value full size, pretty JSON when it is JSON (`Esc` back to the table) |
+| `.` (a Valkey table) | Only the rows whose left column (field, index, score, id) holds the text, ignoring case; empty (or `Esc`) shows all again |
 | `z h` / `z l` | Scroll sideways (the view also follows the cursor) |
 | `h` at column 0, `Backspace`, `Esc` | Back to the middle (`Esc` clears a selection, search or filter first) |
 
@@ -501,10 +511,37 @@ Nothing in the detail edits: `i a o d c x p u` do nothing, and the
 title says `read-only` (`VISUAL read-only` / `V-LINE read-only` while
 selecting).
 
-- **Valkey**: a string is shown as stored (pretty JSON when it is
-  JSON); a hash is a JSON object, a list an array, a set a sorted
-  array, a sorted set an array of `{"member", "score"}` (collections
-  up to 1000 elements). The line above says the type and TTL.
+- **Valkey**: the line above says the type, the TTL, the encoding
+  (`OBJECT ENCODING`), the memory (`MEMORY USAGE`) and the length -
+  each left out when the server refuses it (ElastiCache Serverless
+  refuses some). The value is shown in its shape:
+
+  | Type | Shown as | Read with |
+  | --- | --- | --- |
+  | string | as stored; pretty JSON when it is JSON | `GET` |
+  | hash | `field \| value` | `HGETALL` |
+  | list | `index \| value`, 200 at a time (`m` more) | `LRANGE` |
+  | set | `index \| value`, 200 at a time (`m` more) | `SSCAN` |
+  | sorted set | `score \| member`, 200 at a time (`m` more) | `ZRANGE ... WITHSCORES` |
+  | stream | `id \| fields`, the last 100 entries, newest first | `XREVRANGE ... COUNT 100` |
+
+  A value on a row is one line: JSON compacted, newlines shown as `\n`,
+  cut at 80 characters with `...`. `Enter` on the row opens it whole
+  (full size, pretty JSON, foldable); `Esc` goes back to the table.
+  `.` filters the rows by their left column. The title counts the rows
+  read (`200 of 450 (m more)`).
+
+  ```
+  | profile:1  L1/6 read-only | 4 of 4 ---------------- |
+  | hash  no ttl  listpack  4 fields                     |
+  | field | value                                        |
+  | ------+------                                        |
+  | name  | Ada                                          |
+  | prefs | {"theme":"dark","size":12}                   |
+  ```
+
+  The key list shows each key's type badge (`str hash list set zset
+  strm`) and TTL: `zset board  ttl 300s`.
 - **S3**: the line above has the size, type, date and ETag. Text and
   JSON are shown directly (JSON pretty-printed, foldable); binary
   shows what it is, its size and the first 256 bytes in hex (`s`
@@ -519,6 +556,78 @@ Every list and every body is drawn a window at a time, so a 10k-key
 list, a 100k-line JSON body or a 16 MB object scroll as fast as short
 ones. Text that isn't printable ASCII is shown as `?` (control
 characters as `.`); `y` copies the real text.
+
+### DynamoDB queries and filter expressions
+
+`Q` in a table's items opens the query form. `DescribeTable` (read
+when the table opens) gives the key schema, the indexes and the key
+types; a role refused `DescribeTable` can scan but not query.
+
+```
++ query orders ------------------------------------------------------+
+| index       table [by-status] by-total  by-customer-total          |
+| status =   [open                                                  ]|
+| created    [none] =  <  <=  >  >=  begins_with  between            |
+| value      [-                                                     ]|
+| and        [between only                                          ]|
+| filter     [total > 10                                            ]|
+| limit      [100                                                   ]|
+| order      [asc] desc                                              |
+| consistent [ ] global index: eventual only                         |
+|  Enter query   Tab next field   Esc cancel                         |
++--------------------------------------------------------------------+
+```
+
+- **index**: the table or one of its global / local secondary indexes
+  (`Left` / `Right`); the key names follow it.
+- **`<partition key> =`**: the value. It is typed by the attribute's
+  declared type (`S` / `N`), else a number when it reads as one;
+  `"..."` forces a string.
+- **sort key**: `none = < <= > >= begins_with between`, its value, and
+  for `between` the second (`and`). An index with no sort key has none.
+- **filter**: a condition expression on the other attributes (below).
+- **limit**: items DynamoDB evaluates per request - one page (`n`
+  loads the next, from `LastEvaluatedKey`).
+- **order**: `asc` / `desc` (`ScanIndexForward`).
+- **consistent**: a strongly consistent read (the table and local
+  indexes; a global index is eventual only).
+
+`Enter` runs it on a worker; the items pane shows the results titled
+`orders (query)  50 of ?`, the status row and the pane's bottom border
+say the condition and the counts (`50/50 scanned  n more  query
+by-status: status = "open" and created >= 1100 | filter total > 10 |
+desc`). `Q` again reopens the form as you left it. `Esc` (with no text
+filter) goes back to the table's scan. `s` exports what the query
+returns - every page, the same request.
+
+**Filter expressions** are typed with literals - no placeholders:
+
+```
+status = "active" AND age > 30 AND contains(tags, "x")
+(kind = "a" OR kind = "b") AND NOT attribute_exists(deleted_at)
+size(items) >= 3 AND meta.owner.name <> "bot" AND items[0].sku IN ("x1", "x2")
+price BETWEEN 10 AND 20 AND begins_with(sk, "order#") AND attribute_type(n, "N")
+```
+
+Comparisons `= <> != < <= > >=`, `BETWEEN .. AND ..`, `IN (...)`,
+`AND` / `OR` / `NOT` (any case) and parentheses; the functions
+`attribute_exists`, `attribute_not_exists`, `attribute_type`,
+`begins_with`, `contains` and `size`; dotted paths and `[n]` list
+indexes; literals `"text"` (or `'text'`), numbers, `true` / `false`,
+`null`. A name that clashes with a keyword goes in backticks (`` `and`
+``, `` `first name` ``). kludge sends the placeholder form DynamoDB
+wants: every name aliased (`#n0`) - so reserved words like `status`,
+`name` or `size` just work - and every literal a typed value (`:v0` ->
+`{"S": "active"}`, `{"N": "30"}`, `{"BOOL": true}`, `{"NULL": true}`).
+A mistake is named by column: `filter: col 7: expected a value ...`.
+
+The same expressions work with `/` in the items pane: `Enter` on text
+that parses scans the table with it as a `FilterExpression` (title
+`orders (filter)`, the counts `125/250 scanned` - `Count` /
+`ScannedCount`); text that doesn't parse stays the plain text filter of
+the loaded items, and the status row says so (`plain-text filter of
+the loaded items (not an expression: col 5: ...)`). `Esc` clears the
+text filter first, then the expression (back to the scan).
 
 ### Valkey value search (`?`)
 
@@ -543,8 +652,8 @@ writes depends on the pane:
 | S3 detail | the whole object body (read in 8 MB ranges) | as stored |
 | S3 middle | the prefix listing, every page (the filter applied) | CSV: `kind,key,size,modified,etag` (`kind` is `prefix` / `object`) |
 | DynamoDB detail | the item as shown (plain, or raw after `r`) | JSON |
-| DynamoDB middle | every item of the table's scan (the filter applied), or the selected item | JSON lines (one plain item per line), or CSV (the key attributes first, then every other attribute name seen, sorted; nested values as JSON) |
-| Valkey detail | the key's value: a string as stored, a collection as JSON | as stored / JSON |
+| DynamoDB middle | every item of the table's scan, filter-expression scan or query (the same request, every page; the text filter applied), or the selected item | JSON lines (one plain item per line), or CSV (the key attributes first, then every other attribute name seen, sorted; nested values as JSON) |
+| Valkey detail | the key's value: a string as stored, a collection as JSON (up to 1000 elements) | as stored / JSON |
 | Valkey middle | the listed keys (filter and value-search hits applied) | JSON (an array of `{"key", "type", "ttl", "value"}`) or JSON lines |
 
 The export runs on a worker with its progress in the status row;
@@ -623,15 +732,17 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
 
 - An HTTP account login (an endpoint instead of a command): the
   `TokenExchange` trait is there for it.
-- DynamoDB queries (the middle pane is a scan), Valkey writes, S3
-  multipart uploads.
+- Valkey writes, S3 multipart uploads, hash paging (`HSCAN`: a hash is
+  read whole).
 
 ## Limits
 
 | What | Limit |
 | --- | --- |
 | A Valkey page | 1000 keys (`SCAN COUNT 1000`, up to 20 calls a page) |
-| A Valkey collection in the detail | 1000 elements |
+| A Valkey list / set / sorted set in the detail | 200 a page (`m` more); a stream: the last 100 entries; a hash: whole |
+| A Valkey value on a table row | 80 characters (`Enter` shows it whole) |
+| A DynamoDB query page | the form's `limit` (100), one request (`n` more) |
 | `?` value search | `[cloud] value_search_max_keys` keys (2000) |
 | A DynamoDB page | 1000 items (up to 20 requests) |
 | `G` | stops at 100,000 rows (`G` again goes on) |

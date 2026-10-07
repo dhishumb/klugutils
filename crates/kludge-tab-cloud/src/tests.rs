@@ -149,7 +149,7 @@ fn three_views_render_with_mocks() {
             && s.contains("[manual]  1")
             && s.contains("@ profile  VALKEY_U")
             && s.contains("user:*  2")
-            && s.contains("zset  ttl 90s"),
+            && s.contains("zset leaderboard  ttl 90s"),
         "{s}"
     );
     assert!(
@@ -162,13 +162,13 @@ fn three_views_render_with_mocks() {
     );
     // Valkey via VALKEY_URL needs no credentials: none were fetched.
     assert!(s.contains("creds:static"), "{s}");
-    // Sorted: leaderboard first. A zset as JSON members with scores.
+    // Sorted: leaderboard first. A zset as a score | member table.
     assert_eq!(t.focus(), Focus::Middle);
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
-        s.contains("leaderboard  L1/") && s.contains("\"member\": \"ada\""),
+        s.contains("leaderboard  L1/") && s.contains("42    | ada"),
         "{s}"
     );
     assert_eq!(t.focus(), Focus::Detail);
@@ -178,7 +178,7 @@ fn three_views_render_with_mocks() {
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
-        s.contains("hash  no ttl") && s.contains("\"role\": \"admin\""),
+        s.contains("hash  no ttl") && s.contains("role  | admin"),
         "{s}"
     );
 
@@ -2307,16 +2307,16 @@ fn value_search_hits_open_in_a_vim_viewer() {
     let (mut t, clip) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
     press(&mut t, KeyCode::Char('?'));
-    typ(&mut t, "admin\n");
+    typ(&mut t, "lang\n");
     settle(&mut t);
-    assert!(screen(&mut t).contains("?admin: 1 hit"));
+    assert!(screen(&mut t).contains("?lang: 1 hit"));
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
     assert_eq!(t.focus(), Focus::Detail);
     assert!(t.claims_digit_key('7') && t.claims_help_key());
     let s = screen(&mut t);
     assert!(
-        s.contains("\"role\": \"admin\"") && s.contains("read-only"),
+        s.contains("\"lang\": \"en\"") && s.contains("read-only"),
         "{s}"
     );
     // `2j` from the top, then back up; `w` onto the key, `$` the end.
@@ -2324,20 +2324,20 @@ fn value_search_hits_open_in_a_vim_viewer() {
     typ(&mut t, "Vjy");
     assert_eq!(
         *clip.lock().unwrap(),
-        "  \"name\": \"Ada\",\n  \"role\": \"admin\""
+        "  \"name\": \"Ada\",\n  \"lang\": \"en\""
     );
     typ(&mut t, "Y");
     assert_eq!(
         *clip.lock().unwrap(),
-        "{\n  \"name\": \"Ada\",\n  \"role\": \"admin\"\n}"
+        "{\n  \"name\": \"Ada\",\n  \"lang\": \"en\"\n}"
     );
     // `i` does nothing to the value; `/` finds inside it, `v e y` a word.
     typ(&mut t, "i");
-    typ(&mut t, "gg/role\n");
+    typ(&mut t, "gg/lang\n");
     typ(&mut t, "vey");
-    assert_eq!(*clip.lock().unwrap(), "role");
+    assert_eq!(*clip.lock().unwrap(), "lang");
     typ(&mut t, "0wye");
-    assert_eq!(*clip.lock().unwrap(), "\"role", "y + e: to the word's end");
+    assert_eq!(*clip.lock().unwrap(), "\"lang", "y + e: to the word's end");
     // `Esc` drops the search, then leaves the detail.
     press(&mut t, KeyCode::Esc);
     press(&mut t, KeyCode::Esc);
@@ -2508,4 +2508,460 @@ fn the_connection_form_takes_a_cache_name_for_aws_iam() {
     t.conn_form(Some(&c), None);
     let s = screen(&mut t);
     assert!(s.contains("cache name [prod-cache"), "{s}");
+}
+
+/// Plan test 4 (the form half): `serverless` is an `aws` + IAM toggle,
+/// prefilled from the profile's `VALKEY_SERVERLESS`, stored on the row
+/// and applied as `VALKEY_SERVERLESS=true`.
+#[test]
+fn the_connection_form_takes_serverless_for_aws_iam() {
+    use crate::connections::ConnStore;
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(
+        &mocks,
+        CloudEnv::new(
+            "dev",
+            vec![
+                ("AWS_REGION".into(), "us-east-1".into()),
+                ("VALKEY_SERVERLESS".into(), "true".into()),
+            ],
+            vec![],
+        ),
+    );
+    let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
+    t.set_conn_store(store.clone());
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('n'));
+    let s = screen(&mut t);
+    assert!(s.contains("serverless [x] manual: n/a"), "prefilled: {s}");
+    typ(&mut t, "sls");
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Right);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("serverless [x] IAM auth only"),
+        "aws, IAM off: {s}"
+    );
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "my-cache-x1.serverless.use1.cache.amazonaws.com");
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "app");
+    // password, timeout, (TLS skipped) IAM: on; cache name; serverless.
+    for _ in 0..3 {
+        press(&mut t, KeyCode::Tab);
+    }
+    press(&mut t, KeyCode::Char('y'));
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Tab);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("serverless [x]") && !s.contains("serverless [x] IAM"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('n'));
+    assert!(screen(&mut t).contains("serverless [ ]"));
+    press(&mut t, KeyCode::Char('y'));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let c = store.get("sls").unwrap().expect("saved");
+    assert!(c.iam && c.serverless, "{c:?}");
+    assert!(c.display().ends_with(" serverless"));
+    let e = c.apply(&configured_env("dev")).unwrap();
+    assert_eq!(e.get("VALKEY_SERVERLESS"), Some("true"));
+    t.conn_form(Some(&c), None);
+    assert!(screen(&mut t).contains("serverless [x]"));
+}
+
+/// Plan test 2 (the tab half): `Q` on a table with indexes opens the
+/// query form; a GSI query with a sort condition, a filter, a limit and
+/// desc reaches the mock as `IndexName` / `ScanIndexForward` / `Limit`;
+/// `n` sends `ExclusiveStartKey`; `s` exports the query's items; `Esc`
+/// goes back to the scan.
+#[test]
+fn query_form_runs_pages_exports_and_esc_restores_the_scan() {
+    let dir = std::env::temp_dir().join(format!("kludge-cloud-query-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mocks = Mocks::typed();
+    let (mut t, _) = tab_in(&mocks, configured_env("dev"), dir.clone());
+    switch(&mut t, '3');
+    settle(&mut t);
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("orders  250") && s.contains("250/250 scanned  scan"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('Q'));
+    let s = screen_at(&mut t, 120, 40);
+    assert!(
+        s.contains("query orders")
+            && s.contains("[table]")
+            && s.contains("by-status")
+            && s.contains("by-customer-total")
+            && s.contains("customer =")
+            && s.contains("between"),
+        "{s}"
+    );
+    // index: by-status (a GSI: no consistent read).
+    press(&mut t, KeyCode::Up);
+    press(&mut t, KeyCode::Right);
+    press(&mut t, KeyCode::Down);
+    typ(&mut t, "open");
+    press(&mut t, KeyCode::Down);
+    for _ in 0..5 {
+        press(&mut t, KeyCode::Right);
+    }
+    press(&mut t, KeyCode::Down);
+    typ(&mut t, "1100");
+    // `and` is closed (not between): the next field is the filter.
+    press(&mut t, KeyCode::Down);
+    typ(&mut t, "total > 10");
+    press(&mut t, KeyCode::Down);
+    for _ in 0..3 {
+        press(&mut t, KeyCode::Backspace);
+    }
+    typ(&mut t, "50");
+    press(&mut t, KeyCode::Down);
+    press(&mut t, KeyCode::Right);
+    let s = screen_at(&mut t, 120, 40);
+    assert!(
+        s.contains("status =") && s.contains("global index: eventual only") && s.contains("[desc]"),
+        "{s}"
+    );
+    assert!(t.captures_input(), "the form has the keys");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("orders (query)  50 of ?"), "{s}");
+    assert!(
+        s.contains("50/50 scanned  n more  query by-sta"),
+        "the footer: {s}"
+    );
+    assert!(
+        t.status_text().contains(
+            "query by-status: status = \"open\" and created >= 1100 | filter total > 10 | desc"
+        ),
+        "{}",
+        t.status_text()
+    );
+    assert!(s.contains("customer=c2  created=1248"), "newest first: {s}");
+    let body = mocks.ddb.bodies().last().cloned().unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "TableName": "orders",
+            "IndexName": "by-status",
+            "Limit": 50,
+            "ScanIndexForward": false,
+            "KeyConditionExpression": "#k0 = :k0 AND #k1 >= :k1",
+            "FilterExpression": "#n0 > :v0",
+            "ExpressionAttributeNames": {"#k0": "status", "#k1": "created", "#n0": "total"},
+            "ExpressionAttributeValues": {":k0": {"S": "open"}, ":k1": {"N": "1100"}, ":v0": {"N": "10"}},
+        })
+    );
+    // `n`: the next page from LastEvaluatedKey (table + index keys).
+    press(&mut t, KeyCode::Char('n'));
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("orders (query)  75"), "{s}");
+    assert!(s.contains("75/75 scanned  query"), "{s}");
+    let body = mocks.ddb.bodies().last().cloned().unwrap();
+    assert_eq!(
+        body["ExclusiveStartKey"],
+        json!({"customer": {"S": "c2"}, "created": {"N": "1150"}, "status": {"S": "open"}})
+    );
+    assert_eq!(
+        (&body["IndexName"], &body["Limit"]),
+        (&json!("by-status"), &json!(50))
+    );
+    // `s`: the export runs the same query, paginated.
+    press(&mut t, KeyCode::Char('s'));
+    assert!(screen(&mut t).contains("export items of orders (query)"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let out = std::fs::read_to_string(dir.join("orders.jsonl")).unwrap();
+    assert_eq!(out.lines().count(), 75);
+    assert!(out.lines().all(|l| l.contains("\"open\"")), "{out}");
+    let last = mocks.ddb.bodies().last().cloned().unwrap();
+    assert_eq!(last["KeyConditionExpression"], "#k0 = :k0 AND #k1 >= :k1");
+    assert!(last.get("ExclusiveStartKey").is_none(), "from the start");
+    // `Q` again: the last form, as typed.
+    press(&mut t, KeyCode::Char('Q'));
+    assert!(screen_at(&mut t, 120, 40).contains("total > 10"));
+    press(&mut t, KeyCode::Esc);
+    // `Esc`: back to the scan.
+    press(&mut t, KeyCode::Esc);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("orders  250") && !s.contains("(query)"), "{s}");
+    assert!(t.status_text().contains("query cleared: the scan"));
+    assert_eq!(calls(&mocks.ddb.calls).last().unwrap(), "Scan orders");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan test 3: `/` with a condition expression scans with a
+/// `FilterExpression`; plain text filters the loaded items and the
+/// status says it is not an expression; `Esc` twice: the text, then the
+/// expression.
+#[test]
+fn slash_expressions_filter_the_scan_and_plain_text_stays_local() {
+    let mocks = Mocks::typed();
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    switch(&mut t, '3');
+    settle(&mut t);
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    typ(&mut t, "/status = \"shipped\" AND total >= 200\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("orders (filter)  25"), "{s}");
+    assert!(s.contains("25/250 scanned  filter status = "), "{s}");
+    assert!(
+        t.status_text()
+            .contains("filter expression (scan): #n0 = :v0 AND #n1 >= :v1"),
+        "{}",
+        t.status_text()
+    );
+    assert!(calls(&mocks.ddb.calls).contains(&"Scan orders #n0 = :v0 AND #n1 >= :v1".to_string()));
+    let body = mocks.ddb.bodies().last().cloned().unwrap();
+    assert_eq!(
+        (
+            &body["FilterExpression"],
+            &body["ExpressionAttributeNames"],
+            &body["ExpressionAttributeValues"]
+        ),
+        (
+            &json!("#n0 = :v0 AND #n1 >= :v1"),
+            &json!({"#n0": "status", "#n1": "total"}),
+            &json!({":v0": {"S": "shipped"}, ":v1": {"N": "200"}})
+        )
+    );
+    let scans = calls(&mocks.ddb.calls).len();
+    // Plain text: the loaded items, no request.
+    typ(&mut t, "/1249\n");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("created=1249") && !s.contains("created=1247"),
+        "{s}"
+    );
+    assert!(
+        t.status_text()
+            .contains("plain-text filter of the loaded items (not an expression: col 5"),
+        "{}",
+        t.status_text()
+    );
+    assert_eq!(calls(&mocks.ddb.calls).len(), scans, "no request");
+    press(&mut t, KeyCode::Esc);
+    assert!(screen(&mut t).contains("orders (filter)  25"));
+    press(&mut t, KeyCode::Esc);
+    settle(&mut t);
+    assert!(screen(&mut t).contains("orders  250"));
+    assert!(t.status_text().contains("filter cleared: the scan"));
+    assert_eq!(calls(&mocks.ddb.calls).last().unwrap(), "Scan orders");
+}
+
+/// Plan test 5: the typed views against the loopback fake Valkey
+/// (`RealValkey` end to end): badges and TTL in the key list, a zset /
+/// list / set paged by 200 with `m`, a stream newest first, a string,
+/// JSON pretty, a hash as `field | value` with `.` filtering the fields
+/// and `Enter` opening a value full size; `MEMORY USAGE` refused and
+/// skipped.
+#[test]
+fn typed_values_against_a_fake_valkey() {
+    use crate::valkey::{RealValkey, fake};
+    let (port, log) = rt().block_on(fake::serve(fake::sample()));
+    let mocks = Mocks::sample();
+    let b = Backends {
+        kv: Arc::new(RealValkey::default()),
+        ..mocks.backends()
+    };
+    let env = CloudEnv::new(
+        "dev",
+        vec![("VALKEY_URL".into(), format!("redis://127.0.0.1:{port}"))],
+        vec![],
+    );
+    let mut t = tab_over(b, env);
+    settle(&mut t);
+    let s = screen(&mut t);
+    for row in [
+        "zset board  ttl 300s",
+        "strm events  no ttl",
+        "str  plain  ttl 120s",
+        "hash profile:1  no ttl",
+        "list queue  no ttl",
+        "set  tags  no ttl",
+        "str  user:1  no ttl",
+    ] {
+        assert!(s.contains(row), "{row}:\n{s}");
+    }
+    let sent = |c: &str| log.lock().unwrap().iter().any(|l| l == c);
+    // zset: score | member, 200 at a time.
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("zset  ttl 300s  listpack  450 members")
+            && s.contains("score | member")
+            && s.contains("0     | p000")
+            && s.contains("200 of 450 (m more)"),
+        "{s}"
+    );
+    assert!(sent("MEMORY USAGE board"), "asked, refused, skipped");
+    press(&mut t, KeyCode::Char('m'));
+    settle(&mut t);
+    assert!(screen(&mut t).contains("400 of 450 (m more)"));
+    press(&mut t, KeyCode::Char('m'));
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('G'));
+    let s = screen(&mut t);
+    assert!(
+        s.contains("450 of 450") && !s.contains("(m more)") && s.contains("449   | p449"),
+        "{s}"
+    );
+    assert!(sent("ZRANGE board 400 599 WITHSCORES"));
+    // stream: newest first.
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("stream  no ttl  stream  3 entries")
+            && s.contains(r#"1700000000002-0 | {"type":"logout","user":"ada"}"#),
+        "{s}"
+    );
+    assert!(sent("XREVRANGE events + - COUNT 100"));
+    // string, as stored.
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("string  ttl 120s  embstr  9 bytes") && s.contains("just text"),
+        "{s}"
+    );
+    // hash: field | value; `.` filters the fields; Enter opens a value.
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("field | value")
+            && s.contains("name  | Ada")
+            && s.contains(r#"prefs | {"theme":"dark","size":12}"#)
+            && s.contains("note  | nnnn")
+            && !s.contains(
+                "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+            ),
+        "{s}"
+    );
+    typ(&mut t, ".ro\n");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("role  | admin") && !s.contains("name  | Ada") && s.contains(".ro 1/4"),
+        "{s}"
+    );
+    assert_eq!(t.focus(), Focus::Detail);
+    press(&mut t, KeyCode::Esc);
+    assert!(screen(&mut t).contains("name  | Ada"), "the filter cleared");
+    typ(&mut t, "jjjj\n");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("\"theme\": \"dark\"") && s.contains("field prefs (Esc table)"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Esc);
+    let s = screen(&mut t);
+    assert!(s.contains("prefs | {") && t.focus() == Focus::Detail, "{s}");
+    // list: index | value, paged.
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("index | value") && s.contains("0     | job-000") && s.contains("200 of 450"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('m'));
+    settle(&mut t);
+    assert!(screen(&mut t).contains("400 of 450 (m more)"));
+    assert!(sent("LRANGE queue 200 399"));
+    // set: SSCAN pages.
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("set  no ttl  listpack  450 members") && s.contains("200 of 450 (m more)"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('m'));
+    settle(&mut t);
+    assert!(screen(&mut t).contains("400 of 450"));
+    assert!(sent("SSCAN tags 200 COUNT 200"));
+    // a JSON string, pretty.
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("\"name\": \"Ada\"") && s.contains("\"tags\": ["),
+        "{s}"
+    );
+}
+
+/// A frame of a 10,000-field hash's typed view, and a 10-clause filter
+/// parse, timed. Run with `CARGO_TARGET_DIR=target/probe cargo test
+/// --release -p kludge-tab-cloud -- --ignored --nocapture measure_`.
+#[test]
+#[ignore]
+fn measure_hash_view_and_filter_parse() {
+    use crate::valkey::{Shape, Typed};
+    let typed = Typed {
+        key: "big".into(),
+        kind: "hash".into(),
+        ttl: -1,
+        encoding: Some("hashtable".into()),
+        memory: None,
+        len: Some(10_000),
+        shape: Shape::Hash(
+            (0..10_000)
+                .map(|i| {
+                    (
+                        format!("field:{i:05}"),
+                        format!("{{\"n\":{i},\"tag\":\"x\"}}"),
+                    )
+                })
+                .collect(),
+        ),
+        next: None,
+    };
+    let t0 = Instant::now();
+    let table = crate::detail::KvTable::from_typed(&typed).unwrap();
+    let doc = table.doc();
+    let layout = t0.elapsed();
+    let mut d = crate::detail::Detail::with_doc("big", None, doc).with_table(table);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let n = 200;
+    let t0 = Instant::now();
+    for i in 0..n {
+        d.view.cursor = (i * 37) % 10_000;
+        term.draw(|f| d.render(f, f.area(), true)).unwrap();
+    }
+    let frame = t0.elapsed() / n as u32;
+    let src = "a = 1 AND b <> \"x\" AND c < 3 AND d <= 4 AND e > 5 AND f >= 6 \
+               AND g BETWEEN 1 AND 9 AND h IN (\"a\", \"b\") AND begins_with(i, \"p\") \
+               AND contains(j.k[0], \"q\")";
+    let m = 10_000;
+    let t0 = Instant::now();
+    for _ in 0..m {
+        std::hint::black_box(crate::filter_expr::compile(std::hint::black_box(src)).unwrap());
+    }
+    let parse = t0.elapsed() / m;
+    eprintln!(
+        "hash 10k fields: layout {layout:?}, frame {frame:?} (built {} rows); filter 10 clauses: {parse:?} per compile",
+        d.view.built.get()
+    );
 }

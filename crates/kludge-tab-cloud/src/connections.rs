@@ -10,8 +10,9 @@
 //! ```
 //!
 //! (`user`, `password`, `db` and `cache` are left out when unset; `iam`
-//! is written for `aws` rows only, `cache` for `aws` + `iam` only - a row
-//! without it reads `None`.)
+//! is written for `aws` rows only, `cache` and `serverless` (written
+//! when true) for `aws` + `iam` only - a row without them reads `None` /
+//! `false`.)
 //!
 //! - **`auth: "manual"`** - user / password typed (both optional), TLS
 //!   as the toggle says, `db` a `SELECT` after `AUTH`.
@@ -23,7 +24,9 @@
 //!   `VALKEY_HOST`; the user is the connection's, else the profile's
 //!   `VALKEY_USER`; the cache name is the connection's `cache` (applied
 //!   as `VALKEY_CACHE`), else the host's first label;
-//!   `VALKEY_SERVERLESS` comes from the profile.
+//!   `serverless: true` signs the token with `ResourceType=ServerlessCache`
+//!   (applied as `VALKEY_SERVERLESS=true`); without it the profile's
+//!   `VALKEY_SERVERLESS` still counts (old setups).
 //!
 //! **Migration:** a v1 row (`{name, url, auth: "url" | "aws"}`) is read
 //! by parsing its URL into the fields ([`ValkeyConn::from_url`]); the
@@ -146,6 +149,10 @@ pub struct ValkeyConn {
     /// serverless cache) name the IAM token is signed for, applied as
     /// `VALKEY_CACHE`; `None` = the endpoint's first hostname label.
     pub cache: Option<String>,
+    /// `aws` + `iam` only: an ElastiCache Serverless cache (the token is
+    /// signed with `ResourceType=ServerlessCache`; applied as
+    /// `VALKEY_SERVERLESS=true`). Off: the profile's `VALKEY_SERVERLESS`.
+    pub serverless: bool,
 }
 
 impl fmt::Debug for ValkeyConn {
@@ -158,6 +165,7 @@ impl fmt::Debug for ValkeyConn {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("iam", &self.iam)
             .field("cache", &self.cache)
+            .field("serverless", &self.serverless)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
@@ -219,6 +227,7 @@ impl ValkeyConn {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             db: None,
             cache: None,
+            serverless: false,
         }
     }
 
@@ -254,7 +263,7 @@ impl ValkeyConn {
     }
 
     /// Where it points (the list row), never a secret:
-    /// `host:port[/db][ tls][ iam][ cache <name>]`.
+    /// `host:port[/db][ tls][ iam][ cache <name>][ serverless]`.
     pub fn display(&self) -> String {
         let mut s = format!("{}:{}", self.host, self.port);
         if let Some(db) = self.db {
@@ -268,6 +277,9 @@ impl ValkeyConn {
         }
         if let Some(c) = &self.cache {
             s.push_str(&format!(" cache {c}"));
+        }
+        if self.serverless {
+            s.push_str(" serverless");
         }
         s
     }
@@ -339,6 +351,7 @@ impl ValkeyConn {
         }
         if !self.iam {
             self.cache = None;
+            self.serverless = false;
         }
         Ok(self)
     }
@@ -399,6 +412,12 @@ impl ValkeyConn {
                 if let Some(c) = &self.cache {
                     add.push(("VALKEY_CACHE".into(), c.clone()));
                 }
+                // The connection's serverless flag; else the profile's
+                // VALKEY_SERVERLESS is kept (the fallback for old setups).
+                if self.serverless {
+                    add.push(("VALKEY_SERVERLESS".into(), "true".into()));
+                }
+                let serverless = self.serverless;
                 let mut keep_user = true;
                 if let Some(u) = &self.user {
                     add.push(("VALKEY_USER".into(), u.clone()));
@@ -412,7 +431,10 @@ impl ValkeyConn {
                 let drop: Vec<&str> = VALKEY_KEYS
                     .iter()
                     .copied()
-                    .filter(|k| !(*k == "VALKEY_SERVERLESS" || keep_user && *k == "VALKEY_USER"))
+                    .filter(|k| {
+                        !(*k == "VALKEY_SERVERLESS" && !serverless
+                            || keep_user && *k == "VALKEY_USER")
+                    })
                     .collect();
                 Ok(env.with_overrides(&drop, add))
             }
@@ -444,6 +466,9 @@ impl ValkeyConn {
         }
         if let Some(c) = self.cache.as_ref().filter(|_| self.iam) {
             v["cache"] = json!(c);
+        }
+        if self.iam && self.serverless {
+            v["serverless"] = json!(true);
         }
         v
     }
@@ -484,6 +509,10 @@ impl ValkeyConn {
             } else {
                 None
             },
+            serverless: iam
+                && v.get("serverless")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
         })
     }
 }
@@ -1214,5 +1243,68 @@ mod tests {
         .checked()
         .unwrap();
         assert_eq!(blank.cache, None);
+    }
+
+    /// Plan test 4: `serverless` on an `aws` + `iam` connection - the
+    /// JSON round trip (absent = false), `VALKEY_SERVERLESS=true` applied,
+    /// the IAM token signed with `ResourceType=ServerlessCache`; without
+    /// the flag the profile's `VALKEY_SERVERLESS` still counts; a non-IAM
+    /// row drops it.
+    #[test]
+    fn serverless_signs_a_serverless_token() {
+        use crate::auth::sigv4::{self, AmzTime, Key};
+        let host = "my-cache-x1y2z3.serverless.use1.cache.amazonaws.com";
+        let base = env(&[("AWS_REGION", "us-east-1")]);
+        let c = ValkeyConn {
+            iam: true,
+            serverless: true,
+            user: Some("app".into()),
+            ..ValkeyConn::new("sls", ConnAuth::Aws, host)
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(c.display(), format!("{host}:6379 tls iam serverless"));
+        let row = c.to_json();
+        assert_eq!(row["serverless"], true);
+        assert_eq!(ValkeyConn::from_json(&row), Some(c.clone()));
+        let mut old = row.clone();
+        old.as_object_mut().unwrap().remove("serverless");
+        assert!(
+            !ValkeyConn::from_json(&old).unwrap().serverless,
+            "absent = false"
+        );
+        let e = c.apply(&base).unwrap();
+        assert_eq!(e.get("VALKEY_SERVERLESS"), Some("true"));
+        let t = crate::valkey::target_from_env(&e).unwrap();
+        let (cache, serverless) = t.iam.clone().unwrap();
+        assert_eq!((cache.as_str(), serverless), ("my-cache-x1y2z3", true));
+        let key = Key {
+            access_key_id: "AKIDEXAMPLE",
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            session_token: None,
+        };
+        let at = AmzTime::parse("20150830T123600Z").unwrap();
+        let tok = sigv4::elasticache_token(key, "us-east-1", &cache, "app", serverless, &at);
+        assert!(tok.contains("ResourceType=ServerlessCache"), "{tok}");
+        // The profile key is the fallback for a connection without it.
+        let plain = ValkeyConn {
+            serverless: false,
+            ..c.clone()
+        };
+        assert!(plain.to_json().get("serverless").is_none());
+        let legacy = env(&[("AWS_REGION", "us-east-1"), ("VALKEY_SERVERLESS", "true")]);
+        let t = crate::valkey::target_from_env(&plain.apply(&legacy).unwrap()).unwrap();
+        assert!(t.iam.unwrap().1, "the profile's VALKEY_SERVERLESS");
+        let t = crate::valkey::target_from_env(&plain.apply(&base).unwrap()).unwrap();
+        assert!(!t.iam.unwrap().1);
+        // Not IAM: no serverless.
+        let pw = ValkeyConn {
+            iam: false,
+            password: Some("tok".into()),
+            ..c.clone()
+        }
+        .checked()
+        .unwrap();
+        assert!(!pw.serverless && pw.to_json().get("serverless").is_none());
     }
 }

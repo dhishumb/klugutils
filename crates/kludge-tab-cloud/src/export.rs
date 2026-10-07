@@ -32,7 +32,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::Backends;
 use crate::aws::{Access, CloudResult};
-use crate::dynamo;
+use crate::dynamo::{self, ItemSource};
 use crate::jobs::{self, Outcome};
 use crate::valkey;
 use crate::window::sanitize;
@@ -56,14 +56,16 @@ pub enum ExportSpec {
         prefix: String,
         filter: String,
     },
-    /// Items: `items` given (the selection) or the whole scan of `table`
-    /// (the filter applied to each item's text).
+    /// Items: `items` given (the selection) or every item `source` gives
+    /// (the pane's scan, filtered scan or query, paginated; the text
+    /// filter applied to each item's text).
     DdbItems {
         table: String,
         keys: Vec<(String, String)>,
         items: Option<Vec<Value>>,
         format: Format,
         filter: String,
+        source: ItemSource,
     },
     /// Keys as `{key, type, ttl, value}`.
     KvKeys { keys: Vec<String>, format: Format },
@@ -324,6 +326,7 @@ async fn write(
             items,
             format,
             filter,
+            source,
         } => {
             let f = filter.to_ascii_lowercase();
             let csv = *format == Format::Csv;
@@ -337,10 +340,25 @@ async fn write(
                         if stop() {
                             break;
                         }
-                        let page = b
-                            .ddb
-                            .scan(a, table, jobs::ITEMS_PAGE, start.as_ref())
-                            .await?;
+                        let page = match source {
+                            ItemSource::Scan(filter) => {
+                                b.ddb
+                                    .scan(
+                                        a,
+                                        table,
+                                        filter.as_deref(),
+                                        jobs::ITEMS_PAGE,
+                                        start.as_ref(),
+                                    )
+                                    .await?
+                            }
+                            // The pane's query, in pages of at least
+                            // `ITEMS_PAGE`.
+                            ItemSource::Query(q) => {
+                                let limit = q.limit.max(jobs::ITEMS_PAGE);
+                                b.ddb.query(a, table, q, limit, start.as_ref()).await?
+                            }
+                        };
                         n += emit_items(out, &page.items, &f, csv, &mut all).await?;
                         progress(Outcome::Progress(format!("export: {n} items")));
                         start = page.next;
@@ -436,6 +454,7 @@ pub enum Pending {
         keys: Vec<(String, String)>,
         selected: Option<Value>,
         filter: String,
+        source: ItemSource,
     },
     /// Valkey middle: choice `format` (json / jsonl).
     KvKeys { keys: Vec<String> },
@@ -565,6 +584,7 @@ impl ExportForm {
                 keys,
                 selected,
                 filter,
+                source,
             } => {
                 let format = match self.chosen("format") {
                     Some("csv") => Format::Csv,
@@ -584,6 +604,7 @@ impl ExportForm {
                     },
                     items,
                     format,
+                    source: source.clone(),
                 }
             }
             Pending::KvKeys { keys } => ExportSpec::KvKeys {
@@ -718,6 +739,7 @@ mod tests {
                 keys: vec![],
                 selected: Some(json!({"pk": {"S": "a"}})),
                 filter: "x".into(),
+                source: ItemSource::default(),
             },
         );
         let press = |f: &mut ExportForm, c: KeyCode| f.key(&KeyEvent::new(c, KeyModifiers::NONE));

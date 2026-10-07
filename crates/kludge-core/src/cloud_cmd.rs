@@ -9,7 +9,8 @@
 //! through the server when one is up, so its sessions drop their copies.
 //!
 //! `kludge cloud valkey list | add <name> --aws|--manual --host <h>
-//! [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>]]
+//! [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>]
+//! [--serverless]]
 //! [--tls|--no-tls] [--timeout <ms>] [--db <n>] | add <name> <url>
 //! [--aws|--manual] | rm
 //! <name>` manages the Valkey connections (`cloud/valkey`) straight in
@@ -70,7 +71,7 @@ pub(crate) fn check_text_with(
 }
 
 /// The `add` syntax, for errors.
-const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>]] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual] [--iam [--cache <name>]]";
+const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>] [--serverless]] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual] [--iam [--cache <name>] [--serverless]]";
 
 /// `kludge cloud valkey add <name> ...`: the connection the flags (or the
 /// URL) describe. `read_stdin` gives the password for `--password-stdin`.
@@ -90,6 +91,7 @@ fn valkey_add(
     let mut password_stdin = false;
     let mut iam = false;
     let mut cache = None;
+    let mut serverless = false;
     let mut it = rest.iter().copied();
     fn value<'a>(flag: &str, v: Option<&'a str>) -> color_eyre::Result<&'a str> {
         v.ok_or_else(|| eyre!("cloud valkey add: {flag} needs a value ({VALKEY_ADD_USAGE})"))
@@ -119,6 +121,7 @@ fn valkey_add(
             "--password-stdin" => password_stdin = true,
             "--iam" => iam = true,
             "--cache" => cache = Some(value(a, it.next())?),
+            "--serverless" => serverless = true,
             "--tls" => tls = Some(true),
             "--no-tls" => tls = Some(false),
             "--timeout" => {
@@ -202,6 +205,14 @@ fn valkey_add(
         }
         c.cache = Some(name.to_string());
     }
+    if serverless {
+        if !(aws && iam) {
+            return Err(eyre!(
+                "cloud valkey add: --serverless is for --aws --iam connections (the IAM token's ResourceType=ServerlessCache)"
+            ));
+        }
+        c.serverless = true;
+    }
     if password_stdin {
         let text = read_stdin()?;
         let pw = text.lines().next().unwrap_or("").to_string();
@@ -252,6 +263,9 @@ pub(crate) fn valkey_text(
                 );
                 if let Some(cache) = &c.cache {
                     line.push_str(&format!("  cache {cache}"));
+                }
+                if c.serverless {
+                    line.push_str("  serverless");
                 }
                 out.push_str(line.trim_end());
                 out.push('\n');
@@ -465,9 +479,10 @@ fn print_help() {
                  AUTH with the password (the auth token; user optional), or with\n      \
                  --iam the token signed with the profile's cloud credentials\n      \
                  (needs a user; --cache <name> names the ElastiCache cache the\n      \
-                 token is signed for, default the host's first label). Field form:\n      \
+                 token is signed for, default the host's first label; --serverless\n      \
+                 for an ElastiCache Serverless cache). Field form:\n      \
                  add <name> --aws|--manual --host <h> [--port] [--user]\n      \
-                 [--password-stdin] [--iam [--cache <name>]]. No flag: the url\n      \
+                 [--password-stdin] [--iam [--cache <name>] [--serverless]]. No flag: the url\n      \
                  decides (user:pass@ or no user = manual, a bare host or user@ = aws).\n      \
                  Passwords are never printed.\n  \
              kludge cloud logout [profile] | --all\n      \
@@ -900,6 +915,49 @@ mod tests {
             vec!["removed 1 expired cloud credential set(s)".to_string()]
         );
         assert_eq!(kv.len(kludge_storage::CLOUD_CREDS_TABLE).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `add ... --aws --iam --serverless` stores the flag (the IAM token's
+    /// `ResourceType=ServerlessCache`), `list` says it, and it is refused
+    /// without `--aws --iam`.
+    #[test]
+    fn valkey_serverless_flag() {
+        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-serverless");
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let no_stdin =
+            || -> std::io::Result<String> { panic!("stdin read without --password-stdin") };
+        let run = |a: &[&str]| valkey_text(kv.clone(), &args(a), no_stdin);
+        let t = run(&[
+            "add",
+            "sls",
+            "--aws",
+            "--host",
+            "my-cache-x1.serverless.use1.cache.amazonaws.com",
+            "--user",
+            "app",
+            "--iam",
+            "--serverless",
+        ])
+        .unwrap();
+        assert!(t.contains("tls iam serverless)"), "{t}");
+        let store = ConnStore::new(kv.clone());
+        let c = store.get("sls").unwrap().unwrap();
+        assert!(c.serverless && c.iam);
+        assert_eq!(c.to_json()["serverless"], true);
+        let t = run(&["list"]).unwrap();
+        assert!(t.contains("  iam  app  serverless\n"), "{t}");
+        for bad in [
+            &["add", "z", "--aws", "--host", "h", "--serverless"][..],
+            &["add", "z", "--manual", "--host", "h", "--serverless"][..],
+        ] {
+            let e = run(bad).unwrap_err();
+            assert!(
+                e.to_string().contains("--serverless is for --aws --iam"),
+                "{e}"
+            );
+        }
+        assert!(store.get("z").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

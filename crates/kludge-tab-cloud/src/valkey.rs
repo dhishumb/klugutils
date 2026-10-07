@@ -413,6 +413,225 @@ pub trait KvBrowser: Send + Sync {
     fn info<'a>(&'a self, a: &'a Access) -> BoxFut<'a, CloudResult<String>>;
     /// `PING`: the reply (`PONG`).
     fn ping<'a>(&'a self, a: &'a Access) -> BoxFut<'a, CloudResult<String>>;
+    /// `OBJECT ENCODING key` (`listpack`, `hashtable`, ...). A server
+    /// that refuses it answers an error the detail skips.
+    fn object_encoding<'a>(
+        &'a self,
+        _a: &'a Access,
+        _key: &'a str,
+    ) -> BoxFut<'a, CloudResult<String>> {
+        Box::pin(async { Err("valkey: OBJECT ENCODING not supported".to_string()) })
+    }
+    /// `MEMORY USAGE key`, in bytes.
+    fn memory_usage<'a>(&'a self, _a: &'a Access, _key: &'a str) -> BoxFut<'a, CloudResult<i64>> {
+        Box::pin(async { Err("valkey: MEMORY USAGE not supported".to_string()) })
+    }
+    /// The element count for `kind` (`HLEN` / `LLEN` / `SCARD` / `ZCARD`
+    /// / `XLEN`; `STRLEN` for a string).
+    fn len<'a>(
+        &'a self,
+        _a: &'a Access,
+        _key: &'a str,
+        _kind: &'a str,
+    ) -> BoxFut<'a, CloudResult<i64>> {
+        Box::pin(async { Err("valkey: length not supported".to_string()) })
+    }
+    /// `SSCAN key cursor COUNT count`: the next cursor and members.
+    fn sscan<'a>(
+        &'a self,
+        _a: &'a Access,
+        _key: &'a str,
+        _cursor: u64,
+        _count: u32,
+    ) -> BoxFut<'a, CloudResult<(u64, Vec<Vec<u8>>)>> {
+        Box::pin(async { Err("valkey: SSCAN not supported".to_string()) })
+    }
+    /// `XREVRANGE key + - COUNT count`: the newest entries first.
+    fn xrevrange<'a>(
+        &'a self,
+        _a: &'a Access,
+        _key: &'a str,
+        _count: u32,
+    ) -> BoxFut<'a, CloudResult<Vec<StreamEntry>>> {
+        Box::pin(async { Err("valkey: XREVRANGE not supported".to_string()) })
+    }
+}
+
+/// One stream entry: its id and `(field, value)` pairs.
+pub type StreamEntry = (String, Pairs);
+
+/// Collection pages of the typed detail (`LRANGE` / `SSCAN` / `ZRANGE`).
+pub const TYPED_PAGE: i64 = 200;
+/// The typed detail shows a stream's last this many entries.
+pub const STREAM_LAST: u32 = 100;
+
+/// A key's value in its shape (the detail's typed view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// A string, as stored (the detail pretty-prints JSON).
+    Text(String),
+    /// `(field, value)`.
+    Hash(Vec<(String, String)>),
+    /// Elements from index `start`.
+    List { start: i64, items: Vec<String> },
+    /// Members as `SSCAN` gave them.
+    Set(Vec<String>),
+    /// `(member, score)` from rank `start`.
+    Zset {
+        start: i64,
+        items: Vec<(String, String)>,
+    },
+    /// The newest entries first.
+    Stream(Vec<(String, Vec<(String, String)>)>),
+    /// Nothing to tabulate: `(the key is gone)`, an unknown type.
+    Other(String),
+}
+
+/// Where `m` continues a collection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageAt {
+    List(i64),
+    Set(u64),
+    Zset(i64),
+}
+
+/// A key read for the typed detail: the header facts and the first page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typed {
+    pub key: String,
+    pub kind: String,
+    pub ttl: i64,
+    /// `OBJECT ENCODING`, when the server allows it.
+    pub encoding: Option<String>,
+    /// `MEMORY USAGE` in bytes, when the server allows it.
+    pub memory: Option<i64>,
+    /// Elements (string: bytes), when known.
+    pub len: Option<i64>,
+    pub shape: Shape,
+    /// The next page, when there is more.
+    pub next: Option<PageAt>,
+}
+
+/// The list / zset page from `start`, and where the next one starts.
+fn next_rank(start: i64, got: usize, len: Option<i64>) -> Option<i64> {
+    let end = start + got as i64;
+    let more = got as i64 >= TYPED_PAGE && len.is_none_or(|n| end < n);
+    more.then_some(end)
+}
+
+/// Read one page of a collection at `at`: the rows' shape and the next
+/// page.
+pub async fn typed_page(
+    kv: &dyn KvBrowser,
+    a: &Access,
+    key: &str,
+    at: &PageAt,
+    len: Option<i64>,
+) -> CloudResult<(Shape, Option<PageAt>)> {
+    Ok(match *at {
+        PageAt::List(start) => {
+            let items: Vec<String> = kv
+                .lrange(a, key, start, start + TYPED_PAGE - 1)
+                .await?
+                .iter()
+                .map(|v| show(v))
+                .collect();
+            let next = next_rank(start, items.len(), len).map(PageAt::List);
+            (Shape::List { start, items }, next)
+        }
+        PageAt::Zset(start) => {
+            let items: Vec<(String, String)> = kv
+                .zrange(a, key, start, start + TYPED_PAGE - 1)
+                .await?
+                .into_iter()
+                .map(|(m, s)| (show(&m), s))
+                .collect();
+            let next = next_rank(start, items.len(), len).map(PageAt::Zset);
+            (Shape::Zset { start, items }, next)
+        }
+        PageAt::Set(cursor) => {
+            // `COUNT` is a hint: a few calls fill a page.
+            let mut members = Vec::new();
+            let mut cur = cursor;
+            for _ in 0..10 {
+                let (next, m) = kv.sscan(a, key, cur, TYPED_PAGE as u32).await?;
+                members.extend(m.iter().map(|v| show(v)));
+                cur = next;
+                if cur == 0 || members.len() as i64 >= TYPED_PAGE {
+                    break;
+                }
+            }
+            (Shape::Set(members), (cur != 0).then_some(PageAt::Set(cur)))
+        }
+    })
+}
+
+/// `TYPE` + `TTL` + what the server says about the value (`OBJECT
+/// ENCODING`, `MEMORY USAGE`, the length - each skipped on an error),
+/// then the first page in the type's shape: a string as stored, a hash's
+/// fields (`HGETALL`), a list / zset from rank 0 and a set by `SSCAN`
+/// ([`TYPED_PAGE`] at a time), a stream's last [`STREAM_LAST`] entries.
+pub async fn inspect_typed(kv: &dyn KvBrowser, a: &Access, key: &str) -> CloudResult<Typed> {
+    let kind = kv.key_type(a, key).await?;
+    let ttl = kv.ttl(a, key).await?;
+    let mut t = Typed {
+        key: key.to_string(),
+        kind: kind.clone(),
+        ttl,
+        encoding: None,
+        memory: None,
+        len: None,
+        shape: Shape::Other(String::new()),
+        next: None,
+    };
+    if kind == "none" {
+        t.shape = Shape::Other("(the key is gone)".into());
+        return Ok(t);
+    }
+    t.encoding = kv.object_encoding(a, key).await.ok();
+    t.memory = kv.memory_usage(a, key).await.ok();
+    t.len = kv.len(a, key, &kind).await.ok();
+    let first = match kind.as_str() {
+        "list" => Some(PageAt::List(0)),
+        "set" => Some(PageAt::Set(0)),
+        "zset" => Some(PageAt::Zset(0)),
+        _ => None,
+    };
+    if let Some(at) = first {
+        let (shape, next) = typed_page(kv, a, key, &at, t.len).await?;
+        t.shape = shape;
+        t.next = next;
+        return Ok(t);
+    }
+    t.shape = match kind.as_str() {
+        "string" => Shape::Text(kv.get(a, key).await?.map(|b| show(&b)).unwrap_or_default()),
+        "hash" => Shape::Hash(
+            kv.hgetall(a, key)
+                .await?
+                .iter()
+                .map(|(f, v)| (show(f), show(v)))
+                .collect(),
+        ),
+        "stream" => Shape::Stream(
+            kv.xrevrange(a, key, STREAM_LAST)
+                .await?
+                .into_iter()
+                .map(|(id, fv)| (id, fv.iter().map(|(f, v)| (show(f), show(v))).collect()))
+                .collect(),
+        ),
+        other => Shape::Other(format!("({other}: not shown yet)")),
+    };
+    Ok(t)
+}
+
+/// The type badge in the key list: `str hash list set zset strm`.
+pub fn badge(kind: &str) -> &str {
+    match kind {
+        "string" => "str",
+        "stream" => "strm",
+        "none" => "gone",
+        k => k,
+    }
 }
 
 fn show(b: &[u8]) -> String {
@@ -796,6 +1015,116 @@ impl KvBrowser for RealValkey {
             v.text().ok_or_else(|| "valkey: PING reply".to_string())
         })
     }
+
+    fn object_encoding<'a>(
+        &'a self,
+        a: &'a Access,
+        key: &'a str,
+    ) -> BoxFut<'a, CloudResult<String>> {
+        Box::pin(async move {
+            let v = self
+                .command(a, &[b"OBJECT", b"ENCODING", key.as_bytes()])
+                .await?;
+            v.text()
+                .ok_or_else(|| "valkey: OBJECT ENCODING reply".to_string())
+        })
+    }
+
+    fn memory_usage<'a>(&'a self, a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<i64>> {
+        Box::pin(async move {
+            want_int(
+                self.command(a, &[b"MEMORY", b"USAGE", key.as_bytes()])
+                    .await?,
+            )
+        })
+    }
+
+    fn len<'a>(
+        &'a self,
+        a: &'a Access,
+        key: &'a str,
+        kind: &'a str,
+    ) -> BoxFut<'a, CloudResult<i64>> {
+        Box::pin(async move {
+            let cmd: &[u8] = match kind {
+                "hash" => b"HLEN",
+                "list" => b"LLEN",
+                "set" => b"SCARD",
+                "zset" => b"ZCARD",
+                "stream" => b"XLEN",
+                "string" => b"STRLEN",
+                other => return Err(format!("valkey: no length for {other}")),
+            };
+            want_int(self.command(a, &[cmd, key.as_bytes()]).await?)
+        })
+    }
+
+    fn sscan<'a>(
+        &'a self,
+        a: &'a Access,
+        key: &'a str,
+        cursor: u64,
+        count: u32,
+    ) -> BoxFut<'a, CloudResult<(u64, Vec<Vec<u8>>)>> {
+        Box::pin(async move {
+            let (cur, n) = (cursor.to_string(), count.to_string());
+            let v = self
+                .command(
+                    a,
+                    &[
+                        b"SSCAN",
+                        key.as_bytes(),
+                        cur.as_bytes(),
+                        b"COUNT",
+                        n.as_bytes(),
+                    ],
+                )
+                .await?;
+            let mut parts = want_array(v)?.into_iter();
+            let next = parts
+                .next()
+                .and_then(|c| c.text())
+                .and_then(|c| c.parse().ok())
+                .ok_or("valkey: SSCAN reply without a cursor")?;
+            let members = parts.next().map(bulk_list).transpose()?.unwrap_or_default();
+            Ok((next, members))
+        })
+    }
+
+    fn xrevrange<'a>(
+        &'a self,
+        a: &'a Access,
+        key: &'a str,
+        count: u32,
+    ) -> BoxFut<'a, CloudResult<Vec<StreamEntry>>> {
+        Box::pin(async move {
+            let n = count.to_string();
+            let v = self
+                .command(
+                    a,
+                    &[
+                        b"XREVRANGE",
+                        key.as_bytes(),
+                        b"+",
+                        b"-",
+                        b"COUNT",
+                        n.as_bytes(),
+                    ],
+                )
+                .await?;
+            let mut out = Vec::new();
+            for e in want_array(v)? {
+                let mut parts = want_array(e)?.into_iter();
+                let id = parts
+                    .next()
+                    .and_then(|i| i.text())
+                    .ok_or("valkey: XREVRANGE entry without an id")?;
+                let fields = parts.next().map(pairs).transpose()?.unwrap_or_default();
+                out.push((id, fields));
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// `*` / `?` glob match (the mock's `SCAN MATCH`).
@@ -822,6 +1151,263 @@ pub fn glob(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// A loopback fake Valkey for the typed-view tests: every connection
+/// served, a keyspace of every type, `MEMORY USAGE` refused (the detail
+/// skips it), everything sent recorded.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{Resp, decode, encode, glob};
+
+    /// A value in the fake's keyspace.
+    #[derive(Clone, Debug)]
+    pub enum Val {
+        Str(String),
+        Hash(Vec<(String, String)>),
+        List(Vec<String>),
+        Set(Vec<String>),
+        Zset(Vec<(String, f64)>),
+        Stream(Vec<(String, Vec<(String, String)>)>),
+    }
+
+    /// `(value, ttl)` by key.
+    pub type Keys = BTreeMap<String, (Val, i64)>;
+
+    fn bulk(s: &str) -> Resp {
+        Resp::Bulk(s.as_bytes().to_vec())
+    }
+
+    fn range(n: usize, start: i64, stop: i64) -> std::ops::Range<usize> {
+        let at = |i: i64| {
+            if i < 0 {
+                (n as i64 + i).max(0) as usize
+            } else {
+                (i as usize).min(n)
+            }
+        };
+        let (s, e) = (at(start), at(stop).saturating_add(1).min(n));
+        s..e.max(s)
+    }
+
+    fn reply(keys: &Keys, args: &[String]) -> Resp {
+        let val = |k: &str| keys.get(k).map(|(v, _)| v);
+        let n = |i: usize| args.get(i).and_then(|a| a.parse::<i64>().ok()).unwrap_or(0);
+        match args[0].to_ascii_uppercase().as_str() {
+            "AUTH" => Resp::Simple("OK".into()),
+            "PING" => Resp::Simple("PONG".into()),
+            "SCAN" => {
+                let all: Vec<&String> = keys.keys().collect();
+                let from = n(1) as usize;
+                let page: Vec<Resp> = all
+                    .iter()
+                    .skip(from)
+                    .take(10)
+                    .filter(|k| glob(&args[3], k))
+                    .map(|k| bulk(k))
+                    .collect();
+                let next = if from + 10 >= all.len() { 0 } else { from + 10 };
+                Resp::Array(vec![bulk(&next.to_string()), Resp::Array(page)])
+            }
+            "TYPE" => Resp::Simple(
+                match val(&args[1]) {
+                    Some(Val::Str(_)) => "string",
+                    Some(Val::Hash(_)) => "hash",
+                    Some(Val::List(_)) => "list",
+                    Some(Val::Set(_)) => "set",
+                    Some(Val::Zset(_)) => "zset",
+                    Some(Val::Stream(_)) => "stream",
+                    None => "none",
+                }
+                .into(),
+            ),
+            "TTL" => Resp::Int(keys.get(&args[1]).map_or(-2, |(_, t)| *t)),
+            "OBJECT" => match val(&args[2]) {
+                Some(Val::Str(_)) => bulk("embstr"),
+                Some(Val::Stream(_)) => bulk("stream"),
+                Some(_) => bulk("listpack"),
+                None => Resp::Null,
+            },
+            "MEMORY" => Resp::Error("ERR MEMORY is disabled here".into()),
+            "STRLEN" | "HLEN" | "LLEN" | "SCARD" | "ZCARD" | "XLEN" => {
+                Resp::Int(match val(&args[1]) {
+                    Some(Val::Str(s)) => s.len(),
+                    Some(Val::Hash(h)) => h.len(),
+                    Some(Val::List(l) | Val::Set(l)) => l.len(),
+                    Some(Val::Zset(z)) => z.len(),
+                    Some(Val::Stream(s)) => s.len(),
+                    None => 0,
+                } as i64)
+            }
+            "GET" => match val(&args[1]) {
+                Some(Val::Str(s)) => bulk(s),
+                _ => Resp::Null,
+            },
+            "HGETALL" => match val(&args[1]) {
+                Some(Val::Hash(h)) => {
+                    Resp::Array(h.iter().flat_map(|(f, v)| [bulk(f), bulk(v)]).collect())
+                }
+                _ => Resp::Array(vec![]),
+            },
+            "LRANGE" => match val(&args[1]) {
+                Some(Val::List(l)) => Resp::Array(
+                    l[range(l.len(), n(2), n(3))]
+                        .iter()
+                        .map(|v| bulk(v))
+                        .collect(),
+                ),
+                _ => Resp::Array(vec![]),
+            },
+            "SSCAN" => match val(&args[1]) {
+                Some(Val::Set(l)) => {
+                    let from = n(2) as usize;
+                    let count = n(4).max(1) as usize;
+                    let to = (from + count).min(l.len());
+                    let next = if to >= l.len() { 0 } else { to };
+                    Resp::Array(vec![
+                        bulk(&next.to_string()),
+                        Resp::Array(l[from.min(to)..to].iter().map(|v| bulk(v)).collect()),
+                    ])
+                }
+                _ => Resp::Array(vec![bulk("0"), Resp::Array(vec![])]),
+            },
+            "ZRANGE" => match val(&args[1]) {
+                Some(Val::Zset(z)) => Resp::Array(
+                    z[range(z.len(), n(2), n(3))]
+                        .iter()
+                        .flat_map(|(m, s)| [bulk(m), bulk(&s.to_string())])
+                        .collect(),
+                ),
+                _ => Resp::Array(vec![]),
+            },
+            "XREVRANGE" => match val(&args[1]) {
+                Some(Val::Stream(s)) => Resp::Array(
+                    s.iter()
+                        .rev()
+                        .take(n(5).max(0) as usize)
+                        .map(|(id, fv)| {
+                            Resp::Array(vec![
+                                bulk(id),
+                                Resp::Array(
+                                    fv.iter().flat_map(|(f, v)| [bulk(f), bulk(v)]).collect(),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+                _ => Resp::Array(vec![]),
+            },
+            _ => Resp::Error("ERR unknown command".into()),
+        }
+    }
+
+    /// Serve `keys` on a loopback port (call inside a runtime): the port
+    /// and the command log.
+    pub async fn serve(keys: Keys) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let keys = Arc::new(keys);
+        let seen = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let keys = keys.clone();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 4096];
+                        let n = s.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Ok(Some((cmd, used))) = decode(&buf) {
+                            buf.drain(..used);
+                            let Resp::Array(parts) = cmd else {
+                                return;
+                            };
+                            let args: Vec<String> = parts.iter().filter_map(|p| p.text()).collect();
+                            seen.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(args.join(" "));
+                            let r = reply(&keys, &args);
+                            if s.write_all(&encode(&r)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, log)
+    }
+
+    /// One key of each type; `queue` / `tags` / `board` have 450
+    /// elements (three pages of the typed view).
+    pub fn sample() -> Keys {
+        let mut k = Keys::new();
+        k.insert(
+            "user:1".into(),
+            (Val::Str(r#"{"name":"Ada","tags":["a","b"]}"#.into()), -1),
+        );
+        k.insert("plain".into(), (Val::Str("just text".into()), 120));
+        k.insert(
+            "profile:1".into(),
+            (
+                Val::Hash(vec![
+                    ("name".into(), "Ada".into()),
+                    ("role".into(), "admin".into()),
+                    ("prefs".into(), r#"{"theme":"dark","size":12}"#.into()),
+                    ("note".into(), "n".repeat(200)),
+                ]),
+                -1,
+            ),
+        );
+        k.insert(
+            "queue".into(),
+            (
+                Val::List((0..450).map(|i| format!("job-{i:03}")).collect()),
+                -1,
+            ),
+        );
+        k.insert(
+            "tags".into(),
+            (Val::Set((0..450).map(|i| format!("m{i:03}")).collect()), -1),
+        );
+        k.insert(
+            "board".into(),
+            (
+                Val::Zset((0..450).map(|i| (format!("p{i:03}"), i as f64)).collect()),
+                300,
+            ),
+        );
+        k.insert(
+            "events".into(),
+            (
+                Val::Stream(
+                    (0..3)
+                        .map(|i| {
+                            (
+                                format!("170000000000{i}-0"),
+                                vec![
+                                    ("type".into(), ["login", "view", "logout"][i].into()),
+                                    ("user".into(), "ada".into()),
+                                ],
+                            )
+                        })
+                        .collect(),
+                ),
+                -1,
+            ),
+        );
+        k
+    }
 }
 
 #[cfg(test)]

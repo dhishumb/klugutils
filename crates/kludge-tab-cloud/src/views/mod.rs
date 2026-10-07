@@ -14,6 +14,7 @@ pub mod valkey;
 use kludge_tab_api::Form;
 
 use crate::detail::Detail;
+use crate::dynamo::TableDesc;
 use crate::export::ExportForm;
 use crate::jobs::{Job, Outcome, ViewId};
 use crate::window::Pane;
@@ -73,6 +74,15 @@ pub enum FormKind {
     S3Put { bucket: String },
     /// `item`: DynamoDB JSON.
     DdbPut { table: String },
+    /// `Q`: the query form over the table's description (keys, indexes).
+    DdbQuery { table: String, desc: Box<TableDesc> },
+}
+
+impl FormKind {
+    /// Does submitting it write to the cloud (`[cloud] allow_writes`)?
+    pub fn is_write(&self) -> bool {
+        !matches!(self, FormKind::DdbQuery { .. })
+    }
 }
 
 /// What a view asks the tab to do after a key.
@@ -94,6 +104,8 @@ pub enum Act {
     Export(ExportForm),
     /// `Enter` on a Valkey connection: connect this session to it.
     Connect(String),
+    /// Several, in order.
+    Batch(Vec<Act>),
 }
 
 /// A list count: `1000 of ?` while there are more pages.
@@ -129,6 +141,10 @@ pub trait View {
     fn delete(&self) -> Act;
     /// `P`.
     fn put(&self) -> Act;
+    /// `Q`: a query form (DynamoDB); elsewhere a note.
+    fn query(&mut self, _f: Focus) -> Act {
+        Act::Note("Q queries a DynamoDB table (view 3)".into())
+    }
     /// `Enter` in a list's `/` prompt (the filter already applied live).
     fn filter_done(&mut self, _f: Focus) -> Act {
         Act::None

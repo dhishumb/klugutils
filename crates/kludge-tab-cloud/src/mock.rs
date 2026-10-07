@@ -12,10 +12,11 @@ use crate::Backends;
 use crate::auth::{BoxFut, CloudEnv};
 use crate::aws::{Access, CloudResult};
 use crate::dynamo::{self, ItemsPage, QuerySpec, TableDesc, TableStore, TablesPage};
+use crate::filter_expr::{self, Compiled};
 use crate::s3::{Bucket, ListPage, ObjectMeta, ObjectStore, S3Object};
-use crate::valkey::{KvBrowser, Pairs, ScanPage, Scored, glob};
+use crate::valkey::{KvBrowser, Pairs, ScanPage, Scored, StreamEntry, glob};
 
-fn log(calls: &Mutex<Vec<String>>, s: String) {
+fn log<T>(calls: &Mutex<Vec<T>>, s: T) {
     calls.lock().unwrap_or_else(|e| e.into_inner()).push(s);
 }
 
@@ -27,6 +28,45 @@ pub enum MockValue {
     List(Vec<String>),
     Set(Vec<String>),
     Zset(Vec<(String, f64)>),
+    /// Entries oldest first: `(id, [(field, value)])`.
+    Stream(Vec<(String, Vec<(String, String)>)>),
+}
+
+impl MockValue {
+    fn kind(&self) -> &'static str {
+        match self {
+            MockValue::Str(_) => "string",
+            MockValue::Hash(_) => "hash",
+            MockValue::List(_) => "list",
+            MockValue::Set(_) => "set",
+            MockValue::Zset(_) => "zset",
+            MockValue::Stream(_) => "stream",
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            MockValue::Str(s) => s.len(),
+            MockValue::Hash(h) => h.len(),
+            MockValue::List(l) | MockValue::Set(l) => l.len(),
+            MockValue::Zset(z) => z.len(),
+            MockValue::Stream(s) => s.len(),
+        }
+    }
+}
+
+/// `LRANGE` / `ZRANGE` indexes over `n` elements: `start..=stop`, a
+/// negative one from the end, clamped.
+fn range(n: usize, start: i64, stop: i64) -> std::ops::Range<usize> {
+    let at = |i: i64| {
+        if i < 0 {
+            (n as i64 + i).max(0) as usize
+        } else {
+            (i as usize).min(n)
+        }
+    };
+    let (s, e) = (at(start), at(stop).saturating_add(1).min(n));
+    s..e.max(s)
 }
 
 /// A keyspace; `SCAN`'s cursor is an index into the sorted keys.
@@ -105,6 +145,66 @@ impl MockKv {
         }
     }
 
+    /// [`MockKv::sample`] plus one key per shape the typed detail pages:
+    /// `events` (a stream of 3), `big:list` / `big:set` / `big:zset`
+    /// (450 elements each) and `big:hash` (a JSON value, a long one).
+    pub fn typed() -> Self {
+        let mut kv = Self::sample();
+        let n = 450;
+        kv.keys.insert(
+            "events".into(),
+            (
+                MockValue::Stream(
+                    (0..3)
+                        .map(|i| {
+                            (
+                                format!("170000000000{i}-0"),
+                                vec![
+                                    ("type".into(), ["login", "view", "logout"][i].into()),
+                                    ("user".into(), "ada".into()),
+                                ],
+                            )
+                        })
+                        .collect(),
+                ),
+                -1,
+            ),
+        );
+        kv.keys.insert(
+            "big:list".into(),
+            (
+                MockValue::List((0..n).map(|i| format!("job-{i:03}")).collect()),
+                -1,
+            ),
+        );
+        kv.keys.insert(
+            "big:set".into(),
+            (
+                MockValue::Set((0..n).map(|i| format!("m{i:03}")).collect()),
+                -1,
+            ),
+        );
+        kv.keys.insert(
+            "big:zset".into(),
+            (
+                MockValue::Zset((0..n).map(|i| (format!("p{i:03}"), i as f64)).collect()),
+                600,
+            ),
+        );
+        kv.keys.insert(
+            "big:hash".into(),
+            (
+                MockValue::Hash(vec![
+                    ("name".into(), "Ada".into()),
+                    ("prefs".into(), r#"{"theme":"dark","size":12}"#.into()),
+                    ("note".into(), "x".repeat(200)),
+                ]),
+                -1,
+            ),
+        );
+        kv
+    }
+
     /// `n` string keys `key:00000` ..
     pub fn with_n_keys(n: usize) -> Self {
         let keys = (0..n)
@@ -161,14 +261,7 @@ impl KvBrowser for MockKv {
     }
 
     fn key_type<'a>(&'a self, _a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<String>> {
-        let t = match self.val(key) {
-            Some(MockValue::Str(_)) => "string",
-            Some(MockValue::Hash(_)) => "hash",
-            Some(MockValue::List(_)) => "list",
-            Some(MockValue::Set(_)) => "set",
-            Some(MockValue::Zset(_)) => "zset",
-            None => "none",
-        };
+        let t = self.val(key).map_or("none", MockValue::kind);
         ready(Ok(t.into()))
     }
 
@@ -206,11 +299,15 @@ impl KvBrowser for MockKv {
         &'a self,
         _a: &'a Access,
         key: &'a str,
-        _start: i64,
-        _stop: i64,
+        start: i64,
+        stop: i64,
     ) -> BoxFut<'a, CloudResult<Vec<Vec<u8>>>> {
+        log(&self.calls, format!("LRANGE {key} {start} {stop}"));
         let v = match self.val(key) {
-            Some(MockValue::List(l)) => l.iter().map(|s| s.clone().into_bytes()).collect(),
+            Some(MockValue::List(l)) => l[range(l.len(), start, stop)]
+                .iter()
+                .map(|s| s.clone().into_bytes())
+                .collect(),
             _ => Vec::new(),
         };
         ready(Ok(v))
@@ -232,13 +329,98 @@ impl KvBrowser for MockKv {
         &'a self,
         _a: &'a Access,
         key: &'a str,
-        _start: i64,
-        _stop: i64,
+        start: i64,
+        stop: i64,
     ) -> BoxFut<'a, CloudResult<Scored>> {
+        log(&self.calls, format!("ZRANGE {key} {start} {stop}"));
         let v = match self.val(key) {
-            Some(MockValue::Zset(z)) => z
+            Some(MockValue::Zset(z)) => z[range(z.len(), start, stop)]
                 .iter()
                 .map(|(m, s)| (m.clone().into_bytes(), s.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        ready(Ok(v))
+    }
+
+    fn object_encoding<'a>(
+        &'a self,
+        _a: &'a Access,
+        key: &'a str,
+    ) -> BoxFut<'a, CloudResult<String>> {
+        let e = match self.val(key) {
+            Some(MockValue::Str(s)) if s.parse::<i64>().is_ok() => "int",
+            Some(MockValue::Str(_)) => "embstr",
+            Some(MockValue::Stream(_)) => "stream",
+            Some(v) if v.len() > 128 => "hashtable",
+            Some(_) => "listpack",
+            None => return ready(Err("valkey: ERR no such key".into())),
+        };
+        ready(Ok(e.into()))
+    }
+
+    fn memory_usage<'a>(&'a self, _a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<i64>> {
+        ready(
+            self.val(key)
+                .map(|v| 56 + 16 * v.len() as i64)
+                .ok_or_else(|| "valkey: no such key".to_string()),
+        )
+    }
+
+    fn len<'a>(
+        &'a self,
+        _a: &'a Access,
+        key: &'a str,
+        _kind: &'a str,
+    ) -> BoxFut<'a, CloudResult<i64>> {
+        ready(Ok(self.val(key).map_or(0, |v| v.len() as i64)))
+    }
+
+    fn sscan<'a>(
+        &'a self,
+        _a: &'a Access,
+        key: &'a str,
+        cursor: u64,
+        count: u32,
+    ) -> BoxFut<'a, CloudResult<(u64, Vec<Vec<u8>>)>> {
+        log(&self.calls, format!("SSCAN {key} {cursor}"));
+        let v = match self.val(key) {
+            Some(MockValue::Set(l)) => {
+                let from = cursor as usize;
+                let to = (from + count.max(1) as usize).min(l.len());
+                let next = if to >= l.len() { 0 } else { to as u64 };
+                (
+                    next,
+                    l[from.min(to)..to]
+                        .iter()
+                        .map(|s| s.clone().into_bytes())
+                        .collect(),
+                )
+            }
+            _ => (0, Vec::new()),
+        };
+        ready(Ok(v))
+    }
+
+    fn xrevrange<'a>(
+        &'a self,
+        _a: &'a Access,
+        key: &'a str,
+        count: u32,
+    ) -> BoxFut<'a, CloudResult<Vec<StreamEntry>>> {
+        let v = match self.val(key) {
+            Some(MockValue::Stream(s)) => s
+                .iter()
+                .rev()
+                .take(count as usize)
+                .map(|(id, fv)| {
+                    (
+                        id.clone(),
+                        fv.iter()
+                            .map(|(f, v)| (f.clone().into_bytes(), v.clone().into_bytes()))
+                            .collect(),
+                    )
+                })
                 .collect(),
             _ => Vec::new(),
         };
@@ -427,14 +609,89 @@ impl ObjectStore for MockS3 {
     }
 }
 
-/// Tables of DynamoDB-JSON items; scan pages of `page`.
+/// Tables of DynamoDB-JSON items; scan pages of `page`. A filtered scan
+/// and a query are evaluated (`filter_expr::matches`); every `Scan` /
+/// `Query` request body is kept in `bodies`, built as the real client
+/// builds it.
 pub struct MockDynamo {
     pub tables: BTreeMap<String, (TableDesc, Mutex<Vec<Value>>)>,
     pub page: usize,
     pub calls: Mutex<Vec<String>>,
+    pub bodies: Mutex<Vec<Value>>,
+}
+
+/// The number in a DynamoDB `N`, for sorting.
+fn sort_key(item: &Value, attr: &str) -> (f64, String) {
+    match item.get(attr) {
+        Some(v) => match (v.get("N").and_then(Value::as_str), v.get("S")) {
+            (Some(n), _) => (n.parse().unwrap_or(0.0), String::new()),
+            (None, Some(s)) => (0.0, s.as_str().unwrap_or_default().to_string()),
+            _ => (0.0, String::new()),
+        },
+        None => (0.0, String::new()),
+    }
 }
 
 impl MockDynamo {
+    /// A table from a `DescribeTable` `Table` object (keys, indexes,
+    /// attribute types) holding `items`.
+    pub fn add_described(&mut self, table: Value, items: Vec<Value>) {
+        let desc = dynamo::describe_table(&table);
+        self.tables
+            .insert(desc.name.clone(), (desc, Mutex::new(items)));
+    }
+
+    /// The `Scan` / `Query` bodies sent so far.
+    pub fn bodies(&self) -> Vec<Value> {
+        self.bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `limit` items of `items` from after `start` (by the table key),
+    /// evaluated through `keep`: the page, and the key to continue from.
+    fn page_of(
+        &self,
+        d: &TableDesc,
+        items: &[Value],
+        limit: u32,
+        start: Option<&Value>,
+        keep: &dyn Fn(&Value) -> bool,
+        last_keys: &[(String, String)],
+    ) -> ItemsPage {
+        let from = start
+            .and_then(|s| {
+                let want = dynamo::key_of(s, &d.keys);
+                items
+                    .iter()
+                    .position(|i| dynamo::key_of(i, &d.keys) == want)
+            })
+            .map_or(0, |p| p + 1);
+        let n = (limit as usize).min(self.page).max(1);
+        let seen: Vec<&Value> = items.iter().skip(from).take(n).collect();
+        let next = (from + n < items.len() && !seen.is_empty()).then(|| {
+            let last = seen[seen.len() - 1];
+            let mut k = dynamo::key_of(last, &d.keys);
+            if let (Some(o), Value::Object(extra)) =
+                (k.as_object_mut(), dynamo::key_of(last, last_keys))
+            {
+                o.extend(extra);
+            }
+            k
+        });
+        let page: Vec<Value> = seen
+            .iter()
+            .filter(|i| keep(i))
+            .map(|i| (*i).clone())
+            .collect();
+        ItemsPage {
+            count: page.len() as u64,
+            scanned: seen.len() as u64,
+            items: page,
+            next,
+        }
+    }
     /// A table `name` of `n` items `{"pk": {"S": "item#00000"}, "n": ..}`.
     pub fn add_table(&mut self, name: &str, n: usize) {
         let items = (0..n)
@@ -449,6 +706,7 @@ impl MockDynamo {
                     item_count: Some(n as u64),
                     raw: json!({ "TableName": name, "ItemCount": n }),
                     keys: vec![("pk".into(), "HASH".into())],
+                    ..TableDesc::default()
                 },
                 Mutex::new(items),
             ),
@@ -468,6 +726,7 @@ impl MockDynamo {
             item_count: Some(n),
             raw: json!({ "TableName": name, "TableStatus": "ACTIVE", "ItemCount": n }),
             keys: k,
+            ..TableDesc::default()
         };
         let users = vec![
             json!({"pk": {"S": "user#1"}, "sk": {"S": "profile"}, "name": {"S": "Ada"}, "age": {"N": "36"}}),
@@ -493,6 +752,7 @@ impl MockDynamo {
             tables,
             page: 100,
             calls: Mutex::new(Vec::new()),
+            bodies: Mutex::new(Vec::new()),
         }
     }
 
@@ -532,38 +792,68 @@ impl TableStore for MockDynamo {
         &'a self,
         _a: &'a Access,
         table: &'a str,
+        filter: Option<&'a Compiled>,
         limit: u32,
         start: Option<&'a Value>,
     ) -> BoxFut<'a, CloudResult<ItemsPage>> {
-        log(&self.calls, format!("Scan {table}"));
+        match filter {
+            Some(f) => log(&self.calls, format!("Scan {table} {}", f.expression)),
+            None => log(&self.calls, format!("Scan {table}")),
+        }
+        log(&self.bodies, dynamo::scan_body(table, filter, limit, start));
         let r = self.table(table).map(|(d, items)| {
             let items = items.lock().unwrap_or_else(|e| e.into_inner());
-            let from = start
-                .and_then(|s| items.iter().position(|i| dynamo::key_of(i, &d.keys) == *s))
-                .map_or(0, |p| p + 1);
-            let n = (limit as usize).min(self.page).max(1);
-            let page: Vec<Value> = items.iter().skip(from).take(n).cloned().collect();
-            let next =
-                (from + n < items.len()).then(|| dynamo::key_of(&page[page.len() - 1], &d.keys));
-            ItemsPage {
-                count: page.len() as u64,
-                scanned: page.len() as u64,
-                items: page,
-                next,
-            }
+            let keep = |i: &Value| filter.is_none_or(|f| filter_expr::matches(&f.cond, i));
+            self.page_of(d, &items, limit, start, &keep, &[])
         });
         ready(r)
     }
 
     fn query<'a>(
         &'a self,
-        a: &'a Access,
+        _a: &'a Access,
         table: &'a str,
-        _q: &'a QuerySpec,
+        q: &'a QuerySpec,
         limit: u32,
         start: Option<&'a Value>,
     ) -> BoxFut<'a, CloudResult<ItemsPage>> {
-        self.scan(a, table, limit, start)
+        log(&self.calls, format!("Query {table} {}", q.key_condition));
+        log(&self.bodies, dynamo::query_body(table, q, limit, start));
+        let r = self.table(table).and_then(|(d, items)| {
+            let keys = d
+                .keys_of(q.index.as_deref())
+                .ok_or_else(|| {
+                    format!(
+                        "dynamodb 400 Query: ValidationException: no index {:?}",
+                        q.index
+                    )
+                })?
+                .to_vec();
+            let items = items.lock().unwrap_or_else(|e| e.into_inner());
+            // The partition's items in sort-key order (reversed for desc).
+            let mut hits: Vec<Value> = items
+                .iter()
+                .filter(|i| filter_expr::matches(&q.key_cond, i))
+                .cloned()
+                .collect();
+            if let Some((sk, _)) = keys.iter().find(|(_, t)| t == "RANGE") {
+                hits.sort_by(|a, b| {
+                    sort_key(a, sk)
+                        .partial_cmp(&sort_key(b, sk))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            if !q.forward {
+                hits.reverse();
+            }
+            let keep = |i: &Value| {
+                q.filter_cond
+                    .as_ref()
+                    .is_none_or(|c| filter_expr::matches(c, i))
+            };
+            Ok(self.page_of(d, &hits, limit, start, &keep, &keys))
+        });
+        ready(r)
     }
 
     fn get_item<'a>(
@@ -615,6 +905,43 @@ impl TableStore for MockDynamo {
     }
 }
 
+/// A `DescribeTable` fixture: `orders` keyed `customer` (S) + `created`
+/// (N), a GSI `by-status` (`status` + `created`), a GSI `by-total`
+/// (`total` only) and an LSI `by-customer-total`; and its 250 items -
+/// customers `c1` (150) / `c2` (100), `created` 1000 + i, `status`
+/// `open` (even i) / `shipped` (odd), `total` i.
+pub fn orders_fixture() -> (Value, Vec<Value>) {
+    let key = |a: &str, t: &str| json!({"AttributeName": a, "KeyType": t});
+    let def = |a: &str, t: &str| json!({"AttributeName": a, "AttributeType": t});
+    let table = json!({
+        "TableName": "orders",
+        "TableStatus": "ACTIVE",
+        "ItemCount": 250,
+        "KeySchema": [key("customer", "HASH"), key("created", "RANGE")],
+        "AttributeDefinitions": [
+            def("customer", "S"), def("created", "N"), def("status", "S"), def("total", "N")
+        ],
+        "GlobalSecondaryIndexes": [
+            {"IndexName": "by-status", "KeySchema": [key("status", "HASH"), key("created", "RANGE")]},
+            {"IndexName": "by-total", "KeySchema": [key("total", "HASH")]}
+        ],
+        "LocalSecondaryIndexes": [
+            {"IndexName": "by-customer-total", "KeySchema": [key("customer", "HASH"), key("total", "RANGE")]}
+        ]
+    });
+    let items = (0..250)
+        .map(|i| {
+            json!({
+                "customer": {"S": if i < 150 { "c1" } else { "c2" }},
+                "created": {"N": (1000 + i).to_string()},
+                "status": {"S": if i % 2 == 0 { "open" } else { "shipped" }},
+                "total": {"N": i.to_string()},
+            })
+        })
+        .collect();
+    (table, items)
+}
+
 /// The three sample mocks, and handles to them for call checks.
 pub struct Mocks {
     pub kv: Arc<MockKv>,
@@ -629,6 +956,19 @@ impl Mocks {
             kv: Arc::new(MockKv::sample()),
             s3: Arc::new(MockS3::sample()),
             ddb: Arc::new(MockDynamo::sample()),
+        }
+    }
+
+    /// [`MockKv::typed`], the sample S3, and the sample DynamoDB plus the
+    /// [`orders_fixture`] table (indexes, typed keys).
+    pub fn typed() -> Self {
+        let mut ddb = MockDynamo::sample();
+        let (table, items) = orders_fixture();
+        ddb.add_described(table, items);
+        Self {
+            kv: Arc::new(MockKv::typed()),
+            s3: Arc::new(MockS3::sample()),
+            ddb: Arc::new(ddb),
         }
     }
 
@@ -794,6 +1134,7 @@ impl TableStore for Down {
         &'a self,
         _: &'a Access,
         _: &'a str,
+        _: Option<&'a Compiled>,
         _: u32,
         _: Option<&'a Value>,
     ) -> BoxFut<'a, CloudResult<ItemsPage>> {

@@ -29,18 +29,19 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/ping.rs` | `PingSamlExchange` (`CLOUD_LOGIN_URL`): `PingSession` (`go`: manual redirects + `Jar`; `saml_response`: the page loop), the hand-rolled HTML reader (`parse_forms` -> `Form` / `Input`, `page_title`, `visible_text`, `decode_entities`), `resolve`, `form_encode`, `sts_endpoint`; tests in `auth/ping/tests.rs` (loopback fake Ping + STS) |
 | `auth/saml.rs` | `decode_assertion` (base64), `parse_assertion` -> `Assertion { roles: Vec<SamlRole>, session_duration }`, `pick_role`, `duration_seconds`, `sts_body`, `parse_sts`, `assume_role_with_saml` (unsigned POST) |
 | `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only (`run_with(.., conns, ValkeyPick)`), `Report::render` / `exit_code` |
-| `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db, cache }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
+| `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db, cache, serverless }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
 | `aws.rs` | `Access` (env + creds for one call; `region()`, `region_for(service)`), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
 | `scoped.rs` | Resource-scoped browsing: `split_names`, `bucket_name`, `configured_buckets` / `configured_tables`, `prefix_account` / `prefix_buckets`, `is_access_denied`, `hint`, `list_buckets` / `list_tables` (what the `S3Buckets` / `DdbTables` jobs run) |
-| `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser`, `inspect`, `RealValkey` |
+| `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser`, `inspect` (JSON body: value search, export), `inspect_typed` / `typed_page` -> `Typed { kind, ttl, encoding, memory, len, shape: Shape, next: Option<PageAt> }`, `badge`, `TYPED_PAGE` (200) / `STREAM_LAST` (100), `RealValkey`; `#[cfg(test)] fake` (the loopback fake Valkey of every type, many connections, `MEMORY` refused) |
+| `filter_expr.rs` | DynamoDB condition expressions typed with literals: `parse` -> `Cond` (`Operand`, `Lit`, `Seg`, `Cmp`, `Func`), `render` with `Placeholders` (`#n` / `:v`, or `#k` / `:k` for a key condition), `compile` -> `Compiled { expression, names, values, cond, source }`, `matches` (evaluates a `Cond` on a DynamoDB-JSON item: the mocks) |
 | `s3.rs` | `ObjectStore` (+ `probe`, default over `list`), `parse_buckets` / `parse_list` / `parse_error` / `error_line`, `request` / `list_request` / `probe_request`, `RealS3` |
-| `dynamo.rs` | `TableStore`, `parse_tables` / `parse_describe` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
+| `dynamo.rs` | `TableStore`, `TableDesc` (+ `indexes: Vec<IndexDef>`, `attr_types`, `keys_of(index)`, `attr_type`), `ItemSource::{Scan(Option<Compiled>), Query(QuerySpec)}`, `QuerySpec`, `scan_body` / `query_body` (the request bodies; the mock logs them), `parse_tables` / `parse_describe` / `describe_table` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
 | `jobs.rs` | `ViewId`, `Job`, `Outcome` (incl. partial `Progress` / `KvValueHits`), `execute(job, b, a, cwd, progress)`, page / batch constants, `text_of`, `item_row` |
-| `views/` | `View` trait + `Base` (left / mid `Pane`, `detail`, `Focus` = Left / Middle / Detail, loaded, loading, paging, load_all), `Act`, `FormKind`, `count`; `valkey.rs` (namespaces, keys, `ValueSearch`), `s3.rs` (buckets, prefixes with a scroll stack), `dynamo.rs` (tables, items) |
-| `window.rs` | `Pane` (windowed list; lowercased `hay` per row; incremental live filter; `only` restriction; `Prompt` row), `sanitize`, `border` |
-| `detail.rs` | `Detail`: the response viewer over `kludge_buffer::json_view` (`JsonDoc` + `DocView`), meta line, raw form (`r`), `.` path filter thread, S3 `Ranged` reads; `DetailAct` |
+| `views/` | `View` trait + `Base` (left / mid `Pane`, `detail`, `Focus` = Left / Middle / Detail, loaded, loading, paging, load_all), `Act` (+ `Batch`), `FormKind` (+ `DdbQuery`, `is_write`), `count`; `valkey.rs` (namespaces, keys, `ValueSearch`, `key_row`, `meta_line`), `s3.rs` (buckets, prefixes with a scroll stack), `dynamo.rs` (tables, items, `source`, the query form: `qf`, `query_form`, `sync_query_form`, `spec_from_form`, `key_literal`) |
+| `window.rs` | `Pane` (windowed list; lowercased `hay` per row; incremental live filter; `only` restriction; `Prompt` row; `footer` on the bottom border), `sanitize`, `border` |
+| `detail.rs` | `Detail`: the response viewer over `kludge_buffer::json_view` (`JsonDoc` + `DocView`), meta line, raw form (`r`), `.` path filter thread, S3 `Ranged` reads, a Valkey `KvTable` (`cell`, `TABLE_HEAD`, `CELL_MAX`; `.` row filter, `Enter` zoom, `m` -> `DetailAct::MoreKv`); `DetailAct` |
 | `export.rs` | `ExportSpec`, `Format`, `run` (create_new / overwrite, cancel, progress), CSV / JSON lines writers, `ExportForm` (path + choices chooser), `Pending`, `resolve`, `file_name` |
-| `mock.rs` | `MockKv` (`get_delay`) / `MockS3` / `MockDynamo` (`add_table`), call logs, `Mocks`, `configured_env`, `Down`, `MemStore` (an in-memory `KvStore`), `login_script` / `script_runs` (a counting `CLOUD_LOGIN_CMD`) - not `cfg(test)`: kludge-core's tests and glyph guard use them |
+| `mock.rs` | `MockKv` (`get_delay`; `typed()` adds a stream and 450-element collections; ranges honoured) / `MockS3` / `MockDynamo` (`add_table`, `add_described`, `bodies()`: every `Scan` / `Query` body; a filtered scan and a query evaluated with `filter_expr::matches`, sorted by the sort key, `ScanIndexForward` honoured), `orders_fixture` (a `DescribeTable` with two GSIs and an LSI + 250 items), call logs, `Mocks` (`sample`, `typed`), `configured_env`, `Down`, `MemStore` (an in-memory `KvStore`), `login_script` / `script_runs` (a counting `CLOUD_LOGIN_CMD`) - not `cfg(test)`: kludge-core's tests and glyph guard use them |
 
 ## Credentials
 
@@ -256,10 +257,22 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
 `&Access`, and are called only from jobs on the shared runtime.
 
 - **`KvBrowser`**: `ping`, `scan`, `key_type`, `ttl`, `get`, `hgetall`,
-  `lrange`, `smembers`, `zrange` (WITHSCORES), `info`; `inspect` composes
-  TYPE + TTL + the read for the type (collections capped at 1000): a
-  string as stored, a collection as JSON in server order (hash object,
-  list array, set sorted array, zset `[{"member","score"}]`).
+  `lrange`, `smembers`, `zrange` (WITHSCORES), `info`, and (default
+  impls answering an error, so `Down` and older mocks need nothing)
+  `object_encoding`, `memory_usage`, `len` (`HLEN` / `LLEN` / `SCARD` /
+  `ZCARD` / `XLEN` / `STRLEN` by type), `sscan`, `xrevrange`. `inspect`
+  composes TYPE + TTL + the read for the type (collections capped at
+  1000): a string as stored, a collection as JSON in server order (hash
+  object, list array, set sorted array, zset `[{"member","score"}]`) -
+  what the value search and the export use. `inspect_typed` is the
+  detail's: TYPE + TTL, then `OBJECT ENCODING` / `MEMORY USAGE` / the
+  length (each `.ok()`: a refusal is skipped), then the first page in
+  the type's `Shape` - `Text` (`GET`), `Hash` (`HGETALL`, whole), `List`
+  / `Zset` from rank 0 (`LRANGE` / `ZRANGE WITHSCORES`, `TYPED_PAGE`
+  200), `Set` (`SSCAN COUNT 200`, up to 10 calls to fill a page),
+  `Stream` (`XREVRANGE + - COUNT 100`), `Other` (gone / unknown) - and
+  `next: Option<PageAt::{List(rank), Set(cursor), Zset(rank)}>`
+  (`typed_page` reads the page at one: `m`).
   Target: `VALKEY_URL` (`redis://` / `rediss://`, `user:pass@`, `/db`)
   wins; else `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_USER` with the IAM
   token as the `AUTH` password (`VALKEY_CACHE`, default the host's first
@@ -276,9 +289,14 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
   default impl is `list` - the mocks' - `RealS3` sends `probe_request`).
   Virtual-hosted endpoint; path-style for dotted bucket names and for
   `S3_ENDPOINT`.
-- **`TableStore`**: `list_tables`, `describe`, `scan`, `query`,
-  `get_item`, `put_item`, `delete_item`. Items stay DynamoDB JSON on
-  the trait; `plain_item` for display. `DYNAMODB_ENDPOINT` overrides.
+- **`TableStore`**: `list_tables`, `describe`, `scan` (with an optional
+  `&Compiled` filter), `query` (`&QuerySpec`), `get_item`, `put_item`,
+  `delete_item`. Items stay DynamoDB JSON on the trait; `plain_item`
+  for display. `DYNAMODB_ENDPOINT` overrides. The bodies are
+  `scan_body` (`FilterExpression` + names + values when filtered) and
+  `query_body` (`KeyConditionExpression`, names, values,
+  `ScanIndexForward`, `Limit`, + `IndexName`, `FilterExpression`,
+  `ConsistentRead`, `ExclusiveStartKey` when set).
 - **Errors** are one line, `s3 <status> <METHOD path>: <Code>: <Message>
   (request id <id>)` (`s3::error_line`: the `x-amz-request-id` header,
   else the body's `<RequestId>`) / `dynamodb <status> <Op>: <Code>:
@@ -374,8 +392,19 @@ profile; the IAM token is the
 existing presign. All set `VALKEY_TIMEOUT_MS`. A user with no password
 is written `u:@` (a lone `u@` is a bare password in a URL) and
 `parse_url` reads an empty password as none, so it sends no `AUTH`.
-`display()` = `host:port[/db][ tls][ iam][ cache <name>]` (the list
-row; never a secret; `Debug` neither). Test:
+`display()` = `host:port[/db][ tls][ iam][ cache <name>][ serverless]` (the list
+row; never a secret; `Debug` neither). **`serverless`** (`aws` + `iam`
+only; `checked()` drops it otherwise; JSON `"serverless": true`
+written only when on, absent = false, no version bump) adds
+`VALKEY_SERVERLESS=true` in `apply` (the token gets
+`ResourceType=ServerlessCache`); off, the profile's
+`VALKEY_SERVERLESS` is kept - the fallback for old setups. The form's
+`serverless` toggle is index 10 (`conn_field::SERVERLESS`, disabled like
+`cache name`), prefilled on `n` from the profile's flag; the CLI is
+`--serverless` (`--aws --iam` only; `list` appends `serverless`).
+Tests: `connections::tests::serverless_signs_a_serverless_token`,
+`tests::the_connection_form_takes_serverless_for_aws_iam`,
+kludge-core's `cloud_cmd::tests::valkey_serverless_flag`. Test:
 `connections::tests::the_cache_name_reaches_the_iam_token` (cache name
 != the host label reaches the token, an old row falls back, non-IAM
 rows drop it, bad names refused). The profile's own
@@ -544,6 +573,69 @@ backward); `F1` opens help there.
   1/2 | raw`; `VISUAL read-only` / `V-LINE read-only` while selecting)
   and shorten the name. The cursor is a reversed cell; `v` / `V`
   selections are blue (`body_lines`).
+- **Typed Valkey values** (`views/valkey.rs`, `detail.rs`): `Job::KvInspect`
+  runs `inspect_typed`; a collection becomes a `KvTable` (`cols`:
+  `field | value`, `index | value` for a list / set, `score | member`,
+  `id | fields` for a stream with each entry's fields as a JSON object)
+  whose text (`KvTable::doc`, `JsonDoc::plain`: the column names, a
+  rule, a row per shown row; the left column padded to its widest, max
+  40) is laid out on the worker; a string is `JsonDoc::build` (pretty
+  JSON). `cell`: a multi-line JSON value compacted (one-line JSON kept
+  as written, key order too), `\n` `\r` `\t` escaped, other control
+  chars `.`, cut at `CELL_MAX` 80 with `...`. The meta line is
+  `meta_line`: `type  ttl  encoding  size  N fields|items|members|
+  entries|bytes`. Detail keys on a table (ahead of the viewer, not while
+  a count / chord / query is pending): `Enter` -> `zoom_in` (the row's
+  value via `JsonDoc::build`, full size; the table's doc and view kept
+  in `Zoom`), `.` -> the row filter (`filter_input` reused; `Enter`
+  applies `KvTable::set_filter`, case-insensitive on the left column;
+  prompt `rows `), `m` -> `DetailAct::MoreKv(key, at, len)` ->
+  `Job::KvMore` -> `Outcome::KvMore { shape, next }` ->
+  `Detail::more_rows` (appended, cursor kept). `Esc`: the selection /
+  chord, the search, a path filter, the zoom, the row filter, full
+  size, back. The title adds `| 200 of 450 (m more)`, `| .ro 1/4`, or
+  `| field prefs (Esc table)`. Everything else is the viewer over the
+  table text (`V j y` copies table lines). The key list's rows are
+  `key_row`: `{badge:<4} {key}  {ttl}` (`badge`: `str hash list set
+  zset strm`; blank until `KvMeta` answers; the search text stays the
+  key).
+- **DynamoDB queries** (`views/dynamo.rs`): `DynamoView::source:
+  ItemSource` says what the middle lists (`Scan(None)` = the plain scan,
+  `Scan(Some(compiled))` = `/` with an expression, `Query(spec)`).
+  `Job::DdbItems { table, keys, source, start }` (`start: None` = the
+  first page, replacing) -> `Outcome::DdbItems { .., source, append }`,
+  dropped unless `source == self.source` (a stale page of another
+  query). `jobs::batch`: a scan gathers `ITEMS_BATCH` through its
+  filter; a query is one request of its `limit`. `counts` sums `Count`
+  / `ScannedCount`; `update_footer` puts `{count}/{scanned} scanned[
+  n more]  {scan | filter <text> | query <summary>}` on the middle
+  pane's bottom border (`Pane::footer`). `Q` (`View::query`; the tab's
+  `normal_key`) -> `Act::Form { kind: FormKind::DdbQuery { table, desc } }`
+  (not a write: `FormKind::is_write`), the last form of the table
+  again when there is one (`last_query`). Form fields (`qf`): `index`
+  (choice: `table`, then each index), `<pk> =`, the sort condition
+  (choice `SK_OPS`, label = the sort key), `value`, `and`, `filter`,
+  `limit` (`QUERY_LIMIT` 100), `order`, `consistent`; `sync_query_form`
+  after every key (the tab calls it in `Mode::Form` for `DdbQuery`):
+  labels follow the index's keys, no sort key -> the condition disabled
+  (`no sort key`), `value` disabled for `none`, `and` unless `between`,
+  a GSI's `consistent` off and disabled. `spec_from_form` builds the
+  key condition as a `Cond` (`key_literal`: `"..."` -> S, else the
+  `AttributeDefinitions` type, else a number when it parses) rendered
+  with `#k` / `:k`, merges the filter's `#n` / `:v`, and the summary;
+  an error goes to the form's status line, the form stays. `submit_query`
+  notes `query <summary>` and runs it. `/` + `Enter` in the items
+  (`filter_done`): `filter_expr::compile` ok -> `Scan(Some(c))` (the
+  local text filter cleared; note `filter expression (scan): <expr>`),
+  else the local filter stays and the note says `plain-text filter of
+  the loaded items (not an expression: col N: ..)`. `Esc` (`clear`):
+  the text filter, then the source back to the scan (`query cleared:
+  the scan` / `filter cleared: the scan`). `n` in the DynamoDB middle is
+  `m` (the next page). `refresh` re-runs a non-scan source. Export:
+  `Pending::DdbItems` / `ExportSpec::DdbItems` carry the `source`; the
+  export pages `scan(filter)` or `query` (limit at least `ITEMS_PAGE`).
+  Not done: `/` while a query is in force replaces it with a filtered
+  scan (it does not refine the query).
 - **Pagination**: `View::next_page` (SCAN cursor / continuation token /
   `LastEvaluatedKey`); `Base::paging` makes it ask once; `maybe_more`
   runs it when `j` / `Down` / `PgDn` reach the end of the middle; `G`
@@ -695,7 +787,28 @@ back, `v e y` a word, `i` inert, the title says `json read-only`) and
 the detail, which claims digits and `?`; `2jkw$`, `V j y`, `Y`, `/`,
 `v e y`, `y e`, `Esc Esc` back); `tests.rs`'s `switch` helper leaves the
 detail (`[`) before a view digit, as a user does. `detail::tests`, `export::tests` (CSV quoting and
-columns, the chooser). kludge-core: the glyph guard's `cloud:*` screens
+columns, the chooser). Queries / expressions / typed values (plan
+`cloud-query-and-valkey-views.md`): `filter_expr::tests` (plan test 1:
+every operator, function, literal type, nesting and grouping, paths,
+backtick names, reserved words aliased, errors by column, the
+evaluator), `views::dynamo::tests` (test 2's form half: the index
+choice from the fixture, labels, each sort condition's
+`KeyConditionExpression`, typed values, the filter merged, the body;
+form errors), `tests::query_form_runs_pages_exports_and_esc_restores_the_scan`
+(test 2: `IndexName` / `ScanIndexForward` / `Limit` / `FilterExpression`
+in the mock's body, `ExclusiveStartKey` on `n`, the export through the
+query, `Esc` back to the scan), `tests::slash_expressions_filter_the_scan_and_plain_text_stays_local`
+(test 3), `connections::tests::serverless_signs_a_serverless_token` +
+`tests::the_connection_form_takes_serverless_for_aws_iam` (test 4),
+`tests::typed_values_against_a_fake_valkey` (test 5: `RealValkey`
+against `valkey::fake`: badges / TTL, zset / list / set paging, stream,
+string, hash table + `.` + `Enter`, `MEMORY USAGE` refused and
+skipped), `detail::tests::a_kv_table_filters_zooms_and_pages`, the
+glyph guard's `cloud:valkey-hash*`, `-list`, `-list-more`, `-set`,
+`-zset`, `-stream`, `cloud:dynamo-scan-counts`, `-query-form`,
+`-query-index-form`, `-query-results`, `-filter-expression`,
+`-filter-plain`; measured by `tests::measure_hash_view_and_filter_parse`
+(`#[ignore]`). kludge-core: the glyph guard's `cloud:*` screens
 (every pane, prompts, value hits, folded / searched / full detail, raw
 item, export forms, overwrite and delete confirms, put form; the login
 states `cloud:logging-in`, `cloud:creds-token`, `cloud:creds-stored`,
