@@ -6,6 +6,16 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.27.0] — 2026-10-07
+
+Keys moved (see the Upgrading table below): bare `Space` is the leader
+everywhere; row toggles are `m` (HTTP) / `t` (forms); `<leader> p` and
+`<leader> P` open the profile picker; the editor's previous pane is
+`<leader> N`; the HTTP tree starts collapsed (`zR` opens all,
+`[http] tree_start = "open"` restores the old start). Valkey serverless is
+a toggle on the connection (`--serverless`); `VALKEY_SERVERLESS=true` in
+the profile still works.
+
 ### Upgrading
 
 `Space` is the leader in every tab now and nothing else, so a few keys
