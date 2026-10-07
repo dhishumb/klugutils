@@ -52,7 +52,25 @@ without `key` / `value` columns - only their count and size show.
 | `d` (Entries)  | Delete the selected row: `delete `k` from `t`? y/n` |
 | `D`            | Drop the focused table: a `Form` wanting its name typed (rows), a y/n (empty); `PROTECTED` (`config/docs`, `env/profiles`) refused with a pointer to `kludge db drop --force` |
 | `C`            | Compact the focused table (`KvStore::compact`) |
-| `e` (Entries / Detail) | Edit the row's text in the vim buffer (below) |
+| `e` (Entries) / `Enter` (Detail) | Edit the row's text in the vim buffer (below) |
+| Detail pane    | A read-only vim viewer over the value (below): motions, counts, `v` / `V` + `y`, `yy`, `Y`, `/` `?` `n` `N`, `za` / `zM` / `zR`; `h` at column 0 / `Esc` back to Entries |
+
+## The Detail pane is a vim viewer
+
+The root `CLAUDE.md` rule: `DetailView` keeps a
+`kludge_buffer::json_view::ViewerPane` over the decoded body (JSON
+pretty and foldable, else text; it used to be a wrapped `Paragraph`
+that could not scroll). With the Detail focused (`detail_focused`: not
+vector mode) `detail_key` runs before the tab's keys: `h` / `Left` at
+column 0 -> Entries, `Enter` -> the row editor, `Tab` / `S-Tab` pass,
+the rest is the vocabulary; an edit key (`d` delete is an Entries key
+now) is swallowed. Yanks go to `regs` (the editor's `Registers`; tests
+`set_registers(Registers::in_memory())`), a search count / yank to the
+status line. While focused it claims digits (counts) and `?` (the Notes
+wrapper asks it first), and `captures_input` while its `/` query is
+typed (`DB_DETAIL_SEARCH_HERE`). The title reads ` key  L3/40
+read-only `. Test: `write_tests::the_detail_is_a_vim_viewer` (plan
+test 7); the glyph guard's `db:detail-visual`.
 
 ## Footer
 
@@ -64,7 +82,8 @@ footer), per pane and prompt:
 | ----- | ------ |
 | Trees | `j/k move  Enter open  D drop  C compact  / filter  v search  ? help` |
 | Entries | `j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help` |
-| Detail | `h back  e edit  D drop  C compact  / filter  ? help` |
+| Detail | `vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help` |
+| Detail `/` typing | `type to search the value  Enter search  Esc cancel  F1 help` |
 | `e` row editor | `:w save  :wq save + close  :q close  :q! discard  Esc close (clean)  F1 help` |
 | vector results | `j/k move  Enter open in Editor  M more  Esc close  ? help` |
 | `/` filter typing | `type to filter keys  Enter keep  Backspace erase  Esc cancel  F1 help` |
@@ -130,7 +149,7 @@ about "this entry" have the decoded body in scope.
 
 ## Row editor (`e`, `edit.rs`)
 
-`e` on the selected row (Entries or Detail, not vector mode) opens its
+`e` on the selected row (Entries; `Enter` in the Detail, not vector mode) opens its
 payload in a `kludge_buffer::Buffer` - a scratch,
 `scratch_host_persisted` (no `SharedDocs`: the row is not a file) -
 drawn over the three panes (`render_edit`: a title row ` edit <table>

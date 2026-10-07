@@ -9,8 +9,9 @@
 //!   "user": "u", "password": "pw", "tls": false, "timeout_ms": 5000, "db": 2 }
 //! ```
 //!
-//! (`user`, `password` and `db` are left out when unset; `iam` is written
-//! for `aws` rows only.)
+//! (`user`, `password`, `db` and `cache` are left out when unset; `iam`
+//! is written for `aws` rows only, `cache` for `aws` + `iam` only - a row
+//! without it reads `None`.)
 //!
 //! - **`auth: "manual"`** - user / password typed (both optional), TLS
 //!   as the toggle says, `db` a `SELECT` after `AUTH`.
@@ -20,7 +21,8 @@
 //!   are needed. With `iam: true` there is no password: the `AUTH` token
 //!   is presigned from the profile's cloud credentials exactly as for
 //!   `VALKEY_HOST`; the user is the connection's, else the profile's
-//!   `VALKEY_USER`; the cache name is the host's first label;
+//!   `VALKEY_USER`; the cache name is the connection's `cache` (applied
+//!   as `VALKEY_CACHE`), else the host's first label;
 //!   `VALKEY_SERVERLESS` comes from the profile.
 //!
 //! **Migration:** a v1 row (`{name, url, auth: "url" | "aws"}`) is read
@@ -140,6 +142,10 @@ pub struct ValkeyConn {
     pub timeout_ms: u32,
     /// `SELECT` after `AUTH` (`manual`; from a v1 URL's `/db` or `--db`).
     pub db: Option<u32>,
+    /// `aws` + `iam` only: the ElastiCache cache (replication group /
+    /// serverless cache) name the IAM token is signed for, applied as
+    /// `VALKEY_CACHE`; `None` = the endpoint's first hostname label.
+    pub cache: Option<String>,
 }
 
 impl fmt::Debug for ValkeyConn {
@@ -151,6 +157,7 @@ impl fmt::Debug for ValkeyConn {
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("iam", &self.iam)
+            .field("cache", &self.cache)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
@@ -211,6 +218,7 @@ impl ValkeyConn {
             iam: false,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             db: None,
+            cache: None,
         }
     }
 
@@ -246,7 +254,7 @@ impl ValkeyConn {
     }
 
     /// Where it points (the list row), never a secret:
-    /// `host:port[/db][ tls][ iam]`.
+    /// `host:port[/db][ tls][ iam][ cache <name>]`.
     pub fn display(&self) -> String {
         let mut s = format!("{}:{}", self.host, self.port);
         if let Some(db) = self.db {
@@ -258,6 +266,9 @@ impl ValkeyConn {
         if self.iam {
             s.push_str(" iam");
         }
+        if let Some(c) = &self.cache {
+            s.push_str(&format!(" cache {c}"));
+        }
         s
     }
 
@@ -265,7 +276,8 @@ impl ValkeyConn {
     /// lowercase, not [`PROFILE_CONN`]), a host (no scheme, path or
     /// `@`), a port 1..=65535, a timeout in [`TIMEOUT_RANGE`]. An `aws`
     /// one keeps TLS on and has no db; with `iam` it loses any password;
-    /// a `manual` one has no `iam`; empty user / password are none.
+    /// a `manual` one has no `iam`; empty user / password / cache are
+    /// none; a cache name is kept for `aws` + `iam` only (one word).
     pub fn checked(mut self) -> Result<Self, String> {
         self.name = self.name.trim().to_ascii_lowercase();
         if self.name.is_empty() {
@@ -307,6 +319,14 @@ impl ValkeyConn {
         }
         self.user = nonempty(self.user.as_deref());
         self.password = self.password.filter(|p| !p.is_empty());
+        self.cache = nonempty(self.cache.as_deref());
+        if let Some(c) = &self.cache
+            && (c.contains(['/', '@', ':']) || c.contains(char::is_whitespace))
+        {
+            return Err(format!(
+                "cache name: just the ElastiCache cache name (no scheme, host or port): `{c}`"
+            ));
+        }
         match self.auth {
             ConnAuth::Aws => {
                 self.tls = true;
@@ -316,6 +336,9 @@ impl ValkeyConn {
                 }
             }
             ConnAuth::Manual => self.iam = false,
+        }
+        if !self.iam {
+            self.cache = None;
         }
         Ok(self)
     }
@@ -342,7 +365,8 @@ impl ValkeyConn {
     /// `aws` without `iam` -> `VALKEY_URL` built from the fields (`aws`:
     /// `rediss://` always; no AWS credentials); `aws` + `iam` ->
     /// `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_TLS=true` (+
-    /// `VALKEY_USER`). All set `VALKEY_TIMEOUT_MS`.
+    /// `VALKEY_USER`, + `VALKEY_CACHE` from `cache`). All set
+    /// `VALKEY_TIMEOUT_MS`.
     pub fn apply(&self, env: &CloudEnv) -> Result<CloudEnv, String> {
         let timeout = ("VALKEY_TIMEOUT_MS".to_string(), self.timeout_ms.to_string());
         match (self.auth, self.iam) {
@@ -370,6 +394,11 @@ impl ValkeyConn {
                     ("VALKEY_TLS".into(), "true".into()),
                     timeout,
                 ];
+                // The profile's VALKEY_CACHE is dropped either way: the
+                // connection's name, else the host's first label.
+                if let Some(c) = &self.cache {
+                    add.push(("VALKEY_CACHE".into(), c.clone()));
+                }
                 let mut keep_user = true;
                 if let Some(u) = &self.user {
                     add.push(("VALKEY_USER".into(), u.clone()));
@@ -413,6 +442,9 @@ impl ValkeyConn {
         if self.auth == ConnAuth::Aws {
             v["iam"] = json!(self.iam);
         }
+        if let Some(c) = self.cache.as_ref().filter(|_| self.iam) {
+            v["cache"] = json!(c);
+        }
         v
     }
 
@@ -447,6 +479,11 @@ impl ValkeyConn {
                 .and_then(|t| u32::try_from(t).ok())
                 .unwrap_or(DEFAULT_TIMEOUT_MS),
             db: n("db").and_then(|d| u32::try_from(d).ok()),
+            cache: if iam {
+                nonempty(s("cache").as_deref())
+            } else {
+                None
+            },
         })
     }
 }
@@ -1086,5 +1123,96 @@ mod tests {
         assert_eq!(ConnAuth::parse("Manual"), Some(Manual));
         assert_eq!(ConnAuth::parse("url"), Some(Manual), "the v1 name");
         assert_eq!((Aws.section(), Manual.section()), ("aws", "manual"));
+    }
+
+    /// `cache`: an `aws` + `iam` connection's cache name is applied as
+    /// `VALKEY_CACHE` and is what the IAM token is signed for (not the
+    /// endpoint's first label); a row without it - every row before the
+    /// field - falls back to the first label; it is dropped elsewhere.
+    #[test]
+    fn the_cache_name_reaches_the_iam_token() {
+        use crate::auth::sigv4::{self, AmzTime, Key};
+        let host = "master.prod-cache-abc123.xyzabc.use1.cache.amazonaws.com";
+        let base = env(&[
+            ("AWS_REGION", "us-east-1"),
+            ("VALKEY_CACHE", "from-profile"),
+        ]);
+        let c = ValkeyConn {
+            iam: true,
+            user: Some("app".into()),
+            cache: Some(" prod-cache ".into()),
+            ..ValkeyConn::new("prod", ConnAuth::Aws, host)
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(c.cache.as_deref(), Some("prod-cache"));
+        assert_eq!(c.display(), format!("{host}:6379 tls iam cache prod-cache"));
+        let row = c.to_json();
+        assert_eq!(row["cache"], "prod-cache");
+        assert_eq!(ValkeyConn::from_json(&row), Some(c.clone()));
+        let e = c.apply(&base).unwrap();
+        assert_eq!(e.get("VALKEY_CACHE"), Some("prod-cache"));
+        let t = crate::valkey::target_from_env(&e).unwrap();
+        let (cache, serverless) = t.iam.clone().unwrap();
+        assert_eq!((cache.as_str(), serverless), ("prod-cache", false));
+        let key = Key {
+            access_key_id: "AKIDEXAMPLE",
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            session_token: None,
+        };
+        let at = AmzTime::parse("20150830T123600Z").unwrap();
+        let tok = sigv4::elasticache_token(key, "us-east-1", &cache, "app", false, &at);
+        assert!(
+            tok.starts_with("prod-cache/?Action=connect&User=app&X-Amz-Algorithm="),
+            "{tok}"
+        );
+        let by_label = sigv4::elasticache_token(key, "us-east-1", "master", "app", false, &at);
+        assert_ne!(
+            tok.rsplit("X-Amz-Signature=").next(),
+            by_label.rsplit("X-Amz-Signature=").next(),
+            "the cache name is what is signed"
+        );
+
+        // An old row (no `cache`): the endpoint's first label, the
+        // profile's VALKEY_CACHE dropped as before.
+        let old = json!({"v": 2, "name": "prod", "auth": "aws", "host": host, "port": 6379,
+            "tls": true, "iam": true, "user": "app", "timeout_ms": 5000});
+        let o = ValkeyConn::from_json(&old).unwrap();
+        assert_eq!(o.cache, None);
+        assert!(o.to_json().get("cache").is_none());
+        let t = crate::valkey::target_from_env(&o.apply(&base).unwrap()).unwrap();
+        assert_eq!(t.iam, Some(("master".to_string(), false)));
+
+        // Only aws + iam keeps it; a bad name is refused.
+        let no_iam = ValkeyConn {
+            iam: false,
+            ..c.clone()
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(no_iam.cache, None);
+        let manual = ValkeyConn {
+            cache: Some("x".into()),
+            ..ValkeyConn::new("m", ConnAuth::Manual, "h")
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(manual.cache, None);
+        for bad in ["a b", "x:6379", "rediss://x", "h/x"] {
+            let e = ValkeyConn {
+                cache: Some(bad.into()),
+                ..c.clone()
+            }
+            .checked()
+            .unwrap_err();
+            assert!(e.starts_with("cache name:"), "{bad}: {e}");
+        }
+        let blank = ValkeyConn {
+            cache: Some("  ".into()),
+            ..c.clone()
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(blank.cache, None);
     }
 }

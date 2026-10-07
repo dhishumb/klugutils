@@ -163,7 +163,7 @@ compacted) after `EnvStore::prepare`.
 (tables open per call, so a running server's sessions see it on their
 next read: `R` in the Valkey connections, or the next connection-list
 read); passwords print masked. Test:
-`cloud_cmd::tests::valkey_connections_from_the_cli`.
+`cloud_cmd::tests::valkey_connections_from_the_cli`, `valkey_cache_flag_and_the_scoped_check` (`--cache`, and `check` on `S3_BUCKETS` / `DYNAMODB_TABLES`).
 `db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
 | clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
 table - `Compact` none, `Drop` of `PROTECTED` without `force` refused,

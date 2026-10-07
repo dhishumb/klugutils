@@ -174,6 +174,16 @@ pub fn parse_error(body: &str) -> Option<String> {
     Some(format!("{short}: {msg}"))
 }
 
+/// The status line of a failed call: `dynamodb <status> <op>: <Code>:
+/// <message> (request id <id>)`, the id from `x-amzn-requestid`.
+pub fn error_line(status: u16, op: &str, body: &str, request_id: Option<&str>) -> String {
+    let why = parse_error(body).unwrap_or_else(|| body.lines().next().unwrap_or("").to_string());
+    match request_id.filter(|i| !i.trim().is_empty()) {
+        Some(id) => format!("dynamodb {status} {op}: {why} (request id {id})"),
+        None => format!("dynamodb {status} {op}: {why}"),
+    }
+}
+
 /// An attribute value in DynamoDB JSON as plain JSON: `S` -> string,
 /// `N` -> number (string if it doesn't fit), `B` -> `"b64:..."`, sets
 /// -> arrays, `M` / `L` recursively, `NULL` -> null.
@@ -279,7 +289,7 @@ pub fn request(a: &Access, op: &str, body: &Value) -> CloudResult<AwsRequest> {
     let (scheme, host, path) = match a.env.get("DYNAMODB_ENDPOINT") {
         Some(ep) => split_endpoint(ep)?,
         None => {
-            let region = a.region();
+            let region = a.region_for("dynamodb");
             if region.is_empty() {
                 return Err("set AWS_REGION in the profile".into());
             }
@@ -314,12 +324,13 @@ pub struct RealDynamo;
 async fn call(a: &Access, op: &str, body: Value) -> CloudResult<String> {
     let creds = a.creds()?;
     let r = request(a, op, &body)?;
-    let (status, _, bytes) = r.send(creds, a.region(), BODY_LIMIT).await?;
+    let (status, headers, bytes) = r.send(creds, a.region_for("dynamodb"), BODY_LIMIT).await?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if !(200..300).contains(&status) {
-        let why =
-            parse_error(&text).unwrap_or_else(|| text.lines().next().unwrap_or("").to_string());
-        return Err(format!("dynamodb {status} {op}: {why}"));
+        let id = headers
+            .get("x-amzn-requestid")
+            .and_then(|v| v.to_str().ok());
+        return Err(error_line(status, op, &text, id));
     }
     Ok(text)
 }
@@ -493,6 +504,15 @@ mod tests {
             parse_error(r#"{"__type":"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException","message":"no table"}"#)
                 .as_deref(),
             Some("ResourceNotFoundException: no table")
+        );
+        let denied = r#"{"__type":"com.amazon.coral.service#AccessDeniedException","Message":"not authorized to perform: dynamodb:Scan"}"#;
+        assert_eq!(
+            error_line(400, "Scan", denied, Some("RID7")),
+            "dynamodb 400 Scan: AccessDeniedException: not authorized to perform: dynamodb:Scan (request id RID7)"
+        );
+        assert_eq!(
+            error_line(500, "Scan", "oops", None),
+            "dynamodb 500 Scan: oops"
         );
     }
 

@@ -18,6 +18,9 @@ use crate::jobs::{Job, Outcome, ViewId};
 pub struct DynamoView {
     pub base: Base,
     pub tables: Vec<String>,
+    /// The table list came from the profile (`DYNAMODB_TABLES` or the
+    /// legacy `AWS_DYNAMODB_TABLES`), not `ListTables`.
+    pub configured: bool,
     /// The table the middle pane lists.
     pub table: Option<String>,
     pub desc: Option<TableDesc>,
@@ -217,7 +220,11 @@ impl View for DynamoView {
 
     fn merge(&mut self, o: Outcome) -> Act {
         match o {
-            Outcome::DdbTables(t) => {
+            Outcome::DdbTables {
+                page: t,
+                configured,
+            } => {
+                self.configured = configured;
                 self.tables = t.names.clone();
                 self.base.left.set_rows(t.names, true);
                 self.base.loaded = true;
@@ -260,7 +267,11 @@ impl View for DynamoView {
     }
 
     fn left_title(&self) -> String {
-        format!("tables  {}", self.tables.len())
+        if self.configured {
+            format!("tables {} (configured)", self.tables.len())
+        } else {
+            format!("tables  {}", self.tables.len())
+        }
     }
 
     fn mid_title(&self) -> String {

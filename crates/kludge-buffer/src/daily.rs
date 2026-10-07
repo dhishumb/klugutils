@@ -88,6 +88,9 @@ pub(super) struct Extras {
     /// and whether to write the file again once it lands.
     pub(super) formatting: Option<(u64, bool)>,
     pub(super) resaving: bool,
+    /// The search being typed came from `?`: `Enter` lands on the hit
+    /// before where it started, and `n` / `N` keep going up / down.
+    pub(super) search_back: bool,
 }
 
 impl Extras {

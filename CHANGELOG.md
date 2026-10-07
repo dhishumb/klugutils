@@ -41,6 +41,65 @@ are set are offered.
   `sha2` - all already in the tree; no new crate downloaded).
   `kludge_storage::HTTP_OAUTH_TOKENS_TABLE` joins `MASKED_TABLES`.
 
+Nothing to run. Profiles that predate them get two empty cloud keys,
+`S3_BUCKETS` and `DYNAMODB_TABLES`, once at startup (`cloud_keys_v3`).
+Muscle memory that moved with the read-only viewer rule: the HTTP
+response's "save as example" is `+` (was `e`), the Git review's "mark
+viewed" is `m` in the diff (was `v`; the list keeps `v`), the DB
+detail and the Notes detail edit with `Enter` (`e` is a motion there),
+Notes' detach is `a` from the list (was `da` in the detail), and the
+Git Preview's `B` is a motion (`h` at column 0 leaves the pane). In a
+focused viewer digits are counts: leave it (`h` at column 0, `Esc`,
+`[`) before a digit switches the Cloud / Notes view or the tab.
+
+### Added
+
+- **Resource-scoped AWS browsing** (work port v3.25.2-v3.25.5).
+  `S3_BUCKETS` / `DYNAMODB_TABLES` (comma or newline separated;
+  `s3://` and a trailing `/` dropped) list those buckets / tables
+  without `ListBuckets` / `ListTables`, titled `(configured)`; without
+  them an `AccessDenied` listing falls back to `AWS_S3_BUCKET_PREFIXES`
+  (`<prefix>-<AWS_S3_ACCOUNT | AWS_SAML_ACCOUNT | CLOUD_ACCOUNT>-<AWS_S3_REGION
+  | us-east-1>`) / `AWS_DYNAMODB_TABLES`; any other failure is shown as
+  is. A configured bucket / table that then fails to open shows the AWS
+  error code and request id and a one-line hint naming the permission
+  (`s3:ListBucket`, `s3:GetObject`, `dynamodb:Scan`). `kludge cloud
+  check` probes the first configured bucket (`ListObjectsV2` max-keys
+  1) / table (`DescribeTable`) instead of the account-wide list and says
+  so.
+- **Regions per service**: `AWS_S3_REGION` / `AWS_DYNAMODB_REGION`
+  override `AWS_REGION` (or its alias `AWS_DEFAULT_REGION`) for the
+  endpoint and the signature.
+- **Valkey IAM cache name** (work port v3.25.1): an aws + IAM connection
+  takes a `cache name` (the form, `kludge cloud valkey add ... --iam
+  --cache <name>`, shown by `list`), signed as `VALKEY_CACHE` into the
+  ElastiCache token; rows without one keep using the endpoint's first
+  hostname label.
+- **Every text pane is a vim viewer** (the new root `CLAUDE.md` rule).
+  The Cloud detail (also over the `.` filtered doc and a `?`
+  value-search hit), the HTTP response body, the Git Preview and review
+  diffs, the DB view's detail, the Notes detail and the Files preview
+  (`]`) answer the same read-only vocabulary: `h j k l w b e W B E 0 ^
+  $ gg G { } %`, counts, `PgUp` / `PgDn` / `zz`, `/` `?` `n` `N`, `v` /
+  `V` + `y`, `yy`, `y` + a motion, `Y` (the whole text), `"a` registers
+  where a pane yanks into the editor's registers, `Esc`; the edit keys
+  do nothing and the title says `read-only`. One key machine
+  (`kludge_buffer::viewer`) behind `DocView` / `ViewerPane` and the Git
+  views; read-only editor buffers (`Buffer::readonly`) now allow `v` /
+  `V` / `y`, `Y` copies the whole text and the modeline says
+  `read-only` (was `[RO]`). `?` (search backward) works in every editor
+  buffer too, and `/` starts after the cursor as in vim.
+
+### Changed
+
+- The DB detail scrolls (it was a wrapped paragraph); the Files preview
+  scrolls sideways instead of wrapping; a Notes note with images keeps
+  its inline images until the detail is focused.
+- The Git Preview's `Ctrl-d` / `Ctrl-u` / `Ctrl-f` / `Ctrl-b` are gone
+  (no Ctrl built-ins): `PgDn` / `PgUp` / `zz`.
+- A refused `DescribeTable` no longer stops a DynamoDB table from
+  opening: the scan runs with an unknown key schema.
+
 ## [3.25.0] — 2026-10-05
 
 ### Upgrading

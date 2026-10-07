@@ -929,3 +929,61 @@ fn probe_graph_first_page_10k_commits() {
     );
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Plan test 7: the Preview is a read-only vim viewer - `V j y` copies
+/// two diff lines, `i` does nothing, `/` and `?` search the diff, motions
+/// move a column cursor, digits are counts; `h` at column 0 leaves.
+#[test]
+fn the_preview_is_a_vim_viewer() {
+    let Some(d) = repo("tab-preview-viewer", 0) else {
+        return;
+    };
+    std::fs::write(d.join("a.txt"), forty("l").concat()).unwrap();
+    git(&d, &["add", "a.txt"]).unwrap();
+    git(&d, &["commit", "-q", "-m", "a"]).unwrap();
+    let mut body = forty("l");
+    body[2] = "CHANGED 3\n".into();
+    std::fs::write(d.join("a.txt"), body.concat()).unwrap();
+    let mut t = tab_on(&d);
+    t.set_focus(Pane::Status);
+    assert!(wait(&mut t, 10, |t| t.diff.label() == "diff: a.txt"
+        && t.diff.hunks.len() == 1));
+    press(&mut t, 'D');
+    assert!(t.claims_digit_key('3') && t.claims_help_key());
+    let lines: Vec<String> = t.diff.lines.iter().map(|l| l.text.clone()).collect();
+    typ(&mut t, "ggVjy");
+    assert_eq!(
+        t.last_copied.as_deref(),
+        Some(format!("{}\n{}", lines[0], lines[1]).as_str())
+    );
+    assert_eq!(t.last_status_msg.as_deref(), Some("yanked 2 line(s)"));
+    typ(&mut t, "i");
+    assert!(!t.captures_input() && t.focus == Pane::Diff, "i is inert");
+    // `/` finds the change, `v e y` copies a word.
+    typ(&mut t, "/");
+    assert!(
+        t.diff.typing() && t.captures_input(),
+        "/ opens the search line"
+    );
+    typ(&mut t, "CHANGED");
+    key(&mut t, KeyCode::Enter);
+    assert_eq!(
+        t.diff.lines[t.diff.cursor].text, "+CHANGED 3",
+        "{:?}",
+        t.last_status_msg
+    );
+    assert_eq!(t.diff.keys.col, 1);
+    typ(&mut t, "vey");
+    assert_eq!(t.last_copied.as_deref(), Some("CHANGED"));
+    typ(&mut t, "gg?index");
+    key(&mut t, KeyCode::Enter);
+    assert!(t.diff.lines[t.diff.cursor].text.starts_with("index "));
+    typ(&mut t, "2j");
+    assert!(t.diff.lines[t.diff.cursor].text.starts_with("+++ "));
+    let s = screen(&mut t, 160, 30);
+    assert!(s.contains("+++ b/a.txt"), "{s}");
+    // `h` at column 0 goes back to the left column.
+    typ(&mut t, "0h");
+    assert_ne!(t.focus, Pane::Diff);
+    let _ = std::fs::remove_dir_all(d);
+}

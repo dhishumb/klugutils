@@ -30,8 +30,9 @@ pub const MASK: &str = "********";
 /// the Cloud tab treats it as missing, and [`EnvProfile::child_env`]
 /// leaves an empty one out (inherit) rather than unsetting the variable.
 /// No Valkey key: Valkey connections are managed in the Cloud tab (`n`),
-/// not as profile keys.
-pub const CLOUD_SEED_KEYS: [&str; 7] = [
+/// not as profile keys. `S3_BUCKETS` / `DYNAMODB_TABLES` name the
+/// buckets / tables a resource-scoped role may browse without listing.
+pub const CLOUD_SEED_KEYS: [&str; 9] = [
     "AWS_REGION",
     "CLOUD_LOGIN_URL",
     "CLOUD_USER",
@@ -39,6 +40,8 @@ pub const CLOUD_SEED_KEYS: [&str; 7] = [
     "CLOUD_ROLE",
     "CLOUD_ACCOUNT",
     "CLOUD_LOGIN_CMD",
+    "S3_BUCKETS",
+    "DYNAMODB_TABLES",
 ];
 
 /// A profile name as stored and compared: trimmed and lowercased. Names

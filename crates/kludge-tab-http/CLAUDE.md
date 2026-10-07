@@ -147,7 +147,7 @@ resolution (`nav_tests`):
 | URL bar | the method | the URL field | `j`: the request pane |
 | Request pane | previous sub-tab (`step_request_tab`) | next sub-tab | rows; `k` / `Up` at the top: the URL bar |
 | Key / value table (Headers, Params, Form body) | `Left`: the key column, past it the previous sub-tab; `h`: previous sub-tab | `Right`: the value column, past it the next sub-tab; `l`: next sub-tab | rows |
-| Response pane (Body) | scroll left 8 (`hscroll`, like `zh`) | scroll right 8 | lines |
+| Response pane (Body) | the cursor a column left (a vim viewer; `zh` scrolls) | a column right (`zl` scrolls) | lines |
 | Response pane (other sub-tabs, WS) | nothing | nothing | - |
 
 The table's column cursor is `kv_col` (tab-level, reset to the key on a
@@ -287,16 +287,26 @@ hit list). `scroll_to_cursor` (in render: the only `&mut` it takes is
 the viewport) keeps the cursor in view with `visible_between`. Every
 body is windowed, not only those over 2 MB.
 
-`resp_key` runs first for a focused response pane (not WS): `f` full
-size (`HttpTab::render` then draws the status line + response over the
-whole body area; `captures_input` is true so `q` / `Esc` reach it), `H`
-/ `L` / `Tab` / `S-Tab` sub-tabs, `Y` body, `y` + `h` headers; on Body:
-`j` / `k` / `PgDn` / `PgUp` / `g` (via `gg`) / `G`, `z` + `a o c M R h
-l`, `/` (the input captures; `search` runs over the whole text - ASCII
-lowering keeps byte offsets, a capital makes it exact, 10k hits kept -
-and jumps, opening folds that hide the hit), `n` / `N`, `V`, `Esc`
-(selection, then search), `y` (selection or line, a closed fold's whole
-block; then `h` within the chord means headers), `o`
+`resp_key` runs first for a focused response pane (not WS). The Body is
+a **read-only vim viewer** (the root `CLAUDE.md` rule): the response's
+own keys go first unless a count / chord / `/` query is half typed - `f`
+full size (`HttpTab::render` then draws the status line + response over
+the whole body area; `captures_input` is true so `q` / `Esc` reach it),
+`H` / `L` / `Tab` / `S-Tab` sub-tabs, `Y` body, `yh` headers / `yc` curl
+(the viewer's pending `y` + `h` / `c`, or `RespView::y_pending` off the
+Body sub-tab), `D` diff, `+` save as an example (was `e`: `e` is a
+motion now), `Home` / `End`, `.` / `x` (JSON), `o`, `s` - then
+`DocView::handle_key`: the motions (`h j k l w b e W B E 0 ^ $ gg G {
+} %`, counts, `PgUp` / `PgDn`, `zz`; `h` / `l` move the cursor, `zh` /
+`zl` scroll sideways), `v` / `V` + `y`, `yy` (a closed fold's whole
+block), `y` + a motion, `/` / `?` (the input captures; `search_dir`
+runs over the whole text - ASCII lowering keeps byte offsets, a capital
+makes it exact, 10k hits kept - and jumps, opening folds that hide the
+hit), `n` / `N`, `z` + `a o c M R`, `Esc` (selection, then search, then
+the filter). While the Body has the keys (`resp_viewer_focused`) the
+tab claims every digit (counts) and `?` (`claims_digit_key` /
+`claims_help_key` in lib.rs), and the tab-level `g` prefix hands `gg`
+to the viewer as two keys. The title reads `L3/40 json read-only`. `o`
 (`TabAction::OpenScratch { name: "response <status> <method> <path>",
 text, ext }`), `s` (the compact path `Form`, `resp_form`; `write_new` on a
 `kludge-http-save` thread with `create_new`, relative to `ctx.cwd()`,
@@ -453,14 +463,16 @@ the scrolled strip), `body_edit::tests` (plan test 6: `=` on
 `{"a":1,"b":[1,2]}`, `:w` / `:q`, a multi-line paste, invalid JSON saved
 with its position, the grammars), `response::tests` (plan test 7: a
 5.6k-line JSON full size, `built` == the window, `za` / `zM` / `zR`, `/`
-with `n` / `N` and the count, a hit in a closed fold, `y` / `Y` / `yh` /
-`Vjy`, `o`'s `OpenScratch`, `q`; `s` through the form and its refusal to
+with `n` / `N` and the count, a hit in a closed fold, `yy` / `Y` / `yh` /
+`Vjy` (the viewer rule's plan test 7: two lines, the cursor back on the
+first, `i` inert; `0wvey`, `?`, `3j`, digits and `?` claimed, the
+title's `json read-only`), `o`'s `OpenScratch`, `q`; `s` through the form and its refusal to
 overwrite; a plain-text body; the `#[ignore]` release probe
 `probe_two_mb_response`), `json::tests`. In kludge-core:
 `open_scratch_lands_in_the_editor`, `a_claimed_tab_key_stays_in_the_tab`
 and the glyph guard's `http:body-editor` / `http:request-strip` /
 `http:response-full` / `http:response-search-input` /
-`http:response-search` / `http:response-folded` /
+`http:response-search` / `http:response-visual` / `http:response-folded` /
 `http:save-response-form`.
 
 Tests: `import::tests` (plan tests 1-2: the Bruno fixture's tree,
@@ -550,7 +562,7 @@ route (`ClientMsg::HttpImport`) needed no new message.
 `base_doc()` isn't) and `diff`. `.` -> `run_filter` on a
 `kludge-http-filter` thread (`json::value_range` finds the slice, no
 tree); `x` -> `start_extract` (`value_at`: the line's key and value) ->
-the compact `Form` -> `EnvProfile::set` + `save_env`; `e` -> example
+the compact `Form` -> `EnvProfile::set` + `save_env`; `+` -> example
 form -> `SavedRequest::examples` (+ `save_collection`, 2 MB cap); `D` ->
 `diff_docs` (`similar`, unified, 3 lines of context) on a
 `kludge-http-diff` thread, drawn windowed by `render_diff`. The Git
@@ -580,7 +592,8 @@ first time for the TLS roots).
 
 Keys added: `yc` (not in the Collections tree); `gr`; tree `Enter` (run,
 collection / folder) and `e`; Assert `e` / `Enter`; response `.`, `x`
-(JSON body only - else the global close-tab `x`), `e`, `D` (`E` stays
+(JSON body only - else the global close-tab `x`), `+` (was `e`, a
+motion in the viewer now), `D` (`E` stays
 "focus Profiles"), `Esc` stops a stream; the run view's `j/k g/G Enter
 H/L Esc q`; the diff's `n/N < > D q`.
 

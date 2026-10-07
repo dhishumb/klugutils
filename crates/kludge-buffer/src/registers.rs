@@ -60,6 +60,13 @@ impl Registers {
         r
     }
 
+    /// A store whose "system clipboard" is a string in memory (hosts'
+    /// tests: `get(None)` reads back what a viewer yanked).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::with_system(edtui::clipboard::InternalClipboard::default())
+    }
+
     /// The clipboard to install on an `EditorState`.
     #[must_use]
     pub fn clipboard(&self) -> RegisterClipboard {

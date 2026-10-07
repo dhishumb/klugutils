@@ -4,6 +4,10 @@
 //! [`Backends`] the tab uses (real clients from the CLI, mocks in tests).
 //! Valkey is the profile's own connection or a stored one
 //! ([`ValkeyPick`]); `--all-valkey` probes every one, a line each.
+//! A resource-scoped profile (`S3_BUCKETS` / `DYNAMODB_TABLES`) is
+//! probed on its first configured bucket (`ListObjectsV2`, one key) /
+//! table (`DescribeTable`) instead of the account-wide listing, and the
+//! line says so.
 //! Nothing secret is printed: the credentials line names the source
 //! kind and the expiry, never a value.
 
@@ -16,6 +20,7 @@ use crate::auth::{
 };
 use crate::aws::Access;
 use crate::connections::{self, PROFILE_CONN, ValkeyConn};
+use crate::scoped;
 use crate::valkey;
 use crate::window::sanitize;
 
@@ -256,12 +261,28 @@ pub async fn run_with(
         Some(_) => Status::Fail("no credentials (see above)".into()),
     };
 
-    // S3.
+    // S3: the first configured bucket, else the account's list.
     if creds_ok.is_some() {
         let t = Instant::now();
-        let status = match b.s3.list_buckets(&access).await {
-            Ok(v) => Status::Ok(format!("ListBuckets: {}", plural(v.len(), "bucket"))),
-            Err(e) => Status::Fail(e),
+        let status = match scoped::configured_buckets(env) {
+            Some(names) => {
+                let what = format!(
+                    "ListObjectsV2 s3://{} (S3_BUCKETS, first of {})",
+                    names[0],
+                    names.len()
+                );
+                match b.s3.probe(&access, &names[0]).await {
+                    Ok(n) => Status::Ok(format!("{what}: {}", plural(n, "key"))),
+                    Err(e) => Status::Fail(format!(
+                        "{what}: {}",
+                        scoped::hint(e, "s3:ListBucket", &names[0])
+                    )),
+                }
+            }
+            None => match b.s3.list_buckets(&access).await {
+                Ok(v) => Status::Ok(format!("ListBuckets: {}", plural(v.len(), "bucket"))),
+                Err(e) => Status::Fail(e),
+            },
         };
         lines.push(Line {
             what: "s3".into(),
@@ -276,8 +297,32 @@ pub async fn run_with(
         });
     }
 
-    // DynamoDB: every page of names (bounded).
-    if creds_ok.is_some() {
+    // DynamoDB: the first configured table, else every page of names
+    // (bounded).
+    if let (Some(names), true) = (scoped::configured_tables(env), creds_ok.is_some()) {
+        let t = Instant::now();
+        let what = format!(
+            "DescribeTable {} (DYNAMODB_TABLES, first of {})",
+            names[0],
+            names.len()
+        );
+        let status = match b.ddb.describe(&access, &names[0]).await {
+            Ok(d) => Status::Ok(format!(
+                "{what}: {}, {} items",
+                if d.status.is_empty() { "?" } else { &d.status },
+                d.item_count.map_or("?".into(), |n| n.to_string())
+            )),
+            Err(e) => Status::Fail(format!(
+                "{what}: {}",
+                scoped::hint(e, "dynamodb:DescribeTable", &names[0])
+            )),
+        };
+        lines.push(Line {
+            what: "dynamodb".into(),
+            status,
+            took: Some(t.elapsed()),
+        });
+    } else if creds_ok.is_some() {
         let t = Instant::now();
         let mut n = 0usize;
         let mut start: Option<String> = None;
@@ -691,5 +736,68 @@ mod tests {
             Some("redis 7.2.4")
         );
         assert_eq!(server_version("nothing"), None);
+    }
+
+    /// `S3_BUCKETS` / `DYNAMODB_TABLES` set: the first configured bucket
+    /// (`ListObjectsV2`, one key) and table (`DescribeTable`) are probed
+    /// instead of the account-wide lists, and the lines say so; a refusal
+    /// names the code, the request id and the permission.
+    #[test]
+    fn configured_resources_are_probed_instead_of_the_lists() {
+        let m = Mocks::sample();
+        let env = configured_env("dev").with_overrides(
+            &[],
+            vec![
+                ("S3_BUCKETS".into(), "s3://logs/, assets".into()),
+                ("DYNAMODB_TABLES".into(), "users".into()),
+            ],
+        );
+        let r = rt().block_on(run(
+            &env,
+            &m.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        let t = untimed(&r.render());
+        assert!(
+            t.contains(
+                "s3           ok    ListObjectsV2 s3://logs (S3_BUCKETS, first of 2): 1 key\n"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "dynamodb     ok    DescribeTable users (DYNAMODB_TABLES, first of 1): ACTIVE, 3 items\n"
+            ),
+            "{t}"
+        );
+        assert_eq!(r.exit_code(), 0);
+        let s3 = m.s3.calls.lock().unwrap().clone();
+        assert_eq!(s3, ["List logs "], "one probe, no ListBuckets");
+        let ddb = m.ddb.calls.lock().unwrap().clone();
+        assert_eq!(ddb, ["DescribeTable users"], "no ListTables");
+
+        // A scoped role refused on the bucket / table.
+        let down = Arc::new(Down::new(
+            "s3 403 GET /logs/: AccessDenied: Access Denied (request id REQ1)",
+        ));
+        let b = Backends {
+            kv: m.kv.clone(),
+            s3: down.clone(),
+            ddb: down.clone(),
+        };
+        let r = rt().block_on(run(&env, &b, &CredCache::new(), SystemTime::now()));
+        let t = untimed(&r.render());
+        assert!(
+            t.contains("s3           fail: ListObjectsV2 s3://logs (S3_BUCKETS, first of 2): s3 403 GET /logs/: AccessDenied: Access Denied (request id REQ1) - hint: the role needs s3:ListBucket on logs"),
+            "{t}"
+        );
+        assert!(
+            t.contains("dynamodb     fail: DescribeTable users (DYNAMODB_TABLES, first of 1): ")
+                && t.contains("needs dynamodb:DescribeTable on users"),
+            "{t}"
+        );
+        assert_eq!(r.exit_code(), 1);
+        assert!(!t.contains("mock-secret"), "{t}");
     }
 }

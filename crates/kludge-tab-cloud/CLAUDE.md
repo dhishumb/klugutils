@@ -29,11 +29,12 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/ping.rs` | `PingSamlExchange` (`CLOUD_LOGIN_URL`): `PingSession` (`go`: manual redirects + `Jar`; `saml_response`: the page loop), the hand-rolled HTML reader (`parse_forms` -> `Form` / `Input`, `page_title`, `visible_text`, `decode_entities`), `resolve`, `form_encode`, `sts_endpoint`; tests in `auth/ping/tests.rs` (loopback fake Ping + STS) |
 | `auth/saml.rs` | `decode_assertion` (base64), `parse_assertion` -> `Assertion { roles: Vec<SamlRole>, session_duration }`, `pick_role`, `duration_seconds`, `sts_body`, `parse_sts`, `assume_role_with_saml` (unsigned POST) |
 | `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only (`run_with(.., conns, ValkeyPick)`), `Report::render` / `exit_code` |
-| `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
-| `aws.rs` | `Access` (env + creds for one call), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
+| `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db, cache }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
+| `aws.rs` | `Access` (env + creds for one call; `region()`, `region_for(service)`), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
+| `scoped.rs` | Resource-scoped browsing: `split_names`, `bucket_name`, `configured_buckets` / `configured_tables`, `prefix_account` / `prefix_buckets`, `is_access_denied`, `hint`, `list_buckets` / `list_tables` (what the `S3Buckets` / `DdbTables` jobs run) |
 | `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser`, `inspect`, `RealValkey` |
-| `s3.rs` | `ObjectStore`, `parse_buckets` / `parse_list` / `parse_error`, `request` / `list_request`, `RealS3` |
-| `dynamo.rs` | `TableStore`, `parse_tables` / `parse_describe` / `parse_items` / `parse_error`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
+| `s3.rs` | `ObjectStore` (+ `probe`, default over `list`), `parse_buckets` / `parse_list` / `parse_error` / `error_line`, `request` / `list_request` / `probe_request`, `RealS3` |
+| `dynamo.rs` | `TableStore`, `parse_tables` / `parse_describe` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
 | `jobs.rs` | `ViewId`, `Job`, `Outcome` (incl. partial `Progress` / `KvValueHits`), `execute(job, b, a, cwd, progress)`, page / batch constants, `text_of`, `item_row` |
 | `views/` | `View` trait + `Base` (left / mid `Pane`, `detail`, `Focus` = Left / Middle / Detail, loaded, loading, paging, load_all), `Act`, `FormKind`, `count`; `valkey.rs` (namespaces, keys, `ValueSearch`), `s3.rs` (buckets, prefixes with a scroll stack), `dynamo.rs` (tables, items) |
 | `window.rs` | `Pane` (windowed list; lowercased `hay` per row; incremental live filter; `only` restriction; `Prompt` row), `sanitize`, `border` |
@@ -45,7 +46,18 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 
 - **Inputs** (`auth::PROFILE_KEYS`): the active profile's `env` part,
   its `http` part as the fallback for a key the env part lacks or leaves
-  empty (`CloudEnv::get`). `AWS_REGION` (or `AWS_DEFAULT_REGION`).
+  empty (`CloudEnv::get`). `AWS_REGION` (or its alias
+  `AWS_DEFAULT_REGION`: `CloudEnv::region`); `AWS_S3_REGION` /
+  `AWS_DYNAMODB_REGION` override it per service
+  (`CloudEnv::service_region`; `Access::region_for(service)` = the
+  override, else `Access::region` = the credentials' region, else the
+  profile's) - S3 and DynamoDB build the endpoint host and sign with
+  `region_for`; Valkey's IAM token keeps `region()`. Every key the tab
+  reads is in `PROFILE_KEYS` (the regions, `S3_BUCKETS` ... included):
+  `adopt_env` compares their fingerprint, so a change resets the views.
+  Test: `aws::tests::regions_per_service_and_the_session_token` (the
+  alias alone, the overrides in the host and the credential scope, and
+  `AWS_SESSION_TOKEN` from static keys as `x-amz-security-token`).
 - **Source** (`source_for` / `source_in(env, cwd)` — the tab passes
   `ctx.cwd()`): `AWS_ACCESS_KEY_ID` set -> `StaticKeys` (+
   `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`; never expire);
@@ -259,20 +271,74 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
   target / credentials change or after an I/O error (a server error
   reply keeps it).
 - **`ObjectStore`**: `list_buckets`, `list` (prefix, delimiter,
-  continuation), `head`, `get_range`, `put` (<= 5 MB), `delete`.
+  continuation), `head`, `get_range`, `put` (<= 5 MB), `delete`,
+  `probe` (`ListObjectsV2 max-keys=1`, `kludge cloud check`; the
+  default impl is `list` - the mocks' - `RealS3` sends `probe_request`).
   Virtual-hosted endpoint; path-style for dotted bucket names and for
   `S3_ENDPOINT`.
 - **`TableStore`**: `list_tables`, `describe`, `scan`, `query`,
   `get_item`, `put_item`, `delete_item`. Items stay DynamoDB JSON on
   the trait; `plain_item` for display. `DYNAMODB_ENDPOINT` overrides.
+- **Errors** are one line, `s3 <status> <METHOD path>: <Code>: <Message>
+  (request id <id>)` (`s3::error_line`: the `x-amz-request-id` header,
+  else the body's `<RequestId>`) / `dynamodb <status> <Op>: <Code>:
+  <message> (request id <id>)` (`dynamo::error_line`, the
+  `x-amzn-requestid` header). Nothing else from the response is quoted.
+
+## Resource-scoped browsing (`scoped.rs`)
+
+For a role that may read some buckets / tables but not list them.
+`Job::S3Buckets` runs `scoped::list_buckets`: `S3_BUCKETS` (comma or
+newline separated, `split_names`; `bucket_name` drops `s3://` and `/`;
+repeats dropped) is the list, `ListBuckets` never called; else
+`ListBuckets`, and on `AccessDenied` (`is_access_denied`: the code, or
+an `s3 403`) with `AWS_S3_BUCKET_PREFIXES` each prefix becomes
+`<prefix>-<account>-<region>` (`ACCOUNT_KEYS` = `AWS_S3_ACCOUNT`,
+`AWS_SAML_ACCOUNT`, `CLOUD_ACCOUNT`, the first set, dashes / spaces
+dropped; region `AWS_S3_REGION`, else `us-east-1`; no account -> the
+error plus which keys); `AccessDenied` without prefixes -> the error
+plus `- hint: ... S3_BUCKETS`; any other error as is.
+`Job::DdbTables` -> `scoped::list_tables`: `DYNAMODB_TABLES`, else
+`ListTables` (20 pages), `AccessDenied` -> `AWS_DYNAMODB_TABLES`, else
+the error plus a `DYNAMODB_TABLES` hint. The outcomes are
+`Outcome::S3Buckets { buckets, configured }` / `DdbTables { page,
+configured }`; the views keep `configured` and the left title reads
+`buckets N (configured)` / `tables N (configured)` (one space: the
+left pane is 24 cells at 120 columns). Opening goes through the
+normal calls, each error through `scoped::hint(err, permission,
+resource)` (appends `- hint: the role needs <perm> on <res>` on an
+access refusal only): `S3List` `s3:ListBucket` on the bucket, `S3Open`
+(`HEAD` + ranged `GET`) `s3:GetObject` on `s3://b/k`, `DdbOpen` scan
+`dynamodb:Scan`. A refused `DescribeTable` in `DdbOpen` is not fatal:
+a `TableDesc` with no keys (status `?`, `raw` names the refusal) and
+the scan goes on; another describe error stops it. `kludge cloud
+check` (`check::run_with`): `S3_BUCKETS` set -> `ObjectStore::probe`
+on the first (`ListObjectsV2 s3://<b> (S3_BUCKETS, first of N): K
+key(s)`), `DYNAMODB_TABLES` -> `describe` of the first
+(`DescribeTable <t> (DYNAMODB_TABLES, first of N): <status>, <n>
+items`), failures hinted. The keys are profile keys (`PROFILE_KEYS`)
+and `S3_BUCKETS` / `DYNAMODB_TABLES` are seeded empty
+(`CLOUD_SEED_KEYS`; `EnvStore::seed_cloud_keys`' `cloud_keys_v3`
+marker adds them to older profiles once). `MockDynamo::describe` logs
+`DescribeTable <t>`. Tests: `scoped::tests::*` (parsing, the prefix
+expansion with each account key and the default region, configured
+lists never calling the listing, the `AccessDenied` fallbacks and
+another error surfacing, the hint), `tests::configured_buckets_and_
+tables_list_without_listing`, `tests::a_refused_configured_resource_
+names_the_permission`, `check::tests::configured_resources_are_probed_
+instead_of_the_lists`, `s3::tests::error_lines_carry_the_code_and_
+request_id`, kludge-core's `cloud_cmd::tests::valkey_cache_flag_and_
+the_scoped_check`.
 
 ## Valkey connections (`connections.rs`)
 
 Rows in `cloud/valkey` (key = the lowercase alias; `profile` is taken),
 entered field by field (the Redis VS Code extension's shape), v2:
 `{v: 2, name, auth: "aws"|"manual", host, port, tls, timeout_ms}` plus
-`user`, `password` (not with `iam`), `db` when set, and `iam` (bool) on
-`aws` rows only. **Migration:** a v1 row `{name, url, auth:
+`user`, `password` (not with `iam`), `db` when set, `iam` (bool) on
+`aws` rows only, and `cache` (string) on `aws` + `iam` rows that set
+one - omitted when `None`; a row without it reads `None` (no version
+bump: the field is optional). **Migration:** a v1 row `{name, url, auth:
 "url"|"aws"}` (no `host`) is read by `ValkeyConn::from_url` (manual:
 `valkey::parse_url`; aws:
 `[rediss://|redis://][user[:password]@]host[:port]`, TLS forced on) -
@@ -284,9 +350,10 @@ password, if any, kept); `iam` on a `manual` row is ignored.
 `from_url` itself always gives `iam = false` (the CLI's `--iam` sets
 it). `checked()`: alias (profile-style name, lowercase, not
 `profile`), host (non-empty, no `://` / `/` / `@` / whitespace), port
-!= 0, timeout in `TIMEOUT_RANGE`; empty user / password -> none; `aws`
-drops db and sets `tls`, and drops the password when `iam`; `manual`
-clears `iam`. A connection is applied as an **override of the
+!= 0, timeout in `TIMEOUT_RANGE`; empty user / password / cache -> none;
+a cache with `/ @ :` or whitespace is refused (`cache name: ...`);
+`aws` drops db and sets `tls`, and drops the password when `iam`;
+`manual` clears `iam`; no `iam` drops the cache. A connection is applied as an **override of the
 profile's `VALKEY_*` keys** (`ValkeyConn::apply` ->
 `CloudEnv::with_overrides(drop, add)`), so `target_from_env`,
 `needs_creds`, `RealValkey` and the checks see one `CloudEnv` and
@@ -299,13 +366,19 @@ password`; both empty -> no `AUTH`), no AWS credentials (`needs_creds`
 false: the session token is for S3 / DynamoDB only); **`aws` + `iam`**
 -> `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_TLS=true`, `VALKEY_USER`
 from the connection, else the profile's (else an error naming both),
-`VALKEY_CACHE` dropped (the cache is the host's first label),
-`VALKEY_SERVERLESS` kept from the profile; the IAM token is the
+the profile's `VALKEY_CACHE` dropped and the connection's `cache`
+added as `VALKEY_CACHE` when set (so `target_from_env` signs
+`sigv4::elasticache_token` for it; without one, the host's first
+label - the pre-`cache` behaviour), `VALKEY_SERVERLESS` kept from the
+profile; the IAM token is the
 existing presign. All set `VALKEY_TIMEOUT_MS`. A user with no password
 is written `u:@` (a lone `u@` is a bare password in a URL) and
 `parse_url` reads an empty password as none, so it sends no `AUTH`.
-`display()` = `host:port[/db][ tls][ iam]` (the list
-row; never a secret; `Debug` neither). The profile's own
+`display()` = `host:port[/db][ tls][ iam][ cache <name>]` (the list
+row; never a secret; `Debug` neither). Test:
+`connections::tests::the_cache_name_reaches_the_iam_token` (cache name
+!= the host label reaches the token, an old row falls back, non-IAM
+rows drop it, bad names refused). The profile's own
 `VALKEY_URL` / `VALKEY_HOST` (+ port / user) is the implicit `profile`
 connection - legacy: `VALKEY_URL` is no seeded key any more, so it shows
 only when the profile really sets one (`CloudEnv::get` reads an empty
@@ -349,11 +422,15 @@ Enter on a connection connects  n adds one`. Keys on the left pane: `n`
 `Form::choice` aws | manual, prefilled from `selected_section()` - the
 header or connection under the cursor -, else manual), `host`, `port`
 (6379), `user`, `password` (masked), `timeout ms` (5000), `TLS` (a
-`Form::toggle`), `IAM auth` (a toggle, off); `sync_conn_form` after
+`Form::toggle`), `IAM auth` (a toggle, off), `cache name` (index 9,
+after the toggles so the older indices hold); `sync_conn_form` after
 every key, in aws: forces + disables `TLS` ("aws: always on"), enables
-`IAM auth`, and disables `password` ("- IAM token -") while it is on;
+`IAM auth`, disables `password` ("- IAM token -") while it is on and
+`cache name` ("IAM auth only") while it is off;
 in manual: re-enables `password` / `TLS`, turns `IAM auth` off and
-disables it ("manual: n/a" - `Form` has no hidden fields);
+disables it and `cache name` ("manual: n/a" - `Form` has no hidden
+fields); `conn_from_form` takes the cache only with IAM on (test:
+`tests::the_connection_form_takes_a_cache_name_for_aws_iam`);
 `conn_from_form` validates (port / timeout parse, IAM with an empty
 user -> `user: IAM auth signs the token for a user - type it`,
 `checked()`, a taken alias) and an error goes to `Form::set_status`
@@ -376,14 +453,15 @@ stored one (`ValkeyPick::Default`), `--valkey <name>` (`Named`) or
 (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey
 add <name> --aws|--manual --host <h>)`. The CLI (`kludge-core`'s
 `cloud_cmd.rs`, `valkey_add`): `add <name> --aws|--manual --host <h>
-[--port <p>] [--user <u>] [--password-stdin] [--iam] [--tls|--no-tls]
-[--timeout <ms>] [--db <n>]` (the password's first stdin line; aws
-refuses `--no-tls`, `--db`; `--iam` is aws only and refuses
-`--password-stdin`), or `add <name> <url> [--aws|--manual] [--iam]`
+[--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>]]
+[--tls|--no-tls] [--timeout <ms>] [--db <n>]` (the password's first
+stdin line; aws refuses `--no-tls`, `--db`; `--iam` is aws only and
+refuses `--password-stdin`; `--cache` needs `--aws --iam`), or `add
+<name> <url> [--aws|--manual] [--iam [--cache <name>]]`
 (`from_url`; `--url` = an alias of `--manual`; no flag = `infer`; field
 flags override the url's, `--host` with a url is refused). `list`
-prints alias, section, `host:port[/db]`, `tls` / `-`, `iam` / `-`, user
-- never the password.
+prints alias, section, `host:port[/db]`, `tls` / `-`, `iam` / `-`, user,
+then `cache <name>` when set - never the password.
 
 **Terminal paste** (`handle_event`, `Event::Paste`): the forms and the
 export form take the first line; otherwise the focused pane's prompt
@@ -396,7 +474,8 @@ export form take the first line; otherwise the focused pane's prompt
 "not configured" (Valkey's with `n`), a prompt, the detail, the Valkey
 connections / keys, S3 buckets / objects, DynamoDB tables / items -
 titled `Here: <pane>`. In the Valkey view a bare `?` is still
-the value search; `F1` opens help there.
+the value search (from the lists; in the detail it searches the value
+backward); `F1` opens help there.
 
 ## The tab
 
@@ -430,18 +509,37 @@ the value search; `F1` opens help there.
   `?q: N hits`. `Tab::claims_help_key` is true in the Valkey view (help
   stays on `F1` / `<leader> ?`).
 - **Detail** (`detail.rs`): the HTTP response viewer's model and
-  painter from `kludge_buffer::json_view`, with the same keys, plus `r`
-  (raw form; DynamoDB items carry plain + raw docs, built from the
-  loaded item) and `m` (`DetailAct::More(Ranged)` -> `Job::S3Range`:
-  the next 1 MB appended to the bytes read and re-laid on the worker,
-  up to `DETAIL_MAX` 16 MB; JSON once complete). `h` at hscroll 0 and
-  `Backspace` are `DetailAct::Back`. `.` runs `json::value_range` on a
+  painter from `kludge_buffer::json_view`. It is a **read-only vim
+  viewer** (the root `CLAUDE.md` rule): `Detail::key` takes its own keys
+  first - `f` full size, `q` (full size), `.` (path filter), `r` (raw
+  form; DynamoDB items carry plain + raw docs, built from the loaded
+  item), `m` (`DetailAct::More(Ranged)` -> `Job::S3Range`: the next 1 MB
+  appended to the bytes read and re-laid on the worker, up to
+  `DETAIL_MAX` 16 MB; JSON once complete), `Backspace` and `h` / `Left`
+  at column 0 with nothing selected (`DetailAct::Back`), `Home` / `End`
+  - unless a count, a chord or a `/` query is half typed; everything
+  else is `DocView::handle_key` over **what is shown** (`Detail::doc()`:
+  the `.` filtered doc when one is in force, else raw / plain), so after
+  a `.` filter or on a `?` value-search hit the motions (`h j k l w b e
+  W B E 0 ^ $ gg G { } %`, counts, `PgUp` / `PgDn`, `zz`), `v` / `V` +
+  `y`, `yy` (`DetailAct::Copy(text, "N line(s)")`), `Y` (`the whole
+  value (size)`), `/` `?` `n` `N` (`hits_message`) and the `z` folds
+  act on exactly that text. `Esc`: the selection / a pending chord
+  (the viewer), then the search, the filter (`filter cleared`), full
+  size, then back. While the detail has the focus it claims every digit
+  (counts) and `?` (backward search) - `CloudTab::detail_focused`,
+  `claims_digit_key` / `claims_help_key`, and `normal_key` routes digits,
+  `?` and any key while the viewer is pending straight to it - so `1`..`3`
+  switch views from the lists (`[` leaves the detail first). The value
+  search `?` is a list-pane key now. `.` runs `json::value_range` on a
   `kludge-cloud-filter` thread drained in `poll` (`Detail::poll`).
   `f` full size draws the detail over the whole body; `captures_input`
   is true then (so `q` reaches it). Every doc is laid out on a worker
   (`jobs::object_doc`, `JsonDoc::build`) except DynamoDB items (one
-  item, on merge). Titles keep the state (`L3/40 json | /q 1/2 | raw`)
-  and shorten the name.
+  item, on merge). Titles keep the state (`L3/40 json read-only | /q
+  1/2 | raw`; `VISUAL read-only` / `V-LINE read-only` while selecting)
+  and shorten the name. The cursor is a reversed cell; `v` / `V`
+  selections are blue (`body_lines`).
 - **Pagination**: `View::next_page` (SCAN cursor / continuation token /
   `LastEvaluatedKey`); `Base::paging` makes it ask once; `maybe_more`
   runs it when `j` / `Down` / `PgDn` reach the end of the middle; `G`
@@ -462,7 +560,8 @@ the value search; `F1` opens help there.
   gates only those).
 - **Keys** (normal mode, `normal_key`): a prompt or a typing detail
   takes every key; then `Esc` cancels running work (`cancel_running`:
-  export, value search, load-all); then `1`..`3`, `]` / `[`, `s`, `R`
+  export, value search, load-all); then the detail's digits / `?` /
+  pending viewer keys (`detail_key`); then `1`..`3`, `]` / `[`, `s`, `R`
   (`refresh(focus)`), `D`, `P`, `?` (Valkey); then `list_key` or
   `detail_key`. No Ctrl / Alt. `q`, `i` stay the shell's.
 - **Writes**: `[cloud] allow_writes` (default `false`,
@@ -583,7 +682,15 @@ and plain, `aws_without_iam_authenticates_with_the_password` (a password
 alone, user + password, a user alone -> no AUTH, nothing, TLS forced,
 the same row with `iam` -> the IAM target), the iam migration cases in
 `v1_rows_migrate_into_fields`, the profile entry), `valkey::tests::a_silent_server_times_out_at_the_connections_timeout`, `check::tests::valkey_connections_are_checked_by_pick`; every screen asserted ASCII
-and free of the mock secret). `detail::tests`, `export::tests` (CSV quoting and
+and free of the mock secret). The viewer rule (plan test 6):
+`detail::tests::the_filtered_doc_is_a_vim_viewer` (after a `.` filter
+`j j w` / `$` move the column, `V j y` copies exactly the shown lines,
+`Y` the whole filtered doc, `/` finds inside it and not outside, `?`
+back, `v e y` a word, `i` inert, the title says `json read-only`) and
+`tests::value_search_hits_open_in_a_vim_viewer` (a `?` hit opens in
+the detail, which claims digits and `?`; `2jkw$`, `V j y`, `Y`, `/`,
+`v e y`, `y e`, `Esc Esc` back); `tests.rs`'s `switch` helper leaves the
+detail (`[`) before a view digit, as a user does. `detail::tests`, `export::tests` (CSV quoting and
 columns, the chooser). kludge-core: the glyph guard's `cloud:*` screens
 (every pane, prompts, value hits, folded / searched / full detail, raw
 item, export forms, overwrite and delete confirms, put form; the login

@@ -409,7 +409,7 @@ impl HttpTab {
         let n = self.examples().len();
         if n == 0 {
             self.set_status(
-                "no examples on this request: e saves the response as one".into(),
+                "no examples on this request: + saves the response as one".into(),
                 StatusKind::Info,
             );
             return;

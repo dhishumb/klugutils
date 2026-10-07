@@ -23,6 +23,7 @@ use ratatui::{
     },
 };
 
+use kludge_buffer::viewer::{SelKind, ViewLines, ViewerAct, ViewerKeys};
 use kludge_buffer::{Buffer, EditOutcome};
 use kludge_config::Config;
 use kludge_storage::KvStore;
@@ -157,11 +158,6 @@ pub struct GitTab {
     /// `I` in the Log pane (rebase = commits AFTER the selected one,
     /// i.e. `<selected>..HEAD`).
     rebase: Option<RebaseUi>,
-    /// `g`-prefix chord state for the Diff pane. Set when the user
-    /// pressed `g` and we're waiting for the next key to disambiguate
-    /// `gg` (top-of-diff, forwarded to `DiffView`) from `gb` (open
-    /// blame popup, handled here).
-    diff_g_pending: bool,
     /// Directory / shell this session was launched from. Handed to the
     /// agent layer when drafting commit / PR bodies so the agent runs
     /// where the user is.
@@ -668,7 +664,6 @@ impl GitTab {
             blame: None,
             resolve: None,
             rebase: None,
-            diff_g_pending: false,
             review: None,
             review_token: 0,
             review_split: false,
@@ -2952,10 +2947,12 @@ impl GitTab {
                 });
             }
             ReviewCmd::Yank(text) => {
-                let msg = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-                    Ok(()) => "yanked the line".to_string(),
-                    Err(e) => format!("clipboard: {e}"),
+                let n = text.lines().count().max(1);
+                let msg = match (self.clipboard)(&text) {
+                    Ok(()) => format!("yanked {n} line(s)"),
+                    Err(e) => e,
                 };
+                self.last_copied = Some(text);
                 if let Some(ui) = self.review.as_mut() {
                     ui.message = Some(msg);
                 }
@@ -3783,7 +3780,7 @@ impl GitTab {
         }
         match self.diff.discard_patch() {
             Ok((patch, what)) => {
-                self.diff.visual = None;
+                self.diff.clear_selection();
                 self.confirm(
                     format!("discard the {what} from the work tree ? "),
                     GitOp::DiscardPatch { patch },
@@ -3927,7 +3924,15 @@ const STASH_POPUP_KEYS: &[(&str, &str)] = &[
 
 /// The Preview pane's keys.
 const PREVIEW_KEYS: &[(&str, &str)] = &[
-    ("j/k g/G PgDn/PgUp", "scroll"),
+    (
+        "h j k l w b e 0 $ gg G { } % PgUp PgDn",
+        "vim motions over the diff (read-only; W B E ^ zz, counts: 3j)",
+    ),
+    (
+        "v / V, y / yy / Y",
+        "select, copy the selection / the line / the diff",
+    ),
+    ("/ ? n N", "search the diff"),
     ("]/[", "next / previous hunk"),
     ("s/u", "stage / unstage the hunk"),
     (
@@ -3941,7 +3946,7 @@ const PREVIEW_KEYS: &[(&str, &str)] = &[
     ("o", "open the file in the Editor at this line"),
     ("za zM zR", "fold one / all / none"),
     ("gb", "blame"),
-    ("h Left", "-> left column"),
+    ("h Left (column 0)", "-> left column"),
     ("r/R", "repo / refresh"),
 ];
 
@@ -4098,6 +4103,16 @@ fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
 }
 
 impl Tab for GitTab {
+    fn claims_digit_key(&self, _c: char) -> bool {
+        // The Preview is a vim viewer: digits are counts there.
+        self.focus == Pane::Diff && !self.captures_input()
+    }
+
+    fn claims_help_key(&self) -> bool {
+        // ... and `?` searches the diff backward (F1 still helps).
+        self.focus == Pane::Diff && !self.captures_input()
+    }
+
     fn name(&self) -> &str {
         "Git"
     }
@@ -4212,6 +4227,7 @@ impl Tab for GitTab {
             || self.resolve.is_some()
             || self.rebase.is_some()
             || self.body_modal.is_some()
+            || (self.focus == Pane::Diff && self.diff.typing())
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -4336,144 +4352,106 @@ impl Tab for GitTab {
             return;
         }
 
-        // When the Diff pane is focused, forward keys to the DiffView so
-        // vim motions / fold chords work. Pane-switch keys (h/←, B/S/L/D)
-        // and repo / refresh shortcuts are intercepted first so the user
-        // can always jump back out.
+        // The Preview is a read-only vim viewer over the diff
+        // (`DiffView::handle_key`). Its git keys and the pane switches go
+        // first - unless a count, a chord or a `/` query is half typed.
         if matches!(self.focus, Pane::Diff) {
-            // `g`-prefix chord. `gg` flows to the diff view (top of file);
-            // `gb` opens the blame popup for the file under the cursor.
-            // Anything else clears the prefix and re-enters dispatch.
-            if self.diff_g_pending {
-                self.diff_g_pending = false;
+            if !self.diff.busy() {
                 match key.code {
-                    KeyCode::Char('b') => {
-                        self.open_blame_for_cursor();
+                    // `h` at column 0 leaves the pane (else it's a motion).
+                    KeyCode::Char('h') | KeyCode::Left if self.diff.at_left_edge() => {
+                        self.focus_left();
                         return;
                     }
-                    KeyCode::Char('g') => {
-                        let g_evt = Event::Key(KeyEvent::new(
-                            KeyCode::Char('g'),
-                            KeyModifiers::NONE,
-                        ));
-                        self.diff.handle_event(&g_evt);
-                        self.diff.handle_event(&g_evt);
+                    KeyCode::Char('S') => {
+                        self.set_focus(Pane::Status);
                         return;
                     }
-                    _ => {} // fall through and process the key normally
+                    KeyCode::Char('L') => {
+                        self.set_focus(Pane::Log);
+                        return;
+                    }
+                    KeyCode::Char('O') => {
+                        self.set_focus(Pane::Prs);
+                        return;
+                    }
+                    KeyCode::Char('Z') => {
+                        self.set_focus(Pane::Stashes);
+                        return;
+                    }
+                    KeyCode::Char('R') => {
+                        self.refresh_all();
+                        return;
+                    }
+                    KeyCode::Char('r') => {
+                        if !self.repos.is_empty() {
+                            self.dropdown_cursor = self.repo_idx.unwrap_or(0);
+                            self.dropdown_open = true;
+                        }
+                        return;
+                    }
+                    // Hunk navigation. `]` next, `[` prev - wraps. Auto-
+                    // unfolds the destination so the user sees what
+                    // they're about to act on.
+                    KeyCode::Char(']') => {
+                        self.diff.jump_hunk(1);
+                        return;
+                    }
+                    KeyCode::Char('[') => {
+                        self.diff.jump_hunk(-1);
+                        return;
+                    }
+                    // Hunk staging. `s` pipes the current hunk through
+                    // `git apply --cached`; `u` does the same with
+                    // `--reverse`.
+                    KeyCode::Char(c @ ('s' | 'u')) => {
+                        let reverse = c == 'u';
+                        match self.diff.current_hunk_patch() {
+                            Some(patch) => {
+                                self.dispatch(GitOp::ApplyPatch { patch, reverse });
+                                self.last_status_msg = Some(
+                                    if reverse {
+                                        "unstaging hunk..."
+                                    } else {
+                                        "staging hunk..."
+                                    }
+                                    .into(),
+                                );
+                            }
+                            None => {
+                                self.last_status_msg =
+                                    Some("cursor is not in a hunk (move with ]/[)".into());
+                            }
+                        }
+                        return;
+                    }
+                    // Discard the hunk / the selected lines from the work
+                    // tree (a git action - the diff itself is read-only).
+                    KeyCode::Char('d') if key.modifiers.is_empty() => {
+                        self.discard_in_preview();
+                        return;
+                    }
+                    KeyCode::Char('o') => {
+                        self.open_from_preview();
+                        return;
+                    }
+                    _ => {}
                 }
             }
-            match key.code {
-                KeyCode::Char('h') | KeyCode::Left => {
-                    self.focus_left();
-                    return;
+            match self.diff.handle_key(key) {
+                DiffKey::Copy(text, n) => {
+                    self.last_status_msg = Some(match (self.clipboard)(&text) {
+                        Ok(()) => format!("yanked {n} line(s)"),
+                        Err(e) => e,
+                    });
+                    self.last_copied = Some(text);
                 }
-                KeyCode::Char('B') => {
-                    self.set_focus(Pane::Branches);
-                    return;
-                }
-                KeyCode::Char('S') => {
-                    self.set_focus(Pane::Status);
-                    return;
-                }
-                KeyCode::Char('L') => {
-                    self.set_focus(Pane::Log);
-                    return;
-                }
-                KeyCode::Char('O') => {
-                    self.set_focus(Pane::Prs);
-                    return;
-                }
-                KeyCode::Char('Z') => {
-                    self.set_focus(Pane::Stashes);
-                    return;
-                }
-                KeyCode::Char('R') => {
-                    self.refresh_all();
-                    return;
-                }
-                KeyCode::Char('r') => {
-                    if !self.repos.is_empty() {
-                        self.dropdown_cursor = self.repo_idx.unwrap_or(0);
-                        self.dropdown_open = true;
-                    }
-                    return;
-                }
-                // Hunk navigation. `]` next, `[` prev — wraps. Auto-
-                // unfolds the destination so the user sees what
-                // they're about to act on.
-                KeyCode::Char(']') => {
-                    self.diff.jump_hunk(1);
-                    return;
-                }
-                KeyCode::Char('[') => {
-                    self.diff.jump_hunk(-1);
-                    return;
-                }
-                // Hunk staging. `s` pipes the current hunk through
-                // `git apply --cached`; `u` does the same with
-                // `--reverse`. Useful regardless of whether the
-                // displayed diff is the working-tree diff or the
-                // index diff — git apply succeeds when the patch
-                // matches the index state and surfaces a clear
-                // error otherwise.
-                KeyCode::Char('s') => {
-                    match self.diff.current_hunk_patch() {
-                        Some(patch) => {
-                            self.dispatch(GitOp::ApplyPatch { patch, reverse: false });
-                            self.last_status_msg = Some("staging hunk...".into());
-                        }
-                        None => {
-                            self.last_status_msg =
-                                Some("cursor is not in a hunk (move with ]/[)".into());
-                        }
-                    }
-                    return;
-                }
-                KeyCode::Char('u') => {
-                    match self.diff.current_hunk_patch() {
-                        Some(patch) => {
-                            self.dispatch(GitOp::ApplyPatch { patch, reverse: true });
-                            self.last_status_msg = Some("unstaging hunk...".into());
-                        }
-                        None => {
-                            self.last_status_msg =
-                                Some("cursor is not in a hunk (move with ]/[)".into());
-                        }
-                    }
-                    return;
-                }
-                // Arm `gb` / `gg` chords. Consumed here so the diff
-                // view doesn't also set its own pending_g — we drive
-                // both outcomes from this side.
-                KeyCode::Char('g') => {
-                    self.diff_g_pending = true;
-                    return;
-                }
-                // Discard the hunk / the `V` lines from the work tree.
-                KeyCode::Char('d') if key.modifiers.is_empty() => {
-                    self.discard_in_preview();
-                    return;
-                }
-                KeyCode::Char('V') => {
-                    self.diff.toggle_visual();
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.diff.visual = None;
-                    return;
-                }
-                KeyCode::Char('o') => {
-                    self.open_from_preview();
-                    return;
-                }
-                _ => {
-                    self.diff.handle_event(event);
-                    return;
-                }
+                DiffKey::Chord('g', 'b') => self.open_blame_for_cursor(),
+                DiffKey::Note(n) => self.last_status_msg = Some(n),
+                DiffKey::Pass | DiffKey::Done | DiffKey::Chord(..) => {}
             }
+            return;
         }
-
         // Pane-specific keys first (Branches' `n d D R m b f u`, Log's
         // `r c / f M`, ...); the rest are the tab-wide keys below.
         if self.handle_pane_key(key.code) {
@@ -6835,11 +6813,78 @@ pub(crate) struct DiffView {
     /// Last viewport height seen by render — used by `Ctrl-d/u/f/b` so
     /// scroll math doesn't need a layout pass.
     viewport_h: u16,
-    /// Two-keystroke chord state for `gg` and `z*`.
-    pending_g: bool,
-    pending_z: bool,
-    /// `V`: the anchor line of a line selection (to the cursor), for `d`.
-    visual: Option<usize>,
+    /// The read-only vim vocabulary (`kludge_buffer::viewer`): the
+    /// column, counts / chords, the `v` / `V` selection (`d` discards
+    /// its rows).
+    pub(crate) keys: ViewerKeys,
+    /// Horizontal scroll (follows the cursor's column).
+    hscroll: usize,
+    /// The cursor the last frame followed sideways.
+    followed: Option<(usize, usize)>,
+    /// The last `/` / `?` search: the query and whether it went back.
+    search: Option<(String, bool)>,
+    /// A `/` / `?` query being typed (`.1`: backward).
+    input: Option<(String, bool)>,
+}
+
+/// What a key in the Preview's diff asks the tab for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DiffKey {
+    /// Not a viewer key: the tab's (`s` / `u` / `d` / `o` ...), or inert.
+    Pass,
+    Done,
+    /// Copy `.0` (`.1` lines) to the clipboard.
+    Copy(String, usize),
+    /// A chord the view does not own (`gb`).
+    Chord(char, char),
+    /// A status line (a search count, `no match`).
+    Note(String),
+}
+
+/// A `DiffView` as the viewer walks it: folded hunk bodies skipped, a
+/// folded hunk's header yanks the whole hunk.
+impl ViewLines for DiffView {
+    fn line_count(&self) -> usize {
+        self.lines.len().max(1)
+    }
+    fn line_text(&self, row: usize) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(self.lines.get(row).map(|l| l.text.as_str()).unwrap_or(""))
+    }
+    fn step_row(&self, row: usize, n: usize, up: bool) -> usize {
+        let mut r = row;
+        for _ in 0..n {
+            let next = if up {
+                self.prev_visible(r)
+            } else {
+                self.next_visible(r)
+            };
+            match next {
+                Some(i) => r = i,
+                None => break,
+            }
+        }
+        r
+    }
+    fn snap_row(&self, row: usize) -> usize {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        if self.is_visible(row) {
+            return row;
+        }
+        match self.hunk_of.get(row).copied().flatten() {
+            Some(h) => self.hunks[h],
+            None => row,
+        }
+    }
+    fn block_end(&self, row: usize) -> usize {
+        match self.hunks.iter().position(|&h| h == row) {
+            Some(h) if self.folded.contains(&h) => self
+                .hunk_of
+                .iter()
+                .rposition(|o| *o == Some(h))
+                .unwrap_or(row),
+            _ => row,
+        }
+    }
 }
 
 impl DiffView {
@@ -6854,9 +6899,11 @@ impl DiffView {
             cursor: 0,
             scroll: 0,
             viewport_h: 1,
-            pending_g: false,
-            pending_z: false,
-            visual: None,
+            keys: ViewerKeys::default(),
+            hscroll: 0,
+            followed: None,
+            search: None,
+            input: None,
         };
         v.set(label, body);
         v
@@ -6874,9 +6921,10 @@ impl DiffView {
         self.hunks.clear();
         self.hunk_counts.clear();
         self.folded.clear();
-        self.pending_g = false;
-        self.pending_z = false;
-        self.visual = None;
+        self.keys.reset();
+        self.hscroll = 0;
+        self.followed = None;
+        self.input = None;
 
         // Pass 1: classify each line. `seen_diff` distinguishes the
         // commit-message preamble (4-space-indented body) from in-diff
@@ -6944,31 +6992,12 @@ impl DiffView {
         (0..self.lines.len()).find(|&i| self.is_visible(i))
     }
 
-    fn last_visible(&self) -> Option<usize> {
-        (0..self.lines.len()).rev().find(|&i| self.is_visible(i))
-    }
-
     fn next_visible(&self, from: usize) -> Option<usize> {
         ((from + 1)..self.lines.len()).find(|&i| self.is_visible(i))
     }
 
     fn prev_visible(&self, from: usize) -> Option<usize> {
         (0..from).rev().find(|&i| self.is_visible(i))
-    }
-
-    fn move_cursor(&mut self, delta: i32) {
-        let abs = delta.unsigned_abs() as usize;
-        for _ in 0..abs {
-            let next = if delta >= 0 {
-                self.next_visible(self.cursor)
-            } else {
-                self.prev_visible(self.cursor)
-            };
-            match next {
-                Some(i) => self.cursor = i,
-                None => break,
-            }
-        }
     }
 
     /// Hunk index for the line under the cursor, whether the cursor is
@@ -7121,12 +7150,9 @@ impl DiffView {
         Some(out)
     }
 
-    /// `V`: start (or drop) a line selection at the cursor.
-    pub fn toggle_visual(&mut self) {
-        self.visual = match self.visual {
-            Some(_) => None,
-            None => Some(self.cursor),
-        };
+    /// Drop the `v` / `V` selection.
+    pub fn clear_selection(&mut self) {
+        self.keys.sel = None;
     }
 
     /// The new-side line number (1-based) under the cursor, from its
@@ -7164,9 +7190,8 @@ impl DiffView {
             .rev()
             .find(|&i| self.lines[i].text.starts_with("diff --git"))
             .ok_or("no file header above the hunk")?;
-        let sel = match self.visual {
-            Some(a) => {
-                let (lo, hi) = (a.min(self.cursor), a.max(self.cursor));
+        let sel = match self.keys.row_range(self.cursor) {
+            Some((lo, hi)) => {
                 if lo < start || hi >= end {
                     return Err("selection spans hunks - one hunk at a time".into());
                 }
@@ -7243,77 +7268,150 @@ impl DiffView {
         Ok((out, what))
     }
 
-    pub fn handle_event(&mut self, event: &Event) {
-        let Event::Key(key) = event else { return };
-        if !key.is_press() {
-            return;
-        }
+    /// A `/` / `?` query is being typed (the view takes every key).
+    pub fn typing(&self) -> bool {
+        self.input.is_some()
+    }
 
-        // `gg` chord: previous keystroke was `g`.
-        if self.pending_g {
-            self.pending_g = false;
-            if matches!(key.code, KeyCode::Char('g')) {
-                if let Some(i) = self.first_visible() {
-                    self.cursor = i;
+    /// A count, chord or query is half typed: the next key is the view's.
+    pub fn busy(&self) -> bool {
+        self.typing() || self.keys.is_pending()
+    }
+
+    /// Column 0, nothing selected or pending (where `h` leaves the pane).
+    pub fn at_left_edge(&self) -> bool {
+        self.keys.col == 0 && self.keys.sel.is_none() && !self.busy()
+    }
+
+    /// The `/` / `?` search from the cursor: the next line holding
+    /// `query` (smart case), wrapping; a hit in a folded hunk opens it.
+    fn find(&mut self, query: &str, back: bool) -> Option<(usize, usize)> {
+        if query.is_empty() || self.lines.is_empty() {
+            return None;
+        }
+        let exact = query.chars().any(char::is_uppercase);
+        let q = if exact {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        let hay = |i: usize| -> String {
+            let t = &self.lines[i].text;
+            if exact { t.clone() } else { t.to_lowercase() }
+        };
+        let col_of = |t: &str, byte: usize| t[..byte].chars().count();
+        let n = self.lines.len();
+        let (row, col) = (self.cursor, self.keys.col);
+        let mut total = 0usize;
+        let mut first: Option<(usize, usize)> = None;
+        let mut best: Option<(usize, usize)> = None;
+        let mut last_before: Option<(usize, usize)> = None;
+        let mut last: Option<(usize, usize)> = None;
+        for i in 0..n {
+            let h = hay(i);
+            for (b, _) in h.match_indices(&q) {
+                let c = col_of(&h, b);
+                total += 1;
+                let at = (i, c);
+                first.get_or_insert(at);
+                last = Some(at);
+                if at > (row, col) && best.is_none() {
+                    best = Some(at);
                 }
-                return;
+                if at < (row, col) {
+                    last_before = Some(at);
+                }
             }
         }
+        let hit = if back {
+            last_before.or(last)
+        } else {
+            best.or(first)
+        }?;
+        if let Some(h) = self.hunk_of.get(hit.0).copied().flatten() {
+            self.folded.remove(&h);
+        }
+        self.cursor = hit.0;
+        self.keys.col = hit.1;
+        Some(hit).map(|_| (0, total))
+    }
 
-        // `z*` chord: previous keystroke was `z`.
-        if self.pending_z {
-            self.pending_z = false;
+    fn search_note(&mut self, query: &str, back: bool) -> DiffKey {
+        match self.find(query, back) {
+            Some((_, total)) => DiffKey::Note(format!("/{query}: {total} hit(s)")),
+            None => DiffKey::Note(format!("/{query}: no match")),
+        }
+    }
+
+    /// One key: a `/` query being typed, then the read-only vim
+    /// vocabulary (`kludge_buffer::viewer`) over the diff, its `z` folds
+    /// (`za zo zc zM zR`, `zz`) and `/ ? n N`. The tab's own keys (`s` /
+    /// `u` / `d` / `o` / `]` / `[` ...) go first in the tab.
+    pub(crate) fn handle_key(&mut self, key: &KeyEvent) -> DiffKey {
+        if let Some((q, back)) = self.input.as_mut() {
             match key.code {
-                KeyCode::Char('a') => {
-                    self.toggle_fold();
-                    return;
+                KeyCode::Esc => self.input = None,
+                KeyCode::Enter => {
+                    let (q, back) = (q.clone(), *back);
+                    self.input = None;
+                    self.search = Some((q.clone(), back));
+                    return self.search_note(&q, back);
                 }
-                KeyCode::Char('o') => {
-                    self.open_fold();
-                    return;
+                KeyCode::Backspace => {
+                    q.pop();
                 }
-                KeyCode::Char('c') => {
-                    self.close_fold();
-                    return;
-                }
-                KeyCode::Char('M') => {
-                    self.fold_all();
-                    return;
-                }
-                KeyCode::Char('R') => {
-                    self.unfold_all();
-                    return;
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    q.push(c)
                 }
                 _ => {}
             }
+            return DiffKey::Done;
         }
-
-        let half = (self.viewport_h.max(2) / 2).max(1) as i32;
-        let full = self.viewport_h.max(1) as i32;
-        match (key.code, key.modifiers) {
-            (KeyCode::Char('j'), _) | (KeyCode::Down, _) => self.move_cursor(1),
-            (KeyCode::Char('k'), _) | (KeyCode::Up, _) => self.move_cursor(-1),
-            (KeyCode::Char('g'), m) if m == KeyModifiers::NONE => self.pending_g = true,
-            (KeyCode::Char('G'), _) | (KeyCode::End, _) => {
-                if let Some(i) = self.last_visible() {
-                    self.cursor = i;
+        let page = self.viewport_h.max(2) as usize - 1;
+        let mut keys = std::mem::take(&mut self.keys);
+        let mut row = self.cursor;
+        let act = keys.key(key, &mut row, self, page);
+        self.keys = keys;
+        self.cursor = row;
+        match act {
+            ViewerAct::Pass => DiffKey::Pass,
+            ViewerAct::Moved => DiffKey::Done,
+            ViewerAct::Yank { text, lines } => DiffKey::Copy(text, lines),
+            ViewerAct::YankAll => {
+                let text: Vec<&str> = self.lines.iter().map(|l| l.text.as_str()).collect();
+                DiffKey::Copy(text.join("\n"), self.lines.len())
+            }
+            ViewerAct::Search { back } => {
+                self.input = Some((String::new(), back));
+                DiffKey::Done
+            }
+            ViewerAct::Next { back } => match self.search.clone() {
+                Some((q, was_back)) => self.search_note(&q, was_back != back),
+                None => DiffKey::Note("no search: / first".into()),
+            },
+            ViewerAct::Chord('z', c) => {
+                match c {
+                    'a' => self.toggle_fold(),
+                    'o' => self.open_fold(),
+                    'c' => self.close_fold(),
+                    'M' => self.fold_all(),
+                    'R' => self.unfold_all(),
+                    'z' => {
+                        let half = (self.viewport_h as usize / 2).max(1);
+                        self.scroll = self.step_row(self.cursor, half, true);
+                    }
+                    _ => {}
                 }
+                let mut keys = std::mem::take(&mut self.keys);
+                keys.clamp(self, self.cursor);
+                self.keys = keys;
+                DiffKey::Done
             }
-            (KeyCode::Home, _) => {
-                if let Some(i) = self.first_visible() {
-                    self.cursor = i;
-                }
-            }
-            (KeyCode::Char('z'), _) => self.pending_z = true,
-            (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.move_cursor(half),
-            (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.move_cursor(-half),
-            (KeyCode::Char('f'), KeyModifiers::CONTROL) | (KeyCode::PageDown, _) => {
-                self.move_cursor(full)
-            }
-            (KeyCode::Char('b'), KeyModifiers::CONTROL) | (KeyCode::PageUp, _) => {
-                self.move_cursor(-full)
-            }
-            _ => {}
+            ViewerAct::Chord(p, c) => DiffKey::Chord(p, c),
         }
     }
 
@@ -7354,25 +7452,69 @@ impl DiffView {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
-        self.viewport_h = area.height;
+        let prompt = self.input.is_some() as u16;
+        let body = Rect {
+            height: area.height.saturating_sub(prompt),
+            ..area
+        };
+        self.viewport_h = body.height;
         self.ensure_cursor_visible();
+        // Sideways: follow the cursor's column when it moved.
+        let width = (body.width as usize).saturating_sub(2);
+        let at = (self.cursor, self.keys.col);
+        if self.followed != Some(at) && width > 0 {
+            let col = self.keys.col;
+            if col < self.hscroll {
+                self.hscroll = col;
+            } else if col >= self.hscroll + width {
+                self.hscroll = col + 1 - width;
+            }
+            self.followed = Some(at);
+        }
 
-        let mut rows: Vec<Line<'static>> = Vec::with_capacity(area.height as usize);
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(body.height as usize);
         let mut shown = 0usize;
         for i in self.scroll..self.lines.len() {
             if !self.is_visible(i) {
                 continue;
             }
-            if shown >= area.height as usize {
+            if shown >= body.height as usize {
                 break;
             }
-            rows.push(self.render_line(i, focused));
+            rows.push(self.render_line(i, focused, width));
             shown += 1;
         }
-        frame.render_widget(Paragraph::new(rows), area);
+        frame.render_widget(Paragraph::new(rows), body);
+        if let Some((q, back)) = &self.input {
+            let row = Rect {
+                y: area.y + body.height,
+                height: 1,
+                ..area
+            };
+            let lead = if *back { "?" } else { "/" };
+            let q: String = q
+                .chars()
+                .map(|c| if c.is_ascii() { c } else { '?' })
+                .collect();
+            let col = 1 + q.chars().count();
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(lead, Style::default().fg(Color::LightMagenta)),
+                    Span::raw(q),
+                    Span::raw(" "),
+                    Span::styled(
+                        "Enter search  Esc cancel",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])),
+                row,
+            );
+            kludge_tab_api::place_cursor_at_col(frame, row, col);
+        }
     }
 
-    fn render_line(&self, idx: usize, focused: bool) -> Line<'static> {
+    fn render_line(&self, idx: usize, focused: bool, width: usize) -> Line<'static> {
+        use kludge_buffer::json_view::{byte_at, cut, overlay};
         let line = &self.lines[idx];
         let on_cursor = focused && idx == self.cursor;
         let gutter = if on_cursor {
@@ -7401,21 +7543,54 @@ impl DiffView {
             DiffKind::Context => Style::default().fg(Color::Gray),
             DiffKind::Other => Style::default().fg(Color::DarkGray),
         };
+        let text = line.text.as_str();
+        let mut segs = vec![(0, text.len(), style)];
+        let sel_style = Style::default().bg(Color::Rgb(40, 40, 60));
+        let mut whole = false;
+        if let Some((lo, hi, kind)) = self.keys.range(self.cursor)
+            && lo.row <= idx
+            && idx <= hi.row
+        {
+            match kind {
+                SelKind::Line => whole = true,
+                SelKind::Char => {
+                    let from = if idx == lo.row {
+                        byte_at(text, lo.col)
+                    } else {
+                        0
+                    };
+                    let to = if idx == hi.row {
+                        byte_at(text, hi.col.saturating_add(1))
+                    } else {
+                        text.len()
+                    };
+                    segs = overlay(segs, from, to, sel_style);
+                }
+            }
+        }
+        if whole {
+            segs = overlay(segs, 0, text.len(), sel_style);
+        }
+        if on_cursor {
+            let c = self.keys.col;
+            segs = overlay(
+                segs,
+                byte_at(text, c),
+                byte_at(text, c + 1),
+                Style::default().add_modifier(Modifier::REVERSED),
+            );
+        }
+        let mut spans = vec![gutter];
+        spans.extend(cut(text, &segs, self.hscroll, width, false));
+        if on_cursor && byte_at(text, self.keys.col) >= text.len() {
+            spans.push(Span::styled(
+                " ",
+                Style::default().add_modifier(Modifier::REVERSED),
+            ));
+        }
 
-        let selected = self.visual.is_some_and(|a| {
-            let (lo, hi) = (a.min(self.cursor), a.max(self.cursor));
-            lo <= idx && idx <= hi
-        });
-        let style = if selected {
-            style.bg(Color::Rgb(40, 40, 60))
-        } else {
-            style
-        };
-        let mut spans = vec![gutter, Span::styled(line.text.clone(), style)];
-
-        // For hunk headers, append a `▸ +N -M` (folded) or `▾ +N -M`
-        // (open) summary so `zM`-folded diffs read like a table of
-        // contents.
+        // For hunk headers, append a `+N -M` summary (`+` folded, `-`
+        // open) so `zM`-folded diffs read like a table of contents.
         if line.kind == DiffKind::HunkHeader {
             if let Some(h) = self.hunks.iter().position(|&p| p == idx) {
                 let (added, deleted) = self.hunk_counts[h];
@@ -9473,7 +9648,7 @@ mod review_tab_tests {
         press(&mut t, 'L');
         enter(&mut t);
         assert!(wait(&mut t, 5, review_ready));
-        press(&mut t, 'v');
+        press(&mut t, 'm');
         assert!(t.review.as_ref().unwrap().viewed.contains("a.txt"));
         assert_eq!(
             t.review.as_ref().unwrap().current_section(),

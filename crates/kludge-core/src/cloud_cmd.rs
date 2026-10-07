@@ -9,8 +9,9 @@
 //! through the server when one is up, so its sessions drop their copies.
 //!
 //! `kludge cloud valkey list | add <name> --aws|--manual --host <h>
-//! [--port <p>] [--user <u>] [--password-stdin] [--iam] [--tls|--no-tls]
-//! [--timeout <ms>] [--db <n>] | add <name> <url> [--aws|--manual] | rm
+//! [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>]]
+//! [--tls|--no-tls] [--timeout <ms>] [--db <n>] | add <name> <url>
+//! [--aws|--manual] | rm
 //! <name>` manages the Valkey connections (`cloud/valkey`) straight in
 //! LanceDB -
 //! tables are opened per call, so a running server's sessions see the
@@ -69,7 +70,7 @@ pub(crate) fn check_text_with(
 }
 
 /// The `add` syntax, for errors.
-const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--iam] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual] [--iam]";
+const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>]] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual] [--iam [--cache <name>]]";
 
 /// `kludge cloud valkey add <name> ...`: the connection the flags (or the
 /// URL) describe. `read_stdin` gives the password for `--password-stdin`.
@@ -88,6 +89,7 @@ fn valkey_add(
     let mut db = None;
     let mut password_stdin = false;
     let mut iam = false;
+    let mut cache = None;
     let mut it = rest.iter().copied();
     fn value<'a>(flag: &str, v: Option<&'a str>) -> color_eyre::Result<&'a str> {
         v.ok_or_else(|| eyre!("cloud valkey add: {flag} needs a value ({VALKEY_ADD_USAGE})"))
@@ -116,6 +118,7 @@ fn valkey_add(
             "--user" => user = Some(value(a, it.next())?),
             "--password-stdin" => password_stdin = true,
             "--iam" => iam = true,
+            "--cache" => cache = Some(value(a, it.next())?),
             "--tls" => tls = Some(true),
             "--no-tls" => tls = Some(false),
             "--timeout" => {
@@ -191,6 +194,14 @@ fn valkey_add(
         c.iam = true;
         c.password = None;
     }
+    if let Some(name) = cache {
+        if !(aws && iam) {
+            return Err(eyre!(
+                "cloud valkey add: --cache is for --aws --iam connections (the cache the IAM token is signed for)"
+            ));
+        }
+        c.cache = Some(name.to_string());
+    }
     if password_stdin {
         let text = read_stdin()?;
         let pw = text.lines().next().unwrap_or("").to_string();
@@ -230,7 +241,7 @@ pub(crate) fn valkey_text(
             let mut out = String::new();
             // Never the password.
             for c in list {
-                let line = format!(
+                let mut line = format!(
                     "{:<w$}  {:<6}  {:<aw$}  {:<3}  {:<3}  {}",
                     c.name,
                     c.auth.section(),
@@ -239,6 +250,9 @@ pub(crate) fn valkey_text(
                     if c.iam { "iam" } else { "-" },
                     c.user.as_deref().unwrap_or("-")
                 );
+                if let Some(cache) = &c.cache {
+                    line.push_str(&format!("  cache {cache}"));
+                }
                 out.push_str(line.trim_end());
                 out.push('\n');
             }
@@ -440,7 +454,9 @@ fn print_help() {
                  ok / fail: <error> / skip per service with timings; exits 1 when a\n      \
                  configured service fails or nothing is configured. No server needed.\n      \
                  Stored temporary credentials are used while valid (`stored, 54m\n      \
-                 left`); else the login runs and its set is stored.\n  \
+                 left`); else the login runs and its set is stored. With S3_BUCKETS /\n      \
+                 DYNAMODB_TABLES set, the first configured bucket (ListObjectsV2,\n      \
+                 one key) / table (DescribeTable) is probed instead of the list.\n  \
              kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>\n      \
                  The Valkey connections the Cloud tab lists, in two sections.\n      \
                  --manual (alias --url): the credentials are in the url\n      \
@@ -448,8 +464,10 @@ fn print_help() {
                  always TLS - url is host:port or rediss://[user[:pass]@]host:port,\n      \
                  AUTH with the password (the auth token; user optional), or with\n      \
                  --iam the token signed with the profile's cloud credentials\n      \
-                 (needs a user). Field form: add <name> --aws|--manual --host <h>\n      \
-                 [--port] [--user] [--password-stdin] [--iam]. No flag: the url\n      \
+                 (needs a user; --cache <name> names the ElastiCache cache the\n      \
+                 token is signed for, default the host's first label). Field form:\n      \
+                 add <name> --aws|--manual --host <h> [--port] [--user]\n      \
+                 [--password-stdin] [--iam [--cache <name>]]. No flag: the url\n      \
                  decides (user:pass@ or no user = manual, a bare host or user@ = aws).\n      \
                  Passwords are never printed.\n  \
              kludge cloud logout [profile] | --all\n      \
@@ -882,6 +900,129 @@ mod tests {
             vec!["removed 1 expired cloud credential set(s)".to_string()]
         );
         assert_eq!(kv.len(kludge_storage::CLOUD_CREDS_TABLE).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `add ... --aws --iam --cache <name>` stores the cache name (the
+    /// IAM token is signed for it), `list` shows it, and `--cache`
+    /// without `--aws --iam` is refused; `check` on a profile with
+    /// `S3_BUCKETS` / `DYNAMODB_TABLES` probes the first configured
+    /// bucket / table and says so.
+    #[test]
+    fn valkey_cache_flag_and_the_scoped_check() {
+        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-cache");
+        let rt = crate::app::test_support::runtime();
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let no_stdin =
+            || -> std::io::Result<String> { panic!("stdin read without --password-stdin") };
+        let run = |a: &[&str]| valkey_text(kv.clone(), &args(a), no_stdin);
+        let t = run(&[
+            "add",
+            "prod",
+            "--aws",
+            "--host",
+            "master.prod-cache-x.use1.cache.amazonaws.com",
+            "--user",
+            "app",
+            "--iam",
+            "--cache",
+            "prod-cache",
+        ])
+        .unwrap();
+        assert!(t.contains("tls iam cache prod-cache)"), "{t}");
+        let store = ConnStore::new(kv.clone());
+        let c = store.get("prod").unwrap().unwrap();
+        assert_eq!(c.cache.as_deref(), Some("prod-cache"));
+        assert_eq!(c.to_json()["cache"], "prod-cache");
+        let t = run(&[
+            "add",
+            "url",
+            "rediss://app@cache-9.x:6379",
+            "--iam",
+            "--cache",
+            "c9",
+        ])
+        .unwrap();
+        assert!(t.contains("[aws]") && t.contains("cache c9"), "{t}");
+        let t = run(&["list"]).unwrap();
+        assert!(t.contains("  iam  app  cache prod-cache\n"), "{t}");
+        assert!(t.contains("  iam  app  cache c9\n"), "{t}");
+        // Without it: the host's first label, nothing in the row or list.
+        run(&[
+            "add",
+            "old",
+            "--aws",
+            "--host",
+            "cache-2.x",
+            "--user",
+            "u",
+            "--iam",
+        ])
+        .unwrap();
+        assert_eq!(store.get("old").unwrap().unwrap().cache, None);
+        assert!(
+            run(&["list"])
+                .unwrap()
+                .contains("old   aws     cache-2.x:6379")
+        );
+        for bad in [
+            &["add", "z", "--aws", "--host", "h", "--cache", "c"][..],
+            &["add", "z", "--manual", "--host", "h", "--cache", "c"][..],
+            &[
+                "add", "z", "--aws", "--host", "h", "--user", "u", "--iam", "--cache",
+            ][..],
+            &[
+                "add", "z", "--aws", "--host", "h", "--user", "u", "--iam", "--cache", "a b",
+            ][..],
+        ] {
+            assert!(run(bad).is_err(), "{bad:?}");
+        }
+        let e = run(&["add", "z", "--aws", "--host", "h", "--cache", "c"]).unwrap_err();
+        assert!(e.to_string().contains("--cache is for --aws --iam"), "{e}");
+        assert!(store.get("z").unwrap().is_none());
+
+        // The scoped check.
+        save(
+            &kv,
+            "scoped",
+            &[
+                ("AWS_REGION", "us-east-1"),
+                ("AWS_ACCESS_KEY_ID", "AKIACHECK"),
+                ("AWS_SECRET_ACCESS_KEY", "check-secret-never-printed"),
+                ("S3_BUCKETS", "s3://logs/"),
+                ("DYNAMODB_TABLES", "users,orders"),
+            ],
+        );
+        let mocks = Mocks::sample();
+        let (text, code) = check_text(kv.clone(), Some("scoped"), &mocks.backends(), &rt).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains(
+                "s3           ok    ListObjectsV2 s3://logs (S3_BUCKETS, first of 1): 1 key"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("dynamodb     ok    DescribeTable users (DYNAMODB_TABLES, first of 2): ACTIVE, 3 items"),
+            "{text}"
+        );
+        assert!(
+            !mocks
+                .s3
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"ListBuckets".to_string())
+        );
+        assert!(
+            !mocks
+                .ddb
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"ListTables".to_string())
+        );
+        assert!(!text.contains("check-secret"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

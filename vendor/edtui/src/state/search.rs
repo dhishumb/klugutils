@@ -50,7 +50,9 @@ impl SearchState {
 
     pub(crate) fn first(&mut self) -> Option<&Index2> {
         for (i, index) in self.matches.iter().enumerate() {
-            if index >= &self.start_cursor {
+            // KLUDGE-PATCH: motions — vim's `/` starts after the cursor
+            // (a match under it is the last one, not the first).
+            if index > &self.start_cursor {
                 self.selected_index = Some(i);
                 return Some(index);
             }

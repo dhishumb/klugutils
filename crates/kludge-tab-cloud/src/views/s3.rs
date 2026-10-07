@@ -25,6 +25,9 @@ pub enum Entry {
 pub struct S3View {
     pub base: Base,
     pub buckets: Vec<Bucket>,
+    /// The bucket list came from the profile (`S3_BUCKETS` or the
+    /// prefixes), not `ListBuckets`.
+    pub configured: bool,
     /// The bucket the middle pane lists.
     pub bucket: Option<String>,
     pub prefix: String,
@@ -254,10 +257,17 @@ impl View for S3View {
 
     fn merge(&mut self, o: Outcome) -> Act {
         match o {
-            Outcome::S3Buckets(b) => {
+            Outcome::S3Buckets {
+                buckets: b,
+                configured,
+            } => {
+                self.configured = configured;
                 let rows = b
                     .iter()
-                    .map(|b| format!("{:<24} {}", b.name, b.created.get(..10).unwrap_or("")))
+                    .map(|b| {
+                        let row = format!("{:<24} {}", b.name, b.created.get(..10).unwrap_or(""));
+                        row.trim_end().to_string()
+                    })
                     .collect();
                 let hay = b.iter().map(|b| b.name.to_ascii_lowercase()).collect();
                 self.buckets = b;
@@ -318,7 +328,11 @@ impl View for S3View {
     }
 
     fn left_title(&self) -> String {
-        format!("buckets  {}", self.buckets.len())
+        if self.configured {
+            format!("buckets {} (configured)", self.buckets.len())
+        } else {
+            format!("buckets  {}", self.buckets.len())
+        }
     }
 
     fn mid_title(&self) -> String {

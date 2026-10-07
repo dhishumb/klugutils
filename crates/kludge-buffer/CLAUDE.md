@@ -290,7 +290,8 @@ its tests. Not vendored: `examples/`, `resources/`, `.github/`,
 | `events/key.rs` | `kludge_keybindings()` merged into `vim_keybindings()`; `kludge_key_sequences()` for the no-modifier test |
 | `events/mod.rs` | re-export `kludge_key_sequences` |
 | `state.rs`, `state/undo.rs` | `undo_group` field; `capture()` honours it; `Stack::depth` |
-| `state/search.rs`, `actions/search.rs` | `reverse` flag set by `#`, so `n` / `N` swap direction |
+| `state/search.rs`, `actions/search.rs` | `reverse` flag set by `#` (and `?`), so `n` / `N` swap direction; `first()` starts *after* the cursor, as vim's `/` does (a match under the cursor comes last) |
+| `actions/kludge.rs` | `ReverseSearch`: `?`'s `Enter` - the match before the start, `reverse` set |
 
 Behaviour changes to edtui keys, all in the registrations: `w` / `b` /
 `e` use vim's word classes (`_` and non-ASCII letters are word
@@ -565,15 +566,70 @@ model is this crate's and this crate depends on `kludge-tab-api`).
   `Index` (cached child scans for many lookups into one body).
 - **`json_view`**: `JsonDoc` (text, line starts, folds, `json`, `ext`;
   `build(body, headers)`, `plain`, `append` for streams), `DocView`
-  (cursor, top, hscroll, `FoldState` + `HiddenRows`, `V` anchor,
-  `Search`, the `/` input, `full`, `pending`, `built`) with `rows`,
-  `step`, `to_end`, `scroll_to_cursor`, `fold`, `search` / `next_hit`,
-  `yank_range`, and the painter `body_lines(doc, h, width, focused,
-  ascii)` - only the window's rows are built; `ascii` maps non-ASCII to
-  `?` (the Cloud tab's rule). Key dispatch is the host's.
+  (cursor row, top, hscroll, `FoldState` + `HiddenRows`, `keys:
+  ViewerKeys` - the column, the `v` / `V` selection, a pending count /
+  chord -, `Search` (with `back` for `?`), the `/` / `?` input, `full`,
+  `built`) with `rows`, `step`, `to_end`, `scroll_to_cursor` /
+  `scroll_to_cursor_in(doc, h, w)` (rows, and sideways when the cursor
+  moved since the last frame, so `zh` / `zl` scroll freely), `fold`,
+  `search` / `search_dir` / `next_hit`, `yank_range`, `handle_key(doc,
+  key) -> DocKey` (the viewer vocabulary below + the prompt + `z`
+  chords; `DocKey::{Pass, Done, Copy, CopyAll, Hits, NoSearch, Chord}`
+  for the host), `mode_label`, and the painters `body_lines(doc, h,
+  width, focused, ascii)` / `body_lines_with(.., segs)` (the host's row
+  colours; search hits, the selection and the cursor cell overlaid -
+  `overlay`, `byte_at`) - only the window's rows are built; `ascii` maps
+  non-ASCII to `?` (the Cloud tab's rule). `ViewerPane` = a doc + its
+  view + the `/` prompt row + yanks into `Registers` (`key(key, regs) ->
+  PaneKey`, `render(frame, area, focused, ascii, segs)`, `busy`,
+  `at_left_edge`): the DB detail, the Notes detail and the Files preview
+  are one each. `hits_message` is the shared `/q: 1/3` line.
 - Tests: `json::tests` (the pretty printer against serde_json for
   ordered input, numbers as written, error positions, `value_range` vs
   `Index`), `json_view::tests` (folds + search, ASCII cut, the window).
+
+## Read-only viewers (`src/viewer.rs`, the root `CLAUDE.md` rule)
+
+Every pane that shows text answers one vocabulary. `ViewerKeys` is the
+pure key machine: `key(key, &mut row, &dyn ViewLines, page) ->
+ViewerAct`. `ViewLines` is the document as rows (`line_count`,
+`line_text`, `step_row` / `snap_row` for folds, `block_end` - a closed
+fold's header yanks its block); `Vec<String>`, `json_view::DocLines`,
+the Git tab's `DiffView` and `ReviewUi` implement it.
+
+- Keys: counts (`0` only continues one; capped at 100k), `h j k l`
+  (arrows), `w b e W B E` (vim's classes: word = alphanumeric / `_`,
+  punctuation runs, whitespace; an empty line is a `w` / `b` stop),
+  `0 ^ $` (`$` sticky for `j` / `k`), `gg` / `G` (`{n}gg`, `{n}G`), `{
+  }` (blank lines), `%` (the first bracket at or after the cursor,
+  across lines), `PgUp` / `PgDn` (the window), `v` / `V` (toggle;
+  switching kind keeps the anchor), `y` (a selection - the cursor goes
+  to its start -, `yy`, `{n}yy`, `y` + a motion: `j k G gg { }`
+  linewise, `e $ %` inclusive, the rest exclusive and kept on the line),
+  `Y` (`YankAll`: the host has the whole text), `"x` (the register the
+  next yank names - `take_register`), `/` `?` (`Search { back }`), `n` /
+  `N` (`Next { back }`: relative to the search's direction), `Esc`
+  (drops the selection / a pending count or chord; `Pass` when there was
+  nothing). `z` + key, `g` + anything but `g`, `y` + a non-motion are
+  `Chord(prefix, key)` for the host (folds, `zz`, `gb` blame, HTTP `yh` /
+  `yc`). Ctrl / Alt pass. The edit keys (`EDIT_KEYS`: `i a o d c x p u`)
+  are `Pass`: the host leaves them inert or gives them a non-editing
+  meaning. Columns are characters; nothing allocates per frame.
+- **Read-only `Buffer`** (`Buffer::readonly(label, text, ext)`): edtui's
+  keys with `readonly`: insert is refused, visual mode is allowed (`v`
+  / `V` / `y`), visual edits (`VISUAL_EDIT_KEYS`) are dropped, normal
+  `u` / `U` / `X` join the refused set, `Y` yanks the whole text into the
+  registers, and the modeline says ` read-only` (was ` [RO]`). `?` (any
+  buffer, from settled normal mode) starts edtui's `/` with
+  `Extras::search_back`, and `Enter` runs `ReverseSearch` (vendor
+  patch): the match before the start, `n` / `N` reversed.
+- `Registers::in_memory()`: a store over an in-memory clipboard, for
+  hosts' tests (`get(None)` reads back a viewer's yank).
+- Tests: `viewer::tests` (the motions, `%`, yanks incl. registers, the
+  chords and edit keys) and `viewer_vocabulary` (plan test 5: one table
+  of keys -> cursor / clipboard against a `DocView` and a read-only
+  `Buffer`, PgDn / PgUp / `zz`, `Esc`, the edit keys inert in normal
+  and visual mode, `read-only` in the mode).
 
 ## Markdown formatter helpers
 

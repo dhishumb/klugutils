@@ -23,6 +23,9 @@ pub mod surround;
 pub mod syntax;
 mod syntax_overlay;
 pub mod textobj;
+pub mod viewer;
+#[cfg(test)]
+mod viewer_vocabulary;
 pub mod vim;
 
 pub use buffer::{

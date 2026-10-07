@@ -9,18 +9,21 @@
 //! `Document::rows` does, and `RespView::built` counts the rows made.
 //!
 //! `RespView` is per request tab (it rides in the slot next to the
-//! response): the cursor, top row, horizontal scroll, the fold state (the
-//! editor's `kludge_buffer::folds::FoldState`, so `za` / `zM` / `zR` mean
-//! the same), the `V` anchor, the search and whether the view is full
-//! size (`f`).
+//! response): the cursor (row + column), top row, horizontal scroll, the
+//! fold state (the editor's `kludge_buffer::folds::FoldState`, so `za` /
+//! `zM` / `zR` mean the same), the `v` / `V` selection, the search and
+//! whether the view is full size (`f`).
 //!
 //! The model (`RespDoc` = `kludge_buffer::json_view::JsonDoc`, the
-//! `DocView` inside `RespView`) and the row painter are shared with the
-//! Cloud tab's detail pane; the keys below stay here.
+//! `DocView` inside `RespView`), the row painter and the read-only vim
+//! vocabulary (`DocView::handle_key`: motions, counts, `v` / `V` / `y` /
+//! `yy` / `Y`, `/` `?` `n` `N`) are shared with the Cloud tab's detail
+//! pane; the response's own keys (sub-tabs, `f`, `D` / `+`, `.` / `x` /
+//! `o` / `s`, `yh` / `yc`) stay here.
 
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use kludge_tab_api::{Form, FormOutcome, TabAction};
 use ratatui::{
     Frame,
@@ -32,8 +35,7 @@ use ratatui::{
 
 use crate::{HttpTab, Pane, RESPONSE_TABS, ResponseState, StatusKind, pane_colors};
 
-use kludge_buffer::json_view::DocView;
-pub(crate) use kludge_buffer::json_view::MAX_HITS;
+use kludge_buffer::json_view::{DocKey, DocView, hits_message};
 
 /// A response body laid out for the view: the shared
 /// `kludge_buffer::json_view::JsonDoc` (the Cloud tab's detail uses it too).
@@ -51,6 +53,8 @@ pub(crate) struct RespView {
     pub filter: Option<crate::resp_tools::Filter>,
     /// `D`: the diff against an example, in the body's place.
     pub diff: Option<crate::resp_tools::DiffView>,
+    /// `y` off the Body sub-tab: `yh` / `yc` may follow.
+    pub y_pending: bool,
 }
 
 impl std::ops::Deref for RespView {
@@ -104,7 +108,22 @@ impl HttpTab {
             || self.resp_form.is_some()
     }
 
+    /// The Body sub-tab of a response has the keys: a vim viewer, so digits
+    /// are counts and `?` searches back (`Tab::claims_digit_key` /
+    /// `claims_help_key`).
+    pub(crate) fn resp_viewer_focused(&self) -> bool {
+        self.focused == Pane::Response
+            && self.ws_session.is_none()
+            && RESPONSE_TABS[self.response_tab] == "Body"
+            && self.resp_doc().is_some()
+            && self.resp_view.diff.is_none()
+            && self.resp_form.is_none()
+    }
+
     /// A key for the response pane (not WS). Returns whether it was used.
+    /// The response's own keys go first (sub-tabs, full size, `D` / `+`
+    /// examples, `.` / `x` / `o` / `s`, `yh` / `yc`); the Body answers the
+    /// shared read-only vim vocabulary (`DocView::handle_key`).
     pub(crate) fn resp_key(&mut self, key: KeyEvent) -> bool {
         let code = key.code;
         if self.resp_view.filter_input.is_some() {
@@ -118,94 +137,84 @@ impl HttpTab {
         if self.resp_view.diff.is_some() && self.diff_key(code) {
             return true;
         }
-        let view = &mut self.resp_view;
-        // A `/` query being typed owns every key.
-        if let Some(q) = view.input.as_mut() {
-            match code {
-                KeyCode::Esc => view.input = None,
-                KeyCode::Enter => {
-                    let q = view.input.take().unwrap_or_default();
-                    if let Some(doc) = self.resp_doc() {
-                        let n = self.resp_view.search(&doc, &q);
-                        self.note_hits(&q, n);
-                    }
+        // A `/` / `?` query being typed owns every key.
+        if self.resp_view.input.is_some() {
+            if let Some(doc) = self.resp_doc() {
+                if let DocKey::Hits { query, count } = self.resp_view.handle_key(&doc, &key) {
+                    self.note_hits(&query, count);
                 }
-                KeyCode::Backspace => {
-                    q.pop();
-                }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => q.push(c),
-                _ => {}
+            } else {
+                self.resp_view.input = None;
             }
             return true;
         }
-        if let Some(p) = view.pending.take() {
-            match (p, code) {
-                ('z', KeyCode::Char(c @ ('a' | 'o' | 'c' | 'M' | 'R'))) => {
-                    view.fold(c);
-                    return true;
-                }
-                ('z', KeyCode::Char('h')) => {
-                    view.hscroll = view.hscroll.saturating_sub(8);
-                    return true;
-                }
-                ('z', KeyCode::Char('l')) => {
-                    view.hscroll += 8;
-                    return true;
-                }
-                ('z', _) => return true,
-                ('y', KeyCode::Char('h')) => {
+        // `yh` / `yc`: the headers / the request as curl (off the Body
+        // sub-tab too, where `y` means nothing else).
+        let y_pending = self.resp_view.y_pending || self.resp_view.core.keys.pending() == Some('y');
+        if y_pending {
+            match code {
+                KeyCode::Char('h') => {
+                    self.resp_view.y_pending = false;
+                    self.resp_view.core.keys.clear_pending();
                     self.copy_headers();
                     return true;
                 }
-                ('y', KeyCode::Char('c')) => {
+                KeyCode::Char('c') => {
+                    self.resp_view.y_pending = false;
+                    self.resp_view.core.keys.clear_pending();
                     self.copy_as_curl();
+                    return true;
+                }
+                _ if self.resp_view.y_pending => {
+                    self.resp_view.y_pending = false;
                     return true;
                 }
                 _ => {}
             }
         }
+        let busy = self.resp_view.core.keys.is_pending();
         let view = &mut self.resp_view;
-        match code {
-            KeyCode::Char('f') => {
-                view.full = !view.full;
-                if view.full {
-                    self.focused = Pane::Response;
+        if !busy {
+            match code {
+                KeyCode::Char('f') => {
+                    view.full = !view.full;
+                    if view.full {
+                        self.focused = Pane::Response;
+                    }
+                    return true;
                 }
-                return true;
+                KeyCode::Char('q') | KeyCode::Esc if view.full && !view.selecting() => {
+                    view.full = false;
+                    return true;
+                }
+                KeyCode::Char('H') | KeyCode::BackTab => {
+                    self.response_tab =
+                        (self.response_tab + RESPONSE_TABS.len() - 1) % RESPONSE_TABS.len();
+                    return true;
+                }
+                KeyCode::Char('L') | KeyCode::Tab => {
+                    self.response_tab = (self.response_tab + 1) % RESPONSE_TABS.len();
+                    return true;
+                }
+                KeyCode::Char('Y') => {
+                    self.copy_body();
+                    return true;
+                }
+                KeyCode::Char('D') if matches!(self.response, ResponseState::Done(_)) => {
+                    self.start_diff();
+                    return true;
+                }
+                KeyCode::Char('+') if matches!(self.response, ResponseState::Done(_)) => {
+                    self.start_save_example();
+                    return true;
+                }
+                KeyCode::Char('y') if RESPONSE_TABS[self.response_tab] != "Body" => {
+                    // Only `yh` / `yc` mean something off the Body sub-tab.
+                    view.y_pending = true;
+                    return true;
+                }
+                _ => {}
             }
-            KeyCode::Char('q') | KeyCode::Esc if view.full && view.anchor.is_none() => {
-                view.full = false;
-                return true;
-            }
-            KeyCode::Char('H') | KeyCode::BackTab => {
-                self.response_tab =
-                    (self.response_tab + RESPONSE_TABS.len() - 1) % RESPONSE_TABS.len();
-                return true;
-            }
-            KeyCode::Char('L') | KeyCode::Tab => {
-                self.response_tab = (self.response_tab + 1) % RESPONSE_TABS.len();
-                return true;
-            }
-            KeyCode::Char('Y') => {
-                self.copy_body();
-                return true;
-            }
-            KeyCode::Char('D') if matches!(self.response, ResponseState::Done(_)) => {
-                self.start_diff();
-                return true;
-            }
-            KeyCode::Char('e') if matches!(self.response, ResponseState::Done(_)) => {
-                self.start_save_example();
-                return true;
-            }
-            KeyCode::Char('y')
-                if view.anchor.is_none() && RESPONSE_TABS[self.response_tab] != "Body" =>
-            {
-                // Only `yh` means something off the Body sub-tab.
-                view.pending = Some('y');
-                return true;
-            }
-            _ => {}
         }
         if RESPONSE_TABS[self.response_tab] != "Body" {
             return false;
@@ -213,72 +222,57 @@ impl HttpTab {
         let Some(doc) = self.resp_doc() else {
             return false;
         };
-        let view = &mut self.resp_view;
-        let page = view.height.max(2) - 1;
-        match code {
-            KeyCode::Char('j') | KeyCode::Down => view.step(&doc, 1, false),
-            KeyCode::Char('k') | KeyCode::Up => view.step(&doc, 1, true),
-            KeyCode::PageDown => view.step(&doc, page, false),
-            KeyCode::PageUp => view.step(&doc, page, true),
-            KeyCode::Char('g') | KeyCode::Home => {
-                view.cursor = 0;
-                view.top = 0;
-            }
-            KeyCode::Char('G') | KeyCode::End => view.to_end(&doc),
-            KeyCode::Char('z') => view.pending = Some('z'),
-            // Sideways, like `zh` / `zl` (only `]` / `[` leave the pane).
-            KeyCode::Char('h') | KeyCode::Left => view.hscroll = view.hscroll.saturating_sub(8),
-            KeyCode::Char('l') | KeyCode::Right => view.hscroll += 8,
-            KeyCode::Char('/') => view.input = Some(String::new()),
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                let back = code == KeyCode::Char('N');
-                let q = view.search.as_ref().map(|s| s.query.clone());
-                match q {
-                    Some(q) => {
-                        let n = self.resp_view.next_hit(&doc, back);
-                        self.note_hits(&q, n);
-                    }
-                    None => self.set_status("no search: / first".into(), StatusKind::Info),
+        if !busy {
+            match code {
+                KeyCode::Home => {
+                    let view = &mut self.resp_view;
+                    view.cursor = 0;
+                    view.top = 0;
+                    view.core.keys.col = 0;
+                    return true;
                 }
-            }
-            KeyCode::Char('V') => {
-                view.anchor = match view.anchor {
-                    Some(_) => None,
-                    None => Some(view.cursor),
+                KeyCode::End => {
+                    self.resp_view.to_end(&doc);
+                    return true;
                 }
+                KeyCode::Char('.') if doc.json => {
+                    self.start_filter();
+                    return true;
+                }
+                KeyCode::Char('x') if doc.json => {
+                    self.start_extract(&doc);
+                    return true;
+                }
+                KeyCode::Char('o') => {
+                    self.open_response_scratch(&doc);
+                    return true;
+                }
+                KeyCode::Char('s') => {
+                    self.start_save_response(&doc);
+                    return true;
+                }
+                _ => {}
             }
-            KeyCode::Esc => {
-                if view.anchor.take().is_none() && view.search.take().is_none() {
+        }
+        match self.resp_view.handle_key(&doc, &key) {
+            DocKey::Copy { text, lines } => self.clip_set(&text, &format!("{lines} line(s)")),
+            DocKey::CopyAll => self.copy_body(),
+            DocKey::Hits { query, count } => self.note_hits(&query, count),
+            DocKey::NoSearch => self.set_status("no search: / first".into(), StatusKind::Info),
+            DocKey::Pass if code == KeyCode::Esc => {
+                if self.resp_view.search.take().is_none() {
                     self.clear_filter();
                 }
             }
-            KeyCode::Char('.') if doc.json => self.start_filter(),
-            KeyCode::Char('x') if doc.json => self.start_extract(&doc),
-            KeyCode::Char('y') => {
-                let (a, b) = view.yank_range();
-                let had_range = view.anchor.take().is_some();
-                let text = doc.span_text(a, b);
-                let n = b - a + 1;
-                self.clip_set(&text, &format!("{n} line(s)"));
-                if !had_range {
-                    // `yh` right after copies the headers instead.
-                    self.resp_view.pending = Some('y');
-                }
-            }
-            KeyCode::Char('o') => self.open_response_scratch(&doc),
-            KeyCode::Char('s') => self.start_save_response(&doc),
-            _ => return false,
+            DocKey::Pass => return false,
+            DocKey::Done | DocKey::Chord(..) => {}
         }
         true
     }
-
     fn note_hits(&mut self, q: &str, n: Option<(usize, usize)>) {
-        match n {
-            Some((_, 0)) | None => self.set_status(format!("/{q}: no match"), StatusKind::Error),
-            Some((i, total)) => {
-                let plus = if total >= MAX_HITS { "+" } else { "" };
-                self.set_status(format!("/{q}: {i}/{total}{plus}"), StatusKind::Info)
-            }
+        match hits_message(q, n) {
+            Ok(m) => self.set_status(m, StatusKind::Info),
+            Err(m) => self.set_status(m, StatusKind::Error),
         }
     }
 
@@ -395,6 +389,8 @@ impl HttpTab {
         if doc.json {
             title.push_str("json ");
         }
+        title.push_str(v.mode_label());
+        title.push(' ');
         if let (Some(s), Some((i, n))) = (&v.search, v.search_count()) {
             title.push_str(&format!("| /{} {i}/{n} ", s.query));
         }
@@ -412,9 +408,9 @@ impl HttpTab {
         frame.render_widget(block, area);
         let prompt = self.resp_view.input.is_some() || self.resp_view.filter_input.is_some();
         let h = (inner.height as usize).saturating_sub(prompt as usize);
-        self.resp_view.scroll_to_cursor(doc, h);
-        let v = &self.resp_view;
         let width = inner.width as usize;
+        self.resp_view.scroll_to_cursor_in(doc, h, width);
+        let v = &self.resp_view;
         let lines = v.body_lines(doc, h, width, focused, false);
         let body_area = Rect {
             height: h as u16,
@@ -594,21 +590,40 @@ mod tests {
                 .is_hidden(t.resp_view.cursor)
         );
 
-        // y / Y / yh.
-        keys(&mut t, "y");
+        // yy / Y / yh.
+        keys(&mut t, "yy");
         assert_eq!(*clip.0.lock().unwrap(), cursor_line(&t));
         keys(&mut t, "Y");
         assert_eq!(*clip.0.lock().unwrap(), doc.text);
         keys(&mut t, "yh");
         assert_eq!(*clip.0.lock().unwrap(), "content-type: application/json\n");
-        // `V` + `j` + `y`: the lines.
-        keys(&mut t, "Vjy");
+        // Plan test 7: `V` + `j` + `y` copies the two lines (the cursor
+        // back at the first), and `i` does nothing.
         let c = t.resp_view.cursor;
+        keys(&mut t, "Vjy");
         assert_eq!(
             *clip.0.lock().unwrap(),
-            format!("{}\n{}", doc.line(c - 1), doc.line(c))
+            format!("{}\n{}", doc.line(c), doc.line(c + 1))
         );
-
+        assert_eq!(t.resp_view.cursor, c);
+        keys(&mut t, "i");
+        assert_eq!(t.resp_doc().unwrap().text, doc.text);
+        assert_eq!(t.resp_view.cursor, c);
+        // Motions and a charwise copy: `0 w` onto `"id"`, `v e y`.
+        keys(&mut t, "0wvey");
+        assert_eq!(*clip.0.lock().unwrap(), "\"id");
+        // `?` back to the previous hit, counts move.
+        keys(&mut t, "zR?id-599\n");
+        assert!(
+            cursor_line(&t).contains("\"id-599\""),
+            "{}",
+            cursor_line(&t)
+        );
+        let c = t.resp_view.cursor;
+        keys(&mut t, "3j");
+        assert_eq!(t.resp_view.cursor, c + 3);
+        assert!(t.claims_digit_key('3') && t.claims_help_key());
+        assert!(screen(&mut t, 120, 40).contains("json read-only"));
         // `o`: a scratch buffer in the Editor.
         keys(&mut t, "o");
         match t.take_pending_action() {

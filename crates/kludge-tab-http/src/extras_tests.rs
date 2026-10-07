@@ -429,8 +429,8 @@ fn filter_examples_and_diff() {
     assert!(settle(t, |t| t.resp_view.filter.is_none()
         && status(t).contains("no such value")));
 
-    // `e`: an example on the saved request.
-    keys(t, "e");
+    // `+`: an example on the saved request (`e` is a motion now).
+    keys(t, "+");
     assert_eq!(t.resp_form.as_ref().unwrap().value(0), "200 example 1");
     keys(t, "\n");
     let stored = crate::load_collections(&*s.kv);

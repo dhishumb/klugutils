@@ -10,15 +10,20 @@
 //! [`DocView::rows`] - the visible rows from `top`, skipping closed folds
 //! through `HiddenRows` - and `DocView::built` counts the rows made.
 //!
-//! [`DocView`] is the per-view state: the cursor, top row, horizontal
-//! scroll, the fold state (the editor's [`FoldState`], so `za` / `zM` /
-//! `zR` mean the same), the `V` anchor, the search, a `/` query being
-//! typed and whether the view is full size (`f`). Key dispatch stays in
-//! the host (each has its own extra keys); the model and the row painter
+//! [`DocView`] is the per-view state: the cursor (row + the column in
+//! [`DocView::keys`]), top row, horizontal scroll, the fold state (the
+//! editor's [`FoldState`], so `za` / `zM` / `zR` mean the same), the `v` /
+//! `V` selection, the search, a `/` / `?` query being typed and whether
+//! the view is full size (`f`). [`DocView::handle_key`] answers the shared
+//! read-only vim vocabulary ([`crate::viewer`]); the host takes its own
+//! extra keys first and acts on what comes back ([`DocKey`]: copy this,
+//! a search ran, a chord it owns). The model and the row painter
 //! ([`DocView::body_lines`]) are shared.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -26,6 +31,10 @@ use ratatui::{
 
 use crate::folds::{FoldRange, FoldSource, FoldState, HiddenRows};
 use crate::json;
+use crate::viewer::{SelKind, ViewLines, ViewerAct, ViewerKeys};
+
+/// A host's row colours: `(row, text) -> [(from byte, to byte, style)]`.
+pub type RowSegs<'a> = &'a dyn Fn(usize, &str) -> Vec<(usize, usize, Style)>;
 
 /// At most this many search hits are kept (the count says `10000+`).
 pub const MAX_HITS: usize = 10_000;
@@ -161,13 +170,113 @@ impl JsonDoc {
     }
 }
 
-/// A `/` search over the whole body.
+/// A `/` (or `?`) search over the whole body.
 #[derive(Clone, Debug, Default)]
 pub struct Search {
     pub query: String,
     /// Byte offsets of the hits in `JsonDoc::text`, ascending.
     pub hits: Vec<u32>,
     pub current: usize,
+    /// `?`: `n` goes up, `N` down.
+    pub back: bool,
+}
+
+/// What a key in a [`DocView`] asks its host for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocKey {
+    /// Not a viewer key: the host's (or inert - an edit key).
+    Pass,
+    /// Taken; nothing for the host to do.
+    Done,
+    /// Put `text` (`lines` lines) on the clipboard.
+    Copy { text: String, lines: usize },
+    /// `Y`: put the whole shown text on the clipboard.
+    CopyAll,
+    /// A search ran (`Enter` in the prompt, `n`, `N`): `(current, total)`.
+    Hits {
+        query: String,
+        count: Option<(usize, usize)>,
+    },
+    /// `n` / `N` with no search yet.
+    NoSearch,
+    /// A chord the view does not own (`gb`, `yh`, `yc`, ...).
+    Chord(char, char),
+}
+
+/// The status line for a search: `Ok("/q: 1/3")`, or `Err("/q: no match")`.
+pub fn hits_message(query: &str, count: Option<(usize, usize)>) -> Result<String, String> {
+    match count {
+        Some((_, 0)) | None => Err(format!("/{query}: no match")),
+        Some((i, total)) => {
+            let plus = if total >= MAX_HITS { "+" } else { "" };
+            Ok(format!("/{query}: {i}/{total}{plus}"))
+        }
+    }
+}
+
+/// A [`JsonDoc`] as the viewer walks it: visible rows skip closed folds,
+/// and a closed fold's header yanks its whole block.
+pub struct DocLines<'a> {
+    pub doc: &'a JsonDoc,
+    pub hidden: &'a HiddenRows,
+    pub folds: &'a FoldState,
+}
+
+impl ViewLines for DocLines<'_> {
+    fn line_count(&self) -> usize {
+        self.doc.lines()
+    }
+    fn line_text(&self, row: usize) -> Cow<'_, str> {
+        Cow::Borrowed(self.doc.line(row))
+    }
+    fn step_row(&self, row: usize, n: usize, up: bool) -> usize {
+        self.hidden.step(row, n, up, self.doc.lines())
+    }
+    fn snap_row(&self, row: usize) -> usize {
+        self.hidden
+            .snap(row.min(self.doc.lines().saturating_sub(1)))
+    }
+    fn block_end(&self, row: usize) -> usize {
+        match self.folds.at_header(row) {
+            Some(f) if self.folds.is_closed(row) => f.end,
+            _ => row,
+        }
+    }
+    fn bracket_hint(&self, p: crate::viewer::Pos) -> Option<crate::viewer::Pos> {
+        use crate::viewer::Pos;
+        let line = self.doc.line(p.row);
+        let (i, ch) = line
+            .chars()
+            .enumerate()
+            .skip(p.col)
+            .find(|(_, c)| matches!(c, '{' | '}' | '[' | ']'))?;
+        let first = line.chars().position(|c| !c.is_whitespace())?;
+        let last = line.trim_end().chars().count().checked_sub(1)?;
+        match ch {
+            // A fold's header ends with its opener; the closer leads its
+            // last line.
+            '{' | '[' if i == last => {
+                let f = self.folds.at_header(p.row)?;
+                let end = self.doc.line(f.end);
+                let c = end.chars().position(|c| !c.is_whitespace())?;
+                let close = end.chars().nth(c)?;
+                let pair = (ch == '{' && close == '}') || (ch == '[' && close == ']');
+                pair.then_some(Pos::new(f.end, c))
+            }
+            '}' | ']' if i == first => {
+                let f = self.folds.innermost_containing(p.row)?;
+                if f.end != p.row {
+                    return None;
+                }
+                let head = self.doc.line(f.start);
+                let c = head.trim_end().chars().count().checked_sub(1)?;
+                let open = head.chars().nth(c)?;
+                let pair = (ch == '}' && open == '{') || (ch == ']' && open == '[');
+                pair.then_some(Pos::new(f.start, c))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What a view of one [`JsonDoc`] shows and where.
@@ -179,16 +288,19 @@ pub struct DocView {
     pub folds: FoldState,
     /// The rows the closed folds hide (rebuilt on every fold change).
     pub hidden: HiddenRows,
-    pub anchor: Option<usize>,
+    /// The column, the `v` / `V` selection, a pending count / chord.
+    pub keys: ViewerKeys,
     pub search: Option<Search>,
-    /// A `/` query being typed.
+    /// A `/` (or `?`, `input_back`) query being typed.
     pub input: Option<String>,
+    pub input_back: bool,
     /// `f`: the view takes the whole tab.
     pub full: bool,
-    /// A chord's first key (`z` folds, `y` ...) waiting for its second.
-    pub pending: Option<char>,
     /// Text rows the last frame had.
     pub height: usize,
+    /// The cursor the last frame followed sideways (`zh` / `zl` scroll
+    /// freely until the cursor moves).
+    followed: Option<(usize, usize)>,
     /// Rows the last frame built (test hook: never more than the window).
     pub built: Cell<usize>,
 }
@@ -209,9 +321,103 @@ impl DocView {
         self.hidden = self.folds.hidden_rows();
         self.cursor = self.hidden.snap(self.cursor);
         self.top = self.hidden.snap(self.top);
-        if let Some(a) = self.anchor {
-            self.anchor = Some(self.hidden.snap(a));
+        if let Some(s) = self.keys.sel.as_mut() {
+            s.anchor.row = self.hidden.snap(s.anchor.row);
         }
+    }
+
+    /// The doc as the viewer walks it (folds applied).
+    pub fn lines<'a>(&'a self, doc: &'a JsonDoc) -> DocLines<'a> {
+        DocLines {
+            doc,
+            hidden: &self.hidden,
+            folds: &self.folds,
+        }
+    }
+
+    /// The `v` / `V` selection is open.
+    pub fn selecting(&self) -> bool {
+        self.keys.sel.is_some()
+    }
+
+    /// Drop the selection; whether there was one.
+    pub fn clear_selection(&mut self) -> bool {
+        self.keys.sel.take().is_some()
+    }
+
+    /// `read-only`, or the selection's kind with it (the title's mode).
+    pub fn mode_label(&self) -> &'static str {
+        self.keys.mode_label()
+    }
+
+    /// One key of the read-only vocabulary ([`crate::viewer`]), the `/` /
+    /// `?` prompt, the `z` chords (`za zo zc zM zR`, `zz`, `zh` / `zl`).
+    /// The host takes its own keys first and acts on the answer.
+    pub fn handle_key(&mut self, doc: &JsonDoc, key: &KeyEvent) -> DocKey {
+        if let Some(q) = self.input.as_mut() {
+            match key.code {
+                KeyCode::Esc => self.input = None,
+                KeyCode::Enter => {
+                    let q = self.input.take().unwrap_or_default();
+                    let count = self.search_dir(doc, &q, self.input_back);
+                    return DocKey::Hits { query: q, count };
+                }
+                KeyCode::Backspace => {
+                    q.pop();
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    q.push(c)
+                }
+                _ => {}
+            }
+            return DocKey::Done;
+        }
+        let page = self.height.max(2) - 1;
+        let lines = DocLines {
+            doc,
+            hidden: &self.hidden,
+            folds: &self.folds,
+        };
+        let act = self.keys.key(key, &mut self.cursor, &lines, page);
+        match act {
+            ViewerAct::Pass => DocKey::Pass,
+            ViewerAct::Moved => DocKey::Done,
+            ViewerAct::Yank { text, lines } => DocKey::Copy { text, lines },
+            ViewerAct::YankAll => DocKey::CopyAll,
+            ViewerAct::Search { back } => {
+                self.input = Some(String::new());
+                self.input_back = back;
+                DocKey::Done
+            }
+            ViewerAct::Next { back } => match self.search.as_ref().map(|s| s.query.clone()) {
+                None => DocKey::NoSearch,
+                Some(query) => {
+                    let count = self.next_hit(doc, back);
+                    DocKey::Hits { query, count }
+                }
+            },
+            ViewerAct::Chord('z', c) => {
+                match c {
+                    'a' | 'o' | 'c' | 'M' | 'R' => self.fold(c),
+                    'z' => self.center(doc),
+                    'h' => self.hscroll = self.hscroll.saturating_sub(8),
+                    'l' => self.hscroll += 8,
+                    _ => {}
+                }
+                DocKey::Done
+            }
+            ViewerAct::Chord(p, c) => DocKey::Chord(p, c),
+        }
+    }
+
+    /// `zz`: the cursor row in the middle of the window.
+    pub fn center(&mut self, doc: &JsonDoc) {
+        let half = self.height.max(1) / 2;
+        self.top = self.hidden.step(self.cursor, half, true, doc.lines());
     }
 
     /// Up to `n` visible rows from `top`: `(line, rows hidden under it)`.
@@ -238,11 +444,32 @@ impl DocView {
     /// Move the cursor `n` visible rows.
     pub fn step(&mut self, doc: &JsonDoc, n: usize, up: bool) {
         self.cursor = self.hidden.step(self.cursor, n, up, doc.lines());
+        let mut keys = std::mem::take(&mut self.keys);
+        keys.clamp(&self.lines(doc), self.cursor);
+        self.keys = keys;
     }
 
     /// `G`: the last visible row.
     pub fn to_end(&mut self, doc: &JsonDoc) {
         self.cursor = self.hidden.snap(doc.lines().saturating_sub(1));
+        self.keys.col = 0;
+    }
+
+    /// Keep the cursor inside an `h` x `w` window: rows as
+    /// [`DocView::scroll_to_cursor`], and sideways when the cursor moved
+    /// since the last frame (so `zh` / `zl` scroll freely).
+    pub fn scroll_to_cursor_in(&mut self, doc: &JsonDoc, h: usize, w: usize) {
+        self.scroll_to_cursor(doc, h);
+        let at = (self.cursor, self.keys.col);
+        if self.followed != Some(at) && w > 0 {
+            let col = self.keys.col;
+            if col < self.hscroll {
+                self.hscroll = col;
+            } else if col >= self.hscroll + w {
+                self.hscroll = col + 1 - w;
+            }
+            self.followed = Some(at);
+        }
     }
 
     /// Keep the cursor inside a `h`-row window.
@@ -289,8 +516,24 @@ impl DocView {
     }
 
     /// Run `query` over the whole body; the cursor goes to the first hit
-    /// at or after it. Smart case: a query with a capital is exact.
+    /// after it. Smart case: a query with a capital is exact.
     pub fn search(&mut self, doc: &JsonDoc, query: &str) -> Option<(usize, usize)> {
+        self.search_dir(doc, query, false)
+    }
+
+    /// The cursor's byte offset in `doc.text`.
+    fn cursor_offset(&self, doc: &JsonDoc) -> usize {
+        let base = doc.starts.get(self.cursor).copied().unwrap_or(0) as usize;
+        let line = doc.line(self.cursor);
+        base + line
+            .char_indices()
+            .nth(self.keys.col)
+            .map_or(line.len(), |(i, _)| i)
+    }
+
+    /// `/` (or `?` when `back`): run `query`, the cursor to the nearest
+    /// hit after (before) it, wrapping.
+    pub fn search_dir(&mut self, doc: &JsonDoc, query: &str, back: bool) -> Option<(usize, usize)> {
         self.search = None;
         if query.is_empty() {
             return None;
@@ -311,25 +554,32 @@ impl DocView {
                 .map(|(i, _)| i as u32)
                 .collect()
         };
-        let from = doc.starts.get(self.cursor).copied().unwrap_or(0);
-        let current = hits.partition_point(|&h| h < from) % hits.len().max(1);
+        let at = self.cursor_offset(doc) as u32;
+        let n = hits.len().max(1);
+        let current = if back {
+            (hits.partition_point(|&h| h < at) + n - 1) % n
+        } else {
+            hits.partition_point(|&h| h <= at) % n
+        };
         self.search = Some(Search {
             query: query.to_string(),
             hits,
             current,
+            back,
         });
         self.jump_to_hit(doc);
         self.search_count()
     }
 
-    /// `n` / `N`.
+    /// `n` / `N` (`back`): the next hit in the search's direction, or
+    /// against it.
     pub fn next_hit(&mut self, doc: &JsonDoc, back: bool) -> Option<(usize, usize)> {
         let s = self.search.as_mut()?;
         if s.hits.is_empty() {
             return self.search_count();
         }
         let n = s.hits.len();
-        s.current = if back {
+        s.current = if back != s.back {
             (s.current + n - 1) % n
         } else {
             (s.current + 1) % n
@@ -348,6 +598,8 @@ impl DocView {
         self.cursor = line;
         self.rehide();
         self.cursor = line;
+        let base = doc.starts[line] as usize;
+        self.keys.col = doc.text[base..off as usize].chars().count();
     }
 
     /// `(current, total)`, 1-based, while a search is set.
@@ -356,11 +608,10 @@ impl DocView {
         Some(((s.current + 1).min(s.hits.len()), s.hits.len()))
     }
 
-    /// The lines `y` copies: the `V` range, else the cursor row (the whole
-    /// block when it heads a closed fold).
+    /// The lines a linewise yank copies: the selection's rows, else the
+    /// cursor row (the whole block when it heads a closed fold).
     pub fn yank_range(&self) -> (usize, usize) {
-        if let Some(a) = self.anchor {
-            let (lo, hi) = (a.min(self.cursor), a.max(self.cursor));
+        if let Some((lo, hi)) = self.keys.row_range(self.cursor) {
             let hi = match self.folds.at_header(hi) {
                 Some(f) if self.folds.is_closed(hi) => f.end,
                 _ => hi,
@@ -375,11 +626,11 @@ impl DocView {
 
     /// The `h` visible rows from `top`, cut to `width` columns after
     /// `hscroll`: JSON tokens coloured (or the search hits of the row),
-    /// a closed fold's `... N lines`, the `V` range and the cursor row
+    /// a closed fold's `... N lines`, the selection and the cursor cell
     /// (when `focused`) highlighted. `ascii` maps every character outside
     /// printable ASCII (`?`, control `.`) for hosts that keep the screen
     /// ASCII (the Cloud tab's data is the user's). Call
-    /// [`DocView::scroll_to_cursor`] first.
+    /// [`DocView::scroll_to_cursor_in`] first.
     pub fn body_lines(
         &self,
         doc: &JsonDoc,
@@ -388,9 +639,29 @@ impl DocView {
         focused: bool,
         ascii: bool,
     ) -> Vec<Line<'static>> {
-        let sel = self
-            .anchor
-            .map(|a| (a.min(self.cursor), a.max(self.cursor)));
+        let json = doc.json;
+        self.body_lines_with(doc, h, width, focused, ascii, &|_, text| {
+            if json {
+                json_segments(text)
+            } else {
+                vec![(0, text.len(), Style::default())]
+            }
+        })
+    }
+
+    /// [`DocView::body_lines`] with the host's colours: `segs(row, text)`
+    /// gives a row's styled byte ranges (diff kinds, syntax, wiki links);
+    /// search hits, the selection and the cursor go on top.
+    pub fn body_lines_with(
+        &self,
+        doc: &JsonDoc,
+        h: usize,
+        width: usize,
+        focused: bool,
+        ascii: bool,
+        segs_of: RowSegs<'_>,
+    ) -> Vec<Line<'static>> {
+        let sel = self.keys.range(self.cursor);
         let (hits, cur_hit, qlen) = match &self.search {
             Some(s) => (
                 s.hits.as_slice(),
@@ -399,6 +670,7 @@ impl DocView {
             ),
             None => (&[][..], None, 0),
         };
+        let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
         for (row, hidden) in self.rows(doc, h) {
             let text = doc.line(row);
@@ -409,7 +681,7 @@ impl DocView {
                 .take_while(|&&o| (o as usize) < base + text.len())
                 .copied()
                 .collect();
-            let segs: Vec<(usize, usize, Style)> = if !in_line.is_empty() {
+            let mut segs: Vec<(usize, usize, Style)> = if !in_line.is_empty() {
                 let mut segs = Vec::new();
                 let mut at = 0;
                 for o in in_line {
@@ -433,12 +705,55 @@ impl DocView {
                     segs.push((at, text.len(), Style::default()));
                 }
                 segs
-            } else if doc.json {
-                json_segments(text)
             } else {
-                vec![(0, text.len(), Style::default())]
+                segs_of(row, text)
             };
+            let mut whole_line = false;
+            if let Some((lo, hi, kind)) = sel
+                && lo.row <= row
+                && row <= hi.row
+            {
+                match kind {
+                    SelKind::Line => whole_line = true,
+                    SelKind::Char => {
+                        let from = if row == lo.row {
+                            byte_at(text, lo.col)
+                        } else {
+                            0
+                        };
+                        let to = if row == hi.row {
+                            byte_at(text, hi.col.saturating_add(1))
+                        } else {
+                            text.len()
+                        };
+                        segs = overlay(segs, from, to, sel_style);
+                    }
+                }
+            }
+            let cursor_here = focused && row == self.cursor;
+            let col = self.keys.col;
+            if cursor_here {
+                let from = byte_at(text, col);
+                let to = byte_at(text, col + 1);
+                segs = overlay(
+                    segs,
+                    from,
+                    to,
+                    Style::default().add_modifier(Modifier::REVERSED),
+                );
+            }
             let mut spans = cut(text, &segs, self.hscroll, width, ascii);
+            // An empty line (or the end of one): the cursor still shows.
+            if cursor_here
+                && byte_at(text, col) >= text.len()
+                && col >= self.hscroll
+                && col < self.hscroll + width
+            {
+                spans.push(Span::styled(
+                    " ",
+                    Style::default().add_modifier(Modifier::REVERSED),
+                ));
+            }
             if hidden > 0 {
                 spans.push(Span::styled(
                     format!("  ... {hidden} lines"),
@@ -446,11 +761,8 @@ impl DocView {
                 ));
             }
             let mut line = Line::from(spans);
-            let selected = sel.is_some_and(|(a, b)| a <= row && row <= b);
-            if selected {
-                line = line.style(Style::default().bg(Color::Blue));
-            } else if row == self.cursor && focused {
-                line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+            if whole_line {
+                line = line.style(sel_style);
             }
             lines.push(line);
         }
@@ -462,6 +774,39 @@ impl DocView {
         }
         lines
     }
+}
+
+/// The byte offset of character `col` in `text` (its length past the end).
+pub fn byte_at(text: &str, col: usize) -> usize {
+    text.char_indices().nth(col).map_or(text.len(), |(i, _)| i)
+}
+
+/// `segs` with `patch` laid over the bytes `from..to` (segments split at
+/// the edges).
+pub fn overlay(
+    segs: Vec<(usize, usize, Style)>,
+    from: usize,
+    to: usize,
+    patch: Style,
+) -> Vec<(usize, usize, Style)> {
+    if from >= to {
+        return segs;
+    }
+    let mut out = Vec::with_capacity(segs.len() + 2);
+    for (s, e, st) in segs {
+        if e <= from || s >= to {
+            out.push((s, e, st));
+            continue;
+        }
+        if s < from {
+            out.push((s, from, st));
+        }
+        out.push((s.max(from), e.min(to), st.patch(patch)));
+        if e > to {
+            out.push((to, e, st));
+        }
+    }
+    out
 }
 
 /// The spans of one JSON display line, coloured by token.
@@ -559,6 +904,139 @@ pub fn cut(
     out
 }
 
+/// What a key in a [`ViewerPane`] asks its host for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneKey {
+    /// Not a viewer key: the host's (or inert - an edit key).
+    Pass,
+    /// Taken; nothing to say.
+    Done,
+    /// Taken; a line for the host's status row (a yank, a search count).
+    Note(String),
+    /// Taken; an error for the status row (`/q: no match`).
+    Error(String),
+}
+
+/// A read-only text pane with the whole viewer vocabulary: a laid-out
+/// doc, its [`DocView`], the `/` / `?` prompt row and yanks into the
+/// editor's [`Registers`] (unnamed = the system clipboard, `"a` a named
+/// register). The DB detail, the Notes detail and the Files preview are
+/// one each; the host keeps its own keys and draws the frame around it.
+pub struct ViewerPane {
+    pub doc: std::sync::Arc<JsonDoc>,
+    pub view: DocView,
+}
+
+impl ViewerPane {
+    /// A pane over `doc`, cursor at the top.
+    pub fn new(doc: JsonDoc) -> Self {
+        let view = DocView::for_doc(&doc, false);
+        Self {
+            doc: std::sync::Arc::new(doc),
+            view,
+        }
+    }
+
+    /// Plain text (pretty-printed when it is JSON).
+    pub fn text(text: &str) -> Self {
+        Self::new(JsonDoc::build(text, &[]))
+    }
+
+    /// A `/` / `?` query is being typed (the pane takes every key).
+    pub fn typing(&self) -> bool {
+        self.view.input.is_some()
+    }
+
+    /// A count, chord or query is half typed: the next key is the pane's.
+    pub fn busy(&self) -> bool {
+        self.typing() || self.view.keys.is_pending()
+    }
+
+    /// The cursor is at column 0 with nothing selected (where a host's
+    /// `h` steps back out of the pane).
+    pub fn at_left_edge(&self) -> bool {
+        self.view.keys.col == 0 && !self.view.selecting() && !self.busy()
+    }
+
+    /// One key: the vocabulary; yanks go to `regs`.
+    pub fn key(&mut self, key: &KeyEvent, regs: &crate::registers::Registers) -> PaneKey {
+        let doc = self.doc.clone();
+        match self.view.handle_key(&doc, key) {
+            DocKey::Pass => PaneKey::Pass,
+            DocKey::Done | DocKey::Chord(..) => PaneKey::Done,
+            DocKey::Copy { text, lines } => {
+                let reg = self.view.keys.take_register();
+                regs.set(reg, text, true);
+                PaneKey::Note(format!("yanked {lines} line(s)"))
+            }
+            DocKey::CopyAll => {
+                let reg = self.view.keys.take_register();
+                regs.set(reg, doc.text.clone(), true);
+                PaneKey::Note(format!("yanked the whole text ({} lines)", doc.lines()))
+            }
+            DocKey::Hits { query, count } => match hits_message(&query, count) {
+                Ok(m) => PaneKey::Note(m),
+                Err(m) => PaneKey::Error(m),
+            },
+            DocKey::NoSearch => PaneKey::Note("no search: / first".into()),
+        }
+    }
+
+    /// Draw the text into `area` (no border: the host's), the `/` prompt
+    /// on the last row while typing. `segs` colours a row (`None`: JSON
+    /// tokens, else plain); `ascii` maps non-ASCII to `?`.
+    pub fn render(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        area: ratatui::layout::Rect,
+        focused: bool,
+        ascii: bool,
+        segs: Option<RowSegs<'_>>,
+    ) {
+        use ratatui::widgets::Paragraph;
+        let prompt = self.typing() as usize;
+        let h = (area.height as usize).saturating_sub(prompt);
+        let width = area.width as usize;
+        let doc = self.doc.clone();
+        self.view.scroll_to_cursor_in(&doc, h, width);
+        let lines = match segs {
+            Some(f) => self.view.body_lines_with(&doc, h, width, focused, ascii, f),
+            None => self.view.body_lines(&doc, h, width, focused, ascii),
+        };
+        frame.render_widget(
+            Paragraph::new(lines),
+            ratatui::layout::Rect {
+                height: h as u16,
+                ..area
+            },
+        );
+        let Some(q) = &self.view.input else { return };
+        let row = ratatui::layout::Rect {
+            y: area.y + h as u16,
+            height: 1,
+            ..area
+        };
+        let lead = if self.view.input_back { "?" } else { "/" };
+        let q: String = q
+            .chars()
+            .map(|c| if c.is_ascii() { c } else { '?' })
+            .collect();
+        let col = 1 + q.chars().count();
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(lead, Style::default().fg(Color::LightMagenta)),
+                Span::raw(q),
+                Span::raw(" "),
+                Span::styled(
+                    "Enter search  Esc cancel",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])),
+            row,
+        );
+        kludge_tab_api::place_cursor_at_col(frame, row, col);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +1080,100 @@ mod tests {
             .map(|s| s.content.to_string())
             .collect();
         assert_eq!(s, "caf\u{e9} x\u{1}");
+    }
+
+    /// `%` through the fold hint lands where the plain scan does, from
+    /// every bracket of a JSON body.
+    #[test]
+    fn percent_hint_agrees_with_the_scan() {
+        use crate::viewer::{Pos, ViewLines, match_bracket};
+        let d = doc(r#"{"a":{"b":[1,{"c":[]}],"d":{}},"e":[[1],[2,3]]}"#);
+        let v = DocView::for_doc(&d, false);
+        let lines = v.lines(&d);
+        let plain: Vec<String> = (0..d.lines()).map(|i| d.line(i).to_string()).collect();
+        let mut hinted = 0;
+        for row in 0..d.lines() {
+            for (col, ch) in d.line(row).chars().enumerate() {
+                if !"{}[]".contains(ch) {
+                    continue;
+                }
+                let p = Pos::new(row, col);
+                if lines.bracket_hint(p).is_some() {
+                    hinted += 1;
+                }
+                assert_eq!(
+                    match_bracket(&lines, p),
+                    match_bracket(&plain, p),
+                    "{row}:{col} {:?}",
+                    d.line(row)
+                );
+            }
+        }
+        assert!(hinted >= 8, "the hint answered {hinted}");
+    }
+    /// The plan's viewer number, in release:
+    /// `CARGO_TARGET_DIR=target/probe cargo test --release -p kludge-buffer
+    /// probe_viewer_motions -- --ignored --nocapture`. Gate: one motion in
+    /// a 100k-line `DocView` under 1 ms.
+    #[test]
+    #[ignore]
+    fn probe_viewer_motions() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::time::Instant;
+        let body = format!(
+            "[{}]",
+            (0..25_000)
+                .map(|i| format!("{{\"id\":\"id-{i}\",\"n\":{i}}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let d = doc(&body);
+        assert!(d.lines() >= 100_000, "{} lines", d.lines());
+        let mut v = DocView::for_doc(&d, false);
+        v.height = 50;
+        let k = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let mut worst = Vec::new();
+        for (name, keys) in [
+            ("j", "j"),
+            ("w", "w"),
+            ("e", "e"),
+            ("b", "b"),
+            ("$", "$"),
+            ("}", "}"),
+            ("{", "{"),
+            ("G", "G"),
+            ("gg", "gg"),
+            ("50000G", "50000G"),
+            ("%", "%"),
+            ("Vjy", "Vjy"),
+            ("yy", "yy"),
+        ] {
+            let n = 200u32;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                for c in keys.chars() {
+                    let _ = v.handle_key(&d, &k(c));
+                }
+                v.scroll_to_cursor_in(&d, 50, 120);
+            }
+            let per = t0.elapsed() / n;
+            println!("motion {name:<8} {per:?}");
+            worst.push((name, per));
+        }
+        // `%` on the outermost bracket: the far end of the whole doc.
+        v.cursor = 0;
+        v.keys.col = 0;
+        let t0 = Instant::now();
+        let _ = v.handle_key(&d, &k('%'));
+        let pct_outer = t0.elapsed();
+        println!("motion %(outer) {pct_outer:?} -> line {}", v.cursor + 1);
+        assert!(pct_outer.as_micros() < 1000, "%: {pct_outer:?}");
+        let t0 = Instant::now();
+        let lines = v.body_lines(&d, 50, 120, true, true);
+        println!("frame (50 rows)  {:?} ({} rows)", t0.elapsed(), lines.len());
+        for (name, per) in worst {
+            assert!(per.as_micros() < 1000, "{name}: {per:?}");
+        }
     }
 
     #[test]

@@ -102,6 +102,15 @@ fn press(t: &mut CloudTab, code: KeyCode) {
     t.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
+/// `1`..`3`: a view. The detail takes digits as counts (a vim viewer), so
+/// leave it first, as a user does.
+fn switch(t: &mut CloudTab, c: char) {
+    if t.focus() == Focus::Detail {
+        press(t, KeyCode::Char('['));
+    }
+    press(t, KeyCode::Char(c));
+}
+
 fn typ(t: &mut CloudTab, s: &str) {
     for c in s.chars() {
         press(
@@ -174,7 +183,7 @@ fn three_views_render_with_mocks() {
     );
 
     // S3: buckets -> logs -> 2024/ -> back up -> an object.
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
@@ -213,7 +222,7 @@ fn three_views_render_with_mocks() {
     );
 
     // DynamoDB: tables -> users -> an item.
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     assert_eq!(t.active_view(), ViewId::Dynamo);
     settle(&mut t);
     let s = screen(&mut t);
@@ -284,7 +293,7 @@ fn not_configured_says_which_case() {
     );
     let (mut t, _) = tab(&mocks, env);
     settle(&mut t);
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
@@ -302,7 +311,7 @@ fn not_configured_says_which_case() {
     );
     let (mut t, _) = tab(&mocks, env);
     settle(&mut t);
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
@@ -331,7 +340,7 @@ fn not_configured_names_the_keys() {
         "{s}"
     );
     assert!(s.contains("creds:not configured"), "{s}");
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     let s = screen(&mut t);
     for k in [
@@ -353,7 +362,7 @@ fn not_configured_names_the_keys() {
         s.contains("not configured: set CLOUD_LOGIN_URL (your Ping SSO URL)"),
         "{s}"
     );
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
@@ -400,7 +409,7 @@ fn login_command_inputs_are_named() {
         vec![],
     );
     let (mut t, _) = tab(&mocks, env);
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     assert!(
         t.status_text().contains("creds:login command"),
         "{}",
@@ -495,7 +504,7 @@ fn entering_the_tab_logs_in_and_a_second_session_reuses_it() {
             .with_store(CredStore::new(kv.clone()))
             .with_generation(|| 0),
     );
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     assert_eq!(runs(&n), 0, "nothing runs before the tab is polled");
     t.poll();
     assert!(t.logging_in());
@@ -629,7 +638,7 @@ fn a_failed_login_is_shown_and_retried_on_r() {
         login_env("work", &script, "55"),
         CredCache::new().with_store(CredStore::new(crate::mock::MemStore::handle())),
     );
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     let st = wait_status(&mut t, "login failed");
     assert!(
         st.contains("creds:login failed  | credentials: CLOUD_LOGIN_CMD exited with code 2: denied by the fake"),
@@ -669,7 +678,7 @@ fn writes_are_refused_when_read_only() {
     assert!(t.status_text().contains(READ_ONLY), "{}", t.status_text());
     press(&mut t, KeyCode::Char('P'));
     assert!(!t.captures_input());
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
@@ -743,7 +752,7 @@ fn writes_confirm_when_allowed() {
     assert!(screen(&mut t).contains("up.txt"));
 
     // DynamoDB: delete an item, then put one through the JSON form.
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
@@ -824,7 +833,7 @@ fn filter_more_and_copy() {
     settle(&mut t);
     assert!(screen(&mut t).contains("keys  match *  6"));
 
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
@@ -861,7 +870,7 @@ fn digits_are_claimed_only_outside_popups() {
     press(&mut t, KeyCode::Esc);
     // `?` is the Valkey view's (value search); elsewhere it is help.
     assert!(t.claims_help_key());
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     assert!(!t.claims_help_key());
 }
 
@@ -974,7 +983,7 @@ fn measure_ten_thousand_key_frames() {
 fn a_result_from_before_a_profile_switch_is_dropped() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     // Start the bucket listing, then switch before draining it.
     t.poll();
     assert!(t.in_flight() > 0);
@@ -1039,7 +1048,7 @@ fn three_pane_navigation_per_view() {
     settle(&mut t);
 
     // S3: logs -> deep/ (60 prefixes) -> p40/ and back.
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
@@ -1097,14 +1106,14 @@ fn three_pane_navigation_per_view() {
     assert_eq!(t.focus(), Focus::Detail);
 
     // DynamoDB: users -> the second item -> back; `[` to the tables.
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
     typ(&mut t, "j\n");
     let s = screen(&mut t);
     assert!(
-        s.contains("item {\"pk\":\"user#2\",\"sk\":\"profile\"}"),
+        s.contains("item {\"pk\":\"user#2\",\"sk\":") && s.contains("json read-only"),
         "{s}"
     );
     press(&mut t, KeyCode::Backspace);
@@ -1117,13 +1126,16 @@ fn three_pane_navigation_per_view() {
         (t.focus(), t.pane_state(Focus::Left).unwrap().0),
         (Focus::Left, 1)
     );
-    // The views keep their own panes: S3 is where it was.
-    press(&mut t, KeyCode::Char('2'));
+    // The views keep their own panes: S3 is where it was (its middle -
+    // `[` left the detail before the switch: digits are counts there).
+    switch(&mut t, '2');
+    assert_eq!(t.focus(), Focus::Middle);
+    press(&mut t, KeyCode::Char(']'));
     assert_eq!(t.focus(), Focus::Detail);
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
 
     // Valkey: a namespace on the left narrows the middle.
-    press(&mut t, KeyCode::Char('1'));
+    switch(&mut t, '1');
     assert_eq!(t.focus(), Focus::Middle);
     press(&mut t, KeyCode::Char('['));
     // the `profile` connection, `*`, profile:*, queue:*, user:*
@@ -1156,7 +1168,7 @@ fn slash_filters_every_level_and_value_search() {
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
     // S3 buckets, live (no Enter yet).
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     typ(&mut t, "/lo");
     let s = screen(&mut t);
@@ -1188,7 +1200,7 @@ fn slash_filters_every_level_and_value_search() {
     assert!(screen(&mut t).contains("assets"));
 
     // DynamoDB: tables by name; items by any attribute's text.
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     typ(&mut t, "/us\n");
     let s = screen(&mut t);
@@ -1211,7 +1223,7 @@ fn slash_filters_every_level_and_value_search() {
     );
 
     // Valkey `?`: values. `admin` is only in profile:1's hash.
-    press(&mut t, KeyCode::Char('1'));
+    switch(&mut t, '1');
     press(&mut t, KeyCode::Char('?'));
     assert!(t.captures_input());
     assert!(screen(&mut t).contains("Enter search values"));
@@ -1328,7 +1340,7 @@ fn detail_folds_searches_and_shows_raw() {
     assert!(screen(&mut t).contains("buckets  2"));
 
     // DynamoDB: plain, raw with `r`, a `.` path.
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
@@ -1363,8 +1375,7 @@ fn detail_folds_searches_and_shows_raw() {
     press(&mut t, KeyCode::Esc);
     assert!(screen(&mut t).contains("\"age\": 36"));
     // `.` on a non-JSON value says so.
-    press(&mut t, KeyCode::Char('2'));
-    press(&mut t, KeyCode::Char('['));
+    switch(&mut t, '2');
     typ(&mut t, "jjj\n");
     settle(&mut t);
     assert!(screen(&mut t).contains("hello"));
@@ -1442,7 +1453,7 @@ fn exports_and_overwrite_confirm() {
     );
 
     // DynamoDB items: every item as JSON lines, then CSV, then the one.
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
@@ -1484,7 +1495,7 @@ fn exports_and_overwrite_confirm() {
     assert_eq!(read("one.jsonl").lines().count(), 1);
 
     // Valkey: the listed keys as JSON, and one key's value.
-    press(&mut t, KeyCode::Char('1'));
+    switch(&mut t, '1');
     settle(&mut t);
     press(&mut t, KeyCode::Char('s'));
     assert!(screen(&mut t).contains("export 6 listed keys"));
@@ -1535,7 +1546,7 @@ fn pagination_loads_pages_on_g() {
     );
 
     // DynamoDB: LastEvaluatedKey pages (the mock answers 100 a call).
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
@@ -1567,7 +1578,7 @@ fn pagination_loads_pages_on_g() {
         ..Mocks::sample()
     };
     let (mut t, _) = tab(&mocks, configured_env("dev"));
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     typ(&mut t, "j\n");
     settle(&mut t);
@@ -1628,7 +1639,7 @@ fn every_pane_state_is_ascii() {
     press(&mut t, KeyCode::Char('s'));
     snap(&mut t, "valkey-export-form");
     press(&mut t, KeyCode::Esc);
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     settle(&mut t);
     snap(&mut t, "s3-left");
     press(&mut t, KeyCode::Enter);
@@ -1669,7 +1680,7 @@ fn every_pane_state_is_ascii() {
     assert!(s.contains("exists: overwrite it?"), "{s}");
     press(&mut t, KeyCode::Char('n'));
     let _ = std::fs::remove_dir_all(&dir);
-    press(&mut t, KeyCode::Char('3'));
+    switch(&mut t, '3');
     settle(&mut t);
     snap(&mut t, "dynamo-left");
     typ(&mut t, "j\n");
@@ -1765,7 +1776,7 @@ fn measure_two_mb_object_detail() {
     let (mut first, mut whole) = (Vec::new(), Vec::new());
     for _ in 0..15 {
         let (mut t, _) = tab(&mocks, configured_env("dev"));
-        press(&mut t, KeyCode::Char('2'));
+        switch(&mut t, '2');
         settle(&mut t);
         // assets, logs, big
         typ(&mut t, "jj");
@@ -2273,13 +2284,226 @@ fn not_configured_e_opens_settings_and_n_adds_a_connection() {
         t.take_pending_action(),
         Some(TabAction::OpenTabAt { ref name, ref target }) if name == "settings" && target == "profile:qa"
     ));
-    press(&mut t, KeyCode::Char('2'));
+    switch(&mut t, '2');
     let s = screen(&mut t);
     assert!(
         s.contains("S3: not configured") && s.contains("e  edit profile `qa`"),
         "{s}"
     );
-    press(&mut t, KeyCode::Char('1'));
+    switch(&mut t, '1');
     press(&mut t, KeyCode::Char('n'));
     assert!(screen(&mut t).contains("add a Valkey connection"));
+}
+
+/// Plan test 6: a `?` value-search hit opens in the detail, which is a
+/// vim viewer - counts, `w` `$`, `V j y` copy exactly the shown lines,
+/// `Y` the whole value, `/` finds inside it; digits and `?` are the
+/// detail's own while it has the keys.
+#[test]
+fn value_search_hits_open_in_a_vim_viewer() {
+    let mocks = Mocks::sample();
+    let (mut t, clip) = tab(&mocks, configured_env("dev"));
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('?'));
+    typ(&mut t, "admin\n");
+    settle(&mut t);
+    assert!(screen(&mut t).contains("?admin: 1 hit"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert_eq!(t.focus(), Focus::Detail);
+    assert!(t.claims_digit_key('7') && t.claims_help_key());
+    let s = screen(&mut t);
+    assert!(
+        s.contains("\"role\": \"admin\"") && s.contains("read-only"),
+        "{s}"
+    );
+    // `2j` from the top, then back up; `w` onto the key, `$` the end.
+    typ(&mut t, "2jkw$");
+    typ(&mut t, "Vjy");
+    assert_eq!(
+        *clip.lock().unwrap(),
+        "  \"name\": \"Ada\",\n  \"role\": \"admin\""
+    );
+    typ(&mut t, "Y");
+    assert_eq!(
+        *clip.lock().unwrap(),
+        "{\n  \"name\": \"Ada\",\n  \"role\": \"admin\"\n}"
+    );
+    // `i` does nothing to the value; `/` finds inside it, `v e y` a word.
+    typ(&mut t, "i");
+    typ(&mut t, "gg/role\n");
+    typ(&mut t, "vey");
+    assert_eq!(*clip.lock().unwrap(), "role");
+    typ(&mut t, "0wye");
+    assert_eq!(*clip.lock().unwrap(), "\"role", "y + e: to the word's end");
+    // `Esc` drops the search, then leaves the detail.
+    press(&mut t, KeyCode::Esc);
+    press(&mut t, KeyCode::Esc);
+    assert_eq!(t.focus(), Focus::Middle);
+}
+
+/// The tab over `b` (any mix of mocks / `Down`) and `env`.
+fn tab_over(b: Backends, env: CloudEnv) -> CloudTab {
+    let ctx = SessionCtx::new(std::env::temp_dir(), "sh".into());
+    let clip = Arc::new(Mutex::new(String::new()));
+    let mut t = CloudTab::with_parts(None, rt(), &ctx, b.clone(), Box::new(MemClip(clip)));
+    t.install_for_tests(b, env);
+    t
+}
+
+/// `S3_BUCKETS` / `DYNAMODB_TABLES`: the left panes list those, say
+/// `(configured)`, and `ListBuckets` / `ListTables` never run; opening
+/// works through the normal calls.
+#[test]
+fn configured_buckets_and_tables_list_without_listing() {
+    let mocks = Mocks::sample();
+    let env = configured_env("dev").with_overrides(
+        &[],
+        vec![
+            ("S3_BUCKETS".into(), "s3://logs/\nassets".into()),
+            ("DYNAMODB_TABLES".into(), "users, orders".into()),
+        ],
+    );
+    let (mut t, _) = tab(&mocks, env);
+    switch(&mut t, '2');
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("buckets 2 (configured)"), "{s}");
+    assert!(s.contains("logs") && s.contains("assets"), "{s}");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("config.json"), "the bucket opens: {s}");
+    switch(&mut t, '3');
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("tables 2 (configured)"), "{s}");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert!(screen(&mut t).contains("users  3"));
+    assert!(!calls(&mocks.s3.calls).contains(&"ListBuckets".to_string()));
+    assert!(!calls(&mocks.ddb.calls).contains(&"ListTables".to_string()));
+
+    // Without them: the account-wide lists, no `(configured)`.
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    switch(&mut t, '2');
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("buckets  2") && !s.contains("(configured)"),
+        "{s}"
+    );
+    assert_eq!(calls(&mocks.s3.calls), vec!["ListBuckets".to_string()]);
+}
+
+/// A configured bucket / table that the role then may not read: the
+/// error names the AWS code, the request id and the permission.
+#[test]
+fn a_refused_configured_resource_names_the_permission() {
+    let mocks = Mocks::sample();
+    let down = Arc::new(crate::mock::Down::new(
+        "s3 403 GET /logs/: AccessDenied: Access Denied (request id REQ42)",
+    ));
+    let ddb_down = Arc::new(crate::mock::Down::new(
+        "dynamodb 400 Scan: AccessDeniedException: not authorized (request id RID9)",
+    ));
+    let b = Backends {
+        kv: mocks.kv.clone(),
+        s3: down.clone(),
+        ddb: ddb_down.clone(),
+    };
+    let env = configured_env("dev").with_overrides(
+        &[],
+        vec![
+            ("S3_BUCKETS".into(), "logs".into()),
+            ("DYNAMODB_TABLES".into(), "users".into()),
+        ],
+    );
+    let mut t = tab_over(b, env);
+    switch(&mut t, '2');
+    settle(&mut t);
+    assert!(screen(&mut t).contains("buckets 1 (configured)"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let e = t.error.clone().unwrap_or_default();
+    assert_eq!(
+        e,
+        "s3 403 GET /logs/: AccessDenied: Access Denied (request id REQ42) - hint: the role needs s3:ListBucket on logs"
+    );
+    assert!(!calls(&down.calls).contains(&"ListBuckets".to_string()));
+    switch(&mut t, '3');
+    settle(&mut t);
+    assert!(screen(&mut t).contains("tables 1 (configured)"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let e = t.error.clone().unwrap_or_default();
+    assert!(
+        e.starts_with("dynamodb 400 Scan: AccessDeniedException: not authorized (request id RID9)")
+            && e.ends_with(" - hint: the role needs dynamodb:Scan on users"),
+        "{e}"
+    );
+    // A refused DescribeTable did not stop the scan from being tried.
+    assert_eq!(
+        calls(&ddb_down.calls),
+        vec!["DescribeTable".to_string(), "Scan".to_string()]
+    );
+    let s = screen(&mut t);
+    assert!(!s.contains("mock-secret"), "{s}");
+}
+
+/// The connection form's `cache name`: disabled with a note unless the
+/// section is aws with IAM auth on; then typed, saved and applied as
+/// `VALKEY_CACHE`.
+#[test]
+fn the_connection_form_takes_a_cache_name_for_aws_iam() {
+    use crate::connections::ConnStore;
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(
+        &mocks,
+        CloudEnv::new(
+            "dev",
+            vec![("AWS_REGION".into(), "us-east-1".into())],
+            vec![],
+        ),
+    );
+    let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
+    t.set_conn_store(store.clone());
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('n'));
+    let s = screen(&mut t);
+    assert!(s.contains("cache name [manual: n/a"), "{s}");
+    typ(&mut t, "prod");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, " ");
+    let s = screen(&mut t);
+    assert!(s.contains("cache name [IAM auth only"), "aws, IAM off: {s}");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "master.prod-cache-x.use1.cache.amazonaws.com");
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "app");
+    // password, timeout, (TLS skipped) IAM: on.
+    for _ in 0..3 {
+        press(&mut t, KeyCode::Tab);
+    }
+    typ(&mut t, " ");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("IAM auth   [x]") && !s.contains("IAM auth only"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "prod-cache");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let c = store.get("prod").unwrap().expect("saved");
+    assert!(c.iam);
+    assert_eq!(c.cache.as_deref(), Some("prod-cache"));
+    let e = c.apply(&configured_env("dev")).unwrap();
+    assert_eq!(e.get("VALKEY_CACHE"), Some("prod-cache"));
+    // The edit form (`e`) shows it again.
+    t.conn_form(Some(&c), None);
+    let s = screen(&mut t);
+    assert!(s.contains("cache name [prod-cache"), "{s}");
 }

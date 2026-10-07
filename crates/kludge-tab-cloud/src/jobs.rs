@@ -19,6 +19,7 @@ use crate::detail::Ranged;
 use crate::dynamo::{self, ItemsPage, TableDesc, TablesPage};
 use crate::export::{self, ExportSpec};
 use crate::s3::{self, Bucket, ListPage, ObjectMeta};
+use crate::scoped;
 use crate::valkey::{self, KeyDetail, ScanPage};
 
 /// Which of the three views.
@@ -209,7 +210,12 @@ pub enum Outcome {
         done: bool,
         cancelled: bool,
     },
-    S3Buckets(Vec<Bucket>),
+    /// The bucket list; `configured` when it came from the profile
+    /// (`S3_BUCKETS`, or the prefixes after an `AccessDenied`).
+    S3Buckets {
+        buckets: Vec<Bucket>,
+        configured: bool,
+    },
     S3List {
         bucket: String,
         prefix: String,
@@ -223,7 +229,10 @@ pub enum Outcome {
         doc: Arc<JsonDoc>,
         ranged: Option<Ranged>,
     },
-    DdbTables(TablesPage),
+    /// The table list; `configured` when it came from the profile
+    /// (`DYNAMODB_TABLES`, or `AWS_DYNAMODB_TABLES` after an
+    /// `AccessDenied`).
+    DdbTables { page: TablesPage, configured: bool },
     DdbTable {
         desc: TableDesc,
         page: ItemsPage,
@@ -418,7 +427,13 @@ pub async fn execute(
                 cancelled: cancel.load(Ordering::Relaxed),
             }
         }
-        Job::S3Buckets => Outcome::S3Buckets(b.s3.list_buckets(a).await?),
+        Job::S3Buckets => {
+            let (buckets, configured) = scoped::list_buckets(b, a).await?;
+            Outcome::S3Buckets {
+                buckets,
+                configured,
+            }
+        }
         Job::S3List {
             bucket,
             prefix,
@@ -427,7 +442,8 @@ pub async fn execute(
             let append = token.is_some();
             let page =
                 b.s3.list(a, &bucket, &prefix, Some("/"), token.as_deref())
-                    .await?;
+                    .await
+                    .map_err(|e| scoped::hint(e, "s3:ListBucket", &bucket))?;
             Outcome::S3List {
                 bucket,
                 prefix,
@@ -436,10 +452,16 @@ pub async fn execute(
             }
         }
         Job::S3Open { bucket, key } => {
-            let meta = b.s3.head(a, &bucket, &key).await?;
+            let object = || format!("s3://{bucket}/{key}");
+            let meta =
+                b.s3.head(a, &bucket, &key)
+                    .await
+                    .map_err(|e| scoped::hint(e, "s3:GetObject", &object()))?;
             let want = meta.size.min(PREVIEW_BYTES);
             let body = if want > 0 {
-                b.s3.get_range(a, &bucket, &key, 0, want).await?
+                b.s3.get_range(a, &bucket, &key, 0, want)
+                    .await
+                    .map_err(|e| scoped::hint(e, "s3:GetObject", &object()))?
             } else {
                 Vec::new()
             };
@@ -522,22 +544,30 @@ pub async fn execute(
             Outcome::Written(format!("deleted s3://{bucket}/{key}"))
         }
         Job::DdbTables => {
-            let mut all = TablesPage::default();
-            let mut start: Option<String> = None;
-            for _ in 0..20 {
-                let p = b.ddb.list_tables(a, start.as_deref()).await?;
-                all.names.extend(p.names);
-                start = p.next;
-                if start.is_none() {
-                    break;
-                }
-            }
-            all.next = start;
-            Outcome::DdbTables(all)
+            let (page, configured) = scoped::list_tables(b, a).await?;
+            Outcome::DdbTables { page, configured }
         }
         Job::DdbOpen { table } => {
-            let desc = b.ddb.describe(a, &table).await?;
-            let page = batch(b, a, &table, None).await?;
+            // A scoped role may Scan a table it may not describe: a
+            // refused DescribeTable leaves the key schema unknown and the
+            // scan goes on; any other failure stops here.
+            let desc = match b.ddb.describe(a, &table).await {
+                Ok(d) => d,
+                Err(e) if scoped::is_access_denied(&e) => TableDesc {
+                    name: table.clone(),
+                    status: "?".into(),
+                    item_count: None,
+                    keys: Vec::new(),
+                    raw: serde_json::json!({
+                        "TableName": table,
+                        "DescribeTable": scoped::hint(e, "dynamodb:DescribeTable", &table),
+                    }),
+                },
+                Err(e) => return Err(e),
+            };
+            let page = batch(b, a, &table, None)
+                .await
+                .map_err(|e| scoped::hint(e, "dynamodb:Scan", &table))?;
             let (rows, hay) = rows_of(&page.items, &desc.keys);
             Outcome::DdbTable {
                 desc,

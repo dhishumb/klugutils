@@ -12,6 +12,8 @@ use std::{
 };
 
 use crossterm::event::{Event, KeyCode};
+use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
+use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome, StatusKind, editor_command};
 use kludge_lsp::LspManager;
 use kludge_buffer::shared::SharedDocs;
@@ -44,6 +46,11 @@ pub struct ExplorerTab {
     /// The preview was dropped by `shed_caches`; the next render loads
     /// it again (once — the same read a cursor move does).
     preview_shed: bool,
+    /// `]`: the preview (a read-only vim viewer) has the keys.
+    preview_focus: bool,
+    /// Where the preview's yanks go (the editor's registers: unnamed =
+    /// the system clipboard).
+    regs: Registers,
     picker: Picker,
     /// Whether the `chafa` binary is on `$PATH`. Detected once at
     /// construction. When true and the picker resolved to halfblocks
@@ -94,7 +101,9 @@ struct Entry {
 }
 
 enum Preview {
-    Text(Vec<Line<'static>>),
+    /// A text file: a read-only vim viewer, and each line's syntax
+    /// colours as byte ranges.
+    Text(Box<TextPreview>),
     Dir(Vec<Entry>),
     Binary(u64),
     Image(Box<StatefulProtocol>),
@@ -111,7 +120,83 @@ enum Preview {
     Error(String),
 }
 
+/// A text preview: the viewer (`kludge_buffer::json_view::ViewerPane`)
+/// and the syntect colours of each line (byte ranges, made once per file).
+struct TextPreview {
+    pane: ViewerPane,
+    segs: Vec<Vec<(usize, usize, Style)>>,
+}
+
+impl TextPreview {
+    fn new(text: &str, path: &Path) -> Self {
+        use kludge_buffer::syntax;
+        let grammar = syntax::syntax_for(path, text.lines().next().unwrap_or(""));
+        let segs = syntax::highlight_text(text, grammar)
+            .into_iter()
+            .map(|runs| {
+                let mut at = 0;
+                runs.into_iter()
+                    .map(|(t, st)| {
+                        let r = (at, at + t.len(), st);
+                        at += t.len();
+                        r
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            pane: ViewerPane::new(JsonDoc::plain(text.to_string(), "txt")),
+            segs,
+        }
+    }
+}
+
 impl ExplorerTab {
+    /// Yanks from the preview go to `regs` (tests: an in-memory store).
+    #[doc(hidden)]
+    pub fn set_registers(&mut self, regs: Registers) {
+        self.regs = regs;
+    }
+
+    /// The preview pane has the keys (`]` from the listing): a read-only
+    /// vim viewer over the file.
+    fn preview_focused(&self) -> bool {
+        self.preview_focus && self.edit.is_none() && matches!(self.preview, Preview::Text(_))
+    }
+
+    /// One key for the focused preview: the viewer vocabulary; `[`, `h`
+    /// at column 0 and `Esc` (nothing to drop) go back to the listing.
+    fn preview_key(&mut self, key: &crossterm::event::KeyEvent) {
+        let Preview::Text(tp) = &mut self.preview else {
+            self.preview_focus = false;
+            return;
+        };
+        let pane = &mut tp.pane;
+        if !pane.busy() {
+            match key.code {
+                KeyCode::Char('[') => {
+                    self.preview_focus = false;
+                    return;
+                }
+                KeyCode::Char('h') | KeyCode::Left if pane.at_left_edge() => {
+                    self.preview_focus = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match pane.key(key, &self.regs) {
+            PaneKey::Pass if key.code == KeyCode::Esc => {
+                if pane.view.search.take().is_none() {
+                    self.preview_focus = false;
+                }
+            }
+            PaneKey::Pass | PaneKey::Done => {}
+            PaneKey::Note(n) => self.status = Some((n, StatusKind::Info)),
+            PaneKey::Error(e) => self.status = Some((e, StatusKind::Error)),
+        }
+    }
+
     pub fn new(picker: Picker, lsp: Arc<LspManager>, ctx: SessionCtx, docs: SharedDocs) -> Self {
         // Seed from the session's launch directory, not the process
         // cwd — under the daemon they're different things.
@@ -126,6 +211,8 @@ impl ExplorerTab {
             show_hidden: false,
             preview: Preview::Empty,
             preview_shed: false,
+            preview_focus: false,
+            regs: Registers::new(),
             picker,
             chafa_available: detect_chafa(),
             edit: None,
@@ -209,7 +296,7 @@ impl ExplorerTab {
                             .take(PREVIEW_LINE_LIMIT)
                             .collect::<Vec<_>>()
                             .join("\n");
-                        self.preview = Preview::Text(highlight(&truncated, &path));
+                        self.preview = Preview::Text(Box::new(TextPreview::new(&truncated, &path)));
                     }
                     Err(e) => self.preview = Preview::Error(e.to_string()),
                 }
@@ -841,7 +928,7 @@ impl Tab for ExplorerTab {
             edit.refresh_lsp();
             edit.render_with_focus(frame, cols[2], true);
         } else {
-            render_preview(frame, cols[2], &mut self.preview);
+            render_preview(frame, cols[2], &mut self.preview, self.preview_focus);
         }
 
         if let Some(footer_area) = footer {
@@ -850,7 +937,19 @@ impl Tab for ExplorerTab {
     }
 
     fn captures_input(&self) -> bool {
-        self.edit.is_some() || self.prompt.is_some()
+        self.edit.is_some()
+            || self.prompt.is_some()
+            || matches!(&self.preview, Preview::Text(tp) if self.preview_focus && tp.pane.typing())
+    }
+
+    fn claims_digit_key(&self, _c: char) -> bool {
+        // The focused preview is a vim viewer: digits are counts.
+        self.preview_focused()
+    }
+
+    fn claims_help_key(&self) -> bool {
+        // ... and `?` searches back.
+        self.preview_focused()
     }
 
     /// Keep the inline edit on the shared document: adopt another
@@ -974,7 +1073,14 @@ impl Tab for ExplorerTab {
                     ("j / Down", "Cursor down"),
                     ("k / Up", "Cursor up"),
                     ("h / Left", "Up to parent directory"),
-                    ("l / Right / Enter", "Enter directory, or open file in the kludge Editor tab"),
+                    (
+                        "]",
+                        "Focus the preview: a read-only vim viewer (motions, v / V, y / yy / Y, / ? n N; [ back)",
+                    ),
+                    (
+                        "l / Right / Enter",
+                        "Enter directory, or open file in the kludge Editor tab",
+                    ),
                     ("g / Home", "Top of listing"),
                     ("G / End", "Bottom of listing"),
                     (".", "Toggle hidden files"),
@@ -1088,7 +1194,16 @@ impl Tab for ExplorerTab {
 
         self.status = None;
 
+        if self.preview_focused() {
+            self.preview_key(key);
+            return;
+        }
+        self.preview_focus = false;
+
         match key.code {
+            KeyCode::Char(']') if matches!(self.preview, Preview::Text(_)) => {
+                self.preview_focus = true;
+            }
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
             KeyCode::Char('h') | KeyCode::Left => self.ascend(),
@@ -1452,22 +1567,40 @@ fn format_entry_marked(e: &Entry, marked: bool) -> Line<'static> {
     Line::from(vec![prefix, body])
 }
 
-fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview) {
+fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview, focused: bool) {
+    let title = match preview {
+        Preview::Text(tp) => format!(
+            " preview  L{}/{} {} ",
+            tp.pane.view.cursor + 1,
+            tp.pane.doc.lines(),
+            tp.pane.view.mode_label()
+        ),
+        _ => " preview ".to_string(),
+    };
+    let border = if focused && matches!(preview, Preview::Text(_)) {
+        Color::LightCyan
+    } else {
+        Color::DarkGray
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(
-            " preview ",
-            Style::default().fg(Color::LightCyan),
-        ))
-        .border_style(Style::default().fg(Color::DarkGray));
+        .title(Span::styled(title, Style::default().fg(Color::LightCyan)))
+        .border_style(Style::default().fg(border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     match preview {
-        Preview::Text(lines) => {
-            frame.render_widget(
-                Paragraph::new(lines.clone()).wrap(Wrap { trim: false }),
+        Preview::Text(tp) => {
+            let segs = &tp.segs;
+            tp.pane.render(
+                frame,
                 inner,
+                focused,
+                false,
+                Some(&|row, text| match segs.get(row) {
+                    Some(s) if s.last().is_some_and(|l| l.1 == text.len()) => s.clone(),
+                    _ => vec![(0, text.len(), Style::default())],
+                }),
             );
         }
         Preview::Dir(entries) => {
@@ -1548,22 +1681,6 @@ fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview) {
             );
         }
     }
-}
-
-fn highlight(text: &str, path: &Path) -> Vec<Line<'static>> {
-    use kludge_buffer::syntax;
-    let first_line = text.lines().next().unwrap_or("");
-    let grammar = syntax::syntax_for(path, first_line);
-    syntax::highlight_text(text, grammar)
-        .into_iter()
-        .map(|runs| {
-            Line::from(
-                runs.into_iter()
-                    .map(|(t, s)| Span::styled(t, s))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
 }
 
 /// Is the `chafa` binary on `$PATH`? Checked once at startup via
@@ -1878,6 +1995,71 @@ mod shed_tests {
     use kludge_buffer::new_shared_docs;
     use ratatui::{Terminal, backend::TestBackend};
 
+    /// Plan test 7: `]` focuses the preview, a read-only vim viewer -
+    /// `V j y` copies two lines into the registers, `i` and the other edit
+    /// keys do nothing, `/` searches the file, digits are counts and `?`
+    /// is the preview's; `[` goes back to the listing.
+    #[test]
+    fn the_preview_is_a_vim_viewer() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let dir =
+            std::env::temp_dir().join(format!("kludge-explorer-viewer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("a.rs"),
+            "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lsp = Arc::new(LspManager::new(rt.handle().clone()));
+        let ctx = SessionCtx::new(dir.clone(), "sh".into());
+        let mut tab = ExplorerTab::new(Picker::halfblocks(), lsp, ctx, new_shared_docs());
+        let regs = Registers::in_memory();
+        tab.set_registers(regs.clone());
+        let keys = |tab: &mut ExplorerTab, s: &str| {
+            for c in s.chars() {
+                let code = match c {
+                    '\n' => KeyCode::Enter,
+                    '\x1b' => KeyCode::Esc,
+                    c => KeyCode::Char(c),
+                };
+                tab.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            }
+        };
+        assert!(!tab.claims_digit_key('3'));
+        keys(&mut tab, "]");
+        assert!(tab.preview_focused());
+        assert!(tab.claims_digit_key('3') && tab.claims_help_key());
+        keys(&mut tab, "Vjy");
+        assert_eq!(regs.get(None), "fn main() {\n    let x = 1;");
+        let before = fs::read_to_string(dir.join("a.rs")).unwrap();
+        keys(&mut tab, "idxpu");
+        assert!(tab.edit.is_none() && tab.prompt.is_none(), "nothing opened");
+        assert_eq!(fs::read_to_string(dir.join("a.rs")).unwrap(), before);
+        keys(&mut tab, "/print\n");
+        let Preview::Text(tp) = &tab.preview else {
+            panic!("a text preview")
+        };
+        assert_eq!((tp.pane.view.cursor, tp.pane.view.keys.col), (2, 4));
+        keys(&mut tab, "vey");
+        assert_eq!(regs.get(None), "println");
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| tab.render(f, f.area())).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("L3/4 read-only"), "{screen}");
+        keys(&mut tab, "[");
+        assert!(!tab.preview_focused());
+        let _ = fs::remove_dir_all(&dir);
+    }
     /// A detached session's shed drops the preview; the next render
     /// loads it again and draws the same frame.
     #[test]
@@ -1916,6 +2098,8 @@ impl ExplorerTab {
             ("Here: delete?", FILES_CONFIRM_HERE)
         } else if self.prompt.is_some() {
             ("Here: name prompt", FILES_PROMPT_HERE)
+        } else if self.preview_focused() {
+            ("Here: preview", FILES_PREVIEW_HERE)
         } else {
             ("Here: browse", FILES_BROWSE_HERE)
         }
@@ -1931,6 +2115,11 @@ const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "Enter the directory, or open the file in the Editor tab",
     ),
     ("h", "parent", "Up to the parent directory"),
+    (
+        "]",
+        "preview",
+        "Focus the preview: a read-only vim viewer over the file",
+    ),
     (
         "Space",
         "mark",
@@ -1963,6 +2152,31 @@ const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     (".", "hidden", "Show / hide hidden files"),
     ("u", "clear marks", "Clear every mark"),
+];
+
+/// The focused preview (`]`): a read-only vim viewer over the file.
+const FILES_PREVIEW_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "h j k l w b e 0 $",
+        "move",
+        "vim motions over the file (read-only; W B E ^ too, counts: 3j)",
+    ),
+    (
+        "gg G { } % PgUp PgDn zz",
+        "jump",
+        "Top / bottom, paragraphs, the matching bracket, a page, centre",
+    ),
+    (
+        "v V y yy Y",
+        "copy",
+        "Select chars / lines and copy; the line; the whole file (\"a: a register)",
+    ),
+    (
+        "/ ? n N",
+        "search",
+        "Search the file forward / back; next / previous",
+    ),
+    ("[ / Esc / h at col 0", "back", "Back to the listing"),
 ];
 
 const FILES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[

@@ -91,6 +91,14 @@ pub trait ObjectStore: Send + Sync {
         bucket: &'a str,
         key: &'a str,
     ) -> BoxFut<'a, CloudResult<()>>;
+    /// `ListObjectsV2` of `bucket` for at most one key (`kludge cloud
+    /// check` on a configured bucket): how many entries came back.
+    fn probe<'a>(&'a self, a: &'a Access, bucket: &'a str) -> BoxFut<'a, CloudResult<usize>> {
+        Box::pin(async move {
+            let p = self.list(a, bucket, "", None, None).await?;
+            Ok(p.objects.len().min(1))
+        })
+    }
 }
 
 fn child_text<'a>(n: roxmltree::Node<'a, 'a>, name: &str) -> Option<&'a str> {
@@ -165,6 +173,28 @@ pub fn parse_error(xml: &str) -> Option<String> {
     })
 }
 
+/// The status line of a failed call: `s3 <status> <what>: <Code>:
+/// <Message> (request id <id>)` - the request id from the
+/// `x-amz-request-id` header, else the error body's `<RequestId>`. No
+/// secret is in any of it.
+pub fn error_line(status: u16, what: &str, body: &str, header_id: Option<&str>) -> String {
+    let why = parse_error(body).unwrap_or_else(|| body.lines().next().unwrap_or("").to_string());
+    let body_id = roxmltree::Document::parse(body).ok().and_then(|d| {
+        let root = d.root_element();
+        (root.tag_name().name() == "Error")
+            .then(|| child_text(root, "RequestId").map(str::to_string))
+            .flatten()
+    });
+    let id = header_id
+        .map(str::to_string)
+        .or(body_id)
+        .filter(|i| !i.trim().is_empty());
+    match id {
+        Some(id) => format!("s3 {status} {what}: {why} (request id {id})"),
+        None => format!("s3 {status} {what}: {why}"),
+    }
+}
+
 /// The request for `bucket` / `key` (either may be empty) at `a`'s
 /// endpoint.
 pub fn request(
@@ -173,7 +203,7 @@ pub fn request(
     bucket: &str,
     key: &str,
 ) -> CloudResult<AwsRequest> {
-    let region = a.region();
+    let region = a.region_for("s3");
     let enc_key = uri_encode(key, true);
     let (scheme, host, path) = match a.env.get("S3_ENDPOINT") {
         Some(ep) => {
@@ -261,12 +291,11 @@ async fn call(
 ) -> CloudResult<(reqwest::header::HeaderMap, Vec<u8>)> {
     let creds = a.creds()?;
     let what = format!("{} {}", r.method, r.path);
-    let (status, headers, body) = r.send(creds, a.region(), limit).await?;
+    let (status, headers, body) = r.send(creds, a.region_for("s3"), limit).await?;
     if !(200..300).contains(&status) {
         let text = String::from_utf8_lossy(&body);
-        let why =
-            parse_error(&text).unwrap_or_else(|| text.lines().next().unwrap_or("").to_string());
-        return Err(format!("s3 {status} {what}: {why}"));
+        let id = header(&headers, "x-amz-request-id");
+        return Err(error_line(status, &what, &text, id.as_deref()));
     }
     Ok((headers, body))
 }
@@ -370,6 +399,22 @@ impl ObjectStore for RealS3 {
                 .map(|_| ())
         })
     }
+
+    fn probe<'a>(&'a self, a: &'a Access, bucket: &'a str) -> BoxFut<'a, CloudResult<usize>> {
+        Box::pin(async move {
+            let r = probe_request(a, bucket)?;
+            let (_, body) = call(a, r, XML_LIMIT).await?;
+            Ok(parse_list(&String::from_utf8_lossy(&body))?.objects.len())
+        })
+    }
+}
+
+/// The `ListObjectsV2` request for at most one key of `bucket`.
+pub fn probe_request(a: &Access, bucket: &str) -> CloudResult<AwsRequest> {
+    let mut r = request(a, "GET", bucket, "")?;
+    r.query.push(("list-type".into(), "2".into()));
+    r.query.push(("max-keys".into(), "1".into()));
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -433,6 +478,27 @@ mod tests {
             Some("AccessDenied: Access Denied")
         );
         assert!(parse_list("<nope").is_err());
+    }
+
+    /// A failed call names the AWS code and the request id (the header's,
+    /// else the body's), never more than the error body says.
+    #[test]
+    fn error_lines_carry_the_code_and_request_id() {
+        let body = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>REQ123</RequestId><HostId>h</HostId></Error>";
+        assert_eq!(
+            error_line(403, "GET /", body, None),
+            "s3 403 GET /: AccessDenied: Access Denied (request id REQ123)"
+        );
+        assert_eq!(
+            error_line(403, "GET /", body, Some("HDR9")),
+            "s3 403 GET /: AccessDenied: Access Denied (request id HDR9)"
+        );
+        assert_eq!(error_line(404, "HEAD /k", "", None), "s3 404 HEAD /k: ");
+        let a = access(&[]);
+        assert_eq!(
+            probe_request(&a, "logs").unwrap().url(),
+            "https://logs.s3.eu-west-1.amazonaws.com/?list-type=2&max-keys=1"
+        );
     }
 
     fn access(extra: &[(&str, &str)]) -> Access {

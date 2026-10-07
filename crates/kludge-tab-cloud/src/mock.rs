@@ -524,6 +524,7 @@ impl TableStore for MockDynamo {
         _a: &'a Access,
         table: &'a str,
     ) -> BoxFut<'a, CloudResult<TableDesc>> {
+        log(&self.calls, format!("DescribeTable {table}"));
         ready(self.table(table).map(|(d, _)| d.clone()))
     }
 

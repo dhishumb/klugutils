@@ -137,9 +137,33 @@ Modal contexts (filter, editing, delete confirm) capture every key
 via `Tab::captures_input`, so global shortcuts are inert inside
 them.
 
+## The detail pane is a vim viewer
+
+The root `CLAUDE.md` rule. In browse mode with the detail focused (`l` /
+`Enter` from the list) the note's body is a
+`kludge_buffer::json_view::ViewerPane` (`detail_pane`, rebuilt by
+`ensure_detail_pane` when the body text changes; `wiki_segments`
+colours `[[links]]` like the old renderer). `detail_view_key` takes:
+`h` at column 0 / `Esc` (nothing to drop) -> the list, `Enter` -> edit,
+the note keys that don't collide (`f` follow, `P` pin, `t` / `C`
+filters, `s` search, `R`, `Tab`) pass to the browse handler; the rest
+is the vocabulary (motions, counts, `v` / `V` + `y`, `yy`, `Y`, `/` `?`
+`n` `N`); yanks go to the editor's `Registers` (`regs`; tests
+`set_registers(Registers::in_memory())`); the edit keys (`i a o d c x p
+u`) are inert - `n` / `e` / `d` / `i` / `a` / `E` / `/` are list keys
+now. A note **with images** keeps the inline image layout while the
+detail is not focused; focusing it shows the text (image references as
+their markdown lines) as the viewer. The title reads `Title  L3/12
+read-only`. With the detail focused the tab claims digits (counts) and
+`?` - the `Notes | DB` wrapper asks the front view first
+(`front_viewer_claims`, delegated to the DB view's own claims), so `1` /
+`2` switch views from the list, `]` / `[` from anywhere. Here:
+`NOTES_DETAIL_HERE`. Test: `the_detail_is_a_vim_viewer` (plan test 7);
+the glyph guard's `notes:detail-visual`.
+
 ## Image attachments
 
-`i` (browse or detail) prompts for an image file path; on Enter
+`i` (from the list) prompts for an image file path; on Enter
 the file is read (≤ 8MB), decoded via `image` to confirm format
 and dimensions, sha256-hashed, and the raw bytes get stored under
 the sibling KV table `notes/images` keyed by the truncated digest.
@@ -167,8 +191,9 @@ tolerated) — mid-sentence refs fall through to plain text, since
 true inline-in-paragraph rendering isn't supported by
 `ratatui-image`.
 
-`da` (detail-pane chord) opens a digit prompt; pressing `0`-`9`
-removes the Nth attachment from the focused note. We strip the
+`a` (from the list; it was the detail pane's `da` chord - `a` / `d`
+are inert edit keys in the detail viewer now) opens a digit prompt;
+pressing `0`-`9` removes the Nth attachment from the focused note. We strip the
 matching `kludge://image/<id>` reference line from the body and
 drop the cached protocol. The bytes stay in `notes/images` for now
 — future GC sweep can clean orphans.

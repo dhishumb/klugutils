@@ -1534,6 +1534,29 @@ impl Execute for SearchWord {
     }
 }
 
+// KLUDGE-PATCH: motions — `?`: a search typed after `/` runs backward.
+/// `?` on `Enter`: the match before where the search started, and `n` /
+/// `N` keep going up / down (as after `#`).
+#[derive(Clone, Copy, Debug)]
+pub struct ReverseSearch;
+
+impl Execute for ReverseSearch {
+    fn execute(&mut self, state: &mut EditorState) {
+        let start = state.search.start_cursor;
+        let matches = &state.search.matches;
+        if matches.is_empty() {
+            return;
+        }
+        let idx = matches
+            .iter()
+            .rposition(|m| *m < start)
+            .unwrap_or(matches.len() - 1);
+        state.search.selected_index = Some(idx);
+        state.search.reverse = true;
+        state.cursor = state.search.matches[idx];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

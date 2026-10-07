@@ -29,6 +29,28 @@ listing for directories).
 | `a`            | Add file (or dir if name ends with `/`) |
 | `r`            | Rename highlighted entry                |
 | `dd`           | Delete highlighted entry (with confirm) |
+| `]`            | Focus the preview (a text file): a read-only vim viewer |
+
+## The preview is a vim viewer (`]`)
+
+The root `CLAUDE.md` rule: a text file's preview is a
+`kludge_buffer::json_view::ViewerPane` (`Preview::Text(TextPreview {
+pane, segs })` - the truncated text, plus each line's syntect colours as
+byte ranges, made once per file in `update_preview`; the painter
+overlays the cursor cell and the selection on them). It no longer wraps:
+long lines scroll sideways with the cursor. `]` focuses it
+(`preview_focus`; only a text preview); then every key is the viewer's
+(`preview_key`): motions, counts, `v` / `V` + `y`, `yy`, `Y`, `/` `?`
+`n` `N`, folds don't apply; yanks go to the editor's `Registers`
+(`regs`: unnamed = the system clipboard, `"a` a register; tests
+`set_registers(Registers::in_memory())`). `[`, `h` at column 0 and
+`Esc` (nothing to drop) go back to the listing; the edit keys are inert.
+While focused the tab claims digits and `?` (`claims_digit_key` /
+`claims_help_key`), and `captures_input` while a `/` query is typed.
+The pane's border lights up and its title reads ` preview  L3/40
+read-only `. Here: `FILES_PREVIEW_HERE`. Test:
+`the_preview_is_a_vim_viewer` (plan test 7); the glyph guard's
+`files:preview-visual`.
 
 ## Inline preview-edit (`I`)
 

@@ -21,6 +21,8 @@ mod edit;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use crossterm::event::{Event, KeyCode};
+use kludge_buffer::json_view::{PaneKey, ViewerPane};
+use kludge_buffer::registers::Registers;
 use kludge_buffer::{EditOutcome, StatusKind};
 use ratatui::{
     Frame,
@@ -72,6 +74,9 @@ pub struct DbTab {
     entries: EntriesView,
     entry_cursor: usize,
     detail: Option<DetailView>,
+    /// Where the detail's yanks go (the editor's registers: unnamed =
+    /// the system clipboard).
+    regs: Registers,
 
     focus: Pane,
 
@@ -161,6 +166,18 @@ struct DetailView {
     key_label: String,
     /// Decoded value rendered as text. Either pretty JSON or a hex dump.
     body: String,
+    /// The body as a read-only vim viewer (`kludge_buffer::viewer`).
+    pane: ViewerPane,
+}
+
+impl DetailView {
+    fn new(key_label: String, body: String) -> Self {
+        Self {
+            pane: ViewerPane::text(&body),
+            key_label,
+            body,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,6 +242,12 @@ enum DbMsg {
 }
 
 impl DbTab {
+    /// Yanks go to `regs` (tests: a store over an in-memory clipboard).
+    #[doc(hidden)]
+    pub fn set_registers(&mut self, regs: Registers) {
+        self.regs = regs;
+    }
+
     pub fn new(kv: Arc<dyn KvStore>, index: Arc<Index>, rt: Handle) -> Self {
         let trees = discover_trees(&*kv);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -237,6 +260,7 @@ impl DbTab {
             entries: EntriesView::empty(),
             entry_cursor: 0,
             detail: None,
+            regs: Registers::new(),
             focus: Pane::Trees,
             filter_input: None,
             vector: None,
@@ -900,12 +924,14 @@ impl DbTab {
     fn refresh_detail_for_cursor(&mut self) {
         // Vector mode: detail = the chunk's content + metadata.
         if let Some(v) = self.vector.as_ref() {
-            self.detail = v.hits.get(v.cursor).map(|h| DetailView {
-                key_label: format!(
-                    "{}  ({}-{})  score {:.3}",
-                    h.path, h.start_line, h.end_line, h.score
-                ),
-                body: h.snippet.clone(),
+            self.detail = v.hits.get(v.cursor).map(|h| {
+                DetailView::new(
+                    format!(
+                        "{}  ({}-{})  score {:.3}",
+                        h.path, h.start_line, h.end_line, h.score
+                    ),
+                    h.snippet.clone(),
+                )
             });
             return;
         }
@@ -921,16 +947,16 @@ impl DbTab {
             return;
         };
         let Ok(Some(value)) = self.kv.get(&self.entries.tree_name, &key) else {
-            self.detail = Some(DetailView {
-                key_label: render_key(&key),
-                body: "(missing - entry was deleted between load and read)".into(),
-            });
+            self.detail = Some(DetailView::new(
+                render_key(&key),
+                "(missing - entry was deleted between load and read)".into(),
+            ));
             return;
         };
-        self.detail = Some(DetailView {
-            key_label: render_key(&key),
-            body: decode_value(&self.entries.tree_name, &value),
-        });
+        self.detail = Some(DetailView::new(
+            render_key(&key),
+            decode_value(&self.entries.tree_name, &value),
+        ));
     }
 
     fn jump_to_focused_chunk(&mut self) {
@@ -1164,21 +1190,78 @@ impl DbTab {
         frame.render_stateful_widget(list, inner, &mut state);
     }
 
-    fn render_detail(&self, frame: &mut Frame, area: Rect) {
+    fn render_detail(&mut self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Detail;
-        let title = self
-            .detail
-            .as_ref()
-            .map(|d| format!(" {} ", d.key_label))
-            .unwrap_or_else(|| " Detail ".to_string());
+        let Some(d) = self.detail.as_mut() else {
+            let block = pane_block(" Detail ", focused);
+            let para = Paragraph::new("(select an entry)")
+                .block(block)
+                .wrap(Wrap { trim: false });
+            frame.render_widget(para, area);
+            return;
+        };
+        let v = &d.pane.view;
+        let title = format!(
+            " {}  L{}/{} {} ",
+            d.key_label,
+            v.cursor + 1,
+            d.pane.doc.lines(),
+            v.mode_label()
+        );
         let block = pane_block(&title, focused);
-        let body = self
-            .detail
-            .as_ref()
-            .map(|d| d.body.clone())
-            .unwrap_or_else(|| "(select an entry)".to_string());
-        let para = Paragraph::new(body).block(block).wrap(Wrap { trim: false });
-        frame.render_widget(para, area);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        d.pane.render(frame, inner, focused, false, None);
+    }
+
+    /// The Detail pane has the keys: the read-only vim vocabulary over
+    /// the value; `h` at column 0 goes back to the entries, `Enter` edits
+    /// the row. Whether it took the key.
+    fn detail_key(&mut self, key: &crossterm::event::KeyEvent) -> bool {
+        let Some(d) = self.detail.as_mut() else {
+            return false;
+        };
+        if !d.pane.busy() {
+            match key.code {
+                KeyCode::Char('h') | KeyCode::Left if d.pane.at_left_edge() => {
+                    self.focus = Pane::Entries;
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.start_edit();
+                    return true;
+                }
+                KeyCode::Tab | KeyCode::BackTab => return false,
+                _ => {}
+            }
+        }
+        match d.pane.key(key, &self.regs) {
+            PaneKey::Pass => {
+                // An edit key (`d` `x` `p` ...) does nothing here; `Esc`
+                // with nothing to drop goes back to the entries.
+                if key.code == KeyCode::Esc {
+                    if d.pane.view.search.take().is_none() {
+                        self.focus = Pane::Entries;
+                    }
+                    return true;
+                }
+                matches!(key.code, KeyCode::Char(c) if kludge_buffer::viewer::EDIT_KEYS.contains(&c))
+            }
+            PaneKey::Done => true,
+            PaneKey::Note(n) => {
+                self.last_status = Some(n);
+                true
+            }
+            PaneKey::Error(e) => {
+                self.last_status = Some(e);
+                true
+            }
+        }
+    }
+
+    /// The detail has the keys (digits are counts, `?` searches back).
+    fn detail_focused(&self) -> bool {
+        self.focus == Pane::Detail && self.detail.is_some() && self.vector.is_none()
     }
 
     /// The permanent key row under the panes: what the keys do from
@@ -1197,6 +1280,9 @@ impl DbTab {
         if self.filter_input.is_some() {
             return "type to filter keys  Enter keep  Backspace erase  Esc cancel  F1 help";
         }
+        if self.detail.as_ref().is_some_and(|d| d.pane.typing()) {
+            return "type to search the value  Enter search  Esc cancel  F1 help";
+        }
         match self.vector.as_ref().map(|v| v.mode) {
             Some(VectorMode::Editing) => return "type a query  Enter search  Esc cancel  F1 help",
             Some(VectorMode::Browsing) => {
@@ -1209,7 +1295,9 @@ impl DbTab {
             Pane::Entries => {
                 "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
             }
-            Pane::Detail => "h back  e edit  D drop  C compact  / filter  ? help",
+            Pane::Detail => {
+                "vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help"
+            }
         }
     }
 
@@ -1227,6 +1315,9 @@ impl DbTab {
         }
         if self.filter_input.is_some() {
             return ("Here: key filter", DB_FILTER_HERE);
+        }
+        if self.detail.as_ref().is_some_and(|d| d.pane.typing()) {
+            return ("Here: detail search", DB_DETAIL_SEARCH_HERE);
         }
         match self.vector.as_ref().map(|v| v.mode) {
             Some(VectorMode::Editing) => {
@@ -1263,6 +1354,16 @@ impl DbTab {
 }
 
 impl Tab for DbTab {
+    fn claims_digit_key(&self, _c: char) -> bool {
+        // The detail is a vim viewer: digits are counts.
+        self.detail_focused()
+    }
+
+    fn claims_help_key(&self) -> bool {
+        // ... and `?` searches back (F1 still helps).
+        self.detail_focused()
+    }
+
     fn name(&self) -> &str {
         "DB"
     }
@@ -1312,6 +1413,7 @@ impl Tab for DbTab {
         self.edit.is_some()
             || self.modal.is_some()
             || self.filter_input.is_some()
+            || self.detail.as_ref().is_some_and(|d| d.pane.typing())
             || self
                 .vector
                 .as_ref()
@@ -1383,6 +1485,11 @@ impl Tab for DbTab {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        // The Detail pane is a read-only vim viewer over the value.
+        if self.detail_focused() && self.detail_key(key) {
             return;
         }
 
@@ -1526,8 +1633,12 @@ impl Tab for DbTab {
                 title: "DB tab - edit",
                 bindings: vec![
                     (
-                        "e (Entries / Detail)",
+                        "e (Entries) / Enter (Detail)",
                         "Edit the row's text in the vim buffer (JSON pretty-printed); :w checks and saves through the table's owner (config/docs: the config parsers + history; env/profiles: the profile store), :wq saves and closes",
+                    ),
+                    (
+                        "Detail: h j k l w b e 0 $ gg G { } % v V y yy Y / ? n N",
+                        "The Detail is a read-only vim viewer over the value (digits are counts there; h at column 0 / Esc back to Entries)",
                     ),
                     (
                         "Esc / :q / :q!",
@@ -2302,6 +2413,45 @@ mod write_tests {
         );
     }
 
+    /// Plan test 7: the Detail pane is a read-only vim viewer - `V j y`
+    /// copies two lines into the registers (the system clipboard), `i`
+    /// and the other edit keys do nothing, `/` searches the value, digits
+    /// are counts and `?` is the detail's.
+    #[test]
+    fn the_detail_is_a_vim_viewer() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k1"])]));
+        kv.put("t", b"k1", br#"{"b":1,"a":[1,2],"c":"x"}"#).unwrap();
+        let mut t = tab(&rt, kv.clone());
+        let regs = Registers::in_memory();
+        t.set_registers(regs.clone());
+        keys(&mut t, "\n\n");
+        assert!(t.focus == Pane::Detail);
+        assert!(t.claims_digit_key('3') && t.claims_help_key());
+        let s = screen(&mut t);
+        assert!(s.contains("L1/8 read-only"), "{s}");
+        keys(&mut t, "jVjy");
+        assert_eq!(regs.get(None), "  \"a\": [\n    1,");
+        keys(&mut t, "idxpu");
+        let d = t.detail.as_ref().unwrap();
+        assert_eq!(d.pane.doc.text, d.body);
+        assert!(t.edit.is_none() && t.modal.is_none(), "no edit, no delete");
+        keys(&mut t, "gg5jwve");
+        keys(&mut t, "y");
+        assert_eq!(regs.get(None), "\"b");
+        keys(&mut t, "/\"c\n");
+        assert_eq!(t.detail.as_ref().unwrap().pane.view.cursor, 6);
+        assert!(
+            t.last_status.as_deref().is_some_and(|s| s.contains("1/1")),
+            "{:?}",
+            t.last_status
+        );
+        keys(&mut t, "Y");
+        assert_eq!(regs.get(None), t.detail.as_ref().unwrap().body);
+        // `h` at column 0 goes back to the entries.
+        keys(&mut t, "0h");
+        assert!(t.focus == Pane::Entries);
+    }
     /// The footer row names the keys from every pane and prompt, and
     /// says `F1` (not `?`) while a prompt is typing.
     #[test]
@@ -2328,8 +2478,12 @@ mod write_tests {
         );
         key(&mut t, '\n');
         assert!(t.focus == Pane::Detail, "Enter on an entry: its detail");
-        assert!(screen(&mut t).contains("h back  e edit  D drop  C compact  / filter  ? help"));
-        key(&mut t, 'e');
+        assert!(
+            screen(&mut t).contains(
+                "vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help"
+            )
+        );
+        key(&mut t, '\n');
         assert!(t.captures_input(), "the editor takes every key");
         assert!(
             screen(&mut t).contains(":w save  :wq save + close  :q close  :q! discard"),
@@ -2340,7 +2494,7 @@ mod write_tests {
         keys(&mut t, ":q\n");
         assert!(t.edit.is_none());
         key(&mut t, '/');
-        assert!(t.captures_input(), "? is typed into the filter");
+        assert!(t.captures_input(), "? is typed into the detail's search");
         let s = screen(&mut t);
         assert!(s.contains("Esc cancel  F1 help"), "{s}");
         key(&mut t, '\x1b');
@@ -2752,15 +2906,48 @@ const DB_ENTRIES_HERE: &[kludge_tab_api::HereKey] = &[
 ];
 
 const DB_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "scroll", "Scroll the value"),
-    ("h", "back", "Back to the entries"),
     (
-        "e",
+        "h j k l w b e 0 $",
+        "move",
+        "vim motions over the value (read-only; W B E ^ too, counts: 3j)",
+    ),
+    (
+        "gg G { } % PgUp PgDn zz",
+        "jump",
+        "Top / bottom, paragraphs, the matching bracket, a page, centre",
+    ),
+    (
+        "v V y yy Y",
+        "copy",
+        "Select chars / lines and copy; the line; the whole value (\"a: a register)",
+    ),
+    (
+        "/ ? n N",
+        "search",
+        "Search the value forward / back; next / previous",
+    ),
+    ("za zM zR", "fold", "Fold the JSON block / all / none"),
+    ("h at col 0 / Esc", "back", "Back to the entries"),
+    (
+        "Enter",
         "edit",
         "Edit the row's text (JSON pretty); :w saves through its owner",
     ),
     ("D / C", "drop / compact", "Drop / compact the table"),
-    ("/", "filter", "Prefix filter on the keys"),
+];
+
+const DB_DETAIL_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "query",
+        "Search the value (a capital makes it exact)",
+    ),
+    (
+        "Enter",
+        "search",
+        "Jump to the nearest hit (/ forward, ? back)",
+    ),
+    ("Esc", "cancel", "Close the search line"),
 ];
 
 const DB_EDIT_HERE: &[kludge_tab_api::HereKey] = &[

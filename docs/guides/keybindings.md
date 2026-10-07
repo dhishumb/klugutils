@@ -19,7 +19,7 @@ the categories. There is no hint bar.
 | `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs (default order: Editor · Git · HTTP · Cloud · Notes · Settings · Files; `[ui] tabs` reorders) |
-| `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`3`, Notes `1`–`2`, for their views) |
+| `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`3`, Notes `1`–`2`, for their views; a focused text viewer takes every digit as a count - see below) |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
 | `F3`           | Workspace search modal, from anywhere               |
 | `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
@@ -38,6 +38,36 @@ cursor; use the `\` / `` ` `` aliases there.
 
 Chat and the inline terminal both start hidden.
 
+## Every text viewer (read-only)
+
+Every pane that shows text answers the same vim keys - a viewer as much
+as an editor - so anything kludge shows can be selected and copied
+without editing or saving: the Cloud detail (also after a `.` filter
+and on a `?` value-search hit), the HTTP response body, the Git Preview
+and review diff, the DB view's detail, the Notes detail, the Files
+preview (`]`), a read-only editor buffer.
+
+| Key                          | Action                                     |
+| ---------------------------- | ------------------------------------------ |
+| `h j k l`, `w b e`, `W B E`  | Move the cursor (counts: `3j`, `2w`)       |
+| `0` / `^` / `$`              | Line start / first non-blank / end         |
+| `gg` / `G`, `{n}G`           | Top / bottom / line `n`                    |
+| `{` / `}`, `%`               | Previous / next blank line, the matching bracket |
+| `PgUp` / `PgDn`, `zz`        | A page up / down, the cursor line in the middle |
+| `/` / `?`, `n` / `N`         | Search forward / back, next / previous hit |
+| `v` / `V`, then `y`          | Select characters / lines, copy them       |
+| `yy`, `y` + a motion, `Y`    | Copy the line, `yw` / `y$` / `yj` ..., the whole text |
+| `"a` before a yank           | Into register `a` (where the pane yanks into the editor's registers) |
+| `Esc`                        | Drop the selection (then the pane's own `Esc`) |
+
+Nothing edits: `i a o d c x p u` do nothing to the text (a pane may use
+one for a non-editing action of its own: HTTP `o` opens the body in the
+Editor, Git `s` / `u` / `d` stage / discard), and the title or modeline
+says `read-only` (`VISUAL read-only` / `V-LINE read-only` while
+selecting). While a viewer has the keys, digits are counts and `?`
+searches back (`F1` still opens help); leave it (`h` at column 0, `Esc`,
+`[`) before a digit switches views or tabs.
+
 ## Files tab — browse
 
 | Key                | Action                                          |
@@ -55,6 +85,7 @@ Chat and the inline terminal both start hidden.
 | `Y`                | Copy cursor path to system clipboard            |
 | `f`                | Fuzzy file find via `fzf`                       |
 | `/`                | Fuzzy text grep via `fzf`                       |
+| `]`                | Focus the preview: a read-only vim viewer over the file (`[`, `Esc` or `h` at column 0 back) |
 
 ## Files tab — multi-select & file ops
 
@@ -170,7 +201,9 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | Key                        | Action                                  |
 | -------------------------- | --------------------------------------- |
 | `H` / `L`, `Tab` / `S-Tab` | Cycle sub-tab (Body / Headers / Cookies / Logs) |
-| `h` / `l`, `←` / `→`       | (Body) Scroll sideways                  |
+| (Body)                     | A read-only vim viewer (above): motions, `v` / `V` + `y`, `yy`, `Y`, `/` `?` `n` `N`, `za` / `zM` / `zR`, `zh` / `zl` sideways |
+| `yh` / `yc`                | Copy the headers / the request as curl  |
+| `+` / `D`                  | Save the response as an example (was `e`) / diff against one |
 
 ### WebSocket (when method = `WS`)
 
@@ -302,7 +335,8 @@ Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 | Key                      | Action                                  |
 | ------------------------ | --------------------------------------- |
 | `r` / `R`                | Open repo dropdown / refresh            |
-| `B` / `S` / `L` / `D`    | Focus Branches / Status / Log / Diff    |
+| `B` / `S` / `L` / `D`    | Focus Branches / Status / Log / Diff (in the Diff `B` is a motion: `h` at column 0 leaves) |
+| (Diff)                   | A read-only vim viewer (above): motions, `v` / `V` + `y`, `yy`, `Y`, `/` `?` `n` `N` |
 | `j` / `k` / `Enter`      | Move cursor / open                      |
 | `s` / `u` / `d` (Status) | Stage / unstage / discard               |
 | `s` / `u` (Diff)         | Hunk-level stage / unstage (via `git apply --cached [--reverse]`) |
@@ -358,7 +392,8 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 | ------------------------------ | ------------------------------------------ |
 | `j` / `k`                      | Move cursor in the focused column          |
 | `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Trees / Entries / Detail |
-| `Enter`                        | Trees: open the table's entries; Entries: the detail |
+| `Enter`                        | Trees: open the table's entries; Entries: the detail; Detail: edit the row |
+| (Detail)                       | A read-only vim viewer over the value (above); `h` at column 0 / `Esc` back |
 | `?` (`F1` in a prompt)         | Help: every DB key                         |
 | `g` / `G`                      | Top / bottom of the focused column         |
 | `R`                            | Re-discover trees                          |
@@ -377,7 +412,8 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 | `1` / `2`, `]` / `[` | The Notes / DB view (`1 Notes \| 2 DB` across the tab's top; `3`..`9` still jump tabs) |
 | `j` / `k` / `g` / `G` | Move list cursor                          |
 | `h` / `l` / `Tab` | Focus list / detail                          |
-| `n` / `e` / `d` | New / edit (vim-modal popup) / delete (`y/N`)  |
+| (detail)        | A read-only vim viewer over the body (above); `Enter` edits, `h` at column 0 / `Esc` back |
+| `n` / `e` / `d` | New / edit (vim-modal popup) / delete (`y/N`) - from the list |
 | `R`             | Reload from store                              |
 | `/`             | Substring filter on title                      |
 | `t`             | Tag-filter prompt (substring on tags)          |
@@ -387,8 +423,8 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 | `f`             | Follow first `[[wiki-link]]` in the body       |
 | (auto)          | Detail pane shows `<- backlinks (N)` footer when the focused note is referenced elsewhere |
 | `E`             | Bulk-export to a target directory              |
-| `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) |
-| `da`            | Detach chord — `0`-`9` removes the Nth attachment + strips its body ref |
+| `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) - from the list |
+| `a`             | Detach (from the list; was `da`) — `0`-`9` removes the Nth attachment + strips its body ref |
 | `:wq` / `:q!` (in editor) | Save / discard                       |
 | `:export <path>` (in editor) | Write current buffer as `<path>.md` |
 
@@ -411,8 +447,9 @@ use `F1`).
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` | Valkey / S3 / DynamoDB view |
+| `1` / `2` / `3` | Valkey / S3 / DynamoDB view (from the lists; the detail takes digits as counts) |
 | `]` / `[` | Next / previous pane |
+| (detail) | A read-only vim viewer (above), also over a `.` filtered value and a `?` value-search hit |
 | `Enter` (Valkey, left) | Connect to the connection under the cursor (`@` = this terminal's); on a namespace, list its keys |
 | `n` / `e` / `d` (Valkey, left) | Add / edit / remove a Valkey connection (name, url, auth `url` or `aws`); `e` on the `profile` entry opens the profile in Settings |
 | `e` (a "not configured" screen) | Open the profile in the Settings tab |

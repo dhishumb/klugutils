@@ -331,6 +331,33 @@ on the view.
   — the Lance backend `block_on`s internally. Keeps call sites untouched.
 - **Keep `main.rs` thin** — wire up the terminal, construct the app, run
   the loop. All real logic lives in modules.
+- **Every pane that shows text answers the same vim vocabulary** — a
+  viewer as much as an editor, so anything shown (a filtered Cloud
+  value, a diff, a response) can be selected and copied without an edit
+  or a save. Editors are `kludge_buffer::Buffer`. Viewers are a
+  read-only `Buffer` (`Buffer::readonly`) or drive the shared key machine
+  `kludge_buffer::viewer::ViewerKeys` - `json_view::DocView` /
+  `ViewerPane` is its stock host (Cloud detail incl. the `.` filtered
+  doc, HTTP response, DB detail, Notes detail, Files preview); the Git
+  Preview (`DiffView`) and review diff drive it over their own rows
+  (`ViewLines`). The set every viewer answers: motions `h j k l w b e W
+  B E 0 ^ $ gg G { } %`, counts, `PgUp` / `PgDn` / `zz`, `/` `?` `n`
+  `N`, `v` (chars) / `V` (lines) + `y`, `yy`, `Y` (the whole text),
+  `Esc` drops a selection. The edit keys (`i a o d c x p u`) never
+  change the shown text - inert, or a host action that is not a text
+  edit (HTTP `o` opens a scratch, Git `s` / `u` / `d` stage / discard),
+  documented in the pane's Here table; the mode reads `read-only`
+  (`VISUAL read-only` / `V-LINE read-only` while selecting). A focused
+  viewer claims digits (counts) and `?` (`Tab::claims_digit_key` /
+  `claims_help_key`), so leave it (`h` at column 0, `Esc`, `[`) before
+  a digit switches views or tabs. A host's own keys go first only when
+  they don't collide with the set; one that did moved (HTTP save-example
+  `e` -> `+`, Git review mark-viewed `v` -> `m`, DB / Notes edit `e` ->
+  `Enter` in the detail) or stays on the list pane only. A new viewer
+  uses one of the
+  two; `kludge-buffer`'s `viewer_vocabulary` test runs the whole set
+  against a `DocView` and a read-only `Buffer`, and each host has a `V j
+  y` / `i` test.
 
 ## Global keybindings
 
@@ -359,12 +386,12 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `?`            | Searchable keybinding modal, opened on **Here** - the focused pane's keys - then categories · fuzzy · semantic; a tab may claim a plain `?` (`Tab::claims_help_key`: Cloud's Valkey value search) |
+| `?`            | Searchable keybinding modal, opened on **Here** - the focused pane's keys - then categories · fuzzy · semantic; a tab may claim a plain `?` (`Tab::claims_help_key`: Cloud's Valkey value search, a focused text viewer's backward search) |
 | `F1`           | Same modal — works from input-capturing tabs, where a bare `?` is typed |
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
-| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`3` and Notes `1`..`2` for their views - `Tab::claims_digit_key`) |
+| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`3` and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |

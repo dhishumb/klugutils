@@ -378,6 +378,15 @@ impl Buffer {
         b
     }
 
+    /// A read-only viewer over `text` (labelled `label`, the `ext`
+    /// grammar): the viewer vocabulary (motions, `v` / `V`, `y` / `yy` /
+    /// `Y`, `/` `?` `n` `N`) and no edits; the modeline says `read-only`.
+    pub fn readonly(label: String, text: &str, ext: Option<String>) -> Self {
+        let mut b = Self::scratch_with_text(label, text, ext);
+        b.readonly = true;
+        b
+    }
+
     /// Extract the current text. Cheap (clones the rope-style Lines
     /// and serialises). Used by host-persisted buffers to read the
     /// buffer's content out of band of the save flow.
@@ -899,10 +908,18 @@ impl Buffer {
             return EditOutcome::Continue;
         }
 
-        // In read-only mode only motion / ex-commands run; insert and visual
-        // mutations are silently dropped. `:w` returns a status, never writes.
-        if self.readonly && matches!(self.editor.mode, EditorMode::Insert | EditorMode::Visual) {
+        // In read-only mode only motions, selections, yanks, searches and
+        // ex-commands run; insert and edits are silently dropped. `:w`
+        // returns a status, never writes.
+        if self.readonly && matches!(self.editor.mode, EditorMode::Insert) {
             self.editor.mode = EditorMode::Normal;
+        }
+        if self.readonly
+            && matches!(self.editor.mode, EditorMode::Visual)
+            && !self.keys.vim.is_pending()
+            && matches!(plain_char(key), Some(c) if VISUAL_EDIT_KEYS.contains(c))
+        {
+            return EditOutcome::Continue;
         }
 
         // `:s///c` asks per match; it owns every key until it's done.
@@ -968,11 +985,29 @@ impl Buffer {
                     self.z_pending = false;
                     return self.execute_command(":q!");
                 }
+                // `?`: a backward search (edtui's `/`, then the hit before
+                // the start on `Enter`).
+                KeyCode::Char('?') => {
+                    self.z_pending = false;
+                    self.x.search_back = true;
+                    let slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
+                    self.dispatch_key(&slash);
+                    return EditOutcome::Continue;
+                }
+                // A viewer's `Y`: the whole text (an editor's is `y$`).
+                KeyCode::Char('Y') if self.readonly => {
+                    self.z_pending = false;
+                    let text = self.text();
+                    let n = text.lines().count().max(1);
+                    self.x.registers.set(None, text, true);
+                    self.set_status_info(&format!("yanked the whole text ({n} lines)"));
+                    return EditOutcome::Continue;
+                }
                 // Block keys that switch out of Normal mode in a read-only
                 // buffer — i/I/a/A/o/O/c/s and friends. Motions go through.
                 KeyCode::Char(
                     'i' | 'I' | 'a' | 'A' | 'o' | 'O' | 'c' | 's' | 'C' | 'S' | 'r' | 'R' | 'x'
-                    | 'D' | 'p' | 'P' | 'd' | '>' | '<' | '~' | 'J' | '.',
+                    | 'X' | 'D' | 'p' | 'P' | 'd' | '>' | '<' | '~' | 'J' | '.' | 'u' | 'U',
                 ) if self.readonly => {
                     self.z_pending = false;
                     return EditOutcome::Continue;
@@ -1125,6 +1160,13 @@ impl Buffer {
                     self.keys.jumped = true;
                 }
                 self.handler.on_key_event(*key, &mut self.editor);
+                match key.code {
+                    KeyCode::Enter if std::mem::take(&mut self.x.search_back) => {
+                        self.editor.execute(edtui::actions::kludge::ReverseSearch);
+                    }
+                    KeyCode::Esc => self.x.search_back = false,
+                    _ => {}
+                }
                 match key.code {
                     KeyCode::Enter => {
                         if let Some(from) = self.x.search_origin.take()
@@ -2444,7 +2486,7 @@ impl Buffer {
         }
         if self.readonly {
             spans.push(Span::styled(
-                " [RO]",
+                " read-only",
                 Style::default().fg(Color::DarkGray),
             ));
         }
@@ -2592,6 +2634,10 @@ impl Buffer {
 /// Whether a normal-mode key that edtui handles may change the text —
 /// such a key must first open a closed fold under the cursor. Motions,
 /// mode switches into visual/search, undo/redo and yanks don't.
+/// Keys that edit from visual mode; a read-only buffer drops them (`y`,
+/// `o` - the other end - and the text objects still work).
+const VISUAL_EDIT_KEYS: &str = "dxXcsSrRpPJ<>~uUDC";
+
 fn mutating_key(key: &KeyEvent) -> bool {
     match key.code {
         KeyCode::Delete => true,

@@ -3875,6 +3875,31 @@ mod glyph_guard_tests {
             out.push((name, snapshot(&mut app, W, H)));
         }
 
+        // Files: the preview focused (`]`), a vim viewer with a selection.
+        // Walk to the first text file (a directory's preview is a list).
+        if let Some(&files) = app.roles.get(&TabRole::Explorer) {
+            app.active = files;
+            for _ in 0..12 {
+                press(&mut app, KeyCode::Char(']'), NONE);
+                let buf = snapshot(&mut app, W, H);
+                if screen_text(&buf).contains("read-only") {
+                    break;
+                }
+                press(&mut app, KeyCode::Char('j'), NONE);
+            }
+            type_str(&mut app, "Vj");
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("V-LINE read-only"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("files:preview-visual".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('g'), NONE);
+        }
+
         // The Git tab reached from the Files tab, the way a user does.
         if has_git && let Some(&git) = app.roles.get(&TabRole::Git) {
             app.active = app.roles[&TabRole::Explorer];
@@ -3902,6 +3927,12 @@ mod glyph_guard_tests {
                 t.contains("show:") && !t.to_lowercase().contains("loading")
             });
             out.push(("git:log+diff".into(), buf));
+            // The Preview is a vim viewer: a `v` selection and the cursor
+            // cell over the diff.
+            press(&mut app, KeyCode::Char('D'), NONE);
+            type_str(&mut app, "jjwve");
+            out.push(("git:preview-visual".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
 
             // The commit-message editor, with its (failing) draft. From
             // Status: `c` in the Log pane checks out the commit instead.
@@ -3921,6 +3952,10 @@ mod glyph_guard_tests {
                 t.contains("review: staged") && t.contains("staged line")
             });
             out.push(("git:review-worktree".into(), buf));
+            type_str(&mut app, "jjjwve");
+            out.push(("git:review-visual".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            type_str(&mut app, "gg");
             // Split layout (`t`): side by side at 160x50 (a 124-column
             // diff pane). The choice carries into the commit review.
             press(&mut app, KeyCode::Char('t'), NONE);
@@ -4063,6 +4098,11 @@ mod glyph_guard_tests {
             #[cfg(feature = "tab-db")]
             assert!(screen_text(&buf).contains(" 1 Notes | 2 DB"));
             out.push(("notes:note".into(), buf));
+            // The detail pane is a vim viewer: `l` focuses it, `V` selects.
+            type_str(&mut app, "lV");
+            out.push(("notes:detail-visual".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('h'), NONE);
             press(&mut app, KeyCode::Char('e'), NONE);
             out.push(("notes:editor".into(), settle(&mut app, 1, |_| true)));
             press(&mut app, KeyCode::Esc, NONE);
@@ -4075,6 +4115,8 @@ mod glyph_guard_tests {
         #[cfg(feature = "tab-db")]
         if let Some(notes) = tab_named(&app, "Notes") {
             app.active = notes;
+            // Out of the detail viewer first: digits are counts there.
+            press(&mut app, KeyCode::Char('h'), NONE);
             press(&mut app, KeyCode::Char('2'), NONE);
             press(&mut app, KeyCode::Char('R'), NONE);
             let buf = settle(&mut app, 3, |t| t.contains("items ("));
@@ -4100,9 +4142,14 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('n'), NONE);
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:detail".into(), settle(&mut app, 2, |_| true)));
-            // `e` on that row: the JSON pretty in the row editor, then a
-            // clean `:q`.
-            press(&mut app, KeyCode::Char('e'), NONE);
+            // The detail is a vim viewer: a `V` selection over the value.
+            type_str(&mut app, "jVj");
+            out.push(("db:detail-visual".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            type_str(&mut app, "gg");
+            // `Enter` on that row (in the detail; `e` is a motion there):
+            // the JSON pretty in the row editor, then a clean `:q`.
+            press(&mut app, KeyCode::Enter, NONE);
             let buf = snapshot(&mut app, W, H);
             let t = screen_text(&buf);
             assert!(
@@ -4414,6 +4461,10 @@ mod glyph_guard_tests {
                 screen_text(&buf)
             );
             out.push(("http:response-search".into(), buf));
+            // A `v` selection and the cursor cell in the body.
+            type_str(&mut app, "vee");
+            out.push(("http:response-visual".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
             // Folded, and the save form.
             press(&mut app, KeyCode::Char('z'), NONE);
             press(&mut app, KeyCode::Char('M'), NONE);
@@ -4828,6 +4879,16 @@ mod glyph_guard_tests {
             );
             out.push(("cloud:s3-object-full".into(), buf));
             press(&mut app, KeyCode::Char('f'), NONE);
+            // The detail is a vim viewer: a `V` selection and a `v` one.
+            type_str(&mut app, "ggjVj");
+            out.push(("cloud:s3-object-visual".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            type_str(&mut app, "wve");
+            out.push((
+                "cloud:s3-object-visual-char".into(),
+                snapshot(&mut app, W, H),
+            ));
+            press(&mut app, KeyCode::Esc, NONE);
             // Export the body twice: the second asks before overwriting.
             press(&mut app, KeyCode::Char('s'), NONE);
             out.push(("cloud:s3-export-form".into(), snapshot(&mut app, W, H)));
@@ -5109,6 +5170,7 @@ mod glyph_guard_tests {
         let overlays = [
             "git:commit",
             "git:review-worktree",
+            "git:review-visual",
             "git:review-commit",
             "git:review-collapsed",
             "git:review-worktree-split@160x50",

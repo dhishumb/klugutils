@@ -13,6 +13,7 @@ pub mod viewed;
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use kludge_buffer::viewer::{Pos, SelKind, ViewLines, ViewerAct, ViewerKeys};
 
 pub use diff::{Caches, Listing};
 use model::{Document, Load, RowKind, Run, Side, Tag};
@@ -155,9 +156,17 @@ pub struct ReviewUi {
     pub list_view: u16,
     pending: Option<char>,
     visual: Option<(usize, u32)>,
-    /// `Some` while the `/` prompt is open.
+    /// `v` (characters, from this column of the anchor row) rather than
+    /// `V` (whole rows).
+    visual_col: Option<usize>,
+    /// The read-only vim vocabulary over the diff rows
+    /// (`kludge_buffer::viewer`): the column, counts, `g` / `y` / `z`.
+    pub keys: ViewerKeys,
+    /// `Some` while the `/` (or `?`, `search_back`) prompt is open.
     pub search: Option<String>,
-    last_search: Option<String>,
+    pub search_back: bool,
+    /// The last search and whether it went back (`?`).
+    last_search: Option<(String, bool)>,
     pub message: Option<String>,
     select_path: Option<String>,
     /// Section indices to fetch next, drained by the tab.
@@ -194,7 +203,10 @@ impl ReviewUi {
             list_view: 30,
             pending: None,
             visual: None,
+            visual_col: None,
+            keys: ViewerKeys::default(),
             search: None,
+            search_back: false,
             last_search: None,
             message: None,
             select_path,
@@ -535,7 +547,7 @@ impl ReviewUi {
 
     /// The pending chord prefix (`z`, `]`, `[`), for which-key.
     pub fn pending(&self) -> Option<char> {
-        self.pending
+        self.pending.or(self.keys.pending())
     }
 
     fn set_cursor_g(&mut self, g: u32) {
@@ -924,8 +936,8 @@ impl ReviewUi {
                     let q = std::mem::take(q);
                     self.search = None;
                     if !q.is_empty() {
-                        self.search_from(&q, true);
-                        self.last_search = Some(q);
+                        self.search_from(&q, !self.search_back);
+                        self.last_search = Some((q, self.search_back));
                     }
                 }
                 KeyCode::Backspace => {
@@ -946,7 +958,7 @@ impl ReviewUi {
         self.message = None;
         match self.focus {
             Focus::List => self.list_key(key.code),
-            Focus::Diff => self.diff_key(key.code),
+            Focus::Diff => self.diff_key(key),
         }
     }
 
@@ -970,7 +982,7 @@ impl ReviewUi {
                 self.set_scroll_g(g);
                 self.queue_visible();
             }
-            KeyCode::Char('v') if n > 0 => {
+            KeyCode::Char('v' | 'm') if n > 0 => {
                 let p = self.doc.sections[self.list_cursor].entry.path.clone();
                 if !self.viewed.remove(&p) {
                     self.viewed.insert(p);
@@ -984,7 +996,47 @@ impl ReviewUi {
         Vec::new()
     }
 
-    fn diff_key(&mut self, code: KeyCode) -> Vec<Cmd> {
+    /// The selection as viewer positions (rows are global), with its kind.
+    fn selection(&self) -> Option<(Pos, Pos, SelKind)> {
+        let (s, l) = self.visual?;
+        let a = Pos::new(
+            (self.doc.start_of(s) + l) as usize,
+            self.visual_col.unwrap_or(0),
+        );
+        let c = Pos::new(self.cursor_g() as usize, self.keys.col);
+        let (lo, hi) = if a <= c { (a, c) } else { (c, a) };
+        let kind = if self.visual_col.is_some() {
+            SelKind::Char
+        } else {
+            SelKind::Line
+        };
+        Some((lo, hi, kind))
+    }
+
+    /// The `v` selection's character range on global row `g`, if any
+    /// (the renderer highlights it).
+    pub fn char_selection_on(&self, g: u32) -> Option<(usize, usize)> {
+        let (lo, hi, kind) = self.selection()?;
+        let g = g as usize;
+        if kind != SelKind::Char || g < lo.row || g > hi.row {
+            return None;
+        }
+        let from = if g == lo.row { lo.col } else { 0 };
+        let to = if g == hi.row {
+            hi.col.saturating_add(1)
+        } else {
+            usize::MAX
+        };
+        Some((from, to))
+    }
+
+    /// The diff pane's keys: the review's own first (`q`, `R`, `J` /
+    /// `K`, `]f` / `[f`, `t`, `m`, `o`, `s` / `u` / `d`, `x` / `X`, `v` /
+    /// `V`, `h` / `l`), then the read-only vim vocabulary over the rows
+    /// (`kludge_buffer::viewer`: motions, counts, `gg` / `G`, `yy`, `Y`,
+    /// `/` `?` `n` `N`, `z` folds).
+    fn diff_key(&mut self, key: &KeyEvent) -> Vec<Cmd> {
+        let code = key.code;
         if self.doc.sections.is_empty() {
             return match code {
                 KeyCode::Char('q') | KeyCode::Esc => vec![Cmd::Close],
@@ -994,107 +1046,203 @@ impl ReviewUi {
         }
         if let Some(p) = self.pending.take() {
             match (p, code) {
-                ('z', KeyCode::Char('c')) => self.set_collapsed(Some(self.cursor.0), Some(true)),
-                ('z', KeyCode::Char('o')) => self.set_collapsed(Some(self.cursor.0), Some(false)),
-                ('z', KeyCode::Char('a')) => self.set_collapsed(Some(self.cursor.0), None),
-                ('z', KeyCode::Char('M')) => self.set_collapsed(None, Some(true)),
-                ('z', KeyCode::Char('R')) => self.set_collapsed(None, Some(false)),
                 (']', KeyCode::Char('f')) => self.jump_file(1),
                 ('[', KeyCode::Char('f')) => self.jump_file(-1),
                 _ => {}
             }
             return Vec::new();
         }
-        let page = self.viewport.saturating_sub(1).max(1) as i64;
-        let total = self.doc.total() as i64;
-        let mv = |ui: &mut Self, d: i64| {
-            let g = (ui.cursor_g() as i64 + d).clamp(0, (total - 1).max(0));
-            ui.set_cursor_g(g as u32);
-        };
-        match code {
-            KeyCode::Char('q') => return vec![Cmd::Close],
-            KeyCode::Esc => {
-                if self.visual.take().is_none() {
-                    return vec![Cmd::Close];
+        if !self.keys.is_pending() {
+            match code {
+                KeyCode::Char('q') => return vec![Cmd::Close],
+                KeyCode::Esc => {
+                    if self.visual.take().is_none() {
+                        return vec![Cmd::Close];
+                    }
+                    self.visual_col = None;
+                    return Vec::new();
                 }
-            }
-            KeyCode::Char('R') => return vec![Cmd::Reload],
-            KeyCode::Char('j') | KeyCode::Down => mv(self, 1),
-            KeyCode::Char('k') | KeyCode::Up => mv(self, -1),
-            KeyCode::PageDown => mv(self, page),
-            KeyCode::PageUp => mv(self, -page),
-            KeyCode::Char('g') | KeyCode::Home => self.set_cursor_g(0),
-            KeyCode::Char('G') | KeyCode::End => self.set_cursor_g((total - 1).max(0) as u32),
-            KeyCode::Char('J') => self.jump_hunk(true),
-            KeyCode::Char('K') => self.jump_hunk(false),
-            KeyCode::Char(c @ ('z' | ']' | '[')) => self.pending = Some(c),
-            // Split layout: `h` / `l` scroll both halves; `h` at the
-            // left edge still goes to the file list.
-            KeyCode::Char('h') | KeyCode::Left if self.doc.split() && self.hscroll > 0 => {
-                self.hscroll = self.hscroll.saturating_sub(HSCROLL_STEP);
-            }
-            KeyCode::Char('l') | KeyCode::Right if self.doc.split() => self.scroll_right(),
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.focus = Focus::List;
-                self.list_cursor = self.cursor.0;
-            }
-            KeyCode::Char('t') => self.toggle_split(),
-            KeyCode::Char('/') => self.search = Some(String::new()),
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                if let Some(q) = self.last_search.clone() {
-                    self.search_from(&q, code == KeyCode::Char('n'));
+                KeyCode::Char('R') => return vec![Cmd::Reload],
+                KeyCode::Home => {
+                    self.set_cursor_g(0);
+                    return Vec::new();
                 }
-            }
-            KeyCode::Char('v') => return self.mark_viewed_and_advance(),
-            KeyCode::Char('V') => {
-                self.visual = match self.visual {
-                    Some(_) => None,
-                    None => Some(self.cursor),
+                KeyCode::End => {
+                    let total = self.doc.total();
+                    self.set_cursor_g(total.saturating_sub(1));
+                    return Vec::new();
                 }
-            }
-            KeyCode::Char('o') => match self.open_line() {
-                Some(Ok((path, line))) => return vec![Cmd::Open { path, line }],
-                Some(Err(e)) => self.message = Some(e),
-                None => {}
-            },
-            KeyCode::Char('y') => {
-                if let Some(t) = self.row_text(self.cursor_g()) {
-                    return vec![Cmd::Yank(t)];
+                KeyCode::Char('J') => {
+                    self.jump_hunk(true);
+                    return Vec::new();
                 }
-            }
-            KeyCode::Char('s') => return self.stage(false).into_iter().collect(),
-            KeyCode::Char('u') => return self.stage(true).into_iter().collect(),
-            KeyCode::Char('d') => return self.discard().into_iter().collect(),
-            KeyCode::Char('x') => {
-                let (sec, local) = self.cursor;
-                if let RowKind::Fold { run, .. } = self.doc.sections[sec].row(local) {
-                    self.doc.sections[sec].expand_fold(run);
+                KeyCode::Char('K') => {
+                    self.jump_hunk(false);
+                    return Vec::new();
+                }
+                KeyCode::Char(c @ (']' | '[')) => {
+                    self.pending = Some(c);
+                    return Vec::new();
+                }
+                // Split layout: `h` / `l` scroll both halves; `h` at the
+                // left edge still goes to the file list.
+                KeyCode::Char('h') | KeyCode::Left if self.doc.split() && self.hscroll > 0 => {
+                    self.hscroll = self.hscroll.saturating_sub(HSCROLL_STEP);
+                    return Vec::new();
+                }
+                KeyCode::Char('l') | KeyCode::Right if self.doc.split() => {
+                    self.scroll_right();
+                    return Vec::new();
+                }
+                // Unified: `h` is a motion; at column 0 it goes to the list.
+                KeyCode::Char('h') | KeyCode::Left
+                    if self.doc.split() || (self.keys.col == 0 && self.visual.is_none()) =>
+                {
+                    self.focus = Focus::List;
+                    self.list_cursor = self.cursor.0;
+                    return Vec::new();
+                }
+                KeyCode::Char('t') => {
+                    self.toggle_split();
+                    return Vec::new();
+                }
+                KeyCode::Char('m') => return self.mark_viewed_and_advance(),
+                KeyCode::Char(k @ ('v' | 'V')) => {
+                    let char_kind = k == 'v';
+                    let same = self.visual.is_some() && self.visual_col.is_some() == char_kind;
+                    if same {
+                        self.visual = None;
+                        self.visual_col = None;
+                    } else {
+                        if self.visual.is_none() {
+                            self.visual = Some(self.cursor);
+                        }
+                        self.visual_col = char_kind.then_some(self.keys.col);
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('y') if self.visual.is_some() => {
+                    let Some((a, b, kind)) = self.selection() else {
+                        return Vec::new();
+                    };
+                    self.visual = None;
+                    self.visual_col = None;
+                    let (text, _) = kludge_buffer::viewer::span_text(self, a, b, kind);
+                    // The cursor goes to the start, as in vim.
+                    self.set_cursor_g(a.row as u32);
+                    if kind == SelKind::Char {
+                        self.keys.col = a.col;
+                    }
+                    return vec![Cmd::Yank(text)];
+                }
+                KeyCode::Char('o') => {
+                    match self.open_line() {
+                        Some(Ok((path, line))) => return vec![Cmd::Open { path, line }],
+                        Some(Err(e)) => self.message = Some(e),
+                        None => {}
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('s') => return self.stage(false).into_iter().collect(),
+                KeyCode::Char('u') => return self.stage(true).into_iter().collect(),
+                KeyCode::Char('d') => return self.discard().into_iter().collect(),
+                KeyCode::Char('x') => {
+                    let (sec, local) = self.cursor;
+                    if let RowKind::Fold { run, .. } = self.doc.sections[sec].row(local) {
+                        self.doc.sections[sec].expand_fold(run);
+                        self.doc.reindex();
+                        self.clamp_anchors();
+                        self.ensure_visible();
+                    } else {
+                        self.message = Some("`x` expands a `... unchanged lines` row".into());
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('X') => {
+                    let sec = self.cursor.0;
+                    self.doc.sections[sec].expand_all();
                     self.doc.reindex();
                     self.clamp_anchors();
                     self.ensure_visible();
-                } else {
-                    self.message = Some("`x` expands a `... unchanged lines` row".into());
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+        let page = self.viewport.saturating_sub(1).max(1) as usize;
+        let mut keys = std::mem::take(&mut self.keys);
+        let mut row = self.cursor_g() as usize;
+        let act = keys.key(key, &mut row, self, page);
+        self.keys = keys;
+        if row != self.cursor_g() as usize {
+            self.set_cursor_g(row as u32);
+        }
+        match act {
+            ViewerAct::Pass | ViewerAct::Moved => {}
+            ViewerAct::Yank { text, .. } => return vec![Cmd::Yank(text)],
+            ViewerAct::YankAll => {
+                let total = self.doc.total() as usize;
+                let (text, _) = kludge_buffer::viewer::span_text(
+                    self,
+                    Pos::new(0, 0),
+                    Pos::new(total.saturating_sub(1), 0),
+                    SelKind::Line,
+                );
+                return vec![Cmd::Yank(text)];
+            }
+            ViewerAct::Search { back } => {
+                self.search = Some(String::new());
+                self.search_back = back;
+            }
+            ViewerAct::Next { back } => {
+                if let Some((q, was_back)) = self.last_search.clone() {
+                    self.search_from(&q, was_back == back);
                 }
             }
-            KeyCode::Char('X') => {
-                let sec = self.cursor.0;
-                self.doc.sections[sec].expand_all();
-                self.doc.reindex();
-                self.clamp_anchors();
-                self.ensure_visible();
-            }
-            _ => {}
+            ViewerAct::Chord('z', c) => match c {
+                'c' => self.set_collapsed(Some(self.cursor.0), Some(true)),
+                'o' => self.set_collapsed(Some(self.cursor.0), Some(false)),
+                'a' => self.set_collapsed(Some(self.cursor.0), None),
+                'M' => self.set_collapsed(None, Some(true)),
+                'R' => self.set_collapsed(None, Some(false)),
+                'z' => {
+                    let g = self.cursor_g();
+                    let half = (self.viewport as u32 / 2).max(1);
+                    self.set_scroll_g(g.saturating_sub(half));
+                }
+                _ => {}
+            },
+            ViewerAct::Chord(..) => {}
         }
         Vec::new()
+    }
+}
+
+/// The review's rows as the viewer walks them: one row per drawn row
+/// (headers, folds and notes are empty text), a row's text the code
+/// line it shows (a split pair: its new side).
+impl ViewLines for ReviewUi {
+    fn line_count(&self) -> usize {
+        (self.doc.total() as usize).max(1)
+    }
+    fn line_text(&self, row: usize) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(self.row_text(row as u32).unwrap_or_default())
     }
 }
 
 /// Key reference for the review view (help modal + hints). No Ctrl / Alt.
 pub const KEYS: &[(&str, &str)] = &[
     ("j / k", "Move one row (file list or diff)"),
+    (
+        "h j k l w b e W B E 0 ^ $ { } %",
+        "vim motions over the diff (read-only, a column cursor; counts: 3j)",
+    ),
     ("J / K", "Next / previous hunk"),
     ("] f / [ f", "Next / previous file (the file list follows)"),
-    ("g / G, PgUp / PgDn", "Top / bottom, page up / down"),
+    (
+        "gg / G, PgUp / PgDn, zz",
+        "Top / bottom, page up / down, centre",
+    ),
     (
         "zc / zo / za",
         "Collapse / expand / toggle the current file",
@@ -1105,24 +1253,33 @@ pub const KEYS: &[(&str, &str)] = &[
         "On a `... unchanged lines` row: show 20 more lines above and below",
     ),
     ("X", "Expand every fold in the current file"),
-    ("/ then n / N", "Search the diff; next / previous match"),
     (
-        "v",
-        "Mark the file viewed and jump to the next unviewed one (toggles in the list)",
+        "/ or ? then n / N",
+        "Search the diff forward / back; next / previous match",
+    ),
+    (
+        "m",
+        "Mark the file viewed and jump to the next unviewed one (v / m toggle it in the list)",
     ),
     ("o", "Open the file in the Editor at this line"),
-    ("y", "Yank the line"),
+    (
+        "v / V, y, yy, Y",
+        "Select characters / rows and yank them; yank the line; yank the whole review",
+    ),
     (
         "s / u",
         "Stage / unstage the hunk (work-tree reviews; `u` in the staged review)",
     ),
-    ("V then s / u", "Stage / unstage just the selected lines"),
+    (
+        "V (or v) then s / u",
+        "Stage / unstage just the selected lines",
+    ),
     (
         "d, V then d",
         "Discard the hunk / the selected lines from the work tree (unstaged review; y/N confirm; the index is untouched)",
     ),
     (
-        "h / l, Enter",
+        "h (column 0) / l, Enter",
         "File list / diff; Enter or l on a file jumps to it",
     ),
     ("c (list)", "Collapse / expand that file"),
@@ -1197,6 +1354,57 @@ mod tests {
         ui
     }
 
+    /// Plan test 7: the review diff is a read-only vim viewer - `V j y`
+    /// yanks two rows, `v e y` a word, `Y` everything, `i` does nothing,
+    /// `/` and `?` search, motions move a column cursor, counts work.
+    #[test]
+    fn the_review_diff_is_a_vim_viewer() {
+        let mut ui = ready();
+        let row = |ui: &ReviewUi| ui.row_text(ui.cursor_g()).unwrap_or_default();
+        // `/changed`: the first change, `?` back from the second.
+        for c in "/changed".chars() {
+            ui.handle_key(&key(c));
+        }
+        ui.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(row(&ui), "changed 20", "the added side of the change");
+        ui.handle_key(&key('k'));
+        assert_eq!(row(&ui), "line 20", "the removed side above it");
+        let g = ui.cursor_g();
+        // `V j y`: the removal and its addition.
+        let cmds: Vec<Cmd> = "Vjy".chars().flat_map(|c| ui.handle_key(&key(c))).collect();
+        assert_eq!(cmds, vec![Cmd::Yank("line 20\nchanged 20".into())]);
+        // `i` does nothing.
+        assert!(ui.handle_key(&key('i')).is_empty());
+        assert_eq!(ui.cursor_g(), g);
+        // `j` onto `changed 20`, `w` to `20`, `v e y` copies it.
+        ui.handle_key(&key('j'));
+        ui.handle_key(&key('w'));
+        assert_eq!(ui.keys.col, 8);
+        let cmds: Vec<Cmd> = "vey".chars().flat_map(|c| ui.handle_key(&key(c))).collect();
+        assert_eq!(cmds, vec![Cmd::Yank("20".into())]);
+        // `yy` the line; `3j` moves three rows; `gg` the top.
+        let cmds: Vec<Cmd> = "0yy".chars().flat_map(|c| ui.handle_key(&key(c))).collect();
+        assert_eq!(cmds, vec![Cmd::Yank("changed 20".into())]);
+        let before = ui.cursor_g();
+        "3j".chars().for_each(|c| {
+            ui.handle_key(&key(c));
+        });
+        assert_eq!(ui.cursor_g(), before + 3);
+        "gg".chars().for_each(|c| {
+            ui.handle_key(&key(c));
+        });
+        assert_eq!(ui.cursor_g(), 0);
+        for c in "?changed 80".chars() {
+            ui.handle_key(&key(c));
+        }
+        ui.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(row(&ui), "changed 80", "? wraps back from the top");
+        assert_eq!(ui.current_section(), 2, "to the last file");
+        match ui.handle_key(&key('Y')).as_slice() {
+            [Cmd::Yank(t)] => assert!(t.contains("changed 80") && t.contains("a.rs")),
+            other => panic!("{other:?}"),
+        }
+    }
     // 3. Sections: zc / zM / zR and the sticky header.
     #[test]
     fn zc_collapses_the_current_file_and_zm_zr_do_all() {
@@ -1297,15 +1505,15 @@ mod tests {
         }
     }
 
-    // 6. `v` advances to the next unviewed file.
+    // 6. `m` advances to the next unviewed file (`v` is the viewer's select).
     #[test]
-    fn v_marks_and_advances_to_the_next_unviewed() {
+    fn m_marks_and_advances_to_the_next_unviewed() {
         let mut ui = ready();
         ui.viewed.insert("b.rs".into());
-        assert_eq!(ui.handle_key(&key('v')), vec![Cmd::SaveViewed]);
+        assert_eq!(ui.handle_key(&key('m')), vec![Cmd::SaveViewed]);
         assert!(ui.viewed.contains("a.rs"));
         assert_eq!(ui.current_section(), 2, "b.rs was already viewed");
-        ui.handle_key(&key('v'));
+        ui.handle_key(&key('m'));
         assert_eq!(ui.message.as_deref(), Some("all files viewed"));
     }
 

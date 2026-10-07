@@ -36,6 +36,7 @@ pub mod export;
 pub mod jobs;
 pub mod mock;
 pub mod s3;
+pub mod scoped;
 pub mod valkey;
 pub mod views;
 pub mod window;
@@ -519,7 +520,8 @@ impl CloudTab {
             .masked_field("password", password)
             .field("timeout ms", &c.timeout_ms.to_string())
             .toggle("TLS", c.tls)
-            .toggle("IAM auth", c.iam);
+            .toggle("IAM auth", c.iam)
+            .field("cache name", c.cache.as_deref().unwrap_or(""));
         sync_conn_form(&mut form);
         self.mode = Mode::ConnForm {
             old: old.map(|c| c.name.clone()),
@@ -563,6 +565,9 @@ impl CloudTab {
         if c.iam && form.value(USER).trim().is_empty() {
             return Err("user: IAM auth signs the token for a user - type it".into());
         }
+        // aws + IAM: the cache the token is signed for (empty = the
+        // host's first label).
+        c.cache = c.iam.then(|| form.value(CACHE).to_string());
         // Not in the form: a v1 URL's `/db` (or the CLI's `--db`) stays.
         c.db = stored.and_then(|s| s.db);
         let c = c.checked()?;
@@ -1400,6 +1405,13 @@ impl CloudTab {
         if v == ViewId::Valkey && focus == Focus::Left && self.conn_key(&key) {
             return;
         }
+        // The detail is a vim viewer: digits are counts, `?` searches
+        // back, and a half-typed count / chord owns the next key.
+        if focus == Focus::Detail
+            && (matches!(key.code, KeyCode::Char('0'..='9' | '?')) || self.detail_pending(v))
+        {
+            return self.detail_key(key);
+        }
         match key.code {
             KeyCode::Char(c @ '1'..='3') => {
                 return self.switch(ViewId::ALL[(c as u8 - b'1') as usize]);
@@ -1592,6 +1604,20 @@ impl CloudTab {
             }
             _ => p.prompt = Some((kind, q)),
         }
+    }
+
+    fn detail_pending(&self, v: ViewId) -> bool {
+        self.view_ref(v)
+            .base()
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.view.keys.is_pending())
+    }
+
+    /// The detail pane has the keys (counts and `?` are its own then).
+    fn detail_focused(&self) -> bool {
+        let base = self.view_ref(self.view).base();
+        base.focus == Focus::Detail && base.detail.is_some()
     }
 
     fn detail_key(&mut self, key: KeyEvent) {
@@ -2071,12 +2097,14 @@ impl Tab for CloudTab {
     }
 
     fn claims_digit_key(&self, c: char) -> bool {
-        !self.captures_input() && matches!(c, '1'..='3')
+        // The detail takes every digit as a count (a vim viewer).
+        !self.captures_input() && (matches!(c, '1'..='3') || self.detail_focused())
     }
 
     fn claims_help_key(&self) -> bool {
-        // `?` is the Valkey value search; F1 / `<leader> ?` still help.
-        self.view == ViewId::Valkey
+        // `?` is the Valkey value search, and the detail's backward
+        // search; F1 / `<leader> ?` still help.
+        self.view == ViewId::Valkey || self.detail_focused()
     }
 
     /// The focused pane / popup's keys, short.
@@ -2100,7 +2128,11 @@ impl Tab for CloudTab {
                         "Valkey / S3 / DynamoDB view (<leader> N still jumps tabs)",
                     ),
                     ("] / [", "Next / previous pane: left, middle, detail"),
-                    ("j/k  g/G  PgDn/PgUp", "Move in the list, or the detail"),
+                    ("j/k  g/G  PgDn/PgUp", "Move in the list"),
+                    (
+                        "h j k l w b e 0 $ gg G { } % v V y yy Y / ? n N",
+                        "The detail is a read-only vim viewer (also over a . filter and a ? hit); digits are counts there",
+                    ),
                     (
                         "Enter / l",
                         "Drill in: a namespace / bucket / table, a prefix, a key / object / item",
@@ -2122,7 +2154,7 @@ impl Tab for CloudTab {
                         "m",
                         "Middle: the next page (also loaded at the end of the list)",
                     ),
-                    ("y", "Copy the row (list) or the line / V range (detail)"),
+                    ("y", "Copy the row (list); in the detail yy / v V y / Y"),
                     (
                         "s",
                         "Export what the pane shows (asks for a path and a format)",
@@ -2150,16 +2182,30 @@ impl Tab for CloudTab {
             HelpSection {
                 title: "Cloud detail",
                 bindings: vec![
+                    (
+                        "h j k l w b e W B E 0 ^ $",
+                        "vim motions over the shown value (read-only); counts: 3j",
+                    ),
+                    (
+                        "gg G { } % PgUp PgDn zz",
+                        "Top / bottom, paragraphs, the matching bracket, a page, centre",
+                    ),
                     ("z a/o/c/M/R", "Fold: toggle / open / close / all / none"),
-                    ("/  n / N", "Search the value; next / previous hit"),
-                    ("V  y / Y", "Select lines; copy them / the whole value"),
+                    (
+                        "/ ?  n / N",
+                        "Search the value forward / back; next / previous hit",
+                    ),
+                    (
+                        "v / V  y  yy  Y",
+                        "Select chars / lines and copy; the line; the whole value",
+                    ),
                     ("f", "Full size (f / q / Esc back)"),
                     (".", "JSON path filter (.a.b[0]; . alone clears)"),
                     ("r", "DynamoDB item: raw attribute-typed JSON / plain"),
                     ("m", "S3 object: read the next 1 MB"),
                     (
-                        "h / l  z h / z l",
-                        "Scroll sideways; h at the left edge goes back",
+                        "z h / z l",
+                        "Scroll sideways; h at column 0 (or Backspace) goes back",
                     ),
                 ],
             },
@@ -2230,12 +2276,15 @@ mod conn_field {
     pub const TIMEOUT: usize = 6;
     pub const TLS: usize = 7;
     pub const IAM: usize = 8;
+    pub const CACHE: usize = 9;
 }
 
 /// The connection form after a key: `aws` has TLS on for good and an
 /// `IAM auth` toggle - on, the password is off (the token is signed) and
-/// the user is required on submit; off, the password is the cluster's
-/// auth token. `manual`: password and TLS editable, no IAM.
+/// the user is required on submit and `cache name` (the ElastiCache cache
+/// the token is signed for; empty = the host's first label) is editable;
+/// off, the password is the cluster's auth token. `manual`: password and
+/// TLS editable, no IAM, no cache name.
 fn sync_conn_form(form: &mut Form) {
     use conn_field::*;
     if ConnAuth::parse(form.value(SECTION)) == Some(ConnAuth::Aws) {
@@ -2244,11 +2293,14 @@ fn sync_conn_form(form: &mut Form) {
         form.set_disabled(IAM, None);
         let note = form.is_on(IAM).then_some("- IAM token -");
         form.set_disabled(PASSWORD, note);
+        let cache = (!form.is_on(IAM)).then_some("IAM auth only");
+        form.set_disabled(CACHE, cache);
     } else {
         form.set_disabled(PASSWORD, None);
         form.set_disabled(TLS, None);
         form.set_on(IAM, false);
         form.set_disabled(IAM, Some("manual: n/a"));
+        form.set_disabled(CACHE, Some("manual: n/a"));
     }
 }
 
@@ -2267,7 +2319,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "n",
         "add",
-        "Add a Valkey connection (alias, section, host, port, user, password, timeout, TLS), section from the cursor",
+        "Add a Valkey connection (alias, section, host, port, user, password, timeout, TLS, IAM auth, cache name), section from the cursor",
     ),
     (
         "e",
@@ -2307,7 +2359,11 @@ const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
 ];
 
 const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Buckets / tables"),
+    (
+        "j / k",
+        "move",
+        "Buckets / tables (S3_BUCKETS / DYNAMODB_TABLES when set: configured)",
+    ),
     ("Enter / l", "open", "List its objects / items"),
     ("/", "filter", "Filter live"),
     ("y", "copy", "Copy the name"),
@@ -2372,13 +2428,26 @@ const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
 ];
 
 const CLOUD_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k  g / G", "scroll", "Lines of the value"),
-    ("za zM zR", "fold", "Toggle / close all / open all"),
-    ("/ n N", "search", "Search the value; next / previous hit"),
     (
-        "V  y / Y",
+        "h j k l w b e 0 $",
+        "move",
+        "vim motions over the shown value (read-only; W B E ^ too, counts: 3j)",
+    ),
+    (
+        "gg G { } % PgUp PgDn zz",
+        "jump",
+        "Top / bottom, paragraphs, the matching bracket, a page, centre",
+    ),
+    ("za zM zR", "fold", "Toggle / close all / open all"),
+    (
+        "/ ? n N",
+        "search",
+        "Search the value forward / back; next / previous hit",
+    ),
+    (
+        "v V y  yy  Y",
         "copy",
-        "Select lines; copy them / the whole value",
+        "Select chars / lines and copy; the line; the whole value (the filtered one after .)",
     ),
     (
         "f",
@@ -2392,7 +2461,11 @@ const CLOUD_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("r", "raw", "DynamoDB: raw attribute-typed JSON / plain"),
     ("m", "more", "S3: read the next 1 MB"),
-    ("h / Backspace", "back", "Back to the list"),
+    (
+        "h at col 0 / Backspace / Esc",
+        "back",
+        "Back to the list (digits are counts here: [ first to switch views)",
+    ),
 ];
 
 const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[

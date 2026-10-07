@@ -51,7 +51,7 @@ Each pane has a vim/emacs-style modeline at its bottom:
 - **Mode badge** colored by mode (NORMAL/INSERT/VISUAL/SEARCH).
 - **Path** relative to cwd when possible (so long absolute paths
   don't blow out the line).
-- `[+]` dirty marker, `[RO]` for read-only buffers.
+- `[+]` dirty marker, ` read-only` for read-only buffers (the viewer rule: `Buffer::readonly`).
 - **Cursor position** (1-based row:col).
 - **Git branch** when the file lives under a `.git` repo (walks up
   looking for `.git/HEAD`; shows `git:<branch>` or a 7-char SHA in

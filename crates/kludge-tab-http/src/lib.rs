@@ -2453,6 +2453,11 @@ impl HttpTab {
                 KeyCode::Char('r') => return self.open_runs(),
                 KeyCode::Esc => return,
                 KeyCode::Char('g') => {
+                    // The response body is a vim viewer: it reads `gg`
+                    // as its own two keys.
+                    if self.resp_viewer_focused() {
+                        self.route_key(*key);
+                    }
                     self.route_key(*key);
                     return;
                 }
@@ -4983,6 +4988,16 @@ impl Tab for HttpTab {
         matches!(self.focused, Pane::Request | Pane::Response) && self.ws_session.is_none()
     }
 
+    fn claims_digit_key(&self, _c: char) -> bool {
+        // The response body is a vim viewer: digits are counts.
+        self.resp_viewer_focused()
+    }
+
+    fn claims_help_key(&self) -> bool {
+        // ... and `?` searches back (F1 / `<leader> ?` still help).
+        self.resp_viewer_focused()
+    }
+
     /// The request strip, for the next session in this directory.
     fn checkpoint(&mut self) {
         self.save_strip();
@@ -5417,16 +5432,16 @@ impl Tab for HttpTab {
             Pane::Response => {
                 v.push(("Tab/H/L", "section"));
                 v.push(("f", "full size"));
-                v.push(("j/k gg/G", "scroll"));
-                v.push(("h/l", "scroll sideways"));
+                v.push(("hjkl w b e 0 $", "vim motions"));
+                v.push(("gg/G { } %", "jump"));
                 v.push(("za/zM/zR", "folds"));
-                v.push(("/ n/N", "search"));
-                v.push(("y/V/Y/yh", "copy line/lines/body/headers"));
+                v.push(("/ ? n/N", "search"));
+                v.push(("v/V y yy Y yh", "copy sel/line/body/headers"));
                 v.push(("o", "open in Editor"));
                 v.push(("s", "save body (after a response)"));
                 v.push((".", "JSON filter"));
                 v.push(("x", "extract to profile var"));
-                v.push(("e/D", "save example / diff"));
+                v.push(("+/D", "save example / diff"));
                 v.push(("Esc", "stop a stream"));
             }
         }
@@ -5786,9 +5801,20 @@ impl Tab for HttpTab {
                         "Search the whole body (smart case), count in the title",
                     ),
                     ("n / N", "Next / previous match"),
-                    ("V", "Select lines (y copies them, Esc clears)"),
-                    ("y", "Copy the line (a closed fold: the whole block)"),
-                    ("yh", "Copy the headers"),
+                    (
+                        "h j k l w b e W B E 0 ^ $ gg G { } % PgUp PgDn zz",
+                        "vim motions over the body (read-only), with counts",
+                    ),
+                    ("? / N", "Search backward"),
+                    (
+                        "v / V",
+                        "Select characters / lines (y copies them, Esc clears)",
+                    ),
+                    (
+                        "yy",
+                        "Copy the line (a closed fold: the whole block); y + a motion",
+                    ),
+                    ("yh / yc", "Copy the headers / the request as curl"),
                     ("Y", "Copy the body"),
                     ("o", "Open the body in the Editor tab as a scratch buffer"),
                     (
@@ -5803,7 +5829,7 @@ impl Tab for HttpTab {
                         "x",
                         "Extract the JSON value on the line into a profile var (key, value, http/env)",
                     ),
-                    ("e", "Save the response as a named example on the request"),
+                    ("+", "Save the response as a named example on the request"),
                     (
                         "D",
                         "Diff the response against the newest example (n/N hunk, < / > example, D/q back)",
@@ -8859,23 +8885,31 @@ const HTTP_TREE_HERE: &[kludge_tab_api::HereKey] = &[
 
 /// The response pane.
 const HTTP_RESPONSE_HERE: &[kludge_tab_api::HereKey] = &[
+    ("Tab / H / L", "sub-tab", "Body / Headers / Cookies / Logs"),
     (
-        "Tab / H / L",
-        "sub-tab",
-        "Body / Headers / Cookies / Logs",
+        "h j k l  w b e  0 ^ $",
+        "move",
+        "vim motions over the body (W B E too; counts: 3j)",
     ),
-    ("j / k  gg / G", "scroll", "Lines of the body; top / bottom"),
-    ("h / l", "sideways", "Scroll left / right"),
     (
-        "za zM zR",
+        "gg G  { }  %  PgUp PgDn  zz",
+        "jump",
+        "Top / bottom, paragraphs, the matching bracket, a page, centre",
+    ),
+    (
+        "za zM zR  zh zl",
         "fold",
-        "Toggle the fold / close all / open all (JSON)",
+        "Toggle the fold / close all / open all (JSON); scroll sideways",
     ),
-    ("/ n N", "search", "Search the body; next / previous hit"),
     (
-        "y / V / Y / yh",
+        "/ ? n N",
+        "search",
+        "Search the body forward / back; next / previous hit",
+    ),
+    (
+        "v V y  yy  Y  yh yc",
         "copy",
-        "The line / a range / the body / the headers",
+        "Select chars / lines and copy; the line; the body; the headers; as curl",
     ),
     (
         "f",
@@ -8895,7 +8929,7 @@ const HTTP_RESPONSE_HERE: &[kludge_tab_api::HereKey] = &[
         "Save the value under the cursor as a profile var",
     ),
     (
-        "e / D",
+        "+ / D",
         "example / diff",
         "Save as an example / diff against one",
     ),

@@ -27,6 +27,8 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 
 use kludge_agents::embeddings::EmbeddingClient;
+use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
+use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome};
 use kludge_storage::{KvStore, VectorRow, VectorStore};
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction};
@@ -180,6 +182,12 @@ pub struct NotesTab {
     list_cursor: usize,
     focus: Pane,
     detail: Option<NotePayload>,
+    /// The focused note's body as a read-only vim viewer
+    /// (`kludge_buffer::viewer`), rebuilt when the body changes.
+    detail_pane: Option<ViewerPane>,
+    /// Where the detail viewer's yanks go (the editor's registers:
+    /// unnamed = the system clipboard).
+    regs: Registers,
 
     mode: Mode,
     last_status: Option<String>,
@@ -249,6 +257,8 @@ impl NotesTab {
             list_cursor: 0,
             focus: Pane::List,
             detail: None,
+            detail_pane: None,
+            regs: Registers::new(),
             mode: Mode::Browse,
             last_status: None,
             tx,
@@ -669,11 +679,10 @@ impl NotesTab {
                         Some("no note selected to attach to".into());
                 }
             }
-            // `da` removes the Nth attachment (chord: `d` then digit).
-            // Distinct from `d` alone (which fires DeleteConfirm via
-            // the case above) — that lives on the List pane; this
-            // lives in the Detail pane.
-            KeyCode::Char('a') if matches!(self.focus, Pane::Detail) => {
+            // `a` then a digit removes the Nth attachment. From the list:
+            // in the detail pane `a` is an (inert) edit key of the
+            // read-only viewer.
+            KeyCode::Char('a') => {
                 if self.detail_has_attachments() {
                     self.mode = Mode::DetachPending;
                 } else {
@@ -685,6 +694,69 @@ impl NotesTab {
         }
     }
 
+    /// The detail pane has the keys in browse mode: a read-only vim
+    /// viewer over the note's body (digits are counts, `?` searches back).
+    fn notes_viewer_focused(&self) -> bool {
+        matches!(self.mode, Mode::Browse) && self.focus == Pane::Detail && self.detail.is_some()
+    }
+
+    /// The viewer over the focused note's body, (re)built when it changed.
+    fn ensure_detail_pane(&mut self) -> Option<&mut ViewerPane> {
+        let body = self.detail.as_ref()?.body_md.as_str();
+        let stale = self.detail_pane.as_ref().is_none_or(|p| p.doc.text != body);
+        if stale {
+            self.detail_pane = Some(ViewerPane::new(JsonDoc::plain(body.to_string(), "md")));
+        }
+        self.detail_pane.as_mut()
+    }
+
+    /// Yanks go to `regs` (tests: a store over an in-memory clipboard).
+    #[doc(hidden)]
+    pub fn set_registers(&mut self, regs: Registers) {
+        self.regs = regs;
+    }
+
+    /// One key for the detail viewer. The note's own keys that don't
+    /// collide with the vocabulary stay (`f` follow, `P` pin, `t` / `C`
+    /// filters, `s` search, `R`); `Enter` edits, `h` at column 0 and `Esc`
+    /// go back to the list. Whether it took the key.
+    fn detail_view_key(&mut self, k: &crossterm::event::KeyEvent) -> bool {
+        let regs = self.regs.clone();
+        let Some(pane) = self.ensure_detail_pane() else {
+            return false;
+        };
+        if !pane.busy() {
+            match k.code {
+                KeyCode::Char('h') | KeyCode::Left if pane.at_left_edge() => {
+                    self.focus = Pane::List;
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.start_edit();
+                    return true;
+                }
+                KeyCode::Tab | KeyCode::Char('f' | 'P' | 't' | 'C' | 's' | 'R') => return false,
+                _ => {}
+            }
+        }
+        match pane.key(k, &regs) {
+            PaneKey::Pass => {
+                if k.code == KeyCode::Esc {
+                    if pane.view.search.take().is_none() {
+                        self.focus = Pane::List;
+                    }
+                    return true;
+                }
+                // An edit key (`i a o d c x p u`) does nothing here.
+                matches!(k.code, KeyCode::Char(c) if kludge_buffer::viewer::EDIT_KEYS.contains(&c))
+            }
+            PaneKey::Done => true,
+            PaneKey::Note(n) | PaneKey::Error(n) => {
+                self.last_status = Some(n);
+                true
+            }
+        }
+    }
     fn detail_has_attachments(&self) -> bool {
         self.detail
             .as_ref()
@@ -1307,9 +1379,26 @@ impl NotesTab {
         } else {
             title
         };
+        // The body is a read-only vim viewer in browse mode; a note with
+        // images keeps the inline image layout until the pane is focused.
+        let segments = parse_body_segments(&body);
+        let has_images = segments
+            .iter()
+            .any(|s| matches!(s, BodySegment::ImageRef { .. }));
+        let viewer =
+            matches!(self.mode, Mode::Browse) && self.detail.is_some() && (focused || !has_images);
+        let shown_title = match self.ensure_detail_pane().filter(|_| viewer) {
+            Some(pane) => format!(
+                "{display_title}  L{}/{} {}",
+                pane.view.cursor + 1,
+                pane.doc.lines(),
+                pane.view.mode_label()
+            ),
+            None => display_title.clone(),
+        };
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(display_title.clone())
+            .title(shown_title)
             .border_style(border_style(focused));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1339,8 +1428,21 @@ impl NotesTab {
         // `ratatui-image` widgets can't share a Paragraph with
         // text — they need their own area — so we stack segments
         // top-down. Bottom overflow is clipped with a `…` marker.
-        let segments = parse_body_segments(&body);
-        self.render_body_segments(frame, body_area, &segments, &attachments);
+        if viewer {
+            let known: BTreeSet<String> =
+                self.notes.iter().map(|n| n.title.to_lowercase()).collect();
+            if let Some(pane) = self.ensure_detail_pane() {
+                pane.render(
+                    frame,
+                    body_area,
+                    focused,
+                    false,
+                    Some(&|_, text| wiki_segments(text, &known)),
+                );
+            }
+        } else {
+            self.render_body_segments(frame, body_area, &segments, &attachments);
+        }
 
         if let Some(rect) = footer_area {
             frame.render_widget(Paragraph::new(footer_lines), rect);
@@ -1702,6 +1804,9 @@ impl NotesTab {
         if k.kind != KeyEventKind::Press {
             return;
         }
+        if self.notes_viewer_focused() && self.detail_view_key(k) {
+            return;
+        }
         match &self.mode {
             Mode::Browse => self.handle_browse_key(k.code),
             Mode::Filter(_) => self.handle_filter_key(k.code),
@@ -1754,7 +1859,7 @@ impl NotesTab {
                 ("d", "delete"),
                 ("f", "follow [[link]]"),
                 ("i", "attach image"),
-                ("da", "detach"),
+                ("a", "detach"),
                 ("P", "pin"),
                 ("t", "tag filter"),
                 ("C", "category filter"),
@@ -1772,9 +1877,13 @@ impl NotesTab {
                 bindings: vec![
                     ("j/k", "Move cursor"),
                     ("h/l", "Focus list / detail"),
+                    (
+                        "detail: h j k l w b e 0 $ gg G { } % v V y yy Y / ? n N",
+                        "The detail is a read-only vim viewer over the body (Enter edits; h at column 0 / Esc back; digits are counts there)",
+                    ),
                     ("g/G", "Top / bottom"),
-                    ("n", "New note"),
-                    ("e", "Edit selected"),
+                    ("n", "New note (from the list)"),
+                    ("e", "Edit selected (from the list; Enter in the detail)"),
                     ("d", "Delete (y to confirm)"),
                     ("R", "Reload from store"),
                     ("/", "Substring filter on title"),
@@ -1798,11 +1907,26 @@ impl NotesTab {
             HelpSection {
                 title: "Notes tab - image attachments",
                 bindings: vec![
-                    ("i", "Prompt for a file path; attach as image to the focused note"),
-                    ("da", "Detach: chord that opens a digit prompt (`0`-`9` removes the Nth)"),
-                    ("(render)", "Decoded thumbnails stack at the bottom of the detail pane; each row shows alt | dimensions | size | mime."),
-                    ("(storage)", "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only - no LanceDB blob column needed."),
-                    ("(cap)", "8MB per image; non-image files rejected at decode."),
+                    (
+                        "i",
+                        "Prompt for a file path; attach as image to the focused note",
+                    ),
+                    (
+                        "a",
+                        "Detach (from the list): opens a digit prompt (`0`-`9` removes the Nth)",
+                    ),
+                    (
+                        "(render)",
+                        "Decoded thumbnails stack at the bottom of the detail pane; each row shows alt | dimensions | size | mime.",
+                    ),
+                    (
+                        "(storage)",
+                        "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only - no LanceDB blob column needed.",
+                    ),
+                    (
+                        "(cap)",
+                        "8MB per image; non-image files rejected at decode.",
+                    ),
                 ],
             },
         ]
@@ -1821,6 +1945,7 @@ impl NotesTab {
                 ("Here: path prompt", NOTES_PROMPT_HERE)
             }
             Mode::DetachPending => ("Here: detach an image", NOTES_DETACH_HERE),
+            Mode::Browse if self.notes_viewer_focused() => ("Here: note detail", NOTES_DETAIL_HERE),
             Mode::Browse => ("Here: browse", NOTES_BROWSE_HERE),
         }
     }
@@ -1865,9 +1990,9 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
     ("s", "search", "Vector search over every note"),
     ("f", "follow link", "Follow the [[link]] under the cursor"),
     (
-        "i / da",
+        "i / a",
         "attach / detach",
-        "Attach an image file; da then 0-9 removes the Nth",
+        "Attach an image file; a then 0-9 removes the Nth (from the list)",
     ),
     ("P", "pin", "Pin the note to the top"),
     (
@@ -1876,6 +2001,37 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "Write every note as <slug>.md into a directory",
     ),
     ("R", "reload", "Re-read the notes from the store"),
+];
+
+/// The detail pane: a read-only vim viewer over the body.
+const NOTES_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "h j k l w b e 0 $",
+        "move",
+        "vim motions over the note (read-only; W B E ^ too, counts: 3j)",
+    ),
+    (
+        "gg G { } % PgUp PgDn zz",
+        "jump",
+        "Top / bottom, paragraphs, the matching bracket, a page, centre",
+    ),
+    (
+        "v V y yy Y",
+        "copy",
+        "Select chars / lines and copy; the line; the whole note (\"a: a register)",
+    ),
+    (
+        "/ ? n N",
+        "search",
+        "Search the note forward / back; next / previous",
+    ),
+    ("Enter", "edit", "Edit the note (inline vim editor)"),
+    (
+        "f / P / t / C / s",
+        "note keys",
+        "Follow a link, pin, tag / category filter, search",
+    ),
+    ("h at col 0 / Esc", "back", "Back to the list"),
 ];
 
 const NOTES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
@@ -1968,6 +2124,15 @@ impl NotesTab {
         }
     }
 
+    /// The view in front has a vim viewer focused that wants digit `c`
+    /// as a count.
+    fn front_viewer_claims(&self, c: char) -> bool {
+        match self.db_front() {
+            Some(db) => db.claims_digit_key(c),
+            None => self.notes_viewer_focused(),
+        }
+    }
+
     /// The DB view, while it is the one in front.
     fn db_front(&self) -> Option<&dyn Tab> {
         match self.view {
@@ -2035,6 +2200,7 @@ impl Tab for NotesTab {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             && let KeyCode::Char(c @ ('1' | '2' | ']' | '[')) = k.code
+            && !(matches!(c, '1' | '2') && self.front_viewer_claims(c))
         {
             let view = match c {
                 '1' => NotesView::Notes,
@@ -2083,7 +2249,18 @@ impl Tab for NotesTab {
     /// `1` / `2` are the views while nothing is being typed (`3`..`9`
     /// still jump kludge tabs).
     fn claims_digit_key(&self, c: char) -> bool {
-        self.db.is_some() && !self.captures_input() && matches!(c, '1' | '2')
+        // A viewer in front (the note's detail, the DB's) takes digits as
+        // counts.
+        self.front_viewer_claims(c)
+            || (self.db.is_some() && !self.captures_input() && matches!(c, '1' | '2'))
+    }
+
+    fn claims_help_key(&self) -> bool {
+        // ... and `?` as its backward search.
+        match self.db_front() {
+            Some(db) => db.claims_help_key(),
+            None => self.notes_viewer_focused(),
+        }
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
@@ -2404,6 +2581,38 @@ fn parse_image_line(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((alt, id.to_string()))
+}
+
+/// [`highlight_wiki_links`] as styled byte ranges (the detail viewer's
+/// row colours): `[[known]]` cyan underlined, `[[unknown]]` red.
+fn wiki_segments(line: &str, known_titles: &BTreeSet<String>) -> Vec<(usize, usize, Style)> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    let mut rest = line;
+    while let Some(open) = rest.find("[[") {
+        let Some(close) = rest[open + 2..].find("]]") else {
+            break;
+        };
+        let (s, e) = (at + open, at + open + 2 + close + 2);
+        let title = &line[s + 2..e - 2];
+        if s > at {
+            out.push((at, s, Style::default()));
+        }
+        let style = if known_titles.contains(&title.to_lowercase()) {
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Color::LightRed)
+        };
+        out.push((s, e, style));
+        at = e;
+        rest = &line[e..];
+    }
+    if at < line.len() {
+        out.push((at, line.len(), Style::default()));
+    }
+    out
 }
 
 fn highlight_wiki_links(line: &str, known_titles: &BTreeSet<String>) -> Line<'static> {
@@ -3260,6 +3469,60 @@ mod editing_esc_tests {
             .collect()
     }
 
+    /// Plan test 7: the detail pane is a read-only vim viewer - `V j y`
+    /// copies two lines into the registers, `i` (attach, on the list) and
+    /// the other edit keys do nothing there, `/` searches the body,
+    /// digits are counts and `?` is the pane's; `Enter` edits, `h` at
+    /// column 0 goes back.
+    #[test]
+    fn the_detail_is_a_vim_viewer() {
+        let mut f = fixture();
+        if let Some(d) = f.tab.detail.as_mut() {
+            d.body_md = "milk\neggs [[bread]]\nbutter\n".into();
+        }
+        let regs = Registers::in_memory();
+        f.tab.set_registers(regs.clone());
+        press(&mut f.tab, KeyCode::Char('l'));
+        assert!(f.tab.focus == Pane::Detail);
+        assert!(f.tab.claims_digit_key('3') && f.tab.claims_help_key());
+        for c in "Vjy".chars() {
+            press(&mut f.tab, KeyCode::Char(c));
+        }
+        assert_eq!(regs.get(None), "milk\neggs [[bread]]");
+        for c in "idxpua".chars() {
+            press(&mut f.tab, KeyCode::Char(c));
+        }
+        assert!(matches!(f.tab.mode, Mode::Browse), "no prompt, no editor");
+        assert_eq!(
+            f.tab.detail.as_ref().unwrap().body_md,
+            "milk\neggs [[bread]]\nbutter\n"
+        );
+        for c in "/butter".chars() {
+            press(&mut f.tab, KeyCode::Char(c));
+        }
+        press(&mut f.tab, KeyCode::Enter);
+        assert_eq!(f.tab.detail_pane.as_ref().unwrap().view.cursor, 2);
+        for c in "kwvey".chars() {
+            press(&mut f.tab, KeyCode::Char(c));
+        }
+        assert_eq!(regs.get(None), "[[");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        term.draw(|fr| f.tab.render(fr, fr.area())).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("read-only"), "{screen}");
+        press(&mut f.tab, KeyCode::Char('0'));
+        press(&mut f.tab, KeyCode::Char('h'));
+        assert!(f.tab.focus == Pane::List);
+        press(&mut f.tab, KeyCode::Char('l'));
+        press(&mut f.tab, KeyCode::Enter);
+        assert!(matches!(f.tab.mode, Mode::Editing(_)), "Enter edits");
+    }
     /// `1` / `2` switch Notes | DB (claimed from the shell while nothing
     /// is typed) and `]` / `[` cycle; the DB view gets the keys, polls,
     /// sheds and its pending action; a typing DB view keeps the digits.

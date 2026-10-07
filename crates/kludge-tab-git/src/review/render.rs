@@ -126,7 +126,7 @@ fn status_line(ui: &ReviewUi, width: u16) -> Line<'static> {
 /// (the row drops them from the end when it is narrow).
 fn footer_hints(ui: &ReviewUi) -> &'static str {
     if ui.visual_range().is_some() {
-        return "-- VISUAL --  s / u stage / unstage the lines  V / Esc cancel";
+        return "-- VISUAL --  y copy  s / u stage / unstage the lines  V / Esc cancel";
     }
     match ui.pending() {
         Some('z') => "z: c collapse  o expand  a toggle  M all collapsed  R all expanded",
@@ -134,10 +134,10 @@ fn footer_hints(ui: &ReviewUi) -> &'static str {
         Some('[') => "[: f previous file",
         _ if ui.focus == Focus::List => "j/k file  Enter/l open  v viewed  c collapse  q close",
         _ if ui.doc.split() => {
-            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  v viewed  o open  s/u stage  / search  h/l scroll  t unified  q close"
+            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  m viewed  o open  s/u stage  v/V y copy  / search  h/l scroll  t unified  q close"
         }
         _ => {
-            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x more context  v viewed  o open  s/u stage  / search  t split  h list  q close"
+            "j/k w/b/e  J/K hunk  ]f/[f file  zc/zo fold  x more context  m viewed  o open  s/u stage  v/V y copy  / search  t split  h list  q close"
         }
     }
 }
@@ -589,7 +589,22 @@ fn row_line(
                     ),
                 };
                 let em = pair_emphasis(d, run, tag, k);
-                spans.extend(styled_text(text, hl.unwrap_or(&[]), &em, bg, emph, room));
+                let mut body = styled_text(text, hl.unwrap_or(&[]), &em, bg, emph, room);
+                // The viewer's `v` selection and its cursor cell.
+                let g = ui.doc.start_of(r.sec) + r.local;
+                if let Some((from, to)) = ui.char_selection_on(g) {
+                    body = patch_chars(body, from, to, Style::default().bg(Color::Blue));
+                }
+                if is_cursor {
+                    let c = ui.keys.col;
+                    body = patch_chars(
+                        body,
+                        c,
+                        c + 1,
+                        Style::default().add_modifier(Modifier::REVERSED),
+                    );
+                }
+                spans.extend(body);
             }
             let shown: usize = spans.iter().map(|s| s.content.chars().count()).sum();
             if let Some(bg) = bg
@@ -605,6 +620,42 @@ fn row_line(
         // Pairs only exist in split layout, drawn by `split_row_line`.
         RowKind::Pair { .. } => Line::from(gutter),
     }
+}
+
+/// `spans` with `patch` laid over characters `from..to` (spans split at
+/// the edges; past the end, nothing).
+fn patch_chars(
+    spans: Vec<Span<'static>>,
+    from: usize,
+    to: usize,
+    patch: Style,
+) -> Vec<Span<'static>> {
+    if from >= to {
+        return spans;
+    }
+    let mut out = Vec::with_capacity(spans.len() + 2);
+    let mut at = 0usize;
+    for sp in spans {
+        let n = sp.content.chars().count();
+        let (s, e) = (at, at + n);
+        at = e;
+        if e <= from || s >= to {
+            out.push(sp);
+            continue;
+        }
+        let a = from.saturating_sub(s);
+        let b = (to - s).min(n);
+        let chars: Vec<char> = sp.content.chars().collect();
+        let part = |x: usize, y: usize| chars[x..y].iter().collect::<String>();
+        if a > 0 {
+            out.push(Span::styled(part(0, a), sp.style));
+        }
+        out.push(Span::styled(part(a, b), sp.style.patch(patch)));
+        if b < n {
+            out.push(Span::styled(part(b, n), sp.style));
+        }
+    }
+    out
 }
 
 /// Line-number width of section `s` (at least 3).

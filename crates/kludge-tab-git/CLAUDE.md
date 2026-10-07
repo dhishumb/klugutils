@@ -282,19 +282,20 @@ write it just queued.
 | Key | Action |
 | --- | ------ |
 | `j` / `k` | Row (file list or diff) |
+| `h j k l w b e W B E 0 ^ $ { } %` | The diff is a read-only vim viewer (`ReviewUi` implements `ViewLines` over the global rows; `keys: ViewerKeys` for the column / counts / `g` `y` `z`): a column cursor in unified (a reversed cell; `v` shades), counts |
 | `J` / `K` | Next / previous hunk (crosses files) |
 | `]f` / `[f` | Next / previous file; the list follows |
-| `g` / `G`, `PgUp` / `PgDn` | Top / bottom, page |
+| `gg` / `G`, `PgUp` / `PgDn`, `zz` | Top / bottom, page, centre |
 | `zc` / `zo` / `za` | Collapse / expand / toggle the current file |
 | `zM` / `zR` | Collapse / expand every file |
 | `x` / `X` | More context on a fold / no folds in this file |
-| `/`, `n` / `N` | Search the diff |
-| `v` | Mark viewed, jump to the next unviewed file (toggles in the list) |
+| `/` / `?`, `n` / `N` | Search the diff forward / back |
+| `m` | Mark viewed, jump to the next unviewed file (`v` / `m` toggle in the list; `v` is the viewer's select in the diff) |
 | `o` | Open in the Editor at the new-side line (`TabAction::OpenAt`) |
-| `y` | Yank the line |
-| `s` / `u`, `V` | Stage / unstage the hunk or the selected lines |
+| `v` / `V`, `y`, `yy`, `Y` | Select chars / rows and yank them (the cursor back at the start); the line; the whole review |
+| `s` / `u`, `V` (or `v`) | Stage / unstage the hunk or the selected lines |
 | `d`, `V` then `d` | Discard the hunk / lines from the work tree (unstaged review, `y/N`) |
-| `h` / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it |
+| `h` (column 0) / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it |
 | `t` | Unified / side by side (remembered for the session; unified under a 120-col diff pane) |
 | `h` / `l` (split) | Scroll both halves sideways; `h` at column 0 goes to the file list |
 | `c` (list) | Collapse / expand that file |
@@ -303,6 +304,13 @@ write it just queued.
 
 No Ctrl / Alt (the handler ignores both); `z`, `]`, `[` report their
 pending level through `Tab::which_key`.
+
+The viewer rule's tests (plan test 7): `review::tests::the_review_diff_is_a_vim_viewer`
+(`/` and `?` search, `V j y` two rows, `i` inert, `w` / `v e y` a word,
+`yy`, `3j`, `gg`, `Y`) and `parity_tests::the_preview_is_a_vim_viewer`
+(a fixture repo: `V j y` two diff lines, `i` inert, `/` / `?`, `v e y`,
+`2j`, digits and `?` claimed, `h` at column 0 leaves); the glyph guard's
+`git:preview-visual` / `git:review-visual`.
 
 ## Following the previous tab's repo
 
@@ -364,20 +372,33 @@ Hunks start **unfolded** (it's a preview); `zM` folds them all into a
 table of contents — file headers + `@@` lines + per-hunk `+ +N -M`
 summaries.
 
+The Preview is a **read-only vim viewer** (the root `CLAUDE.md` rule):
+`DiffView` implements `kludge_buffer::viewer::ViewLines` (folded hunk
+bodies skipped, a folded header yanks its hunk) and drives
+`ViewerKeys` (`DiffView::keys`: a column cursor, counts, the `v` / `V`
+selection) through `DiffView::handle_key -> DiffKey`. The tab's keys
+below go first unless a count / chord / `/` query is half typed; the
+rest is the vocabulary. The cursor is a reversed cell, the line keeps
+the `▌` gutter, a selection is shaded; the view scrolls sideways with
+the cursor (`hscroll`) instead of cutting long lines. While the Preview
+has the focus the tab claims digits (counts) and `?`, and
+`captures_input` while a `/` query is typed.
+
 | Key                     | Action                                |
 | ----------------------- | ------------------------------------- |
-| `j` / `k` / `↓` / `↑`   | Move cursor (skips folded bodies)     |
-| `gg` / `G`              | Top / bottom                          |
-| `Home` / `End`          | Top / bottom                          |
-| `Ctrl-d` / `Ctrl-u`     | Half-page down / up                   |
-| `Ctrl-f` / `Ctrl-b`, `PgDn` / `PgUp` | Full page down / up      |
+| `h j k l w b e W B E 0 ^ $` | vim motions (counts: `3j`); `j` / `k` skip folded bodies |
+| `gg` / `G`, `{ }`, `%`  | Top / bottom, paragraphs, the matching bracket |
+| `Home` / `End`, `PgDn` / `PgUp`, `zz` | Top / bottom, a page, centre (the old `Ctrl-d/u/f/b` are gone: no Ctrl) |
+| `/` / `?`, `n` / `N`    | Search the diff (smart case, wraps; a hit opens its hunk) |
+| `v` / `V`, `y`, `yy`, `Y` | Select chars / lines and copy; the line; the whole diff (`(self.clipboard)`, `last_copied`) |
 | `d`                     | Discard the hunk from the work tree (`y/N`) |
-| `V` then `d`, `Esc`     | Discard just the selected lines; `Esc` drops the selection |
+| `V` (or `v`) then `d`, `Esc` | Discard just the selected lines; `Esc` drops the selection |
 | `o`                     | Open the file in the Editor at the cursor's line |
 | `za`                    | Toggle the hunk under the cursor      |
 | `zo` / `zc`             | Open / close the hunk under the cursor |
 | `zM` / `zR`             | Fold all / unfold all                 |
-| `B` / `S` / `L`         | Leave the diff pane (focus Branches/Status/Log) |
+| `gb`                    | Blame (the viewer's `Chord('g', 'b')`) |
+| `h` at column 0 / `S` / `L` / `O` / `Z` | Leave the diff pane (`B` is the WORD-back motion here now) |
 
 ## Pane keys (lazygit parity, v3.23)
 

@@ -44,6 +44,9 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// and the docs.
 pub const PROFILE_KEYS: &[&str] = &[
     "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_S3_REGION",
+    "AWS_DYNAMODB_REGION",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
@@ -64,6 +67,12 @@ pub const PROFILE_KEYS: &[&str] = &[
     "VALKEY_TLS",
     "S3_ENDPOINT",
     "DYNAMODB_ENDPOINT",
+    "S3_BUCKETS",
+    "AWS_S3_BUCKET_PREFIXES",
+    "AWS_S3_ACCOUNT",
+    "AWS_SAML_ACCOUNT",
+    "DYNAMODB_TABLES",
+    "AWS_DYNAMODB_TABLES",
 ];
 
 /// The profile's variables as this tab sees them: the `env` part, then
@@ -155,6 +164,16 @@ impl CloudEnv {
     pub fn region(&self) -> Option<&str> {
         self.get("AWS_REGION")
             .or_else(|| self.get("AWS_DEFAULT_REGION"))
+    }
+
+    /// The per-service region override: `AWS_S3_REGION` for `s3`,
+    /// `AWS_DYNAMODB_REGION` for `dynamodb`; none for anything else.
+    pub fn service_region(&self, service: &str) -> Option<&str> {
+        match service {
+            "s3" => self.get("AWS_S3_REGION"),
+            "dynamodb" => self.get("AWS_DYNAMODB_REGION"),
+            _ => None,
+        }
     }
 
     /// A true-ish value (`1`, `true`, `yes`, `on`).

@@ -35,6 +35,15 @@ impl Access {
             .or_else(|| self.env.region())
             .unwrap_or("")
     }
+
+    /// The region a `service` call is signed for and sent to: the
+    /// profile's per-service override (`AWS_S3_REGION`,
+    /// `AWS_DYNAMODB_REGION`), else [`Access::region`].
+    pub fn region_for(&self, service: &str) -> &str {
+        self.env
+            .service_region(service)
+            .unwrap_or_else(|| self.region())
+    }
 }
 
 /// Split `http[s]://host[:port][/path]` into scheme, host and path
@@ -224,5 +233,99 @@ mod tests {
             "{auth}"
         );
         assert!(auth.contains("/19700101/us-east-1/s3/aws4_request"));
+    }
+
+    fn creds_for(env: &CloudEnv) -> Creds {
+        use crate::auth::{CredentialSource, StaticKeys};
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(StaticKeys.credentials(env))
+            .unwrap()
+    }
+
+    fn header<'a>(h: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        h.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+
+    /// `AWS_DEFAULT_REGION` alone is the region; `AWS_S3_REGION` /
+    /// `AWS_DYNAMODB_REGION` override it per service - both the endpoint
+    /// host and the signed scope; static keys carry `AWS_SESSION_TOKEN`
+    /// into the signed request.
+    #[test]
+    fn regions_per_service_and_the_session_token() {
+        let pairs = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let keys = [
+            ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ("AWS_SESSION_TOKEN", "session-tok"),
+        ];
+        // The alias alone.
+        let mut v = pairs(&keys);
+        v.extend(pairs(&[("AWS_DEFAULT_REGION", "eu-central-1")]));
+        let env = CloudEnv::new("dev", v, vec![]);
+        let creds = creds_for(&env);
+        assert_eq!(creds.region, "eu-central-1");
+        assert_eq!(creds.session_token.as_deref(), Some("session-tok"));
+        let a = Access {
+            env,
+            creds: Some(creds.clone()),
+        };
+        let r = crate::s3::request(&a, "GET", "logs", "").unwrap();
+        assert_eq!(r.host, "logs.s3.eu-central-1.amazonaws.com");
+        let h = r.signed_headers(&creds, a.region_for("s3"), SystemTime::UNIX_EPOCH);
+        assert_eq!(header(&h, "x-amz-security-token"), Some("session-tok"));
+        assert!(
+            header(&h, "authorization")
+                .unwrap()
+                .contains("/19700101/eu-central-1/s3/aws4_request")
+        );
+
+        // Per-service overrides.
+        let mut v = pairs(&keys);
+        v.extend(pairs(&[
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_S3_REGION", "us-west-2"),
+            ("AWS_DYNAMODB_REGION", "ap-south-1"),
+        ]));
+        let env = CloudEnv::new("dev", v, vec![]);
+        let creds = creds_for(&env);
+        let a = Access {
+            env,
+            creds: Some(creds.clone()),
+        };
+        assert_eq!(a.region(), "us-east-1");
+        assert_eq!(a.region_for("s3"), "us-west-2");
+        assert_eq!(a.region_for("dynamodb"), "ap-south-1");
+        assert_eq!(a.region_for("elasticache"), "us-east-1");
+        let s3 = crate::s3::request(&a, "GET", "logs", "k").unwrap();
+        assert_eq!(s3.host, "logs.s3.us-west-2.amazonaws.com");
+        let h = s3.signed_headers(&creds, a.region_for(s3.service), SystemTime::UNIX_EPOCH);
+        assert_eq!(header(&h, "host"), Some("logs.s3.us-west-2.amazonaws.com"));
+        assert!(
+            header(&h, "authorization")
+                .unwrap()
+                .contains("/19700101/us-west-2/s3/aws4_request")
+        );
+        let ddb = crate::dynamo::request(&a, "Scan", &serde_json::json!({})).unwrap();
+        assert_eq!(ddb.host, "dynamodb.ap-south-1.amazonaws.com");
+        let h = ddb.signed_headers(&creds, a.region_for(ddb.service), SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            header(&h, "host"),
+            Some("dynamodb.ap-south-1.amazonaws.com")
+        );
+        assert!(
+            header(&h, "authorization")
+                .unwrap()
+                .contains("/19700101/ap-south-1/dynamodb/aws4_request")
+        );
+        // The overrides are profile keys (a change resets the views).
+        for k in ["AWS_DEFAULT_REGION", "AWS_S3_REGION", "AWS_DYNAMODB_REGION"] {
+            assert!(crate::auth::PROFILE_KEYS.contains(&k), "{k}");
+        }
     }
 }

@@ -36,8 +36,10 @@ one, `<leader> P` switches it). The tab reads the profile's **env**
 part; a key the env part doesn't set (or leaves empty) is looked up in
 its **http** part. Every profile already has the cloud keys in its env
 part, empty - `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD` (a secret),
-`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD` - so you fill in values
-rather than remember names. Valkey is not a profile key: add its
+`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `S3_BUCKETS`,
+`DYNAMODB_TABLES` - so you fill in values rather than remember names
+(profiles that predate the last two get them once at startup, the
+`cloud_keys_v3` marker; a key you delete stays deleted). Valkey is not a profile key: add its
 connections in the Valkey view (`n`, see below). The empty `VALKEY_URL`
 that 3.18 seeded is removed once at startup; a `VALKEY_URL` you set is
 never touched. Empty means unset
@@ -51,9 +53,10 @@ the profile in the Settings tab.
 
 | Key | |
 | --- | --- |
-| `AWS_REGION` | Required (`AWS_DEFAULT_REGION` also works) |
+| `AWS_REGION` | Required (`AWS_DEFAULT_REGION` is an alias: either one) |
+| `AWS_S3_REGION`, `AWS_DYNAMODB_REGION` | Optional: that service's region (endpoint and signature), else `AWS_REGION` |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Static credentials |
-| `AWS_SESSION_TOKEN` | Optional, with static temporary keys |
+| `AWS_SESSION_TOKEN` | Optional, with static temporary keys (sent as `x-amz-security-token`) |
 | `CLOUD_LOGIN_URL` | Your PingFederate SSO start URL: kludge logs in itself (see [Account login: Ping SSO](#account-login-ping-sso)) |
 | `CLOUD_LOGIN_CMD` | A login command that prints temporary credentials (see [Account login](#account-login-a-credential-process)); overrides `CLOUD_LOGIN_URL` |
 | `CLOUD_USER`, `CLOUD_PASSWORD` | Your Ping login (or the login command's `{user}` `{password}`) |
@@ -62,6 +65,8 @@ the profile in the Settings tab.
 | `STS_ENDPOINT` | Optional: another STS for the Ping login (`http(s)://host[:port]`; a VPC endpoint, a test fake) |
 | `S3_ENDPOINT` | Optional: `http://localhost:9000` for MinIO / LocalStack (path-style) |
 | `DYNAMODB_ENDPOINT` | Optional: `http://localhost:8000` for DynamoDB Local |
+| `S3_BUCKETS`, `DYNAMODB_TABLES` | Optional: the buckets / tables to browse, for a role that may not list them (see [Resource-scoped roles](#resource-scoped-roles)) |
+| `AWS_S3_BUCKET_PREFIXES`, `AWS_S3_ACCOUNT`, `AWS_SAML_ACCOUNT`, `AWS_DYNAMODB_TABLES` | Optional fallbacks when the listing is refused (same section) |
 
 Which source is used: static keys when `AWS_ACCESS_KEY_ID` is set;
 else `CLOUD_LOGIN_CMD` when set (an explicit override); else the Ping
@@ -233,6 +238,36 @@ Any language works, as long as it prints the JSON: your existing
 current credentials. kludge does the refreshing; the command only has
 to answer once.
 
+### Resource-scoped roles
+
+A role may be allowed to read some buckets and tables but not to list
+the account's (`s3:ListAllMyBuckets`, `dynamodb:ListTables`). Name them
+in the profile and the views list those instead:
+
+| Key | |
+| --- | --- |
+| `S3_BUCKETS` | Comma- or newline-separated bucket names; `s3://logs/` is read as `logs`. Set: the bucket list, and `ListBuckets` is never called |
+| `AWS_S3_BUCKET_PREFIXES` | Without `S3_BUCKETS`, only when `ListBuckets` answers `AccessDenied`: each prefix becomes `<prefix>-<account>-<region>` |
+| `AWS_S3_ACCOUNT`, `AWS_SAML_ACCOUNT`, `CLOUD_ACCOUNT` | The `<account>` above: the first one set, in this order (dashes dropped) |
+| `AWS_S3_REGION` | The `<region>` above (default `us-east-1`); also S3's region |
+| `DYNAMODB_TABLES` | Comma- or newline-separated table names. Set: the table list, and `ListTables` is never called |
+| `AWS_DYNAMODB_TABLES` | Without `DYNAMODB_TABLES`, only when `ListTables` answers `AccessDenied`: the table list (legacy name) |
+
+A list from the profile says so in the pane's border: `buckets 2
+(configured)` / `tables 3 (configured)`. Any other listing failure is
+shown as it is, never replaced by the fallback; a refused listing with
+no fallback says which key would help. Opening a bucket, an object or
+a table the role may not read shows the AWS error code and request id
+(never a credential) and a hint naming the permission, e.g.
+
+```
+s3 403 GET /logs/: AccessDenied: Access Denied (request id 4X2..) - hint: the role needs s3:ListBucket on logs
+```
+
+(`s3:GetObject` for an object, `dynamodb:Scan` for a table's items). A
+refused `DescribeTable` does not stop the scan: the table opens with
+its key schema unknown (the detail says why).
+
 ### Valkey (legacy profile keys)
 
 Valkey connections are managed in the Valkey view (next section). A
@@ -255,13 +290,13 @@ A view that can't run shows what to set instead of a list.
 Valkey connections live in the app, not in a profile: the
 `cloud/valkey` table, one row per connection. You enter one field by
 field, the way the Redis VS Code extension asks: **alias, host, port,
-user, password, timeout, TLS, IAM auth** - no URL. The Valkey view's
+user, password, timeout, TLS, IAM auth, cache name** - no URL. The Valkey view's
 left pane lists them in two sections:
 
 | Section | user | password | TLS |
 | --- | --- | --- | --- |
 | `[aws]` | typed (optional) | **by default** typed (optional; masked): the cluster's `AUTH` password - an ElastiCache auth token. No AWS credentials are used (your session token is only for S3 / DynamoDB) | always on |
-| `[aws]` with **IAM auth `[x]`** | the IAM user: required in the form (a CLI row without `--user` takes the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials (the cache: the host's first label; `VALKEY_SERVERLESS` from the profile) | always on |
+| `[aws]` with **IAM auth `[x]`** | the IAM user: required in the form (a CLI row without `--user` takes the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials for the **cache name** (the replication group / serverless cache; empty = the host's first label; `VALKEY_SERVERLESS` from the profile) | always on |
 | `[manual]` | typed (optional) | typed (optional; masked) | the toggle |
 
 An empty user with a password sends `AUTH <password>`; a user and a
@@ -278,7 +313,8 @@ password `AUTH <user> <password>`; neither, no `AUTH` at all.
 user:*  12
 ```
 
-A row shows `alias  host:port[/db][ tls][ iam]` - never the password.
+A row shows `alias  host:port[/db][ tls][ iam][ cache <name>]` - never
+the password.
 
 A profile that still sets `VALKEY_URL` or `VALKEY_HOST` (legacy) adds
 the `profile` entry under the section its keys imply (`VALKEY_URL`:
@@ -309,6 +345,7 @@ The form:
 | timeout ms [5000                                                 ]|
 | TLS        [x] aws: always on                                     |
 | IAM auth   [ ]                                                    |
+| cache name [IAM auth only                                         |
 |  Enter save   Tab next field   Esc cancel                         |
 +-------------------------------------------------------------------+
 ```
@@ -318,8 +355,12 @@ The form:
 / `n` set them); `Enter` saves. In `[aws]` TLS can't be turned off;
 turning **IAM auth** on disables the password (`- IAM token -`) and
 makes the user required (`user: IAM auth signs the token for a user`
-when it is empty); off again, the password is back. In `[manual]` the
-IAM row reads `manual: n/a`. Saving checks the alias (non-empty, unique,
+when it is empty) and opens **cache name** - the ElastiCache cache the
+token is signed for, which is often not the endpoint's first label
+(`master.prod-cache-x...` is cache `prod-cache`); empty keeps the first
+label (what connections saved before the field do). Off again, the password
+is back and the cache name reads `IAM auth only`. In `[manual]` the
+IAM and cache name rows read `manual: n/a`. Saving checks the alias (non-empty, unique,
 `letters digits - _ .`, not `profile`; stored lowercase), the host
 (non-empty, no scheme or path), the port (1..65535) and the timeout
 (100..120000 ms); a problem shows in the form's bottom line and the
@@ -333,6 +374,8 @@ kludge cloud valkey list
 printf '%s\n' "$TOKEN" | kludge cloud valkey add prod-cache --aws \
     --host cache-1.abc.cache.amazonaws.com --password-stdin [--user app]
 kludge cloud valkey add iam-cache --aws --host cache-2.abc.cache.amazonaws.com --user app --iam
+kludge cloud valkey add prod --aws --host master.prod-cache-x.use1.cache.amazonaws.com \
+    --user app --iam --cache prod-cache
 printf '%s\n' "$PW" | kludge cloud valkey add local --manual --host 127.0.0.1 \
     --user me --password-stdin [--tls|--no-tls] [--port 6379] [--timeout 5000] [--db 0]
 kludge cloud valkey add local redis://:secret@127.0.0.1:6379/0 --manual   # a url still works
@@ -342,8 +385,9 @@ kludge cloud valkey rm local
 A url is parsed into the same fields (with no `--aws` / `--manual` the
 url decides: `user:password@`, or a `redis[s]://` url with no user, is
 `manual`; a bare `host[:port]` or `rediss://user@host` is `aws`; `--iam`
-only with `--aws`, never with `--password-stdin`). `list` prints alias,
-section, `host:port`, `tls` / `-`, `iam` / `-` and the user - never the
+only with `--aws`, never with `--password-stdin`; `--cache <name>` only
+with `--aws --iam`). `list` prints alias, section, `host:port`, `tls` /
+`-`, `iam` / `-`, the user and `cache <name>` when set - never the
 password.
 
 Connections saved by an earlier version (a stored `url`) keep working: they are
@@ -365,7 +409,15 @@ Valkey is the profile's own connection, else the first stored one;
 Resolves the profile's credentials (default: the `[profiles] active`
 profile) and runs one read-only probe per configured service with the
 real clients - S3 `ListBuckets`, DynamoDB `ListTables` (every page),
-Valkey `PING` + `INFO server`. It needs no server. Stored temporary
+Valkey `PING` + `INFO server`. With `S3_BUCKETS` / `DYNAMODB_TABLES`
+set it probes the first configured bucket (`ListObjectsV2`, one key)
+and table (`DescribeTable`) instead, and the line says so:
+
+```
+s3           ok    ListObjectsV2 s3://logs (S3_BUCKETS, first of 2): 1 key  (95 ms)
+dynamodb     ok    DescribeTable users (DYNAMODB_TABLES, first of 1): ACTIVE, 42 items  (61 ms)
+```
+ It needs no server. Stored temporary
 credentials are used while valid (`login command, stored, 54m left`);
 otherwise the login runs and its set is stored for the tab and the next
 check - the only thing it writes.
@@ -393,13 +445,13 @@ configured service fails, or when nothing is configured at all; else 0.
 
 | Key | |
 | --- | --- |
-| `1` / `2` / `3` | Valkey / S3 / DynamoDB. The tab keeps plain `1`..`3`; `<leader> N` still jumps tabs, other digits jump as usual. Each view keeps its panes, cursors and detail |
+| `1` / `2` / `3` | Valkey / S3 / DynamoDB, from the lists. The tab keeps plain `1`..`3`; `<leader> N` still jumps tabs, other digits jump as usual. In the detail every digit is a count (leave it with `[` first). Each view keeps its panes, cursors and detail |
 | `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
 | `s` | Export what the focused pane shows (see [Export](#export)) |
 | `R` | Re-read the focused pane's level (the detail: the open key / object) |
 | `Esc` | Stop what is running first: an export, a value search, `G`'s loading. Otherwise the pane's own `Esc` |
 | `D` / `P` | Delete / put (see [Writes](#writes)) |
-| `F1` | Help (in the Valkey view a plain `?` is the value search; `F1`, `Alt+?` and `<leader> ?` still open help) |
+| `F1` | Help (in the Valkey lists a plain `?` is the value search, in the detail the backward search; `F1` and `<leader> ?` still open help) |
 
 ### The lists (left and middle)
 
@@ -423,20 +475,31 @@ response limit cuts one short).
 
 ### The detail (right)
 
-The HTTP tab's response viewer, with the same keys:
+The HTTP tab's response viewer: a **read-only vim viewer**, like every
+text pane in kludge. Whatever it shows - the value, the raw item, the
+`.` filtered part, a `?` value-search hit - answers the same keys, so a
+filtered result can be selected and copied without editing or saving
+anything:
 
 | Key | |
 | --- | --- |
-| `j` / `k`, `PgDn` / `PgUp`, `g` / `G` | Move |
+| `h j k l`, `w b e`, `W B E`, `0 ^ $` | Move the cursor (a cell); counts: `3j`, `2w` |
+| `gg` / `G`, `{n}G`, `{ }`, `%` | Top / bottom / line `n`, paragraphs, the matching bracket |
+| `PgDn` / `PgUp`, `zz` | A page down / up, the cursor line in the middle |
 | `z a` / `z o` / `z c` / `z M` / `z R` | Fold the JSON block: toggle / open / close / all / none |
-| `/`, `n` / `N` | Search the whole value (smart case; the count is in the title), next / previous hit (a hit inside a fold opens it) |
-| `V`, `y` / `Y` | Select lines; copy them (or the line, or a closed fold's block) / the whole value |
+| `/` / `?`, `n` / `N` | Search the whole value forward / back (smart case; the count is in the title), next / previous hit (a hit inside a fold opens it) |
+| `v` / `V`, `y` | Select characters / lines; copy them |
+| `yy`, `y` + a motion, `Y` | Copy the line (a closed fold: its block), `yw` / `y$` ..., the whole value |
 | `f` | Full size: the detail takes the tab (`f`, `q` or `Esc` back) |
 | `.` | A JSON path filter: `.a.b[0]`, `["a b"]`; `.` alone (or `Esc`) clears it |
 | `r` | DynamoDB item: the raw, attribute-typed JSON (`{"S": "Ada"}`) instead of the plain one |
 | `m` | S3 object: read the next 1 MB |
-| `h` / `l`, `z h` / `z l` | Scroll sideways; `h` at the left edge goes back to the middle |
-| `Backspace`, `Esc` | Back to the middle (`Esc` clears a selection, search or filter first) |
+| `z h` / `z l` | Scroll sideways (the view also follows the cursor) |
+| `h` at column 0, `Backspace`, `Esc` | Back to the middle (`Esc` clears a selection, search or filter first) |
+
+Nothing in the detail edits: `i a o d c x p u` do nothing, and the
+title says `read-only` (`VISUAL read-only` / `V-LINE read-only` while
+selecting).
 
 - **Valkey**: a string is shown as stored (pretty JSON when it is
   JSON); a hash is a JSON object, a list an array, a set a sorted

@@ -1,18 +1,19 @@
 //! The right pane: the HTTP tab's response viewer, over the shared model
 //! (`kludge_buffer::json_view`: `JsonDoc` laid out off the render path,
 //! `DocView` for cursor / folds / search / `V`, the windowed row
-//! painter). The keys are the response view's: `j k PgDn PgUp g G`,
-//! `z` + `a o c M R h l`, `/` + `n` / `N`, `V` + `y`, `Y`, `f`, `.` (a
-//! JSON path filter, on a `kludge-cloud-filter` thread), plus `r` (a
-//! DynamoDB item's raw attribute-typed JSON) and `m` (an S3 object's
-//! next range). `h` scrolls left and, at the left edge, steps back to the
-//! middle pane; `Backspace` steps back.
+//! painter). The keys are the shared read-only vim vocabulary
+//! (`kludge_buffer::viewer`: motions, counts, `v` / `V` + `y`, `yy`, `Y`,
+//! `/` `?` `n` `N`, `z` folds, `zz`) over whatever is shown - the `.`
+//! path-filtered doc too - plus `f` (full size), `.` (a JSON path filter,
+//! on a `kludge-cloud-filter` thread), `r` (a DynamoDB item's raw
+//! attribute-typed JSON) and `m` (an S3 object's next range). `h` at
+//! column 0 and `Backspace` step back to the middle pane.
 
 use std::sync::{Arc, mpsc};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use kludge_buffer::json;
-use kludge_buffer::json_view::{DocView, JsonDoc, MAX_HITS};
+use kludge_buffer::json_view::{DocKey, DocView, JsonDoc, hits_message};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -238,16 +239,6 @@ impl Detail {
         false
     }
 
-    fn hits_note(q: &str, n: Option<(usize, usize)>) -> DetailAct {
-        match n {
-            Some((_, 0)) | None => DetailAct::Error(format!("/{q}: no match")),
-            Some((i, total)) => {
-                let plus = if total >= MAX_HITS { "+" } else { "" };
-                DetailAct::Note(format!("/{q}: {i}/{total}{plus}"))
-            }
-        }
-    }
-
     /// A terminal paste: its first line extends the open filter or
     /// search line. `false` when neither is open.
     pub fn paste(&mut self, text: &str) -> bool {
@@ -261,7 +252,10 @@ impl Detail {
         }
     }
 
-    /// One key (the tab took its own first).
+    /// One key (the tab took its own first): the detail's own keys
+    /// (`f`, `.`, `r`, `m`, `Backspace`, `h` at the left edge, the `Esc`
+    /// chain), then the shared read-only vocabulary (`DocView::handle_key`)
+    /// over what is shown - the `.` filtered doc included.
     pub fn key(&mut self, key: KeyEvent) -> DetailAct {
         let code = key.code;
         if let Some(q) = self.filter_input.as_mut() {
@@ -279,116 +273,86 @@ impl Detail {
             }
             return DetailAct::None;
         }
-        if let Some(q) = self.view.input.as_mut() {
+        // A `/` / `?` query, a count or a chord owns the next key.
+        let busy = self.view.input.is_some() || self.view.keys.is_pending();
+        if !busy {
             match code {
-                KeyCode::Esc => self.view.input = None,
-                KeyCode::Enter => {
-                    let q = self.view.input.take().unwrap_or_default();
-                    let doc = self.doc();
-                    let n = self.view.search(&doc, &q);
-                    return Self::hits_note(&q, n);
+                KeyCode::Char('f') => {
+                    self.view.full = !self.view.full;
+                    return DetailAct::None;
                 }
-                KeyCode::Backspace => {
-                    q.pop();
+                KeyCode::Char('q') if self.view.full => {
+                    self.view.full = false;
+                    return DetailAct::None;
                 }
-                KeyCode::Char(c) => q.push(c),
-                _ => {}
-            }
-            return DetailAct::None;
-        }
-        if let Some(p) = self.view.pending.take() {
-            if let ('z', KeyCode::Char(c)) = (p, code) {
-                match c {
-                    'a' | 'o' | 'c' | 'M' | 'R' => self.view.fold(c),
-                    'h' => self.view.hscroll = self.view.hscroll.saturating_sub(8),
-                    'l' => self.view.hscroll += 8,
-                    _ => {}
-                }
-            }
-            return DetailAct::None;
-        }
-        let doc = self.doc();
-        let page = self.view.height.max(2) - 1;
-        match code {
-            KeyCode::Char('j') | KeyCode::Down => self.view.step(&doc, 1, false),
-            KeyCode::Char('k') | KeyCode::Up => self.view.step(&doc, 1, true),
-            KeyCode::PageDown => self.view.step(&doc, page, false),
-            KeyCode::PageUp => self.view.step(&doc, page, true),
-            KeyCode::Char('g') | KeyCode::Home => {
-                self.view.cursor = 0;
-                self.view.top = 0;
-            }
-            KeyCode::Char('G') | KeyCode::End => self.view.to_end(&doc),
-            KeyCode::Char('z') => self.view.pending = Some('z'),
-            KeyCode::Char('h') | KeyCode::Left => {
-                if self.view.hscroll == 0 {
+                KeyCode::Backspace => return DetailAct::Back,
+                KeyCode::Char('h') | KeyCode::Left
+                    if self.view.keys.col == 0 && !self.view.selecting() =>
+                {
                     return DetailAct::Back;
                 }
-                self.view.hscroll = self.view.hscroll.saturating_sub(8);
-            }
-            KeyCode::Char('l') | KeyCode::Right => self.view.hscroll += 8,
-            KeyCode::Backspace => return DetailAct::Back,
-            KeyCode::Char('/') => self.view.input = Some(String::new()),
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                let Some(q) = self.view.search.as_ref().map(|s| s.query.clone()) else {
-                    return DetailAct::Note("no search: / first".into());
-                };
-                let n = self.view.next_hit(&doc, code == KeyCode::Char('N'));
-                return Self::hits_note(&q, n);
-            }
-            KeyCode::Char('V') => {
-                self.view.anchor = match self.view.anchor {
-                    Some(_) => None,
-                    None => Some(self.view.cursor),
+                KeyCode::Home => {
+                    self.view.cursor = 0;
+                    self.view.top = 0;
+                    self.view.keys.col = 0;
+                    return DetailAct::None;
                 }
-            }
-            KeyCode::Char('y') => {
-                let (a, b) = self.view.yank_range();
-                self.view.anchor = None;
-                return DetailAct::Copy(doc.span_text(a, b), format!("{} line(s)", b - a + 1));
-            }
-            KeyCode::Char('Y') => {
-                return DetailAct::Copy(
-                    doc.text.clone(),
-                    format!(
-                        "the whole value ({})",
-                        crate::jobs::size(doc.text.len() as u64)
-                    ),
-                );
-            }
-            KeyCode::Char('f') => self.view.full = !self.view.full,
-            KeyCode::Char('q') if self.view.full => self.view.full = false,
-            KeyCode::Char('.') => {
-                if !self.base_doc().json {
-                    return DetailAct::Note(". filters JSON: this value isn't".into());
+                KeyCode::End => {
+                    let doc = self.doc();
+                    self.view.to_end(&doc);
+                    return DetailAct::None;
                 }
-                self.filter_input = Some(String::new());
-            }
-            KeyCode::Char('r') => {
-                if self.raw.is_none() {
-                    return DetailAct::Note("r: only a DynamoDB item has a raw form".into());
-                }
-                self.show_raw = !self.show_raw;
-                self.filter = None;
-                self.view = DocView::for_doc(&self.base_doc(), self.view.full);
-                return DetailAct::Note(
-                    if self.show_raw {
-                        "raw: DynamoDB JSON (r: plain)"
-                    } else {
-                        "plain JSON (r: raw)"
+                KeyCode::Char('.') => {
+                    if !self.base_doc().json {
+                        return DetailAct::Note(". filters JSON: this value isn't".into());
                     }
-                    .into(),
-                );
+                    self.filter_input = Some(String::new());
+                    return DetailAct::None;
+                }
+                KeyCode::Char('r') => {
+                    if self.raw.is_none() {
+                        return DetailAct::Note("r: only a DynamoDB item has a raw form".into());
+                    }
+                    self.show_raw = !self.show_raw;
+                    self.filter = None;
+                    self.view = DocView::for_doc(&self.base_doc(), self.view.full);
+                    return DetailAct::Note(
+                        if self.show_raw {
+                            "raw: DynamoDB JSON (r: plain)"
+                        } else {
+                            "plain JSON (r: raw)"
+                        }
+                        .into(),
+                    );
+                }
+                KeyCode::Char('m') => {
+                    return match &self.ranged {
+                        Some(r) if r.read < r.size => DetailAct::More(r.clone()),
+                        Some(_) => DetailAct::Note("the whole object is read".into()),
+                        None => DetailAct::Note("m reads more of a large S3 object".into()),
+                    };
+                }
+                _ => {}
             }
-            KeyCode::Char('m') => {
-                return match &self.ranged {
-                    Some(r) if r.read < r.size => DetailAct::More(r.clone()),
-                    Some(_) => DetailAct::Note("the whole object is read".into()),
-                    None => DetailAct::Note("m reads more of a large S3 object".into()),
-                };
-            }
-            KeyCode::Esc => {
-                if self.view.anchor.take().is_some() || self.view.search.take().is_some() {
+        }
+        let doc = self.doc();
+        match self.view.handle_key(&doc, &key) {
+            DocKey::Copy { text, lines } => DetailAct::Copy(text, format!("{lines} line(s)")),
+            DocKey::CopyAll => DetailAct::Copy(
+                doc.text.clone(),
+                format!(
+                    "the whole value ({})",
+                    crate::jobs::size(doc.text.len() as u64)
+                ),
+            ),
+            DocKey::Hits { query, count } => match hits_message(&query, count) {
+                Ok(m) => DetailAct::Note(m),
+                Err(m) => DetailAct::Error(m),
+            },
+            DocKey::NoSearch => DetailAct::Note("no search: / first".into()),
+            DocKey::Pass if code == KeyCode::Esc => {
+                // The selection and a pending chord went first (`Done`).
+                if self.view.search.take().is_some() {
                     return DetailAct::None;
                 }
                 if self.clear_filter() {
@@ -398,11 +362,10 @@ impl Detail {
                     self.view.full = false;
                     return DetailAct::None;
                 }
-                return DetailAct::Back;
+                DetailAct::Back
             }
-            _ => {}
+            DocKey::Pass | DocKey::Done | DocKey::Chord(..) => DetailAct::None,
         }
-        DetailAct::None
     }
 
     /// Draw it: title with position / search / filter / raw / full size,
@@ -415,6 +378,8 @@ impl Detail {
         if doc.json {
             title.push_str(" json");
         }
+        title.push(' ');
+        title.push_str(v.mode_label());
         if let (Some(s), Some((i, n))) = (&v.search, v.search_count()) {
             title.push_str(&format!(" | /{} {i}/{n}", s.query));
         }
@@ -470,7 +435,7 @@ impl Detail {
         }
         let prompt = self.typing() as usize;
         let h = (inner.height as usize).saturating_sub(prompt);
-        self.view.scroll_to_cursor(&doc, h);
+        self.view.scroll_to_cursor_in(&doc, h, width);
         let lines = self.view.body_lines(&doc, h, width, focused, true);
         frame.render_widget(
             Paragraph::new(lines),
@@ -532,6 +497,7 @@ mod tests {
         k(&mut d, 'a');
         let doc = d.doc();
         assert_eq!(d.view.rows(&doc, 50).len(), 4, "the a block folded");
+        assert_eq!(k(&mut d, 'y'), DetailAct::None, "y waits for its motion");
         assert_eq!(
             k(&mut d, 'y'),
             DetailAct::Copy(doc.span_text(1, 6), "6 line(s)".into())
@@ -566,9 +532,101 @@ mod tests {
             DetailAct::Note("filter cleared".into())
         );
         assert_eq!(code(&mut d, KeyCode::Esc), DetailAct::Back);
-        // `h` at the left edge is back too; after `l` it scrolls.
+        // `h` at column 0 is back too; after `l` it moves the cursor.
+        k(&mut d, 'j');
         k(&mut d, 'l');
         assert_eq!(k(&mut d, 'h'), DetailAct::None);
         assert_eq!(k(&mut d, 'h'), DetailAct::Back);
+    }
+
+    fn wait_filter(d: &mut Detail) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while d.poll().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Plan test 6: the `.` filtered doc answers the viewer vocabulary -
+    /// `w` `$` `V j y` copy exactly the shown lines, `Y` the whole filtered
+    /// doc, `/` searches inside it; `i` (an edit key) does nothing.
+    #[test]
+    fn the_filtered_doc_is_a_vim_viewer() {
+        let src = r#"{"meta":{"n":2},"items":[{"id":"a-1","tag":"x"},{"id":"b-2","tag":"y"}]}"#;
+        let mut d = Detail::text("item", None, src);
+        k(&mut d, '.');
+        for c in ".items".chars() {
+            k(&mut d, c);
+        }
+        code(&mut d, KeyCode::Enter);
+        wait_filter(&mut d);
+        let doc = d.doc();
+        assert!(
+            doc.text.starts_with("[\n  {\n    \"id\": \"a-1\""),
+            "{}",
+            doc.text
+        );
+        // `j j w`: onto `"id"` of the first item, `$` its end.
+        for c in "jjw".chars() {
+            k(&mut d, c);
+        }
+        assert_eq!((d.view.cursor, d.view.keys.col), (2, 4));
+        k(&mut d, '$');
+        assert_eq!(d.view.keys.col, doc.line(2).chars().count() - 1);
+        assert_eq!(k(&mut d, 'i'), DetailAct::None, "i is inert");
+        assert_eq!(d.doc().text, doc.text);
+        k(&mut d, 'V');
+        k(&mut d, 'j');
+        assert_eq!(
+            k(&mut d, 'y'),
+            DetailAct::Copy(
+                format!("{}\n{}", doc.line(2), doc.line(3)),
+                "2 line(s)".into()
+            )
+        );
+        let size = crate::jobs::size(doc.text.len() as u64);
+        assert_eq!(
+            k(&mut d, 'Y'),
+            DetailAct::Copy(doc.text.clone(), format!("the whole value ({size})"))
+        );
+        // `/` stays inside the filtered doc (`meta` is outside it).
+        k(&mut d, '/');
+        for c in "b-2".chars() {
+            k(&mut d, c);
+        }
+        assert_eq!(
+            code(&mut d, KeyCode::Enter),
+            DetailAct::Note("/b-2: 1/1".into())
+        );
+        assert!(d.doc().line(d.view.cursor).contains("b-2"));
+        k(&mut d, '/');
+        for c in "meta".chars() {
+            k(&mut d, c);
+        }
+        assert_eq!(
+            code(&mut d, KeyCode::Enter),
+            DetailAct::Error("/meta: no match".into())
+        );
+        // `?` searches backward, `v e y` copies a word.
+        k(&mut d, 'G');
+        k(&mut d, '?');
+        for c in "id".chars() {
+            k(&mut d, c);
+        }
+        code(&mut d, KeyCode::Enter);
+        assert!(d.doc().line(d.view.cursor).contains("b-2"));
+        k(&mut d, 'v');
+        k(&mut d, 'e');
+        assert_eq!(
+            k(&mut d, 'y'),
+            DetailAct::Copy("id".into(), "1 line(s)".into())
+        );
+        // The title says read-only.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        term.draw(|f| d.render(f, f.area(), true)).unwrap();
+        let top: String = (0..80)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(top.contains("json read-only"), "{top}");
     }
 }
