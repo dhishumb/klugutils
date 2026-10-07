@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.2.2 — 2026-10-07
+
+- **Fix: ⌘⇧V showed nothing on most Spaces.** The popup window was bound
+  to the Space that was active when Hoarder launched (at login, usually
+  Desktop 1). Pressing the hotkey anywhere else "showed" it on that other
+  Space, so nothing appeared. The window now has
+  `CanJoinAllSpaces | FullScreenAuxiliary`, so it follows the user to any
+  Space and can appear over full-screen apps.
+- Focus gain/loss on the popup window is now logged to stderr; losing
+  focus is the one hide path that used to be silent.
+
 ## v1.2.1 — 2026-10-06
 
 - **Fix: autostart registered the `.app` directory.** 1.2.0 passed the

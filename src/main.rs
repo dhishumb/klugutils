@@ -169,7 +169,12 @@ fn main() {
         .with_always_on_top(true)
         .with_visible(false)
         .with_resizable(false)
-        .with_transparent(true);
+        .with_transparent(true)
+        // The popup is summoned by a global hotkey from whatever Space the
+        // user is on. Without this it lives on the Space that was active
+        // when Hoarder launched (at login: usually Desktop 1) and ⌘⇧V on
+        // any other Space shows nothing.
+        .with_visible_on_all_workspaces(true);
 
     let dx_cfg = DxConfig::new()
         .with_window(window)
@@ -179,6 +184,7 @@ fn main() {
         .with_custom_head(THEME_CSS.to_string())
         .with_on_window(|window, _vdom| {
             set_accessory_activation_policy();
+            allow_over_fullscreen(&window);
             position_top_right(&window);
         });
 
@@ -232,6 +238,31 @@ fn set_accessory_activation_policy() {
 
 #[cfg(not(target_os = "macos"))]
 fn set_accessory_activation_policy() {}
+
+/// `with_visible_on_all_workspaces` only sets `CanJoinAllSpaces`. A window
+/// summoned while a full-screen app is frontmost additionally needs
+/// `FullScreenAuxiliary`, or AppKit refuses to show it over that app.
+#[cfg(target_os = "macos")]
+fn allow_over_fullscreen(window: &Window) {
+    use dioxus::desktop::tao::platform::macos::WindowExtMacOS;
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+
+    let ptr = window.ns_window() as *const NSWindow;
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: tao hands back the live NSWindow it owns; we only read and
+    // set a flag on it from the main thread (on_window runs there).
+    let ns_window = unsafe { &*ptr };
+    let behavior = ns_window.collectionBehavior()
+        | NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::FullScreenAuxiliary;
+    ns_window.setCollectionBehavior(behavior);
+    eprintln!("hoarder: window collection behavior {:?}", ns_window.collectionBehavior());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn allow_over_fullscreen(_window: &Window) {}
 
 #[component]
 fn App() -> Element {
@@ -332,6 +363,7 @@ fn App() -> Element {
                 ..
             } = event
             {
+                eprintln!("hoarder: window focused={focused}");
                 if *focused {
                     focus_search_input();
                 } else {
