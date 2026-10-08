@@ -29,6 +29,9 @@ pub struct Config {
     pub persist_history: bool,
     pub skip_sensitive_clipboard: bool,
     pub toggle_hotkey: String,
+    /// Modifier(s) for the slot hotkeys: `<slot_modifier>+1` … `+9`.
+    pub slot_modifier: String,
+    pub quit_hotkey: String,
     /// Clipboard payloads larger than this (in bytes) are not captured.
     /// Bounds memory: history is `history_size × max_entry_bytes` at worst.
     pub max_entry_bytes: usize,
@@ -56,7 +59,9 @@ impl Default for Config {
             autostart: false,
             persist_history: true,
             skip_sensitive_clipboard: true,
-            toggle_hotkey: "CmdOrCtrl+Shift+V".into(),
+            toggle_hotkey: "Alt+V".into(),
+            slot_modifier: "Alt".into(),
+            quit_hotkey: "Alt+Q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             autostart_path: String::new(),
         }
@@ -134,8 +139,19 @@ impl Config {
         self.popup_height = self.popup_height.clamp(200, 2000);
         self.margin_top = self.margin_top.clamp(0, 200);
         self.margin_right = self.margin_right.clamp(0, 200);
-        if self.toggle_hotkey.trim().is_empty() {
-            self.toggle_hotkey = Config::default().toggle_hotkey;
+        let d = Config::default();
+        // 2.2.0 dropped Shift from the defaults (holding Shift for every
+        // paste was the complaint). A config still carrying the old
+        // default is moved to the new one; anything else the user chose
+        // is kept.
+        if self.toggle_hotkey.trim().is_empty() || self.toggle_hotkey == "CmdOrCtrl+Shift+V" {
+            self.toggle_hotkey = d.toggle_hotkey;
+        }
+        if self.slot_modifier.trim().is_empty() {
+            self.slot_modifier = d.slot_modifier;
+        }
+        if self.quit_hotkey.trim().is_empty() {
+            self.quit_hotkey = d.quit_hotkey;
         }
     }
 }

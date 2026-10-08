@@ -39,10 +39,10 @@ per-install key in `~/.hoarder/.key`.
 
 ## Features
 
-- **Global hotkey popup** — `Cmd+Shift+V` (`Ctrl+Shift+V` on Windows,
+- **Global hotkey popup** — `Alt+V` (Option+V on a Mac keyboard,
   rebindable) opens a focused search palette at the top-right of the
   screen your cursor is on, on any Space / virtual desktop.
-- **Slot hotkeys** — `Cmd+Shift+1` through `Cmd+Shift+9` paste slot N
+- **Slot hotkeys** — `Alt+1` through `Alt+9` paste slot N
   directly, no UI. Bind any pinned item or secret to a slot with
   `Cmd+1`–`Cmd+9`; unbound slots follow list order.
 - **Names** — `Cmd+L` gives a pinned clip a short name to search by.
@@ -154,8 +154,8 @@ open -a Hoarder     # or: hoarder &
    → Privacy & Security → Accessibility) — required for the synthesized
    `⌘V` keystroke. Until granted, items go to the clipboard but the
    paste itself won't fire automatically.
-2. Press **`⌘⇧V`** to open the popup.
-3. Copy some text, hit `⌘⇧V` again, arrow-down to it, **`⏎`** to paste.
+2. Press **`⌥V`** to open the popup.
+3. Copy some text, hit `⌥V` again, arrow-down to it, **`⏎`** to paste.
 
 A tray icon appears in the menubar: left-click toggles the popup,
 right-click offers *Quit Hoarder*. Settings lives inside the popup via

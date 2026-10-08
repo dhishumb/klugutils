@@ -37,7 +37,7 @@ pub enum Event {
 const USAGE: &str = "\
 Usage: hoarder [--version | --help]
 
-Tray-resident clipboard manager. Runs until quit (⌘⇧Q / Ctrl+Shift+Q,
+Tray-resident clipboard manager. Runs until quit (Alt+Q by default,
 Settings → Quit Hoarder, or the tray menu). Data lives in ~/.hoarder/.
 Keybinds and settings: docs/USER_GUIDE.md.";
 
@@ -204,14 +204,14 @@ fn register_hotkeys(cfg: &config::Config, tx: mpsc::Sender<Event>, ctx: &egui::C
         }
     };
 
-    // (accelerator, what it does). Parsed from strings so the config file
-    // and the built-ins share one spelling.
-    let platform_mod = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    // (accelerator, what it does). All three come from config.json so the
+    // user can pick modifiers that don't need Shift.
     let mut bindings: Vec<(String, Event)> = vec![(normalize_accel(&cfg.toggle_hotkey), Event::Toggle)];
+    let slot_mod = normalize_accel(&cfg.slot_modifier);
     for n in 1..=9usize {
-        bindings.push((format!("{platform_mod}+Shift+{n}"), Event::PasteSlot(n - 1)));
+        bindings.push((format!("{slot_mod}+{n}"), Event::PasteSlot(n - 1)));
     }
-    bindings.push((format!("{platform_mod}+Shift+Q"), Event::Quit));
+    bindings.push((normalize_accel(&cfg.quit_hotkey), Event::Quit));
 
     let mut by_id: Vec<(u32, Event)> = Vec::new();
     for (accel, event) in bindings {

@@ -147,11 +147,19 @@ impl Panel {
                 }
 
                 section(ui, "Keybinds");
-                if text_row(ui, "Toggle popup", &mut cfg.toggle_hotkey, "CmdOrCtrl+Shift+V · Alt+Space") {
+                if text_row(ui, "Toggle popup", &mut cfg.toggle_hotkey, "Alt+V · Ctrl+Space · CmdOrCtrl+Shift+V") {
                     let v = cfg.toggle_hotkey.clone();
                     config::update(|c| c.toggle_hotkey = v);
                 }
-                ui.label(RichText::new("Restart Hoarder to apply a new toggle key.").size(10.0).color(dim));
+                if text_row(ui, "Slot modifier", &mut cfg.slot_modifier, "Alt · Ctrl · Ctrl+Alt  (+1…9 pastes a slot)") {
+                    let v = cfg.slot_modifier.clone();
+                    config::update(|c| c.slot_modifier = v);
+                }
+                if text_row(ui, "Quit", &mut cfg.quit_hotkey, "Alt+Q") {
+                    let v = cfg.quit_hotkey.clone();
+                    config::update(|c| c.quit_hotkey = v);
+                }
+                ui.label(RichText::new("Restart Hoarder to apply changed global keys.").size(10.0).color(dim));
                 ui.label(
                     RichText::new(format!(
                         "In the popup: {MOD_LABEL}P pin · {MOD_LABEL}E save as secret · {MOD_LABEL}L name · \

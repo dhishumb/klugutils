@@ -169,7 +169,7 @@ install_macapp
 relaunch_running_app() {
     if [[ "$WAS_RUNNING" != "1" ]]; then return; fi
     if [[ -n "${HOARDER_NO_RELAUNCH:-}" ]]; then
-        info "HOARDER_NO_RELAUNCH=1 — the running Hoarder keeps the old build until you quit it (⌘⇧Q)"
+        info "HOARDER_NO_RELAUNCH=1 — the running Hoarder keeps the old build until you quit it (⌥Q)"
         return
     fi
     echo
@@ -236,12 +236,12 @@ Next steps:
                             Accessibility permission (System Settings →
                             Privacy & Security → Accessibility). Grant it
                             once; it persists across upgrades.
-  - Open the popup:         ⌘⇧V          Settings: ⌘,  inside the popup
+  - Open the popup:         ⌥V          Settings: ⌘,  inside the popup
   - Launch at login:        Settings → Startup → "Launch at login"
-  - Quit:                   ⌘⇧Q, Settings → Quit Hoarder, or right-click the tray icon
+  - Quit:                   ⌥Q, Settings → Quit Hoarder, or right-click the tray icon
 
 Keybinds (full reference: docs/USER_GUIDE.md):
-  ⌘⇧V        toggle popup          ⌘⇧1..9   paste slot N directly
+  ⌥V        toggle popup          ⌥1..9   paste slot N directly
   ↑↓ / ⏎     select / paste        Tab      clips ⇄ secrets
   ⌘P         pin / unpin           ⌘E       save selected as a Secret
   ⌘⌫         delete selected secret

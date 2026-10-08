@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.2.0 — 2026-10-07
+
+- **No more Shift in the global hotkeys.** Defaults are now `Alt+V`
+  (toggle), `Alt+1`–`Alt+9` (slots) and `Alt+Q` (quit) — Option on a Mac
+  keyboard. The slot modifier and the quit key are configurable in
+  Settings next to the toggle key (restart to apply). A config.json still
+  holding the old `CmdOrCtrl+Shift+V` default is migrated to `Alt+V`;
+  any other custom toggle is kept.
+- Slot badges in the list show the configured chord (`⌥3`).
+
 ## v2.1.0 — 2026-10-07
 
 - **Names for pinned clips.** `⌘L` on a clip or pinned item sets a short

@@ -316,5 +316,53 @@ mod imp {
 
 pub use imp::*;
 
+/// Render an accelerator string for the UI: `Alt+3` → `⌥3` on macOS,
+/// `Alt+3` elsewhere (with `CmdOrCtrl` resolved).
+pub fn accel_label(accel: &str) -> String {
+    let parts: Vec<&str> = accel.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if cfg!(target_os = "macos") {
+        parts
+            .iter()
+            .map(|p| match p.to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "super" | "cmdorctrl" | "commandorcontrol" => "⌘".to_string(),
+                "ctrl" | "control" => "⌃".to_string(),
+                "alt" | "option" => "⌥".to_string(),
+                "shift" => "⇧".to_string(),
+                _ => p.to_uppercase(),
+            })
+            .collect()
+    } else {
+        parts
+            .iter()
+            .map(|p| match p.to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "commandorcontrol" | "control" => "Ctrl".to_string(),
+                "option" => "Alt".to_string(),
+                _ if p.len() == 1 => p.to_uppercase(),
+                _ => {
+                    let mut c = p.chars();
+                    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accel_label;
+
+    #[test]
+    fn labels_follow_the_platform() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(accel_label("Alt+3"), "⌥3");
+            assert_eq!(accel_label("CmdOrCtrl+Shift+v"), "⌘⇧V");
+        } else {
+            assert_eq!(accel_label("alt+3"), "Alt+3");
+            assert_eq!(accel_label("CmdOrCtrl+Shift+v"), "Ctrl+Shift+V");
+        }
+    }
+}
+
 /// The modifier glyph for on-screen hints: ⌘ on macOS, Ctrl elsewhere.
 pub const MOD_LABEL: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
