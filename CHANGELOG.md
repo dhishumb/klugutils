@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.27.1] — 2026-10-07
+
 ### Changed
 
 - `q` asks before it leaves: a one-line confirm over the bottom row of
