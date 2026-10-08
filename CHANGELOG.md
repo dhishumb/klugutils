@@ -6,6 +6,20 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `q` asks before it leaves: a one-line confirm over the bottom row of
+  the tab (`end this session? y / q to end it, Esc or any other key to
+  stay`; `quit kludge? ...` with `--standalone`). `y` or a second `q`
+  confirms; `Esc` or any other key stays and is not acted on, so a
+  stray `q` then `j` no longer ends the session or moves the cursor.
+  The keymap's `quit` action asks too. `Q` is untouched.
+
+### Upgrading
+
+- To keep the immediate quit, set `[ui] confirm_quit = false` (Settings
+  tab, or `kludge config edit`).
+
 ## [3.27.0] — 2026-10-07
 
 Keys moved (see the Upgrading table below): bare `Space` is the leader

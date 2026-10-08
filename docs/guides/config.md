@@ -143,7 +143,7 @@ to hand-edit. See [`init`](#init) below.
 [editor]  # editor tab, plus the detached-session cache shed
 [lsp]     # language-server lifecycle
 [search]  # workspace search modal: Ask agent, exclusions
-[ui]      # overlay background, tab order
+[ui]      # overlay background, tab order, quit confirm
 [profiles] # the profile (KEY=value set) a session starts on
 ```
 
@@ -406,6 +406,7 @@ the next `!index` (or `i` in the modal). `!reload` applies a change.
 | -------------------- | ------ | ----------- | ------ |
 | `overlay_background` | string | `"#141620"` | Background painted under every popup / overlay (help, palette, which-key sheet, search, pickers, completion / hover popups, Git modals and review view, HTTP / Notes popups). `"#rrggbb"`, or `"none"` to keep overlays on the terminal's default background |
 | `tabs` | list of strings | `["editor", "git", "http", "cloud", "notes", "settings", "files"]` | The tab bar's order, and so what the digit keys jump to. Names are case-insensitive (`explorer` works for `files`) |
+| `confirm_quit` | bool | `true` | `q` asks first: a one-line confirm over the bottom row of the tab (`end this session? ...`, or `quit kludge? ...` with `--standalone`). `y` or a second `q` confirms; `Esc` or any other key stays and is not acted on. `false` quits at once |
 
 kludge paints no background anywhere else, so tabs keep the terminal's
 own palette. An overlay cleared to the *default* background is

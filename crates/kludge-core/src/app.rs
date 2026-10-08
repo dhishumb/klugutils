@@ -86,6 +86,16 @@ pub struct App {
     terminal_state: TerminalState,
     term_focused: bool,
     quit: bool,
+    /// `q` was pressed and the one-line confirm is up over the bottom row
+    /// of the tab: the next key answers it (`y` / `q` quit, anything else
+    /// stays and is dropped). Per session: it answers "which terminal
+    /// asked".
+    quit_confirm: bool,
+    /// `[ui] confirm_quit`, followed on reload (`sync_config`).
+    confirm_quit: bool,
+    /// Single-process (`--standalone`): `q` quits the program. Under the
+    /// daemon it ends this session. Only the confirm's wording differs.
+    standalone: bool,
     /// The `?` keybinding modal. `Some` while open; rebuilt on each
     /// open so it picks up the active tab's bindings.
     help: Option<HelpState>,
@@ -649,6 +659,9 @@ impl App {
             terminal_state: TerminalState::Hidden,
             term_focused: false,
             quit: false,
+            quit_confirm: false,
+            confirm_quit: config.ui.confirm_quit,
+            standalone: false,
             help: None,
             help_semantic: Arc::new(Mutex::new(crate::help::SemanticState::default())),
             pending_shell: false,
@@ -702,6 +715,7 @@ impl App {
         self.which_key
             .set_delay(Duration::from_millis(cfg.editor.which_key_delay_ms));
         self.shed_after = cfg.editor.detached_shed();
+        self.confirm_quit = cfg.ui.confirm_quit;
         self.keymap = hub.keymap();
         self.search_deps.config = cfg.clone();
         // `[search] exclude` also shapes the shared index's walk.
@@ -1378,8 +1392,11 @@ impl App {
             || self.palette.is_some();
         let chat_keys = self.chat_focused && !overlay_open;
         let term_keys = self.term_focused && !overlay_open;
-        let tab_keys =
-            !self.chat_focused && !self.term_focused && !overlay_open && !self.which_key.visible();
+        let tab_keys = !self.chat_focused
+            && !self.term_focused
+            && !overlay_open
+            && !self.which_key.visible()
+            && !self.quit_confirm;
 
         if term_max || chat_max {
             let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
@@ -1401,6 +1418,7 @@ impl App {
                     )
                 });
             }
+            self.render_quit_confirm(frame, chunks[1]);
             if let Some(m) = self.search.as_ref() {
                 crate::search::render::render(m, frame);
             }
@@ -1467,6 +1485,7 @@ impl App {
         // full size above and nothing relayouts — the sheet is painted
         // on top of a cleared strip.
         self.render_which_key(frame, chunks[1]);
+        self.render_quit_confirm(frame, chunks[1]);
 
         if let Some(m) = self.search.as_ref() {
             crate::search::render::render(m, frame);
@@ -1504,6 +1523,28 @@ impl App {
         kludge_tab_api::overlay::clear(frame, rect);
         frame.render_widget(
             Paragraph::new(which_key_lines(&sheet, &layout, rect.width)),
+            rect,
+        );
+    }
+
+    /// The quit confirm, when armed: one cleared row at the bottom of
+    /// `body` (the tab body, or the maximized chat / terminal).
+    fn render_quit_confirm(&self, frame: &mut Frame, body: Rect) {
+        if !self.quit_confirm || body.height == 0 || body.width == 0 {
+            return;
+        }
+        let rect = Rect {
+            x: body.x,
+            y: body.y + body.height - 1,
+            width: body.width,
+            height: 1,
+        };
+        kludge_tab_api::overlay::clear(frame, rect);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {} ", quit_prompt(self.standalone)),
+                Style::default().fg(Color::LightRed).bold(),
+            ))),
             rect,
         );
     }
@@ -1676,6 +1717,17 @@ impl App {
             return;
         }
 
+        // The quit confirm answers the very next key, whatever it is: `y`
+        // or a second `q` quits, anything else stays and is dropped (a
+        // stray `q` then `j` must not also move the cursor).
+        if self.quit_confirm {
+            self.quit_confirm = false;
+            if quit_confirmed(key) {
+                self.quit = true;
+            }
+            return;
+        }
+
         if self.process_open {
             match self.process_view.handle_event(evt, &self.sysmon) {
                 ProcessOutcome::Continue => {}
@@ -1827,7 +1879,7 @@ impl App {
             }
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('~') => self.set_process_open(true),
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('i') => self.focus_chat(),
             KeyCode::Char('\\') => self.cycle_chat_state(),
             KeyCode::Char('`') => self.cycle_terminal_state(),
@@ -1862,6 +1914,11 @@ impl App {
     /// text, not a binding. The tab gets it whether or not it captures
     /// input; each input decides what a paste means to it.
     fn handle_paste(&mut self, evt: &Event, text: &str) {
+        // A paste answers the quit confirm like any other non-`y` key:
+        // it stays, and the text goes nowhere.
+        if std::mem::take(&mut self.quit_confirm) {
+            return;
+        }
         if self.process_open {
             self.process_view.paste(text);
             return;
@@ -1949,7 +2006,7 @@ impl App {
         match action {
             Action::Help => self.open_help(),
             Action::Process => self.set_process_open(true),
-            Action::Quit => self.quit = true,
+            Action::Quit => self.request_quit(),
             Action::ChatFocus => self.focus_chat(),
             Action::ChatCycle => self.cycle_chat_state(),
             Action::TerminalCycle => self.cycle_terminal_state(),
@@ -1976,6 +2033,22 @@ impl App {
                     p.confirm_end = true;
                 }
             }
+        }
+    }
+
+    /// Mark this session as `--standalone` (single process): the quit
+    /// confirm then says "quit kludge" rather than "end this session".
+    pub fn set_standalone(&mut self, standalone: bool) {
+        self.standalone = standalone;
+    }
+
+    /// `q` (and the keymap's `quit`): arm the one-line confirm, or quit at
+    /// once with `[ui] confirm_quit = false`.
+    fn request_quit(&mut self) {
+        if self.confirm_quit {
+            self.quit_confirm = true;
+        } else {
+            self.quit = true;
         }
     }
 
@@ -2293,6 +2366,28 @@ fn pin_target(pinned: bool, sheet_present: bool, captures: bool) -> PinTarget {
     }
 }
 
+/// The quit confirm's line: "end this session" under the daemon, where
+/// leaving the session loop ends the session for good (the client is
+/// told to quit and the registry drops it - closing the terminal is
+/// what detaches), and "quit kludge" with `--standalone`.
+fn quit_prompt(standalone: bool) -> &'static str {
+    if standalone {
+        "quit kludge? y / q to quit, Esc or any other key to stay"
+    } else {
+        "end this session? y / q to end it, Esc or any other key to stay"
+    }
+}
+
+/// Whether `key` answers the quit confirm with "yes": a plain `y` / `Y`
+/// or a second `q`. `Q` is not one (it is a tab's key elsewhere), nor
+/// anything with Ctrl / Alt held.
+fn quit_confirmed(key: &crossterm::event::KeyEvent) -> bool {
+    let modified = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    !modified && matches!(key.code, KeyCode::Char('y' | 'Y' | 'q'))
+}
+
 /// What a [`GLOBAL_KEYS`] entry does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GlobalKey {
@@ -2309,7 +2404,9 @@ enum GlobalKey {
 ///
 /// Rules (enforced by a test): F-keys only, no Alt or Ctrl (AeroSpace
 /// and zellij own those), none of the debugger's F5 / F8–F11, and not
-/// F2 (the user maps it to `chat.focus`).
+/// F2 (the user maps it to `chat.focus`). `q` is not here: it is a plain
+/// built-in for tabs that don't capture input, and it asks first
+/// ([`quit_prompt`], `[ui] confirm_quit`).
 const GLOBAL_KEYS: &[(KeyCode, KeyModifiers, GlobalKey)] = &[
     (KeyCode::F(1), KeyModifiers::NONE, GlobalKey::Help),
     (KeyCode::F(3), KeyModifiers::NONE, GlobalKey::Search),
@@ -2432,7 +2529,10 @@ fn global_help_sections() -> Vec<HelpSection> {
                     "Toggle this help (the chord the editor also answers)",
                 ),
                 ("~", "Toggle system / process popup"),
-                ("q", "Quit"),
+                (
+                    "q",
+                    "Quit: asks first - y / q ends this session (quits with --standalone), Esc or any other key stays; [ui] confirm_quit = false skips it",
+                ),
                 ("i / <leader> i", "Focus chat input (the chord works in every tab, a buffer included)"),
                 ("Space", "The leader, in every tab - no tab binds a bare Space; toggles are t / m / Enter"),
                 ("Esc", "Defocus chat or terminal -> return to tab"),
@@ -4730,6 +4830,20 @@ mod glyph_guard_tests {
         assert!(app.palette.is_some(), "F4 opens the palette");
         out.push(("palette".into(), snapshot(&mut app, W, H)));
         app.palette = None;
+
+        // `q` on a tab that doesn't capture input: the one-line confirm
+        // over the bottom row of the tab. `Esc` stays.
+        if let Some(&files) = app.roles.get(&TabRole::Explorer) {
+            app.active = files;
+        }
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(app.quit_confirm, "q arms the quit confirm");
+        let buf = snapshot(&mut app, W, H);
+        let text = screen_text(&buf);
+        assert!(text.contains("end this session?"), "{text}");
+        out.push(("shell:quit-confirm".into(), buf));
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.quit_confirm && !app.quit);
 
         press(&mut app, KeyCode::F(3), NONE);
         assert!(app.search.is_some(), "F3 opens search");
@@ -7291,5 +7405,175 @@ mod uniform_leader_tests {
             app.search = None;
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// `q` asks before it quits: a one-line confirm over the bottom row of
+/// the tab; `y` / a second `q` quits, anything else stays and is dropped.
+#[cfg(test)]
+mod quit_confirm_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    /// A tab that doesn't capture input and records every key it gets -
+    /// a `j` it sees is a cursor that moved.
+    struct Probe {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Tab for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, e: &Event) {
+            if let Event::Key(k) = e {
+                self.seen.lock().unwrap().push(format!("{:?}", k.code));
+            }
+        }
+    }
+
+    fn app_over(config: Config) -> (App, Arc<Mutex<Vec<String>>>) {
+        let dir = crate::search::test_dir("quit-confirm");
+        let mut app = test_app(test_services_with(config), dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        app.tabs.push(Box::new(Probe { seen: seen.clone() }));
+        app.active = app.tabs.len() - 1;
+        (app, seen)
+    }
+
+    fn probe_app() -> (App, Arc<Mutex<Vec<String>>>) {
+        app_over(Config::default())
+    }
+
+    fn text(app: &mut App) -> String {
+        let buf = snapshot(app, 100, 20);
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn q_then_y_quits() {
+        let (mut app, seen) = probe_app();
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(!app.quit, "the first q only asks");
+        assert!(app.quit_confirm);
+        press(&mut app, KeyCode::Char('y'), NONE);
+        assert!(app.quit);
+        assert!(seen.lock().unwrap().is_empty(), "no key reaches the tab");
+    }
+
+    #[test]
+    fn q_then_q_quits() {
+        let (mut app, seen) = probe_app();
+        press(&mut app, KeyCode::Char('q'), NONE);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(app.quit);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn q_then_j_cancels_and_the_j_goes_nowhere() {
+        let (mut app, seen) = probe_app();
+        press(&mut app, KeyCode::Char('q'), NONE);
+        press(&mut app, KeyCode::Char('j'), NONE);
+        assert!(!app.quit && !app.quit_confirm, "any other key stays");
+        // The cancelling j must not move the cursor.
+        assert!(seen.lock().unwrap().is_empty(), "the j reached the tab");
+        // One-shot: the next j is the tab's again.
+        press(&mut app, KeyCode::Char('j'), NONE);
+        assert_eq!(*seen.lock().unwrap(), vec!["Char('j')"]);
+    }
+
+    #[test]
+    fn esc_and_shifted_q_cancel() {
+        let (mut app, seen) = probe_app();
+        press(&mut app, KeyCode::Esc, NONE);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.quit && !app.quit_confirm);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert!(!app.quit && !app.quit_confirm, "Q is not a yes");
+        // A bare `Q` is still the tab's (Cloud's query form).
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert!(!app.quit_confirm);
+        assert_eq!(*seen.lock().unwrap(), vec!["Esc", "Char('Q')"]);
+    }
+
+    #[test]
+    fn a_paste_cancels_and_goes_nowhere() {
+        let (mut app, seen) = probe_app();
+        press(&mut app, KeyCode::Char('q'), NONE);
+        app.handle_event(&Event::Paste("y".into()));
+        assert!(!app.quit && !app.quit_confirm);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_keymap_quit_action_asks_too() {
+        let (mut app, _) = probe_app();
+        app.dispatch_action(Action::Quit);
+        assert!(app.quit_confirm && !app.quit);
+        press(&mut app, KeyCode::Char('y'), NONE);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn confirm_quit_false_quits_at_once() {
+        let mut config = Config::default();
+        config.ui.confirm_quit = false;
+        let (mut app, _) = app_over(config);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(app.quit, "no confirm: q quits");
+        assert!(!app.quit_confirm);
+    }
+
+    #[test]
+    fn the_wording_says_end_session_under_the_daemon_and_quit_standalone() {
+        let (mut app, _) = probe_app();
+        assert!(!text(&mut app).contains("end this session?"), "nothing until q");
+        press(&mut app, KeyCode::Char('q'), NONE);
+        let t = text(&mut app);
+        let bottom = t.lines().last().unwrap();
+        assert!(
+            bottom.contains("end this session? y / q to end it, Esc or any other key to stay"),
+            "the confirm is on the tab's bottom row:\n{t}"
+        );
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!text(&mut app).contains("end this session?"));
+
+        app.set_standalone(true);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        let t = text(&mut app);
+        assert!(
+            t.lines()
+                .last()
+                .unwrap()
+                .contains("quit kludge? y / q to quit, Esc or any other key to stay"),
+            "{t}"
+        );
+        assert!(!t.contains("end this session"));
+    }
+
+    /// Per session: one terminal's armed confirm is not another's.
+    #[test]
+    fn the_confirm_is_per_session() {
+        let services = test_services();
+        let dir = crate::search::test_dir("quit-confirm-two");
+        let mut a = test_app(services.clone(), dir.clone());
+        let b = test_app(services, dir);
+        a.active = a.roles[&TabRole::Explorer];
+        press(&mut a, KeyCode::Char('q'), NONE);
+        assert!(a.quit_confirm);
+        assert!(!b.quit_confirm);
     }
 }

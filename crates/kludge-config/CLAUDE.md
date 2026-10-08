@@ -119,6 +119,10 @@ no-op.
   lays the built tabs out by it in `App::new_session`, skipping names
   the build has no tab for - so it is read at session start, not on
   `!reload`. Test: `ui_tabs_order_and_warnings`.
+  `confirm_quit` (default `true`): `q` arms the shell's one-line quit
+  confirm instead of quitting; kludge-core caches it per session and
+  follows `!reload` (`sync_config`). Test:
+  `ui_confirm_quit_defaults_on_and_opts_out`.
 - `[profiles]` — `active` (default `"local"`): the profile (`KEY=value`
   set) a **new** session starts on (`ProfilesConfig::starting_profile()`, lowercased - profile names are
   case-insensitive -,

@@ -17,7 +17,7 @@ the categories. There is no hint bar.
 | `?`            | Searchable keybinding modal, opened on **Here** (the focused pane's keys) — `j`/`k` move, `h`/`l` switch category, `/` fuzzy-searches with highlights (`Enter` keeps the hits, `Esc` clears), `q` closes |
 | `F1`           | The same modal, from **anywhere** — a bare `?` is typed as text inside an editor buffer / HTTP field / notes editor |
 | `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
-| `q`            | Quit                                                |
+| `q`            | Quit - asks first: `end this session? y / q to end it, Esc or any other key to stay` over the bottom row of the tab (`quit kludge? ...` with `--standalone`). `y` or a second `q` confirms; any other key cancels and does nothing else. `[ui] confirm_quit = false` quits at once |
 | `Tab` / `S-Tab`| Cycle tabs (default order: Editor · Git · HTTP · Cloud · Notes · Settings · Files; `[ui] tabs` reorders) |
 | `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`3`, Notes `1`–`2`, for their views; a focused text viewer takes every digit as a count - see below) |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |

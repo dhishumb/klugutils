@@ -164,6 +164,8 @@ fn run_standalone() -> color_eyre::Result<()> {
     // environment. Under the daemon each client reports its own.
     let ctx = kludge_tab_api::SessionCtx::from_process_env();
     let mut app = App::new_session(services, picker, ctx);
+    // `q` quits the program here, not just a session.
+    app.set_standalone(true);
     // `ratatui::init` enters raw mode + the alternate screen and
     // installs its restore-on-panic hook. Its `DefaultTerminal` is
     // dropped at once: the session draws through the glyph normalizer,

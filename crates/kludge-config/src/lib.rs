@@ -173,6 +173,10 @@ pub struct UiConfig {
     /// not listed follow in `DEFAULT_TABS` order. Read when a session
     /// starts.
     pub tabs: Vec<String>,
+    /// `q` asks before it quits (standalone) or ends the session (under
+    /// the daemon): `y` / a second `q` confirms, any other key stays.
+    /// `false` quits at once.
+    pub confirm_quit: bool,
 }
 
 /// Default for `[ui] tabs`: every tab kludge knows, in the default order.
@@ -185,6 +189,7 @@ impl Default for UiConfig {
         Self {
             overlay_background: DEFAULT_OVERLAY_BACKGROUND.into(),
             tabs: DEFAULT_TABS.iter().map(|s| s.to_string()).collect(),
+            confirm_quit: true,
         }
     }
 }
@@ -1502,6 +1507,10 @@ overlay_background = "#141620"
 # in this default order; a tab missing from the build is skipped. The DB
 # browser is a view inside Notes (H / L there). Applies to new sessions.
 tabs = ["editor", "git", "http", "cloud", "notes", "settings", "files"]
+# `q` asks first: a one-line confirm over the bottom of the tab, where `y`
+# (or a second `q`) ends this session - quits in --standalone - and any
+# other key stays without doing anything. false: `q` quits at once.
+confirm_quit = true
 
 # Profiles: named KEY=value sets in two parts - [http] (the HTTP tab's
 # {{KEY}}: base URLs, tokens) and [env] (exported to what the session
@@ -1935,6 +1944,17 @@ mod tests {
         assert_eq!(parse_hex_rgb("#12345"), None);
         assert_eq!(parse_hex_rgb("#gg0000"), None);
         assert_eq!(parse_hex_rgb(""), None);
+    }
+
+    #[test]
+    fn ui_confirm_quit_defaults_on_and_opts_out() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert!(cfg.ui.confirm_quit);
+        assert!(Config::default().ui.confirm_quit);
+        let cfg: Config = toml::from_str("[ui]\ntabs = []").unwrap();
+        assert!(cfg.ui.confirm_quit, "[ui] without the key: on");
+        let cfg: Config = toml::from_str("[ui]\nconfirm_quit = false").unwrap();
+        assert!(!cfg.ui.confirm_quit);
     }
 
     #[test]

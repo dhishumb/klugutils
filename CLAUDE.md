@@ -389,7 +389,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `?`            | Searchable keybinding modal, opened on **Here** - the focused pane's keys - then categories · fuzzy · semantic; a tab may claim a plain `?` (`Tab::claims_help_key`: Cloud's Valkey value search, a focused text viewer's backward search) |
 | `F1`           | Same modal — works from input-capturing tabs, where a bare `?` is typed |
 | `<leader> ?`   | Same modal — the chord the editor answers too |
-| `q`            | Quit (when chat not focused)            |
+| `q`            | Quit (when chat not focused) - asks first over the tab's bottom row: `y` / `q` ends this session (quits with `--standalone`), `Esc` or any other key stays and is dropped; `[ui] confirm_quit = false` quits at once. `Q` stays the tab's |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
 | `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`3` and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |

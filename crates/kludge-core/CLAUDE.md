@@ -404,6 +404,27 @@ opens text in the Editor as a scratch buffer with a grammar (the HTTP
 response `o`); `Tab::checkpoint()` runs on every tab at session end so
 per-session state (the HTTP request-tab strip) is flushed.
 
+## Quit confirm (`q`)
+
+`q` (the shell's plain built-in, for tabs that don't capture input, and
+the keymap's `quit` action) no longer leaves at once: `request_quit`
+arms `App::quit_confirm` and `render_quit_confirm` paints one cleared
+row over the bottom of the tab body (of the maximized chat / terminal
+when one is up), under the modals. The very next key answers it, first
+thing in `handle_event_inner` after the press filter: a plain `y` / `Y`
+or a second `q` sets `quit` (`quit_confirmed`); anything else - `Esc`,
+`j`, `Q`, a paste - clears it and is **dropped**, so a stray `q` then
+`j` only cancels. `Q` stays free for tabs (Cloud's query form). The
+wording (`quit_prompt`) is "end this session? y / q to end it, Esc or
+any other key to stay" under the daemon - leaving the session loop
+ends the session for good (`ServerMsg::Quit`, registry removal); the
+terminal closing is what detaches - and "quit kludge? y / q to quit,
+..." with `--standalone` (`main.rs` calls `App::set_standalone`).
+`[ui] confirm_quit = false` restores the immediate quit; the value is
+cached per session and follows reloads (`sync_config`). Per-session
+view state. Tests: `app::quit_confirm_tests`, glyph guard screen
+`shell:quit-confirm`.
+
 ## Terminal paste (`App::handle_paste`)
 
 The client enables bracketed paste, so a terminal paste arrives as one
@@ -418,7 +439,8 @@ search modal (query, or the open root / filter form), nothing for the
 profile picker, the inline terminal (written to the pty, wrapped in
 `ESC[200~ .. ESC[201~` when the program enabled bracketed paste), chat
 input (whole text), else the active tab - **whether or not it captures
-input**, and never a built-in (a pasted `q` is text). A pending leader
+input**, and never a built-in (a pasted `q` is text). A paste while
+the quit confirm is up cancels it and goes nowhere. A pending leader
 is replayed to the tab first, as for any non-chord key. Each input
 decides what a paste means: single-line ones take
 `kludge_tab_api::paste_line` (first line), multi-line ones
