@@ -4,7 +4,7 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] — 2026-10-07
 
 ### Added
 
@@ -81,6 +81,16 @@ All notable changes to plyterm will be documented here. Format adapted from
   session`, `new`/`new session` and `theme` now take their name
   exactly as typed — case, hyphens and spaces — so `theme one-dark`
   and `theme Catppuccin Mocha` resolve too.
+
+### Known limitations
+
+- The first install of 2.0.0 onto a running 1.x daemon still restarts
+  that daemon once — it predates the swap and has no code to hot-swap
+  with. The installer says so instead of claiming a swap it can't do.
+- Hot-swap is verified on macOS only.
+- A window still attached two swaps back, that never reconnected in
+  between, is stepped aside for rather than adopted — the handoff
+  manifest it would need is already gone.
 
 ## [1.5.1] — 2026-09-27
 

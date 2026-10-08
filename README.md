@@ -108,7 +108,7 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=1.5.0
+VERSION=2.0.0
 gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
 tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
 cd ply-${VERSION}-aarch64-apple-darwin
@@ -130,7 +130,7 @@ real plyterm flame. Drag it onto the Dock once to pin. Skip either with
 `PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
 
 ```sh
-ply --version   # → ply 1.5.0
+ply --version   # → ply 2.0.0
 ply             # or: open -a Plyterm
 ```
 
@@ -151,7 +151,7 @@ version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 ```sh
 git clone https://github.com/dhishumb/plyterm.git
 cd plyterm
-git checkout v1.5.0
+git checkout v2.0.0
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```

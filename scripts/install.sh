@@ -405,11 +405,11 @@ maybe_install_macapp() {
     fi
 }
 
-# The first plyd release that hot-swaps on SIGUSR1. To an older daemon
-# SIGUSR1 is fatal (default action: terminate), so it is only ever sent
-# to a daemon known to be at least this. Set to the release that ships
-# hot-swap when it is cut.
-HOTSWAP_SINCE="1.5.1"
+# 2.0.0 is the first plyd release that hot-swaps on SIGUSR1; a 1.x plyd
+# treats SIGUSR1 as fatal (default action: terminate) and dies instead
+# of swapping. SIGUSR1 is only ever sent to a daemon known to be at
+# least this.
+HOTSWAP_SINCE="2.0.0"
 
 # `a >= b` for dotted versions (numeric per field; a pre-release suffix
 # like `-rc1` is ignored, so it counts as its release).
