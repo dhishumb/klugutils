@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.28.0] — 2026-10-07
+
 ### Changed
 
 - **Token presets come from the profile alone.** The compiled preset
