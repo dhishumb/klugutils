@@ -1,5 +1,25 @@
 # Changelog
 
+## v2.0.0 — 2026-10-07
+
+- **UI rewritten on egui/eframe; Dioxus and the webview are gone.** The
+  popup is now drawn natively (no WebKit / WebView2), which removes the
+  JavaScript focus hacks, the dead tray-menu items and the webview-only
+  bugs behind 1.2.x. Same keybinds, same data files.
+- **Windows support.** Builds and runs on Windows: tray icon, global
+  hotkeys (`Ctrl+Shift+V`, `Ctrl+Shift+1–9`, `Ctrl+Shift+Q`), focus
+  hand-back for paste, popup on the monitor under the cursor, secrets in
+  the Credential Manager.
+- **Three tabs: clips · pinned · secrets.** Pinned clips moved out of the
+  Clips list into their own tab. `Tab` / `⇧Tab` cycle through all three.
+- Clicking a row pastes it. The tray menu gained `Show Hoarder` and
+  `Settings…` (custom menu items work now).
+- Slot hotkeys (`⌘⇧1–9`) no longer re-activate a stale "previous app"
+  when the popup was not open.
+- Secrets use `keyring-core` with the native OS store crates directly,
+  dropping the `keyring` facade's embedded database (and a C library)
+  from the dependency tree.
+
 ## v1.2.3 — 2026-10-07
 
 - **Fix: popup opened on the wrong display.** It was always placed at the

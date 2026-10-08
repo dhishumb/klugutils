@@ -1,20 +1,18 @@
+//! Put text on the clipboard and synthesize the paste chord into whatever
+//! app had focus before the popup opened. Blocking; run it on a thread.
+
+use std::thread;
 use std::time::Duration;
 
 use clipboard_rs::{Clipboard, ClipboardContext};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-use crate::focus;
-
-pub async fn paste_text(text: String) {
-    // Give the popup hide a moment to be processed by the window server.
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // Re-activate whichever app had focus before the popup opened. Without
-    // this, an unbundled binary launched from a terminal can have macOS
-    // bounce focus back to the launching terminal instead of the user's real
-    // target app.
-    focus::restore_prev_app();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+/// The caller hides the popup and hands focus back to the previous app
+/// (both on the UI thread), then calls this on a worker thread. The sleep
+/// gives the window server time to process both before the keystroke
+/// lands.
+pub fn paste_text(text: String) {
+    thread::sleep(Duration::from_millis(100));
 
     match ClipboardContext::new() {
         Ok(ctx) => {
@@ -29,7 +27,7 @@ pub async fn paste_text(text: String) {
         }
     }
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    thread::sleep(Duration::from_millis(20));
 
     if let Err(e) = synthesize_paste() {
         eprintln!(

@@ -20,26 +20,28 @@ pub fn init() {
     }
 }
 
+// The `keyring` facade crate enables an embedded SQL keystore by default
+// (which drags a C `zstd` build into every target), so we wire the one
+// native store per platform straight into `keyring-core` instead.
+
 #[cfg(target_os = "macos")]
 fn pick_default_store() -> Result<(), keyring_core::Error> {
-    keyring::use_apple_keychain_store(&HashMap::new())
+    use apple_native_keyring_store::keychain::Store;
+    keyring_core::set_default_store(Store::new_with_configuration(&HashMap::new())?);
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn pick_default_store() -> Result<(), keyring_core::Error> {
-    keyring::use_windows_native_store(&HashMap::new())
+    use windows_native_keyring_store::Store;
+    keyring_core::set_default_store(Store::new_with_configuration(&HashMap::new())?);
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn pick_default_store() -> Result<(), keyring_core::Error> {
-    // Try Secret Service first; if unavailable the user can't use secrets.
-    keyring::use_dbus_secret_service_store(&HashMap::new())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn pick_default_store() -> Result<(), keyring_core::Error> {
     Err(keyring_core::Error::PlatformFailure(std::sync::Arc::new(
-        std::io::Error::other("unsupported platform"),
+        std::io::Error::other("no keychain store for this platform"),
     )))
 }
 

@@ -19,10 +19,11 @@
 
 # Hoarder
 
-A tray-resident clipboard manager for macOS, written in pure Rust on top of
-[Dioxus 0.7](https://dioxuslabs.com). It captures everything you copy into a
-keyboard-driven popup so you can paste any of the last N items, pin the ones
-you reuse, and stash the sensitive ones in the OS keychain.
+A tray-resident clipboard manager for macOS and Windows, written in pure
+Rust on [egui](https://github.com/emilk/egui). It captures everything you
+copy into a keyboard-driven popup so you can paste any of the last N
+items, pin the ones you reuse, and stash the sensitive ones in the OS
+keychain.
 
 > "copy paste things into nothingness"
 
@@ -38,22 +39,25 @@ per-install key in `~/.hoarder/.key`.
 
 ## Features
 
-- **Global hotkey popup** — `Cmd+Shift+V` (rebindable) opens a focused
-  search palette on the right edge of your screen.
+- **Global hotkey popup** — `Cmd+Shift+V` (`Ctrl+Shift+V` on Windows,
+  rebindable) opens a focused search palette at the top-right of the
+  screen your cursor is on, on any Space / virtual desktop.
 - **Slot hotkeys** — `Cmd+Shift+1` through `Cmd+Shift+9` paste the Nth
   row directly, no UI.
 - **Search-as-you-type** filtering with `↑↓` navigation and `Enter` to
   paste.
-- **Pinned clips** — `Cmd+P` to pin/unpin; pinned rows sit at the top with
-  a thin accent bar and survive FIFO eviction and restarts.
-- **Secrets tab** — `Cmd+E` moves a clip out of history into the OS
-  keychain; `Tab` switches to the Secrets tab to paste one. Values are
-  fetched on demand, never persisted in plaintext.
+- **Three tabs** — `clips` (recent history), `pinned`, `secrets`; `Tab`
+  cycles through them.
+- **Pinned clips** — `Cmd+P` to pin/unpin; pinned clips get their own tab
+  and survive FIFO eviction and restarts.
+- **Secrets** — `Cmd+E` moves a clip out of history into the OS keychain
+  (macOS Keychain, Windows Credential Manager). Values are fetched on
+  demand, never persisted in plaintext.
 - **In-popup Settings** — `Cmd+,` swaps the popup to a settings panel
   (theme, colors, layout, history size, hotkey, autostart, capture pause,
   password-manager skip).
-- **OS-aware light/dark theme** via CSS `prefers-color-scheme`.
-- **Sensitive-clipboard skip** — payloads tagged with
+- **OS-aware light/dark theme**, or custom colors.
+- **Sensitive-clipboard skip** (macOS) — payloads tagged with
   `org.nspasteboard.ConcealedType`, `TransientType`, etc. (1Password,
   Bitwarden, Keychain Access) are never recorded.
 - **Encrypted persistence** — `history.json`, `permanent.json`, and
@@ -88,8 +92,22 @@ Skip with `HOARDER_SKIP_CODESIGN=1`; skip the .app with
 `HOARDER_SKIP_MACAPP=1`. `./scripts/install.sh --help` lists every knob.
 
 ```bash
-hoarder --version   # → hoarder 1.2.0
+hoarder --version   # → hoarder 2.0.0
 ```
+
+### Windows
+
+There is no installer script for Windows yet. Build and run the binary
+directly:
+
+```powershell
+cargo build --release
+.\target\release\hoarder.exe
+```
+
+Hoarder lives in the notification area (tray). Turn on **Launch at
+login** in Settings (`Ctrl+,`) to register it as a startup app. All
+`Cmd` shortcuts in the docs are `Ctrl` on Windows.
 
 ### Upgrading
 

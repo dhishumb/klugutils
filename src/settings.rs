@@ -1,337 +1,208 @@
-use dioxus::prelude::*;
+//! The in-popup Settings view. Every change is written to config.json
+//! immediately ("saves as you type"); the app picks it up through
+//! `config::generation()`.
 
-use crate::config;
+use egui::{Align, Layout, RichText, Ui};
 
-#[component]
-pub fn SettingsPanel(on_close: EventHandler<()>) -> Element {
-    let mut cfg = use_signal(config::get);
+use crate::config::{self, Config, Theme};
+use crate::platform::MOD_LABEL;
 
-    rsx! {
-        div {
-            style: "display:flex; flex-direction:column; height:100%; \
-                    color:inherit; font-size:13px;",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Close,
+    Quit,
+}
 
-            div {
-                style: "display:flex; align-items:center; justify-content:space-between; \
-                        padding-bottom:8px; border-bottom:1px solid var(--hoarder-border);",
-                div { style:"display:flex; gap:8px; align-items:baseline;",
-                    h1 { style:"margin:0; font-size:13px; font-weight:600; letter-spacing:0.04em; \
-                                text-transform:uppercase; opacity:0.7;", "Settings" }
-                    span { style:"font-size:10px; opacity:0.45;",
-                           "saves as you type" }
+#[derive(Default)]
+pub struct Panel;
+
+impl Panel {
+    /// Draw the panel. `cfg` is the app's cached copy; edits are applied
+    /// to it and persisted through `config::update` in the same frame so
+    /// the live popup (size, theme) follows without a round trip.
+    pub fn ui(&mut self, ui: &mut Ui, cfg: &mut Config) -> Action {
+        let mut action = Action::None;
+        let dim = ui.visuals().weak_text_color();
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SETTINGS").size(11.0).strong().color(dim));
+            ui.label(RichText::new("saves as you type").size(10.0).color(dim));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Done").clicked() {
+                    action = Action::Close;
                 }
-                button {
-                    style: "background:var(--hoarder-input-bg); border:1px solid var(--hoarder-input-border); \
-                            color:inherit; cursor:pointer; font-size:12px; padding:3px 10px; \
-                            border-radius:5px; line-height:1;",
-                    onclick: move |_| on_close.call(()),
-                    "Done"
-                }
-            }
+            });
+        });
+        ui.separator();
 
-            div {
-                style: "flex:1; overflow-y:auto; padding:8px 4px 0 0; \
-                        scrollbar-width:thin;",
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
 
-                SectionTitle { label: "Appearance" }
-                BoolField {
-                    label: "Follow system theme",
-                    value: matches!(cfg.read().theme, config::Theme::Auto),
-                    hint: "Adapts to macOS light/dark mode. Turn off to use custom colors.",
-                    onchange: move |v: bool| {
-                        let theme = if v { config::Theme::Auto } else { config::Theme::Custom };
-                        cfg.write().theme = theme;
-                        config::update(|c| c.theme = theme);
-                    },
+                section(ui, "Appearance");
+                let mut follow = cfg.theme == Theme::Auto;
+                if ui
+                    .checkbox(&mut follow, "Follow system theme")
+                    .on_hover_text("Adapts to the OS light/dark mode. Turn off to use custom colors.")
+                    .changed()
+                {
+                    cfg.theme = if follow { Theme::Auto } else { Theme::Custom };
+                    let t = cfg.theme;
+                    config::update(|c| c.theme = t);
                 }
-                if matches!(cfg.read().theme, config::Theme::Custom) {
-                    TextField {
-                        label: "Background",
-                        value: cfg.read().background_color.clone(),
-                        hint: "e.g. rgba(28,28,30,0.85) · #1e1e1e · transparent",
-                        swatch: Some(cfg.read().background_color.clone()),
-                        oninput: move |v: String| {
-                            cfg.write().background_color = v.clone();
-                            config::update(|c| c.background_color = v);
-                        },
+                if cfg.theme == Theme::Custom {
+                    if text_row(ui, "Background", &mut cfg.background_color, "rgba(28,28,30,0.85) · #1e1e1e") {
+                        let v = cfg.background_color.clone();
+                        config::update(|c| c.background_color = v);
                     }
-                    TextField {
-                        label: "Text color",
-                        value: cfg.read().text_color.clone(),
-                        hint: "e.g. #f0f0f0 · white",
-                        swatch: Some(cfg.read().text_color.clone()),
-                        oninput: move |v: String| {
-                            cfg.write().text_color = v.clone();
-                            config::update(|c| c.text_color = v);
-                        },
+                    if text_row(ui, "Text color", &mut cfg.text_color, "#f0f0f0 · white") {
+                        let v = cfg.text_color.clone();
+                        config::update(|c| c.text_color = v);
                     }
                 }
 
-                SectionTitle { label: "Layout" }
-                NumberField {
-                    label: "Width (px)",
-                    value: cfg.read().popup_width as i64,
-                    hint: "Popup width. Live — applies immediately.",
-                    oninput: move |n: i64| {
-                        let n = n.clamp(240, 2000) as u32;
-                        cfg.write().popup_width = n;
-                        config::update(|c| c.popup_width = n);
-                    },
+                section(ui, "Layout");
+                let mut w = cfg.popup_width as i64;
+                if number_row(ui, "Width (px)", &mut w, 240, 2000, "Popup width. Applies immediately.") {
+                    cfg.popup_width = w as u32;
+                    config::update(|c| c.popup_width = w as u32);
                 }
-                NumberField {
-                    label: "Height (px)",
-                    value: cfg.read().popup_height as i64,
-                    hint: "Popup height. Live — applies immediately.",
-                    oninput: move |n: i64| {
-                        let n = n.clamp(200, 2000) as u32;
-                        cfg.write().popup_height = n;
-                        config::update(|c| c.popup_height = n);
-                    },
+                let mut h = cfg.popup_height as i64;
+                if number_row(ui, "Height (px)", &mut h, 200, 2000, "Popup height. Applies immediately.") {
+                    cfg.popup_height = h as u32;
+                    config::update(|c| c.popup_height = h as u32);
                 }
-                NumberField {
-                    label: "Top margin",
-                    value: cfg.read().margin_top as i64,
-                    hint: "Pixels from the top of the screen.",
-                    oninput: move |n: i64| {
-                        let n = n.clamp(0, 200) as i32;
-                        cfg.write().margin_top = n;
-                        config::update(|c| c.margin_top = n);
-                    },
+                let mut mt = cfg.margin_top as i64;
+                if number_row(ui, "Top margin", &mut mt, 0, 200, "Pixels from the top of the screen.") {
+                    cfg.margin_top = mt as i32;
+                    config::update(|c| c.margin_top = mt as i32);
                 }
-                NumberField {
-                    label: "Right margin",
-                    value: cfg.read().margin_right as i64,
-                    hint: "Pixels from the right edge of the screen.",
-                    oninput: move |n: i64| {
-                        let n = n.clamp(0, 200) as i32;
-                        cfg.write().margin_right = n;
-                        config::update(|c| c.margin_right = n);
-                    },
+                let mut mr = cfg.margin_right as i64;
+                if number_row(ui, "Right margin", &mut mr, 0, 200, "Pixels from the right edge of the screen.") {
+                    cfg.margin_right = mr as i32;
+                    config::update(|c| c.margin_right = mr as i32);
                 }
 
-                SectionTitle { label: "Capture" }
-                NumberField {
-                    label: "History size",
-                    value: cfg.read().history_size as i64,
-                    hint: "Number of clipboard items to remember (FIFO).",
-                    oninput: move |n: i64| {
-                        let n = n.clamp(1, 1000) as usize;
-                        cfg.write().history_size = n;
-                        config::update(|c| c.history_size = n);
-                    },
+                section(ui, "Capture");
+                let mut hs = cfg.history_size as i64;
+                if number_row(ui, "History size", &mut hs, 1, 1000, "Number of clipboard items to remember (FIFO).") {
+                    cfg.history_size = hs as usize;
+                    config::update(|c| c.history_size = hs as usize);
                 }
-                NumberField {
-                    label: "Max item size (KB)",
-                    value: (cfg.read().max_entry_bytes / 1024) as i64,
-                    hint: "Copies larger than this are not recorded. Bounds memory use: at worst history is size × this.",
-                    oninput: move |n: i64| {
-                        let kb = n.clamp(1, 64 * 1024) as usize;
-                        cfg.write().max_entry_bytes = kb * 1024;
-                        config::update(|c| c.max_entry_bytes = kb * 1024);
-                    },
+                let mut kb = (cfg.max_entry_bytes / 1024) as i64;
+                if number_row(
+                    ui,
+                    "Max item size (KB)",
+                    &mut kb,
+                    1,
+                    64 * 1024,
+                    "Copies larger than this are not recorded. Bounds memory use: at worst history is size × this.",
+                ) {
+                    let bytes = kb as usize * 1024;
+                    cfg.max_entry_bytes = bytes;
+                    config::update(|c| c.max_entry_bytes = bytes);
                 }
-                BoolField {
-                    label: "Pause capture",
-                    value: cfg.read().capture_paused,
-                    hint: "Stop recording new clipboard items.",
-                    onchange: move |v: bool| {
-                        cfg.write().capture_paused = v;
-                        config::update(|c| c.capture_paused = v);
-                    },
+                if ui
+                    .checkbox(&mut cfg.capture_paused, "Pause capture")
+                    .on_hover_text("Stop recording new clipboard items.")
+                    .changed()
+                {
+                    let v = cfg.capture_paused;
+                    config::update(|c| c.capture_paused = v);
                 }
-                BoolField {
-                    label: "Persist history across restarts",
-                    value: cfg.read().persist_history,
-                    hint: "Save clipboard history to disk. Disable for privacy — recently-copied items stay in memory only.",
-                    onchange: move |v: bool| {
-                        cfg.write().persist_history = v;
-                        config::update(|c| c.persist_history = v);
-                        if !v {
-                            crate::clipboard::clear_persisted_history();
-                        }
-                    },
-                }
-                BoolField {
-                    label: "Skip password-manager copies",
-                    value: cfg.read().skip_sensitive_clipboard,
-                    hint: "Don't capture clipboard items tagged sensitive by 1Password, Bitwarden, Keychain Access, etc. (org.nspasteboard.ConcealedType / TransientType / AutoGeneratedType).",
-                    onchange: move |v: bool| {
-                        cfg.write().skip_sensitive_clipboard = v;
-                        config::update(|c| c.skip_sensitive_clipboard = v);
-                    },
-                }
-
-                SectionTitle { label: "Startup" }
-                BoolField {
-                    label: "Launch at login",
-                    value: cfg.read().autostart,
-                    hint: "Open Hoarder automatically when you log in.",
-                    onchange: move |v: bool| {
-                        cfg.write().autostart = v;
-                        config::update(|c| c.autostart = v);
-                        crate::autostart::apply(v);
-                    },
-                }
-
-                SectionTitle { label: "Keybinds" }
-                TextField {
-                    label: "Toggle popup",
-                    value: cfg.read().toggle_hotkey.clone(),
-                    hint: "Restart required. Format: Modifier+Key, e.g. CmdOrCtrl+Shift+V · Alt+Space · Super+P",
-                    swatch: None,
-                    oninput: move |v: String| {
-                        cfg.write().toggle_hotkey = v.clone();
-                        config::update(|c| c.toggle_hotkey = v);
-                    },
-                }
-
-                ConfigPathRow {}
-
-                div {
-                    style: "margin-top:18px; padding-top:12px; border-top:1px solid var(--hoarder-border); \
-                            display:flex; justify-content:flex-end;",
-                    button {
-                        style: "background:rgba(220,60,60,0.18); \
-                                border:1px solid rgba(220,60,60,0.40); \
-                                color:inherit; cursor:pointer; font-size:12px; padding:5px 12px; \
-                                border-radius:5px; line-height:1;",
-                        onclick: move |_| {
-                            eprintln!("hoarder: quit (Settings button)");
-                            crate::quit_now();
-                            #[allow(unreachable_code)]
-                            ()
-                        },
-                        "Quit Hoarder"
+                if ui
+                    .checkbox(&mut cfg.persist_history, "Persist history across restarts")
+                    .on_hover_text("Save clipboard history to disk. Disable for privacy — recent items stay in memory only.")
+                    .changed()
+                {
+                    let v = cfg.persist_history;
+                    config::update(|c| c.persist_history = v);
+                    if !v {
+                        crate::clipboard::clear_persisted_history();
                     }
                 }
-            }
-        }
-    }
-}
-
-#[component]
-fn SectionTitle(label: String) -> Element {
-    rsx! {
-        h2 {
-            style: "margin:12px 0 4px; font-size:10px; font-weight:600; letter-spacing:0.08em; \
-                    text-transform:uppercase; opacity:0.45;",
-            "{label}"
-        }
-    }
-}
-
-#[component]
-fn TextField(
-    label: String,
-    value: String,
-    hint: String,
-    swatch: Option<String>,
-    oninput: EventHandler<String>,
-) -> Element {
-    rsx! {
-        div { style: "padding:5px 0;",
-            div { style:"display:flex; gap:8px; align-items:center;",
-                label { style:"flex:0 0 110px; font-size:12px; opacity:0.85;", "{label}" }
-                if let Some(color) = swatch.clone() {
-                    div { style: "width:14px; height:14px; border-radius:3px; \
-                                  border:1px solid rgba(255,255,255,0.15); background:{color}; \
-                                  flex-shrink:0;" }
+                if ui
+                    .checkbox(&mut cfg.skip_sensitive_clipboard, "Skip password-manager copies")
+                    .on_hover_text(
+                        "Don't capture items tagged sensitive by 1Password, Bitwarden, Keychain Access, etc. \
+                         (org.nspasteboard.ConcealedType / TransientType / AutoGeneratedType). macOS only.",
+                    )
+                    .changed()
+                {
+                    let v = cfg.skip_sensitive_clipboard;
+                    config::update(|c| c.skip_sensitive_clipboard = v);
                 }
-                input {
-                    r#type: "text",
-                    value: "{value}",
-                    style: "flex:1; padding:3px 6px; \
-                            background:var(--hoarder-input-bg); \
-                            border:1px solid var(--hoarder-input-border); border-radius:4px; \
-                            color:inherit; font-size:12px; font-family:inherit; outline:none;",
-                    oninput: move |e| oninput.call(e.value()),
+
+                section(ui, "Startup");
+                if ui
+                    .checkbox(&mut cfg.autostart, "Launch at login")
+                    .on_hover_text("Open Hoarder automatically when you log in.")
+                    .changed()
+                {
+                    let v = cfg.autostart;
+                    config::update(|c| c.autostart = v);
+                    crate::autostart::apply(v);
                 }
-            }
-            div { style:"font-size:10px; opacity:0.45; margin:1px 0 0 118px;", "{hint}" }
-        }
+
+                section(ui, "Keybinds");
+                if text_row(ui, "Toggle popup", &mut cfg.toggle_hotkey, "CmdOrCtrl+Shift+V · Alt+Space") {
+                    let v = cfg.toggle_hotkey.clone();
+                    config::update(|c| c.toggle_hotkey = v);
+                }
+                ui.label(RichText::new("Restart Hoarder to apply a new toggle key.").size(10.0).color(dim));
+                ui.label(
+                    RichText::new(format!(
+                        "In the popup: {MOD_LABEL}P pin · {MOD_LABEL}E save as secret · \
+                         {MOD_LABEL}⌫ delete secret · {MOD_LABEL}, settings · Tab switch tabs"
+                    ))
+                    .size(10.0)
+                    .color(dim),
+                );
+
+                if let Some(p) = config::path() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Config: {}", p.display())).size(10.0).color(dim));
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let quit = egui::Button::new(RichText::new("Quit Hoarder").color(egui::Color32::from_rgb(230, 90, 90)));
+                    if ui.add(quit).clicked() {
+                        action = Action::Quit;
+                    }
+                });
+            });
+
+        action
     }
 }
 
-#[component]
-fn NumberField(
-    label: String,
-    value: i64,
-    hint: String,
-    oninput: EventHandler<i64>,
-) -> Element {
-    // Buffer the input locally so the user can type freely without each
-    // keystroke triggering clamp-and-snap behavior. Commit on blur or Enter.
-    let mut text = use_signal(|| value.to_string());
-
-    let mut commit = move || {
-        let s = text.peek().clone();
-        match s.trim().parse::<i64>() {
-            Ok(n) => oninput.call(n),
-            Err(_) => text.set(value.to_string()), // revert on invalid
-        }
-    };
-
-    rsx! {
-        div { style: "padding:5px 0;",
-            div { style:"display:flex; gap:8px; align-items:center;",
-                label { style:"flex:0 0 110px; font-size:12px; opacity:0.85;", "{label}" }
-                input {
-                    r#type: "number",
-                    value: "{text.read()}",
-                    style: "flex:1; padding:3px 6px; \
-                            background:var(--hoarder-input-bg); \
-                            border:1px solid var(--hoarder-input-border); border-radius:4px; \
-                            color:inherit; font-size:12px; font-family:inherit; outline:none;",
-                    oninput: move |e| text.set(e.value()),
-                    onblur: move |_| commit(),
-                    onkeydown: move |e: KeyboardEvent| {
-                        if e.key() == Key::Enter {
-                            e.prevent_default();
-                            commit();
-                        }
-                    },
-                }
-            }
-            div { style:"font-size:10px; opacity:0.45; margin:1px 0 0 118px;",
-                  "{hint} (commit with Enter or click away)" }
-        }
-    }
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title.to_uppercase()).size(10.0).strong().color(ui.visuals().weak_text_color()));
 }
 
-#[component]
-fn BoolField(
-    label: String,
-    value: bool,
-    hint: String,
-    onchange: EventHandler<bool>,
-) -> Element {
-    rsx! {
-        div { style: "padding:5px 0;",
-            div { style:"display:flex; gap:8px; align-items:center;",
-                label { style:"flex:1; font-size:12px; opacity:0.85;", "{label}" }
-                input {
-                    r#type: "checkbox",
-                    checked: value,
-                    style: "width:14px; height:14px;",
-                    onchange: move |_| onchange.call(!value),
-                }
-            }
-            div { style:"font-size:10px; opacity:0.45; margin:1px 0 0 0;", "{hint}" }
-        }
-    }
+/// Label + single-line text field. Returns true when the text changed.
+fn text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.add_sized([110.0, 18.0], egui::Label::new(label));
+        ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY))
+            .changed()
+    })
+    .inner
 }
 
-#[component]
-fn ConfigPathRow() -> Element {
-    let path = config::path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(unavailable)".to_string());
-    rsx! {
-        div {
-            style: "margin-top:14px; padding:6px 8px; background:var(--hoarder-hover); \
-                    border-radius:4px; font-size:10px; font-family:ui-monospace,SFMono-Regular,monospace; \
-                    opacity:0.5; word-break:break-all;",
-            "{path}"
-        }
-    }
+/// Label + drag-value. Returns true when the value changed (already clamped).
+fn number_row(ui: &mut Ui, label: &str, value: &mut i64, min: i64, max: i64, hint: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.add_sized([110.0, 18.0], egui::Label::new(label));
+        let r = ui
+            .add(egui::DragValue::new(value).range(min..=max).speed(1.0))
+            .on_hover_text(hint);
+        r.changed()
+    })
+    .inner
 }

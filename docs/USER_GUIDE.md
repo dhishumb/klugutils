@@ -4,21 +4,28 @@ A quick tour of every keybind, setting, and flow.
 
 ## The popup
 
-The popup is a small flat panel pinned to the top-right of your primary
-screen: a search field, a `clips · secrets` tab switch, and a list. That's
-all. There is no header, no toolbar and no per-row decoration.
+The popup is a small flat panel at the top-right of **the screen your
+mouse cursor is on**: a search field, a `clips · pinned · secrets` tab
+switch, and a list. That's all. There is no header, no toolbar and no
+per-row decoration.
 
-- **Clips** tab — pinned items first, marked with a thin blue bar on the
-  left, then a hairline, then the clipboard history newest-first. Each
-  row is one line of the text; newlines collapse to spaces and long text
-  is cut with an ellipsis (hover for the first 200 characters).
+- **Clips** tab — the clipboard history, newest first. Each row is one
+  line of the text; newlines collapse to spaces and long text is cut with
+  an ellipsis.
+- **Pinned** tab — clips you pinned with `Cmd+P`. They never get evicted
+  and survive restarts.
 - **Secrets** tab — one line per saved secret showing its label. The
   value stays in the keychain until you paste it.
 
-`Tab` (or clicking the tab name) switches between the two. A dim `paused`
-appears next to the tabs while capture is paused. The slot hotkeys
-`⌘⇧1`–`⌘⇧9` still work but are not displayed: slot 1 is the first row of
-pinned-then-recent, and secrets follow after those.
+`Tab` / `⇧Tab` (or clicking a tab name) cycles through the three. A dim
+`paused` appears next to the tabs while capture is paused. The slot
+hotkeys `⌘⇧1`–`⌘⇧9` still work but are not displayed: slot 1 is the first
+pinned item, then recent clips, then secrets.
+
+Clicking a row pastes it, the same as `Enter`. Clicking anywhere outside
+the popup hides it.
+
+On Windows read `Cmd` as `Ctrl` throughout this guide.
 
 ## Keybinds
 
@@ -37,7 +44,7 @@ pinned-then-recent, and secrets follow after those.
 | `↑` / `↓`       | Move selection within the filtered list                                 |
 | `Enter`         | Paste the highlighted item (fetches from keychain if it's a secret)     |
 | `Esc`           | Hide the popup                                                          |
-| `Tab` / `⇧Tab`  | Switch between the Clips and Secrets tabs                               |
+| `Tab` / `⇧Tab`  | Cycle through the Clips, Pinned and Secrets tabs                        |
 | `Cmd+P`         | Pin / unpin the highlighted clip                                        |
 | `Cmd+E`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Cmd+Backspace` | Delete the highlighted secret (also `Cmd+Forward-Delete`)               |
@@ -54,8 +61,8 @@ pinned-then-recent, and secrets follow after those.
 ### Tray icon
 
 - **Left-click** toggles the popup
-- **Right-click** opens the menu: `Quit Hoarder` (show / settings live on
-  the hotkeys above and `⌘,`)
+- **Right-click** opens the menu: `Show Hoarder`, `Settings…`,
+  `Quit Hoarder`
 
 ## Sections explained
 
@@ -100,16 +107,16 @@ both the keychain entry and the metadata.
 
 ### Appearance
 
-- **Follow system theme** — on by default. Uses CSS
-  `prefers-color-scheme` so the popup tracks macOS Light/Dark mode in
-  real time.
+- **Follow system theme** — on by default. The popup tracks the OS
+  Light/Dark mode in real time.
 - **Background** / **Text color** — only shown when "Follow system theme"
-  is off. Accept any CSS color string (`rgba(...)`, `#hex`, named).
+  is off. Accept `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`
+  or a basic color name (`white`, `black`, `transparent`).
 
 ### Layout
 
-- **Width (px)** / **Height (px)** — popup size. Applied live; commit a
-  typed number with Enter or by clicking away.
+- **Width (px)** / **Height (px)** — popup size. Drag the number or
+  double-click it to type. Applied live.
 - **Top margin** / **Right margin** — distance from the screen edges.
   Applied on the next popup show.
 
@@ -172,9 +179,9 @@ macOS's `NSWorkspace.frontmostApplication` at the moment you press the
 hotkey.
 
 **The popup opens but arrow keys / Enter do nothing.** The search input
-needs to be focused. Hoarder re-focuses it on every show via
-`requestAnimationFrame + setTimeout` chains, but some macOS focus glitches
-can still confuse it — click once on the input to force focus.
+needs to be focused. Hoarder puts the focus there on every show and
+whenever nothing else in the popup has it — click once on the field if
+it ever gets lost.
 
 **My toggle hotkey doesn't work after changing it.** Restart Hoarder. The
 hotkey is registered once at startup; the new string takes effect on the

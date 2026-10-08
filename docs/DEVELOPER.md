@@ -7,15 +7,20 @@ bit us on the way here.
 
 ```
 ┌────────────────────────────────────────────────────────┐
-│ main event loop (tao via dioxus-desktop)               │
-│  ├─ popup window (frameless, transparent, always-on-top│
-│  │   starts hidden, lives forever)                     │
-│  ├─ tray icon + muda menu                              │
-│  ├─ global hotkeys (configurable toggle + slots 1..9)  │
-│  ├─ clipboard-rs change watcher (background thread)    │
-│  └─ wry event handler (focus, paste flow)              │
+│ winit event loop (via eframe), main thread             │
+│  ├─ one egui viewport: frameless, transparent,         │
+│  │   always-on-top, starts hidden, lives forever       │
+│  ├─ tray icon + muda menu            (tray-icon)       │
+│  ├─ global hotkeys: toggle, slots 1..9, quit           │
+│  │                                   (global-hotkey)   │
+│  └─ app::HoarderApp — draws the popup, owns UI state   │
 └──────────────────────┬─────────────────────────────────┘
-                       │ commands via dioxus event loop
+                       │ mpsc<Event> + Context::request_repaint
+                       │ from three bridge threads
+                       │ (hotkey / tray click / tray menu receivers)
+                       │
+    clipboard-rs change watcher (background thread)
+                       │
                        ▼
             ┌──────────────────────────┐
             │  clipboard::State        │
@@ -32,40 +37,53 @@ bit us on the way here.
                 ├─ permanent.json  (XChaCha20-Poly1305)
                 ├─ secrets.json    (XChaCha20-Poly1305, metadata only)
                 └─ .key            (32-byte AEAD key, mode 0600)
-                + macOS Keychain  (service "Hoarder", one entry per secret value)
+                + OS keychain (macOS Keychain / Windows Credential Manager;
+                  service "Hoarder", one entry per secret value)
 ```
+
+The window is hidden almost all the time, and eframe only runs a frame
+when something asks for one. The three bridge threads block on the
+`global-hotkey` / `tray-icon` / `muda` receivers, push an `Event` on an
+mpsc channel and call `Context::request_repaint()`; `HoarderApp::ui`
+drains the channel at the top of the frame and shows/hides the viewport
+with `ViewportCommand`s. While visible it asks for a repaint every 250 ms
+to pick up clipboard and config changes.
 
 ## Module map (`src/`)
 
 | File             | Responsibility                                                                                |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| `main.rs`        | App entry, instance lock, Dioxus tree (search + Clips/Secrets tabs), keydown handling, tray    |
+| `main.rs`        | Entry, instance lock, eframe launch, hotkey + tray registration, bridge threads, `Event`      |
+| `app.rs`         | `HoarderApp`: show/hide, keyboard handling, the clips/pinned/secrets list, paste flow         |
+| `settings.rs`    | The in-popup Settings view (egui widgets, saves as you type)                                  |
+| `platform.rs`    | macOS: accessory activation policy, all-Spaces window, cursor monitor. Windows: cursor monitor |
+| `color.rs`       | CSS-ish color string parser for the custom theme                                              |
 | `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`), JSON I/O    |
 | `clipboard.rs`   | `Entry`, `State`, `Snapshot`, `SlotItem`; capture watcher; pin/unpin; save-as-secret; persist |
-| `secrets.rs`     | `SecretRef`, keyring v4 store init, per-id keychain CRUD, encrypted metadata I/O              |
-| `paste.rs`       | Async paste pipeline: clipboard write + synthesized `Cmd/Ctrl+V` via `enigo`                  |
-| `focus.rs`       | macOS-only: snapshot frontmost app PID, restore via `NSRunningApplication.activate`           |
+| `secrets.rs`     | `SecretRef`, keyring-core store init, per-id keychain CRUD, encrypted metadata I/O            |
+| `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write + synthesized `Cmd/Ctrl+V` via `enigo` |
+| `focus.rs`       | Remember the frontmost app before the popup takes focus; re-activate it before pasting (macOS + Windows) |
 | `autostart.rs`   | Wraps `auto-launch`; reconciles `config.autostart` with OS state on every launch              |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the JSON files; key in `~/.hoarder/.key` (0600)                   |
 | `paths.rs`       | All persistence paths under `~/.hoarder/`; legacy migration from `Application Support`        |
-| `settings.rs`    | `SettingsPanel` Dioxus component (in-popup, view-swap)                                        |
 
 ## Key dependencies
 
 | Crate                   | Why                                                            |
 | ----------------------- | -------------------------------------------------------------- |
-| `dioxus` (+ `desktop`)  | UI framework. Uses `wry` (webview) + `tao` (windowing)         |
+| `eframe` + `egui`       | UI. Native immediate-mode rendering (glow), no webview         |
+| `global-hotkey`         | System-wide shortcuts; events arrive on a crossbeam receiver   |
+| `tray-icon` (+ `muda`)  | Tray icon and its right-click menu                             |
 | `clipboard-rs`          | Cross-platform clipboard reads + change notifications          |
-| `enigo`                 | Synthesized `Cmd+V` keystroke after paste                      |
-| `tray-icon` + `muda`    | Pulled in transitively by `dioxus-desktop`                     |
-| `global-hotkey`         | Same; used via `dioxus::desktop::use_global_shortcut`          |
-| `keyring` + `keyring-core` | OS-native keychain (Apple/Win/Linux) for secret values      |
+| `enigo`                 | Synthesized `Cmd+V` / `Ctrl+V` keystroke after paste           |
+| `keyring-core` + native store crates | OS keychain (Apple / Windows) for secret values   |
 | `chacha20poly1305`      | AEAD for the encrypted JSON files                              |
 | `auto-launch`           | Login items / autostart                                        |
-| `objc2-app-kit`         | macOS focus restoration via `NSWorkspace`/`NSRunningApplication` |
+| `objc2-app-kit`         | macOS: activation policy, Spaces, NSScreen, focus restoration  |
+| `windows`               | Windows: monitor lookup, foreground window                     |
+| `raw-window-handle`     | Reach the NSWindow behind the eframe viewport                  |
 | `serde`/`serde_json`    | All-purpose config + persistence                               |
 | `directories`           | Locate the home dir for `~/.hoarder/`                          |
-| `tokio`                 | `time::sleep` in the async paste pipeline                      |
 
 ## Build & run
 
@@ -125,32 +143,45 @@ cdhash and change every build. See gotcha #7.
    lock, bumps the `GENERATION` counter, and calls `save_history()`.
    `insert_text` has no global state so it's unit-tested directly.
 
+### Show path
+
+1. A hotkey / tray thread sends `Event::Toggle` and calls
+   `request_repaint()`.
+2. `HoarderApp::ui` drains the channel. `show()` snapshots the frontmost
+   app (`focus::capture_prev_app`), resets the search state, asks
+   `platform::popup_position` for the top-right of the monitor under the
+   cursor, and sends `OuterPosition`, `Visible(true)` and `Focus`
+   viewport commands.
+3. For the first 500 ms after showing, "viewport not focused" is ignored;
+   after that, losing focus hides the popup (that's how clicking
+   elsewhere closes it).
+
 ### Paste path
 
-1. User presses `Enter` (or a slot hotkey). Dioxus event handler resolves
-   the selected `FilteredItem` (or `SlotItem` for direct slots).
-2. The popup is hidden synchronously (`set_visible(false)`) and an async
-   task is `spawn`ed.
-3. The task sleeps 40 ms, calls `focus::restore_prev_app()` (re-activates
-   whatever app was frontmost before the popup opened), sleeps another
-   60 ms, writes the value to the OS clipboard via `clipboard-rs`, sleeps
-   20 ms, and synthesizes `Cmd+V` (or `Ctrl+V` off-mac) via `enigo`.
-4. For Secret rows the value is fetched from the keychain via
-   `secrets::fetch(id)` before step 3.
+1. `Enter` or a row click resolves the selected `Item`; a slot hotkey
+   resolves `Snapshot::nth(n)` instead.
+2. `paste_item` hides the viewport and calls `focus::restore_prev_app()`
+   on the UI thread, then spawns a worker thread.
+3. The worker fetches the keychain value for secrets, sleeps 100 ms (the
+   hide and the focus hand-back need a moment in the window server),
+   writes the value to the OS clipboard via `clipboard-rs`, waits 20 ms,
+   and synthesizes `Cmd+V` (`Ctrl+V` off-mac) via `enigo`.
+4. Slot hotkeys only hand focus back when the popup was actually open —
+   otherwise the target app is already frontmost and re-activating a
+   stale PID would steal the paste.
 
 ### Persistence
 
 - `config::update(|c| ...)` mutates the in-memory `Config`, bumps
   `config::generation()`, and writes `config.json` synchronously. The
-  popup polls the generation counter every 400 ms (one atomic load) and
-  only clones the `Config` into its Signal when it moved. The clipboard
-  state has the same `clipboard::generation()` scheme at 200 ms, so a
-  hidden popup costs two atomic loads a second, not a history clone.
-- `Entry.text` is `Arc<str>`. The render path clones entries freely
-  (snapshot → filtered list → section vectors → row props); with `Arc`
-  those are pointer copies, and `Snapshot == Snapshot` short-circuits on
-  pointer equality for unchanged entries. `serde`'s `rc` feature makes it
-  serialize as a plain string.
+  popup compares the generation counter once per frame (one atomic
+  load) and only clones the `Config` when it moved. The clipboard state
+  has the same `clipboard::generation()` scheme. Hidden, the popup runs
+  no frames at all.
+- `Entry.text` is `Arc<str>`, so the per-frame `items()` list is pointer
+  copies, and `Snapshot == Snapshot` short-circuits on pointer equality
+  for unchanged entries. `serde`'s `rc` feature makes it serialize as a
+  plain string.
 - `save_history`, `save_permanent`, `save_secrets_metadata` all
   serialize to JSON bytes → `crypto::encrypt(&bytes)` → file write. They
   fire on every mutation that touches the corresponding `State` slice.
@@ -160,58 +191,24 @@ cdhash and change every build. See gotcha #7.
 
 ### Settings as a view
 
-The popup hosts two views inside one Dioxus tree, switched by a
-`Signal<View>`. `View::Clipboard` renders the search field, the
-`clips · secrets` tab switch (`Signal<Tab>`, toggled by `Tab`) and the
-list; `View::Settings` renders `settings::SettingsPanel` with the same
-root container. The list is deliberately chrome-free: one `ClipRow` /
-`SecretRow` per item, a 2px left bar for pinned rows, a hairline between
-the pinned block and the rest, and nothing else. Slot hotkeys are not
-labelled in the UI; `Snapshot::nth` defines their order. We do **not** open a second native window (we tried; new
-webviews silently die on macOS unless force-shown post-init, see "Gotchas"
-below).
+The popup hosts two views in one viewport, switched by `View`.
+`View::List` draws the search field, the `clips · pinned · secrets` tab
+row and the list; `View::Settings` draws `settings::Panel` inside the same
+rounded frame. Keyboard shortcuts are consumed at the top of the frame
+with `InputState::consume_key` so the search `TextEdit` never sees them
+(`lock_focus(true)` keeps `Tab` from moving egui focus). The search box
+re-takes focus whenever nothing else has it. Slot hotkeys are not
+labelled in the UI; `Snapshot::nth` defines their order.
 
 ## Gotchas, in the order we hit them
 
-1. **dioxus window-state restore**. Dioxus writes a `window-state.json`
-   to `$TMPDIR` and restores `(x, y, width, height)` to any new window
-   whose `WindowBuilder::with_position` was not set. Result: secondary
-   windows can land off-screen at the popup's last position. Mitigation:
-   always set `with_position` on every `WindowBuilder`.
-
-2. **Tray icon left-click bypass**. `init_tray_icon` hardcodes
-   `with_menu_on_left_click(false)`, and dioxus's internal tray handler
-   auto-calls `set_visible(true) + set_focus()` on left-click — *before*
-   user-level event handlers see it. Solution:
-   `Config::with_tray_icon_show_window_on_click(false)` and handle clicks
-   ourselves via `use_tray_icon_event_handler`.
-
-3. **macOS Dock icon flash**. Setting `NSApplication.activationPolicy =
+1. **macOS Dock icon flash**. Setting `NSApplication.activationPolicy =
    .accessory` via `objc2-app-kit` after the event loop starts hides the
    Dock icon for the rest of the session, but the icon still flashes
    briefly at launch. The release fix is `LSUIElement=true` in
    `Info.plist`, which requires bundling.
 
-4. **`IntoAccelerator for &str` only, not `String`**. Dioxus's
-   `use_global_shortcut` can't take a runtime-built string. For the
-   configurable toggle hotkey we `Box::leak` the configured `String` once
-   at startup to satisfy the `&'static str` bound. Cost: rebinding
-   requires a restart.
-
-5. **dioxus `Signal` borrow panics in `match` arms**. `match *signal.peek() {
-   Variant { x } => mutator() }` keeps the peek guard alive through the
-   match arm, so any `signal.set` inside the arm trips
-   `AlreadyBorrowed`. Always copy out: `let v = *signal.peek(); match v
-   { ... }`.
-
-6. **`dioxus::document::eval`-as-fire-and-forget**. The returned `Eval`
-   future runs synchronously inside `DesktopEvaluator::create` because
-   the JS is dispatched to the webview at construction, so `let _ = eval(...)`
-   does execute. Good. But the JS itself races macOS focus assignment on
-   secondary window shows — `focus_search_input` chains a double
-   `requestAnimationFrame` and a 80/200 ms `setTimeout` to be sure.
-
-7. **Keychain entries are bound to the binary identity**. `cargo run
+2. **Keychain entries are bound to the binary identity**. `cargo run
    --release` produces a fresh binary on every code change; macOS
    Keychain Services refuses to hand previously-stored entries back to
    the new binary. So we keep the **AEAD key for files** in a 0600 file at
@@ -221,28 +218,62 @@ below).
    so the identity (and therefore the ACL match) is the same across
    upgrades; for `cargo run` dev builds the annoyance remains.
 
-8. **Focus restoration through unbundled launches**. When you `cargo
+3. **Focus restoration through unbundled launches**. When you `cargo
    run` from a terminal and the popup hides, macOS sometimes bounces
    focus back to the launching terminal (the parent process) instead of
    the user's intended target app. Fix: `focus::capture_prev_app` snapshots
    `NSWorkspace.frontmostApplication` *before* the popup steals focus, and
    `focus::restore_prev_app` re-activates that exact app via
    `NSRunningApplication.activateWithOptions` before the synth-paste
-   fires.
+   fires. Windows does the same with `GetForegroundWindow` /
+   `SetForegroundWindow`.
 
-9. **Two instances**. Autostart plus a Finder double-click used to give
+4. **Two instances**. Autostart plus a Finder double-click used to give
    you two Hoarders: two clipboard watchers, two histories in RAM, and a
    second set of hotkey registrations that silently failed. `main` now
    takes a `File::try_lock` on `~/.hoarder/hoarder.lock` and exits if it
    can't. The lock is released by the kernel on any exit path, including
    `libc::_exit`.
 
-10. **Autostart path drift**. `auto-launch` registers an absolute path. When
-    the binary moves (1.0.x `~/.cargo/bin` → `/Applications/Hoarder.app`)
-    the login item points at nothing and `is_enabled()` still says true.
-    `config.autostart_path` remembers what was registered; `sync_on_startup`
-    re-registers when it differs. When running from a bundle we register
-    the `.app`, not the inner executable.
+5. **Autostart path drift**. `auto-launch` registers an absolute path. When
+   the binary moves (1.0.x `~/.cargo/bin` → `/Applications/Hoarder.app`)
+   the login item points at nothing and `is_enabled()` still says true.
+   `config.autostart_path` remembers what was registered; `sync_on_startup`
+   re-registers when it differs. Register the executable, never the
+   `.app` directory: launchd execs the path directly.
+
+6. **The popup lived on one Space**. A window is bound to the Space that
+   was active when it was created (at login: usually Desktop 1), so the
+   hotkey on any other Space "showed" it somewhere else.
+   `platform::configure_window` sets `CanJoinAllSpaces |
+   FullScreenAuxiliary` on the NSWindow, reached through
+   `raw-window-handle` on the first frame.
+
+7. **The popup opened on the primary monitor**. With several displays the
+   primary one is often the laptop screen off to one side.
+   `platform::cursor_monitor` (NSScreen + `NSEvent.mouseLocation` /
+   `MonitorFromPoint`) picks the monitor under the cursor.
+   `ViewportCommand::OuterPosition` takes egui points which eframe
+   multiplies by `pixels_per_point`; on macOS winit divides by the same
+   factor again, so points pass through, while on Windows the value is
+   physical pixels — `native_to_viewport` hides that difference.
+
+8. **Hidden windows and repaints**. eframe only runs `App::ui` when
+   something requests a frame. A hidden viewport gets none, so every
+   external trigger must call `Context::request_repaint()` after sending
+   its `Event`, and the app must not loop on `request_repaint_after`
+   while hidden (it would burn CPU for nothing).
+
+9. **Focus-loss hides, including right after show**. The viewport reports
+   `focused == Some(false)` for a frame or two after `Visible(true)`
+   until the OS makes it key. `FOCUS_GRACE` (500 ms) covers that; without
+   it the popup hid itself immediately.
+
+10. **The `keyring` facade pulls in a database**. `keyring` 4 depends on
+    an embedded SQL keystore unconditionally, which drags in a C `zstd`
+    build that needs a cross C compiler. We depend on `keyring-core` plus
+    the one native store crate per platform (`apple-native-keyring-store`,
+    `windows-native-keyring-store`) instead.
 
 ## Adding a feature
 
@@ -254,23 +285,29 @@ A typical mini-flow:
    State mutations live there and should always end with a
    `save_history()`, `save_permanent()`, etc., that writes through the
    `crypto` layer.
-3. If it has UI, add it to the popup rsx in `main.rs` and/or the
-   settings panel in `settings.rs`. Signals are Copy; capture them into
-   closures by move.
-4. If it has a keyboard shortcut, add to the input element's `onkeydown`
-   match in `main.rs`. Remember the borrow-in-match pattern (gotcha #5).
+3. If it has UI, add it to `app.rs` (`draw_header` / `draw_list`) or the
+   settings panel in `settings.rs`. Settings widgets mutate the cached
+   `Config` and call `config::update` in the same frame.
+4. If it has a keyboard shortcut, add a `consume_key` arm to
+   `HoarderApp::handle_keys`. Consume it there — if the `TextEdit` sees
+   the key first it will eat it.
+5. Anything OS-specific goes in `platform.rs` or `focus.rs`, with a
+   no-op fallback for the other platforms, and must pass
+   `cargo check --target x86_64-pc-windows-gnu`.
 
 ## Testing
 
 `cargo test` covers the pure pieces: `clipboard::insert_text` (ordering,
-cap, move-to-front dedupe, pinned no-op), `Snapshot::nth`, and the
-`crypto` AEAD round-trip / tamper / legacy-plaintext detection. Everything
-touching the webview, the pasteboard, or the keychain is manual:
+cap, move-to-front dedupe, pinned no-op), `Snapshot::nth`, the `crypto`
+AEAD round-trip / tamper / legacy-plaintext detection, the color parser
+and the hotkey spelling normalizer. Everything touching the window, the
+pasteboard, or the keychain is manual:
 
-- Capture 3 strings → popup → see all 3 newest-first
+- Capture 3 strings → popup → see all 3 newest-first on Clips
 - Filter, ↓/↑, Enter — pastes the right item into a target app
-- Pin (`Cmd+P`), evict via FIFO — pinned item survives
-- Save secret (`Cmd+E` → label → Enter) — moves out of Recent, into
+- Click a row — same as Enter
+- Pin (`Cmd+P`) — clip moves to the Pinned tab; evict via FIFO — survives
+- Save secret (`Cmd+E` → label → Enter) — moves out of Clips, into
   Secrets; restart app, secret still there
 - Enter on a secret — value pastes (after Accessibility grant)
 - `Cmd+Backspace` on a secret — disappears from both `secrets.json` and
@@ -278,14 +315,18 @@ touching the webview, the pasteboard, or the keychain is manual:
 - Pause capture toggle — header shows `paused`, new copies don't enter
   the list
 - Toggle theme switch — popup recolors live without restart
+- Hotkey on a second monitor / another Space — popup appears there
 - Verify `~/.hoarder/history.json` is binary (`xxd` shows `HRDR1\0`)
 - `grep -c <known-text>` in `~/.hoarder/*.json` returns 0
 
+Windows is type-checked from macOS with
+`cargo check --release --target x86_64-pc-windows-gnu`; running it needs a
+Windows machine.
+
 ## Roadmap
 
-- Linux + Windows verification passes (including an install.sh pass there)
-- Live hotkey rebinding (would need to drop `use_global_shortcut` in
-  favor of `DesktopContext::create_shortcut` + manual handle management)
+- Windows verification pass on real hardware, plus an install script
+- Linux (tray + hotkeys compile; untested)
+- Live hotkey rebinding (re-register on config change instead of restart)
 - Image clipboard support (`clipboard-rs` already exposes it)
 - "Clear all history" button in Settings
-- Optional encrypted backup / sync

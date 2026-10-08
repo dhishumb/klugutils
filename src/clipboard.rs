@@ -45,12 +45,6 @@ pub enum SlotItem {
     Secret(SecretRef),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryKind {
-    Pinned,
-    Recent,
-}
-
 impl Snapshot {
     pub fn nth(&self, idx: usize) -> Option<SlotItem> {
         let p = self.permanent.len();

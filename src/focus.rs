@@ -42,7 +42,36 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+
+    static PREV_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    pub fn capture_prev_app() {
+        // SAFETY: plain Win32 query, no pointers in.
+        let hwnd = unsafe { GetForegroundWindow() };
+        if !hwnd.is_invalid() {
+            PREV_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        }
+    }
+
+    pub fn restore_prev_app() {
+        let raw = PREV_HWND.load(Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        // SAFETY: HWNDs are plain handles; a stale one just makes the call fail.
+        unsafe {
+            let _ = SetForegroundWindow(HWND(raw as *mut _));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod imp {
     pub fn capture_prev_app() {}
     pub fn restore_prev_app() {}

@@ -1,32 +1,45 @@
 [package]
 name = "hoarder"
-version = "1.2.3"
+version = "2.0.0"
 edition = "2024"
 build = "build.rs"
-description = "Tray-resident clipboard manager for macOS in Rust + Dioxus"
+description = "Tray-resident clipboard manager for macOS and Windows in Rust + egui"
 homepage = "https://github.com/dhishumb/hoarder"
 repository = "https://github.com/dhishumb/hoarder"
 license = "MIT"
-keywords = ["clipboard", "macos", "tray", "dioxus"]
+keywords = ["clipboard", "macos", "windows", "tray", "egui"]
 categories = ["command-line-utilities"]
 
 [dependencies]
 auto-launch = "0.6.0"
 chacha20poly1305 = "0.10.1"
 clipboard-rs = "0.3.4"
-dioxus = { version = "0.7.9", features = ["desktop"] }
 directories = "6.0.0"
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.36"
 enigo = "0.6.1"
-keyring = "4.0.1"
+global-hotkey = "0.8"
 keyring-core = "1.0.0"
+raw-window-handle = "0.6"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"
-tokio = { version = "1.52.3", features = ["time", "rt"] }
+tray-icon = "0.26"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 libc = "0.2.186"
+objc2 = "0.6"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-native-keyring-store = "1.1.0"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
