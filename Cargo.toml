@@ -1,6 +1,6 @@
 [package]
 name = "hoarder"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 build = "build.rs"
 description = "Tray-resident clipboard manager for macOS and Windows in Rust + egui"
@@ -27,6 +27,7 @@ tray-icon = "0.26"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+dispatch2 = "0.3.1"
 libc = "0.2.186"
 objc2 = "0.6"
 objc2-app-kit = "0.3.2"

@@ -258,11 +258,18 @@ labelled in the UI; `Snapshot::nth` defines their order.
    factor again, so points pass through, while on Windows the value is
    physical pixels — `native_to_viewport` hides that difference.
 
-8. **Hidden windows and repaints**. eframe only runs `App::ui` when
-   something requests a frame. A hidden viewport gets none, so every
-   external trigger must call `Context::request_repaint()` after sending
-   its `Event`, and the app must not loop on `request_repaint_after`
-   while hidden (it would burn CPU for nothing).
+8. **Hidden windows never get a frame**. `Context::request_repaint()`
+   only makes eframe call winit's `request_redraw`, and AppKit does not
+   deliver redraws to a window that is ordered out (the first frame after
+   startup is the one exception, which hid this bug). So the bridge
+   threads go through `main::dispatch`: when the popup is hidden, a
+   show/toggle first calls `platform::present_window`, which positions
+   the NSWindow / HWND and orders it front natively (on the main thread
+   via `dispatch2` on macOS), and only then sends the `Event` and asks for
+   a repaint. Slot pastes and quit while hidden are handled on the bridge
+   thread without a frame. `app::VISIBLE` mirrors the app's state for
+   this decision. The app must also not loop on `request_repaint_after`
+   while hidden.
 
 9. **Focus-loss hides, including right after show**. The viewport reports
    `focused == Some(false)` for a frame or two after `Visible(true)`

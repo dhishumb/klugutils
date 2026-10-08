@@ -2,6 +2,7 @@
 //! pinned, and secrets. One `eframe::App`; the window stays hidden until
 //! a hotkey or tray click arrives on the event channel.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,11 @@ enum Item {
     Entry(Entry),
     Secret(SecretRef),
 }
+
+/// Mirrors `HoarderApp::visible` for the bridge threads in `main.rs`, which
+/// must know whether a frame will run (visible) or whether they have to
+/// act without one (hidden).
+pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 
 /// After showing, the window reports "unfocused" for a frame or two until
 /// the OS makes it key. Don't treat that as the user clicking away.
@@ -263,6 +269,7 @@ impl HoarderApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.visible = true;
+        VISIBLE.store(true, Ordering::Release);
         self.shown_at = Some(Instant::now());
     }
 
@@ -272,6 +279,7 @@ impl HoarderApp {
         }
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.visible = false;
+        VISIBLE.store(false, Ordering::Release);
         self.shown_at = None;
     }
 
@@ -322,31 +330,13 @@ impl HoarderApp {
         });
     }
 
-    /// Slot hotkeys (⌘⇧1–9) paste without opening the popup: slot 1 is the
-    /// first pinned item, then recent clips, then secrets.
+    /// A slot hotkey while the popup is open: close it, hand focus back,
+    /// then paste. (When the popup is hidden the bridge thread calls
+    /// `paste_slot_direct` itself — no frame runs in that state.)
     fn paste_slot(&mut self, ctx: &egui::Context, slot: usize) {
-        let Some(item) = clipboard::snapshot().nth(slot) else {
-            eprintln!("hoarder: slot {} is empty", slot + 1);
-            return;
-        };
-        let was_visible = self.visible;
         self.hide(ctx);
-        if was_visible {
-            focus::restore_prev_app();
-        }
-        std::thread::spawn(move || {
-            let text = match item {
-                SlotItem::Entry(e) => e.text.to_string(),
-                SlotItem::Secret(s) => match secrets::fetch(s.id) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("hoarder: slot secret fetch failed: {e}");
-                        return;
-                    }
-                },
-            };
-            paste::paste_text(text);
-        });
+        focus::restore_prev_app();
+        paste_slot_direct(slot);
     }
 
     fn items(&self) -> Vec<Item> {
@@ -576,6 +566,28 @@ impl HoarderApp {
         self.scroll_to_selected = false;
         clicked
     }
+}
+
+/// Slot hotkeys (⌘⇧1–9) paste without the popup: slot 1 is the first
+/// pinned item, then recent clips, then secrets. Safe from any thread.
+pub fn paste_slot_direct(slot: usize) {
+    let Some(item) = clipboard::snapshot().nth(slot) else {
+        eprintln!("hoarder: slot {} is empty", slot + 1);
+        return;
+    };
+    std::thread::spawn(move || {
+        let text = match item {
+            SlotItem::Entry(e) => e.text.to_string(),
+            SlotItem::Secret(s) => match secrets::fetch(s.id) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("hoarder: slot secret fetch failed: {e}");
+                    return;
+                }
+            },
+        };
+        paste::paste_text(text);
+    });
 }
 
 /// One line per row: newlines and tabs collapse to a space, long text is

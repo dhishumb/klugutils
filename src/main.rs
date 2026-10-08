@@ -12,6 +12,7 @@ mod secrets;
 mod settings;
 
 use std::str::FromStr;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 
@@ -104,6 +105,32 @@ fn main() {
     );
     if let Err(e) = result {
         eprintln!("hoarder: event loop failed: {e}");
+    }
+}
+
+/// Deliver an external event to the app. Called on the hotkey / tray
+/// threads, so it must not touch UI state directly.
+///
+/// A hidden eframe window never runs a frame (see
+/// `platform::present_window`), so anything that must work while hidden
+/// is done here, and anything that opens the popup first makes the
+/// window visible natively so that the repaint we ask for actually
+/// happens.
+fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
+    let visible = app::VISIBLE.load(Ordering::Acquire);
+    match event {
+        Event::Quit => quit_now(),
+        Event::PasteSlot(n) if !visible => {
+            app::paste_slot_direct(n);
+            return;
+        }
+        Event::Toggle | Event::Show | Event::ShowSettings if !visible => {
+            platform::present_window(config::get());
+        }
+        _ => {}
+    }
+    if tx.send(event).is_ok() {
+        ctx.request_repaint();
     }
 }
 
@@ -217,10 +244,7 @@ fn register_hotkeys(cfg: &config::Config, tx: mpsc::Sender<Event>, ctx: &egui::C
                     continue;
                 };
                 eprintln!("hoarder: hotkey {event:?}");
-                if tx.send(*event).is_err() {
-                    break;
-                }
-                ctx.request_repaint();
+                dispatch(&tx, &ctx, *event);
             }
         })
         .expect("spawn hotkey thread");
@@ -303,10 +327,7 @@ fn build_tray(tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Option<tray_icon:
                     } = ev
                     {
                         eprintln!("hoarder: tray click");
-                        if tx.send(Event::Toggle).is_err() {
-                            break;
-                        }
-                        ctx.request_repaint();
+                        dispatch(&tx, &ctx, Event::Toggle);
                     }
                 }
             })
@@ -328,10 +349,7 @@ fn build_tray(tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Option<tray_icon:
                         continue;
                     };
                     eprintln!("hoarder: tray menu {event:?}");
-                    if tx.send(event).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
+                    dispatch(&tx, &ctx, event);
                 }
             })
             .expect("spawn menu thread");

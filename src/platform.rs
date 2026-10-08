@@ -20,18 +20,21 @@ pub struct MonitorRect {
     pub scale: f64,
 }
 
+/// Top-left corner of the popup in native global coordinates (see
+/// `MonitorRect`), on the monitor the cursor is on.
+fn native_popup_origin(cfg: &Config) -> Option<(f64, f64, MonitorRect)> {
+    let m = cursor_monitor()?;
+    let unit = native_unit_scale(&m);
+    let x = m.x + m.w - cfg.popup_width as f64 * unit - cfg.margin_right as f64 * unit;
+    let y = m.y + cfg.margin_top as f64 * unit;
+    Some((x, y, m))
+}
+
 /// Where to put the popup so it sits at the top-right of the monitor the
 /// mouse cursor is on, as an egui viewport position (logical points in
 /// eframe's coordinate space, which it multiplies by `pixels_per_point`).
 pub fn popup_position(cfg: &Config, pixels_per_point: f32) -> Option<egui::Pos2> {
-    let m = cursor_monitor()?;
-    let (w, h) = (cfg.popup_width as f64, cfg.popup_height as f64);
-    // On macOS widths are already points; on Windows the native unit is
-    // physical pixels, so size and margins scale with the monitor's DPI.
-    let unit = native_unit_scale(&m);
-    let x = m.x + m.w - w * unit - cfg.margin_right as f64 * unit;
-    let y = m.y + cfg.margin_top as f64 * unit;
-    let _ = h;
+    let (x, y, m) = native_popup_origin(cfg)?;
     let (vx, vy) = native_to_viewport(x, y, pixels_per_point);
     eprintln!(
         "hoarder: position popup at ({x:.0}, {y:.0}) size {}x{} on monitor origin ({:.0}, {:.0}) {:.0}w scale {}",
@@ -70,12 +73,21 @@ fn native_to_viewport(x: f64, y: f64, ppp: f32) -> (f64, f64) {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::MonitorRect;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use objc2::rc::Retained;
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSView,
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSView, NSWindow,
         NSWindowCollectionBehavior,
     };
-    use objc2_foundation::MainThreadMarker;
+    use objc2_foundation::{MainThreadMarker, NSPoint};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    use crate::config::Config;
+
+    /// The popup's NSWindow, retained once for the life of the process so
+    /// `present_window` can reach it from the hotkey/tray threads.
+    static WINDOW: AtomicUsize = AtomicUsize::new(0);
 
     /// No Dock icon, no app menu: Hoarder is a tray/menu-bar app. The
     /// `.app` bundle also sets `LSUIElement`, which covers the first frame
@@ -111,6 +123,42 @@ mod imp {
             | NSWindowCollectionBehavior::FullScreenAuxiliary;
         window.setCollectionBehavior(behavior);
         eprintln!("hoarder: window collection behavior {:?}", window.collectionBehavior());
+        WINDOW.store(Retained::into_raw(window) as usize, Ordering::Release);
+    }
+
+    /// Order the popup window front *natively*, from any thread.
+    ///
+    /// eframe only ever schedules a winit redraw, and AppKit never
+    /// delivers one to a window that is ordered out — so a hidden popup
+    /// never runs a frame, and the `Event` that should show it is never
+    /// processed. Making the window visible first (positioned, not key)
+    /// lets the following `request_repaint` produce a frame; the app
+    /// then sends `Focus` and takes over.
+    pub fn present_window(cfg: Config) {
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let ptr = WINDOW.load(Ordering::Acquire);
+            if ptr == 0 {
+                return;
+            }
+            // SAFETY: a retained NSWindow stored by configure_window; we
+            // are on the main thread (main dispatch queue).
+            let window: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            if let Some((x, y_top, _)) = super::native_popup_origin(&cfg) {
+                // AppKit frames have a bottom-left origin relative to the
+                // menu-bar screen; convert from our top-left space.
+                let origin_h = NSScreen::screens(mtm)
+                    .firstObject()
+                    .map_or(0.0, |s| s.frame().size.height);
+                let h = window.frame().size.height;
+                window.setFrameOrigin(NSPoint::new(x, origin_h - (y_top + h)));
+            }
+            if !window.isVisible() {
+                window.orderFrontRegardless();
+            }
+        });
     }
 
     pub fn cursor_monitor() -> Option<MonitorRect> {
@@ -160,18 +208,61 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
     use super::MonitorRect;
-    use raw_window_handle::HasWindowHandle;
-    use windows::Win32::Foundation::POINT;
+    use crate::config::Config;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, IsWindowVisible, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    };
+
+    static HWND_PTR: AtomicIsize = AtomicIsize::new(0);
 
     pub fn init_app() {}
 
-    pub fn configure_window(_handle: &impl HasWindowHandle) {}
+    pub fn configure_window(handle: &impl HasWindowHandle) {
+        let Ok(h) = handle.window_handle() else {
+            return;
+        };
+        if let RawWindowHandle::Win32(w) = h.as_raw() {
+            HWND_PTR.store(w.hwnd.get(), Ordering::Release);
+        }
+    }
+
+    /// Show the popup window without activating it, from any thread (Win32
+    /// window calls are allowed cross-thread). See the macOS version for
+    /// why this exists.
+    pub fn present_window(cfg: Config) {
+        let raw = HWND_PTR.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = HWND(raw as *mut _);
+        // SAFETY: plain Win32 calls on a window handle we own.
+        unsafe {
+            if let Some((x, y, _)) = super::native_popup_origin(&cfg) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x as i32,
+                    y as i32,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
 
     pub fn cursor_monitor() -> Option<MonitorRect> {
         let mut pt = POINT::default();
@@ -214,6 +305,7 @@ mod imp {
 
     pub fn init_app() {}
     pub fn configure_window(_handle: &impl HasWindowHandle) {}
+    pub fn present_window(_cfg: crate::config::Config) {}
     pub fn cursor_monitor() -> Option<MonitorRect> {
         None
     }

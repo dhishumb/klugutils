@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.0.1 — 2026-10-07
+
+- **Fix: the popup only opened once.** A hidden eframe window never runs
+  a frame (AppKit delivers no redraw to a window that is ordered out), so
+  after the first show/hide the toggle event was queued but never
+  processed. Hotkey and tray events now order the window front natively
+  on the main thread before asking for a frame; slot pastes and quit run
+  without a frame at all.
+
 ## v2.0.0 — 2026-10-07
 
 - **UI rewritten on egui/eframe; Dioxus and the webview are gone.** The
