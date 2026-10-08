@@ -12,14 +12,14 @@ per-row decoration.
 - **Clips** tab — the clipboard history, newest first. Each row is one
   line of the text; newlines collapse to spaces and long text is cut with
   an ellipsis.
-- **Pinned** tab — clips you pinned with `Cmd+P`. They never get evicted
+- **Pinned** tab — clips you pinned with `Cmd+p`. They never get evicted
   and survive restarts.
 - **Secrets** tab — one line per saved secret showing its label. The
   value stays in the keychain until you paste it.
 
 `Tab` / `⇧Tab` (or clicking a tab name) cycles through the three. A dim
 `paused` appears next to the tabs while capture is paused. The slot
-hotkeys `⌥1`–`⌥9` still work but are not displayed: slot 1 is the first
+hotkeys `⌘⌘⌥1`–`⌘⌘⌥9` still work but are not displayed: slot 1 is the first
 pinned item, then recent clips, then secrets.
 
 Clicking a row pastes it, the same as `Enter`. Clicking anywhere outside
@@ -33,8 +33,8 @@ On Windows read `Cmd` as `Ctrl` throughout this guide.
 
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
-| `Alt+V`   | Toggle the popup (rebindable in Settings)                               |
-| `Alt+1..9`| Paste slot N directly, no UI (explicitly bound item, else positional)   |
+| `Cmd+Alt+v`   | Toggle the popup (rebindable in Settings)                               |
+| `Cmd+Alt+1..9`| Paste slot N directly, no UI (explicitly bound item, else positional)   |
 
 ### Inside the popup (input focused)
 
@@ -45,14 +45,14 @@ On Windows read `Cmd` as `Ctrl` throughout this guide.
 | `Enter`         | Paste the highlighted item (fetches from keychain if it's a secret)     |
 | `Esc`           | Hide the popup                                                          |
 | `Tab` / `⇧Tab`  | Cycle through the Clips, Pinned and Secrets tabs                        |
-| `Cmd+P`         | Pin / unpin the highlighted clip                                        |
-| `Cmd+L`         | Name the highlighted clip / pinned item (rename a secret)               |
-| `Cmd+1`..`Cmd+9`| Bind the highlighted pinned item or secret to slot N (`Alt+N`)    |
-| `Cmd+E`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
+| `Cmd+p`         | Pin / unpin the highlighted clip                                        |
+| `Cmd+l`         | Name the highlighted clip / pinned item (rename a secret)               |
+| `Cmd+1`..`Cmd+9`| Bind the highlighted pinned item or secret to slot N (`Cmd+Alt+N`)    |
+| `Cmd+e`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Cmd+Backspace` | Delete the highlighted secret (also `Cmd+Forward-Delete`)               |
 | `Cmd+,`         | Switch popup to Settings view                                           |
 
-### Naming (after `Cmd+L`)
+### Naming (after `Cmd+l`)
 
 | Key       | Action                                                   |
 | --------- | -------------------------------------------------------- |
@@ -62,14 +62,14 @@ On Windows read `Cmd` as `Ctrl` throughout this guide.
 
 ### Slot hotkeys
 
-`Alt+1`–`Alt+9` paste without opening the popup. By default
+`Cmd+Alt+1`–`Cmd+Alt+9` paste without opening the popup. By default
 slot 1 is the first pinned item, then recent clips, then secrets. To make
 a slot always paste one specific item, highlight it in the Pinned or
-Secrets tab and press `Cmd+N`: the row gets a `⌥N` badge and that key is
+Secrets tab and press `Cmd+N`: the row gets a `⌘⌥N` badge and that key is
 taken away from whatever had it. Press `Cmd+N` again on the same item to
 unbind. On the Clips tab `Cmd+N` pins the clip first.
 
-### Save-Secret mode (after `Cmd+E`)
+### Save-Secret mode (after `Cmd+e`)
 
 | Key       | Action                                |
 | --------- | ------------------------------------- |
@@ -102,14 +102,14 @@ off in Settings.
 
 ### Pinned
 
-Highlight any clip and press `Cmd+P` to pin it: it moves to the top block
+Highlight any clip and press `Cmd+p` to pin it: it moves to the top block
 of the Clips tab with a blue bar on its left. Pinned items live in
-`permanent.json` (also encrypted) and never get evicted by FIFO. `Cmd+P`
+`permanent.json` (also encrypted) and never get evicted by FIFO. `Cmd+p`
 on a pinned row un-pins it (moves back to the front of Recent).
 
 ### Secrets
 
-Highlight a clip and press `Cmd+E` to convert it into a Secret. The search
+Highlight a clip and press `Cmd+e` to convert it into a Secret. The search
 field becomes a name field (`Name this secret, then ⏎`); type a label and
 press `Enter`. The secret then shows up on the Secrets tab. The value is removed from the encrypted JSON files and stored in
 the **macOS Keychain** under service `Hoarder`, keyed by the entry id.
@@ -165,13 +165,13 @@ both the keychain entry and the metadata.
 
 ### Keybinds
 
-- **Toggle popup** — the global hotkey, default `Alt+V`. Format is
+- **Toggle popup** — the global hotkey, default `Cmd+Alt+v`. Format is
   `global-hotkey`'s accelerator syntax: modifiers joined by `+`, ending
-  with the key — e.g. `Alt+V`, `Ctrl+Space`, `CmdOrCtrl+Shift+V`,
+  with the key — e.g. `CmdOrCtrl+Alt+v`, `Ctrl+Space`, `CmdOrCtrl+Shift+V`,
   `Super+P`. `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
 - **Slot modifier** — the modifier(s) in front of `1`–`9` for the slot
-  hotkeys, default `Alt` (so `Alt+1` … `Alt+9`). `Ctrl+Alt` works too.
-- **Quit** — default `Alt+Q`.
+  hotkeys, default `Cmd+Alt` (so `Cmd+Alt+1` … `Cmd+Alt+9`). `Alt` alone works too.
+- **Quit** — default `Cmd+Alt+q`.
 
 All three are read at startup: **restart Hoarder** after changing them.
 
@@ -186,7 +186,7 @@ All three are read at startup: **restart Hoarder** after changing them.
   managers tag their clipboard items with community UTIs; Hoarder
   respects them before the text ever enters memory.
 - **Manually-typed passwords**, however, look like regular text to the
-  clipboard. Either pause capture before copying them, or use `Cmd+E` to
+  clipboard. Either pause capture before copying them, or use `Cmd+e` to
   immediately move the item from history into the keychain.
 
 If you delete `~/.hoarder/.key`, the encrypted files become unreadable.
@@ -221,7 +221,7 @@ list.
 
 **`hoarder` exits immediately with "another instance is already running".**
 That's the single-instance lock (`~/.hoarder/hoarder.lock`). Use the one
-that's running (⌥V), or quit it first with ⌥Q.
+that's running (⌘⌥v), or quit it first with ⌘⌥q.
 
 **A Keychain prompt appears when pasting a Secret after upgrading.** The
 secret was saved by an earlier build with a different code identity. Click

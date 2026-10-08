@@ -59,9 +59,9 @@ impl Default for Config {
             autostart: false,
             persist_history: true,
             skip_sensitive_clipboard: true,
-            toggle_hotkey: "Alt+V".into(),
-            slot_modifier: "Alt".into(),
-            quit_hotkey: "Alt+Q".into(),
+            toggle_hotkey: "CmdOrCtrl+Alt+v".into(),
+            slot_modifier: "CmdOrCtrl+Alt".into(),
+            quit_hotkey: "CmdOrCtrl+Alt+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             autostart_path: String::new(),
         }
@@ -146,17 +146,20 @@ impl Config {
         self.margin_top = self.margin_top.clamp(0, 200);
         self.margin_right = self.margin_right.clamp(0, 200);
         let d = Config::default();
-        // 2.2.0 dropped Shift from the defaults (holding Shift for every
-        // paste was the complaint). A config still carrying the old
-        // default is moved to the new one; anything else the user chose
-        // is kept.
-        if self.toggle_hotkey.trim().is_empty() || self.toggle_hotkey == "CmdOrCtrl+Shift+V" {
+        // 2.2.x dropped Shift from the defaults (holding Shift for every
+        // paste was the complaint); 2.2.0 briefly shipped Alt-only chords.
+        // A config still carrying either old default is moved to the
+        // current one; anything else the user chose is kept.
+        let t = self.toggle_hotkey.trim();
+        if t.is_empty() || t == "CmdOrCtrl+Shift+V" || t == "Alt+V" {
             self.toggle_hotkey = d.toggle_hotkey;
         }
-        if self.slot_modifier.trim().is_empty() {
+        let m = self.slot_modifier.trim();
+        if m.is_empty() || m == "Alt" {
             self.slot_modifier = d.slot_modifier;
         }
-        if self.quit_hotkey.trim().is_empty() {
+        let q = self.quit_hotkey.trim();
+        if q.is_empty() || q == "Alt+Q" {
             self.quit_hotkey = d.quit_hotkey;
         }
     }

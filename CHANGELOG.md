@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.2.1 — 2026-10-07
+
+- **Global hotkeys keep ⌘, just without Shift.** Defaults are `⌘⌥v`
+  (toggle), `⌘⌥1`–`⌘⌥9` (slots) and `⌘⌥q` (quit); `Ctrl+Alt+…` on
+  Windows. 2.2.0's Alt-only defaults are migrated to these.
+- Key letters are shown lowercase everywhere (`⌘l`, not `⌘L`): a capital
+  reads as "hold Shift", and none of these chords need it.
+
 ## v2.2.0 — 2026-10-07
 
 - **No more Shift in the global hotkeys.** Defaults are now `Alt+V`

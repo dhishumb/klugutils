@@ -316,8 +316,9 @@ mod imp {
 
 pub use imp::*;
 
-/// Render an accelerator string for the UI: `Alt+3` → `⌥3` on macOS,
-/// `Alt+3` elsewhere (with `CmdOrCtrl` resolved).
+/// Render an accelerator string for the UI: `CmdOrCtrl+Alt+v` → `⌘⌥v` on
+/// macOS, `Ctrl+Alt+v` elsewhere. Key letters are shown lowercase: a
+/// capital reads as "hold Shift", which these chords never need.
 pub fn accel_label(accel: &str) -> String {
     let parts: Vec<&str> = accel.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
     if cfg!(target_os = "macos") {
@@ -328,7 +329,7 @@ pub fn accel_label(accel: &str) -> String {
                 "ctrl" | "control" => "⌃".to_string(),
                 "alt" | "option" => "⌥".to_string(),
                 "shift" => "⇧".to_string(),
-                _ => p.to_uppercase(),
+                _ => p.to_lowercase(),
             })
             .collect()
     } else {
@@ -337,7 +338,7 @@ pub fn accel_label(accel: &str) -> String {
             .map(|p| match p.to_ascii_lowercase().as_str() {
                 "cmdorctrl" | "commandorcontrol" | "control" => "Ctrl".to_string(),
                 "option" => "Alt".to_string(),
-                _ if p.len() == 1 => p.to_uppercase(),
+                _ if p.len() == 1 => p.to_lowercase(),
                 _ => {
                     let mut c = p.chars();
                     c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase())
@@ -355,11 +356,11 @@ mod tests {
     #[test]
     fn labels_follow_the_platform() {
         if cfg!(target_os = "macos") {
-            assert_eq!(accel_label("Alt+3"), "⌥3");
-            assert_eq!(accel_label("CmdOrCtrl+Shift+v"), "⌘⇧V");
+            assert_eq!(accel_label("CmdOrCtrl+Alt+3"), "⌘⌥3");
+            assert_eq!(accel_label("CmdOrCtrl+Shift+V"), "⌘⇧v");
         } else {
-            assert_eq!(accel_label("alt+3"), "Alt+3");
-            assert_eq!(accel_label("CmdOrCtrl+Shift+v"), "Ctrl+Shift+V");
+            assert_eq!(accel_label("CmdOrCtrl+Alt+3"), "Ctrl+Alt+3");
+            assert_eq!(accel_label("CmdOrCtrl+Shift+V"), "Ctrl+Shift+v");
         }
     }
 }

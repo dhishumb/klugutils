@@ -37,7 +37,7 @@ pub enum Event {
 const USAGE: &str = "\
 Usage: hoarder [--version | --help]
 
-Tray-resident clipboard manager. Runs until quit (Alt+Q by default,
+Tray-resident clipboard manager. Runs until quit (⌘⌥q / Ctrl+Alt+q by default,
 Settings → Quit Hoarder, or the tray menu). Data lives in ~/.hoarder/.
 Keybinds and settings: docs/USER_GUIDE.md.";
 

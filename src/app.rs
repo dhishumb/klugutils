@@ -86,7 +86,7 @@ pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 const FOCUS_GRACE: Duration = Duration::from_millis(500);
 const ROW_HEIGHT: f32 = 22.0;
 const TABS_WIDTH: f32 = 170.0;
-/// Room reserved at the right of a row for the "⌥N" slot badge.
+/// Room reserved at the right of a row for the "⌘⌥N" slot badge.
 const BADGE_WIDTH: f32 = 34.0;
 
 const DIGIT_KEYS: [(Key, u8); 9] = [
@@ -591,8 +591,8 @@ impl HoarderApp {
             };
             let msg = match (self.tab, total) {
                 (Tab::Clips, 0) => "Nothing copied yet.".to_string(),
-                (Tab::Pinned, 0) => format!("No pinned clips. Select a clip and press {MOD_LABEL}P."),
-                (Tab::Secrets, 0) => format!("No secrets. Select a clip and press {MOD_LABEL}E."),
+                (Tab::Pinned, 0) => format!("No pinned clips. Select a clip and press {MOD_LABEL}p."),
+                (Tab::Secrets, 0) => format!("No secrets. Select a clip and press {MOD_LABEL}e."),
                 _ => "No matches.".to_string(),
             };
             ui.add_space(18.0);
@@ -657,7 +657,7 @@ impl HoarderApp {
     }
 }
 
-/// Slot hotkeys (⌥1–9 by default) paste without the popup: slot 1 is the first
+/// Slot hotkeys (⌘⌥1–9 by default) paste without the popup: slot 1 is the first
 /// pinned item, then recent clips, then secrets. Safe from any thread.
 pub fn paste_slot_direct(slot: usize) {
     let Some(item) = clipboard::snapshot().nth(slot) else {

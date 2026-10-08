@@ -32,7 +32,7 @@ pub fn paste_text(text: String) {
     if let Err(e) = synthesize_paste() {
         eprintln!(
             "hoarder: paste synth failed ({e}); text is on the clipboard, \
-             use Cmd/Ctrl+V manually"
+             use Cmd/Ctrl+v manually"
         );
     }
 }
