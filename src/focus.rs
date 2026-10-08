@@ -7,7 +7,8 @@ mod imp {
 
     #[allow(deprecated)]
     use objc2_app_kit::NSApplicationActivationOptions;
-    use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+    use objc2::runtime::NSObjectProtocol;
+    use objc2_app_kit::{NSApplication, NSRunningApplication, NSWorkspace};
     use objc2_foundation::MainThreadMarker;
 
     static PREV_PID: AtomicI32 = AtomicI32::new(0);
@@ -22,23 +23,43 @@ mod imp {
             let pid = app.processIdentifier();
             if pid != our_pid && pid != 0 {
                 PREV_PID.store(pid, Ordering::Relaxed);
+                eprintln!(
+                    "hoarder: previous app = {} (pid {pid})",
+                    app.localizedName().map(|n| n.to_string()).unwrap_or_default()
+                );
             }
         }
     }
 
+    /// Re-activate the app that was frontmost before the popup opened.
+    /// Must run on the main thread. Uses macOS 14's cooperative activation
+    /// (yield + activateFromApplication) when available — the old
+    /// `activateWithOptions` is ignored on recent systems unless the
+    /// caller yields first — and falls back to it otherwise.
     pub fn restore_prev_app() {
         let pid = PREV_PID.load(Ordering::Relaxed);
         if pid == 0 {
             return;
         }
-        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(
             pid as libc::pid_t,
-        );
-        if let Some(app) = app {
+        ) else {
+            eprintln!("hoarder: previous app pid {pid} is gone");
+            return;
+        };
+        #[allow(deprecated)]
+        let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+        let modern = app.respondsToSelector(objc2::sel!(activateFromApplication:options:));
+        let ok = if modern {
+            if let Some(mtm) = MainThreadMarker::new() {
+                NSApplication::sharedApplication(mtm).yieldActivationToApplication(&app);
+            }
+            app.activateFromApplication_options(&NSRunningApplication::currentApplication(), opts)
+        } else {
             #[allow(deprecated)]
-            let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
-            let _ = app.activateWithOptions(opts);
-        }
+            app.activateWithOptions(opts)
+        };
+        eprintln!("hoarder: restore focus to pid {pid}: {}", if ok { "ok" } else { "refused" });
     }
 }
 

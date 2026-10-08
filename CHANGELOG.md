@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.4.2 — 2026-10-07
+
+- **Fix: Enter did not paste.** The focus hand-back ran before the popup
+  was actually hidden, so Hoarder was still the active app when the
+  synthesized paste fired. It now happens 40 ms after the hide, on the
+  main thread, using macOS 14's cooperative activation (yield +
+  activateFromApplication) with the old API as fallback. The previous
+  app and the activation result are logged.
+
 ## v2.4.1 — 2026-10-07
 
 - `⌃⌫` deletes on every tab: clips and pinned items outright, secrets

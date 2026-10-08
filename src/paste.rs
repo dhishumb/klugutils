@@ -7,12 +7,16 @@ use std::time::Duration;
 use clipboard_rs::{Clipboard, ClipboardContext};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-/// The caller hides the popup and hands focus back to the previous app
-/// (both on the UI thread), then calls this on a worker thread. The sleep
-/// gives the window server time to process both before the keystroke
-/// lands.
-pub fn paste_text(text: String) {
-    thread::sleep(Duration::from_millis(100));
+use crate::focus;
+
+/// The caller hides the popup (a viewport command, applied after the
+/// current frame) and calls this on a worker thread. With `restore_focus`
+/// the app that was frontmost before the popup opened is re-activated
+/// first — that has to happen *after* the hide has been processed, or
+/// Hoarder is still the active app when the keystroke fires and the paste
+/// goes nowhere.
+pub fn paste_text(text: String, restore_focus: bool) {
+    hand_back_focus(restore_focus);
 
     match ClipboardContext::new() {
         Ok(ctx) => {
@@ -40,8 +44,8 @@ pub fn paste_text(text: String) {
 /// Paste a secret without leaving a trace: capture is suppressed for
 /// the value, and whatever text was on the clipboard before is put back
 /// (or the clipboard is cleared) once the target app has taken the paste.
-pub fn paste_secret(value: String) {
-    thread::sleep(Duration::from_millis(100));
+pub fn paste_secret(value: String, restore_focus: bool) {
+    hand_back_focus(restore_focus);
 
     let ctx = match ClipboardContext::new() {
         Ok(c) => c,
@@ -76,6 +80,17 @@ pub fn paste_secret(value: String) {
         }
     }
     eprintln!("hoarder: secret removed from the system clipboard");
+}
+
+/// Wait for the hide to land, re-activate the previous app (on the main
+/// thread), and give the window server a moment to switch. Mirrors the
+/// 1.x timing: 40 ms, activate, 60 ms.
+fn hand_back_focus(restore: bool) {
+    thread::sleep(Duration::from_millis(40));
+    if restore {
+        crate::platform::on_main_thread(focus::restore_prev_app);
+    }
+    thread::sleep(Duration::from_millis(60));
 }
 
 fn synthesize_paste() -> Result<(), String> {

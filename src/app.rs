@@ -332,11 +332,10 @@ impl HoarderApp {
     /// worker thread (keychain fetch + clipboard write + key synth).
     fn paste_item(&mut self, ctx: &egui::Context, item: Item) {
         self.hide(ctx);
-        focus::restore_prev_app();
         std::thread::spawn(move || match item {
-            Item::Entry(e) => paste::paste_text(e.text.to_string()),
+            Item::Entry(e) => paste::paste_text(e.text.to_string(), true),
             Item::Secret(s) => match secrets::fetch(s.id) {
-                Ok(v) => paste::paste_secret(v),
+                Ok(v) => paste::paste_secret(v, true),
                 Err(e) => eprintln!("hoarder: secret fetch failed: {e}"),
             },
         });
@@ -347,8 +346,7 @@ impl HoarderApp {
     /// `paste_slot_direct` itself — no frame runs in that state.)
     fn paste_slot(&mut self, ctx: &egui::Context, slot: usize) {
         self.hide(ctx);
-        focus::restore_prev_app();
-        paste_slot_direct(slot);
+        paste_slot_direct_with(slot, true);
     }
 
     fn items(&self) -> Vec<Item> {
@@ -662,14 +660,18 @@ impl HoarderApp {
 /// Slot hotkeys (⌃⇧1–9 by default) paste without the popup: slot 1 is the first
 /// pinned item, then recent clips, then secrets. Safe from any thread.
 pub fn paste_slot_direct(slot: usize) {
+    paste_slot_direct_with(slot, false);
+}
+
+fn paste_slot_direct_with(slot: usize, restore_focus: bool) {
     let Some(item) = clipboard::snapshot().nth(slot) else {
         eprintln!("hoarder: slot {} is empty", slot + 1);
         return;
     };
     std::thread::spawn(move || match item {
-        SlotItem::Entry(e) => paste::paste_text(e.text.to_string()),
+        SlotItem::Entry(e) => paste::paste_text(e.text.to_string(), restore_focus),
         SlotItem::Secret(s) => match secrets::fetch(s.id) {
-            Ok(v) => paste::paste_secret(v),
+            Ok(v) => paste::paste_secret(v, restore_focus),
             Err(e) => eprintln!("hoarder: slot secret fetch failed: {e}"),
         },
     });
