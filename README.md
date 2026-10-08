@@ -42,8 +42,10 @@ per-install key in `~/.hoarder/.key`.
 - **Global hotkey popup** — `Cmd+Shift+V` (`Ctrl+Shift+V` on Windows,
   rebindable) opens a focused search palette at the top-right of the
   screen your cursor is on, on any Space / virtual desktop.
-- **Slot hotkeys** — `Cmd+Shift+1` through `Cmd+Shift+9` paste the Nth
-  row directly, no UI.
+- **Slot hotkeys** — `Cmd+Shift+1` through `Cmd+Shift+9` paste slot N
+  directly, no UI. Bind any pinned item or secret to a slot with
+  `Cmd+1`–`Cmd+9`; unbound slots follow list order.
+- **Names** — `Cmd+L` gives a pinned clip a short name to search by.
 - **Search-as-you-type** filtering with `↑↓` navigation and `Enter` to
   paste.
 - **Three tabs** — `clips` (recent history), `pinned`, `secrets`; `Tab`

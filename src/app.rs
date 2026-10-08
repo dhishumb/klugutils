@@ -60,6 +60,8 @@ enum Mode {
     Search,
     /// The search field is the label for the secret being created.
     SaveSecret { entry_id: u64 },
+    /// The search field is the new name for an entry or secret (⌘L).
+    Rename { id: u64, is_secret: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,20 @@ pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 const FOCUS_GRACE: Duration = Duration::from_millis(500);
 const ROW_HEIGHT: f32 = 22.0;
 const TABS_WIDTH: f32 = 170.0;
+/// Room reserved at the right of a row for the "⌘⇧N" slot badge.
+const BADGE_WIDTH: f32 = 34.0;
+
+const DIGIT_KEYS: [(Key, u8); 9] = [
+    (Key::Num1, 1),
+    (Key::Num2, 2),
+    (Key::Num3, 3),
+    (Key::Num4, 4),
+    (Key::Num5, 5),
+    (Key::Num6, 6),
+    (Key::Num7, 7),
+    (Key::Num8, 8),
+    (Key::Num9, 9),
+];
 
 struct Palette {
     bg: Color32,
@@ -342,15 +358,17 @@ impl HoarderApp {
     fn items(&self) -> Vec<Item> {
         let q = match self.mode {
             Mode::Search => self.query.trim().to_lowercase(),
-            Mode::SaveSecret { .. } => String::new(),
+            Mode::SaveSecret { .. } | Mode::Rename { .. } => String::new(),
         };
         let matches = |t: &str| q.is_empty() || t.to_lowercase().contains(&q);
+        let entry_matches =
+            |e: &Entry| matches(&e.text) || e.label.as_deref().is_some_and(matches);
         match self.tab {
             Tab::Clips => self
                 .snap
                 .history
                 .iter()
-                .filter(|e| matches(&e.text))
+                .filter(|e| entry_matches(e))
                 .cloned()
                 .map(Item::Entry)
                 .collect(),
@@ -358,7 +376,7 @@ impl HoarderApp {
                 .snap
                 .permanent
                 .iter()
-                .filter(|e| matches(&e.text))
+                .filter(|e| entry_matches(e))
                 .cloned()
                 .map(Item::Entry)
                 .collect(),
@@ -394,7 +412,7 @@ impl HoarderApp {
             return;
         }
 
-        let in_save = matches!(self.mode, Mode::SaveSecret { .. });
+        let in_save = !matches!(self.mode, Mode::Search);
         if consume(Modifiers::NONE, Key::Escape) {
             if in_save {
                 self.mode = Mode::Search;
@@ -441,6 +459,41 @@ impl HoarderApp {
             if consume(cmd, Key::Comma) {
                 self.view = View::Settings;
             }
+            // ⌘L: name the highlighted item (secrets: rename).
+            if consume(cmd, Key::L) {
+                match items.get(self.selected) {
+                    Some(Item::Entry(e)) => {
+                        self.mode = Mode::Rename { id: e.id, is_secret: false };
+                        self.query = e.label.clone().unwrap_or_default();
+                        self.focus_search = true;
+                    }
+                    Some(Item::Secret(r)) => {
+                        self.mode = Mode::Rename { id: r.id, is_secret: true };
+                        self.query = r.label.clone();
+                        self.focus_search = true;
+                    }
+                    None => {}
+                }
+            }
+            // ⌘1–⌘9: give the highlighted item that slot hotkey. On the
+            // Clips tab the item is pinned first, so the slot survives
+            // history eviction.
+            for (key, slot) in DIGIT_KEYS {
+                if consume(cmd, key) {
+                    match items.get(self.selected) {
+                        Some(Item::Entry(e)) => {
+                            if self.tab == Tab::Clips {
+                                clipboard::toggle_pin(e.id);
+                            }
+                            clipboard::assign_slot(e.id, slot);
+                        }
+                        Some(Item::Secret(r)) => {
+                            clipboard::assign_slot(r.id, slot);
+                        }
+                        None => {}
+                    }
+                }
+            }
         }
         if consume(Modifiers::NONE, Key::Enter) {
             match self.mode {
@@ -457,6 +510,19 @@ impl HoarderApp {
                         self.hide(ctx);
                     }
                 }
+                Mode::Rename { id, is_secret } => {
+                    let label = self.query.trim().to_string();
+                    let ok = if is_secret {
+                        clipboard::rename_secret(id, label)
+                    } else {
+                        clipboard::set_label(id, Some(label))
+                    };
+                    if ok {
+                        self.mode = Mode::Search;
+                        self.query.clear();
+                        self.focus_search = true;
+                    }
+                }
             }
         }
     }
@@ -468,6 +534,8 @@ impl HoarderApp {
             let hint = match self.mode {
                 Mode::Search => "Search",
                 Mode::SaveSecret { .. } => "Name this secret, then ⏎",
+                Mode::Rename { is_secret: true, .. } => "Rename secret, then ⏎",
+                Mode::Rename { .. } => "Name this item (empty clears), then ⏎",
             };
             let edit = egui::TextEdit::singleline(&mut self.query)
                 .hint_text(RichText::new(hint).color(pal.dim))
@@ -550,11 +618,32 @@ impl HoarderApp {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, 4.0, pal.hover);
                     }
-                    let mut job = LayoutJob::simple_singleline(preview(item), font.clone(), pal.fg);
-                    job.wrap = TextWrapping::truncate_at_width(rect.width() - 12.0);
+                    let (label, slot) = match item {
+                        Item::Entry(e) => (e.label.as_deref(), e.slot),
+                        Item::Secret(r) => (None, r.slot),
+                    };
+                    let text_width = rect.width() - 12.0 - if slot.is_some() { BADGE_WIDTH } else { 0.0 };
+                    let mut job = LayoutJob::default();
+                    job.wrap = TextWrapping::truncate_at_width(text_width);
+                    if let Some(label) = label {
+                        job.append(label, 0.0, egui::TextFormat::simple(font.clone(), pal.fg));
+                        job.append("  ", 0.0, egui::TextFormat::simple(font.clone(), pal.dim));
+                        job.append(&preview(item), 0.0, egui::TextFormat::simple(font.clone(), pal.dim));
+                    } else {
+                        job.append(&preview(item), 0.0, egui::TextFormat::simple(font.clone(), pal.fg));
+                    }
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
                     let pos = egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
                     ui.painter().galley(pos, galley, pal.fg);
+                    if let Some(n) = slot {
+                        ui.painter().text(
+                            egui::pos2(rect.right() - 6.0, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{}⇧{n}", MOD_LABEL),
+                            FontId::proportional(10.0),
+                            pal.dim,
+                        );
+                    }
                     if selected && self.scroll_to_selected {
                         resp.scroll_to_me(None);
                     }

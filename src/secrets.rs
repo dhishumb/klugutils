@@ -12,6 +12,9 @@ pub struct SecretRef {
     pub id: u64,
     pub label: String,
     pub created_at: SystemTime,
+    /// Explicit slot hotkey (1–9) assigned with ⌘N. See `Snapshot::nth`.
+    #[serde(default)]
+    pub slot: Option<u8>,
 }
 
 pub fn init() {

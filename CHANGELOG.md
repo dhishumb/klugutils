@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.0 — 2026-10-07
+
+- **Names for pinned clips.** `⌘L` on a clip or pinned item sets a short
+  name, shown before the preview and matched by search. `⌘L` on a secret
+  renames it.
+- **Assignable slot hotkeys.** `⌘1`–`⌘9` on a highlighted pinned item or
+  secret binds it to that `⌘⇧N` slot (shown as a badge on the row). On
+  the Clips tab the item is pinned first so the binding survives
+  eviction. Assigning a slot the item already has clears it; a slot with
+  no explicit item keeps the old positional meaning.
+
 ## v2.0.1 — 2026-10-07
 
 - **Fix: the popup only opened once.** A hidden eframe window never runs

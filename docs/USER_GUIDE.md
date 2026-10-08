@@ -34,7 +34,7 @@ On Windows read `Cmd` as `Ctrl` throughout this guide.
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
 | `Cmd+Shift+V`   | Toggle the popup (rebindable in Settings)                               |
-| `Cmd+Shift+1..9`| Paste history/permanent/secret slot N directly, no UI                   |
+| `Cmd+Shift+1..9`| Paste slot N directly, no UI (explicitly bound item, else positional)   |
 
 ### Inside the popup (input focused)
 
@@ -46,9 +46,28 @@ On Windows read `Cmd` as `Ctrl` throughout this guide.
 | `Esc`           | Hide the popup                                                          |
 | `Tab` / `⇧Tab`  | Cycle through the Clips, Pinned and Secrets tabs                        |
 | `Cmd+P`         | Pin / unpin the highlighted clip                                        |
+| `Cmd+L`         | Name the highlighted clip / pinned item (rename a secret)               |
+| `Cmd+1`..`Cmd+9`| Bind the highlighted pinned item or secret to slot N (`Cmd+Shift+N`)    |
 | `Cmd+E`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Cmd+Backspace` | Delete the highlighted secret (also `Cmd+Forward-Delete`)               |
 | `Cmd+,`         | Switch popup to Settings view                                           |
+
+### Naming (after `Cmd+L`)
+
+| Key       | Action                                                   |
+| --------- | -------------------------------------------------------- |
+| Type text | The new name (shown before the preview, searchable)      |
+| `Enter`   | Save. An empty name removes the name from a clip         |
+| `Esc`     | Cancel                                                   |
+
+### Slot hotkeys
+
+`Cmd+Shift+1`–`Cmd+Shift+9` paste without opening the popup. By default
+slot 1 is the first pinned item, then recent clips, then secrets. To make
+a slot always paste one specific item, highlight it in the Pinned or
+Secrets tab and press `Cmd+N`: the row gets a `⌘⇧N` badge and that key is
+taken away from whatever had it. Press `Cmd+N` again on the same item to
+unbind. On the Clips tab `Cmd+N` pins the clip first.
 
 ### Save-Secret mode (after `Cmd+E`)
 

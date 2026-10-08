@@ -154,8 +154,8 @@ impl Panel {
                 ui.label(RichText::new("Restart Hoarder to apply a new toggle key.").size(10.0).color(dim));
                 ui.label(
                     RichText::new(format!(
-                        "In the popup: {MOD_LABEL}P pin · {MOD_LABEL}E save as secret · \
-                         {MOD_LABEL}⌫ delete secret · {MOD_LABEL}, settings · Tab switch tabs"
+                        "In the popup: {MOD_LABEL}P pin · {MOD_LABEL}E save as secret · {MOD_LABEL}L name · \
+                         {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete secret · {MOD_LABEL}, settings · Tab switch tabs"
                     ))
                     .size(10.0)
                     .color(dim),

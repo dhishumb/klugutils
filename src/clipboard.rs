@@ -23,6 +23,12 @@ pub struct Entry {
     /// keeps `Snapshot` comparisons cheap too.
     pub text: Arc<str>,
     pub captured_at: SystemTime,
+    /// Optional short name (⌘L). Shown before the preview and searchable.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Explicit slot hotkey (1–9) assigned with ⌘N. See `Snapshot::nth`.
+    #[serde(default)]
+    pub slot: Option<u8>,
 }
 
 #[derive(Default)]
@@ -46,7 +52,22 @@ pub enum SlotItem {
 }
 
 impl Snapshot {
+    /// The item behind slot hotkey `idx + 1`. An item explicitly assigned
+    /// to that slot wins; otherwise the slot falls back to position:
+    /// pinned items, then history, then secrets.
     pub fn nth(&self, idx: usize) -> Option<SlotItem> {
+        let slot = u8::try_from(idx + 1).ok();
+        if let Some(e) = self
+            .permanent
+            .iter()
+            .chain(self.history.iter())
+            .find(|e| e.slot.is_some() && e.slot == slot)
+        {
+            return Some(SlotItem::Entry(e.clone()));
+        }
+        if let Some(r) = self.secrets.iter().find(|r| r.slot.is_some() && r.slot == slot) {
+            return Some(SlotItem::Secret(r.clone()));
+        }
         let p = self.permanent.len();
         let h = self.history.len();
         if idx < p {
@@ -257,6 +278,8 @@ fn insert_text(
             id: new_id(),
             text: Arc::from(text),
             captured_at: SystemTime::now(),
+            label: None,
+            slot: None,
         },
     };
     history.push_front(entry);
@@ -326,6 +349,8 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
             id,
             text: value,
             captured_at: SystemTime::now(),
+            label: None,
+            slot: None,
         });
         drop(s);
         bump_generation();
@@ -337,6 +362,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
         id,
         label: label.clone(),
         created_at: SystemTime::now(),
+        slot: None,
     });
     let refs = s.secrets.clone();
     drop(s);
@@ -346,6 +372,100 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
     save_history();
     eprintln!("hoarder: saved secret #{id} {label:?}");
     true
+}
+
+/// Name (or un-name, with `None`) a history/pinned entry.
+pub fn set_label(id: u64, label: Option<String>) -> bool {
+    let mut s = state().lock().unwrap();
+    let State {
+        history, permanent, ..
+    } = &mut *s;
+    let Some(e) = permanent
+        .iter_mut()
+        .chain(history.iter_mut())
+        .find(|e| e.id == id)
+    else {
+        return false;
+    };
+    e.label = label.filter(|l| !l.trim().is_empty()).map(|l| l.trim().to_string());
+    drop(s);
+    bump_generation();
+    save_permanent();
+    save_history();
+    eprintln!("hoarder: labelled #{id}");
+    true
+}
+
+pub fn rename_secret(id: u64, label: String) -> bool {
+    let label = label.trim().to_string();
+    if label.is_empty() {
+        return false;
+    }
+    let mut s = state().lock().unwrap();
+    let Some(r) = s.secrets.iter_mut().find(|r| r.id == id) else {
+        return false;
+    };
+    r.label = label;
+    let refs = s.secrets.clone();
+    drop(s);
+    bump_generation();
+    secrets::save_metadata(&refs);
+    eprintln!("hoarder: renamed secret #{id}");
+    true
+}
+
+/// Give `id` (an entry or a secret) slot hotkey `slot` (1–9), taking it
+/// away from whoever had it. Assigning the slot an item already has clears
+/// it. Returns the item's new slot, or None if `id` was not found.
+pub fn assign_slot(id: u64, slot: u8) -> Option<Option<u8>> {
+    let mut s = state().lock().unwrap();
+    let State {
+        history,
+        permanent,
+        secrets: secret_refs,
+    } = &mut *s;
+    let result = assign_slot_in(permanent, history, secret_refs, id, slot)?;
+    let refs = secret_refs.clone();
+    drop(s);
+    bump_generation();
+    save_permanent();
+    save_history();
+    secrets::save_metadata(&refs);
+    eprintln!("hoarder: slot {slot} → #{id} ({result:?})");
+    Some(result)
+}
+
+/// Pure core of `assign_slot`, for tests.
+fn assign_slot_in(
+    permanent: &mut [Entry],
+    history: &mut VecDeque<Entry>,
+    secret_refs: &mut [SecretRef],
+    id: u64,
+    slot: u8,
+) -> Option<Option<u8>> {
+    let slot = Some(slot);
+    let current = permanent
+        .iter()
+        .chain(history.iter())
+        .find(|e| e.id == id)
+        .map(|e| e.slot)
+        .or_else(|| secret_refs.iter().find(|r| r.id == id).map(|r| r.slot))?;
+    let new_slot = if current == slot { None } else { slot };
+    for e in permanent.iter_mut().chain(history.iter_mut()) {
+        if e.id == id {
+            e.slot = new_slot;
+        } else if e.slot == slot {
+            e.slot = None;
+        }
+    }
+    for r in secret_refs.iter_mut() {
+        if r.id == id {
+            r.slot = new_slot;
+        } else if r.slot == slot {
+            r.slot = None;
+        }
+    }
+    Some(new_slot)
 }
 
 pub fn delete_secret(id: u64) {
@@ -456,6 +576,17 @@ mod tests {
             id,
             text: Arc::from(text),
             captured_at: SystemTime::UNIX_EPOCH,
+            label: None,
+            slot: None,
+        }
+    }
+
+    fn secret(id: u64, label: &str) -> SecretRef {
+        SecretRef {
+            id,
+            label: label.into(),
+            created_at: SystemTime::UNIX_EPOCH,
+            slot: None,
         }
     }
 
@@ -514,15 +645,42 @@ mod tests {
         let snap = Snapshot {
             permanent: vec![entry(1, "p")],
             history: vec![entry(2, "h")],
-            secrets: vec![SecretRef {
-                id: 3,
-                label: "s".into(),
-                created_at: SystemTime::UNIX_EPOCH,
-            }],
+            secrets: vec![secret(3, "s")],
         };
         assert!(matches!(snap.nth(0), Some(SlotItem::Entry(e)) if e.id == 1));
         assert!(matches!(snap.nth(1), Some(SlotItem::Entry(e)) if e.id == 2));
         assert!(matches!(snap.nth(2), Some(SlotItem::Secret(s)) if s.id == 3));
         assert!(snap.nth(3).is_none());
+    }
+
+    #[test]
+    fn explicit_slot_beats_position() {
+        let mut snap = Snapshot {
+            permanent: vec![entry(1, "p")],
+            history: vec![entry(2, "h")],
+            secrets: vec![secret(3, "s")],
+        };
+        snap.secrets[0].slot = Some(1);
+        snap.history[0].slot = Some(3);
+        assert!(matches!(snap.nth(0), Some(SlotItem::Secret(s)) if s.id == 3));
+        assert!(matches!(snap.nth(1), Some(SlotItem::Entry(e)) if e.id == 2), "slot 2 falls back to position");
+        assert!(matches!(snap.nth(2), Some(SlotItem::Entry(e)) if e.id == 2));
+    }
+
+    #[test]
+    fn assign_slot_moves_and_toggles() {
+        let mut permanent = vec![entry(1, "p")];
+        let mut history = VecDeque::from([entry(2, "h")]);
+        let mut secrets = vec![secret(3, "s")];
+        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 1, 4), Some(Some(4)));
+        assert_eq!(permanent[0].slot, Some(4));
+        // Same slot to a secret steals it.
+        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 3, 4), Some(Some(4)));
+        assert_eq!(permanent[0].slot, None);
+        assert_eq!(secrets[0].slot, Some(4));
+        // Assigning the slot it already has clears it.
+        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 3, 4), Some(None));
+        assert_eq!(secrets[0].slot, None);
+        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 99, 1), None);
     }
 }
