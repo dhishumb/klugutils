@@ -636,6 +636,18 @@ them, generalised. Check these before claiming daemon code works.
   `a_short_token_does_not_loop_the_login` (v3.21.0) both flaked that way.
   Inject the counter (`CredCache::with_generation`) or assert on the
   store / the deadline the test controls; never on the global.
+- **A test waits on state it controls, never on the clock.** Three
+  tests cost a dozen gate reruns in Oct 2026 by racing wall time under
+  load: a fake server that slept between chunks (gate the next chunk on
+  a channel the test signals *after* it has observed the state), a
+  `took < 2.5 s` bound against a 3 s sleep (drop it; the timeout
+  message already proves the setting), and a thread count that
+  included macOS libdispatch threads (count only `kludge-*` /
+  `tokio-*`). Deadlines are hang-catchers only (60 s), never the
+  assertion; a `!settle(..)` negative wait is always a race. The git
+  tab's `git status` takes `index.lock` opportunistically, so a test
+  settles the tab (`in_flight == 0`, no pending preview) before any op
+  that writes the index.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.

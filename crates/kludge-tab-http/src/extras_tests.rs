@@ -542,22 +542,42 @@ fn sse_renders_incrementally_and_esc_stops() {
     let _ = go_tx.send(());
 }
 
-/// A chunked body that is still arriving after 300 ms streams too; when it
-/// ends, a JSON body comes back pretty-printed.
+/// A chunked body that is still arriving after `STREAM_AFTER` streams
+/// too; when it ends, a JSON body comes back pretty-printed.
+///
+/// Deterministic under load. The worker flips to streaming only when a
+/// chunk lands `STREAM_AFTER` after *it* read the head - a moment the
+/// server can't see, so a server that just waited for the test's signal
+/// would deadlock, and one that slept could still be read in one go by a
+/// starved worker. So the server trickles JSON whitespace (one byte per
+/// 50 ms) until the test has *observed* `Streaming` and says so on `go`,
+/// and only then sends the rest: the test can't miss the streaming state
+/// however late it polls, and the worker can't miss its threshold however
+/// late it reads.
 #[test]
 fn a_slow_chunked_body_streams_then_lays_out() {
     let rt = net_rt();
-    let base = serve(|_, s| {
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go = Arc::new(Mutex::new(go_rx));
+    let base = serve(move |_, s| {
         use std::io::Write;
         let _ = write!(
             s,
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
         );
-        for part in ["{\"a\":", "[1,2,", "3]}"] {
+        let chunk = |s: &mut std::net::TcpStream, part: &str| {
             let _ = write!(s, "{:x}\r\n{part}\r\n", part.len());
             let _ = s.flush();
-            std::thread::sleep(Duration::from_millis(250));
+        };
+        chunk(s, "{\"a\":");
+        let rx = go.lock().unwrap();
+        // Bounded only so a broken test can't leave the thread spinning.
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while rx.recv_timeout(Duration::from_millis(50)).is_err() && Instant::now() < give_up {
+            chunk(s, " ");
         }
+        chunk(s, "[1,2,");
+        chunk(s, "3]}");
         let _ = s.write_all(b"0\r\n\r\n");
     });
     let mut s = setup(&rt, &base, &[], |c| {
@@ -566,17 +586,30 @@ fn a_slow_chunked_body_streams_then_lays_out() {
     let t = &mut s.t;
     open(t, "slow");
     keys(t, "s");
-    let mut saw_stream = false;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while done(t).is_none() && Instant::now() < deadline {
-        t.poll();
-        saw_stream |= matches!(t.response, ResponseState::Streaming(_));
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(saw_stream, "streamed while it arrived");
+    let text = |t: &HttpTab| t.resp_doc().map(|d| d.text.clone()).unwrap_or_default();
+    // Streamed while it arrived: the first part is shown, the rest can't
+    // be - the server holds it until `go`.
+    assert!(
+        settle(t, |t| matches!(t.response, ResponseState::Streaming(_))
+            && text(t).contains("{\"a\":")),
+        "streamed while it arrived: {}",
+        status(t)
+    );
+    assert!(!text(t).contains("[1,2"), "{}", text(t));
+    go_tx.send(()).unwrap();
+    assert!(settle(t, |t| done(t).is_some()), "{}", status(t));
     let d = done(t).expect("finished");
-    assert_eq!(d.body, "{\"a\":[1,2,3]}");
+    // Every part, in order, with only the trickled whitespace between.
+    let (head, rest) = d.body.split_at(5);
+    assert_eq!(
+        (head, rest.trim_start_matches(' ')),
+        ("{\"a\":", "[1,2,3]}"),
+        "{}",
+        d.body
+    );
     assert!(d.doc.json, "laid out as JSON once whole");
+    let whole = crate::response::RespDoc::build("{\"a\":[1,2,3]}", &d.headers);
+    assert_eq!(d.doc.text, whole.text, "laid out like the bare body");
 }
 
 /// Plan: "`_timeout_ms` is honoured" - the profile's reserved key beats
@@ -584,8 +617,13 @@ fn a_slow_chunked_body_streams_then_lays_out() {
 #[test]
 fn profile_timeout_ms_is_honoured() {
     let rt = net_rt();
-    let base = serve(|_, s| {
-        std::thread::sleep(Duration::from_secs(3));
+    // The server answers only once the test is over (its sender dropped),
+    // so the only way to an error is the timeout - however slow the
+    // machine, with no wall-clock race against a sleeping server.
+    let (_hold_tx, hold_rx) = mpsc::channel::<()>();
+    let hold = Arc::new(Mutex::new(hold_rx));
+    let base = serve(move |_, s| {
+        let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(60));
         respond(s, 200, "text/plain", "late");
     });
     let mut s = setup(&rt, &base, &[("_timeout_ms", "200")], |c| {
@@ -596,15 +634,15 @@ fn profile_timeout_ms_is_honoured() {
     assert_eq!(t.timeout_ms, 30_000);
     // The client for these settings, built once (TLS roots) before timing.
     t.live_conn().client().unwrap();
-    let t0 = Instant::now();
     keys(t, "s");
     assert!(settle(t, |t| matches!(t.response, ResponseState::Error(_))));
-    let took = t0.elapsed();
     let ResponseState::Error(e) = &t.response else {
         unreachable!()
     };
+    // The message carries the effective timeout: 200 ms is the profile's,
+    // the request's would read 30000 ms. (A `took < 2.5 s` bound used to
+    // say the same thing by wall clock, and failed under load.)
     assert!(e.contains("timed out after 200 ms"), "{e}");
-    assert!(took < Duration::from_millis(2500), "{took:?}");
     t.focused = Pane::Request;
     t.request_tab = REQUEST_TABS.iter().position(|x| *x == "Settings").unwrap();
     let sc = screen(t, 160, 40);
@@ -619,8 +657,10 @@ fn asserts_run_with_the_send_and_show_per_line() {
     let base = serve(|_, s| respond(s, 201, "application/json", r#"{"id":42,"tags":["a"]}"#));
     let mut s = setup(&rt, &base, &[], |c| {
         let mut r = get("create", "", "{{base}}/c");
+        // `time < 60s`: a passing time check whose margin a loaded machine
+        // can't eat (`asserts::tests` cover the comparison itself).
         r.asserts =
-            "# created\nstatus == 201\nbody.id == 42\nbody.tags contains \"b\"\ntime < 5s".into();
+            "# created\nstatus == 201\nbody.id == 42\nbody.tags contains \"b\"\ntime < 60s".into();
         c.requests.push(r);
     });
     let t = &mut s.t;

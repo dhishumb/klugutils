@@ -6,6 +6,22 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Internal
+
+- Three load-flaky tests made deterministic (20/20 sequential and 20
+  concurrent copies at load ~50 during a release build, each):
+  `a_slow_chunked_body_streams_then_lays_out` (the fake server trickles
+  whitespace until the test has seen `Streaming`, then sends the rest;
+  the HTTP tests' `settle` bound is 60 s, a hang-catcher; the
+  `_timeout_ms` test's server waits on a channel instead of a 3 s sleep
+  and its `took < 2.5 s` bound is gone - the `timed out after 200 ms`
+  message proves it; the Assert test's check is `time < 60s`),
+  `stash_pane_keys_act_on_the_cursor_entry` (settles before each op:
+  the refresh's `git status` held `index.lock`, "could not write
+  index") and `thread_audit_one_session_one_file` (counts the
+  `kludge-*` / `tokio-*` threads it gained, not macOS's unnamed
+  libdispatch ones, which multiply under load). Tests only.
+
 ## [3.27.1] — 2026-10-07
 
 ### Changed

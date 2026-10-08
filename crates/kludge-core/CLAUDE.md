@@ -945,6 +945,8 @@ libdispatch workqueue threads macOS parks in any process.
 `diet_tests::thread_audit_one_session_one_file` re-runs the test binary
 as a child (so other tests' threads don't count), builds `Services` +
 one `App` with a TOML file open (no language server), and asserts the
-server-equivalent count (`created + 5` for main, shutdown waker and the
-three session threads) is ≤ 14 and every name is `kludge-*` / tokio /
-libtest's own.
+server-equivalent count (the `kludge-*` / `tokio-*` threads the child
+gained, `+ 5` for main, shutdown waker and the three session threads)
+is ≤ 14 and every name is `kludge-*` / tokio / libtest's own. Unnamed
+threads are not counted: they are the libdispatch ones, and macOS adds
+more of them under load (counting them failed the test there).

@@ -116,10 +116,15 @@ pub(crate) fn keys(t: &mut crate::HttpTab, s: &str) {
     }
 }
 
-/// Poll `t` until `done` holds (10 s at most); whether it did.
+/// Poll `t` until `done` holds (60 s at most); whether it did.
+///
+/// The bound only catches a hang: every caller waits for a state that
+/// must come, so a loaded machine (load 20-60 during release builds)
+/// costs time, never a failure. Don't use it to prove something *doesn't*
+/// happen - that would wait the full minute.
 pub(crate) fn settle(t: &mut crate::HttpTab, done: impl Fn(&crate::HttpTab) -> bool) -> bool {
     use kludge_tab_api::Tab;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         t.poll();
         if done(t) {

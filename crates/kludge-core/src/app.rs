@@ -5734,14 +5734,32 @@ mod diet_tests {
                 .unwrap_or_else(|| panic!("no {key} in child output:\n{stdout}"))
         };
         let (baseline, total) = (field("AUDIT baseline"), field("AUDIT total"));
-        let names: Vec<&str> = stdout
-            .lines()
-            .filter_map(|l| l.split("AUDIT thread ").nth(1))
-            .collect();
-        let created = total - baseline;
-        let server = created + SERVER_ONLY_THREADS;
+        let listed = |key: &str| -> Vec<&str> {
+            stdout.lines().filter_map(|l| l.split(key).nth(1)).collect()
+        };
+        let names = listed("AUDIT thread ");
+        // Count only the threads kludge creates: every one is named
+        // kludge-* or tokio-* (the `foreign` check below holds that),
+        // less any such name the child had before it built anything (on
+        // Linux an unnamed thread's name is the binary's, `kludge-<hash>`).
+        // Unnamed threads are macOS libdispatch workqueue threads
+        // (`start_wqthread` in a `sample` of the daemon) that the OS
+        // parks in any process, more of them the busier the machine
+        // (2 idle here, more under load): counting them (`total - baseline`)
+        // made this fail under load with "15 threads, limit 14".
+        let kludge_named = |names: &[&str]| {
+            names
+                .iter()
+                .filter(|n| n.starts_with("kludge-") || n.starts_with("tokio-"))
+                .count()
+        };
+        let before = kludge_named(&listed("AUDIT base-thread "));
+        let ours = kludge_named(&names).saturating_sub(before);
+        let server = ours + SERVER_ONLY_THREADS;
+        let unnamed = names.iter().filter(|n| n.is_empty()).count();
         eprintln!(
-            "thread audit: {created} created by Services + App + file, ~{server} in a server\n  {}",
+            "thread audit: {ours} created by Services + App + file, ~{server} in a server \
+             ({total} in the child, {baseline} at its start, {unnamed} unnamed)\n  {}",
             names.join("\n  ")
         );
         assert!(
@@ -5749,13 +5767,6 @@ mod diet_tests {
             "{server} threads for one session + one file (limit 14):\n  {}",
             names.join("\n  ")
         );
-        // Everything kludge starts is named: kludge-*, tokio's, or the
-        // two libtest threads the baseline counted (`main` and the test
-        // thread, which carries the test's name). The unnamed ones are macOS
-        // libdispatch workqueue threads (`start_wqthread` in a `sample`
-        // of the daemon) that macOS frameworks park in every process —
-        // not ours to name; the count varies with macOS (2–4 seen), so the cap is 4.
-        let unnamed = names.iter().filter(|n| n.is_empty()).count();
         let foreign: Vec<&&str> = names
             .iter()
             .filter(|n| {
@@ -5766,7 +5777,6 @@ mod diet_tests {
                     && !n.contains("thread_audit_child")
             })
             .collect();
-        assert!(unnamed <= 4, "unnamed threads:\n  {}", names.join("\n  "));
         assert!(
             foreign.is_empty(),
             "threads not named kludge-* / tokio-*: {foreign:?}"
@@ -5781,6 +5791,9 @@ mod diet_tests {
             return;
         }
         let baseline = crate::server::process_thread_count() as usize;
+        for n in crate::server::process_thread_names() {
+            println!("AUDIT base-thread {n}");
+        }
         let mut app = app_with_file(test_services());
         let now = Instant::now();
         for _ in 0..10 {

@@ -47,10 +47,18 @@ fn wait(t: &mut GitTab, secs: u64, done: impl Fn(&GitTab) -> bool) -> bool {
     }
 }
 
-/// Poll until nothing is in flight.
+/// Poll until nothing is in flight and nothing is queued (the debounced
+/// preview load would dispatch a `git diff` a moment later).
+///
+/// Settle before a key whose git command writes the index (pop, push,
+/// stage...): the refresh that follows every write op runs `git status`,
+/// which takes `index.lock` opportunistically, and under load the two
+/// overlap - "could not write index".
 fn settle(t: &mut GitTab, secs: u64) -> bool {
     std::thread::sleep(Duration::from_millis(5));
-    wait(t, secs, |t| t.in_flight == 0 && !t.commits.is_empty())
+    wait(t, secs, |t| {
+        t.in_flight == 0 && t.pending_auto_diff.is_none() && !t.commits.is_empty()
+    })
 }
 
 fn key(t: &mut GitTab, code: KeyCode) {
@@ -569,6 +577,11 @@ fn c_checks_out_a_commit_detached_after_confirm() {
 
 // --- 5. stash --------------------------------------------------------------
 
+/// Every step waits for the tab to go idle (`settle`) before the next key:
+/// a write op's follow-up refresh runs `git status`, which holds
+/// `index.lock` for a moment, so a pop / push sent while it runs fails
+/// with "could not write index" - only under load, where the two overlap.
+/// The waits are hang-catchers (60 s), never the thing under test.
 #[test]
 fn stash_pane_keys_act_on_the_cursor_entry() {
     let Some(d) = repo("tab-stash", 1) else {
@@ -579,7 +592,7 @@ fn stash_pane_keys_act_on_the_cursor_entry() {
     std::fs::write(d.join("f.txt"), "second\n").unwrap();
     git(&d, &["stash", "push", "-q", "-m", "two"]).unwrap();
     let mut t = tab_on(&d);
-    assert!(wait(&mut t, 10, |t| t.stash_pane.len() == 2));
+    assert!(wait(&mut t, 60, |t| t.stash_pane.len() == 2));
     t.set_focus(Pane::Stashes);
     t.stash_cursor = 1;
     // r: rename the second, content kept.
@@ -587,28 +600,43 @@ fn stash_pane_keys_act_on_the_cursor_entry() {
     press(&mut t, 'r');
     t.form.as_mut().unwrap().0.set_value(0, "renamed");
     key(&mut t, KeyCode::Enter);
-    assert!(wait(&mut t, 10, |t| t
-        .stash_pane
-        .first()
-        .is_some_and(|s| s.message == "renamed")));
+    assert!(
+        wait(&mut t, 60, |t| t
+            .stash_pane
+            .first()
+            .is_some_and(|s| s.message == "renamed")),
+        "{:?}",
+        t.last_status_msg
+    );
     assert_eq!(
         git(&d, &["stash", "show", "-p", "stash@{0}"]).unwrap(),
         before
     );
+    assert!(settle(&mut t, 60), "idle after the rename");
     // p on the second entry ("two" is now stash@{1}) pops it.
     t.stash_cursor = 1;
     press(&mut t, 'p');
-    assert!(wait(&mut t, 10, |t| t.stash_pane.len() == 1));
+    assert!(
+        wait(&mut t, 60, |t| t.stash_pane.len() == 1),
+        "{:?}",
+        t.last_status_msg
+    );
     assert_eq!(
         std::fs::read_to_string(d.join("f.txt")).unwrap(),
         "second\n"
     );
+    assert!(settle(&mut t, 60), "idle after the pop");
     // d asks first.
     t.stash_cursor = 0;
     press(&mut t, 'd');
     assert!(t.pending_confirm.is_some());
     press(&mut t, 'y');
-    assert!(wait(&mut t, 10, |t| t.stash_pane.is_empty()));
+    assert!(
+        wait(&mut t, 60, |t| t.stash_pane.is_empty()),
+        "{:?}",
+        t.last_status_msg
+    );
+    assert!(settle(&mut t, 60), "idle after the drop");
     // n: push with --include-untracked from the form.
     std::fs::write(d.join("u.txt"), "u\n").unwrap();
     press(&mut t, 'n');
@@ -617,7 +645,11 @@ fn stash_pane_keys_act_on_the_cursor_entry() {
     key(&mut t, KeyCode::Down);
     key(&mut t, KeyCode::Char('t'));
     key(&mut t, KeyCode::Enter);
-    assert!(wait(&mut t, 10, |t| t.stash_pane.len() == 1));
+    assert!(
+        wait(&mut t, 60, |t| t.stash_pane.len() == 1),
+        "{:?}",
+        t.last_status_msg
+    );
     assert!(!d.join("u.txt").exists());
     let _ = std::fs::remove_dir_all(d);
 }
