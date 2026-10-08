@@ -124,7 +124,13 @@ fn try_load() -> Option<Config> {
     let p = path()?;
     let s = std::fs::read_to_string(&p).ok()?;
     let mut cfg: Config = serde_json::from_str(&s).ok()?;
+    let as_loaded = cfg.clone();
     cfg.sanitize();
+    if cfg != as_loaded {
+        // Clamped or migrated values: write them back so config.json
+        // shows what is actually in effect.
+        let _ = save(&cfg);
+    }
     Some(cfg)
 }
 
