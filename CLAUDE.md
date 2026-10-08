@@ -17,12 +17,17 @@ PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade                      # builds, 
 `install.sh` runs `cargo build --release` itself; `SKIP_BUILD=1` only
 reuses `target/release` from a build you already did (say, for tests).
 
-- The installer relaunches a running plyterm itself (`PLY_NO_RELAUNCH=1`
-  to skip). Bouncing by hand: SIGTERM `ply` then `plyd` (the
-  clean-shutdown save runs on SIGTERM, not SIGKILL), then `open -a
-  Plyterm` — never `nohup .../MacOS/ply &` (Dock loses the icon). Layouts
-  and scrollback survive a bounce; running shells do not — plyd owns the
-  PTYs.
+- The installer never ends a shell. It hashes each unsigned build
+  against `~/.local/bin/.<bin>.sha256` (the installed copies are
+  re-signed, so their bytes never match). plyd unchanged: it relaunches
+  only the window, shells keep running. plyd changed (or a daemon from an
+  earlier changed install is still up, `.plyd.stale-pids`): it restarts
+  nothing and says to type `restart now` in the palette when ready.
+  `PLY_NO_RELAUNCH=1` skips both. Bouncing by hand: SIGTERM `ply` then
+  `plyd` (the clean-shutdown save runs on SIGTERM, not SIGKILL), then
+  `open -a Plyterm` — never `nohup .../MacOS/ply &` (Dock loses the
+  icon). Layouts and scrollback survive a daemon restart; running shells
+  do not — plyd owns the PTYs.
 - `PLY_SKIP_MACAPP=1` skips the .app rebuild, whose codesign step hangs
   on a Keychain prompt. `/Applications/Plyterm.app` is a shim onto
   `~/.local/bin/ply`, so installing the binaries is enough.

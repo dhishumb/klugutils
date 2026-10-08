@@ -198,6 +198,11 @@ pub enum Action {
     StackNext,
     StackPrev,
     Nop,
+    /// `restart` — explains what `restart now` does, and does nothing.
+    Restart,
+    /// `restart now` — quit the window, stop the daemon (every shell
+    /// ends; layout and scrollback are saved) and open plyterm again.
+    RestartNow,
 }
 
 impl Action {
@@ -275,6 +280,8 @@ impl Action {
             StackNext => "stack next".into(),
             StackPrev => "stack prev".into(),
             Nop => "nothing".into(),
+            Restart => "restart (explain)".into(),
+            RestartNow => "restart plyterm and its shells".into(),
         }
     }
 }
@@ -360,6 +367,10 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["new", "pane"] | ["pane", "new"] => NewPane,
         ["close"] | ["close", "pane"] | ["x"] | ["q"] => ClosePane,
         ["quit"] | ["exit"] => Quit,
+        // Restarting ends every shell, so the bare word only explains;
+        // it takes the second word to mean it.
+        ["restart"] => Restart,
+        ["restart", "now"] => RestartNow,
         ["focus"] => return Err(ParseError::BadFocus),
         ["focus", "next"] | ["next", "pane"] => FocusNext,
         ["focus", arg] => Focus(dir_arg(arg).ok_or(ParseError::BadFocus)?),
@@ -518,6 +529,7 @@ maximize              toggle maximized
 mode <name> | normal  enter / leave a key mode
 help                  the help overlay
 clear all sessions    wipe every session on the daemon
+restart now           restart plyterm and its daemon — every shell ends; layout and scrollback return
 ";
 
 #[cfg(test)]
@@ -531,6 +543,21 @@ mod tests {
         assert_eq!(parse("VSP").unwrap(), Action::SplitRight);
         assert_eq!(parse("close").unwrap(), Action::ClosePane);
         assert_eq!(parse("quit").unwrap(), Action::Quit);
+    }
+
+    #[test]
+    fn restart_needs_now() {
+        // The bare word must not end every shell; it only explains.
+        assert_eq!(parse("restart").unwrap(), Action::Restart);
+        assert_eq!(parse("  Restart ").unwrap(), Action::Restart);
+        assert_eq!(parse("restart now").unwrap(), Action::RestartNow);
+        assert_eq!(parse("Restart Now").unwrap(), Action::RestartNow);
+        assert_eq!(parse("restart-now").unwrap(), Action::RestartNow);
+        assert_eq!(
+            parse("restart later"),
+            Err(ParseError::Unknown("restart".into()))
+        );
+        assert!(COMMAND_REFERENCE.contains("restart now"));
     }
 
     #[test]

@@ -6,6 +6,23 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **Installing no longer ends every shell.** `install.sh` SIGTERMed
+  the window and then the daemon on every run, and the daemon owns
+  every PTY: each install, even one that only touched the GUI, killed
+  every shell, including the one the installer was running in. It now
+  compares each fresh build with the one it installed last time (by
+  hash of the unsigned build, since the installed copies are
+  re-signed). If the daemon is unchanged, only the window is relaunched
+  and every shell keeps running. If the daemon changed, nothing is
+  restarted — a new window meeting the old daemon could replace it on
+  the spot — and the installer says so. The moment is yours: type
+  `restart now` in the palette (`⌘;`) to quit the window, restart the
+  daemon and open plyterm again, with sessions, tabs, layout and
+  scrollback restored. `restart` alone only explains what that does.
+  `PLY_NO_RELAUNCH=1` still leaves a running plyterm alone.
+
 ### Fixed
 
 - **A coding agent no longer comes back from a locked screen as a

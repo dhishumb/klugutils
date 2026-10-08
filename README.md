@@ -135,11 +135,13 @@ ply             # or: open -a Plyterm
 ```
 
 **Upgrading**: download the new tarball and run the `--upgrade` line —
-from inside plyterm is fine. If plyterm is running, the installer
-relaunches it on the new binaries: sessions, tabs and scrollback come
-back, the shells themselves restart. `PLY_NO_RELAUNCH=1` leaves the
-running one alone, in which case the next launch replaces the old daemon
-via the version handshake.
+from inside plyterm is fine; it never ends a running shell. If the
+daemon (`plyd`) is unchanged, the installer relaunches just the window
+and every shell keeps running. If the daemon changed, it restarts
+nothing: type `restart now` in the palette (`⌘;`) when you're ready —
+every shell ends, sessions, tabs and scrollback come back. Quitting and
+reopening plyterm also replaces a daemon from an older release, via the
+version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 
 ### Build from source
 

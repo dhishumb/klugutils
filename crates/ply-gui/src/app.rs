@@ -3016,6 +3016,21 @@ impl State {
             Action::Copy => self.copy_selection_to_clipboard(),
             Action::Paste => self.paste_from_clipboard(),
             Action::Quit => self.quit_requested = true,
+            Action::Restart => {
+                return Some(
+                    "restarts plyterm and every shell (layout and scrollback return) — type `restart now` to go"
+                        .into(),
+                );
+            }
+            Action::RestartNow => {
+                // Quit through the normal path so the window's own
+                // shutdown runs; the helper waits for it, then stops the
+                // daemon and opens the app again.
+                if let Err(e) = crate::restart::spawn_helper() {
+                    return Some(format!("restart failed: {e}"));
+                }
+                self.quit_requested = true;
+            }
             Action::ScrollUp
             | Action::ScrollDown
             | Action::ScrollPageUp
@@ -6024,6 +6039,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Quit ply completely",
             desc: "⌘q  — sessions live on; reattach next launch",
+        },
+        HintChip {
+            key: "Restart onto a newly installed daemon",
+            desc: "⌘: then `restart now` — every shell ends; layout and scrollback come back",
         },
         HintChip {
             key: "Wipe every session on the server",

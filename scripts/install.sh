@@ -9,10 +9,15 @@
 #             them, and ensure ~/.ply/ exists. Safe to re-run.
 #
 #   --upgrade Binary-only — install the binaries and stop. No config
-#             touched. If plyterm is running it is relaunched on the new
-#             binaries (PLY_NO_RELAUNCH=1 to leave it alone).
 #             touched. Use this when ~/.ply/ is already set up and
 #             you just want fresher binaries on $PATH.
+#
+# Either way, an install never ends a running shell. The daemon (plyd)
+# owns every shell, so if plyd is unchanged only the plyterm window is
+# relaunched on the new build and every shell keeps running. If plyd
+# changed, nothing is restarted: the old daemon keeps serving until you
+# type `restart now` in plyterm's palette (⌘;), at a moment you choose.
+# PLY_NO_RELAUNCH=1 leaves a running plyterm alone entirely.
 #
 # Sources for the binaries (checked in order):
 #
@@ -42,7 +47,7 @@ for arg in "$@"; do
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
         -h|--help)
-            sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -126,10 +131,65 @@ done
 if [[ -d /Applications/Pyre.app ]]; then
     rm -rf /Applications/Pyre.app && info "removed /Applications/Pyre.app (now Plyterm.app)"
 fi
+
+# Did this binary change since the last install? The installed copies
+# are re-signed below, so their bytes never match a fresh build; compare
+# the unsigned build with the hash recorded next to it last time. No
+# record, or no shasum, counts as changed: the cautious answer, because
+# a changed daemon is what makes the relaunch below hold back.
+binary_changed() {
+    local src="$1" sidecar="$2" new old
+    new="$(shasum -a 256 "$src" 2>/dev/null | awk '{print $1}')" || return 0
+    [[ -n "$new" && -r "$sidecar" ]] || return 0
+    old="$(cat "$sidecar" 2>/dev/null)" || return 0
+    [[ "$new" != "$old" ]]
+}
+
+PLY_CHANGED=0
+PLYD_CHANGED=0
 for b in "${BINS[@]}"; do
+    sidecar="$BIN_DIR/.$b.sha256"
+    changed=0
+    if binary_changed "$SOURCE_DIR/$b" "$sidecar"; then changed=1; fi
+    case "$b" in   # ply-ai needs no relaunch: each AI pane starts it afresh
+        ply)  PLY_CHANGED=$changed ;;
+        plyd) PLYD_CHANGED=$changed ;;
+    esac
     install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
-    ok "installed $BIN_DIR/$b"
+    if hash="$(shasum -a 256 "$SOURCE_DIR/$b" 2>/dev/null | awk '{print $1}')" \
+        && [[ -n "$hash" ]]; then
+        printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
+    else
+        rm -f "$sidecar"
+    fi
+    if [[ "$changed" == "1" ]]; then
+        ok "installed $BIN_DIR/$b"
+    else
+        ok "installed $BIN_DIR/$b (unchanged)"
+    fi
 done
+
+# A plyd that was running when a different plyd was installed keeps
+# running the old code until it restarts, and the *next* install may
+# find plyd unchanged against its record. Remember those daemons by pid
+# (pruning any that have since gone) so a later install still treats
+# the running daemon as old and doesn't relaunch a window onto it.
+STALE_DAEMONS="$BIN_DIR/.plyd.stale-pids"
+note_stale_daemons() {
+    local running pid keep=""
+    running="$(pgrep -x plyd 2>/dev/null || true)"
+    for pid in $running; do
+        if [[ "$PLYD_CHANGED" == "1" ]] || grep -qx "$pid" "$STALE_DAEMONS" 2>/dev/null; then
+            keep+="$pid"$'\n'
+        fi
+    done
+    if [[ -n "$keep" ]]; then
+        printf '%s' "$keep" > "$STALE_DAEMONS" || true
+    else
+        rm -f "$STALE_DAEMONS"
+    fi
+}
+note_stale_daemons
 
 # 2a-pre. macOS-only: code-sign the binaries with a stable self-signed
 # identity so TCC permission grants (Documents/Downloads/Desktop access)
@@ -325,23 +385,52 @@ maybe_install_macapp() {
     fi
 }
 
-# Relaunch a running plyterm on the new binaries. The old client and
-# daemon would otherwise keep running the old code until the user
-# noticed; and a `ply` typed later would meet the old daemon, which
-# exits on the version mismatch and takes every shell with it at a
-# moment nobody chose. Better to do it now, cleanly, and say so.
+# Put a running plyterm on the new build without ending a shell. plyd
+# owns every PTY, so restarting it ends every shell; the window (`ply`)
+# can restart freely, and the new one reattaches to the same daemon.
+#
+#   - Nothing running: nothing to do; the next launch uses the new build.
+#   - plyd unchanged: relaunch only the window. Every shell keeps running.
+#   - plyd changed (now, or at an install whose daemon is still running):
+#     restart nothing. A new window meeting the old daemon over a changed
+#     version or protocol would replace the daemon on the spot, ending
+#     every shell at a moment nobody chose. Say so, and leave the moment
+#     to the user: `restart now` in the palette.
 #
 # This script is usually run *inside* plyterm, so the shell it is
-# running in dies with the old client. Everything after the message
-# therefore happens in a nohup'd helper that outlives this shell:
-# SIGTERM the client, then the daemon (its clean-shutdown save keeps
-# every pane's layout and scrollback), wait for the daemon to go, and
-# `open` the app — via launchd, so the Dock keeps the real icon.
+# running in dies with the old window. The relaunch therefore happens in
+# a nohup'd helper that outlives this shell: SIGTERM the window, wait
+# for it to go, and `open` the app — via launchd, so the Dock keeps the
+# real icon.
 relaunch_running_app() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
     if [[ -n "${PLY_NO_RELAUNCH:-}" ]]; then return; fi
-    if ! pgrep -x ply >/dev/null 2>&1 && ! pgrep -x plyd >/dev/null 2>&1; then
+    local gui=0 daemon=0
+    if pgrep -x ply >/dev/null 2>&1; then gui=1; fi
+    if pgrep -x plyd >/dev/null 2>&1; then daemon=1; fi
+    if [[ "$gui" == "0" && "$daemon" == "0" ]]; then
         return   # nothing running; the next launch picks up the new binaries
+    fi
+    if [[ -s "$STALE_DAEMONS" ]]; then
+        echo
+        bold "The daemon changed; the running one was left alone, and so was every shell."
+        echo "  Shells keep running on the old build until you restart. When you're ready,"
+        echo "  open plyterm's palette (⌘;) and type \`restart now\`: every shell ends,"
+        echo "  and sessions, tabs, layout and scrollback come back."
+        echo "  Quitting plyterm and opening it again replaces the daemon too when its"
+        echo "  version or protocol changed, ending every shell the same way — so quit"
+        echo "  only when you're ready. If the palette doesn't know \`restart\` yet (a window"
+        echo "  from before this build): quit plyterm (⌘q), run \`pkill -TERM -x plyd\` from"
+        echo "  another terminal, then open Plyterm."
+        return
+    fi
+    if [[ "$PLY_CHANGED" != "1" ]]; then
+        echo
+        info "the window and the daemon are unchanged — nothing to relaunch"
+        return
+    fi
+    if [[ "$gui" == "0" ]]; then
+        return   # only the daemon is running; the next window is the new one
     fi
     local app=""
     for cand in "/Applications/Plyterm.app" "$HOME/Applications/Plyterm.app"; do
@@ -349,19 +438,18 @@ relaunch_running_app() {
     done
     if [[ -z "$app" ]]; then
         warn "plyterm is running but Plyterm.app wasn't found — quit and relaunch it by hand"
+        warn "(the daemon is unchanged, so every shell survives that)"
         return
     fi
     echo
-    bold "Relaunching plyterm on the new binaries…"
-    echo "  Sessions, tabs and scrollback come back; the shells themselves restart."
+    bold "Relaunching the window on the new build…"
+    echo "  The daemon is unchanged, so every shell keeps running."
     echo "  (PLY_NO_RELAUNCH=1 skips this.)"
     nohup /bin/sh -c '
         sleep 1
-        pkill -TERM -x ply  2>/dev/null
-        sleep 1
-        pkill -TERM -x plyd 2>/dev/null
+        pkill -TERM -x ply 2>/dev/null
         for _ in $(seq 1 40); do
-            pgrep -x plyd >/dev/null 2>&1 || break
+            pgrep -x ply >/dev/null 2>&1 || break
             sleep 0.25
         done
         exec /usr/bin/open -a "$0"

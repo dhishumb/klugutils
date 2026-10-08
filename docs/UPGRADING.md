@@ -33,26 +33,39 @@ persists everything one last time.
 ## 1. Upgrade
 
 ```sh
-# 1. Quit plyterm (⌘q). The daemon keeps every session running.
 cd ~/source/rust/plyterm            # your checkout
 git pull
 ./scripts/install.sh --upgrade      # builds release binaries, installs, refreshes Plyterm.app
-# 2. Relaunch: Spotlight / Dock "Plyterm", or type `ply` in any terminal.
 ```
+
+Run it from inside plyterm if you like: an install never ends a running
+shell. The installer compares each new binary with the one it installed
+last time and then:
+
+- **daemon unchanged** — relaunches just the window on the new build.
+  Every shell keeps running.
+- **daemon changed** — restarts nothing, and says so. Your shells keep
+  running on the old daemon until you choose: open the palette (`⌘;`)
+  and type `restart now`. The window quits, the daemon saves and stops,
+  and plyterm opens again on the new build. `restart` alone only
+  explains what `restart now` would do.
+- `PLY_NO_RELAUNCH=1` leaves a running plyterm alone either way.
 
 `--upgrade` never touches `~/.ply/config.toml`. `SKIP_BUILD=1` reuses
 an existing `target/release/`; `PLY_SKIP_MACAPP=1` skips the .app
 rebuild (only useful when iterating on the binaries).
 
-### What happens on the first launch after an upgrade
+### What happens when the daemon restarts
 
-- The new `ply` finds the old `plyd` still running and the protocol
-  handshake fails on purpose. `ply` restarts the daemon from the new
-  binary and reattaches. No manual kill needed.
+- After `restart now` the new `ply` starts the new `plyd`. If instead
+  you quit plyterm and open it again, a new `ply` that finds an old
+  `plyd` from a different release or protocol fails the handshake on
+  purpose, restarts the daemon from the new binary and reattaches; a
+  daemon of the same release keeps serving until `restart now`.
 - Sessions, tabs, pane layout, pane names and each pane's directory
   come back from `~/.ply/state.redb`. The **shells inside are fresh**:
   anything running in a pane at that moment is gone. Finish or detach
-  long-running work before upgrading.
+  long-running work before restarting the daemon.
 - The daemon rewrites the shell-integration shim in `~/.ply/shell/`
   on start, so new hooks land in the next pane you open.
 
