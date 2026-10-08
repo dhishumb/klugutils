@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.3.0 — 2026-10-07
+
+- **Control is the leader now, everywhere.** Global: `Ctrl+Shift+v`
+  toggle, `Ctrl+Shift+1`–`9` slots, `Ctrl+Shift+q` quit. In the popup:
+  `⌃p` pin, `⌃e` secret, `⌃l` name, `⌃1`–`⌃9` bind a slot, `⌃⌫` delete,
+  `⌃,` settings. ⌘ is left alone so apps that use ⌘-hold chords as a
+  leader (plyterm) keep theirs. Configs on any former default migrate.
+
 ## v2.2.2 — 2026-10-07
 
 - **Back to `⌘⇧v` / `⌘⇧1`–`9` / `⌘⇧q` by default** (`Ctrl+Shift+…` on

@@ -316,7 +316,7 @@ mod imp {
 
 pub use imp::*;
 
-/// Render an accelerator string for the UI: `CmdOrCtrl+Shift+v` → `⌘⇧v` on
+/// Render an accelerator string for the UI: `Ctrl+Shift+v` → `⌃⇧v` on
 /// macOS, `Ctrl+Shift+v` elsewhere. Key letters are shown lowercase: a
 /// capital reads as "hold Shift", which these chords never need.
 pub fn accel_label(accel: &str) -> String {
@@ -365,5 +365,6 @@ mod tests {
     }
 }
 
-/// The modifier glyph for on-screen hints: ⌘ on macOS, Ctrl elsewhere.
-pub const MOD_LABEL: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+/// The in-popup leader for on-screen hints: Control everywhere (⌃ glyph
+/// on macOS).
+pub const MOD_LABEL: &str = if cfg!(target_os = "macos") { "⌃" } else { "Ctrl+" };

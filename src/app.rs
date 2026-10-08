@@ -86,7 +86,7 @@ pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 const FOCUS_GRACE: Duration = Duration::from_millis(500);
 const ROW_HEIGHT: f32 = 22.0;
 const TABS_WIDTH: f32 = 170.0;
-/// Room reserved at the right of a row for the "⌘⇧N" slot badge.
+/// Room reserved at the right of a row for the "⌃⇧N" slot badge.
 const BADGE_WIDTH: f32 = 34.0;
 
 const DIGIT_KEYS: [(Key, u8); 9] = [
@@ -402,7 +402,9 @@ impl HoarderApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Item]) {
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        let cmd = Modifiers::COMMAND;
+        // Control, not ⌘: plyterm and friends use ⌘-hold chords, and the
+        // popup's keys should never collide with those habits.
+        let cmd = Modifiers::CTRL;
 
         if self.view == View::Settings {
             if consume(Modifiers::NONE, Key::Escape) {
@@ -657,7 +659,7 @@ impl HoarderApp {
     }
 }
 
-/// Slot hotkeys (⌘⇧1–9 by default) paste without the popup: slot 1 is the first
+/// Slot hotkeys (⌃⇧1–9 by default) paste without the popup: slot 1 is the first
 /// pinned item, then recent clips, then secrets. Safe from any thread.
 pub fn paste_slot_direct(slot: usize) {
     let Some(item) = clipboard::snapshot().nth(slot) else {

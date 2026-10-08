@@ -39,23 +39,23 @@ per-install key in `~/.hoarder/.key`.
 
 ## Features
 
-- **Global hotkey popup** — `Cmd+Shift+v` (`Ctrl+Shift+v` on Windows,
+- **Global hotkey popup** — `Ctrl+Shift+v` (same on Windows,
   rebindable) opens a focused search palette at the top-right of the
   screen your cursor is on, on any Space / virtual desktop.
-- **Slot hotkeys** — `Cmd+Shift+1` through `Cmd+Shift+9` paste slot N
+- **Slot hotkeys** — `Ctrl+Shift+1` through `Ctrl+Shift+9` paste slot N
   directly, no UI. Bind any pinned item or secret to a slot with
-  `Cmd+1`–`Cmd+9`; unbound slots follow list order.
-- **Names** — `Cmd+l` gives a pinned clip a short name to search by.
+  `Ctrl+1`–`Ctrl+9`; unbound slots follow list order.
+- **Names** — `Ctrl+l` gives a pinned clip a short name to search by.
 - **Search-as-you-type** filtering with `↑↓` navigation and `Enter` to
   paste.
 - **Three tabs** — `clips` (recent history), `pinned`, `secrets`; `Tab`
   cycles through them.
-- **Pinned clips** — `Cmd+p` to pin/unpin; pinned clips get their own tab
+- **Pinned clips** — `Ctrl+p` to pin/unpin; pinned clips get their own tab
   and survive FIFO eviction and restarts.
-- **Secrets** — `Cmd+e` moves a clip out of history into the OS keychain
+- **Secrets** — `Ctrl+e` moves a clip out of history into the OS keychain
   (macOS Keychain, Windows Credential Manager). Values are fetched on
   demand, never persisted in plaintext.
-- **In-popup Settings** — `Cmd+,` swaps the popup to a settings panel
+- **In-popup Settings** — `Ctrl+,` swaps the popup to a settings panel
   (theme, colors, layout, history size, hotkey, autostart, capture pause,
   password-manager skip).
 - **OS-aware light/dark theme**, or custom colors.
@@ -154,12 +154,12 @@ open -a Hoarder     # or: hoarder &
    → Privacy & Security → Accessibility) — required for the synthesized
    `⌘v` keystroke. Until granted, items go to the clipboard but the
    paste itself won't fire automatically.
-2. Press **`⌘⇧v`** to open the popup.
-3. Copy some text, hit `⌘⇧v` again, arrow-down to it, **`⏎`** to paste.
+2. Press **`⌃⇧v`** to open the popup.
+3. Copy some text, hit `⌃⇧v` again, arrow-down to it, **`⏎`** to paste.
 
 A tray icon appears in the menubar: left-click toggles the popup,
 right-click offers *Quit Hoarder*. Settings lives inside the popup via
-**`⌘,`**.
+**`⌃,`**.
 
 To start automatically on login: open Settings → Startup → "Launch at
 login".

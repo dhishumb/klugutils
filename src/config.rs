@@ -59,9 +59,9 @@ impl Default for Config {
             autostart: false,
             persist_history: true,
             skip_sensitive_clipboard: true,
-            toggle_hotkey: "CmdOrCtrl+Shift+v".into(),
-            slot_modifier: "CmdOrCtrl+Shift".into(),
-            quit_hotkey: "CmdOrCtrl+Shift+q".into(),
+            toggle_hotkey: "Ctrl+Shift+v".into(),
+            slot_modifier: "Ctrl+Shift".into(),
+            quit_hotkey: "Ctrl+Shift+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             autostart_path: String::new(),
         }
@@ -146,21 +146,22 @@ impl Config {
         self.margin_top = self.margin_top.clamp(0, 200);
         self.margin_right = self.margin_right.clamp(0, 200);
         let d = Config::default();
-        // 2.2.0 / 2.2.1 briefly shipped Alt-based defaults; on keyboards
-        // with a remapped Option key those never fire (the chord lands in
-        // the frontmost app as a plain paste). A config still carrying any
-        // former default is moved to the current one; a custom chord the
-        // user typed is kept.
+        // Every former default (1.x ⌘⇧, the brief 2.2.x Alt chords, the
+        // 2.2.2 ⌘⇧ spelling) moves to the current one; a custom chord the
+        // user typed is kept. 2.3.0 switched to Control so Hoarder stops
+        // stealing ⌘-chords from apps like plyterm that use ⌘ as a leader.
         let t = self.toggle_hotkey.trim();
-        if t.is_empty() || ["CmdOrCtrl+Shift+V", "Alt+V", "CmdOrCtrl+Alt+v"].contains(&t) {
+        if t.is_empty()
+            || ["CmdOrCtrl+Shift+V", "CmdOrCtrl+Shift+v", "Alt+V", "CmdOrCtrl+Alt+v"].contains(&t)
+        {
             self.toggle_hotkey = d.toggle_hotkey;
         }
         let m = self.slot_modifier.trim();
-        if m.is_empty() || ["Alt", "CmdOrCtrl+Alt"].contains(&m) {
+        if m.is_empty() || ["Alt", "CmdOrCtrl+Alt", "CmdOrCtrl+Shift"].contains(&m) {
             self.slot_modifier = d.slot_modifier;
         }
         let q = self.quit_hotkey.trim();
-        if q.is_empty() || ["Alt+Q", "CmdOrCtrl+Alt+q"].contains(&q) {
+        if q.is_empty() || ["Alt+Q", "CmdOrCtrl+Alt+q", "CmdOrCtrl+Shift+q"].contains(&q) {
             self.quit_hotkey = d.quit_hotkey;
         }
     }

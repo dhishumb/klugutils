@@ -313,11 +313,11 @@ pasteboard, or the keychain is manual:
 - Capture 3 strings → popup → see all 3 newest-first on Clips
 - Filter, ↓/↑, Enter — pastes the right item into a target app
 - Click a row — same as Enter
-- Pin (`Cmd+p`) — clip moves to the Pinned tab; evict via FIFO — survives
-- Save secret (`Cmd+e` → label → Enter) — moves out of Clips, into
+- Pin (`Ctrl+p`) — clip moves to the Pinned tab; evict via FIFO — survives
+- Save secret (`Ctrl+e` → label → Enter) — moves out of Clips, into
   Secrets; restart app, secret still there
 - Enter on a secret — value pastes (after Accessibility grant)
-- `Cmd+Backspace` on a secret — disappears from both `secrets.json` and
+- `Ctrl+Backspace` on a secret — disappears from both `secrets.json` and
   Keychain Access.app
 - Pause capture toggle — header shows `paused`, new copies don't enter
   the list
