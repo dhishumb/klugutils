@@ -29,48 +29,64 @@ pub fn daemon_socket_path() -> PathBuf {
 }
 
 /// Connect and complete the `Hello` exchange. A daemon from a different
-/// release replies `VersionMismatch` and exits; a daemon too old to know
-/// that variant refuses with `Error`. Either way we replace it with the
-/// `plyd` that ships next to this binary and try once more.
+/// release replies `VersionMismatch` and then either hot-swaps onto the
+/// plyd installed beside this binary (same pid, every shell kept) or, if
+/// nothing new is installed, exits so `ensure_connection` can spawn ours.
+/// Either way the next `Hello` gets through, so keep trying for a while
+/// rather than waiting for the old pid to go — after a swap it never does.
+/// A daemon too old to know `VersionMismatch` refuses with `Error`; that
+/// one is stopped and replaced, once.
 pub async fn connect_and_handshake() -> Result<UnixStream> {
-    for attempt in 0..2 {
-        let stream = ensure_connection().await?;
-        let (mut reader, mut writer) = stream.into_split();
-        write_frame(
-            &mut writer,
-            &ClientMsg::Hello(Hello {
-                version: env!("CARGO_PKG_VERSION").into(),
-                protocol_version: PROTOCOL_VERSION,
-            }),
-        )
-        .await?;
-        let server_hello: ServerMsg = read_frame(&mut reader).await?;
-        match server_hello {
-            ServerMsg::Hello(_) => return Ok(reader.reunite(writer)?),
-            ServerMsg::VersionMismatch { daemon, client } if attempt == 0 => {
-                tracing::info!(%daemon, %client, "restarting plyd to match this build");
-                drop(writer);
-                drop(reader);
-                wait_for_daemon_exit().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut mismatches = 0;
+    let mut replaced_stale = false;
+    let mut last_err = anyhow::anyhow!("could not complete handshake with plyd");
+    loop {
+        match hello(ensure_connection().await?).await {
+            Ok((stream, ServerMsg::Hello(_))) => return Ok(stream),
+            Ok((_, ServerMsg::VersionMismatch { daemon, client })) => {
+                tracing::info!(%daemon, %client, "plyd is a different build; waiting for it to switch");
+                mismatches += 1;
+                last_err = anyhow::anyhow!("plyd {daemon} keeps refusing ply {client}");
+                if mismatches > 3 {
+                    return Err(last_err);
+                }
             }
-            ServerMsg::Error(e) if attempt == 0 => {
+            Ok((_, ServerMsg::Error(e))) if !replaced_stale => {
                 // Pre-1.1 daemons can't say VersionMismatch; they refuse
                 // the newer protocol number instead. They also don't exit
                 // on their own, so ask the OS to stop them.
                 tracing::warn!(%e, "stale plyd refused handshake; replacing it");
-                drop(writer);
-                drop(reader);
+                replaced_stale = true;
                 stop_stale_daemon();
                 wait_for_daemon_exit().await;
+                continue;
             }
-            ServerMsg::VersionMismatch { daemon, client } => {
-                anyhow::bail!("plyd {daemon} keeps refusing ply {client}")
-            }
-            ServerMsg::Error(e) => anyhow::bail!("daemon refused handshake: {e}"),
-            _ => anyhow::bail!("unexpected first frame from daemon"),
+            Ok((_, ServerMsg::Error(e))) => anyhow::bail!("daemon refused handshake: {e}"),
+            Ok(_) => anyhow::bail!("unexpected first frame from daemon"),
+            // The daemon hung up mid-handshake: it is exiting or exec'ing.
+            Err(e) => last_err = e,
         }
+        if tokio::time::Instant::now() > deadline {
+            return Err(last_err);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    anyhow::bail!("could not complete handshake with plyd")
+}
+
+/// Send our `Hello` on `stream` and read the daemon's reply.
+async fn hello(stream: UnixStream) -> Result<(UnixStream, ServerMsg)> {
+    let (mut reader, mut writer) = stream.into_split();
+    write_frame(
+        &mut writer,
+        &ClientMsg::Hello(Hello {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+        }),
+    )
+    .await?;
+    let reply: ServerMsg = read_frame(&mut reader).await?;
+    Ok((reader.reunite(writer)?, reply))
 }
 
 /// Wait (bounded) for the old daemon's socket to stop accepting, so the
@@ -132,6 +148,124 @@ pub async fn ensure_connection() -> Result<UnixStream> {
     anyhow::bail!("daemon did not become reachable at {path:?}")
 }
 
+/// What to re-attach to after the daemon drops us: the session last
+/// attached (or confirmed by the daemon) and the size last sent.
+#[derive(Clone, Debug, Default)]
+struct Reattach {
+    session: Option<String>,
+    cols: u16,
+    rows: u16,
+}
+
+impl Reattach {
+    /// Follow the app's own requests…
+    fn note_sent(&mut self, msg: &ClientMsg) {
+        match msg {
+            ClientMsg::Attach {
+                session,
+                cols,
+                rows,
+            } => {
+                self.session = Some(session.clone());
+                (self.cols, self.rows) = (*cols, *rows);
+            }
+            ClientMsg::ResizeWindow { cols, rows } => (self.cols, self.rows) = (*cols, *rows),
+            _ => {}
+        }
+    }
+
+    /// …and the daemon's word on where we actually are.
+    fn note_received(&mut self, msg: &ServerMsg) {
+        match msg {
+            ServerMsg::Attached { session, .. } => self.session = Some(session.clone()),
+            ServerMsg::SessionsCleared { kept } => self.session = Some(kept.clone()),
+            ServerMsg::SessionRenamed { old, new } if self.session.as_ref() == Some(old) => {
+                self.session = Some(new.clone())
+            }
+            _ => {}
+        }
+    }
+
+    fn first_msg(&self) -> ClientMsg {
+        match &self.session {
+            Some(s) => ClientMsg::Attach {
+                session: s.clone(),
+                cols: self.cols,
+                rows: self.rows,
+            },
+            None => ClientMsg::ListSessions,
+        }
+    }
+}
+
+/// Backoff between reconnect attempts: 100 ms doubling to 1 s, 10 s in
+/// all. A daemon hot-swapping itself is back within a few hundred ms.
+fn reconnect_delays() -> impl Iterator<Item = Duration> {
+    let mut total = Duration::ZERO;
+    std::iter::successors(Some(Duration::from_millis(100)), |d| {
+        Some((*d * 2).min(Duration::from_secs(1)))
+    })
+    .take_while(move |d| {
+        total += *d;
+        total <= Duration::from_secs(10)
+    })
+}
+
+enum Attempt {
+    Attached(UnixStream),
+    /// Not there yet (refused, hung up, slow): try again after a pause.
+    Retry(anyhow::Error),
+    /// The daemon answered and won't have us; it won't change its mind.
+    GiveUp(anyhow::Error),
+}
+
+/// Find the daemon again after it dropped us, and re-attach. Connect
+/// only, never spawn: a daemon mid-swap still owns the socket and its
+/// listening fd, so the connect lands in its backlog and is answered by
+/// the new image — and a second daemon on the same state file is the one
+/// outcome worse than a lost connection.
+async fn reconnect(path: &std::path::Path, target: &Reattach) -> Result<UnixStream> {
+    let mut last = anyhow::anyhow!("no attempt made");
+    for delay in reconnect_delays() {
+        tokio::time::sleep(delay).await;
+        let attempt =
+            match tokio::time::timeout(Duration::from_secs(5), try_reattach(path, target)).await {
+                Ok(a) => a,
+                Err(_) => Attempt::Retry(anyhow::anyhow!("plyd did not answer")),
+            };
+        match attempt {
+            Attempt::Attached(stream) => return Ok(stream),
+            Attempt::GiveUp(e) => return Err(e),
+            Attempt::Retry(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn try_reattach(path: &std::path::Path, target: &Reattach) -> Attempt {
+    let stream = match UnixStream::connect(path).await {
+        Ok(s) => s,
+        Err(e) => return Attempt::Retry(e.into()),
+    };
+    match hello(stream).await {
+        Ok((mut stream, ServerMsg::Hello(_))) => {
+            match write_frame(&mut stream, &target.first_msg()).await {
+                Ok(()) => Attempt::Attached(stream),
+                Err(e) => Attempt::Retry(e.into()),
+            }
+        }
+        // Don't knock again: a daemon that says this is already stepping
+        // aside, and asking twice changes nothing. The window gets
+        // relaunched on a matching build (the installer does it).
+        Ok((_, ServerMsg::VersionMismatch { daemon, .. })) => {
+            Attempt::GiveUp(anyhow::anyhow!("plyd is now {daemon}"))
+        }
+        Ok((_, ServerMsg::Error(e))) => Attempt::GiveUp(anyhow::anyhow!("plyd refused: {e}")),
+        Ok(_) => Attempt::GiveUp(anyhow::anyhow!("unexpected first frame from plyd")),
+        Err(e) => Attempt::Retry(e),
+    }
+}
+
 pub async fn run(
     proxy: EventLoopProxy<UserEvent>,
     mut commands: UnboundedReceiver<ClientMsg>,
@@ -140,56 +274,246 @@ pub async fn run(
     session: String,
     auto_attach: bool,
 ) -> Result<()> {
-    let stream = connect_and_handshake().await?;
-    let (mut reader, mut writer) = stream.into_split();
+    let mut stream = connect_and_handshake().await?;
+    // Attach (or create) the named session immediately — or, without
+    // auto-attach, ask for the session list so the picker can populate;
+    // the app sends `ClientMsg::Attach` itself once the user confirms.
+    let mut target = Reattach {
+        session: auto_attach.then_some(session),
+        cols: initial_cols,
+        rows: initial_rows,
+    };
+    write_frame(&mut stream, &target.first_msg()).await?;
+    let target = std::sync::Arc::new(std::sync::Mutex::new(std::mem::take(&mut target)));
 
-    if auto_attach {
-        // Attach (or create) the named session immediately.
-        write_frame(
-            &mut writer,
-            &ClientMsg::Attach {
-                session,
-                cols: initial_cols,
-                rows: initial_rows,
-            },
-        )
-        .await?;
-    } else {
-        // Defer attach to the user's pick. Send ListSessions so the app's
-        // picker overlay can populate the moment it's shown. The app
-        // sends `ClientMsg::Attach` itself once the user confirms.
-        let _ = session;
-        let _ = initial_cols;
-        let _ = initial_rows;
-        write_frame(&mut writer, &ClientMsg::ListSessions).await?;
-    }
+    loop {
+        let (mut reader, mut writer) = stream.into_split();
+        // Reader task: server -> proxy. Ends by reporting why.
+        let (lost_tx, mut lost_rx) = tokio::sync::oneshot::channel::<String>();
+        let proxy_for_reader = proxy.clone();
+        let target_r = target.clone();
+        let read_task = tokio::spawn(async move {
+            let why = loop {
+                match read_frame::<_, ServerMsg>(&mut reader).await {
+                    Ok(msg) => {
+                        if let Ok(mut t) = target_r.lock() {
+                            t.note_received(&msg);
+                        }
+                        if proxy_for_reader.send_event(UserEvent::Server(msg)).is_err() {
+                            break "window closed".to_string();
+                        }
+                    }
+                    Err(e) => break e.to_string(),
+                }
+            };
+            let _ = lost_tx.send(why);
+        });
 
-    // Reader task: server -> proxy.
-    let proxy_for_reader = proxy.clone();
-    let read_task = tokio::spawn(async move {
-        loop {
-            match read_frame::<_, ServerMsg>(&mut reader).await {
-                Ok(msg) => {
-                    if proxy_for_reader.send_event(UserEvent::Server(msg)).is_err() {
-                        break;
+        // Writer loop: commands -> server, until the app is done or the
+        // daemon goes away.
+        let lost = loop {
+            tokio::select! {
+                msg = commands.recv() => {
+                    let Some(msg) = msg else {
+                        let _ = writer.shutdown().await;
+                        read_task.abort();
+                        return Ok(());
+                    };
+                    if let Ok(mut t) = target.lock() {
+                        t.note_sent(&msg);
+                    }
+                    if let Err(e) = write_frame(&mut writer, &msg).await {
+                        break e.to_string();
                     }
                 }
-                Err(e) => {
-                    let _ = proxy_for_reader.send_event(UserEvent::Disconnected(e.to_string()));
-                    break;
-                }
+                why = &mut lost_rx => break why.unwrap_or_else(|_| "reader stopped".into()),
+            }
+        };
+        read_task.abort();
+        if proxy.send_event(UserEvent::Reconnecting).is_err() {
+            return Ok(());
+        }
+        // The daemon hung up: after a hot-swap that is the old image
+        // going, and the same pid is about to answer from the new one.
+        // Keystrokes typed meanwhile wait in `commands` and go out after
+        // the re-attach, to the same pane ids.
+        tracing::info!(%lost, "lost plyd; reconnecting");
+        let snapshot = target.lock().map(|t| t.clone()).unwrap_or_default();
+        match reconnect(&daemon_socket_path(), &snapshot).await {
+            Ok(s) => {
+                tracing::info!(session = ?snapshot.session, "reconnected to plyd");
+                stream = s;
+            }
+            Err(e) => {
+                let _ = proxy.send_event(UserEvent::Disconnected(format!("{lost}; {e}")));
+                return Ok(());
             }
         }
-    });
-
-    // Writer loop: commands -> server.
-    while let Some(msg) = commands.recv().await {
-        if let Err(e) = write_frame(&mut writer, &msg).await {
-            tracing::warn!(error = ?e, "client write failed");
-            break;
-        }
     }
-    let _ = writer.shutdown().await;
-    read_task.abort();
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The GUI's own reconnect, against a real plyd hot-swapping itself:
+    /// it re-attaches to the same session and pane, and the shell on the
+    /// other end is the one that was there before. Needs `plyd` built
+    /// beside the test binary, as `cargo test --workspace` does.
+    #[tokio::test]
+    async fn reconnects_across_a_daemon_hot_swap() {
+        let mut plyd = std::env::current_exe().unwrap();
+        plyd.pop();
+        plyd.pop();
+        plyd.push("plyd");
+        assert!(plyd.exists(), "build plyd first: cargo build -p ply-daemon");
+        let dir = PathBuf::from(format!("/tmp/p{:x}hgu", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Guard(std::process::Child, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let child = std::process::Command::new(&plyd)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("PLY_STATE_DIR", &dir)
+            .env("PLY_NO_RC", "1")
+            .env("SHELL", "/bin/sh")
+            .env_remove("HOME")
+            .env_remove("PLYD_EXEC_PATH")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = Guard(child, dir.clone());
+        let sock = dir.join("ply/sock");
+
+        let run = async {
+            let target = Reattach {
+                session: Some("gui".into()),
+                cols: 80,
+                rows: 24,
+            };
+            // First contact goes through the same path.
+            let stream = reconnect(&sock, &target).await.unwrap();
+            let (mut r, mut w) = stream.into_split();
+            let mut out: Vec<u8> = Vec::new();
+            let pane = loop {
+                if let ServerMsg::Attached { layout, .. } = read_frame(&mut r).await.unwrap() {
+                    break layout.focused;
+                }
+            };
+            let pid_of = |out: &[u8]| {
+                let s = String::from_utf8_lossy(out);
+                let i = s.rfind("PLYPID")?;
+                s[i + 6..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<i32>()
+                    .ok()
+            };
+            let ask = ClientMsg::SendInput {
+                pane,
+                bytes: b"printf 'PLYPID%s\n' $$\n".to_vec(),
+            };
+            write_frame(&mut w, &ask).await.unwrap();
+            let shell = loop {
+                if let ServerMsg::PaneOutput { bytes, .. } = read_frame(&mut r).await.unwrap() {
+                    out.extend_from_slice(&bytes);
+                    if let Some(p) = pid_of(&out) {
+                        break p;
+                    }
+                }
+            };
+
+            // Exactly this daemon, by pid.
+            let sent = std::process::Command::new("/bin/kill")
+                .args(["-USR1", &guard.0.id().to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+            while read_frame::<_, ServerMsg>(&mut r).await.is_ok() {}
+
+            let stream = reconnect(&sock, &target).await.expect("reconnects");
+            let (mut r, mut w) = stream.into_split();
+            let again = loop {
+                if let ServerMsg::Attached { layout, .. } = read_frame(&mut r).await.unwrap() {
+                    break layout.focused;
+                }
+            };
+            assert_eq!(again, pane, "same pane after the swap");
+            write_frame(&mut w, &ask).await.unwrap();
+            let mut out = Vec::new();
+            let after = loop {
+                if let ServerMsg::PaneOutput { bytes, .. } = read_frame(&mut r).await.unwrap() {
+                    out.extend_from_slice(&bytes);
+                    if let Some(p) = pid_of(&out) {
+                        break p;
+                    }
+                }
+            };
+            assert_eq!(after, shell, "same shell after the swap");
+        };
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("timed out");
+        drop(guard);
+    }
+
+    #[test]
+    fn reconnect_backs_off_to_a_second_within_ten() {
+        let d: Vec<u64> = reconnect_delays().map(|d| d.as_millis() as u64).collect();
+        assert_eq!(&d[..5], &[100, 200, 400, 800, 1000]);
+        assert!(d.iter().all(|&ms| ms <= 1000));
+        assert!(d.iter().sum::<u64>() <= 10_000);
+        assert!(d.iter().sum::<u64>() > 9_000, "gives up too early: {d:?}");
+    }
+
+    /// After a hot-swap the window re-attaches to where it was: the
+    /// session it last attached (or was renamed / moved to) at the size it
+    /// last sent — not the session it was launched with.
+    #[test]
+    fn reattach_follows_the_session_and_size() {
+        let mut t = Reattach {
+            session: None,
+            cols: 80,
+            rows: 24,
+        };
+        assert!(matches!(t.first_msg(), ClientMsg::ListSessions));
+        t.note_sent(&ClientMsg::Attach {
+            session: "work".into(),
+            cols: 100,
+            rows: 30,
+        });
+        t.note_sent(&ClientMsg::ResizeWindow {
+            cols: 120,
+            rows: 40,
+        });
+        t.note_received(&ServerMsg::SessionRenamed {
+            old: "work".into(),
+            new: "job".into(),
+        });
+        t.note_received(&ServerMsg::SessionRenamed {
+            old: "other".into(),
+            new: "nope".into(),
+        });
+        match t.first_msg() {
+            ClientMsg::Attach {
+                session,
+                cols,
+                rows,
+            } => assert_eq!((session.as_str(), cols, rows), ("job", 120, 40)),
+            other => panic!("expected Attach, got {other:?}"),
+        }
+        t.note_received(&ServerMsg::SessionsCleared {
+            kept: "fresh".into(),
+        });
+        assert!(matches!(t.first_msg(), ClientMsg::Attach { session, .. } if session == "fresh"));
+    }
 }

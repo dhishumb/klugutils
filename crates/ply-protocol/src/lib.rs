@@ -13,8 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
 /// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes; 9 = SplitPaneIn;
-/// 10 = per-tab pane lists in SessionInfo; 11 = MovePaneTo.
-pub const PROTOCOL_VERSION: u32 = 12;
+/// 10 = per-tab pane lists in SessionInfo; 11 = MovePaneTo; 12 = sized and
+/// sequenced pane output (PaneResized before every replay); 13 = UpgradeDaemon.
+pub const PROTOCOL_VERSION: u32 = 13;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -379,6 +380,12 @@ pub enum ClientMsg {
         session: String,
         window: usize,
     },
+    /// Replace the daemon's code in place with the `plyd` on disk, keeping
+    /// every shell running (same pid, same PTYs). The daemon replies
+    /// `Error` when the file on disk is the one it is already running, or
+    /// when the swap fails before the exec; otherwise `Ack`, and then this
+    /// connection ends as the old image goes — reconnect and re-attach.
+    UpgradeDaemon,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

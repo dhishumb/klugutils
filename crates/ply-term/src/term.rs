@@ -3148,6 +3148,52 @@ mod tests {
         assert!(b.cell(0, 1).unwrap().bold());
     }
 
+    /// A daemon hot-swap rebuilds each pane's terminal from one
+    /// `dump_state` and nothing else, while the program inside keeps
+    /// running and assumes its terminal never changed. So the rebuilt
+    /// terminal must be indistinguishable from the original — the same
+    /// dump, byte for byte — including scrollback, the alt screen, a
+    /// scroll region, the cursor and the SGR state of the next character.
+    #[test]
+    fn dump_state_is_a_fixed_point_across_a_rebuild() {
+        let mut a = Term::new(6, 20);
+        for i in 0..12 {
+            a.feed(format!("history {i}\r\n").as_bytes());
+        }
+        a.feed(b"\x1b[33mprompt$\x1b[0m ls");
+        // A full-screen program: alt screen, a scroll region, a status
+        // line, mouse + paste modes, the cursor parked mid-screen with
+        // bold-on-blue pending.
+        a.feed(b"\x1b[?1049h\x1b[2;5r\x1b[6;1H\x1b[7mstatus\x1b[0m");
+        a.feed(b"\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1h");
+        a.feed(b"\x1b[3;4H\x1b[1;44mX\x1b[1;38;2;1;2;3m");
+        let first = a.dump_state();
+        let mut b = Term::new(6, 20);
+        b.feed(&first);
+        assert_eq!(
+            String::from_utf8_lossy(&b.dump_state()),
+            String::from_utf8_lossy(&first),
+            "the rebuilt terminal must dump identically"
+        );
+        assert!(b.state.mode.contains(TermMode::ALT_SCREEN));
+        assert_eq!(b.scrollback_len(), a.scrollback_len());
+        // Byte-identical dumps can't catch state the dump leaves out on
+        // both sides, so check behaviour too: what the program does next
+        // lands in the same cells with the same attributes, scrolls only
+        // inside its region (the status line stays put), and the primary
+        // screen comes back on exit.
+        for bytes in [
+            &b"Y"[..],
+            b"\x1b[5;1Hbottom\r\n\r\nZ",
+            b"\x1b[?1049l",
+            b"\x1b[Mafter",
+        ] {
+            a.feed(bytes);
+            b.feed(bytes);
+            same_visible(&a, &b);
+        }
+    }
+
     #[test]
     fn dump_trims_trailing_blanks_but_keeps_colored_ones() {
         let mut t = Term::new(1, 10);

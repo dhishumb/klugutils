@@ -9,6 +9,8 @@ use ply_protocol::{LayoutSnapshot, PaneId, SplitDir};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Mutex, broadcast};
 
+use crate::handoff::{Framed, HandoffPane, HandoffSession, Manifest};
+use crate::pty_adopt::{AdoptedChild, AdoptedMaster};
 use crate::storage::{ReplaySnapshot, Storage};
 
 const SESSION_EVENT_CAPACITY: usize = 1024;
@@ -22,6 +24,9 @@ const REPLAY_MAX_HISTORY_ROWS: usize = 1000;
 /// this is retried with far less history rather than written as-is.
 const REPLAY_MAX_BYTES: usize = 256 * 1024;
 const REPLAY_TRIM_HISTORY_ROWS: usize = 200;
+
+/// Set while `hot_swap` gathers the manifest (see `Pane::spawn_with`).
+static SWAPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -84,11 +89,96 @@ fn send_event(events: &Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>, e
     }
 }
 
+type ChildSlot = Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>;
+
+/// The PTY reader: a blocking thread (portable-pty is sync) that feeds the
+/// daemon-side terminal and publishes `Output`. When the PTY closes it
+/// reaps the child and publishes `PaneExit` — unless the slot is already
+/// empty, which means the exit was announced already (an adopted pane
+/// whose process died during a hot-swap).
+fn start_reader(
+    id: PaneId,
+    mut reader: Box<dyn std::io::Read + Send>,
+    term: Arc<std::sync::Mutex<ply_term::Term>>,
+    seq: Arc<AtomicU64>,
+    events: Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>,
+    child_slot: ChildSlot,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name(format!("plyd-pty-reader-{}", id.0))
+        .spawn(move || {
+            // 32 KiB reads; when a read comes back full there is
+            // almost certainly more queued (a `cat`, a build log), so
+            // keep reading up to the coalesce cap before publishing —
+            // one frame on the socket instead of dozens. A short read
+            // (an echoed keystroke, a prompt) publishes immediately,
+            // so interactive latency is untouched.
+            const READ_BUF: usize = 32 * 1024;
+            const COALESCE_CAP: usize = 256 * 1024;
+            let mut buf = vec![0u8; READ_BUF];
+            loop {
+                match std::io::Read::read(&mut reader, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut chunk = buf[..n].to_vec();
+                        let mut last = n;
+                        while last == READ_BUF && chunk.len() < COALESCE_CAP {
+                            match std::io::Read::read(&mut reader, &mut buf) {
+                                Ok(0) => break,
+                                Ok(m) => {
+                                    chunk.extend_from_slice(&buf[..m]);
+                                    last = m;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        // Feed and publish under one lock: a dump
+                        // taken between the two would include the
+                        // chunk yet precede its event, and a client
+                        // resyncing from that dump would apply the
+                        // chunk twice (see `Pane::seq`).
+                        let mut t = match term.lock() {
+                            Ok(t) => t,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        t.feed(&chunk);
+                        // The client's parser answers queries
+                        // and renders images; ours just keeps
+                        // state, so drop those side channels.
+                        let _ = t.take_responses();
+                        let _ = t.drain_kitty_images();
+                        let seq = seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        send_event(
+                            &events,
+                            SessionEvent::Output {
+                                pane: id,
+                                seq,
+                                bytes: chunk,
+                            },
+                        );
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Reader closed — reap the child and announce.
+            let taken = match child_slot.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => None,
+            };
+            if let Some(mut c) = taken {
+                let status = c.wait().ok().map(|s| s.exit_code() as i32);
+                send_event(&events, SessionEvent::PaneExit(id, status));
+            }
+        })
+        .context("spawn pty reader thread")?;
+    Ok(())
+}
+
 pub struct Pane {
     pub id: PaneId,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    child: Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
+    child: ChildSlot,
     /// The daemon's own view of the pane's screen, fed from the PTY
     /// reader. On attach (or when a client falls behind) we send
     /// `term.dump_state()` — a clean re-render — instead of raw output
@@ -184,6 +274,13 @@ impl Pane {
             cwd,
             replay,
         } = opts;
+        // A pane spawned while a hot-swap is gathering its manifest would
+        // miss it and lose its shell at the exec. Refuse it instead; the
+        // swap takes milliseconds, and a refused split leaves nothing
+        // behind.
+        if SWAPPING.load(Ordering::Acquire) {
+            anyhow::bail!("plyd is switching to a new build; try again in a moment");
+        }
         // `[shell]` from ~/.ply/config.toml. Re-read per spawn so a config
         // edit applies to the next pane without bouncing the daemon.
         let cfg = ply_config::load(&ply_config::default_path());
@@ -345,7 +442,7 @@ impl Pane {
         drop(pair.slave);
 
         let writer = pair.master.take_writer().context("take writer")?;
-        let mut reader = pair.master.try_clone_reader().context("clone reader")?;
+        let reader = pair.master.try_clone_reader().context("clone reader")?;
 
         let term = Arc::new(std::sync::Mutex::new(ply_term::Term::new(rows, cols)));
         // Paint the restored screen in before the reader thread is spawned,
@@ -359,87 +456,17 @@ impl Pane {
             let _ = t.take_responses();
             let _ = t.drain_kitty_images();
         }
-        let child_slot = Arc::new(std::sync::Mutex::new(Some(child)));
-
-        // PTY reader: blocking thread (portable-pty is sync). Feeds the
-        // daemon-side terminal and publishes Output. When the reader EOFs,
-        // it waits on the child and publishes PaneExit.
+        let child_slot: ChildSlot = Arc::new(std::sync::Mutex::new(Some(child)));
         let events = Arc::new(std::sync::Mutex::new(events_tx));
         let seq = Arc::new(AtomicU64::new(0));
-        {
-            let events = events.clone();
-            let term = term.clone();
-            let seq = seq.clone();
-            let child_slot = child_slot.clone();
-            std::thread::Builder::new()
-                .name(format!("plyd-pty-reader-{}", id.0))
-                .spawn(move || {
-                    // 32 KiB reads; when a read comes back full there is
-                    // almost certainly more queued (a `cat`, a build log), so
-                    // keep reading up to the coalesce cap before publishing —
-                    // one frame on the socket instead of dozens. A short read
-                    // (an echoed keystroke, a prompt) publishes immediately,
-                    // so interactive latency is untouched.
-                    const READ_BUF: usize = 32 * 1024;
-                    const COALESCE_CAP: usize = 256 * 1024;
-                    let mut buf = vec![0u8; READ_BUF];
-                    loop {
-                        match std::io::Read::read(&mut reader, &mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                let mut chunk = buf[..n].to_vec();
-                                let mut last = n;
-                                while last == READ_BUF && chunk.len() < COALESCE_CAP {
-                                    match std::io::Read::read(&mut reader, &mut buf) {
-                                        Ok(0) => break,
-                                        Ok(m) => {
-                                            chunk.extend_from_slice(&buf[..m]);
-                                            last = m;
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                // Feed and publish under one lock: a dump
-                                // taken between the two would include the
-                                // chunk yet precede its event, and a client
-                                // resyncing from that dump would apply the
-                                // chunk twice (see `Pane::seq`).
-                                let mut t = match term.lock() {
-                                    Ok(t) => t,
-                                    Err(poisoned) => poisoned.into_inner(),
-                                };
-                                t.feed(&chunk);
-                                // The client's parser answers queries
-                                // and renders images; ours just keeps
-                                // state, so drop those side channels.
-                                let _ = t.take_responses();
-                                let _ = t.drain_kitty_images();
-                                let seq = seq.fetch_add(1, Ordering::AcqRel) + 1;
-                                send_event(
-                                    &events,
-                                    SessionEvent::Output {
-                                        pane: id,
-                                        seq,
-                                        bytes: chunk,
-                                    },
-                                );
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    // Reader closed — reap the child and announce.
-                    let mut taken = None;
-                    if let Ok(mut guard) = child_slot.lock() {
-                        taken = guard.take();
-                    }
-                    let status = match taken {
-                        Some(mut c) => c.wait().ok().map(|s| s.exit_code() as i32),
-                        None => None,
-                    };
-                    send_event(&events, SessionEvent::PaneExit(id, status));
-                })
-                .context("spawn pty reader thread")?;
-        }
+        start_reader(
+            id,
+            reader,
+            term.clone(),
+            seq.clone(),
+            events.clone(),
+            child_slot.clone(),
+        )?;
 
         Ok(Self {
             id,
@@ -450,6 +477,85 @@ impl Pane {
             events,
             seq,
         })
+    }
+
+    /// Rebuild a pane from a hot-swap manifest entry: the PTY master and
+    /// the process are the ones the previous image had (inherited across
+    /// `execv`), the screen is its `dump_state`. Nothing is spawned.
+    ///
+    /// A process that already exited — reaped by the old image (pid 0),
+    /// or dead by the time we look — is announced with `PaneExit` here,
+    /// on `events_tx`, so the caller must already be listening on it.
+    pub fn adopt(
+        id: PaneId,
+        events_tx: broadcast::Sender<SessionEvent>,
+        entry: &HandoffPane,
+    ) -> Result<Self> {
+        // SAFETY: the manifest names fds this image inherited and nothing
+        // else in it has opened; each is adopted once (the caller dedups).
+        let master = unsafe { AdoptedMaster::from_raw_fd(entry.master_fd) }
+            .with_context(|| format!("pane {id}: master fd {}", entry.master_fd))?;
+        let writer = master.take_writer().context("take writer")?;
+        let reader = master.try_clone_reader().context("clone reader")?;
+
+        let mut term = ply_term::Term::new(entry.rows.max(1), entry.cols.max(1));
+        term.feed(&entry.screen);
+        let _ = term.take_responses();
+        let _ = term.drain_kitty_images();
+        let term = Arc::new(std::sync::Mutex::new(term));
+
+        let events = Arc::new(std::sync::Mutex::new(events_tx));
+        let mut child: Option<Box<dyn portable_pty::Child + Send + Sync>> = None;
+        let mut exited = None;
+        if entry.child_pid > 0 {
+            let mut c = AdoptedChild::new(entry.child_pid)?;
+            match portable_pty::Child::try_wait(&mut c) {
+                Ok(None) => child = Some(Box::new(c)),
+                Ok(Some(s)) => exited = Some(Some(s.exit_code() as i32)),
+                // Not our child (ECHILD): someone reaped it; never signal
+                // a pid we can't vouch for.
+                Err(_) => exited = Some(None),
+            }
+        } else {
+            exited = Some(None);
+        }
+        if let Some(status) = exited {
+            tracing::info!(pane = %id, ?status, "adopted pane's process is gone");
+            send_event(&events, SessionEvent::PaneExit(id, status));
+        }
+        let child_slot: ChildSlot = Arc::new(std::sync::Mutex::new(child));
+        let seq = Arc::new(AtomicU64::new(entry.seq));
+        start_reader(
+            id,
+            reader,
+            term.clone(),
+            seq.clone(),
+            events.clone(),
+            child_slot.clone(),
+        )?;
+        Ok(Self {
+            id,
+            writer: Arc::new(Mutex::new(writer)),
+            master: Arc::new(Mutex::new(Box::new(master))),
+            child: child_slot,
+            term,
+            events,
+            seq,
+        })
+    }
+
+    /// The fd and pid a hot-swap hands to the next image. The pid is 0
+    /// once the reader has reaped the child.
+    async fn handoff_handles(&self) -> Option<(i32, i32)> {
+        let fd = self.master.lock().await.as_raw_fd()?;
+        let pid = self
+            .child
+            .lock()
+            .ok()?
+            .as_ref()
+            .and_then(|c| c.process_id())
+            .map_or(0, |p| p as i32);
+        Some((fd, pid))
     }
 
     /// A clean re-render of the screen, with the size it was rendered for
@@ -1066,15 +1172,78 @@ pub struct Mux {
     sessions: HashMap<String, Arc<Mutex<Session>>>,
     next_pane: AtomicU64,
     storage: Arc<Storage>,
+    image: SelfImage,
+}
+
+/// The binary this daemon is running and the socket it listens on: what
+/// a hot-swap needs to know about itself.
+#[derive(Clone, Debug)]
+pub struct SelfImage {
+    /// The only file plyd ever execs. `current_exe()` at startup (on macOS
+    /// the launch path, so it names the new file once an install replaces
+    /// the old one); `PLYD_EXEC_PATH` overrides it, for tests.
+    pub path: std::path::PathBuf,
+    /// sha256 of `path` at startup. "An upgrade is available" means the
+    /// file's hash is now something else.
+    pub hash: Option<[u8; 32]>,
+    pub listen_fd: Option<std::os::fd::RawFd>,
+    /// The release this image took its panes over from, after a
+    /// hot-swap. Windows of that release were attached a moment ago and
+    /// reconnect on their own; see `connection::hello_verdict`.
+    pub adopted_from: Option<String>,
+}
+
+impl SelfImage {
+    pub fn capture(listen_fd: Option<std::os::fd::RawFd>) -> Self {
+        let path = std::env::var_os("PLYD_EXEC_PATH")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("plyd"));
+        let hash = file_sha256(&path);
+        if hash.is_none() {
+            tracing::warn!(
+                ?path,
+                "can't hash own binary; upgrades will be offered on every check"
+            );
+        }
+        Self {
+            path,
+            hash,
+            listen_fd,
+            adopted_from: None,
+        }
+    }
+
+    /// The path to swap to, if the file there is no longer the one this
+    /// image started from. Reads the whole binary, so call it off the
+    /// mux lock and only when asked (an `UpgradeDaemon`, a mismatched
+    /// `Hello`).
+    pub fn upgrade_available(&self) -> Option<std::path::PathBuf> {
+        let now = file_sha256(&self.path)?;
+        (Some(now) != self.hash).then(|| self.path.clone())
+    }
+}
+
+fn file_sha256(path: &std::path::Path) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = sha2::Sha256::new();
+    std::io::copy(&mut f, &mut h).ok()?;
+    Some(h.finalize().into())
 }
 
 impl Mux {
-    pub fn new(storage: Arc<Storage>) -> Self {
+    pub fn new(storage: Arc<Storage>, image: SelfImage) -> Self {
         Self {
             sessions: HashMap::new(),
             next_pane: AtomicU64::new(0),
             storage,
+            image,
         }
+    }
+
+    pub fn image(&self) -> SelfImage {
+        self.image.clone()
     }
 
     pub fn alloc_pane_id(&self) -> PaneId {
@@ -1095,7 +1264,9 @@ impl Mux {
             return Ok(s.clone());
         }
 
-        let (events_tx, _) = broadcast::channel::<SessionEvent>(SESSION_EVENT_CAPACITY);
+        // The supervisor's receiver exists before any pane does, so a pane
+        // that dies while the session is still being built is not missed.
+        let (events_tx, sup_rx) = broadcast::channel::<SessionEvent>(SESSION_EVENT_CAPACITY);
         let saved = self.storage.load_layout(name).ok().flatten();
 
         let session = if let Some(saved) = saved {
@@ -1103,17 +1274,27 @@ impl Mux {
         } else {
             self.create_fresh(name, rows, cols, events_tx.clone())?
         };
+        Ok(self.install_session(session, sup_rx))
+    }
 
+    /// Persist a newly built session, register it, and start its
+    /// supervisor and periodic flush.
+    fn install_session(
+        &mut self,
+        session: Session,
+        sup_rx: broadcast::Receiver<SessionEvent>,
+    ) -> Arc<Mutex<Session>> {
         // Persist the initial layout so a daemon restart can find this session.
         persist(&self.storage, &session);
 
+        let name = session.name.clone();
         let arc = Arc::new(Mutex::new(session));
-        self.sessions.insert(name.to_string(), arc.clone());
+        self.sessions.insert(name, arc.clone());
 
         // Supervisor: listens for PaneExit and closes the pane in the tree.
         let supervisor_arc = arc.clone();
         let storage = self.storage.clone();
-        tokio::spawn(supervisor(supervisor_arc, storage));
+        tokio::spawn(supervisor(supervisor_arc, storage, sup_rx));
 
         // Periodic scrollback flush so reattach after a daemon crash sees recent
         // output, not just state from the last layout mutation.
@@ -1121,7 +1302,7 @@ impl Mux {
         let flush_storage = self.storage.clone();
         tokio::spawn(periodic_flush(flush_arc, flush_storage));
 
-        Ok(arc)
+        arc
     }
 
     fn create_fresh(
@@ -1189,12 +1370,47 @@ impl Mux {
             let pane = Pane::spawn_restored(new_id, rows, cols, events_tx.clone(), cwd, replay)?;
             panes.insert(new_id, Arc::new(pane));
         }
-        let mut windows: Vec<Window> = saved
+        let mut windows = Self::rebuild_windows(saved, &saved_trees, &mapping);
+        if windows.is_empty() {
+            let pane_id = self.alloc_pane_id();
+            let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
+            panes.insert(pane_id, Arc::new(pane));
+            windows.push(Window::new("1".into(), pane_id));
+        }
+        let active = saved.active.min(windows.len() - 1);
+        let pane_names = saved
+            .pane_names
+            .iter()
+            .filter_map(|(old, name)| mapping.get(old).map(|new| (*new, name.clone())))
+            .collect();
+        Ok(Session {
+            name: name.to_string(),
+            windows,
+            active,
+            panes,
+            cols,
+            rows,
+            events_tx,
+            pane_names,
+            deleted: false,
+            client_sizes: HashMap::new(),
+            client_focus: HashMap::new(),
+        })
+    }
+
+    /// A saved layout's windows, with every pane id passed through
+    /// `mapping`: fresh ids for a restore, the identity for a hot-swap.
+    fn rebuild_windows(
+        saved: &LayoutSnapshot,
+        saved_trees: &[PaneTree],
+        mapping: &HashMap<PaneId, PaneId>,
+    ) -> Vec<Window> {
+        saved
             .windows
             .iter()
             .zip(saved_trees.iter())
             .map(|(w, tree)| {
-                let new_tree = remap_tree(tree, &mapping);
+                let new_tree = remap_tree(tree, mapping);
                 let ls = leaves(&new_tree);
                 let focused = mapping
                     .get(&w.focused)
@@ -1228,32 +1444,166 @@ impl Mux {
                     preset: None,
                 }
             })
-            .collect();
-        if windows.is_empty() {
-            let pane_id = self.alloc_pane_id();
-            let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
-            panes.insert(pane_id, Arc::new(pane));
-            windows.push(Window::new("1".into(), pane_id));
+            .collect()
+    }
+
+    /// The startup half of a hot-swap: rebuild every session the previous
+    /// image had live, from its layout in redb and the panes in the
+    /// manifest. Pane ids are kept, so a client that reconnects finds the
+    /// same panes it had replicas of. Returns (panes adopted, sessions).
+    ///
+    /// Panes are matched to layouts through one pool for the whole
+    /// manifest, not per session: redb is the source of truth for where a
+    /// pane lives, and a pane moved between sessions while the manifest
+    /// was being gathered is wherever the last save put it. A pane in a
+    /// layout but not in the manifest gets a fresh shell, as a restore
+    /// would; a pane in the manifest but in no layout (a save that failed)
+    /// gets a tab of its own rather than being dropped with its process.
+    pub fn adopt_from_manifest(&mut self, m: Manifest) -> (usize, usize) {
+        self.image.adopted_from = Some(m.version.clone());
+        let mut pool: HashMap<PaneId, (String, HandoffPane)> = HashMap::new();
+        let mut fds = std::collections::HashSet::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut max_id = m.next_pane_id;
+        for Framed(sess) in m.sessions {
+            if !names.contains(&sess.name) {
+                names.push(sess.name.clone());
+            }
+            for Framed(p) in sess.panes {
+                // One fd must never back two panes: both would close it.
+                if !fds.insert(p.master_fd) || pool.contains_key(&PaneId(p.id)) {
+                    tracing::warn!(pane = p.id, fd = p.master_fd, "duplicate pane in manifest");
+                    continue;
+                }
+                max_id = max_id.max(p.id + 1);
+                pool.insert(PaneId(p.id), (sess.name.clone(), p));
+            }
         }
-        let active = saved.active.min(windows.len() - 1);
-        let pane_names = saved
-            .pane_names
-            .iter()
-            .filter_map(|(old, name)| mapping.get(old).map(|new| (*new, name.clone())))
+        let layouts: Vec<(String, Option<LayoutSnapshot>)> = names
+            .into_iter()
+            .map(|n| {
+                let l = self.storage.load_layout(&n).ok().flatten();
+                (n, l)
+            })
             .collect();
-        Ok(Session {
-            name: name.to_string(),
-            windows,
-            active,
-            panes,
-            cols,
-            rows,
-            events_tx,
-            pane_names,
-            deleted: false,
-            client_sizes: HashMap::new(),
-            client_focus: HashMap::new(),
-        })
+        let layout_ids = |l: &LayoutSnapshot| -> Vec<PaneId> {
+            let mut ids: Vec<PaneId> = Vec::new();
+            for w in &l.windows {
+                let tree = ply_mux::from_wire(&w.tree);
+                for id in leaves(&tree)
+                    .into_iter()
+                    .chain(w.floating.iter().map(|f| f.pane))
+                {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
+        };
+        let claimed: std::collections::HashSet<PaneId> = layouts
+            .iter()
+            .filter_map(|(_, l)| l.as_ref())
+            .flat_map(layout_ids)
+            .collect();
+        for id in &claimed {
+            max_id = max_id.max(id.0 + 1);
+        }
+        self.next_pane.fetch_max(max_id, Ordering::SeqCst);
+
+        let mut adopted = 0;
+        let mut sessions = 0;
+        for (name, saved) in layouts {
+            let (events_tx, sup_rx) = broadcast::channel::<SessionEvent>(SESSION_EVENT_CAPACITY);
+            let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
+            let mut take = |id: PaneId, entry: &HandoffPane, panes: &mut HashMap<_, _>| {
+                match Pane::adopt(id, events_tx.clone(), entry) {
+                    Ok(p) => {
+                        adopted += 1;
+                        panes.insert(id, Arc::new(p));
+                    }
+                    Err(e) => {
+                        // One bad pane must not take the session with it:
+                        // announce it gone and the supervisor closes it.
+                        tracing::error!(pane = %id, error = ?e, "could not adopt pane");
+                        let _ = events_tx.send(SessionEvent::PaneExit(id, None));
+                    }
+                }
+            };
+            let mut windows = Vec::new();
+            let (mut cols, mut rows, mut active) = (80, 24, 0);
+            let mut pane_names = HashMap::new();
+            if let Some(saved) = &saved {
+                (cols, rows) = (saved.cols.max(1), saved.rows.max(1));
+                let replays = self.storage.load_replay(&name).ok().flatten();
+                for id in layout_ids(saved) {
+                    if let Some((_, entry)) = pool.remove(&id) {
+                        take(id, &entry, &mut panes);
+                        continue;
+                    }
+                    tracing::warn!(pane = %id, %name, "pane missing from manifest; respawning");
+                    let cwd = saved.cwds.get(&id).map(std::path::PathBuf::from);
+                    let replay = replays
+                        .as_ref()
+                        .and_then(|r| r.panes.get(&id))
+                        .map(Vec::as_slice);
+                    match Pane::spawn_restored(id, rows, cols, events_tx.clone(), cwd, replay) {
+                        Ok(p) => {
+                            panes.insert(id, Arc::new(p));
+                        }
+                        Err(e) => {
+                            tracing::error!(pane = %id, error = ?e, "respawn failed");
+                            let _ = events_tx.send(SessionEvent::PaneExit(id, None));
+                        }
+                    }
+                }
+                let trees: Vec<PaneTree> = saved
+                    .windows
+                    .iter()
+                    .map(|w| ply_mux::from_wire(&w.tree))
+                    .collect();
+                let identity: HashMap<PaneId, PaneId> =
+                    layout_ids(saved).into_iter().map(|id| (id, id)).collect();
+                windows = Self::rebuild_windows(saved, &trees, &identity);
+                active = saved.active;
+                pane_names = saved.pane_names.clone();
+            }
+            let orphans: Vec<PaneId> = pool
+                .iter()
+                .filter(|(id, (owner, _))| *owner == name && !claimed.contains(id))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in orphans {
+                let (_, entry) = pool.remove(&id).expect("listed above");
+                tracing::warn!(pane = %id, %name, "pane in no saved layout; giving it a tab");
+                take(id, &entry, &mut panes);
+                if panes.contains_key(&id) {
+                    let n = windows.len() + 1;
+                    windows.push(Window::new(n.to_string(), id));
+                }
+            }
+            if windows.is_empty() {
+                // Nothing live and nothing saved: it comes back from disk
+                // (or fresh) on the next attach, as any session does.
+                continue;
+            }
+            let session = Session {
+                name: name.clone(),
+                active: active.min(windows.len() - 1),
+                windows,
+                panes,
+                cols,
+                rows,
+                events_tx,
+                pane_names,
+                deleted: false,
+                client_sizes: HashMap::new(),
+                client_focus: HashMap::new(),
+            };
+            self.install_session(session, sup_rx);
+            sessions += 1;
+        }
+        (adopted, sessions)
     }
 
     #[allow(dead_code)]
@@ -1533,11 +1883,11 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
     }
 }
 
-async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
-    let mut rx = {
-        let s = session_arc.lock().await;
-        s.events_tx.subscribe()
-    };
+async fn supervisor(
+    session_arc: Arc<Mutex<Session>>,
+    storage: Arc<Storage>,
+    mut rx: broadcast::Receiver<SessionEvent>,
+) {
     loop {
         match rx.recv().await {
             Ok(SessionEvent::PaneExit(id, _)) => {
@@ -1577,6 +1927,286 @@ async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
                 }
             }
         }
+    }
+}
+
+/// Replace this process's code with the plyd at `path`, in place: same
+/// pid, same PTY masters, same children, same listening socket. Shells
+/// never notice. Only returns on failure, and by then everything it did
+/// is undone and the daemon keeps serving.
+///
+/// In phases, per the lock rules: the mux lock only to copy out handles,
+/// one session lock at a time to persist it and collect its panes, and
+/// no async lock at all from the moment the screens are dumped to the
+/// exec (`freeze_and_exec`).
+pub async fn hot_swap(
+    mux: &Arc<Mutex<Mux>>,
+    path: &std::path::Path,
+) -> Result<std::convert::Infallible> {
+    if SWAPPING.swap(true, Ordering::AcqRel) {
+        return Err(SwapInProgress.into());
+    }
+    let err = match hot_swap_inner(mux, path).await {
+        Ok(never) => match never {},
+        Err(e) => e,
+    };
+    SWAPPING.store(false, Ordering::Release);
+    tracing::error!(error = ?err, ?path, "hot-swap failed; still serving on this build");
+    crate::handoff::write_status(&format!("failed {err:#}"));
+    Err(err)
+}
+
+async fn hot_swap_inner(
+    mux: &Arc<Mutex<Mux>>,
+    path: &std::path::Path,
+) -> Result<std::convert::Infallible> {
+    tracing::info!(?path, "hot-swap: checking the new build");
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || preflight(&p))
+        .await
+        .context("preflight task")??;
+
+    let (handles, storage, image) = {
+        let m = mux.lock().await;
+        (m.snapshot_handles(), m.storage(), m.image())
+    };
+    let listen_fd = image
+        .listen_fd
+        .context("no listening socket to hand over")?;
+
+    let mut gathered: Vec<(String, Vec<Handed>)> = Vec::new();
+    for (name, sess) in handles {
+        let s = sess.lock().await;
+        if s.deleted {
+            continue;
+        }
+        // Layout and replay first: the new image reads the layout from
+        // redb, and if anything goes wrong past the exec, a cold restart
+        // still has the screens.
+        persist_with_replay(&storage, &s);
+        let mut panes = Vec::with_capacity(s.panes.len());
+        for pane in s.panes.values() {
+            match pane.handoff_handles().await {
+                Some((fd, pid)) => panes.push(Handed {
+                    pane: pane.clone(),
+                    fd,
+                    pid,
+                }),
+                None => tracing::warn!(pane = %pane.id, "pane has no master fd; not handed over"),
+            }
+        }
+        gathered.push((name, panes));
+    }
+    let next_pane_id = mux.lock().await.next_pane.load(Ordering::SeqCst);
+    let manifest_path = crate::handoff::path()?;
+    // Holding the `Arc<Pane>`s keeps every master fd open until the exec,
+    // whatever closes in the meantime: a number in the manifest must not
+    // be reused by something else.
+    Err(freeze_and_exec(
+        path,
+        &manifest_path,
+        listen_fd,
+        next_pane_id,
+        &gathered,
+    ))
+}
+
+/// `hot_swap` was asked again while one is under way. Not a failure of
+/// the swap: the caller should get out of its way, not fall back to
+/// anything (least of all an exit).
+#[derive(Debug)]
+pub struct SwapInProgress;
+
+impl std::fmt::Display for SwapInProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a swap is already in progress")
+    }
+}
+
+impl std::error::Error for SwapInProgress {}
+
+/// A pane on its way across the exec: its master fd and child pid, and
+/// the pane itself, held so the fd stays open until the exec.
+struct Handed {
+    pane: Arc<Pane>,
+    fd: i32,
+    pid: i32,
+}
+
+/// Run `<path> --version` and insist on a plyd that understands this
+/// manifest format. A truncated file, a foreign one, or a plyd from
+/// before hot-swap (which would ignore `--adopt`, find the socket in use
+/// and exit — taking every shell with it) is refused here, while nothing
+/// has been touched yet.
+fn preflight(path: &std::path::Path) -> Result<()> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("run {path:?} --version"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("{path:?} --version did not finish in 5s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_string(&mut out);
+    }
+    if !status.success() {
+        anyhow::bail!("{path:?} --version failed ({status})");
+    }
+    if !out.starts_with("plyd ") {
+        anyhow::bail!("{path:?} is not plyd (--version said {:?})", out.trim());
+    }
+    let want = format!("handoff {}", crate::handoff::HANDOFF_FORMAT);
+    if !out.lines().any(|l| l.trim() == want) {
+        anyhow::bail!(
+            "{path:?} ({}) can't adopt running panes; use `restart now`",
+            out.lines().next().unwrap_or("").trim()
+        );
+    }
+    Ok(())
+}
+
+/// The point of no return, synchronous on purpose. Every pane's term is
+/// locked for the rest of the swap, so each reader thread stops before
+/// feeding its next chunk: what the dump doesn't include stays in the
+/// kernel's PTY buffer for the new image to read — except one chunk per
+/// pane already read and not yet fed, the microsecond gap the program's
+/// next repaint heals. Returns only on failure, after undoing it all.
+fn freeze_and_exec(
+    path: &std::path::Path,
+    manifest_path: &std::path::Path,
+    listen_fd: std::os::fd::RawFd,
+    next_pane_id: u64,
+    gathered: &[(String, Vec<Handed>)],
+) -> anyhow::Error {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut guards = Vec::new();
+    let mut sessions = Vec::with_capacity(gathered.len());
+    for (name, panes) in gathered {
+        let mut entries = Vec::with_capacity(panes.len());
+        for Handed { pane, fd, pid } in panes {
+            let t = match pane.term.lock() {
+                Ok(t) => t,
+                Err(p) => p.into_inner(),
+            };
+            let (rows, cols) = t.size();
+            entries.push(Framed(HandoffPane {
+                id: pane.id.0,
+                master_fd: *fd,
+                child_pid: *pid,
+                rows,
+                cols,
+                screen: t.dump_state(),
+                seq: pane.seq.load(Ordering::Acquire),
+            }));
+            guards.push(t);
+        }
+        sessions.push(Framed(HandoffSession {
+            name: name.clone(),
+            panes: entries,
+        }));
+    }
+    let fds: Vec<i32> = gathered
+        .iter()
+        .flat_map(|(_, ps)| ps.iter().map(|h| h.fd))
+        .chain(std::iter::once(listen_fd))
+        .collect();
+    let pane_count = fds.len() - 1;
+    let manifest = Manifest {
+        version: env!("CARGO_PKG_VERSION").into(),
+        listen_fd,
+        next_pane_id,
+        sessions,
+    };
+    if let Err(e) = crate::handoff::write(manifest_path, &manifest) {
+        return e.context("write handoff manifest");
+    }
+    let undo = |cleared: &[i32]| {
+        for fd in cleared {
+            let _ = crate::pty_adopt::set_cloexec(*fd);
+        }
+        let _ = std::fs::remove_file(manifest_path);
+    };
+    // Only the PTY masters and the listener: every other fd (redb, client
+    // sockets, the runtime's kqueue) closes at the exec, as it must.
+    for (i, fd) in fds.iter().enumerate() {
+        if let Err(e) = crate::pty_adopt::clear_cloexec(*fd) {
+            undo(&fds[..i]);
+            return anyhow::Error::from(e).context(format!("clear FD_CLOEXEC on fd {fd}"));
+        }
+    }
+    let cstr = |b: &[u8]| std::ffi::CString::new(b).map_err(anyhow::Error::from);
+    let argv = match (
+        cstr(path.as_os_str().as_bytes()),
+        cstr(b"--adopt"),
+        cstr(manifest_path.as_os_str().as_bytes()),
+    ) {
+        (Ok(a), Ok(b), Ok(c)) => [a, b, c],
+        _ => {
+            undo(&fds);
+            return anyhow::anyhow!("exec path contains a NUL byte");
+        }
+    };
+    let argv_ptrs: [*const libc::c_char; 4] = [
+        argv[0].as_ptr(),
+        argv[1].as_ptr(),
+        argv[2].as_ptr(),
+        std::ptr::null(),
+    ];
+    // Block the signals plyd handles across the exec. Their handlers do not
+    // survive it, and until the new image installs its own a SIGTERM (or
+    // the installer's next SIGUSR1) would take the default action — kill
+    // the daemon and every shell. The mask does survive exec, so they wait
+    // as pending until the new image has handlers and unblocks them.
+    // `Command::exec` would reset the mask; hence a bare `execv`.
+    let old_mask = block_lifecycle_signals();
+    tracing::info!(?path, panes = pane_count, "hot-swap: exec");
+    unsafe { libc::execv(argv_ptrs[0], argv_ptrs.as_ptr()) };
+    let e = std::io::Error::last_os_error();
+    restore_signal_mask(&old_mask);
+    undo(&fds);
+    drop(guards);
+    anyhow::Error::from(e).context(format!("execv {path:?}"))
+}
+
+/// The signals plyd installs handlers for: SIGTERM, SIGINT, SIGUSR1.
+pub fn lifecycle_sigset() -> libc::sigset_t {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGUSR1);
+        set
+    }
+}
+
+fn block_lifecycle_signals() -> libc::sigset_t {
+    let set = lifecycle_sigset();
+    unsafe {
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        old
+    }
+}
+
+fn restore_signal_mask(old: &libc::sigset_t) {
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut());
     }
 }
 
@@ -2404,4 +3034,135 @@ pub async fn apply_layout_preset(
     w.zoomed = None;
     layout_changed(&s, storage).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real PTY with `sleep` on the slave: a pane the previous image
+    /// could have handed over.
+    fn live_pty() -> (i32, std::process::Child) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        let (mut master, mut slave) = (0, 0);
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        (master, cmd.spawn().unwrap())
+    }
+
+    /// One pane whose fd didn't survive must not cost the session its
+    /// other panes: it is announced dead and closed, the rest adopted.
+    #[tokio::test]
+    async fn adoption_skips_a_pane_whose_fd_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::open(dir.path().join("state.redb")).unwrap());
+        let (good, bad) = (PaneId(1), PaneId(2));
+        let mut tree = PaneTree::single(good);
+        assert!(tree.split(good, bad, SplitDir::Vertical));
+        let window = ply_protocol::WindowSnapshot {
+            name: "1".into(),
+            tree: to_wire(&tree),
+            focused: good,
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+        };
+        let layout = LayoutSnapshot {
+            tree: to_wire(&tree),
+            focused: good,
+            cols: 80,
+            rows: 24,
+            pane_names: HashMap::new(),
+            cwds: HashMap::new(),
+            windows: vec![window],
+            active: 0,
+        };
+        storage.save_layout("s", &layout).unwrap();
+
+        let (master, mut child) = live_pty();
+        let pid = child.id() as i32;
+        let gone = 900;
+        assert_eq!(
+            unsafe { libc::fcntl(gone, libc::F_GETFD) },
+            -1,
+            "fd {gone} is open"
+        );
+        let pane = |id: PaneId, fd, pid| {
+            Framed(HandoffPane {
+                id: id.0,
+                master_fd: fd,
+                child_pid: pid,
+                rows: 24,
+                cols: 40,
+                screen: b"\x1bcbefore the swap".to_vec(),
+                seq: 7,
+            })
+        };
+        let manifest = Manifest {
+            version: "test".into(),
+            listen_fd: -1,
+            next_pane_id: 3,
+            sessions: vec![Framed(HandoffSession {
+                name: "s".into(),
+                panes: vec![pane(good, master, pid), pane(bad, gone, 0)],
+            })],
+        };
+        let image = SelfImage {
+            path: "/nonexistent/plyd".into(),
+            hash: None,
+            listen_fd: None,
+            adopted_from: None,
+        };
+        let mut mux = Mux::new(storage, image);
+        assert_eq!(mux.adopt_from_manifest(manifest), (1, 1));
+        assert_eq!(mux.alloc_pane_id(), PaneId(3), "ids keep increasing");
+
+        let sess = mux.snapshot_handles().pop().unwrap().1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let s = sess.lock().await;
+                if s.windows[0].all_panes() == [good] {
+                    assert_eq!(s.panes.len(), 1);
+                    let screen = s.panes[&good].dump().unwrap();
+                    assert!(screen.bytes.windows(6).any(|w| w == b"before"));
+                    // Continues from the old image's sequence (the
+                    // relayout after the close bumps it further).
+                    assert!(screen.seq >= 7, "seq went back to {}", screen.seq);
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bad pane never closed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // The adopted pane's reader reaps it; whichever of the two waits
+        // first gets the status.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }

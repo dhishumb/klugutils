@@ -61,9 +61,13 @@ What the installer does:
 
 The installer never ends a running shell (run it from inside plyterm
 if you like). If the daemon is unchanged it relaunches just the window
-and every shell keeps running. If the daemon changed it restarts
-nothing and leaves the moment to you: `restart now` in the palette
-(`⌘;`) quits the window, restarts the daemon and opens plyterm again,
+and every shell keeps running. If the daemon changed, the running
+daemon switches to the new build in place — same process, every shell
+and program in a pane still running — and then the window is
+relaunched. `upgrade` in the palette (`⌘;`) does the same switch by
+hand. A daemon from before hot-swap can't do that, so the installer
+restarts nothing and leaves the moment to you: `restart now` in the
+palette quits the window, restarts the daemon and opens plyterm again,
 and your sessions come back from disk with a clean prompt in each
 pane's saved directory. `restart` on its own only explains.
 `PLY_NO_RELAUNCH=1` leaves a running plyterm alone. If nothing was

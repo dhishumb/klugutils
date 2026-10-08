@@ -20,13 +20,18 @@ reuses `target/release` from a build you already did (say, for tests).
 - The installer never ends a shell. It hashes each unsigned build
   against `~/.local/bin/.<bin>.sha256` (the installed copies are
   re-signed, so their bytes never match). plyd unchanged: it relaunches
-  only the window, shells keep running. plyd changed (or a daemon from an
-  earlier changed install is still up, `.plyd.stale-pids`): it restarts
-  nothing and says to type `restart now` in the palette when ready.
-  `PLY_NO_RELAUNCH=1` skips both. Bouncing by hand: SIGTERM `ply` then
-  `plyd` (the clean-shutdown save runs on SIGTERM, not SIGKILL), then
+  only the window, shells keep running. plyd changed and the running
+  daemon is new enough (`.plyd.version`): it hot-swaps the daemon in
+  place with SIGUSR1 — same pid, shells survive — then relaunches the
+  window. plyd changed and the daemon predates hot-swap (or is already
+  stale, `.plyd.stale-pids`): it restarts nothing and says to type
+  `restart now` in the palette when ready. `PLY_NO_RELAUNCH=1` skips all
+  of it. Swapping by hand: `kill -USR1 <exact pid>` — never
+  `pkill -USR1 -x plyd`; test daemons match too, and SIGUSR1 *kills* a
+  pre-hot-swap plyd. Bouncing cold by hand: SIGTERM `ply` then `plyd`
+  (the clean-shutdown save runs on SIGTERM, not SIGKILL), then
   `open -a Plyterm` — never `nohup .../MacOS/ply &` (Dock loses the
-  icon). Layouts and scrollback survive a daemon restart; running shells
+  icon). Layouts and scrollback survive a cold restart; running shells
   do not — plyd owns the PTYs.
 - `PLY_SKIP_MACAPP=1` skips the .app rebuild, whose codesign step hangs
   on a Keychain prompt. `/Applications/Plyterm.app` is a shim onto
@@ -45,6 +50,14 @@ reuses `target/release` from a build you already did (say, for tests).
   takes the mux and then a session deadlocks the whole daemon against
   it. Work in phases — validate under one lock, release, then the next —
   and never hold two session locks at once. `move_pane_to` is the model.
+- **Hot-swap.** Never `execv` without the `--version` preflight (`plyd …`
+  plus a `handoff 1` line — a pre-hot-swap plyd ignores `--adopt`, sees
+  the inherited socket alive, bails, and every shell dies with it) and a
+  written manifest. Never clear `FD_CLOEXEC` on anything but PTY masters
+  and the listening socket. Manifest fields are `Framed`: append at the
+  end of a struct, never insert. A new long-lived signal handler goes in
+  `lifecycle_sigset`, or the exec loses it and the default action kills
+  the daemon.
 - Validate before you create. A refused operation must leave nothing
   behind (no spawned session, no persisted layout).
 - A pane's PTY lives in `Session::panes`; window trees only point at it.

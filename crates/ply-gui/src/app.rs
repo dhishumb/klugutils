@@ -140,6 +140,10 @@ fn dump_pty() -> bool {
 #[derive(Debug)]
 pub enum UserEvent {
     Server(ServerMsg),
+    /// The daemon hung up and the client is reconnecting (a daemon
+    /// upgrade, most often).
+    Reconnecting,
+    /// The client gave up reconnecting to the daemon.
     Disconnected(String),
     /// Background file-walker result. Wakes the picker so it can swap in the
     /// real file list. `cwd` identifies which walk this is for; if the user
@@ -819,10 +823,12 @@ struct State {
     /// Windows (tabs) of the attached session, from the last layout.
     windows: Vec<ply_protocol::WindowSnapshot>,
     active_window: usize,
-    /// The last `ServerMsg::Error`, shown on the title strip for a few
-    /// seconds. A refused move ("tab 2 would close and lose its floating
-    /// panes") is useless in a log file the user isn't reading.
-    notice: Option<(String, Instant)>,
+    /// The last `ServerMsg::Error`, shown on the title strip until the
+    /// instant given — a few seconds. A refused move ("tab 2 would close
+    /// and lose its floating panes") is useless in a log file the user
+    /// isn't reading. `None` stays up: the connection to the daemon is
+    /// gone for good and nothing else on screen says so.
+    notice: Option<(String, Option<Instant>)>,
     /// Active window's zoomed pane and sync flag.
     zoomed: Option<PaneId>,
     sync_on: bool,
@@ -1531,13 +1537,29 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(ServerMsg::Error(e)) => {
                 tracing::error!(error = %e, "server error");
-                state.notice = Some((e, Instant::now()));
+                state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
                 state.window.request_redraw();
             }
             UserEvent::Server(_) => {}
+            UserEvent::Reconnecting => {
+                // Usually a daemon upgrade: the same plyd answers again
+                // in a moment, every shell still running.
+                state.notice = Some((
+                    "plyd restarting — reconnecting…".into(),
+                    Some(Instant::now() + NOTICE_TTL),
+                ));
+                state.window.request_redraw();
+            }
             UserEvent::Disconnected(reason) => {
+                // The client gave up reconnecting. Keep the window (its
+                // last screen may still be worth reading) and say so.
                 tracing::error!(%reason, "daemon disconnected");
-                event_loop.exit();
+                let _ = event_loop;
+                state.notice = Some((
+                    format!("lost plyd ({reason}) — quit and reopen plyterm"),
+                    None,
+                ));
+                state.window.request_redraw();
             }
             UserEvent::FilesScanned {
                 cwd,
@@ -1952,8 +1974,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(due) = state.which_key.due() {
             want(due, &mut wake);
         }
-        if let Some((_, at)) = state.notice {
-            let gone = at + NOTICE_TTL;
+        if let Some((_, Some(gone))) = state.notice {
             if now >= gone {
                 state.notice = None;
                 state.window.request_redraw();
@@ -2442,7 +2463,7 @@ impl State {
         let notice_label = self
             .notice
             .as_ref()
-            .filter(|(_, at)| at.elapsed() < NOTICE_TTL)
+            .filter(|(_, until)| until.is_none_or(|u| Instant::now() < u))
             .map(|(m, _)| m.as_str());
         let help_owned: Vec<(String, Vec<(String, String)>)>;
         let help_chips: Vec<Vec<HintChip>>;
@@ -3030,6 +3051,13 @@ impl State {
                     return Some(format!("restart failed: {e}"));
                 }
                 self.quit_requested = true;
+            }
+            Action::Upgrade => {
+                // The daemon answers "already current" (shown as a
+                // notice) or swaps itself; then this window loses the
+                // connection for a moment and reattaches on its own.
+                let _ = self.commands.send(ClientMsg::UpgradeDaemon);
+                return Some("switching plyd to the installed build — shells keep running".into());
             }
             Action::ScrollUp
             | Action::ScrollDown
@@ -6041,7 +6069,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
             desc: "⌘q  — sessions live on; reattach next launch",
         },
         HintChip {
-            key: "Restart onto a newly installed daemon",
+            key: "Switch to a newly installed daemon",
+            desc: "⌘: then `upgrade` — in place; every shell keeps running",
+        },
+        HintChip {
+            key: "Restart plyterm and its daemon",
             desc: "⌘: then `restart now` — every shell ends; layout and scrollback come back",
         },
         HintChip {

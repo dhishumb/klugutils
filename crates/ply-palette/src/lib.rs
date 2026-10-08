@@ -203,6 +203,10 @@ pub enum Action {
     /// `restart now` — quit the window, stop the daemon (every shell
     /// ends; layout and scrollback are saved) and open plyterm again.
     RestartNow,
+    /// `upgrade` — switch the running daemon onto the plyd installed on
+    /// disk, in place: every shell keeps running. Safe by construction,
+    /// so one word does it; "already current" if nothing new is there.
+    Upgrade,
 }
 
 impl Action {
@@ -282,6 +286,7 @@ impl Action {
             Nop => "nothing".into(),
             Restart => "restart (explain)".into(),
             RestartNow => "restart plyterm and its shells".into(),
+            Upgrade => "upgrade the daemon (shells keep running)".into(),
         }
     }
 }
@@ -371,6 +376,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         // it takes the second word to mean it.
         ["restart"] => Restart,
         ["restart", "now"] => RestartNow,
+        ["upgrade"] => Upgrade,
         ["focus"] => return Err(ParseError::BadFocus),
         ["focus", "next"] | ["next", "pane"] => FocusNext,
         ["focus", arg] => Focus(dir_arg(arg).ok_or(ParseError::BadFocus)?),
@@ -530,6 +536,7 @@ mode <name> | normal  enter / leave a key mode
 help                  the help overlay
 clear all sessions    wipe every session on the daemon
 restart now           restart plyterm and its daemon — every shell ends; layout and scrollback return
+upgrade               switch the daemon to the newly installed plyd — every shell keeps running
 ";
 
 #[cfg(test)]
@@ -558,6 +565,19 @@ mod tests {
             Err(ParseError::Unknown("restart".into()))
         );
         assert!(COMMAND_REFERENCE.contains("restart now"));
+    }
+
+    #[test]
+    fn upgrade_is_one_word() {
+        // Nothing ends, so there's no confirming second word to require
+        // — and no `upgrade now` to type by analogy with restart.
+        assert_eq!(parse("upgrade").unwrap(), Action::Upgrade);
+        assert_eq!(parse(" Upgrade ").unwrap(), Action::Upgrade);
+        assert_eq!(
+            parse("upgrade now"),
+            Err(ParseError::Unknown("upgrade".into()))
+        );
+        assert!(COMMAND_REFERENCE.contains("\nupgrade "));
     }
 
     #[test]

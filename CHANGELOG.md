@@ -6,6 +6,26 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **Upgrading the daemon no longer ends a shell.** plyd owns every PTY,
+  so until now the only way onto new daemon code was to stop it, and
+  every shell went with it — the installer held back and left you to
+  pick the moment with `restart now`. The daemon now replaces its own
+  code in place: it checks the new `plyd` (`--version`), saves every
+  session, writes each pane's screen to a handoff file and execs the
+  new binary over itself, carrying the PTYs and the listening socket
+  across. Same pid, so every shell, editor and build in a pane keeps
+  running, with its scrollback; the window loses the connection for a
+  moment and reattaches to the same panes. The installer does this on
+  its own when it installs a changed daemon (SIGUSR1), `upgrade` in the
+  palette does it by hand ("already current" if nothing new is
+  installed), and a new window meeting an older daemon triggers it
+  instead of restarting the daemon. If anything fails before the exec,
+  it is undone and the old daemon keeps serving. The first install of
+  this release is the last one that has to restart the daemon the old
+  way: the daemon running now predates the feature. Protocol 13.
+
 ### Changed
 
 - **Installing no longer ends every shell.** `install.sh` SIGTERMed

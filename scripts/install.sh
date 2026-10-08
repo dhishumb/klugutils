@@ -15,9 +15,12 @@
 # Either way, an install never ends a running shell. The daemon (plyd)
 # owns every shell, so if plyd is unchanged only the plyterm window is
 # relaunched on the new build and every shell keeps running. If plyd
-# changed, nothing is restarted: the old daemon keeps serving until you
-# type `restart now` in plyterm's palette (⌘;), at a moment you choose.
-# PLY_NO_RELAUNCH=1 leaves a running plyterm alone entirely.
+# changed and the running one can hot-swap, it is told to (SIGUSR1): it
+# execs the new plyd in place, keeping every shell, and then the window
+# is relaunched. A daemon too old for that is left alone and keeps
+# serving until you type `restart now` in plyterm's palette (⌘;), at a
+# moment you choose. PLY_NO_RELAUNCH=1 leaves a running plyterm alone
+# entirely.
 #
 # Sources for the binaries (checked in order):
 #
@@ -145,6 +148,11 @@ binary_changed() {
     [[ "$new" != "$old" ]]
 }
 
+# The plyd release installed last time, read before this install writes
+# its own: it is what a daemon started since then is running.
+PLYD_VERSION_FILE="$BIN_DIR/.plyd.version"
+PREV_PLYD_VERSION="$(cat "$PLYD_VERSION_FILE" 2>/dev/null || true)"
+
 PLY_CHANGED=0
 PLYD_CHANGED=0
 for b in "${BINS[@]}"; do
@@ -161,6 +169,15 @@ for b in "${BINS[@]}"; do
         printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
     else
         rm -f "$sidecar"
+    fi
+    if [[ "$b" == "plyd" ]]; then
+        # `plyd 1.5.1` → `1.5.1`, for the next install's hot-swap check.
+        if v="$("$SOURCE_DIR/plyd" --version 2>/dev/null | head -1 | awk '{print $2}')" \
+            && [[ -n "$v" ]]; then
+            printf '%s\n' "$v" > "$PLYD_VERSION_FILE" || rm -f "$PLYD_VERSION_FILE"
+        else
+            rm -f "$PLYD_VERSION_FILE"
+        fi
     fi
     if [[ "$changed" == "1" ]]; then
         ok "installed $BIN_DIR/$b"
@@ -189,6 +206,9 @@ note_stale_daemons() {
         rm -f "$STALE_DAEMONS"
     fi
 }
+# Daemons already stale before this install run code older than the
+# last install, of no known version: never hot-swapped (see below).
+PREV_STALE_PIDS="$(cat "$STALE_DAEMONS" 2>/dev/null || true)"
 note_stale_daemons
 
 # 2a-pre. macOS-only: code-sign the binaries with a stable self-signed
@@ -385,17 +405,113 @@ maybe_install_macapp() {
     fi
 }
 
+# The first plyd release that hot-swaps on SIGUSR1. To an older daemon
+# SIGUSR1 is fatal (default action: terminate), so it is only ever sent
+# to a daemon known to be at least this. Set to the release that ships
+# hot-swap when it is cut.
+HOTSWAP_SINCE="1.5.1"
+
+# `a >= b` for dotted versions (numeric per field; a pre-release suffix
+# like `-rc1` is ignored, so it counts as its release).
+version_ge() {
+    local IFS=. i
+    local -a a b
+    read -r -a a <<< "${1%%-*}"
+    read -r -a b <<< "${2%%-*}"
+    for i in 0 1 2; do
+        local x="${a[i]:-0}" y="${b[i]:-0}"
+        [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]] || return 1
+        if (( 10#$x > 10#$y )); then return 0; fi
+        if (( 10#$x < 10#$y )); then return 1; fi
+    done
+    return 0
+}
+
+# Where plyd keeps its socket, and the swap-status file next to it. The
+# same lookup as plyd's own (`sock.rs`).
+ply_runtime_dir() {
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        printf '%s\n' "$XDG_RUNTIME_DIR/ply"
+    elif [[ -n "${HOME:-}" ]]; then
+        printf '%s\n' "$HOME/.ply/run"
+    else
+        printf '%s\n' "/tmp/ply-${USER:-anon}"
+    fi
+}
+
+# Swap the running daemon onto the plyd just installed, keeping every
+# shell. Only when that is known to be safe: exactly one plyd, running
+# the installed binary, started since the last install (so it runs the
+# version that install recorded), and that version hot-swaps. Anything
+# else returns 1 and the caller falls back to "restart when ready".
+# On success the daemon is no longer stale.
+hot_swap_daemon() {
+    local running pid exe dir status i=0
+    [[ -n "$PREV_PLYD_VERSION" ]] || return 1
+    version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE" || return 1
+    running="$(pgrep -x plyd 2>/dev/null || true)"
+    [[ -n "$running" && "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" == "1" ]] || return 1
+    pid="$running"
+    if printf '%s\n' "$PREV_STALE_PIDS" | grep -qx "$pid"; then
+        return 1   # running something older than the last install
+    fi
+    exe="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+    [[ "$exe" == "$BIN_DIR/plyd" ]] || return 1
+    dir="$(ply_runtime_dir)"
+    rm -f "$dir/swap-status"
+    info "switching the running daemon (pid $pid) to the new build in place…"
+    kill -USR1 "$pid" 2>/dev/null || return 1
+    # The new image writes `ok <version>` once every pane is adopted; the
+    # old one writes `failed <why>` if it refused and is still serving.
+    while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    status="$(head -1 "$dir/swap-status" 2>/dev/null || true)"
+    case "$status" in
+        ok\ *)
+            ok "daemon is now plyd ${status#ok }, same pid; every shell kept running"
+            if [[ -f "$STALE_DAEMONS" ]]; then
+                grep -vx "$pid" "$STALE_DAEMONS" > "$STALE_DAEMONS.tmp" || true
+                if [[ -s "$STALE_DAEMONS.tmp" ]]; then
+                    mv "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
+                else
+                    rm -f "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
+                fi
+            fi
+            return 0
+            ;;
+        failed\ *)
+            warn "the daemon declined the switch: ${status#failed }"
+            warn "it is still running the old build, with every shell"
+            return 1
+            ;;
+        *)
+            if kill -0 "$pid" 2>/dev/null; then
+                warn "the daemon didn't report back on the switch within 15s"
+            else
+                warn "the daemon (pid $pid) is gone — reopen plyterm; sessions return from disk"
+            fi
+            return 1
+            ;;
+    esac
+}
+
 # Put a running plyterm on the new build without ending a shell. plyd
 # owns every PTY, so restarting it ends every shell; the window (`ply`)
 # can restart freely, and the new one reattaches to the same daemon.
 #
 #   - Nothing running: nothing to do; the next launch uses the new build.
 #   - plyd unchanged: relaunch only the window. Every shell keeps running.
-#   - plyd changed (now, or at an install whose daemon is still running):
-#     restart nothing. A new window meeting the old daemon over a changed
-#     version or protocol would replace the daemon on the spot, ending
-#     every shell at a moment nobody chose. Say so, and leave the moment
-#     to the user: `restart now` in the palette.
+#   - plyd changed, and the daemon can hot-swap (`hot_swap_daemon`): it
+#     execs the new plyd in place, keeping every shell, and then this
+#     goes on as if plyd were unchanged.
+#   - plyd changed (now, or at an install whose daemon is still running)
+#     and the daemon can't hot-swap: restart nothing. A new window
+#     meeting the old daemon over a changed version or protocol would
+#     replace the daemon on the spot, ending every shell at a moment
+#     nobody chose. Say so, and leave the moment to the user: `restart
+#     now` in the palette.
 #
 # This script is usually run *inside* plyterm, so the shell it is
 # running in dies with the old window. The relaunch therefore happens in
@@ -410,6 +526,10 @@ relaunch_running_app() {
     if pgrep -x plyd >/dev/null 2>&1; then daemon=1; fi
     if [[ "$gui" == "0" && "$daemon" == "0" ]]; then
         return   # nothing running; the next launch picks up the new binaries
+    fi
+    local swapped=0
+    if [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]] && hot_swap_daemon; then
+        swapped=1   # from here on, as if plyd were unchanged
     fi
     if [[ -s "$STALE_DAEMONS" ]]; then
         echo
@@ -426,7 +546,11 @@ relaunch_running_app() {
     fi
     if [[ "$PLY_CHANGED" != "1" ]]; then
         echo
-        info "the window and the daemon are unchanged — nothing to relaunch"
+        if [[ "$swapped" == "1" ]]; then
+            info "the window is unchanged and has reconnected — nothing to relaunch"
+        else
+            info "the window and the daemon are unchanged — nothing to relaunch"
+        fi
         return
     fi
     if [[ "$gui" == "0" ]]; then
@@ -443,7 +567,11 @@ relaunch_running_app() {
     fi
     echo
     bold "Relaunching the window on the new build…"
-    echo "  The daemon is unchanged, so every shell keeps running."
+    if [[ "$swapped" == "1" ]]; then
+        echo "  The daemon switched to the new build in place, so every shell keeps running."
+    else
+        echo "  The daemon is unchanged, so every shell keeps running."
+    fi
     echo "  (PLY_NO_RELAUNCH=1 skips this.)"
     nohup /bin/sh -c '
         sleep 1

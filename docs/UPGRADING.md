@@ -44,11 +44,23 @@ last time and then:
 
 - **daemon unchanged** — relaunches just the window on the new build.
   Every shell keeps running.
-- **daemon changed** — restarts nothing, and says so. Your shells keep
-  running on the old daemon until you choose: open the palette (`⌘;`)
-  and type `restart now`. The window quits, the daemon saves and stops,
-  and plyterm opens again on the new build. `restart` alone only
-  explains what `restart now` would do.
+- **daemon changed, running daemon can hot-swap** — tells it to
+  switch (SIGUSR1). The daemon execs the new `plyd` over itself: same
+  pid, every shell and every program in a pane keeps running, with its
+  screen and scrollback. Then the window is relaunched as above. The
+  installer prints `daemon is now plyd …, same pid`.
+- **daemon changed, running daemon too old to hot-swap** — restarts
+  nothing, and says so. Your shells keep running on the old daemon
+  until you choose: open the palette (`⌘;`) and type `restart now`.
+  The window quits, the daemon saves and stops, and plyterm opens again
+  on the new build. `restart` alone only explains what `restart now`
+  would do. The first install of the release that brings hot-swap
+  always lands here — the daemon you are running predates it — and it
+  is the last one that does: once you have done that one `restart
+  now`, installs no longer end shells.
+- `upgrade` in the palette switches the daemon to whatever `plyd` is
+  installed, in place, at any time; it says "already current" if
+  nothing new is there.
 - `PLY_NO_RELAUNCH=1` leaves a running plyterm alone either way.
 
 `--upgrade` never touches `~/.ply/config.toml`. `SKIP_BUILD=1` reuses
@@ -60,8 +72,10 @@ rebuild (only useful when iterating on the binaries).
 - After `restart now` the new `ply` starts the new `plyd`. If instead
   you quit plyterm and open it again, a new `ply` that finds an old
   `plyd` from a different release or protocol fails the handshake on
-  purpose, restarts the daemon from the new binary and reattaches; a
-  daemon of the same release keeps serving until `restart now`.
+  purpose. A daemon that can hot-swap and finds a new `plyd` installed
+  switches to it in place (shells survive); otherwise the daemon is
+  restarted from the new binary and the window reattaches. A daemon of
+  the same release keeps serving until `restart now` or `upgrade`.
 - Sessions, tabs, pane layout, pane names and each pane's directory
   come back from `~/.ply/state.redb`. The **shells inside are fresh**:
   anything running in a pane at that moment is gone. Finish or detach

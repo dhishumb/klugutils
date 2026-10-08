@@ -63,6 +63,8 @@ bitflags = "2"
 unicode-width = "0.2"
 rayon = "1"
 libc = "0.2"
+# plyd hashes its own binary to tell whether an upgrade is on disk.
+sha2 = "0.10"
 # `default-features = false` strips the heavy AVIF / WebP / TIFF codecs we
 # don't need; PNG + JPEG cover everything Kitty graphics protocol clients
 # in the wild emit.

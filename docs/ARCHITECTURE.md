@@ -225,6 +225,44 @@ of `LayoutSnapshot`, including per-pane cwd) on every mutation and
 every 5 s when the snapshot changed. Screen content is never written
 to disk.
 
+### Daemon upgrade (hot-swap)
+
+plyd owns every PTY, so stopping it ends every shell. Instead it
+replaces its own code in place (`mux::hot_swap`): same pid, so the
+shells stay its children and `waitpid` / `tcgetpgrp` keep working.
+Three triggers share the one path — `SIGUSR1` (the installer, no
+socket needed), `ClientMsg::UpgradeDaemon` (the palette's `upgrade`),
+and a `Hello` from another release when the plyd on disk is no longer
+the file this image started from (sha256 taken at startup). It only
+ever execs its own path (`current_exe`, or `PLYD_EXEC_PATH` in tests).
+
+1. Preflight: `<path> --version` must say `plyd …` and `handoff 1`,
+   so a truncated file or a plyd from before hot-swap is refused
+   before anything is touched.
+2. `persist_with_replay` and collect each session's panes, one
+   session lock at a time; then, synchronously, lock every pane's term
+   and dump it (`Term::dump_state`, scrollback included).
+3. Write the handoff manifest (`handoff.rs`: magic, framed postcard)
+   next to the socket; clear `FD_CLOEXEC` on the PTY masters and the
+   listening socket only; `execv` itself with `--adopt <manifest>`,
+   with SIGTERM/SIGINT/SIGUSR1 blocked across the exec.
+4. The new image installs its signal handlers, unblocks them, wraps
+   the inherited listener (clients that connected meanwhile wait in
+   its backlog, so `ply` never sees a refused connect and never spawns
+   a second daemon) and rebuilds each session from its redb layout
+   with pane ids kept, attaching `pty_adopt::AdoptedMaster` /
+   `AdoptedChild` to the inherited fds and pids. It writes `ok <ver>`
+   to `swap-status` for the installer.
+
+If anything fails before the exec returns, it is all undone (CLOEXEC
+restored, manifest removed, `failed <why>` in `swap-status`) and the
+old image keeps serving. Clients see EOF and reconnect (`client.rs`,
+connect-only with backoff); a window of the release the daemon was
+swapped *from* is served rather than stepped aside for. Known gap: a
+chunk the old reader had already `read()` but not fed when the terms
+were locked is lost from the daemon's screen — at most one per pane,
+healed by the program's next repaint.
+
 ## AI sidecar (`ply-ai`)
 
 `lib.rs` (providers + streaming), `repl.rs`, `config.rs`,

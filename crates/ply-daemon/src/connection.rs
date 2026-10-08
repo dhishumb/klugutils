@@ -18,31 +18,20 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
 
     // 1. Handshake.
     let hello: ClientMsg = read_frame(&mut reader).await?;
-    match hello {
-        ClientMsg::Hello(h)
-            if h.protocol_version == PROTOCOL_VERSION && h.version != env!("CARGO_PKG_VERSION") =>
-        {
-            // Same wire protocol, different release. The client's binary is
-            // what `ply` will spawn next, so step aside: persist, tell the
-            // client, and exit. Sessions come back from redb on the next
-            // attach (shells are respawned in their saved cwd).
-            tracing::info!(
-                daemon = env!("CARGO_PKG_VERSION"),
-                client = %h.version,
-                "version mismatch; exiting so the client can restart plyd"
-            );
-            let _ = send(
+    let h = match hello {
+        ClientMsg::Hello(h) => h,
+        _ => {
+            send(
                 &writer,
-                &ServerMsg::VersionMismatch {
-                    daemon: env!("CARGO_PKG_VERSION").into(),
-                    client: h.version,
-                },
+                &ServerMsg::Error("expected Hello as first message".into()),
             )
-            .await;
-            mux.lock().await.persist_all().await;
-            std::process::exit(0);
+            .await?;
+            return Ok(());
         }
-        ClientMsg::Hello(h) if h.protocol_version == PROTOCOL_VERSION => {
+    };
+    let adopted_from = mux.lock().await.image().adopted_from;
+    match hello_verdict(&h, adopted_from.as_deref()) {
+        Verdict::Serve => {
             send(
                 &writer,
                 &ServerMsg::Hello(Hello {
@@ -52,21 +41,48 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             )
             .await?;
         }
-        ClientMsg::Hello(h) => {
+        Verdict::StepAside => {
+            let _ = send(
+                &writer,
+                &ServerMsg::VersionMismatch {
+                    daemon: env!("CARGO_PKG_VERSION").into(),
+                    client: h.version.clone(),
+                },
+            )
+            .await;
+            step_aside(&mux, &h.version).await;
+            return Ok(());
+        }
+        Verdict::OtherProtocol => {
+            // If a newer plyd is on disk, that is almost certainly what
+            // this client was built with: swap onto it, and say
+            // `VersionMismatch` (its variant index is older than any
+            // protocol that can reach here) so the client retries.
+            // Otherwise refuse, as always.
+            let image = mux.lock().await.image();
+            if let Some(path) = tokio::task::spawn_blocking(move || image.upgrade_available())
+                .await
+                .ok()
+                .flatten()
+            {
+                let _ = send(
+                    &writer,
+                    &ServerMsg::VersionMismatch {
+                        daemon: env!("CARGO_PKG_VERSION").into(),
+                        client: h.version,
+                    },
+                )
+                .await;
+                drop(writer);
+                let _ = crate::mux::hot_swap(&mux, &path).await;
+                return Ok(());
+            }
             send(
                 &writer,
                 &ServerMsg::Error(format!(
                     "incompatible protocol: server={} client={}",
                     PROTOCOL_VERSION, h.protocol_version
                 )),
-            )
-            .await?;
-            return Ok(());
-        }
-        _ => {
-            send(
-                &writer,
-                &ServerMsg::Error("expected Hello as first message".into()),
             )
             .await?;
             return Ok(());
@@ -673,6 +689,26 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::Hello(_) => {
                 send(&writer, &ServerMsg::Error("unexpected Hello".into())).await?;
             }
+
+            ClientMsg::UpgradeDaemon => {
+                let image = mux.lock().await.image();
+                let available = tokio::task::spawn_blocking(move || image.upgrade_available())
+                    .await
+                    .ok()
+                    .flatten();
+                match available {
+                    None => {
+                        send(&writer, &ServerMsg::Error("plyd is already current".into())).await?;
+                    }
+                    Some(path) => {
+                        send(&writer, &ServerMsg::Ack).await?;
+                        // On success this never returns: the process is the
+                        // new build, and this connection ends with the old one.
+                        let Err(e) = crate::mux::hot_swap(&mux, &path).await;
+                        send(&writer, &ServerMsg::Error(format!("upgrade failed: {e:#}"))).await?;
+                    }
+                }
+            }
         }
     }
 
@@ -684,6 +720,71 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
         crate::mux::detach_client(&s, &storage, conn_id).await;
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Serve,
+    /// Same protocol, another release: swap onto the installed plyd, or
+    /// make way for the client's (`step_aside`).
+    StepAside,
+    OtherProtocol,
+}
+
+/// What to do with a client's `Hello`. One exception to "another release
+/// steps aside": the release this image was hot-swapped from. Its windows
+/// were attached a moment ago, lost the connection to the exec, and are
+/// reconnecting (the installer relaunches them on the new build right
+/// after). Stepping aside for them would end every shell the swap just
+/// kept alive — the protocol matches, so serve them.
+fn hello_verdict(h: &Hello, adopted_from: Option<&str>) -> Verdict {
+    if h.protocol_version != PROTOCOL_VERSION {
+        Verdict::OtherProtocol
+    } else if h.version == env!("CARGO_PKG_VERSION") || adopted_from == Some(h.version.as_str()) {
+        Verdict::Serve
+    } else {
+        Verdict::StepAside
+    }
+}
+
+/// A client from another release said hello. If a different plyd has
+/// been installed since this one started, become it — every shell keeps
+/// running and the client reconnects to the new code. Otherwise (nothing
+/// installed: a `cargo run` client from another checkout) step aside the
+/// old way: persist and exit, so the client can start its own plyd and
+/// sessions come back from redb with fresh shells.
+///
+/// Returns only when another connection's swap is already under way:
+/// that exec replaces this process anyway, and exiting now would end
+/// every shell it is about to carry across. The client retries.
+async fn step_aside(mux: &Arc<Mutex<Mux>>, client: &str) {
+    let image = mux.lock().await.image();
+    if let Some(path) = tokio::task::spawn_blocking(move || image.upgrade_available())
+        .await
+        .ok()
+        .flatten()
+    {
+        tracing::info!(
+            daemon = env!("CARGO_PKG_VERSION"),
+            %client,
+            ?path,
+            "version mismatch; hot-swapping onto the installed plyd"
+        );
+        // Returns only if the swap didn't happen. Refused: the client
+        // still needs a plyd of its own version, so fall through to the
+        // cold path. Already under way: stay out of its way.
+        let Err(e) = crate::mux::hot_swap(mux, &path).await;
+        if e.is::<crate::mux::SwapInProgress>() {
+            return;
+        }
+    }
+    tracing::info!(
+        daemon = env!("CARGO_PKG_VERSION"),
+        %client,
+        "version mismatch; exiting so the client can restart plyd"
+    );
+    mux.lock().await.persist_all().await;
+    std::process::exit(0);
 }
 
 /// Forward a session's events to one client. `floor` is, per pane, the
@@ -875,6 +976,38 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_from_before_the_swap_is_served_not_stepped_aside_for() {
+        let hello = |version: &str, protocol_version| Hello {
+            version: version.into(),
+            protocol_version,
+        };
+        let ours = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            hello_verdict(&hello(ours, PROTOCOL_VERSION), None),
+            Verdict::Serve
+        );
+        assert_eq!(
+            hello_verdict(&hello("0.0.1", PROTOCOL_VERSION), None),
+            Verdict::StepAside
+        );
+        // Reconnecting after a swap from 0.0.1: served.
+        assert_eq!(
+            hello_verdict(&hello("0.0.1", PROTOCOL_VERSION), Some("0.0.1")),
+            Verdict::Serve
+        );
+        // Any other release still gets the old rule.
+        assert_eq!(
+            hello_verdict(&hello("0.0.2", PROTOCOL_VERSION), Some("0.0.1")),
+            Verdict::StepAside
+        );
+        // A protocol it can't speak is never served.
+        assert_eq!(
+            hello_verdict(&hello("0.0.1", PROTOCOL_VERSION + 1), Some("0.0.1")),
+            Verdict::OtherProtocol
+        );
+    }
 
     #[test]
     fn events_at_or_below_the_dump_are_dropped_and_later_ones_pass() {
