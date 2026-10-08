@@ -888,9 +888,34 @@ fn focus_search_input() {
     );
 }
 
+/// The monitor the mouse cursor is on, in tao's monitor model. The popup is
+/// summoned by a hotkey or a tray click, so "where the cursor is" is where
+/// the user is looking — on a multi-display desk the primary monitor is
+/// often the laptop screen off to one side.
+#[cfg(target_os = "macos")]
+fn cursor_monitor(window: &Window) -> Option<dioxus::desktop::tao::monitor::MonitorHandle> {
+    use objc2_app_kit::{NSEvent, NSScreen};
+    use objc2_foundation::MainThreadMarker;
+
+    let mtm = MainThreadMarker::new()?;
+    // AppKit's mouseLocation has its origin at the bottom-left of the
+    // screen that owns the menu bar; tao's monitor_from_point wants
+    // CoreGraphics coordinates (top-left origin of that same screen).
+    let loc = NSEvent::mouseLocation();
+    let origin_screen = NSScreen::screens(mtm).firstObject()?;
+    let flipped_y = origin_screen.frame().size.height - loc.y;
+    window.monitor_from_point(loc.x, flipped_y)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cursor_monitor(window: &Window) -> Option<dioxus::desktop::tao::monitor::MonitorHandle> {
+    let pos = window.cursor_position().ok()?;
+    window.monitor_from_point(pos.x, pos.y)
+}
+
 fn position_top_right(window: &Window) {
     let cfg = config::get();
-    let Some(monitor) = window.primary_monitor() else {
+    let Some(monitor) = cursor_monitor(window).or_else(|| window.primary_monitor()) else {
         return;
     };
     let mon_pos = monitor.position();

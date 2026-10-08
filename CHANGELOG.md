@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.3 — 2026-10-07
+
+- **Fix: popup opened on the wrong display.** It was always placed at the
+  top-right of the *primary* monitor, which on a multi-display desk is
+  often the laptop screen off to one side — so ⌘⇧V and the tray click
+  looked like they did nothing. The popup now opens on the monitor the
+  mouse cursor is on, falling back to the primary monitor.
+
 ## v1.2.2 — 2026-10-07
 
 - **Fix: ⌘⇧V showed nothing on most Spaces.** The popup window was bound

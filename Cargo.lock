@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "hoarder"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "auto-launch",
  "chacha20poly1305",
