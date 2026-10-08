@@ -34,6 +34,7 @@ changes on Windows; macOS just draws it as `⌃`.
 
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
+| `Ctrl+Shift+c`   | Copy in the current app (sends ⌘c / Ctrl+c for you), so the whole flow stays on Control |
 | `Ctrl+Shift+v`   | Toggle the popup (rebindable in Settings)                               |
 | `Ctrl+Shift+1..9`| Paste slot N directly, no UI (explicitly bound item, else positional)   |
 
@@ -170,6 +171,9 @@ both the keychain entry and the metadata.
   `global-hotkey`'s accelerator syntax: modifiers joined by `+`, ending
   with the key — e.g. `CmdOrCtrl+Shift+v`, `CmdOrCtrl+Shift+v`, `Ctrl+Space`,
   `Super+P`. `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
+- **Copy** — default `Ctrl+Shift+c`. Hoarder sends the OS copy keystroke
+  to the app you're in; plain `Ctrl+c` is deliberately not used because
+  it is the interrupt key in terminals.
 - **Slot modifier** — the modifier(s) in front of `1`–`9` for the slot
   hotkeys, default `Ctrl+Shift` (so `Ctrl+Shift+1` … `Ctrl+Shift+9`). `CmdOrCtrl+Shift` works too.
 - **Quit** — default `Ctrl+Shift+q`.
@@ -181,8 +185,13 @@ All three are read at startup: **restart Hoarder** after changing them.
 - **History on disk is encrypted.** XChaCha20-Poly1305 with a fresh
   24-byte random nonce per file write. Key is 32 random bytes in
   `~/.hoarder/.key` (mode `0600`).
-- **Secret values never touch disk in plaintext.** They live in the
-  macOS Keychain, fetched on demand.
+- **Secret values never touch disk in plaintext.** They live in the OS
+  keychain, fetched on demand.
+- **Secrets don't stay on the system clipboard.** Saving one clears the
+  clipboard if it still holds the value; pasting one restores whatever
+  was on the clipboard before (or clears it) about half a second after
+  the paste, and Hoarder does not record the secret while it passes
+  through.
 - **Sensitive clipboard payloads are skipped at the source.** Password
   managers tag their clipboard items with community UTIs; Hoarder
   respects them before the text ever enters memory.

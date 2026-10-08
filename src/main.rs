@@ -31,6 +31,8 @@ pub enum Event {
     Show,
     ShowSettings,
     PasteSlot(usize),
+    /// Perform the OS copy in the frontmost app (global copy chord).
+    Copy,
     Quit,
 }
 
@@ -120,6 +122,13 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
     let visible = app::VISIBLE.load(Ordering::Acquire);
     match event {
         Event::Quit => quit_now(),
+        Event::Copy => {
+            // Never needs the popup; the hotkey thread can do it directly.
+            // The global-hotkey layer has already swallowed the chord, so
+            // the modifiers the user is holding don't leak into the synth.
+            thread::spawn(paste::synthesize_copy);
+            return;
+        }
         Event::PasteSlot(n) if !visible => {
             app::paste_slot_direct(n);
             return;
@@ -206,7 +215,10 @@ fn register_hotkeys(cfg: &config::Config, tx: mpsc::Sender<Event>, ctx: &egui::C
 
     // (accelerator, what it does). All three come from config.json so the
     // user can pick modifiers that don't need Shift.
-    let mut bindings: Vec<(String, Event)> = vec![(normalize_accel(&cfg.toggle_hotkey), Event::Toggle)];
+    let mut bindings: Vec<(String, Event)> = vec![
+        (normalize_accel(&cfg.toggle_hotkey), Event::Toggle),
+        (normalize_accel(&cfg.copy_hotkey), Event::Copy),
+    ];
     let slot_mod = normalize_accel(&cfg.slot_modifier);
     for n in 1..=9usize {
         bindings.push((format!("{slot_mod}+{n}"), Event::PasteSlot(n - 1)));

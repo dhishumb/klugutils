@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.4.0 — 2026-10-07
+
+- **`Ctrl+Shift+c` copies.** A global chord that sends the OS copy
+  keystroke (⌘c / Ctrl+c) to the frontmost app, so copy, popup and paste
+  are all on Control. Rebindable in Settings ("Copy"). Plain `Ctrl+c` is
+  not used: it is the interrupt key in terminals.
+
+- **Secrets no longer linger in the system clipboard.** Saving a clip as
+  a secret (`⌃e`) clears the clipboard if it still holds that value.
+  Pasting a secret puts the previous clipboard text back (or clears the
+  clipboard) half a second after the paste, and the watcher skips the
+  secret so it never re-enters history.
+
 ## v2.3.0 — 2026-10-07
 
 - **Control is the leader now, everywhere.** Global: `Ctrl+Shift+v`

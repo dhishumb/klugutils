@@ -320,6 +320,8 @@ impl HoarderApp {
                 self.view = View::Settings;
             }
             Event::PasteSlot(n) => self.paste_slot(ctx, n),
+            // Handled on the bridge thread (main::dispatch); never queued.
+            Event::Copy => {}
             Event::Quit => crate::quit_now(),
         }
     }
@@ -331,18 +333,12 @@ impl HoarderApp {
     fn paste_item(&mut self, ctx: &egui::Context, item: Item) {
         self.hide(ctx);
         focus::restore_prev_app();
-        std::thread::spawn(move || {
-            let text = match item {
-                Item::Entry(e) => e.text.to_string(),
-                Item::Secret(s) => match secrets::fetch(s.id) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("hoarder: secret fetch failed: {e}");
-                        return;
-                    }
-                },
-            };
-            paste::paste_text(text);
+        std::thread::spawn(move || match item {
+            Item::Entry(e) => paste::paste_text(e.text.to_string()),
+            Item::Secret(s) => match secrets::fetch(s.id) {
+                Ok(v) => paste::paste_secret(v),
+                Err(e) => eprintln!("hoarder: secret fetch failed: {e}"),
+            },
         });
     }
 
@@ -666,18 +662,12 @@ pub fn paste_slot_direct(slot: usize) {
         eprintln!("hoarder: slot {} is empty", slot + 1);
         return;
     };
-    std::thread::spawn(move || {
-        let text = match item {
-            SlotItem::Entry(e) => e.text.to_string(),
-            SlotItem::Secret(s) => match secrets::fetch(s.id) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("hoarder: slot secret fetch failed: {e}");
-                    return;
-                }
-            },
-        };
-        paste::paste_text(text);
+    std::thread::spawn(move || match item {
+        SlotItem::Entry(e) => paste::paste_text(e.text.to_string()),
+        SlotItem::Secret(s) => match secrets::fetch(s.id) {
+            Ok(v) => paste::paste_secret(v),
+            Err(e) => eprintln!("hoarder: slot secret fetch failed: {e}"),
+        },
     });
 }
 

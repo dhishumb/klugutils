@@ -316,6 +316,24 @@ mod imp {
 
 pub use imp::*;
 
+/// Run `f` on the main thread and wait for it. macOS Text Services (which
+/// enigo consults to map a letter to a key code) asserts it is on the
+/// main queue and traps otherwise; CGEvent posting itself is fine
+/// anywhere. Elsewhere this just calls `f`.
+#[cfg(target_os = "macos")]
+pub fn on_main_thread<F: FnOnce() + Send>(f: F) {
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        f();
+    } else {
+        dispatch2::DispatchQueue::main().exec_sync(f);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn on_main_thread<F: FnOnce() + Send>(f: F) {
+    f();
+}
+
 /// Render an accelerator string for the UI: `Ctrl+Shift+v` → `⌃⇧v` on
 /// macOS, `Ctrl+Shift+v` elsewhere. Key letters are shown lowercase: a
 /// capital reads as "hold Shift", which these chords never need.

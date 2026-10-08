@@ -29,6 +29,9 @@ pub struct Config {
     pub persist_history: bool,
     pub skip_sensitive_clipboard: bool,
     pub toggle_hotkey: String,
+    /// Global "copy" chord: sends the OS copy keystroke (⌘c / Ctrl+c) to
+    /// the frontmost app so the whole workflow stays on Control.
+    pub copy_hotkey: String,
     /// Modifier(s) for the slot hotkeys: `<slot_modifier>+1` … `+9`.
     pub slot_modifier: String,
     pub quit_hotkey: String,
@@ -60,6 +63,7 @@ impl Default for Config {
             persist_history: true,
             skip_sensitive_clipboard: true,
             toggle_hotkey: "Ctrl+Shift+v".into(),
+            copy_hotkey: "Ctrl+Shift+c".into(),
             slot_modifier: "Ctrl+Shift".into(),
             quit_hotkey: "Ctrl+Shift+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
@@ -155,6 +159,9 @@ impl Config {
             || ["CmdOrCtrl+Shift+V", "CmdOrCtrl+Shift+v", "Alt+V", "CmdOrCtrl+Alt+v"].contains(&t)
         {
             self.toggle_hotkey = d.toggle_hotkey;
+        }
+        if self.copy_hotkey.trim().is_empty() {
+            self.copy_hotkey = d.copy_hotkey;
         }
         let m = self.slot_modifier.trim();
         if m.is_empty() || ["Alt", "CmdOrCtrl+Alt", "CmdOrCtrl+Shift"].contains(&m) {

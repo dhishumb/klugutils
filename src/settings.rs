@@ -151,6 +151,10 @@ impl Panel {
                     let v = cfg.toggle_hotkey.clone();
                     config::update(|c| c.toggle_hotkey = v);
                 }
+                if text_row(ui, "Copy", &mut cfg.copy_hotkey, "Ctrl+Shift+c  (sends the OS copy keystroke)") {
+                    let v = cfg.copy_hotkey.clone();
+                    config::update(|c| c.copy_hotkey = v);
+                }
                 if text_row(ui, "Slot modifier", &mut cfg.slot_modifier, "Ctrl+Shift · CmdOrCtrl+Shift  (+1…9 pastes a slot)") {
                     let v = cfg.slot_modifier.clone();
                     config::update(|c| c.slot_modifier = v);

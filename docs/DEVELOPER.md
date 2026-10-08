@@ -276,7 +276,16 @@ labelled in the UI; `Snapshot::nth` defines their order.
    until the OS makes it key. `FOCUS_GRACE` (500 ms) covers that; without
    it the popup hid itself immediately.
 
-10. **The `keyring` facade pulls in a database**. `keyring` 4 depends on
+10. **enigo must synthesize on the main thread (macOS)**. Mapping a
+    letter to a key code goes through Text Services Manager, which
+    `dispatch_assert_queue`s the main queue and traps (`SIGTRAP`) from any
+    other thread — the process dies with nothing in the log. The Dioxus
+    build got away with it because its tokio tasks ran on the main
+    thread. `paste::synthesize_chord` now hops to the main queue via
+    `platform::on_main_thread` (`dispatch2` `exec_sync`); the sleeps
+    around it stay on the worker thread.
+
+11. **The `keyring` facade pulls in a database**. `keyring` 4 depends on
     an embedded SQL keystore unconditionally, which drags in a C `zstd`
     build that needs a cross C compiler. We depend on `keyring-core` plus
     the one native store crate per platform (`apple-native-keyring-store`,

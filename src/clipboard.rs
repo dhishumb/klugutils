@@ -83,6 +83,25 @@ impl Snapshot {
 }
 
 static STATE: OnceLock<Arc<Mutex<State>>> = OnceLock::new();
+/// Text the watcher must *not* record the next time it sees it. Set
+/// right before we write a secret (or the pre-paste clipboard we put
+/// back afterwards) to the system clipboard ourselves.
+static SUPPRESS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Don't record `text` when it next appears on the clipboard.
+pub fn suppress_capture_of(text: &str) {
+    *SUPPRESS.lock().unwrap() = Some(text.to_string());
+}
+
+fn take_suppressed_if(text: &str) -> bool {
+    let mut g = SUPPRESS.lock().unwrap();
+    if g.as_deref() == Some(text) {
+        *g = None;
+        true
+    } else {
+        false
+    }
+}
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Bumped on every mutation of `State`. The UI polls this (one atomic
 /// load) and only takes a full `snapshot()` when it has changed.
@@ -184,6 +203,10 @@ impl ClipboardHandler for Handler {
                 return;
             }
             if let Ok(text) = ctx.get_text() {
+                if take_suppressed_if(&text) {
+                    eprintln!("hoarder: skipped our own clipboard write");
+                    return;
+                }
                 push_text(text);
             }
         }
@@ -370,6 +393,17 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
     secrets::save_metadata(&refs);
     save_permanent();
     save_history();
+    // The value is still sitting in the system clipboard from the copy
+    // that captured it. Clear it so it can't be pasted by accident or
+    // picked up by another clipboard tool.
+    if let Ok(ctx) = ClipboardContext::new()
+        && ctx.get_text().ok().as_deref() == Some(&*value)
+    {
+        match ctx.clear() {
+            Ok(()) => eprintln!("hoarder: cleared secret from the system clipboard"),
+            Err(e) => eprintln!("hoarder: could not clear clipboard: {e:?}"),
+        }
+    }
     eprintln!("hoarder: saved secret #{id} {label:?}");
     true
 }

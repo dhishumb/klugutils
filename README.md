@@ -39,6 +39,9 @@ per-install key in `~/.hoarder/.key`.
 
 ## Features
 
+- **Control all the way** — `Ctrl+Shift+c` copies in whatever app you're
+  in (Hoarder sends the OS copy keystroke), so ⌘ stays free for apps
+  that use it as a leader.
 - **Global hotkey popup** — `Ctrl+Shift+v` (same on Windows,
   rebindable) opens a focused search palette at the top-right of the
   screen your cursor is on, on any Space / virtual desktop.
