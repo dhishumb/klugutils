@@ -565,7 +565,8 @@ pub struct Auth {
     pub api_key_in: ApiKeyLocation,
     #[serde(default)]
     pub oauth: OAuth2State,
-    /// A token preset by name (`kludge_oauth::PRESETS`): set, the request
+    /// A token preset by key prefix (`JWT` for the profile's
+    /// `JWT_OAUTH_*` keys, `kludge_oauth::discover`): set, the request
     /// sends `Authorization: Bearer <the preset's token>` instead of this
     /// auth. Request state; the token lives in `http/oauth_tokens`.
     #[serde(
@@ -1723,7 +1724,7 @@ impl HttpTab {
         self.request_tab = REQUEST_TABS.iter().position(|t| *t == tab).unwrap_or(0);
     }
 
-    /// A sample profile whose `JWT` preset resolves (the `Password` one
+    /// A sample profile whose `JWT` preset resolves (the `PWD` one
     /// misses keys), the request on preset `JWT`, and the request pane on
     /// `Auth` (OAuth 2.0, the Preset token row selected) or `Headers`
     /// (the virtual `Authorization` row selected). For kludge-core's
@@ -1741,6 +1742,7 @@ impl HttpTab {
                 var("JWT_OAUTH_HOST", "auth.example.test"),
                 var("JWT_OAUTH_CLIENT_ID", "sample-client"),
                 var("JWT_OAUTH_CLIENT_SECRET", "sample-secret"),
+                var("PWD_OAUTH_CLIENT_ID", "sample-client-2"),
             ],
             env: Vec::new(),
             cookies: Vec::new(),
@@ -2683,6 +2685,18 @@ impl HttpTab {
             && self.body_kind == BodyKind::GraphQL
     }
 
+    /// Whether the request pane's cursor is on the Auth tab's Preset
+    /// token row (OAuth 2.0).
+    fn on_auth_preset_row(&self) -> bool {
+        if REQUEST_TABS[self.request_tab] != "Auth" || self.auth.kind != AuthKind::OAuth2 {
+            return false;
+        }
+        let fields = oauth_visible_fields(self.auth.oauth.grant);
+        fields
+            .get(self.auth_cursor.min(fields.len().saturating_sub(1)))
+            .is_some_and(|f| *f == OAuthField::Preset)
+    }
+
     /// Whether `k` / `Up` in the request pane is at the top of what the
     /// sub-tab shows (so it goes up to the URL bar).
     fn request_at_top(&self) -> bool {
@@ -2706,6 +2720,12 @@ impl HttpTab {
     fn handle_request_key(&mut self, code: KeyCode) {
         // The Headers tab's virtual `Authorization` row (token presets).
         if REQUEST_TABS[self.request_tab] == "Headers" && self.handle_preset_row_key(code) {
+            return;
+        }
+        // The Auth tab's Preset token row: `Left` / `Right` move the
+        // choice (elsewhere they step the sub-tab).
+        if matches!(code, KeyCode::Left | KeyCode::Right) && self.on_auth_preset_row() {
+            self.cycle_preset(code == KeyCode::Right);
             return;
         }
         match code {
@@ -3117,7 +3137,7 @@ impl HttpTab {
                         self.auth.oauth.pkce = !self.auth.oauth.pkce;
                         self.dirty = true;
                     }
-                    _ => self.cycle_preset(),
+                    _ => self.cycle_preset(true),
                 }
             }
             // A preset's token, else the form's.
@@ -5497,6 +5517,9 @@ impl Tab for HttpTab {
                             }
                             if matches!(self.auth.kind, AuthKind::OAuth2) {
                                 v.push(("Enter", "grant/preset/pkce"));
+                                if self.on_auth_preset_row() {
+                                    v.push(("Left/Right", "previous/next preset"));
+                                }
                                 v.push(("f", "fetch"));
                                 v.push(("g", "auth url"));
                                 v.push(("o", "clear"));
@@ -5846,6 +5869,7 @@ impl Tab for HttpTab {
                     ("(Auth) e / Enter", "Edit focused field"),
                     ("(Auth API key) Enter", "Toggle Header / Query placement (on its row)"),
                     ("(Auth OAuth) Enter", "Cycle grant / preset, toggle PKCE (on its row)"),
+                    ("(Auth Preset token) Left / Right", "Previous / next token preset (on its row)"),
                     ("(Headers token preset row) t / Enter", "Token preset: off / next"),
                     ("(Settings) t / Enter", "Toggle Follow redirects (on its row)"),
                     ("(Auth OAuth) f", "Fetch token (any grant)"),
@@ -7096,7 +7120,7 @@ impl HttpTab {
                     ),
                 ]),
             ],
-            AuthKind::OAuth2 => self.render_oauth_lines(cursor, editing),
+            AuthKind::OAuth2 => self.render_oauth_lines(cursor, editing, inner.width as usize),
         };
         let mut lines = lines;
         if !self.auth.preset.is_empty() && self.auth.kind != AuthKind::OAuth2 {
@@ -7105,7 +7129,7 @@ impl HttpTab {
                 Line::styled(
                     format!(
                         "token preset {} replaces this auth (Headers: t on Authorization cycles it)",
-                        self.auth.preset
+                        self.preset_display(&self.auth.preset)
                     ),
                     Style::default().fg(Color::LightYellow).italic(),
                 ),
@@ -7115,7 +7139,12 @@ impl HttpTab {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 
-    fn render_oauth_lines(&self, cursor: usize, editing: Option<EditTarget>) -> Vec<Line<'static>> {
+    fn render_oauth_lines(
+        &self,
+        cursor: usize,
+        editing: Option<EditTarget>,
+        width: usize,
+    ) -> Vec<Line<'static>> {
         let fields = oauth_visible_fields(self.auth.oauth.grant);
         let cur = cursor.min(fields.len().saturating_sub(1));
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -7142,11 +7171,9 @@ impl HttpTab {
                     ));
                 }
                 OAuthField::Preset => {
-                    let (more, below) = self.preset_auth_spans(selected);
-                    spans.extend(more);
-                    lines.push(Line::from(spans));
-                    lines.extend(below);
-                    continue;
+                    // One line: `off` and the presets, the choice in
+                    // brackets (2 + 14 columns of prefix and label).
+                    spans.extend(self.preset_auth_spans(width.saturating_sub(16)));
                 }
                 OAuthField::Pkce => {
                     spans.push(Span::styled(

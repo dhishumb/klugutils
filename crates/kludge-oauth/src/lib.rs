@@ -1,42 +1,56 @@
-//! OAuth token presets: a named token endpoint configured from profile
-//! keys instead of the Auth form.
+//! OAuth token presets: a token endpoint configured from profile keys
+//! instead of the Auth form.
 //!
-//! A [`Preset`] (the table is [`presets::PRESETS`], the overlay point) says
-//! which grant it runs, how the body is shaped and what it defaults. A
-//! request picks one by name; at send time the HTTP tab resolves it
-//! against the merged HTTP profile ([`PresetConfig::from_profile`]),
-//! builds the token request ([`PresetConfig::request`]), sends it itself
-//! (this crate has no HTTP client), reads the answer
-//! ([`PresetConfig::parse_response`]) and caches the token under
-//! [`PresetConfig::cache_key`].
+//! There is no preset table. A preset **is** a key prefix in the HTTP
+//! profile: every `<PREFIX>` (ASCII `[A-Z0-9_]+`) that has a non-empty
+//! `<PREFIX>_OAUTH_CLIENT_ID`, `_OAUTH_URL` or `_OAUTH_HOST` is one
+//! ([`discover`]). A request stores the prefix; at send time the HTTP tab
+//! resolves it against the merged HTTP profile
+//! ([`PresetConfig::from_profile`]), builds the token request
+//! ([`PresetConfig::request`]), sends it itself (this crate has no HTTP
+//! client), reads the answer ([`PresetConfig::parse_response`]) and
+//! caches the token under [`PresetConfig::cache_key`].
 //!
-//! Profile keys, for a preset whose `key_prefix` is `JWT` (an empty value
-//! counts as absent):
+//! Profile keys, for prefix `JWT` (an empty value counts as absent):
 //!
-//! | key | grant | |
+//! | key | required | default |
 //! | --- | --- | --- |
-//! | `JWT_OAUTH_URL` | both | the token URL; wins over host + path |
-//! | `JWT_OAUTH_HOST` + `JWT_OAUTH_TOKEN_PATH` | both | the URL in two parts (`https://` added to a bare host) |
-//! | `JWT_OAUTH_CLIENT_ID` | both | required |
-//! | `JWT_OAUTH_CLIENT_SECRET` | client credentials: required; password: optional | |
-//! | `JWT_OAUTH_USERNAME` / `JWT_OAUTH_PASSWORD` | password: required | |
-//! | `JWT_OAUTH_SCOPE` | both | optional; overrides the preset's default scope |
+//! | `JWT_OAUTH_CLIENT_ID` | always | |
+//! | `JWT_OAUTH_URL` | this or `_HOST` | the token URL; wins over host + path |
+//! | `JWT_OAUTH_HOST` | this or `_URL` | `https://` added to a bare host |
+//! | `JWT_OAUTH_TOKEN_PATH` | no | `/oauth2/token` |
+//! | `JWT_OAUTH_GRANT` | no | `password` when USERNAME and PASSWORD are set, else `client_credentials` |
+//! | `JWT_OAUTH_CLIENT_SECRET` | client credentials | (password: optional) |
+//! | `JWT_OAUTH_USERNAME` / `JWT_OAUTH_PASSWORD` | password | |
+//! | `JWT_OAUTH_SCOPE` | no | none |
+//! | `JWT_OAUTH_AUDIENCE` | no | none (sent as `audience`) |
+//! | `JWT_OAUTH_PAYLOAD` | no | `form` (or `json`) |
+//! | `JWT_OAUTH_EXTRA` | no | none: `k=v,k2=v2` (`\,` a comma, `{{KEY}}` a profile key) |
+//! | `JWT_OAUTH_TTL_SECS` | no | `3600` (when the answer has no `expires_in`) |
+//! | `JWT_OAUTH_NAME` | no | the prefix title-cased (display only) |
+//! | `JWT_OAUTH_ORDER` | no | after the ordered ones (display order) |
 //!
-//! A preset's `default_*` fill a key that is absent. Nothing here reads
-//! the process environment: the inputs are the map the caller passes.
-//! No `Debug` of a type here prints a secret or a token.
+//! Nothing here reads the process environment: the inputs are the map
+//! the caller passes. No `Debug` of a type here prints a secret or a
+//! token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use sha2::{Digest, Sha256};
 
-pub mod presets;
-
-pub use presets::PRESETS;
-
 /// What a secret or a token is drawn as.
 pub const MASK: &str = "********";
+
+/// The token path when `<PREFIX>_OAUTH_TOKEN_PATH` is absent.
+pub const DEFAULT_TOKEN_PATH: &str = "/oauth2/token";
+
+/// The token lifetime when the answer has no `expires_in` and
+/// `<PREFIX>_OAUTH_TTL_SECS` is absent.
+pub const DEFAULT_TTL_SECS: u64 = 3600;
+
+/// The key suffixes whose non-empty value makes a prefix a preset.
+pub const TRIGGER_SUFFIXES: [&str; 3] = ["CLIENT_ID", "URL", "HOST"];
 
 /// The OAuth grant a preset runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,102 +78,182 @@ pub enum Payload {
     Json,
 }
 
-/// An extra body field's value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    /// Always this text.
-    Const(&'static str),
-    /// `<PREFIX>_OAUTH_<suffix>` from the profile; left out when absent.
-    Profile(&'static str),
-}
-
-/// One named token preset (see the table in `presets.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Preset {
-    /// What a request stores and the tab draws (ASCII, unique).
-    pub name: &'static str,
-    /// The profile keys' prefix (`JWT` -> `JWT_OAUTH_URL`).
-    pub key_prefix: &'static str,
-    pub grant: Grant,
-    /// The full token URL when `<PREFIX>_OAUTH_URL` is absent.
-    pub default_url: Option<&'static str>,
-    /// The host when `<PREFIX>_OAUTH_HOST` is absent.
-    pub default_host: Option<&'static str>,
-    /// The token path when `<PREFIX>_OAUTH_TOKEN_PATH` is absent.
-    pub default_token_path: Option<&'static str>,
-    /// The scope when `<PREFIX>_OAUTH_SCOPE` is absent.
-    pub default_scope: Option<&'static str>,
-    pub payload: Payload,
-    /// More body fields, `(name, value)`.
-    pub extra_fields: &'static [(&'static str, Field)],
-    /// The token's lifetime when the answer has no `expires_in`.
-    pub fallback_ttl_secs: u64,
-}
-
-impl Preset {
-    /// The profile key `<PREFIX>_OAUTH_<suffix>`.
-    pub fn key(&self, suffix: &str) -> String {
-        format!("{}_OAUTH_{suffix}", self.key_prefix)
-    }
-}
-
-/// Every preset, in display order.
-pub fn presets() -> &'static [Preset] {
-    PRESETS
-}
-
-/// The preset named `name` (any case).
-pub fn find(name: &str) -> Option<&'static Preset> {
-    PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
-}
-
-/// Why a preset can't be used: the first profile key it needs that is
-/// missing (empty `key`: no preset by that name).
+/// A preset found in a profile: its key prefix and the name it is drawn
+/// with.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MissingKey {
-    pub preset: String,
-    pub key: String,
+pub struct PresetId {
+    /// `AZURE` for the `AZURE_OAUTH_*` keys; what a request stores.
+    pub prefix: String,
+    /// `<PREFIX>_OAUTH_NAME`, else the prefix title-cased.
+    pub name: String,
 }
 
-impl fmt::Display for MissingKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.key.is_empty() {
-            write!(f, "no token preset named `{}`", self.preset)
-        } else {
-            write!(f, "set {} in the HTTP profile", self.key)
+/// The profile key `<PREFIX>_OAUTH_<suffix>`.
+pub fn key(prefix: &str, suffix: &str) -> String {
+    format!("{prefix}_OAUTH_{suffix}")
+}
+
+/// Whether `s` is a valid key prefix: non-empty ASCII `[A-Z0-9_]`.
+pub fn is_prefix(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// `stored` (a request's preset, any case) as a key prefix, or `None`
+/// when it can't be one.
+pub fn normalize_prefix(stored: &str) -> Option<String> {
+    let p = stored.trim().to_ascii_uppercase();
+    is_prefix(&p).then_some(p)
+}
+
+/// The prefix title-cased per `_`-separated word: a word with a digit or
+/// of at most 3 characters stays as it is (`B2B`, `JWT`, `DX`), the rest
+/// get one capital (`AZURE` -> `Azure`); words are joined with a space.
+pub fn title_case(prefix: &str) -> String {
+    prefix
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            if w.len() <= 3 || w.bytes().any(|b| b.is_ascii_digit()) {
+                w.to_string()
+            } else {
+                let lower = w.to_ascii_lowercase();
+                let mut c = lower.chars();
+                match c.next() {
+                    Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The name preset `prefix` is drawn with: `<PREFIX>_OAUTH_NAME`, else
+/// [`title_case`].
+pub fn display_name(prefix: &str, vars: &BTreeMap<String, String>) -> String {
+    get(vars, &key(prefix, "NAME")).unwrap_or_else(|| title_case(prefix))
+}
+
+/// Every preset in `vars`: each valid prefix with a non-empty
+/// `_OAUTH_CLIENT_ID`, `_OAUTH_URL` or `_OAUTH_HOST`, ordered by
+/// `_OAUTH_ORDER` (an integer; absent or unreadable ones go last) and then
+/// by display name.
+pub fn discover(vars: &BTreeMap<String, String>) -> Vec<PresetId> {
+    let mut prefixes: BTreeSet<String> = BTreeSet::new();
+    for (k, v) in vars {
+        if v.trim().is_empty() {
+            continue;
+        }
+        let Some(head) = TRIGGER_SUFFIXES
+            .iter()
+            .find_map(|s| k.strip_suffix(s).and_then(|h| h.strip_suffix("_OAUTH_")))
+        else {
+            continue;
+        };
+        if is_prefix(head) && !prefixes.contains(head) {
+            prefixes.insert(head.to_string());
+        }
+    }
+    let mut out: Vec<(Option<i64>, PresetId)> = prefixes
+        .into_iter()
+        .map(|prefix| {
+            let order = get(vars, &key(&prefix, "ORDER")).and_then(|o| o.parse().ok());
+            let name = display_name(&prefix, vars);
+            (order, PresetId { prefix, name })
+        })
+        .collect();
+    out.sort_by(|(oa, a), (ob, b)| {
+        (oa.is_none(), oa, a.name.to_ascii_lowercase(), &a.prefix).cmp(&(
+            ob.is_none(),
+            ob,
+            b.name.to_ascii_lowercase(),
+            &b.prefix,
+        ))
+    });
+    out.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Why a preset can't be used. `Display` is what the HTTP tab shows after
+/// `preset <name>: `; it names the key, never its value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresetError {
+    /// A required key is absent (or blank).
+    Missing { preset: String, key: String },
+    /// A key holds a value the engine can't use; `expected` says what
+    /// it takes.
+    Invalid {
+        preset: String,
+        key: String,
+        expected: &'static str,
+    },
+    /// The stored preset can't be a key prefix.
+    BadName(String),
+}
+
+impl PresetError {
+    /// The key the user has to set ("" for a bad name).
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Missing { key, .. } | Self::Invalid { key, .. } => key,
+            Self::BadName(_) => "",
         }
     }
 }
 
-impl std::error::Error for MissingKey {}
+impl fmt::Display for PresetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing { key, .. } => write!(f, "set {key} in the HTTP profile"),
+            Self::Invalid { key, expected, .. } => {
+                write!(f, "set {key} to {expected} in the HTTP profile")
+            }
+            Self::BadName(n) => write!(f, "no token preset named `{n}`"),
+        }
+    }
+}
+
+impl std::error::Error for PresetError {}
 
 /// A preset resolved against a profile: everything its token request
 /// needs. `Debug` masks the secrets.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PresetConfig {
-    preset: &'static Preset,
+    prefix: String,
+    name: String,
+    grant: Grant,
+    payload: Payload,
     url: String,
     client_id: String,
     client_secret: String,
     scope: String,
     username: String,
     password: String,
-    /// Extra body fields, resolved.
+    audience: String,
+    /// `_OAUTH_EXTRA`'s body fields, resolved.
     extra: Vec<(String, String)>,
+    ttl_secs: u64,
 }
 
 impl fmt::Debug for PresetConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mask = |s: &str| if s.is_empty() { "" } else { MASK };
+        let extra: Vec<(&str, &str)> = self.extra.iter().map(|(k, _)| (k.as_str(), MASK)).collect();
         f.debug_struct("PresetConfig")
-            .field("preset", &self.preset.name)
+            .field("prefix", &self.prefix)
+            .field("name", &self.name)
+            .field("grant", &self.grant)
+            .field("payload", &self.payload)
             .field("url", &self.url)
             .field("client_id", &self.client_id)
             .field("client_secret", &mask(&self.client_secret))
             .field("scope", &self.scope)
             .field("username", &self.username)
             .field("password", &mask(&self.password))
-            .field("extra", &self.extra)
+            .field("audience", &self.audience)
+            .field("extra", &extra)
+            .field("ttl_secs", &self.ttl_secs)
             .finish()
     }
 }
@@ -221,38 +315,113 @@ fn join_url(host: &str, path: &str) -> String {
     format!("{host}/{}", path.trim_start_matches('/'))
 }
 
+/// Why `_OAUTH_EXTRA` can't be read: a malformed item, or a `{{KEY}}`
+/// that names an absent key.
+enum ExtraError {
+    Malformed,
+    Missing(String),
+}
+
+/// `k=v,k2=v2` -> pairs: `\,` is a literal comma, blank items are
+/// skipped, keys and values are trimmed, and `{{KEY}}` in a value is
+/// `KEY` from `vars`.
+fn parse_extra(
+    text: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, ExtraError> {
+    let mut items = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&',') => {
+                chars.next();
+                items.last_mut().unwrap().push(',');
+            }
+            ',' => items.push(String::new()),
+            c => items.last_mut().unwrap().push(c),
+        }
+    }
+    let mut out = Vec::new();
+    for item in items {
+        if item.trim().is_empty() {
+            continue;
+        }
+        let (k, v) = item.split_once('=').ok_or(ExtraError::Malformed)?;
+        let k = k.trim();
+        if k.is_empty() {
+            return Err(ExtraError::Malformed);
+        }
+        out.push((k.to_string(), substitute(v.trim(), vars)?));
+    }
+    Ok(out)
+}
+
+/// `{{KEY}}` -> `KEY`'s value from `vars` (absent: the error names it).
+fn substitute(v: &str, vars: &BTreeMap<String, String>) -> Result<String, ExtraError> {
+    let mut out = String::new();
+    let mut rest = v;
+    while let Some(i) = rest.find("{{") {
+        let Some(j) = rest[i + 2..].find("}}") else {
+            break;
+        };
+        out.push_str(&rest[..i]);
+        let name = rest[i + 2..i + 2 + j].trim();
+        out.push_str(&get(vars, name).ok_or_else(|| ExtraError::Missing(name.to_string()))?);
+        rest = &rest[i + 2 + j + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 impl PresetConfig {
-    /// Resolve preset `name` against `vars` (the merged HTTP profile):
-    /// the first missing required key is the error.
+    /// Resolve preset `prefix` (any case) against `vars` (the merged HTTP
+    /// profile). Check order: CLIENT_ID, URL (or HOST), GRANT, PAYLOAD,
+    /// CLIENT_SECRET (client credentials) or USERNAME + PASSWORD
+    /// (password), EXTRA, TTL_SECS; the first problem is the error.
     pub fn from_profile(
-        name: &str,
+        prefix: &str,
         vars: &BTreeMap<String, String>,
-    ) -> Result<PresetConfig, MissingKey> {
-        let Some(p) = find(name) else {
-            return Err(MissingKey {
-                preset: name.to_string(),
-                key: String::new(),
-            });
+    ) -> Result<PresetConfig, PresetError> {
+        let Some(p) = normalize_prefix(prefix) else {
+            return Err(PresetError::BadName(prefix.to_string()));
         };
-        let missing = |suffix: &str| MissingKey {
-            preset: p.name.to_string(),
-            key: p.key(suffix),
+        let k = |suffix: &str| key(&p, suffix);
+        let missing = |suffix: &str| PresetError::Missing {
+            preset: p.clone(),
+            key: k(suffix),
         };
-        let url = match get(vars, &p.key("URL")).or(p.default_url.map(str::to_string)) {
+        let invalid = |suffix: &str, expected: &'static str| PresetError::Invalid {
+            preset: p.clone(),
+            key: k(suffix),
+            expected,
+        };
+        let client_id = get(vars, &k("CLIENT_ID")).ok_or_else(|| missing("CLIENT_ID"))?;
+        let url = match get(vars, &k("URL")) {
             Some(u) => u,
             None => {
-                let host = get(vars, &p.key("HOST"))
-                    .or(p.default_host.map(str::to_string))
-                    .ok_or_else(|| missing("URL"))?;
-                let path = get(vars, &p.key("TOKEN_PATH"))
-                    .or(p.default_token_path.map(str::to_string))
-                    .ok_or_else(|| missing("TOKEN_PATH"))?;
+                let host = get(vars, &k("HOST")).ok_or_else(|| missing("URL"))?;
+                let path =
+                    get(vars, &k("TOKEN_PATH")).unwrap_or_else(|| DEFAULT_TOKEN_PATH.to_string());
                 join_url(&host, &path)
             }
         };
-        let client_id = get(vars, &p.key("CLIENT_ID")).ok_or_else(|| missing("CLIENT_ID"))?;
-        let client_secret = get(vars, &p.key("CLIENT_SECRET"));
-        let (client_secret, username, password) = match p.grant {
+        let username = get(vars, &k("USERNAME"));
+        let password = get(vars, &k("PASSWORD"));
+        let grant = match get(vars, &k("GRANT")).map(|g| g.to_ascii_lowercase()) {
+            None if username.is_some() && password.is_some() => Grant::Password,
+            None => Grant::ClientCredentials,
+            Some(g) if g == "client_credentials" => Grant::ClientCredentials,
+            Some(g) if g == "password" => Grant::Password,
+            Some(_) => return Err(invalid("GRANT", "client_credentials or password")),
+        };
+        let payload = match get(vars, &k("PAYLOAD")).map(|g| g.to_ascii_lowercase()) {
+            None => Payload::Form,
+            Some(v) if v == "form" => Payload::Form,
+            Some(v) if v == "json" => Payload::Json,
+            Some(_) => return Err(invalid("PAYLOAD", "form or json")),
+        };
+        let client_secret = get(vars, &k("CLIENT_SECRET"));
+        let (client_secret, username, password) = match grant {
             Grant::ClientCredentials => (
                 client_secret.ok_or_else(|| missing("CLIENT_SECRET"))?,
                 String::new(),
@@ -260,41 +429,61 @@ impl PresetConfig {
             ),
             Grant::Password => (
                 client_secret.unwrap_or_default(),
-                get(vars, &p.key("USERNAME")).ok_or_else(|| missing("USERNAME"))?,
-                get(vars, &p.key("PASSWORD")).ok_or_else(|| missing("PASSWORD"))?,
+                username.ok_or_else(|| missing("USERNAME"))?,
+                password.ok_or_else(|| missing("PASSWORD"))?,
             ),
         };
-        let scope = get(vars, &p.key("SCOPE"))
-            .or(p.default_scope.map(str::to_string))
-            .unwrap_or_default();
-        let extra = p
-            .extra_fields
-            .iter()
-            .filter_map(|(k, f)| match f {
-                Field::Const(v) => Some((k.to_string(), v.to_string())),
-                Field::Profile(s) => get(vars, &p.key(s)).map(|v| (k.to_string(), v)),
-            })
-            .collect();
+        let extra = match get(vars, &k("EXTRA")) {
+            None => Vec::new(),
+            Some(t) => parse_extra(&t, vars).map_err(|e| match e {
+                ExtraError::Malformed => invalid("EXTRA", "k=v,k2=v2"),
+                ExtraError::Missing(name) => PresetError::Missing {
+                    preset: p.clone(),
+                    key: name,
+                },
+            })?,
+        };
+        let ttl_secs = match get(vars, &k("TTL_SECS")) {
+            None => DEFAULT_TTL_SECS,
+            Some(t) => t
+                .parse()
+                .map_err(|_| invalid("TTL_SECS", "a number of seconds"))?,
+        };
         Ok(PresetConfig {
-            preset: p,
+            name: display_name(&p, vars),
+            prefix: p.clone(),
+            grant,
+            payload,
             url,
             client_id,
             client_secret,
-            scope,
+            scope: get(vars, &k("SCOPE")).unwrap_or_default(),
             username,
             password,
+            audience: get(vars, &k("AUDIENCE")).unwrap_or_default(),
             extra,
+            ttl_secs,
         })
     }
 
-    /// The preset this came from.
-    pub fn preset(&self) -> &'static Preset {
-        self.preset
+    /// The key prefix (`JWT`).
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
-    /// The preset's name.
-    pub fn name(&self) -> &'static str {
-        self.preset.name
+    /// The display name ([`display_name`]).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The grant it runs.
+    pub fn grant(&self) -> Grant {
+        self.grant
+    }
+
+    /// How the body is encoded.
+    pub fn payload(&self) -> Payload {
+        self.payload
     }
 
     /// The token URL.
@@ -307,6 +496,11 @@ impl PresetConfig {
         &self.scope
     }
 
+    /// The lifetime a token without `expires_in` gets.
+    pub fn ttl_secs(&self) -> u64 {
+        self.ttl_secs
+    }
+
     fn body_fields(&self, grant: (&str, Vec<(String, String)>)) -> Vec<(String, String)> {
         let mut f = vec![("grant_type".to_string(), grant.0.to_string())];
         f.extend(grant.1);
@@ -317,12 +511,15 @@ impl PresetConfig {
         if !self.scope.is_empty() {
             f.push(("scope".into(), self.scope.clone()));
         }
+        if !self.audience.is_empty() {
+            f.push(("audience".into(), self.audience.clone()));
+        }
         f.extend(self.extra.iter().cloned());
         f
     }
 
     fn build(&self, fields: Vec<(String, String)>) -> TokenRequest {
-        let (ct, body) = match self.preset.payload {
+        let (ct, body) = match self.payload {
             Payload::Form => (
                 "application/x-www-form-urlencoded",
                 fields
@@ -355,14 +552,14 @@ impl PresetConfig {
 
     /// The token request the preset's grant makes.
     pub fn request(&self) -> TokenRequest {
-        let grant = match self.preset.grant {
+        let grant = match self.grant {
             Grant::ClientCredentials => Vec::new(),
             Grant::Password => vec![
                 ("username".into(), self.username.clone()),
                 ("password".into(), self.password.clone()),
             ],
         };
-        self.build(self.body_fields((self.preset.grant.grant_type(), grant)))
+        self.build(self.body_fields((self.grant.grant_type(), grant)))
     }
 
     /// The `refresh_token` grant for a token this preset got before.
@@ -372,29 +569,29 @@ impl PresetConfig {
     }
 
     /// Read the token endpoint's answer; no `expires_in` = the preset's
-    /// `fallback_ttl_secs`.
+    /// TTL ([`PresetConfig::ttl_secs`]).
     pub fn parse_response(&self, body: &[u8]) -> Result<Token, String> {
         let mut t = parse_token_response(body)?;
         if t.expires_in.is_none() {
-            t.expires_in = Some(self.preset.fallback_ttl_secs);
+            t.expires_in = Some(self.ttl_secs);
         }
         Ok(t)
     }
 
-    /// `preset:<name>:<sha256 of every resolved input, secrets included>`:
-    /// two configurations differing anywhere never share a token, equal
-    /// ones do. Not for display.
+    /// `preset:<PREFIX>:<sha256 of every resolved input, secrets
+    /// included>`: two configurations differing anywhere never share a
+    /// token, equal ones do. Not for display.
     pub fn cache_key(&self) -> String {
         let mut h = Sha256::new();
-        let p = self.preset;
-        let grant = format!("{:?}", p.grant);
-        let payload = format!("{:?}", p.payload);
+        let grant = format!("{:?}", self.grant);
+        let payload = format!("{:?}", self.payload);
+        let ttl = self.ttl_secs.to_string();
         let mut part = |s: &str| {
             h.update((s.len() as u64).to_le_bytes());
             h.update(s.as_bytes());
         };
         for s in [
-            p.name,
+            self.prefix.as_str(),
             grant.as_str(),
             payload.as_str(),
             &self.url,
@@ -403,22 +600,28 @@ impl PresetConfig {
             &self.scope,
             &self.username,
             &self.password,
+            &self.audience,
+            &ttl,
         ] {
             part(s);
         }
+        part(&self.extra.len().to_string());
         for (k, v) in &self.extra {
             part(k);
             part(v);
         }
         let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        format!("preset:{}:{hex}", p.name)
+        format!("preset:{}:{hex}", self.prefix)
     }
 
-    /// `text` with the client secret, the password and `extra` secrets
-    /// replaced by [`MASK`] (an error the server echoed).
+    /// `text` with the client secret, the password and every `EXTRA`
+    /// value replaced by [`MASK`] (an error the server echoed).
     pub fn scrub(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for s in [&self.client_secret, &self.password] {
+        let secrets = [&self.client_secret, &self.password]
+            .into_iter()
+            .chain(self.extra.iter().map(|(_, v)| v));
+        for s in secrets {
             if s.len() >= 3 {
                 out = out.replace(s.as_str(), MASK);
             }
@@ -483,420 +686,4 @@ fn form_encode(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn complete(p: &Preset) -> BTreeMap<String, String> {
-        [
-            ("URL", "https://auth.example.test/token"),
-            ("CLIENT_ID", "client-a"),
-            ("CLIENT_SECRET", "s3cret-a"),
-            ("USERNAME", "user-a"),
-            ("PASSWORD", "pw-a"),
-            ("SCOPE", "read"),
-            ("AUDIENCE", "api"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (p.key(k), v.to_string()))
-        .collect()
-    }
-
-    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    /// The test-only JSON preset (the home table ships form ones).
-    static JSON_PRESET: Preset = Preset {
-        name: "JsonTest",
-        key_prefix: "JT",
-        grant: Grant::ClientCredentials,
-        default_url: Some("https://default.example.test/t"),
-        default_host: None,
-        default_token_path: None,
-        default_scope: Some("all"),
-        payload: Payload::Json,
-        extra_fields: &[
-            ("tenant", Field::Const("t1")),
-            ("aud", Field::Profile("AUD")),
-        ],
-        fallback_ttl_secs: 60,
-    };
-
-    fn json_config(vars: &BTreeMap<String, String>) -> PresetConfig {
-        // `from_profile` only knows the table; build this one by hand the
-        // same way.
-        let p = &JSON_PRESET;
-        let get = |s: &str| get(vars, &p.key(s));
-        PresetConfig {
-            preset: p,
-            url: get("URL").unwrap_or_else(|| p.default_url.unwrap().to_string()),
-            client_id: get("CLIENT_ID").unwrap(),
-            client_secret: get("CLIENT_SECRET").unwrap(),
-            scope: get("SCOPE").unwrap_or_else(|| "all".into()),
-            username: String::new(),
-            password: String::new(),
-            extra: vec![("tenant".into(), "t1".into())],
-        }
-    }
-
-    #[test]
-    fn every_preset_parses_from_a_complete_map() {
-        for p in PRESETS {
-            let c = PresetConfig::from_profile(p.name, &complete(p))
-                .unwrap_or_else(|e| panic!("{}: {e}", p.name));
-            assert_eq!(c.name(), p.name);
-            assert_eq!(c.url(), "https://auth.example.test/token");
-            assert_eq!(c.scope(), "read");
-            // Any case finds it.
-            assert!(PresetConfig::from_profile(&p.name.to_lowercase(), &complete(p)).is_ok());
-        }
-        let e = PresetConfig::from_profile("nope", &BTreeMap::new()).unwrap_err();
-        assert_eq!(e.to_string(), "no token preset named `nope`");
-    }
-
-    #[test]
-    fn each_missing_required_key_names_itself() {
-        for p in PRESETS {
-            let required: &[&str] = match p.grant {
-                Grant::ClientCredentials => &["CLIENT_ID", "CLIENT_SECRET"],
-                Grant::Password => &["CLIENT_ID", "USERNAME", "PASSWORD"],
-            };
-            for k in required {
-                for absent in [None, Some("  ")] {
-                    let mut m = complete(p);
-                    match absent {
-                        None => m.remove(&p.key(k)),
-                        Some(v) => m.insert(p.key(k), v.into()),
-                    };
-                    let e = PresetConfig::from_profile(p.name, &m).unwrap_err();
-                    assert_eq!(
-                        e.to_string(),
-                        format!("set {}_OAUTH_{k} in the HTTP profile", p.key_prefix),
-                        "{}",
-                        p.name
-                    );
-                }
-            }
-            // Optional ones are optional.
-            let mut m = complete(p);
-            m.remove(&p.key("SCOPE"));
-            if p.grant == Grant::Password {
-                m.remove(&p.key("CLIENT_SECRET"));
-            }
-            assert!(PresetConfig::from_profile(p.name, &m).is_ok(), "{}", p.name);
-        }
-        // No URL and no host: the URL key is the one asked for; a host
-        // with no path (and no default path) asks for the path.
-        let mut m = complete(&PRESETS[1]);
-        m.remove("PWD_OAUTH_URL");
-        assert_eq!(
-            PresetConfig::from_profile("Password", &m)
-                .unwrap_err()
-                .to_string(),
-            "set PWD_OAUTH_URL in the HTTP profile"
-        );
-        m.insert("PWD_OAUTH_HOST".into(), "auth.example.test".into());
-        assert_eq!(
-            PresetConfig::from_profile("Password", &m)
-                .unwrap_err()
-                .to_string(),
-            "set PWD_OAUTH_TOKEN_PATH in the HTTP profile"
-        );
-        m.insert("PWD_OAUTH_TOKEN_PATH".into(), "/t".into());
-        assert_eq!(
-            PresetConfig::from_profile("Password", &m).unwrap().url(),
-            "https://auth.example.test/t"
-        );
-    }
-
-    #[test]
-    fn the_url_beats_host_and_path_and_the_default_path_fills_in() {
-        let mut m = map(&[
-            ("JWT_OAUTH_HOST", "https://host.example.test/"),
-            ("JWT_OAUTH_TOKEN_PATH", "/custom/token"),
-            ("JWT_OAUTH_CLIENT_ID", "c"),
-            ("JWT_OAUTH_CLIENT_SECRET", "s"),
-        ]);
-        let c = PresetConfig::from_profile("JWT", &m).unwrap();
-        assert_eq!(c.url(), "https://host.example.test/custom/token");
-        m.remove("JWT_OAUTH_TOKEN_PATH");
-        let c = PresetConfig::from_profile("JWT", &m).unwrap();
-        assert_eq!(
-            c.url(),
-            "https://host.example.test/oauth/token",
-            "the default path"
-        );
-        m.insert("JWT_OAUTH_URL".into(), "http://127.0.0.1:9/full".into());
-        let c = PresetConfig::from_profile("JWT", &m).unwrap();
-        assert_eq!(c.url(), "http://127.0.0.1:9/full", "the URL wins");
-    }
-
-    #[test]
-    fn scope_default_versus_override() {
-        let mut m = complete(&PRESETS[1]);
-        m.remove("PWD_OAUTH_SCOPE");
-        assert_eq!(
-            PresetConfig::from_profile("Password", &m).unwrap().scope(),
-            "openid"
-        );
-        m.insert("PWD_OAUTH_SCOPE".into(), "".into());
-        assert_eq!(
-            PresetConfig::from_profile("Password", &m).unwrap().scope(),
-            "openid",
-            "empty = absent"
-        );
-        m.insert("PWD_OAUTH_SCOPE".into(), "write".into());
-        assert_eq!(
-            PresetConfig::from_profile("Password", &m).unwrap().scope(),
-            "write"
-        );
-        let mut m = complete(&PRESETS[0]);
-        m.remove("JWT_OAUTH_SCOPE");
-        assert_eq!(PresetConfig::from_profile("JWT", &m).unwrap().scope(), "");
-        assert!(
-            !PresetConfig::from_profile("JWT", &m)
-                .unwrap()
-                .request()
-                .body
-                .contains("scope"),
-            "no scope field when there is none"
-        );
-    }
-
-    #[test]
-    fn form_and_json_bodies() {
-        let c = PresetConfig::from_profile("Password", &complete(&PRESETS[1])).unwrap();
-        let r = c.request();
-        assert_eq!(r.method, "POST");
-        assert_eq!(r.url, "https://auth.example.test/token");
-        assert!(r.headers.contains(&(
-            "Content-Type".into(),
-            "application/x-www-form-urlencoded".into()
-        )));
-        assert_eq!(
-            r.body,
-            "grant_type=password&username=user-a&password=pw-a&client_id=client-a\
-             &client_secret=s3cret-a&scope=read&audience=api"
-        );
-        let jwt = PresetConfig::from_profile("JWT", &complete(&PRESETS[0])).unwrap();
-        assert_eq!(
-            jwt.request().body,
-            "grant_type=client_credentials&client_id=client-a&client_secret=s3cret-a&scope=read"
-        );
-        // Encoding.
-        let mut m = complete(&PRESETS[0]);
-        m.insert("JWT_OAUTH_SCOPE".into(), "a b&c".into());
-        let r = PresetConfig::from_profile("JWT", &m).unwrap().request();
-        assert!(r.body.ends_with("scope=a+b%26c"), "{}", r.body);
-        // The refresh grant.
-        let rr = jwt.refresh_request("r-1");
-        assert!(
-            rr.body
-                .starts_with("grant_type=refresh_token&refresh_token=r-1&client_id=client-a")
-        );
-
-        let j = json_config(&map(&[
-            ("JT_OAUTH_CLIENT_ID", "c"),
-            ("JT_OAUTH_CLIENT_SECRET", "s"),
-        ]));
-        let r = j.request();
-        assert_eq!(r.url, "https://default.example.test/t");
-        assert!(
-            r.headers
-                .contains(&("Content-Type".into(), "application/json".into()))
-        );
-        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
-        assert_eq!(
-            v,
-            serde_json::json!({
-                "grant_type": "client_credentials",
-                "client_id": "c",
-                "client_secret": "s",
-                "scope": "all",
-                "tenant": "t1",
-            })
-        );
-    }
-
-    #[test]
-    fn responses_parse_with_and_without_expires_in() {
-        let c = PresetConfig::from_profile("JWT", &complete(&PRESETS[0])).unwrap();
-        let t = c
-            .parse_response(br#"{"access_token":"tok","expires_in":120,"refresh_token":"r"}"#)
-            .unwrap();
-        assert_eq!(t.access_token, "tok");
-        assert_eq!(t.expires_in, Some(120));
-        assert_eq!(t.refresh_token.as_deref(), Some("r"));
-        let t = c
-            .parse_response(br#"{"access_token":"tok","token_type":"Bearer"}"#)
-            .unwrap();
-        assert_eq!(t.expires_in, Some(3600), "the preset's fallback TTL");
-        assert_eq!(t.refresh_token, None);
-        let raw = parse_token_response(br#"{"access_token":"tok","expires_in":"90"}"#).unwrap();
-        assert_eq!(raw.expires_in, Some(90));
-        let raw = parse_token_response(br#"{"access_token":"tok"}"#).unwrap();
-        assert_eq!(raw.expires_in, None);
-        // Errors never quote the body.
-        let e = parse_token_response(b"<html>secret-ish</html>").unwrap_err();
-        assert!(!e.contains("secret-ish"), "{e}");
-        let e = parse_token_response(br#"{"token":"x"}"#).unwrap_err();
-        assert_eq!(e, "token response has no access_token");
-        let e = parse_token_response(br#"{"error":"invalid_client","error_description":"bad"}"#)
-            .unwrap_err();
-        assert_eq!(e, "token endpoint: invalid_client: bad");
-        // `Debug` masks the tokens.
-        let t = parse_token_response(br#"{"access_token":"tok-xyz","refresh_token":"ref-xyz"}"#)
-            .unwrap();
-        let d = format!("{t:?}");
-        assert!(!d.contains("tok-xyz") && !d.contains("ref-xyz"), "{d}");
-    }
-
-    #[test]
-    fn the_cache_key_differs_for_any_input_and_is_stable_otherwise() {
-        for p in PRESETS {
-            let base = complete(p);
-            let k0 = PresetConfig::from_profile(p.name, &base)
-                .unwrap()
-                .cache_key();
-            assert!(k0.starts_with(&format!("preset:{}:", p.name)), "{k0}");
-            assert_eq!(
-                k0,
-                PresetConfig::from_profile(p.name, &base.clone())
-                    .unwrap()
-                    .cache_key(),
-                "stable"
-            );
-            // An unrelated key does not change it.
-            let mut other = base.clone();
-            other.insert("UNRELATED".into(), "x".into());
-            assert_eq!(
-                PresetConfig::from_profile(p.name, &other)
-                    .unwrap()
-                    .cache_key(),
-                k0
-            );
-            let used: &[&str] = match p.grant {
-                Grant::ClientCredentials => &["URL", "CLIENT_ID", "CLIENT_SECRET", "SCOPE"],
-                Grant::Password => &[
-                    "URL",
-                    "CLIENT_ID",
-                    "CLIENT_SECRET",
-                    "SCOPE",
-                    "USERNAME",
-                    "PASSWORD",
-                    "AUDIENCE",
-                ],
-            };
-            for k in used {
-                let mut m = base.clone();
-                let v = m.get(&p.key(k)).cloned().unwrap();
-                m.insert(p.key(k), format!("{v}-changed"));
-                let k1 = PresetConfig::from_profile(p.name, &m).unwrap().cache_key();
-                assert_ne!(k0, k1, "{} {k}", p.name);
-            }
-        }
-        // Two presets with the same inputs never share one.
-        let jwt = PresetConfig::from_profile("JWT", &complete(&PRESETS[0])).unwrap();
-        let mut j = jwt.clone();
-        j.preset = &JSON_PRESET;
-        assert_ne!(jwt.cache_key(), j.cache_key());
-    }
-
-    #[test]
-    fn debug_and_scrub_hide_the_secrets() {
-        let c = PresetConfig::from_profile("Password", &complete(&PRESETS[1])).unwrap();
-        let d = format!("{c:?} {:?}", c.request());
-        assert!(!d.contains("s3cret-a") && !d.contains("pw-a"), "{d}");
-        assert!(!c.cache_key().contains("s3cret-a"));
-        assert_eq!(
-            c.scrub("bad secret s3cret-a for pw-a"),
-            "bad secret ******** for ********"
-        );
-    }
-
-    /// The overlay rules (`presets.rs`'s header), so a replaced table is
-    /// checked too.
-    #[test]
-    fn preset_names_and_prefixes_are_ascii_and_unique() {
-        assert!(!PRESETS.is_empty());
-        let mut names = std::collections::BTreeSet::new();
-        let mut prefixes = std::collections::BTreeSet::new();
-        for p in PRESETS {
-            assert!(!p.name.is_empty() && p.name.is_ascii(), "{:?}", p.name);
-            assert!(
-                p.name.chars().all(|c| c.is_ascii_graphic() || c == ' '),
-                "{:?}",
-                p.name
-            );
-            assert!(
-                !p.key_prefix.is_empty()
-                    && p.key_prefix
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
-                "{:?}",
-                p.key_prefix
-            );
-            assert!(
-                names.insert(p.name.to_ascii_lowercase()),
-                "duplicate {}",
-                p.name
-            );
-            assert!(prefixes.insert(p.key_prefix), "duplicate {}", p.key_prefix);
-            for (k, f) in p.extra_fields {
-                assert!(k.is_ascii() && !k.is_empty());
-                if let Field::Profile(s) = f {
-                    assert!(s.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
-                }
-            }
-            for d in [
-                p.default_url,
-                p.default_host,
-                p.default_token_path,
-                p.default_scope,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                assert!(d.is_ascii(), "{d}");
-            }
-        }
-    }
-
-    /// No preset input comes from the process environment.
-    #[test]
-    fn the_crate_never_reads_the_environment() {
-        for src in [include_str!("lib.rs"), include_str!("presets.rs")] {
-            let needle = ["env", "::var"].concat();
-            assert!(!src.contains(&needle), "found a {needle} read");
-        }
-    }
-
-    /// The measurement: resolving a preset against a 50-key profile.
-    /// `cargo test -p kludge-oauth --release probe_resolve -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn probe_resolve_on_a_50_key_profile() {
-        let mut m = complete(&PRESETS[1]);
-        for i in 0..(50 - m.len()) {
-            m.insert(format!("OTHER_KEY_{i:02}"), format!("value-{i}"));
-        }
-        assert_eq!(m.len(), 50);
-        let n = 20_000;
-        let t0 = std::time::Instant::now();
-        for _ in 0..n {
-            std::hint::black_box(PresetConfig::from_profile("Password", &m).unwrap());
-        }
-        let resolve = t0.elapsed() / n;
-        let t0 = std::time::Instant::now();
-        for _ in 0..n {
-            let c = PresetConfig::from_profile("Password", &m).unwrap();
-            std::hint::black_box(c.cache_key());
-        }
-        let with_key = t0.elapsed() / n;
-        println!("probe resolve (50 keys): from_profile {resolve:?}, + cache_key {with_key:?}");
-        assert!(with_key < std::time::Duration::from_micros(50));
-    }
-}
+mod tests;

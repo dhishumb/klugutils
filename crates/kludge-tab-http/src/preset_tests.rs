@@ -11,7 +11,11 @@ use kludge_storage::{EnvStore, EnvVar, KvStore, Section};
 use kludge_tab_api::Tab;
 
 use crate::oauth::{cached_token, store_token};
-use crate::test_support::{MemKv, keys, net_rt, respond, screen, serve, settle, tab_with_requests};
+use crossterm::event::KeyCode;
+
+use crate::test_support::{
+    MemKv, keys, net_rt, press, respond, screen, serve, settle, tab_with_requests,
+};
 use crate::{AuthKind, HttpTab, Pane, REQUEST_TABS, ResponseState, now_secs};
 
 /// A tab over a fresh store whose `dev` profile's `http` part holds
@@ -65,61 +69,181 @@ const JWT_OK: &[(&str, &str)] = &[
     ("JWT_OAUTH_CLIENT_SECRET", "cs-hidden-1"),
 ];
 
-/// Plan test 2: the Auth tab's Preset token row offers only the presets
-/// whose keys resolve, and lists the others greyed with the missing key.
+/// The screen row holding `needle`, and the one under it.
+fn row_and_next(sc: &str, needle: &str) -> (String, String) {
+    let lines: Vec<&str> = sc.lines().collect();
+    let i = lines
+        .iter()
+        .position(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no {needle}: {sc}"));
+    (
+        lines[i].trim_end_matches([' ', '\u{2502}']).to_string(),
+        lines.get(i + 1).copied().unwrap_or("").to_string(),
+    )
+}
+
+/// The Auth tab's Preset token row is one line - `off` and every
+/// discovered preset, the choice in brackets - with no list under it;
+/// `e` / `Enter` / `Right` move on, `Left` back; an unconfigured preset
+/// can be chosen and the status line says what it needs.
 #[test]
-fn the_auth_row_cycles_only_configured_presets() {
+fn the_auth_row_is_one_line_and_cycles_every_discovered_preset() {
     let rt = net_rt();
     let mut vars = JWT_OK.to_vec();
-    vars.extend([
-        ("PWD_OAUTH_URL", "https://auth.example.test/t"),
-        ("PWD_OAUTH_CLIENT_ID", "client-2"),
-    ]);
+    // PWD is discovered (its URL) but has no client.
+    vars.push(("PWD_OAUTH_URL", "https://auth.example.test/t"));
     let (mut t, _) = preset_tab(&rt, &vars);
     sub_tab(&mut t, "Auth");
     t.auth.kind = AuthKind::OAuth2;
     t.auth_cursor = 1;
     let sc = screen(&mut t, 160, 40);
-    assert!(sc.contains("Preset token") && sc.contains("off"), "{sc}");
-    assert!(sc.contains("JWT") && sc.contains("ready"), "{sc}");
+    let (row, next) = row_and_next(&sc, "Preset token");
+    assert!(row.ends_with("> Preset token  [off] JWT PWD"), "{row}");
     assert!(
-        sc.contains("set PWD_OAUTH_USERNAME in the HTTP profile"),
-        "the unconfigured one says what it needs: {sc}"
+        next.contains("Token URL"),
+        "the next screen row is the next field, no sub-list: {next}"
     );
+    assert!(!sc.contains("ready"), "{sc}");
     keys(&mut t, " ");
     assert_eq!(t.auth.preset, "", "Space is the leader, not a cycle");
     keys(&mut t, "e");
     assert_eq!(t.auth.preset, "JWT");
     assert!(t.dirty);
-    keys(&mut t, "e");
-    assert_eq!(t.auth.preset, "", "Password is not offered");
-    keys(&mut t, "e");
-    assert_eq!(t.auth.preset, "JWT");
-    // Configure Password: now it is in the cycle.
-    set_var(&mut t, "PWD_OAUTH_USERNAME", "u");
-    set_var(&mut t, "PWD_OAUTH_PASSWORD", "p-hidden");
-    keys(&mut t, "e");
-    assert_eq!(t.auth.preset, "Password");
+    assert!(status(&t).contains("token preset: JWT"), "{}", status(&t));
     let sc = screen(&mut t, 160, 40);
-    assert!(sc.contains("replaces the fields below"), "{sc}");
-    assert!(
-        !sc.contains("p-hidden") && !sc.contains("cs-hidden"),
-        "{sc}"
+    let (row, _) = row_and_next(&sc, "Preset token");
+    assert!(row.ends_with("Preset token  off [JWT] PWD"), "{row}");
+    // The unconfigured one is selectable; the status line says why it
+    // can't send, the row stays one line.
+    keys(&mut t, "\n");
+    assert_eq!(t.auth.preset, "PWD");
+    assert_eq!(
+        status(&t),
+        "preset PWD: set PWD_OAUTH_CLIENT_ID in the HTTP profile"
     );
-    keys(&mut t, "e");
+    let sc = screen(&mut t, 160, 40);
+    let (row, next) = row_and_next(&sc, "Preset token");
+    assert!(row.ends_with("Preset token  off JWT [PWD]"), "{row}");
+    assert!(next.contains("Token URL"), "{next}");
+    assert!(!sc.contains("cs-hidden"), "{sc}");
+    // Wraps to off; Left goes back, Right on.
+    press(&mut t, KeyCode::Right);
     assert_eq!(t.auth.preset, "");
-    // Nothing configured at all: Enter / e says why.
+    assert_eq!(status(&t), "token preset: off");
+    press(&mut t, KeyCode::Left);
+    assert_eq!(t.auth.preset, "PWD");
+    press(&mut t, KeyCode::Left);
+    assert_eq!(t.auth.preset, "JWT");
+    assert_eq!(REQUEST_TABS[t.request_tab], "Auth", "the sub-tab stays");
+    // Off the row, Left / Right still step the sub-tab.
+    t.auth_cursor = 0;
+    press(&mut t, KeyCode::Right);
+    assert_ne!(REQUEST_TABS[t.request_tab], "Auth");
+    assert_eq!(t.auth.preset, "JWT");
+
+    // `_OAUTH_NAME` / `_OAUTH_ORDER` set the label and the order.
+    set_var(&mut t, "PWD_OAUTH_NAME", "Password");
+    set_var(&mut t, "PWD_OAUTH_ORDER", "1");
+    sub_tab(&mut t, "Auth");
+    t.auth_cursor = 1;
+    let sc = screen(&mut t, 160, 40);
+    let (row, _) = row_and_next(&sc, "Preset token");
+    assert!(row.ends_with("Preset token  off Password [JWT]"), "{row}");
+}
+
+/// Nothing discovered: the row says what to add, and cycling says it too.
+#[test]
+fn the_auth_row_says_how_to_add_a_preset_when_there_is_none() {
+    let rt = net_rt();
     let (mut t, _) = preset_tab(&rt, &[]);
     sub_tab(&mut t, "Auth");
     t.auth.kind = AuthKind::OAuth2;
     t.auth_cursor = 1;
+    let sc = screen(&mut t, 160, 40);
+    let (row, next) = row_and_next(&sc, "Preset token");
+    assert!(
+        row.ends_with("Preset token  none - add <PREFIX>_OAUTH_CLIENT_ID to the HTTP profile"),
+        "{row}"
+    );
+    assert!(next.contains("Token URL"), "{next}");
     keys(&mut t, "e");
     assert_eq!(t.auth.preset, "");
     assert!(
-        status(&t).contains("set JWT_OAUTH_HOST") || status(&t).contains("set JWT_OAUTH_URL"),
+        status(&t).contains("add <PREFIX>_OAUTH_CLIENT_ID to the HTTP profile"),
         "{}",
         status(&t)
     );
+    // A request whose preset the profile doesn't define still shows it
+    // (red, chosen) and can be turned off.
+    t.auth.preset = "GONE".into();
+    let sc = screen(&mut t, 160, 40);
+    let (row, _) = row_and_next(&sc, "Preset token");
+    assert!(row.ends_with("Preset token  off [Gone]"), "{row}");
+    keys(&mut t, "e");
+    assert_eq!(t.auth.preset, "");
+}
+
+/// Many presets: the row stays one line and scrolls to keep the choice
+/// in view.
+#[test]
+fn the_auth_row_scrolls_to_keep_the_choice_visible() {
+    let rt = net_rt();
+    let names: Vec<String> = (1..=14).map(|i| format!("SVC{i:02}")).collect();
+    let vars: Vec<(String, String)> = names
+        .iter()
+        .enumerate()
+        .flat_map(|(i, n)| {
+            [
+                (format!("{n}_OAUTH_CLIENT_ID"), "c".to_string()),
+                (format!("{n}_OAUTH_ORDER"), i.to_string()),
+            ]
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (mut t, _) = preset_tab(&rt, &refs);
+    sub_tab(&mut t, "Auth");
+    t.auth.kind = AuthKind::OAuth2;
+    t.auth_cursor = 1;
+    let sc = screen(&mut t, 160, 40);
+    let (row, next) = row_and_next(&sc, "Preset token");
+    assert!(row.contains("[off] SVC01"), "{row}");
+    assert!(row.ends_with(" >"), "more to the right: {row}");
+    assert!(!row.contains("SVC14"), "{row}");
+    assert!(next.contains("Token URL"), "{next}");
+    for _ in 0..14 {
+        keys(&mut t, "e");
+    }
+    assert_eq!(t.auth.preset, "SVC14");
+    let sc = screen(&mut t, 160, 40);
+    let (row, next) = row_and_next(&sc, "Preset token");
+    assert!(row.contains("Preset token  < "), "scrolled: {row}");
+    assert!(row.contains("[SVC14]"), "{row}");
+    assert!(!row.contains(" off "), "{row}");
+    assert!(next.contains("Token URL"), "{next}");
+    // A narrow pane: still one row, the choice still shown.
+    let sc = screen(&mut t, 70, 40);
+    let (row, next) = row_and_next(&sc, "Preset token");
+    assert!(row.contains("[SVC14]"), "{row}");
+    assert!(next.contains("Token URL"), "{next}");
+}
+
+/// The window arithmetic on its own.
+#[test]
+fn the_preset_window_clamps_around_the_choice() {
+    use crate::oauth::preset_window;
+    let items: Vec<String> = ["off", "Aaaa", "Bbbb", "Cccc", "Dddd"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(preset_window(&items, 0, 100, 9), (0, 5), "all fit");
+    assert_eq!(preset_window(&items, 0, 100, 3), (0, 3), "the cap");
+    assert_eq!(preset_window(&items, 4, 100, 3), (2, 5));
+    // 13 columns: `off Aaaa` (8) + ` >` fits, `Bbbb` does not.
+    assert_eq!(preset_window(&items, 1, 13, 9), (0, 2));
+    let (s, e) = preset_window(&items, 4, 13, 9);
+    assert!(s <= 4 && 4 < e, "{s} {e}");
+    // Too narrow for anything but the choice: the choice alone.
+    assert_eq!(preset_window(&items, 3, 1, 9), (3, 4));
 }
 
 /// Plan test 2: the Headers tab's virtual `Authorization` row appears when
@@ -132,6 +256,10 @@ fn the_headers_virtual_row_appears_cycles_and_disables() {
     sub_tab(&mut t, "Headers");
     let sc = screen(&mut t, 160, 40);
     assert!(!sc.contains("Authorization"), "no preset, no row: {sc}");
+    // A non-triggering key alone makes no preset.
+    set_var(&mut t, "JWT_OAUTH_SCOPE", "read");
+    let sc = screen(&mut t, 160, 40);
+    assert!(!sc.contains("Authorization"), "SCOPE alone: {sc}");
     keys(&mut t, "k");
     assert_eq!(t.focused, Pane::Url, "k at the top still goes up");
 
@@ -141,6 +269,16 @@ fn the_headers_virtual_row_appears_cycles_and_disables() {
     sub_tab(&mut t, "Headers");
     let sc = screen(&mut t, 160, 40);
     assert!(sc.contains("(token preset off - Enter: JWT)"), "{sc}");
+    // A second discovered preset is listed too, in display order.
+    set_var(&mut t, "AUTH_OAUTH_CLIENT_ID", "c-2");
+    set_var(&mut t, "AUTH_OAUTH_NAME", "Auth server");
+    let sc = screen(&mut t, 160, 40);
+    assert!(
+        sc.contains("(token preset off - Enter: Auth server / JWT)"),
+        "{sc}"
+    );
+    set_var(&mut t, "AUTH_OAUTH_CLIENT_ID", "");
+    set_var(&mut t, "AUTH_OAUTH_NAME", "");
     keys(&mut t, "k");
     assert!(t.preset_row_focus);
     assert_eq!(t.focused, Pane::Request);

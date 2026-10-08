@@ -448,8 +448,17 @@ pub fn is_valid_key(key: &str) -> bool {
 
 /// The "looks like a secret" rule for keys that arrive without a flag
 /// (import, paste, new vars):
-/// `(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn)`.
+/// `(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn)`,
+/// except keys ending `_PATH` / `_URL` / `_HOST` / `_ENDPOINT` / `_NAME` /
+/// `_ORDER` - a token's location or label is not a secret.
 pub fn is_secret_key(key: &str) -> bool {
+    // A location or label that merely mentions a token is not a secret:
+    // `X_OAUTH_TOKEN_PATH`, `TOKEN_URL`, `TOKEN_ENDPOINT`, `TOKEN_NAME`.
+    static NOT_SECRET_SUFFIX: [&str; 6] = ["_PATH", "_URL", "_HOST", "_ENDPOINT", "_NAME", "_ORDER"];
+    let upper = key.to_ascii_uppercase();
+    if NOT_SECRET_SUFFIX.iter().any(|s| upper.ends_with(s)) {
+        return false;
+    }
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
@@ -785,7 +794,17 @@ mod tests {
         ] {
             assert!(is_secret_key(k), "{k}");
         }
-        for k in ["BASE_URL", "HOST", "PORT", "USER"] {
+        for k in [
+            "BASE_URL",
+            "HOST",
+            "PORT",
+            "USER",
+            // a token's location or label, not the token
+            "JWT_OAUTH_TOKEN_PATH",
+            "TOKEN_URL",
+            "token_endpoint",
+            "SECRET_NAME",
+        ] {
             assert!(!is_secret_key(k), "{k}");
         }
     }

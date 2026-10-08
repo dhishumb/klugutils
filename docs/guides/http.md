@@ -495,7 +495,7 @@ For Authorization Code, the flow is paste-back:
 | Key (Auth → OAuth 2.0) | Action                                                  |
 | ---------------------- | ------------------------------------------------------- |
 | `Enter` (on Grant)     | Cycle Client credentials / Password / Authorization code / Refresh token |
-| `Enter` (on Preset token) | Cycle off / each configured [token preset](#token-presets) |
+| `Enter` / `e` / `Right` (on Preset token) | Next [token preset](#token-presets) (off first, wrapping); `Left` the previous |
 | `Enter` (on PKCE)      | Toggle PKCE on / off                                    |
 | `e` / `Enter`          | Edit the cursor field                                   |
 | `f`                    | Fetch token (any grant; the preset's when one is set)  |
@@ -531,45 +531,126 @@ token instead of fetching its own. `o` clears that row too.
 
 #### Token presets
 
-A **token preset** is a named OAuth token endpoint whose settings come
-from the HTTP profile instead of the Auth form, so one set of keys in a
-profile serves every request that names the preset. The presets
-themselves (name, grant, defaults, body shape) are a table in the
-`kludge-oauth` crate; the home build ships two neutral ones:
-
-| Preset     | Grant              | Profile keys (prefix)                   | Defaults |
-| ---------- | ------------------ | --------------------------------------- | -------- |
-| `JWT`      | client credentials | `JWT_OAUTH_*`                           | token path `/oauth/token`; TTL 1 h when the answer has no `expires_in` |
-| `Password` | password           | `PWD_OAUTH_*`                           | scope `openid`; `PWD_OAUTH_AUDIENCE` sent as `audience` when set; TTL 15 min |
+A **token preset** is an OAuth token endpoint whose settings come from
+the HTTP profile instead of the Auth form, so one set of keys serves
+every request that names it. There is no preset table in the code: **a
+preset is a key prefix in the profile.** Every `<PREFIX>` (uppercase
+letters, digits and `_`) that has a non-empty `<PREFIX>_OAUTH_CLIENT_ID`,
+`<PREFIX>_OAUTH_URL` or `<PREFIX>_OAUTH_HOST` is offered; the request
+stores the prefix.
 
 Keys (for prefix `JWT`; an empty value counts as unset):
 
-| Key | Needed |
-| --- | --- |
-| `JWT_OAUTH_URL` | the token URL - **or** `JWT_OAUTH_HOST` + `JWT_OAUTH_TOKEN_PATH` (a bare host gets `https://`; the URL wins when both are set) |
-| `JWT_OAUTH_CLIENT_ID` | always |
-| `JWT_OAUTH_CLIENT_SECRET` | client credentials: always; password: optional |
-| `JWT_OAUTH_USERNAME`, `JWT_OAUTH_PASSWORD` | password grant |
-| `JWT_OAUTH_SCOPE` | optional; overrides the preset's default scope |
+| Key | Required | Default |
+| --- | --- | --- |
+| `JWT_OAUTH_CLIENT_ID` | always | |
+| `JWT_OAUTH_URL` | this or `_HOST` | the full token URL; wins over host + path |
+| `JWT_OAUTH_HOST` | this or `_URL` | a bare host gets `https://`; one with a scheme is used as is |
+| `JWT_OAUTH_TOKEN_PATH` | no | `/oauth2/token` |
+| `JWT_OAUTH_GRANT` | no | `password` when `_USERNAME` and `_PASSWORD` are both set, else `client_credentials` (the only two values) |
+| `JWT_OAUTH_CLIENT_SECRET` | client credentials | optional for password |
+| `JWT_OAUTH_USERNAME`, `JWT_OAUTH_PASSWORD` | password | |
+| `JWT_OAUTH_SCOPE` | no | none |
+| `JWT_OAUTH_AUDIENCE` | no | none; sent as `audience` |
+| `JWT_OAUTH_PAYLOAD` | no | `form` (`application/x-www-form-urlencoded`); `json` sends a JSON object |
+| `JWT_OAUTH_EXTRA` | no | none. More body fields: `k=v,k2=v2`; `\,` is a comma inside a value, `{{KEY}}` is another profile key |
+| `JWT_OAUTH_TTL_SECS` | no | `3600`: the token's life when the answer has no `expires_in` |
+| `JWT_OAUTH_NAME` | no | the prefix title-cased (`AZURE` -> `Azure`; a word with a digit or of up to 3 letters stays: `B2B`, `JWT`) |
+| `JWT_OAUTH_ORDER` | no | an integer; ordered presets come first, then the rest by name |
 
-Values come from the session's HTTP profile with `shared` underneath
-(the `{{KEY}}` order: `http` over `env`, the active profile over
-`shared`) - never from the process environment.
+The body is `grant_type`, `username` / `password` (password grant),
+`client_id`, `client_secret` (when set), `scope`, `audience`, then the
+`EXTRA` fields. Values come from the session's HTTP profile with
+`shared` underneath (the `{{KEY}}` order: `http` over `env`, the active
+profile over `shared`) - never from the process environment.
+
+**Setting presets up: paste a `.env` block into the `shared` profile.**
+Copy the block, then Settings (or the HTTP tab's Profiles view) ->
+`shared` -> on the profile grid `p` pastes the clipboard's `KEY=value`
+lines as new pairs into the cursor's part - put it in `[http]` (a terminal paste does the
+same; or `R` for the raw `.env` editor, then `:w`), and `w` saves -
+or from a file, `kludge profile import shared presets.env --http`. A
+block for seven presets, with neutral hosts:
+
+```
+# Client credentials, defaults for everything else.
+JWT_OAUTH_HOST=auth.example.com
+JWT_OAUTH_CLIENT_ID=jwt-client
+JWT_OAUTH_CLIENT_SECRET=...
+JWT_OAUTH_ORDER=7
+
+# Password grant (implied by USERNAME + PASSWORD), a scope.
+AZURE_OAUTH_URL=https://login.example.com/tenant-id/oauth2/v2.0/token
+AZURE_OAUTH_CLIENT_ID=azure-client
+AZURE_OAUTH_USERNAME=me@example.com
+AZURE_OAUTH_PASSWORD=...
+AZURE_OAUTH_SCOPE=api://example/.default
+AZURE_OAUTH_ORDER=1
+
+# A host that already has a scheme, its own token path, a JSON body.
+B2B_OAUTH_HOST=https://api-dev.example.com
+B2B_OAUTH_TOKEN_PATH=/b2b/oauth/token
+B2B_OAUTH_PAYLOAD=json
+B2B_OAUTH_CLIENT_ID=b2b-client
+B2B_OAUTH_CLIENT_SECRET=...
+B2B_OAUTH_ORDER=2
+
+DX_OAUTH_HOST=dx.example.com
+DX_OAUTH_CLIENT_ID=dx-client
+DX_OAUTH_CLIENT_SECRET=...
+DX_OAUTH_SCOPE=dx.read dx.write
+DX_OAUTH_ORDER=3
+
+# An audience and a shorter fallback TTL.
+ESG_OAUTH_HOST=esg.example.com
+ESG_OAUTH_CLIENT_ID=esg-client
+ESG_OAUTH_CLIENT_SECRET=...
+ESG_OAUTH_AUDIENCE=https://esg.example.com/api
+ESG_OAUTH_TTL_SECS=900
+ESG_OAUTH_ORDER=4
+
+SAIFR_OAUTH_HOST=auth.example.com
+SAIFR_OAUTH_CLIENT_ID=saifr-client
+SAIFR_OAUTH_CLIENT_SECRET=...
+SAIFR_OAUTH_SCOPE=saifr.api
+SAIFR_OAUTH_ORDER=5
+
+# Extra body fields; one value comes from another key.
+XTRAC_OAUTH_URL=https://xtrac.example.com/auth/token
+XTRAC_OAUTH_GRANT=client_credentials
+XTRAC_OAUTH_CLIENT_ID=xtrac-client
+XTRAC_OAUTH_CLIENT_SECRET=...
+XTRAC_OAUTH_EXTRA=username={{XTRAC_USER}},roles=read\,write
+XTRAC_USER=svc-xtrac
+XTRAC_OAUTH_ORDER=6
+```
+
+That gives the Auth row `off Azure B2B DX ESG Saifr Xtrac JWT`. A key
+in the active profile overrides `shared` (a `qa` profile with only
+`DX_OAUTH_HOST=dx-qa.example.com` points DX at QA). Keys whose name
+says secret / password / token (`..._CLIENT_SECRET`, `..._PASSWORD`,
+`..._TOKEN_PATH`) are marked secret as they land, so the grid masks
+them.
 
 Two places pick the preset for a request (they set the same thing):
 
-- **Auth -> OAuth 2.0 -> Preset token** (the row under Grant). `Enter`
-  cycles `off -> <each configured preset> -> off`. Only presets whose
-  required keys resolve are offered; with the row selected every preset
-  is listed under it, the others greyed with what they still need
-  (`Password   set PWD_OAUTH_USERNAME in the HTTP profile`).
+- **Auth -> OAuth 2.0 -> Preset token** (the row under Grant), one
+  line: `Preset token  off [Azure] B2B DX ESG Saifr Xtrac JWT` - the
+  choice in brackets. `Enter` / `e` / `Right` move to the next (wrapping
+  back to `off`), `Left` to the previous. A preset that is missing a key
+  can be chosen (drawn red); the status line says what to set (`preset
+  Azure: set AZURE_OAUTH_CLIENT_ID in the HTTP profile`). With more
+  presets than fit, the row scrolls (`<` / `>`) to keep the choice in
+  view. With none, it reads `none - add <PREFIX>_OAUTH_CLIENT_ID to the
+  HTTP profile`.
 - **Headers -> the virtual `Authorization` row** at the top, shown when
-  any preset is configured (or one is set). `k` at the first header (or
+  the profile defines a preset (or one is set). `k` at the first header (or
   on an empty table) moves onto it, `j` back to the headers, `k` again
   to the URL bar. `t` (or `Enter`) enables / cycles / disables the preset; it
   reads `[x] Authorization  Bearer ********  (JWT preset)` - the token is
   never drawn - with `token exp in 54m` once this session has seen it.
-  `f` fetches, `o` clears.
+  Off, it lists the presets: `(token preset off - Enter: Azure / B2B /
+  ...)`. `f` fetches, `o` clears.
 
 With a preset set, the request's own auth is replaced: a send fetches
 the preset's token on the worker when there is none or it is within 30 s
@@ -578,31 +659,23 @@ tried first), one fetch in flight per configuration, and sends
 `Authorization: Bearer <token>`. If the token can't be had, the send
 fails before the request goes out with the reason
 (`preset JWT: set JWT_OAUTH_CLIENT_ID in the HTTP profile`,
-`preset JWT: token endpoint answered 401 (token endpoint:
-invalid_client: ...)` with any secret the server echoed masked). The
-status line adds `| JWT preset token` (cached) or `| JWT preset token
-fetched`. `f` (Auth tab or the virtual row) fetches a fresh token past
-the cache; `o` clears the request's tokens and the cache entry.
+`preset JWT: set JWT_OAUTH_GRANT to client_credentials or password in
+the HTTP profile`, `preset JWT: token endpoint answered 401 (token
+endpoint: invalid_client: ...)` with any secret the server echoed
+masked). The status line adds `| JWT preset token` (cached) or `| JWT
+preset token fetched`. `f` (Auth tab or the virtual row) fetches a fresh
+token past the cache; `o` clears the request's tokens and the cache
+entry.
 
 The token is kept only in the shared cache table `http/oauth_tokens`
-(key: the preset name plus a SHA-256 of every resolved input, secrets
-included, so two configurations never share a token and identical ones
-do); the request stores just the preset's name. The DB browser shows
-that table's values as `********`. The status, history, the rendered
-screen and errors never contain it, and `yc` (copy as curl) leaves the
-preset's header out. A `.bru` export writes the name as a
+(key: the prefix plus a SHA-256 of every resolved input - secrets and
+`EXTRA` included - so two configurations never share a token and
+identical ones do); the request stores just the prefix. The DB browser
+shows that table's values as `********`. The status, history, the
+rendered screen and errors never contain it, and `yc` (copy as curl)
+leaves the preset's header out. A `.bru` export writes the prefix as a
 `kludge:oauth_preset: JWT` line in `meta` (Bruno ignores it) and an
 import reads it back.
-
-**The overlay.** A deployment that needs its own presets (an
-organisation's token endpoints, scopes, payload shapes) replaces the one
-file `crates/kludge-oauth/src/presets.rs` and keeps that copy in its own
-clone (a stash or a local patch on top of each pull). Everything else -
-the resolution rules, the cache, the UI - stays shared. The file's header
-lists the rules an overlay must keep (names ASCII and unique, key
-prefixes uppercase and unique, no secrets in the compiled defaults);
-`cargo test -p kludge-oauth` checks them against whatever table is in
-place.
 
 ### Scripts
 

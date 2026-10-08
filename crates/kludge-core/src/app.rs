@@ -4300,14 +4300,13 @@ mod glyph_guard_tests {
                 out.push((name.into(), buf));
             }
 
-            // Token presets: the Auth tab's Preset token row (with the
-            // presets listed under it) and the Headers tab's virtual
-            // Authorization row.
+            // Token presets: the Auth tab's one-line Preset token row
+            // and the Headers tab's virtual Authorization row.
             for (sub, name, want) in [
                 (
                     "Auth",
                     "http:auth-preset-row",
-                    "set PWD_OAUTH_URL in the HTTP profile",
+                    "Preset token  off [JWT] PWD",
                 ),
                 (
                     "Headers",

@@ -18,7 +18,7 @@ underneath.
   name, a load older than the tab's own last write dropped).
 - `http/history` — append-only request history (capped at 1024).
 - `http/oauth_tokens` — the OAuth token cache shared by every session:
-  token presets' tokens (key `preset:<name>:<sha256>`) and manual
+  token presets' tokens (key `preset:<PREFIX>:<sha256>`) and manual
   configs' refreshed ones (`manual:<sha256>`). Masked in the DB view.
   See [Auth](#auth).
 - `http/tabs` — the request strip, one row per session directory (key =
@@ -159,7 +159,7 @@ resolution (`nav_tests`):
 | Profiles list | nothing | the grid | profiles |
 | Profiles grid | back to the list | the grid's own, else nothing | the grid's rows |
 | URL bar | the method | the URL field | `j`: the request pane |
-| Request pane | previous sub-tab (`step_request_tab`) | next sub-tab | rows; `k` / `Up` at the top: the URL bar |
+| Request pane | previous sub-tab (`step_request_tab`); `Left` on the Auth Preset token row: the previous preset | next sub-tab; `Right` on that row: the next preset | rows; `k` / `Up` at the top: the URL bar |
 | Key / value table (Headers, Params, Form body) | `Left`: the key column, past it the previous sub-tab; `h`: previous sub-tab | `Right`: the value column, past it the next sub-tab; `l`: next sub-tab | rows |
 | Response pane (Body) | the cursor a column left (a vim viewer; `zh` scrolls) | a column right (`zl` scrolls) | lines |
 | Response pane (other sub-tabs, WS) | nothing | nothing | - |
@@ -720,9 +720,12 @@ same config takes it. KV calls from the worker go through
 `spawn_blocking` (`LanceStore` `block_on`s, which panics on a runtime
 thread).
 
-**Token presets** (`oauth.rs` bottom half; the engine and table are the
-`kludge-oauth` crate - read its CLAUDE.md). `Auth::preset` (serde
-`oauth_preset`, skipped when empty) names one; it rides `auth`, so the
+**Token presets** (`oauth.rs` bottom half; the engine is the
+`kludge-oauth` crate - read its CLAUDE.md). There is no preset table: a
+preset is a key prefix the profile defines (`kludge_oauth::discover` over
+`active_env_vars_map()`; `discovered_presets`). `Auth::preset` (serde
+`oauth_preset`, skipped when empty) stores the prefix (any case; the old
+table's names were the prefixes, so nothing migrated); it rides `auth`, so the
 slot / `request_of!` / strip / save paths needed nothing. Request state.
 `job_for` resolves it with `preset_config_for` against
 `active_env_vars_map()` (the merged HTTP profile, `shared` under it;
@@ -745,17 +748,29 @@ collection row, the strip, history, the status or a `Debug` (the
 `CachedToken` / `PresetOutcome` / `kludge_oauth` `Debug`s are
 hand-written); `yc` leaves it out.
 
-UI: the OAuth 2.0 field list has `OAuthField::Preset` after `Grant`
-(`Enter` / `e` -> `cycle_preset`: off -> each preset whose keys resolve ->
-off; selected, `preset_auth_spans` lists every preset under it, `ready`
-or greyed with its `MissingKey`); `f` with a preset set ->
+UI: the OAuth 2.0 field list has `OAuthField::Preset` after `Grant`,
+**one line** (`preset_auth_spans(budget)`): `Preset token  off [Azure]
+B2B DX ...` - `off` then `preset_options()` (the discovered presets,
+plus the request's own when the profile doesn't define it), the choice
+in brackets (yellow; red when `from_profile` fails), configured ones
+plain, unconfigured dimmed; `preset_window` keeps the choice in view
+with at most 9 items and `< ` / ` >` where more are hidden, clamped to
+the pane width (no wrap); the token's expiry follows when it fits.
+Nothing discovered: `none - add <PREFIX>_OAUTH_CLIENT_ID to the HTTP
+profile`. `Enter` / `e` / `Right` -> `cycle_preset(true)`, `Left` ->
+`cycle_preset(false)` (`handle_request_key` takes `Left` / `Right` on
+that row - `on_auth_preset_row` - before they step the sub-tab): off ->
+every option -> off, wrapping; an unconfigured one is chosen too and
+the status line says `preset Azure: set AZURE_OAUTH_CLIENT_ID in the
+HTTP profile` (the row stays one line). `f` with a preset set ->
 `fetch_preset_token` (past the cache, `preset_rx`), `o` ->
 `clear_request_tokens` (the auth's tokens, the manual and preset cache
 rows - `forget_tokens` - and the manual config's in-flight memo,
 `forget_inflight`). Headers: `preset_row_visible()` (a preset set,
-or one configured) draws `preset_header_line` above the table - `[x]
-Authorization  Bearer ********  (JWT preset)` (+ `token exp in ..` from
-the memo) or `(token preset off - Enter: JWT / ...)`.
+or one discovered) draws `preset_header_line` above the table - `[x]
+Authorization  Bearer ********  (JWT preset)` (the display name; +
+`token exp in ..` from the memo) or `(token preset off - Enter: JWT /
+...)` (the discovered presets).
 `handle_preset_row_key` runs first in `handle_request_key` on Headers:
 `k` at row 0 sets `preset_row_focus`; on the row `t` / `Enter` cycle, `f`
 fetches, `o` clears, `j` leaves, `k` / sub-tab keys pass (so
@@ -765,10 +780,14 @@ state). Bruno: `to_bru` writes `kludge:oauth_preset: <name>` into
 `meta`, `parse_bru` reads it (`kludge_meta`: the dictionary splits at
 the first `:`, so the key is `kludge`).
 
-Tests: `preset_tests` (plan tests 2-3: the Auth row offers only
-configured presets and lists the rest with their key; the Headers row
-appears / cycles / disables and `k` / `j` around it; a send through
-`serve`'s fake token endpoint + API - `Bearer` injected, reused on the
+Tests: `preset_tests` (the Auth row is one line with the choice in
+brackets and the next field on the next screen row, `e` / `Enter` /
+`Right` / `Left` cycle every discovered preset incl. an unconfigured one
+with its status message, `_OAUTH_NAME` / `_OAUTH_ORDER`; the `none -
+add ...` wording and an undefined stored preset; scrolling with 14
+presets and a narrow pane; `preset_window`; the Headers row appears /
+cycles / disables, lists discovered presets and `k` / `j` around it; a send through
+`serve`'s fake token endpoint + API for a discovered `JWT_OAUTH_*` set - `Bearer` injected, reused on the
 second send, re-fetched inside the margin, `o` clears, `f` fetches, a
 401 with the secret echoed is masked, a missing key fails the send, and
 no `tok-` / secret on the TestBackend screen, the status, history,

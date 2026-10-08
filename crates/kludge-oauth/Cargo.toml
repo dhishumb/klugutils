@@ -2,7 +2,7 @@
 name = "kludge-oauth"
 version.workspace = true
 edition = "2024"
-description = "kludge OAuth token presets - the preset table, profile-key resolution, token request / response shapes and the cache key. Pure: no HTTP client, no storage, no UI."
+description = "kludge OAuth token presets - discovery from profile keys, resolution, token request / response shapes and the cache key. Pure: no HTTP client, no storage, no UI."
 license = "MIT"
 
 [dependencies]

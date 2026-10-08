@@ -529,85 +529,134 @@ fn exp_text(expires_at: i64, now: i64) -> String {
 
 // ---- token presets in the tab ------------------------------------------
 
-use kludge_oauth::{MissingKey, Preset};
+use kludge_oauth::PresetId;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use crate::{AuthKind, HttpTab, StatusKind};
 
+/// The most preset choices the Auth row draws at once (plus `off`).
+const PRESET_ROW_MAX: usize = 8;
+
+/// The `[start, end)` slice of `items` the Auth row draws: as many as fit
+/// in `budget` columns (one space between, `< ` / ` >` where more are
+/// hidden), at most `cap`, always including `chosen`; the earliest start
+/// that shows it.
+pub(crate) fn preset_window(
+    items: &[String],
+    chosen: usize,
+    budget: usize,
+    cap: usize,
+) -> (usize, usize) {
+    let chosen = chosen.min(items.len().saturating_sub(1));
+    for start in 0..=chosen {
+        let mut used = if start > 0 { 2 } else { 0 };
+        let mut end = start;
+        while end < items.len() && end - start < cap {
+            let w = items[end].len() + usize::from(end > start);
+            let more = if end + 1 < items.len() { 2 } else { 0 };
+            if end > start && used + w + more > budget {
+                break;
+            }
+            used += w;
+            end += 1;
+        }
+        if chosen < end {
+            return (start, end);
+        }
+    }
+    (chosen, (chosen + 1).min(items.len()))
+}
+
 impl HttpTab {
-    /// Every preset as this session's HTTP profile resolves it (the
-    /// active profile over `shared`; never the process environment).
-    pub(crate) fn preset_statuses(
-        &self,
-    ) -> Vec<(&'static Preset, Result<PresetConfig, MissingKey>)> {
+    /// The presets this session's HTTP profile defines (the active
+    /// profile over `shared`; never the process environment), in display
+    /// order.
+    pub(crate) fn discovered_presets(&self) -> Vec<PresetId> {
+        kludge_oauth::discover(&self.active_env_vars_map())
+    }
+
+    /// What the preset rows offer: the discovered presets, and the
+    /// request's own when the profile doesn't define it (so it still
+    /// shows, and can be turned off).
+    fn preset_options(&self) -> Vec<PresetId> {
         let vars = self.active_env_vars_map();
-        kludge_oauth::presets()
-            .iter()
-            .map(|p| (p, PresetConfig::from_profile(p.name, &vars)))
-            .collect()
+        let mut v = kludge_oauth::discover(&vars);
+        let cur = self.auth.preset.trim();
+        if !cur.is_empty() && !v.iter().any(|p| p.prefix.eq_ignore_ascii_case(cur)) {
+            v.push(PresetId {
+                prefix: cur.to_string(),
+                name: self.preset_display(cur),
+            });
+        }
+        v
     }
 
-    /// The names of the presets whose required keys all resolve.
-    fn configured_presets(&self) -> Vec<&'static str> {
-        self.preset_statuses()
-            .into_iter()
-            .filter(|(_, r)| r.is_ok())
-            .map(|(p, _)| p.name)
-            .collect()
+    /// The name preset `stored` is drawn with.
+    pub(crate) fn preset_display(&self, stored: &str) -> String {
+        match kludge_oauth::normalize_prefix(stored) {
+            Some(p) => kludge_oauth::display_name(&p, &self.active_env_vars_map()),
+            None => stored.to_string(),
+        }
     }
 
-    /// Preset `name` resolved for a send (`None`: no preset).
-    pub(crate) fn preset_config_for(&self, name: &str) -> Option<Result<PresetConfig, String>> {
-        if name.is_empty() {
+    /// Preset `stored` resolved for a send (`None`: no preset). The error
+    /// reads `preset <name>: set <KEY> in the HTTP profile`.
+    pub(crate) fn preset_config_for(&self, stored: &str) -> Option<Result<PresetConfig, String>> {
+        if stored.trim().is_empty() {
             return None;
         }
         Some(
-            PresetConfig::from_profile(name, &self.active_env_vars_map())
-                .map_err(|e| format!("preset {name}: {e}")),
+            PresetConfig::from_profile(stored, &self.active_env_vars_map())
+                .map_err(|e| format!("preset {}: {e}", self.preset_display(stored))),
         )
     }
 
     /// The Headers tab shows the virtual `Authorization` row: a preset is
-    /// set, or one could be.
+    /// set, or the profile defines one.
     pub(crate) fn preset_row_visible(&self) -> bool {
-        !self.auth.preset.is_empty() || !self.configured_presets().is_empty()
+        !self.auth.preset.is_empty() || !self.discovered_presets().is_empty()
     }
 
-    /// `Enter` (or `t` on the Headers row) on a preset row: off -> each configured preset -> off.
-    pub(crate) fn cycle_preset(&mut self) {
-        let names = self.configured_presets();
-        if names.is_empty() && self.auth.preset.is_empty() {
-            let why = self
-                .preset_statuses()
-                .into_iter()
-                .find_map(|(p, r)| r.err().map(|e| format!("{}: {e}", p.name)))
-                .unwrap_or_else(|| "no presets".into());
+    /// Move the request's preset one choice on (`forward`) or back over
+    /// `off`, then every option, wrapping. An unconfigured preset can be
+    /// chosen: the status line says which key it still needs.
+    pub(crate) fn cycle_preset(&mut self, forward: bool) {
+        let options = self.preset_options();
+        if options.is_empty() {
             self.set_status(
-                format!("no token preset is configured ({why})"),
+                "no token preset: add <PREFIX>_OAUTH_CLIENT_ID to the HTTP profile".into(),
                 StatusKind::Error,
             );
             return;
         }
-        let next = if self.auth.preset.is_empty() {
-            names.first().copied().unwrap_or_default()
+        let n = options.len() + 1;
+        let cur = options
+            .iter()
+            .position(|p| p.prefix.eq_ignore_ascii_case(self.auth.preset.trim()))
+            .map_or(0, |i| i + 1);
+        let next = if forward {
+            (cur + 1) % n
         } else {
-            match names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(&self.auth.preset))
-            {
-                Some(i) => names.get(i + 1).copied().unwrap_or_default(),
-                None => "",
-            }
+            (cur + n - 1) % n
         };
-        self.auth.preset = next.to_string();
+        self.auth.preset = match next {
+            0 => String::new(),
+            i => options[i - 1].prefix.clone(),
+        };
         self.dirty = true;
-        let msg = if next.is_empty() {
-            "token preset: off".to_string()
-        } else {
-            format!("token preset: {next} (f fetches, o clears)")
-        };
-        self.set_status(msg, StatusKind::Info);
+        if next == 0 {
+            self.set_status("token preset: off".into(), StatusKind::Info);
+            return;
+        }
+        let name = options[next - 1].name.clone();
+        match self.preset_config_for(&self.auth.preset.clone()) {
+            Some(Err(e)) => self.set_status(e, StatusKind::Error),
+            _ => self.set_status(
+                format!("token preset: {name} (f fetches, o clears)"),
+                StatusKind::Info,
+            ),
+        }
     }
 
     /// `f` with a preset set: fetch its token now (past the cache).
@@ -760,7 +809,7 @@ impl HttpTab {
             // `t` / `Enter`: off -> each preset -> off (`Space` is the
             // leader).
             KeyCode::Char('t') | KeyCode::Enter => {
-                self.cycle_preset();
+                self.cycle_preset(true);
                 true
             }
             KeyCode::Char('f') if !self.auth.preset.is_empty() => {
@@ -829,7 +878,7 @@ impl HttpTab {
                 Style::default().fg(Color::LightYellow),
             ));
             spans.push(Span::styled(
-                format!("  ({} preset)", self.auth.preset),
+                format!("  ({} preset)", self.preset_display(&self.auth.preset)),
                 dim.italic(),
             ));
             match self.preset_config_for(&self.auth.preset) {
@@ -848,53 +897,101 @@ impl HttpTab {
                 None => {}
             }
         } else {
-            let names = self.configured_presets().join(" / ");
+            let names: Vec<String> = self
+                .discovered_presets()
+                .into_iter()
+                .map(|p| p.name)
+                .collect();
             spans.push(Span::styled(
-                format!("(token preset off - Enter: {names})"),
+                format!("(token preset off - Enter: {})", names.join(" / ")),
                 dim.italic(),
             ));
         }
         Line::from(spans)
     }
 
-    /// The Auth tab's `Preset token` row (OAuth 2.0): the value, and when
-    /// selected, each preset with what it still needs (greyed).
-    pub(crate) fn preset_auth_spans(
-        &self,
-        selected: bool,
-    ) -> (Vec<Span<'static>>, Vec<Line<'static>>) {
+    /// The Auth tab's `Preset token` row (OAuth 2.0), after its label, in
+    /// `budget` columns on one line: `off` and every preset, the chosen
+    /// one in brackets (red when it is missing a key - the status line
+    /// says which), scrolled to keep the choice in view; then the token's
+    /// expiry when there is room.
+    pub(crate) fn preset_auth_spans(&self, budget: usize) -> Vec<Span<'static>> {
         let dim = Style::default().fg(Color::DarkGray);
-        let mut spans = Vec::new();
-        if self.auth.preset.is_empty() {
-            spans.push(Span::styled("off", dim.bold()));
-        } else {
-            spans.push(Span::styled(
-                self.auth.preset.clone(),
-                Style::default().fg(Color::LightYellow).bold(),
-            ));
-            if let Some(Ok(cfg)) = self.preset_config_for(&self.auth.preset) {
-                let exp = self.preset_expiry_text(&cfg);
-                if !exp.is_empty() {
-                    spans.push(Span::styled(format!("  token {exp}"), dim));
+        let options = self.preset_options();
+        if options.is_empty() {
+            return vec![Span::styled(
+                "none - add <PREFIX>_OAUTH_CLIENT_ID to the HTTP profile",
+                dim.italic(),
+            )];
+        }
+        let vars = self.active_env_vars_map();
+        let cur = self.auth.preset.trim();
+        let chosen = options
+            .iter()
+            .position(|p| p.prefix.eq_ignore_ascii_case(cur))
+            .map_or(0, |i| i + 1);
+        // (text, configured) for `off` and each option.
+        let mut items: Vec<(String, bool)> = vec![("off".into(), true)];
+        items.extend(options.iter().map(|p| {
+            (
+                p.name.clone(),
+                PresetConfig::from_profile(&p.prefix, &vars).is_ok(),
+            )
+        }));
+        let texts: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (t, _))| {
+                if i == chosen {
+                    format!("[{t}]")
+                } else {
+                    t.clone()
                 }
-            }
-            spans.push(Span::styled("  (replaces the fields below)", dim.italic()));
+            })
+            .collect();
+        let (start, end) = preset_window(&texts, chosen, budget, PRESET_ROW_MAX + 1);
+        let mut spans = Vec::new();
+        let mut used = 0;
+        if start > 0 {
+            spans.push(Span::styled("< ", dim));
+            used += 2;
         }
-        spans.push(Span::styled("  (Enter to cycle)", dim.italic()));
-        let mut extra = Vec::new();
-        if selected {
-            for (p, r) in self.preset_statuses() {
-                let line = match r {
-                    Ok(_) => Line::from(vec![
-                        Span::raw(format!("                  {:<10} ", p.name)),
-                        Span::styled("ready", Style::default().fg(Color::LightGreen)),
-                    ]),
-                    Err(e) => Line::styled(format!("                  {:<10} {e}", p.name), dim),
-                };
-                extra.push(line);
+        for i in start..end {
+            if i > start {
+                spans.push(Span::raw(" "));
+                used += 1;
+            }
+            let ok = items[i].1;
+            let style = if i == chosen {
+                Style::default()
+                    .fg(if ok {
+                        Color::LightYellow
+                    } else {
+                        Color::LightRed
+                    })
+                    .bold()
+            } else if ok && i > 0 {
+                Style::default()
+            } else {
+                dim
+            };
+            used += texts[i].len();
+            spans.push(Span::styled(texts[i].clone(), style));
+        }
+        if end < texts.len() {
+            spans.push(Span::styled(" >", dim));
+            used += 2;
+        }
+        if chosen > 0
+            && let Some(Ok(cfg)) = self.preset_config_for(cur)
+        {
+            let exp = self.preset_expiry_text(&cfg);
+            let tail = format!("  token {exp}");
+            if !exp.is_empty() && used + tail.len() <= budget {
+                spans.push(Span::styled(tail, dim));
             }
         }
-        (spans, extra)
+        spans
     }
 }
 

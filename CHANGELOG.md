@@ -6,6 +6,51 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Token presets come from the profile alone.** The compiled preset
+  table (`crates/kludge-oauth/src/presets.rs`, `PRESETS`) is gone: a
+  preset is a key prefix in the HTTP profile. Every `<PREFIX>` with a
+  non-empty `<PREFIX>_OAUTH_CLIENT_ID`, `_OAUTH_URL` or `_OAUTH_HOST` is
+  offered (`kludge_oauth::discover`), ordered by `_OAUTH_ORDER` then
+  name, drawn as `_OAUTH_NAME` or the prefix title-cased (`AZURE` ->
+  `Azure`; `B2B`, `JWT` stay). Every former table column is an optional
+  key: `_OAUTH_TOKEN_PATH` (default `/oauth2/token`), `_OAUTH_GRANT`
+  (`client_credentials` / `password`; default `password` when USERNAME
+  and PASSWORD are set), `_OAUTH_PAYLOAD` (`form` / `json`),
+  `_OAUTH_SCOPE`, `_OAUTH_AUDIENCE`, `_OAUTH_EXTRA` (`k=v,k2=v2`, `\,`
+  a comma, `{{KEY}}` another key), `_OAUTH_TTL_SECS` (default 3600). A
+  host that already has a scheme is used as is. A bad GRANT / PAYLOAD /
+  EXTRA / TTL names its key (`set X_OAUTH_GRANT to client_credentials or
+  password in the HTTP profile`). The cache key covers every resolved
+  key, `EXTRA` included.
+- **The Auth tab's Preset token row is one line**: `Preset token  off
+  [Azure] B2B DX ESG Saifr Xtrac JWT`, the choice in brackets; `Enter` /
+  `e` / `Right` next, `Left` previous; the list under the row is gone. A
+  preset missing a key can be chosen (red) and the status line says what
+  to set; many presets scroll (`<` / `>`); none reads `none - add
+  <PREFIX>_OAUTH_CLIENT_ID to the HTTP profile`. The Headers virtual
+  row lists the discovered presets.
+
+### Upgrading
+
+- The `presets.rs` overlay is gone. Move its values into the `shared`
+  profile as keys (`kludge profile import shared presets.env --http`, or
+  `p` on the profile grid): `default_host` -> `<PREFIX>_OAUTH_HOST`,
+  `default_token_path` -> `_TOKEN_PATH`, `default_scope` -> `_SCOPE`,
+  `grant` -> `_GRANT`, `payload` -> `_PAYLOAD`, `extra_fields` ->
+  `_EXTRA`, `fallback_ttl_secs` -> `_TTL_SECS`, `name` -> `_NAME` (only
+  when it isn't the prefix title-cased). `docs/guides/http.md` "Token
+  presets" has a full example. Requests keep their stored preset (the
+  old names were the prefixes; any case resolves). The default token
+  path is now `/oauth2/token` (the home `JWT` entry's was
+  `/oauth/token`): set `JWT_OAUTH_TOKEN_PATH=/oauth/token` if you relied
+  on it. The home `Password` preset (prefix `PWD`, default scope
+  `openid`) is now just `PWD_OAUTH_*` keys: add `PWD_OAUTH_SCOPE=openid`
+  to keep its scope (and `PWD_OAUTH_TTL_SECS=900` for its old TTL); a
+  request stored on `Password` now names prefix `PASSWORD`, so pick
+  `PWD` again on its Auth row.
+
 ## [3.27.2] — 2026-10-07
 
 Test-only release: no behaviour change.
