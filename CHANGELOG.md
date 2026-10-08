@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.27.2] — 2026-10-07
+
+Test-only release: no behaviour change.
+
 ### Internal
 
 - Three load-flaky tests made deterministic (20/20 sequential and 20
