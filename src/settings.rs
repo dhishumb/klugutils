@@ -167,7 +167,7 @@ impl Panel {
                 ui.label(
                     RichText::new(format!(
                         "In the popup: {MOD_LABEL}p pin · {MOD_LABEL}e save as secret · {MOD_LABEL}l name · \
-                         {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete secret · {MOD_LABEL}, settings · Tab switch tabs"
+                         {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete · {MOD_LABEL}, settings · Tab switch tabs"
                     ))
                     .size(10.0)
                     .color(dim),

@@ -502,6 +502,23 @@ fn assign_slot_in(
     Some(new_slot)
 }
 
+/// Remove a clip (history or pinned) outright.
+pub fn delete_entry(id: u64) -> bool {
+    let mut s = state().lock().unwrap();
+    let before = s.history.len() + s.permanent.len();
+    s.history.retain(|e| e.id != id);
+    s.permanent.retain(|e| e.id != id);
+    let removed = s.history.len() + s.permanent.len() < before;
+    drop(s);
+    if removed {
+        bump_generation();
+        save_history();
+        save_permanent();
+        eprintln!("hoarder: deleted #{id}");
+    }
+    removed
+}
+
 pub fn delete_secret(id: u64) {
     let mut s = state().lock().unwrap();
     s.secrets.retain(|r| r.id != id);

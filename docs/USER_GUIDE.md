@@ -51,7 +51,7 @@ changes on Windows; macOS just draws it as `⌃`.
 | `Ctrl+l`         | Name the highlighted clip / pinned item (rename a secret)               |
 | `Ctrl+1`..`Ctrl+9`| Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)    |
 | `Ctrl+e`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
-| `Ctrl+Backspace` | Delete the highlighted secret (also `Ctrl+Forward-Delete`)               |
+| `Ctrl+Backspace` | Delete the highlighted clip, pinned item or secret (also `Ctrl+Forward-Delete`) |
 | `Ctrl+,`         | Switch popup to Settings view                                           |
 
 ### Naming (after `Ctrl+l`)

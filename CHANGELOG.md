@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.4.1 — 2026-10-07
+
+- `⌃⌫` deletes on every tab: clips and pinned items outright, secrets
+  from the keychain as before.
+
 ## v2.4.0 — 2026-10-07
 
 - **`Ctrl+Shift+c` copies.** A global chord that sends the OS copy

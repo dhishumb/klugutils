@@ -450,8 +450,12 @@ impl HoarderApp {
                 }
             }
             if consume(cmd, Key::Backspace) || consume(cmd, Key::Delete) {
-                if let Some(Item::Secret(s)) = items.get(self.selected) {
-                    clipboard::delete_secret(s.id);
+                match items.get(self.selected) {
+                    Some(Item::Entry(e)) => {
+                        clipboard::delete_entry(e.id);
+                    }
+                    Some(Item::Secret(s)) => clipboard::delete_secret(s.id),
+                    None => {}
                 }
             }
             if consume(cmd, Key::Comma) {
