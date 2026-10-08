@@ -1,6 +1,6 @@
 [package]
 name = "hoarder"
-version = "2.4.2"
+version = "2.4.3"
 edition = "2024"
 build = "build.rs"
 description = "Tray-resident clipboard manager for macOS and Windows in Rust + egui"
@@ -38,6 +38,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-native-keyring-store = "1.1.0"

@@ -83,7 +83,7 @@ pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 
 /// After showing, the window reports "unfocused" for a frame or two until
 /// the OS makes it key. Don't treat that as the user clicking away.
-const FOCUS_GRACE: Duration = Duration::from_millis(500);
+const FOCUS_GRACE: Duration = Duration::from_millis(1000);
 const ROW_HEIGHT: f32 = 22.0;
 const TABS_WIDTH: f32 = 170.0;
 /// Room reserved at the right of a row for the "⌃⇧N" slot badge.

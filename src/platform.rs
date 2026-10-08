@@ -76,6 +76,7 @@ mod imp {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use objc2::rc::Retained;
+    use objc2::runtime::NSObjectProtocol;
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSView, NSWindow,
         NSWindowCollectionBehavior,
@@ -158,8 +159,54 @@ mod imp {
             if !window.isVisible() {
                 window.orderFrontRegardless();
             }
+            activate_and_key(window, mtm, 0);
         });
     }
+
+    /// Make Hoarder the active app and the popup its key window, and keep
+    /// checking for a short while: on macOS 14+ activation is cooperative
+    /// and a request can be refused, which leaves the popup visible but
+    /// typing into the previous app. Retries are scheduled on the main
+    /// queue so the UI never blocks.
+    fn activate_and_key(window: &NSWindow, mtm: MainThreadMarker, attempt: u32) {
+        let app = NSApplication::sharedApplication(mtm);
+        if app.respondsToSelector(objc2::sel!(activate)) {
+            app.activate();
+        }
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        window.makeKeyAndOrderFront(None);
+        let active = app.isActive();
+        let key = window.isKeyWindow();
+        eprintln!("hoarder: activate attempt {attempt}: active={active} key={key}");
+        if (!active || !key) && attempt < 4 {
+            let ptr = window as *const NSWindow as usize;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    // SAFETY: same retained window as in present_window.
+                    let window: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+                    if let Some(mtm) = MainThreadMarker::new()
+                        && window.isVisible()
+                    {
+                        activate_and_key(window, mtm, attempt + 1);
+                    }
+                });
+            });
+        }
+    }
+
+    /// True while the physical key with this virtual key code is down.
+    pub fn key_is_down(vk: u16) -> bool {
+        unsafe extern "C" {
+            fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+        }
+        const COMBINED_SESSION_STATE: i32 = 0;
+        unsafe { CGEventSourceKeyState(COMBINED_SESSION_STATE, vk) }
+    }
+
+    /// Virtual key code of Return.
+    pub const VK_RETURN: u16 = 36;
 
     pub fn cursor_monitor() -> Option<MonitorRect> {
         let mtm = MainThreadMarker::new()?;
@@ -218,9 +265,10 @@ mod imp {
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, IsWindowVisible, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        GetCursorPos, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
     };
 
     static HWND_PTR: AtomicIsize = AtomicIsize::new(0);
@@ -261,8 +309,18 @@ mod imp {
             if !IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
+            // The hotkey counts as our input, so the foreground lock lets
+            // us take focus here.
+            let _ = SetForegroundWindow(hwnd);
         }
     }
+
+    pub fn key_is_down(vk: u16) -> bool {
+        // SAFETY: plain Win32 query.
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
+    pub const VK_RETURN: u16 = 0x0D;
 
     pub fn cursor_monitor() -> Option<MonitorRect> {
         let mut pt = POINT::default();
@@ -306,6 +364,10 @@ mod imp {
     pub fn init_app() {}
     pub fn configure_window(_handle: &impl HasWindowHandle) {}
     pub fn present_window(_cfg: crate::config::Config) {}
+    pub fn key_is_down(_vk: u16) -> bool {
+        false
+    }
+    pub const VK_RETURN: u16 = 0;
     pub fn cursor_monitor() -> Option<MonitorRect> {
         None
     }

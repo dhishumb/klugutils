@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.4.3 — 2026-10-08
+
+- **Fix: popup sometimes opened without keyboard focus**, so Enter went
+  to the previous app (a stray newline) and the hotkey had to be pressed
+  twice. Activation on macOS 14+ is cooperative and can be refused; the
+  show path now activates explicitly and retries every 80 ms (up to 4×)
+  until Hoarder is active and the popup is the key window. Each attempt
+  is logged. The hide-on-focus-loss grace is 1 s.
+- **Fix: Enter key-repeat leaked into the target app.** The paste now
+  waits (up to 600 ms) for Return to be released before handing focus
+  back.
+- Windows: the popup takes the foreground explicitly when shown.
+
 ## v2.4.2 — 2026-10-07
 
 - **Fix: Enter did not paste.** The focus hand-back ran before the popup

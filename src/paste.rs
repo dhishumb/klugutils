@@ -87,6 +87,15 @@ pub fn paste_secret(value: String, restore_focus: bool) {
 /// 1.x timing: 40 ms, activate, 60 ms.
 fn hand_back_focus(restore: bool) {
     thread::sleep(Duration::from_millis(40));
+    // The paste was triggered by Enter. If that key is still held when the
+    // previous app becomes active, its key-repeat lands there as newlines.
+    // Wait (bounded) for the release first.
+    let deadline = std::time::Instant::now() + Duration::from_millis(600);
+    while crate::platform::key_is_down(crate::platform::VK_RETURN)
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
     if restore {
         crate::platform::on_main_thread(focus::restore_prev_app);
     }
