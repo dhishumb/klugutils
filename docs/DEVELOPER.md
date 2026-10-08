@@ -61,7 +61,7 @@ to pick up clipboard and config changes.
 | `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`), JSON I/O    |
 | `clipboard.rs`   | `Entry`, `State`, `Snapshot`, `SlotItem`; capture watcher; pin/unpin; save-as-secret; persist |
 | `secrets.rs`     | `SecretRef`, keyring-core store init, per-id keychain CRUD, encrypted metadata I/O            |
-| `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write + synthesized `Cmd/Ctrl+V` via `enigo` |
+| `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write + synthesized `Cmd/Ctrl+v` via `enigo` |
 | `focus.rs`       | Remember the frontmost app before the popup takes focus; re-activate it before pasting (macOS + Windows) |
 | `autostart.rs`   | Wraps `auto-launch`; reconciles `config.autostart` with OS state on every launch              |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the JSON files; key in `~/.hoarder/.key` (0600)                   |
@@ -75,7 +75,7 @@ to pick up clipboard and config changes.
 | `global-hotkey`         | System-wide shortcuts; events arrive on a crossbeam receiver   |
 | `tray-icon` (+ `muda`)  | Tray icon and its right-click menu                             |
 | `clipboard-rs`          | Cross-platform clipboard reads + change notifications          |
-| `enigo`                 | Synthesized `Cmd+V` / `Ctrl+V` keystroke after paste           |
+| `enigo`                 | Synthesized `Cmd+v` / `Ctrl+v` keystroke after paste           |
 | `keyring-core` + native store crates | OS keychain (Apple / Windows) for secret values   |
 | `chacha20poly1305`      | AEAD for the encrypted JSON files                              |
 | `auto-launch`           | Login items / autostart                                        |
@@ -165,7 +165,7 @@ cdhash and change every build. See gotcha #7.
 3. The worker fetches the keychain value for secrets, sleeps 100 ms (the
    hide and the focus hand-back need a moment in the window server),
    writes the value to the OS clipboard via `clipboard-rs`, waits 20 ms,
-   and synthesizes `Cmd+V` (`Ctrl+V` off-mac) via `enigo`.
+   and synthesizes `Cmd+v` (`Ctrl+v` off-mac) via `enigo`.
 4. Slot hotkeys only hand focus back when the popup was actually open —
    otherwise the target app is already frontmost and re-activating a
    stale PID would steal the paste.

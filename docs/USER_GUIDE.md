@@ -116,7 +116,7 @@ the **macOS Keychain** under service `Hoarder`, keyed by the entry id.
 Only metadata (id + label + timestamp) lives in `secrets.json`.
 
 Pasting a Secret (press `Enter` or use the slot hotkey) fetches the value
-from the keychain on demand and synthesizes `Cmd+V` into the previously
+from the keychain on demand and synthesizes `Cmd+v` into the previously
 focused app.
 
 `Cmd+Backspace` (or `Cmd+Forward-Delete`) on a highlighted Secret removes
@@ -197,7 +197,7 @@ fresh.
 
 **Pasting goes into the terminal that launched Hoarder, not where my cursor
 is.** Hoarder snapshots the frontmost app before stealing focus and
-re-activates it before synthesizing `Cmd+V`. If you still see this, it's
+re-activates it before synthesizing `Cmd+v`. If you still see this, it's
 usually that the source app is no longer the frontmost — Hoarder uses
 macOS's `NSWorkspace.frontmostApplication` at the moment you press the
 hotkey.
@@ -211,10 +211,10 @@ it ever gets lost.
 hotkey is registered once at startup; the new string takes effect on the
 next launch.
 
-**The synthesized `Cmd+V` doesn't paste.** Grant Accessibility permission
+**The synthesized `Cmd+v` doesn't paste.** Grant Accessibility permission
 in System Settings → Privacy & Security → Accessibility. Until granted,
 Hoarder still writes the item to the clipboard — you can manually press
-`Cmd+V`. If it stopped working right after an upgrade, the build was not
+`Cmd+v`. If it stopped working right after an upgrade, the build was not
 signed with the stable local certificate (`HOARDER_SKIP_CODESIGN=1`, or the
 cert creation failed): toggle Hoarder off and on in that Accessibility
 list.

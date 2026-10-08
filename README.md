@@ -152,7 +152,7 @@ open -a Hoarder     # or: hoarder &
 
 1. **Grant Accessibility permission** when macOS prompts (System Settings
    → Privacy & Security → Accessibility) — required for the synthesized
-   `⌘V` keystroke. Until granted, items go to the clipboard but the
+   `⌘v` keystroke. Until granted, items go to the clipboard but the
    paste itself won't fire automatically.
 2. Press **`⌘⌥v`** to open the popup.
 3. Copy some text, hit `⌘⌥v` again, arrow-down to it, **`⏎`** to paste.
