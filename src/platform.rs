@@ -147,6 +147,10 @@ mod imp {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
+            // Remember who is frontmost BEFORE we activate ourselves; the
+            // paste hands focus back to that app. (The app's own capture
+            // in `show()` runs a frame later, when we're already active.)
+            crate::focus::capture_prev_app();
             if let Some((x, y_top, _)) = super::native_popup_origin(&cfg) {
                 // AppKit frames have a bottom-left origin relative to the
                 // menu-bar screen; convert from our top-left space.
@@ -293,6 +297,7 @@ mod imp {
             return;
         }
         let hwnd = HWND(raw as *mut _);
+        crate::focus::capture_prev_app();
         // SAFETY: plain Win32 calls on a window handle we own.
         unsafe {
             if let Some((x, y, _)) = super::native_popup_origin(&cfg) {

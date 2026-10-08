@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.4.4 — 2026-10-08
+
+- **Fix: 2.4.3 pasted nothing.** Activating on show meant the "previous
+  app" was captured after Hoarder was already frontmost, so there was
+  nothing to hand focus back to. It is now captured in the native show
+  path, before activation.
+
 ## v2.4.3 — 2026-10-08
 
 - **Fix: popup sometimes opened without keyboard focus**, so Enter went
