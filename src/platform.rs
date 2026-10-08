@@ -316,8 +316,8 @@ mod imp {
 
 pub use imp::*;
 
-/// Render an accelerator string for the UI: `CmdOrCtrl+Alt+v` → `⌘⌥v` on
-/// macOS, `Ctrl+Alt+v` elsewhere. Key letters are shown lowercase: a
+/// Render an accelerator string for the UI: `CmdOrCtrl+Shift+v` → `⌘⇧v` on
+/// macOS, `Ctrl+Shift+v` elsewhere. Key letters are shown lowercase: a
 /// capital reads as "hold Shift", which these chords never need.
 pub fn accel_label(accel: &str) -> String {
     let parts: Vec<&str> = accel.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();

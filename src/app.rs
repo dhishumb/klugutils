@@ -86,7 +86,7 @@ pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 const FOCUS_GRACE: Duration = Duration::from_millis(500);
 const ROW_HEIGHT: f32 = 22.0;
 const TABS_WIDTH: f32 = 170.0;
-/// Room reserved at the right of a row for the "⌘⌥N" slot badge.
+/// Room reserved at the right of a row for the "⌘⇧N" slot badge.
 const BADGE_WIDTH: f32 = 34.0;
 
 const DIGIT_KEYS: [(Key, u8); 9] = [
@@ -657,7 +657,7 @@ impl HoarderApp {
     }
 }
 
-/// Slot hotkeys (⌘⌥1–9 by default) paste without the popup: slot 1 is the first
+/// Slot hotkeys (⌘⇧1–9 by default) paste without the popup: slot 1 is the first
 /// pinned item, then recent clips, then secrets. Safe from any thread.
 pub fn paste_slot_direct(slot: usize) {
     let Some(item) = clipboard::snapshot().nth(slot) else {

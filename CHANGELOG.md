@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.2.2 — 2026-10-07
+
+- **Back to `⌘⇧v` / `⌘⇧1`–`9` / `⌘⇧q` by default** (`Ctrl+Shift+…` on
+  Windows). The Alt-based chords from 2.2.0/2.2.1 never fire on keyboards
+  whose Option key is remapped — the press reaches the frontmost app as a
+  plain paste instead. Configs holding those defaults are migrated back.
+  Letters stay lowercase in every hint and badge.
+
 ## v2.2.1 — 2026-10-07
 
 - **Global hotkeys keep ⌘, just without Shift.** Defaults are `⌘⌥v`

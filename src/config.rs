@@ -59,9 +59,9 @@ impl Default for Config {
             autostart: false,
             persist_history: true,
             skip_sensitive_clipboard: true,
-            toggle_hotkey: "CmdOrCtrl+Alt+v".into(),
-            slot_modifier: "CmdOrCtrl+Alt".into(),
-            quit_hotkey: "CmdOrCtrl+Alt+q".into(),
+            toggle_hotkey: "CmdOrCtrl+Shift+v".into(),
+            slot_modifier: "CmdOrCtrl+Shift".into(),
+            quit_hotkey: "CmdOrCtrl+Shift+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             autostart_path: String::new(),
         }
@@ -146,20 +146,21 @@ impl Config {
         self.margin_top = self.margin_top.clamp(0, 200);
         self.margin_right = self.margin_right.clamp(0, 200);
         let d = Config::default();
-        // 2.2.x dropped Shift from the defaults (holding Shift for every
-        // paste was the complaint); 2.2.0 briefly shipped Alt-only chords.
-        // A config still carrying either old default is moved to the
-        // current one; anything else the user chose is kept.
+        // 2.2.0 / 2.2.1 briefly shipped Alt-based defaults; on keyboards
+        // with a remapped Option key those never fire (the chord lands in
+        // the frontmost app as a plain paste). A config still carrying any
+        // former default is moved to the current one; a custom chord the
+        // user typed is kept.
         let t = self.toggle_hotkey.trim();
-        if t.is_empty() || t == "CmdOrCtrl+Shift+V" || t == "Alt+V" {
+        if t.is_empty() || ["CmdOrCtrl+Shift+V", "Alt+V", "CmdOrCtrl+Alt+v"].contains(&t) {
             self.toggle_hotkey = d.toggle_hotkey;
         }
         let m = self.slot_modifier.trim();
-        if m.is_empty() || m == "Alt" {
+        if m.is_empty() || ["Alt", "CmdOrCtrl+Alt"].contains(&m) {
             self.slot_modifier = d.slot_modifier;
         }
         let q = self.quit_hotkey.trim();
-        if q.is_empty() || q == "Alt+Q" {
+        if q.is_empty() || ["Alt+Q", "CmdOrCtrl+Alt+q"].contains(&q) {
             self.quit_hotkey = d.quit_hotkey;
         }
     }
