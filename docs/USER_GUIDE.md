@@ -19,7 +19,7 @@ per-row decoration.
 
 `Tab` / `⇧Tab` (or clicking a tab name) cycles through the three. A dim
 `paused` appears next to the tabs while capture is paused. The slot
-hotkeys `⌘⌃⇧1`–`⌘⌃⇧9` still work but are not displayed: slot 1 is the first
+hotkeys `⌃⇧1`–`⌃⇧9` still work but are not displayed: slot 1 is the first
 pinned item, then recent clips, then secrets.
 
 Clicking a row pastes it, the same as `Enter`. Clicking anywhere outside
@@ -171,7 +171,7 @@ both the keychain entry and the metadata.
   with the key — e.g. `CmdOrCtrl+Shift+v`, `CmdOrCtrl+Shift+v`, `Ctrl+Space`,
   `Super+P`. `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
 - **Slot modifier** — the modifier(s) in front of `1`–`9` for the slot
-  hotkeys, default `Cmd+Shift` (so `Ctrl+Shift+1` … `Ctrl+Shift+9`). `Cmd+Alt` works too.
+  hotkeys, default `Ctrl+Shift` (so `Ctrl+Shift+1` … `Ctrl+Shift+9`). `CmdOrCtrl+Shift` works too.
 - **Quit** — default `Ctrl+Shift+q`.
 
 All three are read at startup: **restart Hoarder** after changing them.

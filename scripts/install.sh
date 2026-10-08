@@ -236,7 +236,7 @@ Next steps:
                             Accessibility permission (System Settings →
                             Privacy & Security → Accessibility). Grant it
                             once; it persists across upgrades.
-  - Open the popup:         ⌃⇧v          Settings: ⌘,  inside the popup
+  - Open the popup:         ⌃⇧v          Settings: ⌃,  inside the popup
   - Launch at login:        Settings → Startup → "Launch at login"
   - Quit:                   ⌃⇧q, Settings → Quit Hoarder, or right-click the tray icon
 
