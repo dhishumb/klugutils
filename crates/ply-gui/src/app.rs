@@ -234,13 +234,15 @@ enum Mode {
         error: Option<String>,
     },
     Finder(FinderState),
-    /// Single-line inline editor for renaming a specific pane. Same popup
-    /// chrome as the session rename, but bound to a pane id rather than a
-    /// session name.
-    PaneRename {
-        pane: PaneId,
+    /// Single-line inline editor for renaming a pane or a tab, seeded
+    /// with its current name. Same popup chrome as the picker's inline
+    /// rename. `error` is a refusal shown in place of the footer; the
+    /// editor stays open so the user can fix the name.
+    Rename {
+        target: RenameTarget,
         input: String,
         cursor: usize,
+        error: Option<String>,
     },
     /// Vim-style "normal mode" overlay: cursor lives on the grid, hjkl
     /// moves it, `v` starts a visual selection, `y` yanks it to the
@@ -2250,10 +2252,6 @@ impl State {
         // input is seeded with the current name, so the prefix names the
         // KIND being renamed — spelling the name out here too printed it
         // twice ("rename work → work", "rename Tab 2: foo → foo").
-        let pane_rename_kind: Option<&'static str> = match &self.mode {
-            Mode::PaneRename { .. } => Some("pane"),
-            _ => None,
-        };
         let finder_rename_kind: Option<&'static str> = match &self.mode {
             Mode::Finder(fs) => match &fs.rename_target {
                 Some(RenameTarget::Session(_)) => Some("session"),
@@ -2270,21 +2268,41 @@ impl State {
             _ => None,
         };
         let finder_overlay = match &self.mode {
-            Mode::PaneRename { input, cursor, .. } => Some(FinderOverlay {
-                kind: FinderKindHint::PaneRename,
-                kind_label: "rename pane",
-                input: input.as_str(),
-                cursor_col: input[..*cursor].chars().count(),
-                visible: Vec::new(),
-                selected_visible: 0,
-                total_matches: 0,
-                total_items: 0,
-                rename_kind: pane_rename_kind,
-                footer: Some("Enter save · Esc cancel · empty value clears the label"),
-                pending: false,
-                location: None,
-                preview: None,
-            }),
+            Mode::Rename {
+                target,
+                input,
+                cursor,
+                error,
+            } => {
+                let (kind_label, kind, footer) = match target {
+                    RenameTarget::Pane(_) => (
+                        "rename pane",
+                        "pane",
+                        "Enter save · Esc cancel · empty value clears the label",
+                    ),
+                    RenameTarget::Tab(_) => ("rename tab", "tab", "Enter rename tab · Esc cancel"),
+                    RenameTarget::Session(_) => (
+                        "rename session",
+                        "session",
+                        "Enter rename session · Esc cancel",
+                    ),
+                };
+                Some(FinderOverlay {
+                    kind: FinderKindHint::Rename,
+                    kind_label,
+                    input: input.as_str(),
+                    cursor_col: input[..*cursor].chars().count(),
+                    visible: Vec::new(),
+                    selected_visible: 0,
+                    total_matches: 0,
+                    total_items: 0,
+                    rename_kind: Some(kind),
+                    footer: Some(error.as_deref().unwrap_or(footer)),
+                    pending: false,
+                    location: None,
+                    preview: None,
+                })
+            }
             Mode::Finder(fs) => {
                 let (visible, selected_visible) = fs.visible_window();
                 let footer = match (&fs.kind, &fs.rename_target) {
@@ -2694,6 +2712,41 @@ impl State {
             .ok();
     }
 
+    /// Enter in the inline rename editor. A pane's empty name clears its
+    /// label; a tab or session can't be nameless, so that is refused here
+    /// (with the editor still open) rather than bounced by the daemon.
+    fn commit_rename(&self, target: &RenameTarget, input: &str) -> Result<(), String> {
+        let name = input.trim().to_string();
+        match target {
+            RenameTarget::Pane(pane) => {
+                let _ = self
+                    .commands
+                    .send(ClientMsg::RenamePane { pane: *pane, name });
+            }
+            RenameTarget::Tab(index) => {
+                if name.is_empty() {
+                    return Err("tab name cannot be empty".into());
+                }
+                let _ = self.commands.send(ClientMsg::RenameWindow {
+                    index: Some(*index),
+                    name,
+                });
+            }
+            RenameTarget::Session(old) => {
+                if name.is_empty() {
+                    return Err("new name cannot be empty".into());
+                }
+                if name != *old {
+                    let _ = self.commands.send(ClientMsg::RenameSession {
+                        old: old.clone(),
+                        new: name,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Translate a parsed palette command into protocol messages. Returns
     /// `None` on success or `Some(err)` if the command can't run in this
     /// context (e.g. `:rename` without a focused pane or known session).
@@ -2797,10 +2850,11 @@ impl State {
                 };
                 let existing = self.pane_names.get(&p).cloned().unwrap_or_default();
                 let cursor = existing.len();
-                self.mode = Mode::PaneRename {
-                    pane: p,
+                self.mode = Mode::Rename {
+                    target: RenameTarget::Pane(p),
                     input: existing,
                     cursor,
+                    error: None,
                 };
             }
             Action::RenameSession(new) => {
@@ -3028,13 +3082,19 @@ impl State {
                 let _ = self.commands.send(ClientMsg::FocusWindow { index });
             }
             Action::RenameTab => {
-                // Prefill the palette so the user just types the name.
-                let mut buffer = Palette::new();
-                for ch in "rename tab ".chars() {
-                    buffer.insert_char(ch);
-                }
-                self.mode = Mode::Palette {
-                    buffer,
+                // The pane editor, not a palette prefilled with `rename tab
+                // `: that left backspace eating the command, showed no
+                // current name, and ran the name through the command parser.
+                let index = self.active_window;
+                let Some(w) = self.windows.get(index) else {
+                    return Some("no tab to rename".into());
+                };
+                let input = editable_tab_name(index, &w.name);
+                let cursor = input.len();
+                self.mode = Mode::Rename {
+                    target: RenameTarget::Tab(index),
+                    input,
+                    cursor,
                     error: None,
                 };
             }
@@ -3895,23 +3955,19 @@ impl State {
                 self.window.request_redraw();
             }
 
-            Mode::PaneRename {
-                pane,
+            Mode::Rename {
+                target,
                 mut input,
                 mut cursor,
+                mut error,
             } => {
+                let mut done = false;
                 match &event.logical_key {
-                    WKey::Named(NamedKey::Escape) => {
-                        self.mode = Mode::Terminal;
-                    }
-                    WKey::Named(NamedKey::Enter) => {
-                        let new_name = input.trim().to_string();
-                        let _ = self.commands.send(ClientMsg::RenamePane {
-                            pane,
-                            name: new_name,
-                        });
-                        self.mode = Mode::Terminal;
-                    }
+                    WKey::Named(NamedKey::Escape) => done = true,
+                    WKey::Named(NamedKey::Enter) => match self.commit_rename(&target, &input) {
+                        Ok(()) => done = true,
+                        Err(e) => error = Some(e),
+                    },
                     WKey::Named(NamedKey::Backspace) => {
                         if cursor > 0 {
                             let prev = input[..cursor]
@@ -3922,20 +3978,12 @@ impl State {
                             input.replace_range(prev..cursor, "");
                             cursor = prev;
                         }
-                        self.mode = Mode::PaneRename {
-                            pane,
-                            input,
-                            cursor,
-                        };
+                        error = None;
                     }
                     WKey::Named(NamedKey::Space) => {
                         input.insert(cursor, ' ');
                         cursor += 1;
-                        self.mode = Mode::PaneRename {
-                            pane,
-                            input,
-                            cursor,
-                        };
+                        error = None;
                     }
                     WKey::Character(s) => {
                         let mut buf = [0u8; 4];
@@ -3947,20 +3995,20 @@ impl State {
                             input.insert_str(cursor, s);
                             cursor += s.len();
                         }
-                        self.mode = Mode::PaneRename {
-                            pane,
-                            input,
-                            cursor,
-                        };
+                        error = None;
                     }
-                    _ => {
-                        self.mode = Mode::PaneRename {
-                            pane,
-                            input,
-                            cursor,
-                        };
-                    }
+                    _ => {}
                 }
+                self.mode = if done {
+                    Mode::Terminal
+                } else {
+                    Mode::Rename {
+                        target,
+                        input,
+                        cursor,
+                        error,
+                    }
+                };
                 self.blink_anchor = Instant::now();
                 self.window.request_redraw();
             }
@@ -5660,6 +5708,17 @@ fn format_session_row(info: &ply_protocol::SessionInfo, current_session: Option<
     format!("{}   ({counts}){attached}", info.name)
 }
 
+/// What the tab rename editor starts with: the tab's name, or nothing for
+/// an unnamed tab — its name is the daemon's index placeholder, and
+/// seeding "3" would only make the user delete it first.
+fn editable_tab_name(wi: usize, name: &str) -> String {
+    if name.is_empty() || name == (wi + 1).to_string() {
+        String::new()
+    } else {
+        name.to_string()
+    }
+}
+
 /// "Tab 3" for an unnamed tab (the daemon names them by index), else
 /// "Tab 3: name" — the same rule the top strip uses.
 fn tab_display_name(wi: usize, name: &str) -> String {
@@ -6043,4 +6102,19 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
             chips: MISC,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_rename_editor_seeds_only_a_real_name() {
+        // The daemon's placeholder for tab 3 is "3": start empty.
+        assert_eq!(editable_tab_name(2, "3"), "");
+        assert_eq!(editable_tab_name(0, ""), "");
+        assert_eq!(editable_tab_name(0, "Build Logs"), "Build Logs");
+        // "2" is a real name on tab 1, not its placeholder.
+        assert_eq!(editable_tab_name(0, "2"), "2");
+    }
 }

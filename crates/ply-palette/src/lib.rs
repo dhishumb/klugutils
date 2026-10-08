@@ -322,8 +322,28 @@ fn dir_arg(s: &str) -> Option<Direction> {
     }
 }
 
+/// The input after its first `words` words, as the user typed it. Verbs
+/// are matched on a lowered, `-`-split copy, but a name is the user's:
+/// taking it from those tokens lowercased `My-Work` to `my`, `work` and
+/// refused anything with a space.
+fn tail(input: &str, words: usize) -> String {
+    let is_sep = |c: char| c.is_whitespace() || c == '-';
+    let mut rest = input.trim();
+    for _ in 0..words {
+        rest = rest.trim_start_matches(is_sep);
+        rest = &rest[rest.find(is_sep).unwrap_or(rest.len())..];
+    }
+    // `rename-tab-foo` joins the verb with a hyphen; `rename tab -foo`
+    // names the tab `-foo`.
+    match rest.strip_prefix('-') {
+        Some(r) => r.trim().to_string(),
+        None => rest.trim().to_string(),
+    }
+}
+
 /// Parse a palette line / key-binding action name. Case-insensitive;
-/// words separated by whitespace or `-`.
+/// words separated by whitespace or `-`. Name arguments (sessions, tabs,
+/// themes) keep their case, hyphens and spaces.
 pub fn parse(input: &str) -> Result<Action, ParseError> {
     let lowered = input.trim().to_ascii_lowercase();
     if lowered.is_empty() {
@@ -350,9 +370,10 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["rename"] => return Err(ParseError::BadRename),
         ["rename", "pane"] => RenamePane,
         ["rename", "tab"] => RenameTab,
-        ["rename", "tab", name] => SetTabName((*name).to_string()),
-        ["rename", "session", name] => RenameSession((*name).to_string()),
-        ["rename", name] => RenameSession((*name).to_string()),
+        ["rename", "tab", _, ..] => SetTabName(tail(input, 2)),
+        ["rename", "pane", ..] => return Err(ParseError::BadRename),
+        ["rename", "session", _, ..] => RenameSession(tail(input, 2)),
+        ["rename", ..] => RenameSession(tail(input, 1)),
         ["sessions"] | ["session", "picker"] => Sessions,
         ["new"] | ["session"] => return Err(ParseError::BadNew),
         ["new", "tab"] | ["tab", "new"] => NewTab,
@@ -367,9 +388,12 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["move", "float", arg] => MoveFloat(dir_arg(arg).ok_or(ParseError::BadFocus)?),
         ["resize", "float", "grow"] | ["grow", "float"] => ResizeFloatGrow,
         ["resize", "float", "shrink"] | ["shrink", "float"] => ResizeFloatShrink,
-        ["new", name] | ["session", name] | ["new", "session", name] => {
-            NewSession((*name).to_string())
+        ["new", "session", _, ..] => NewSession(tail(input, 2)),
+        // A typo'd `new tab x` should not quietly make a session "tab x".
+        ["new", "pane" | "tab" | "float" | "floating" | "stacked", ..] => {
+            return Err(ParseError::BadNew);
         }
+        ["new", ..] | ["session", ..] => NewSession(tail(input, 1)),
         ["copy", "mode"] | ["copymode"] => CopyMode,
         ["keys"] | ["hints"] | ["which", "key"] | ["whichkey"] => WhichKey,
         ["palette"] | ["command", "palette"] => Palette,
@@ -395,7 +419,9 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["scroll", "bottom"] | ["bottom"] => ScrollBottom,
         ["mode"] => return Err(ParseError::BadMode),
         ["normal"] => Mode("normal".into()),
-        ["mode", name] => Mode((*name).to_string()),
+        // Mode names are config keys, conventionally lowercase: keep the
+        // case-folding, but not the hyphen split.
+        ["mode", ..] => Mode(tail(&lowered, 1)),
         ["close", "tab"] | ["tab", "close"] => CloseTab,
         ["next", "tab"] | ["tab", "next"] => NextTab,
         ["prev", "tab"] | ["previous", "tab"] | ["tab", "prev"] | ["tab", "previous"] => PrevTab,
@@ -420,7 +446,8 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
         ["search"] | ["find"] => Search,
         ["themes"] | ["theme", "picker"] | ["theme", "list"] | ["pick", "theme"] => Themes,
-        ["theme", rest @ ..] if !rest.is_empty() => Theme(rest.join(" ")),
+        // A theme can be a file path, so it keeps its case and hyphens.
+        ["theme", _, ..] => Theme(tail(input, 1)),
         ["theme"] => return Err(ParseError::Unknown("theme (needs a name)".into())),
         ["layout", name] => {
             let n = name.to_ascii_lowercase().replace('_', "-");
@@ -533,6 +560,61 @@ mod tests {
         assert_eq!(parse("mode pane").unwrap(), Action::Mode("pane".into()));
         assert_eq!(parse("normal").unwrap(), Action::Mode("normal".into()));
         assert_eq!(parse("scroll page-up").unwrap(), Action::ScrollPageUp);
+    }
+
+    #[test]
+    fn name_arguments_keep_their_spelling() {
+        assert_eq!(
+            parse("rename tab My-Work").unwrap(),
+            Action::SetTabName("My-Work".into())
+        );
+        assert_eq!(
+            parse("rename tab build logs").unwrap(),
+            Action::SetTabName("build logs".into())
+        );
+        assert_eq!(
+            parse("  rename tab  Build  ").unwrap(),
+            Action::SetTabName("Build".into())
+        );
+        assert_eq!(
+            parse("rename Work").unwrap(),
+            Action::RenameSession("Work".into())
+        );
+        assert_eq!(
+            parse("rename session Foo-Bar").unwrap(),
+            Action::RenameSession("Foo-Bar".into())
+        );
+        assert_eq!(
+            parse("new session My Project").unwrap(),
+            Action::NewSession("My Project".into())
+        );
+        assert_eq!(
+            parse("new Dev-2").unwrap(),
+            Action::NewSession("Dev-2".into())
+        );
+        assert_eq!(
+            parse("theme one-dark").unwrap(),
+            Action::Theme("one-dark".into())
+        );
+        assert_eq!(
+            parse("theme Catppuccin Mocha").unwrap(),
+            Action::Theme("Catppuccin Mocha".into())
+        );
+        assert_eq!(
+            parse("mode My-Mode").unwrap(),
+            Action::Mode("my-mode".into())
+        );
+        // The verbs themselves still match loosely.
+        assert_eq!(parse("Rename Tab").unwrap(), Action::RenameTab);
+        assert_eq!(parse("rename Pane").unwrap(), Action::RenamePane);
+        assert_eq!(
+            parse("rename-tab-foo").unwrap(),
+            Action::SetTabName("foo".into())
+        );
+        assert_eq!(parse("new tab").unwrap(), Action::NewTab);
+        assert_eq!(parse("new float").unwrap(), Action::NewFloatingPane);
+        assert_eq!(parse("new tab oops"), Err(ParseError::BadNew));
+        assert_eq!(parse("rename pane oops"), Err(ParseError::BadRename));
     }
 
     #[test]

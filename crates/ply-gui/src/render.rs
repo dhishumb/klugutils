@@ -696,7 +696,8 @@ pub enum FinderKindHint {
     Ripgrep,
     Sessions,
     Themes,
-    PaneRename,
+    /// The inline pane / tab rename editor: an input, no list.
+    Rename,
 }
 
 pub struct FinderOverlay<'a> {
@@ -2014,7 +2015,7 @@ impl Renderer {
                         FinderKindHint::Sessions => {
                             style_session_line(line, &mut content, &mut ranges)
                         }
-                        FinderKindHint::PaneRename | FinderKindHint::Themes => {
+                        FinderKindHint::Rename | FinderKindHint::Themes => {
                             push_span(line, 0, &mut content, &mut ranges)
                         }
                     }

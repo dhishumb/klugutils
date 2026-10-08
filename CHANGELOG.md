@@ -31,6 +31,19 @@ All notable changes to plyterm will be documented here. Format adapted from
   remove it. Unnamed tabs still read `Tab 2`; a named one reads as the
   name alone. The sessions picker keeps `Tab 2: name`, since there
   the number is what `⌘g 2` jumps to.
+- **Renaming a tab keeps the name you typed.** `⌘t r` dropped you
+  into the command palette with `rename tab ` already typed, and the
+  palette lowercased the whole line and split it on spaces and
+  hyphens before reading the name: `Build` became `build`, and
+  `My-Work` or `build logs` were rejected as unknown commands.
+  Backspace ate the command, and the current name was nowhere to be
+  seen. `⌘t r` now opens the same inline editor `⌘r` gives a pane,
+  seeded with the tab's name (empty for an unnamed `Tab N`), and Enter
+  on an empty name says so instead of closing. The palette still
+  matches commands loosely, but `rename tab`, `rename`/`rename
+  session`, `new`/`new session` and `theme` now take their name
+  exactly as typed — case, hyphens and spaces — so `theme one-dark`
+  and `theme Catppuccin Mocha` resolve too.
 
 ## [1.5.1] — 2026-09-27
 
