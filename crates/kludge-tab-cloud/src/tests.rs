@@ -859,8 +859,8 @@ fn filter_more_and_copy() {
 fn digits_are_claimed_only_outside_popups() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
-    assert!(t.claims_digit_key('1') && t.claims_digit_key('4'));
-    assert!(!t.claims_digit_key('5'));
+    assert!(t.claims_digit_key('1') && t.claims_digit_key('3'));
+    assert!(!t.claims_digit_key('4') && !t.claims_digit_key('5'));
     press(&mut t, KeyCode::Char('/'));
     assert!(
         !t.claims_digit_key('2'),

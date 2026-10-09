@@ -1,19 +1,26 @@
-//! The Adapt view over the Adapt mocks: `4`, `A` from Valkey / DynamoDB,
+//! The Adapt view over the Adapt mocks: `A` from Valkey (its only way
+//! in; `Esc` / `[` back),
 //! the list's lazy columns, `/`, sections, the version diff, an install's
 //! error, a failing store, the export, the viewer vocabulary, "not
 //! configured" (plan tests 3 and 4), and the probes (`#[ignore]`).
 
 use super::*;
-use crate::mock::{self, ADAPT_PROVIDERS, adapt_env, adapt_mocks};
+use crate::mock::{self, adapt_env, adapt_mocks};
 
 fn adapt_tab(mocks: &Mocks, env: CloudEnv) -> (CloudTab, Arc<Mutex<String>>) {
     tab(mocks, env)
 }
 
-/// `4`, the list in, a frame drawn (so the visible rows are known) and
-/// their lazy columns in.
+/// `A` on the first Valkey key (`live:orphan-provider`), `[` back to the
+/// provider list, the list in, a frame drawn (so the visible rows are
+/// known) and their lazy columns in.
 fn open_adapt(t: &mut CloudTab) -> String {
-    switch(t, '4');
+    settle(t);
+    press(t, KeyCode::Char('A'));
+    assert_eq!(t.active_view(), ViewId::Adapt, "{}", t.status_text());
+    settle(t);
+    press(t, KeyCode::Char('['));
+    assert_eq!(t.focus(), Focus::Left);
     settle(t);
     screen(t);
     settle(t);
@@ -26,17 +33,23 @@ fn row_of<'a>(s: &'a str, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{name} not on screen:\n{s}"))
 }
 
-/// Plan test 3 (list half): `4` lists every `$LATEST` record joined with
+/// Plan test 3 (list half): Adapt lists every `$LATEST` record joined with
 /// the live keys; runtime / last install / cache fill in per visible row;
 /// the one-sided rows are flagged; `/` filters by change group; `s`
 /// sorts.
 #[test]
-fn four_lists_the_providers_with_their_columns() {
+fn adapt_lists_the_providers_with_their_columns() {
     let mocks = adapt_mocks(5, 0);
     let (mut t, _) = adapt_tab(&mocks, adapt_env("dev"));
     let s = open_adapt(&mut t);
     assert_eq!(t.active_view(), ViewId::Adapt);
-    assert!(s.contains(" 4 Adapt "), "{s}");
+    // The strip: Adapt (no digit) only while it is open.
+    let strip = s.lines().next().unwrap();
+    assert!(
+        strip.contains(" 1 Valkey ") && strip.contains(" 3 DynamoDB ") && strip.contains(" Adapt "),
+        "{strip}"
+    );
+    assert!(!strip.contains("4 Adapt"), "{strip}");
     assert!(s.contains("providers 6 (1 valkey only)  sort name"), "{s}");
     assert!(
         s.contains("name ") && s.contains("last install") && s.contains("cache"),
@@ -239,10 +252,11 @@ fn sections_versions_installs_and_the_export() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Plan test 3: `A` on a Valkey key under the prefix, and on a
-/// provider-store item, opens Adapt on that provider.
+/// Plan test 3: `A` on a Valkey key under the prefix opens Adapt on
+/// that provider; on any other key, on the provider list. DynamoDB items
+/// have no `A` (Adapt opens from Valkey only).
 #[test]
-fn a_opens_adapt_from_valkey_and_dynamo() {
+fn a_opens_adapt_from_valkey_only() {
     let mocks = adapt_mocks(5, 0);
     let (mut t, _) = adapt_tab(&mocks, adapt_env("dev"));
     settle(&mut t);
@@ -257,19 +271,20 @@ fn a_opens_adapt_from_valkey_and_dynamo() {
     let sel = t.adapt_view().sel.as_ref().unwrap();
     assert_eq!(sel.cache_key, "live:provider-001");
 
-    // A key outside the prefix: a note, no switch.
+    // A key outside the prefix: Adapt on the list, and a note says why.
     let (mut t, _) = adapt_tab(&Mocks::sample(), adapt_env("dev"));
     settle(&mut t);
     press(&mut t, KeyCode::Char('A'));
-    assert_eq!(t.active_view(), ViewId::Valkey);
+    assert_eq!(t.active_view(), ViewId::Adapt);
+    assert_eq!(t.focus(), Focus::Left);
+    assert!(t.adapt_view().sel.is_none());
     assert!(
-        t.status_text()
-            .contains("A opens a key under ADAPT_LIVE_PREFIX"),
+        t.status_text().contains("is not under ADAPT_LIVE_PREFIX"),
         "{}",
         t.status_text()
     );
 
-    // DynamoDB: the provider store's first item (provider-000 $LATEST).
+    // DynamoDB: `A` on a provider-store item does nothing.
     let (mut t, _) = adapt_tab(&mocks, adapt_env("dev"));
     switch(&mut t, '3');
     settle(&mut t);
@@ -278,27 +293,7 @@ fn a_opens_adapt_from_valkey_and_dynamo() {
     typ(&mut t, "jjj\n");
     settle(&mut t);
     press(&mut t, KeyCode::Char('A'));
-    assert_eq!(t.active_view(), ViewId::Adapt);
-    settle(&mut t);
-    let s = screen(&mut t);
-    assert!(s.contains("Overview: provider-000"), "{s}");
-    let (id, _) = mock::adapt_provider(0);
-    assert_eq!(
-        t.adapt_view()
-            .sel
-            .as_ref()
-            .unwrap()
-            .provider
-            .as_ref()
-            .unwrap()
-            .id,
-        id
-    );
-    assert!(
-        calls(&mocks.ddb.calls)
-            .iter()
-            .any(|c| c.starts_with(&format!("Query {ADAPT_PROVIDERS}")))
-    );
+    assert_eq!(t.active_view(), ViewId::Dynamo);
 }
 
 /// Plan test 3: a store that fails shows its error in its own section
@@ -319,7 +314,13 @@ fn a_failing_store_shows_its_error_in_place() {
         ..mocks.backends()
     };
     let mut t = tab_over(b, CloudEnv::new("dev", env, vec![]));
-    switch(&mut t, '4');
+    // Valkey is down (no keys): `A` still opens Adapt, on the list.
+    settle(&mut t);
+    if t.focus() != Focus::Middle {
+        press(&mut t, KeyCode::Char(']'));
+    }
+    press(&mut t, KeyCode::Char('A'));
+    assert_eq!(t.active_view(), ViewId::Adapt, "{}", t.status_text());
     settle(&mut t);
     screen(&mut t);
     settle(&mut t);
@@ -358,7 +359,9 @@ fn a_failing_store_shows_its_error_in_place() {
 fn not_configured_names_each_adapt_key() {
     let mocks = adapt_mocks(1, 0);
     let (mut t, _) = adapt_tab(&mocks, configured_env("dev"));
-    switch(&mut t, '4');
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('A'));
+    assert_eq!(t.active_view(), ViewId::Adapt);
     settle(&mut t);
     let s = screen_at(&mut t, 140, 40);
     assert!(s.contains("Adapt: not configured"), "{s}");
@@ -374,11 +377,15 @@ fn not_configured_names_each_adapt_key() {
     );
     assert!(s.contains("e  edit profile `dev`"), "{s}");
     assert!(calls(&mocks.ddb.calls).is_empty(), "nothing ran");
+    // `Esc` (nothing to close) goes back to Valkey.
+    press(&mut t, KeyCode::Esc);
+    assert_eq!(t.active_view(), ViewId::Valkey);
     // One key set: the others still named, that one not.
     let mut env = configured_env("dev").env_part().to_vec();
     env.push(("ADAPT_PROVIDER_TABLE".into(), "providers".into()));
     let (mut t, _) = adapt_tab(&mocks, CloudEnv::new("dev", env, vec![]));
-    switch(&mut t, '4');
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('A'));
     settle(&mut t);
     let s = screen_at(&mut t, 140, 40);
     assert!(
@@ -388,9 +395,9 @@ fn not_configured_names_each_adapt_key() {
 }
 
 /// Extra tables (`ADAPT_EXTRA_TABLES`) are sections of their own, and
-/// `4` is claimed like `1`..`3`.
+/// `4` is not claimed (Adapt has no digit; it jumps tabs).
 #[test]
-fn extra_tables_are_sections_and_four_is_claimed() {
+fn extra_tables_are_sections_and_four_is_not_claimed() {
     let mocks = adapt_mocks(2, 0);
     let mut env = adapt_env("dev").env_part().to_vec();
     // The install store again, by provider id on its index: a stand-in
@@ -403,8 +410,9 @@ fn extra_tables_are_sections_and_four_is_claimed() {
         ),
     ));
     let (mut t, _) = adapt_tab(&mocks, CloudEnv::new("dev", env, vec![]));
-    assert!(t.claims_digit_key('4'));
+    assert!(!t.claims_digit_key('4'));
     open_adapt(&mut t);
+    assert!(!t.claims_digit_key('4'), "not inside Adapt either");
     typ(&mut t, "gj\n");
     settle(&mut t);
     let s = screen(&mut t);
@@ -451,13 +459,15 @@ fn measure_adapt_view() {
     for _ in 0..15 {
         let (mut t, _) = adapt_tab(&mocks, adapt_env("dev"));
         settle(&mut t);
-        // `4` to the first frame with every row listed.
+        // `A` (on live:orphan-provider) to the first frame with every
+        // row listed.
         let t0 = Instant::now();
-        switch(&mut t, '4');
+        press(&mut t, KeyCode::Char('A'));
         while t.adapt_view().rows.len() < 501 || t.in_flight() > 0 {
             t.poll();
             std::thread::yield_now();
         }
+        press(&mut t, KeyCode::Char('['));
         let t1 = Instant::now();
         term.draw(|f| t.render(f, f.area())).unwrap();
         list.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -492,7 +502,51 @@ fn measure_adapt_view() {
     let (o, om) = median(&mut overview);
     let (r, rm) = median(&mut readme);
     eprintln!(
-        "ADAPT 500 providers: 4 -> listed median {l:.2} ms max {lm:.2}; first frame median {f:.2} ms max {fm:.2}; \
+        "ADAPT 500 providers: A -> listed median {l:.2} ms max {lm:.2}; first frame median {f:.2} ms max {fm:.2}; \
          select -> Overview drawn median {o:.2} ms max {om:.2}; 2 MB README opened + drawn median {r:.2} ms max {rm:.2}"
     );
+}
+
+/// Adapt is reached through `A` in Valkey only: `4` doesn't open it;
+/// `Esc` on the list with nothing to close and `[` from the list go back
+/// to the view it was opened from (a filter is cleared first); the strip
+/// shows Adapt only while it is open.
+#[test]
+fn adapt_is_reached_by_a_and_left_by_esc_or_bracket() {
+    let mocks = adapt_mocks(5, 0);
+    let (mut t, _) = adapt_tab(&mocks, adapt_env("dev"));
+    settle(&mut t);
+    let s = screen(&mut t);
+    let strip = s.lines().next().unwrap();
+    assert!(
+        strip.contains(" 1 Valkey ") && !strip.contains("Adapt"),
+        "{strip}"
+    );
+    press(&mut t, KeyCode::Char('4'));
+    assert_eq!(t.active_view(), ViewId::Valkey, "4 does nothing in the tab");
+
+    // From Valkey: `Esc` on the list goes back there.
+    open_adapt(&mut t);
+    assert_eq!(t.focus(), Focus::Left);
+    typ(&mut t, "/cg-0\n");
+    press(&mut t, KeyCode::Esc);
+    assert_eq!(
+        t.active_view(),
+        ViewId::Adapt,
+        "Esc cleared the filter first"
+    );
+    press(&mut t, KeyCode::Esc);
+    assert_eq!(t.active_view(), ViewId::Valkey);
+    let s = screen(&mut t);
+    assert!(!s.lines().next().unwrap().contains("Adapt"), "{s}");
+
+    // `[` from the list goes back too; the digits still switch views
+    // from inside Adapt.
+    open_adapt(&mut t);
+    assert_eq!(t.active_view(), ViewId::Adapt);
+    press(&mut t, KeyCode::Char('['));
+    assert_eq!(t.active_view(), ViewId::Valkey);
+    open_adapt(&mut t);
+    switch(&mut t, '2');
+    assert_eq!(t.active_view(), ViewId::S3);
 }

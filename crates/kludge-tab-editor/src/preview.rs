@@ -469,7 +469,8 @@ mod tests {
     }
 
     /// `:preview!` launches `[ui] markdown_viewer` on the file (a fake
-    /// viewer records its argv); a missing one says so.
+    /// viewer records its argv); a missing default `mdx` falls back to
+    /// the OS opener and says so.
     #[cfg(unix)]
     #[test]
     fn preview_bang_launches_the_viewer() {
@@ -504,9 +505,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(argv.trim(), f.dir.join("doc.md").display().to_string());
-        let mut cfg = Config::default();
-        cfg.ui.markdown_viewer = "kludge-no-such-mdviewer".into();
-        f.tab.config_changed(&Arc::new(cfg));
+        // The default `mdx` not installed: the OS opener (a fake one on
+        // the session's PATH), and the status says so.
+        let bin = f.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let opener_out = f.dir.join("opener.txt");
+        let opener = bin.join(markdown::os_opener());
+        std::fs::write(
+            &opener,
+            format!("#!/bin/sh\necho \"$@\" > {}\n", opener_out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        f.tab
+            .ctx
+            .set_child_env(vec![("PATH".into(), bin.display().to_string())]);
+        f.tab.config_changed(&Arc::new(Config::default()));
         leader(&mut f.tab, "mo");
         while f.tab.md_launch.is_some() && Instant::now() < deadline {
             f.tab.poll();
@@ -515,7 +529,7 @@ mod tests {
         let status = f.tab.status.clone().map(|s| s.0).unwrap_or_default();
         assert_eq!(
             status,
-            "markdown viewer not found on PATH: kludge-no-such-mdviewer"
+            format!("mdx not found: opened with {}", markdown::os_opener())
         );
     }
 

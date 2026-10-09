@@ -72,7 +72,7 @@ Each opens a footer prompt — `Esc` cancels, `Enter` submits.
 | `l` / `→` / `⏎` | Open text files in kludge's internal modal editor       |
 | `e`   | Open the cursor file in `$EDITOR` (kludge suspends to it)       |
 | `o`   | Open in OS default app — macOS `open`, Linux `xdg-open`         |
-| `O`   | A markdown file: open it in `[ui] markdown_viewer` (e.g. `mdx`); unset, the OS opener. The status line says what was launched, or that the viewer is not on `PATH` |
+| `O`   | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`); not on `PATH` or empty, the OS opener. The status line says what was launched (`mdx not found: opened with open` on the fallback) |
 | `Y`   | Copy the cursor entry's full path to the system clipboard       |
 
 `o` is what you use for PDFs, MS docs, images you want a real viewer for,

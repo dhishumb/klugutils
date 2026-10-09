@@ -20,7 +20,7 @@ listing for directories).
 | `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
 | `e`            | Open highlighted file in `$EDITOR` (your nvim / vim / etc.) |
 | `o`            | Open in OS default app (PDF, MS docs, …)|
-| `O`            | A markdown file: open it in `[ui] markdown_viewer` (unset: the OS opener) |
+| `O`            | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
 | `Y`            | Copy highlighted path to system clipboard|
 | `f`            | Fuzzy-find files under cwd via `fzf`    |
 | `/`            | Fuzzy-grep text under cwd via `fzf`     |

@@ -430,12 +430,82 @@ fn launch_runs_the_viewer_with_the_path_and_reports_a_missing_one() {
         std::fs::read_to_string(&out).unwrap().trim(),
         format!("--flag {} env-ok", doc.display())
     );
-    let l = launch_external("kludge-no-such-viewer-xyz", &doc, vec![]);
+    // Neither the viewer nor the OS opener on the (empty) PATH.
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let l = launch_external(
+        "kludge-no-such-viewer-xyz",
+        &doc,
+        vec![("PATH".into(), empty.display().to_string())],
+    );
     assert_eq!(
         l.wait(std::time::Duration::from_secs(5)),
-        Some(Err(
-            "markdown viewer not found on PATH: kludge-no-such-viewer-xyz".into()
-        ))
+        Some(Err(format!(
+            "markdown viewer not found on PATH: kludge-no-such-viewer-xyz (nor {})",
+            os_opener()
+        )))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn fake_bin(bin: &Path, name: &str, out: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = bin.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\necho \"$@\" > {}\n", out.display())).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn read_when_written(out: &Path) -> String {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(t) = std::fs::read_to_string(out)
+            && t.ends_with('\n')
+        {
+            return t;
+        }
+        assert!(Instant::now() < deadline, "{} never written", out.display());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The default viewer `mdx` when it isn't installed: the OS opener (a
+/// fake one first on the child env's PATH), and the report says so; an
+/// installed (fake) `mdx` is launched itself.
+#[cfg(unix)]
+#[test]
+fn launch_falls_back_to_the_os_opener_when_mdx_is_missing() {
+    let dir = std::env::temp_dir().join(format!("kludge-md-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let doc = dir.join("doc.md");
+    std::fs::write(&doc, "# x\n").unwrap();
+    let env = vec![("PATH".to_string(), bin.display().to_string())];
+
+    let opener_out = dir.join("opener.txt");
+    fake_bin(&bin, os_opener(), &opener_out);
+    let l = launch_external("mdx", &doc, env.clone());
+    assert_eq!(
+        l.wait(std::time::Duration::from_secs(5)),
+        Some(Ok(format!("mdx not found: opened with {}", os_opener())))
+    );
+    assert_eq!(
+        read_when_written(&opener_out).trim(),
+        doc.display().to_string()
+    );
+
+    let mdx_out = dir.join("mdx.txt");
+    fake_bin(&bin, "mdx", &mdx_out);
+    let l = launch_external("mdx", &doc, env);
+    assert_eq!(
+        l.wait(std::time::Duration::from_secs(5)),
+        Some(Ok("opened doc.md in mdx".into()))
+    );
+    assert_eq!(
+        read_when_written(&mdx_out).trim(),
+        doc.display().to_string()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

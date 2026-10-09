@@ -1,4 +1,4 @@
-# kludge-tab-cloud - Cloud tab (Valkey / S3 / DynamoDB / Adapt)
+# kludge-tab-cloud - Cloud tab (Valkey / S3 / DynamoDB; Adapt via `A`)
 
 Addon crate behind the `tab-cloud` feature on `kludge-core`
 (default-on); `TabRole::Other`. Plan: `docs/plans/cloud-tab.md`
@@ -503,7 +503,12 @@ export form take the first line; otherwise the focused pane's prompt
 
 ## The Adapt view (`adapt.rs`, `views/adapt.rs`)
 
-Plan: `docs/plans/cloud-adapt-view.md`. View `4`: one gateway
+Plan: `docs/plans/cloud-adapt-view.md`. Reached **only** through `A` on
+a key in the Valkey view (no digit, no `]` / `[` cycling; the view row
+shows `1 Valkey  2 S3  3 DynamoDB` and appends ` Adapt ` only while it
+is open). `Esc` on the provider list with nothing to close (no filter,
+no popup, the list focused) and `[` from the list go back to the view
+it was opened from (`adapt_from`, `enter_adapt` / `leave_adapt`). One gateway
 provider across the provider store (`$LATEST` + numbered versions),
 the RBAC store, the install history, the runtime registry and the
 Valkey hash. **Read-only always** (no `D` / `P`, `allow_writes` or
@@ -567,7 +572,7 @@ the profile; the fixture's are `providers` / `provider-rbac` /
   metadata`). The left footer names a failed list store. The header row
   is drawn above the panes, cut to the list's width. Widths follow the
   focus (`widths`: `66 12 22` on the list, `30 14 56` otherwise).
-- **Sections** (`select(i)`, `Enter` / `A`): `generation` bumps (an
+- **Sections** (`select(i)`, `Enter`, or `A` on a prefixed key): `generation` bumps (an
   older section answer is dropped), `Selected` gets every store
   `Pending` (a Valkey-only row: `Skip`), one job per store, the middle
   lists `Section`s (+ one per extra table) with labels that count / flag
@@ -597,10 +602,12 @@ the profile; the fixture's are `providers` / `provider-rbac` /
   `section`) -> `ExportSpec::Text`. `combined` = `{name, provider, rbac,
   versions, installs, runtime, cache: {key, field_sizes, metadata},
   health}` - never the hash's values.
-- **`A`** (`open_in_adapt`): the Valkey middle's key minus
-  `ADAPT_LIVE_PREFIX` -> `Pick::Name`; the DynamoDB middle's item of
-  `ADAPT_PROVIDER_TABLE` -> `Pick::Id` (its `id`); else a note. The view
-  switches; `pick` opens now or once the list is in.
+- **`A`** (`open_in_adapt`, the Valkey keys pane only): the key minus
+  `ADAPT_LIVE_PREFIX` -> `Pick::Name`, `pick` opens it now or once the
+  list is in; any other key (or none, e.g. Valkey down) opens Adapt on
+  the list (focus Left, a note naming the key). Not configured: Adapt
+  shows its missing keys. The DynamoDB items have no `A` (`Pick::Id`
+  stays for the view's API).
 - **Not done**: the status column is not coloured (the shared viewer
   has no per-line style); the name index is unused; versions / installs
   are one page.
@@ -610,7 +617,9 @@ the profile; the fixture's are `providers` / `provider-rbac` /
 `CloudTab::here` per pane / popup (`CLOUD_*_HERE`): a form, a confirm,
 "not configured" (Valkey's with `n`), a prompt, the detail, the Valkey
 connections / keys, S3 buckets / objects, DynamoDB tables / items,
-Adapt providers / sections / detail - titled `Here: <pane>`. In the Valkey view a bare `?` is still
+Adapt providers / sections / detail and Adapt "not configured" (with
+`Esc` / `[` back) - titled `Here: <pane>`. The Valkey keys' table lists
+`A`. In the Valkey view a bare `?` is still
 the value search (from the lists; in the detail it searches the value
 backward); `F1` opens help there.
 
@@ -623,7 +632,8 @@ backward); `F1` opens help there.
   right = `Detail`. Valkey starts focused on the middle, S3 / DynamoDB
   on the left. `]` / `[` move focus (Left -> Middle -> Detail, the
   detail only once open; no wrap) - they do **not** switch views any
-  more (`1`..`4`, claimed via `claims_digit_key`, do). Each view sets
+  more (`1`..`3`, claimed via `claims_digit_key`, do; Adapt has no
+  digit - `A` in Valkey opens it, and `[` from its list leaves it). Each view sets
   its pane widths (`View::widths`: `22 33 45`; Adapt's follow the
   focus). `Enter` / `l`
   drill (`open_left` / `open_mid`); `h` / `Left` / `Backspace` in the
@@ -767,8 +777,9 @@ backward); `F1` opens help there.
 - **Keys** (normal mode, `normal_key`): a prompt or a typing detail
   takes every key; then `Esc` cancels running work (`cancel_running`:
   export, value search, load-all); then the detail's digits / `?` /
-  pending viewer keys (`detail_key`); then `1`..`4`, `]` / `[`, `s`
-  (Adapt list: the sort), `A` (Valkey / DynamoDB middle: `open_in_adapt`),
+  pending viewer keys (`detail_key`); then `1`..`3`, `[` on the Adapt
+  list (`leave_adapt`), `]` / `[`, `s` (Adapt list: the sort), `A`
+  (Valkey middle: `open_in_adapt`),
   `R` (`refresh(focus)`), `D`, `P`, `?` (Valkey); then `list_key` (which
   calls `View::moved` after a cursor move) or `detail_key` (Adapt:
   `Enter` -> `AdaptView::enter`, `Back` -> `pop_drill` first). No Ctrl / Alt. `q`, `i` stay the shell's.
@@ -939,18 +950,24 @@ mapping diff; test 2: `every_read_is_a_query_on_the_right_index` - the
 the first; the registry once per segment on `segment-index`; versions /
 installs / runtime keys and order; never a `Scan`),
 `views::adapt::tests::the_header_and_a_row_line_up`, `tests::adapt`
-(test 3: `four_lists_the_providers_with_their_columns` - the columns,
+(test 3: `adapt_lists_the_providers_with_their_columns` - the view
+row with Adapt open, the columns,
 the flags, Limit-1 install queries per visible row, `HGET metadata`,
 `/`, `s`; `sections_versions_installs_and_the_export` - Overview before
 the stores answer, the labels, Access, the v3 diff, Esc back, `V j y`,
 `i` inert, the FAILED install's message, Health, Artifact, the combined
-JSON export; `a_opens_adapt_from_valkey_and_dynamo`;
+JSON export; `a_opens_adapt_from_valkey_only` (a prefixed key: that
+provider; another key: the list; DynamoDB's `A` inert);
+`adapt_is_reached_by_a_and_left_by_esc_or_bracket` (`4` inert, `Esc`
+clears a filter first then goes back, `[` from the list, the row
+without Adapt);
 `a_failing_store_shows_its_error_in_place` - a missing RBAC table and
-Valkey down; `extra_tables_are_sections_and_four_is_claimed`; test 4:
+Valkey down; `extra_tables_are_sections_and_four_is_not_claimed`; test 4:
 `not_configured_names_each_adapt_key`; `every_adapt_state_is_ascii`;
 the probe `measure_adapt_view`, `#[ignore]`), kludge-storage's
 `the_adapt_keys_reach_profiles_seeded_before_them` (test 4's seed),
-the glyph guard's `cloud:adapt-*` screens (test 5).
+the glyph guard's `cloud:adapt-*` screens (test 5) and
+`cloud:view-row-adapt-closed` / `cloud:view-row-adapt-open`.
 `cloud_cmd::tests::check_uses_stored_credentials_and_logout_removes_them`
 (Lance; `stored, 54m left`, logout, `--all`, the startup prune). Probes (`#[ignore]`, release, `CARGO_TARGET_DIR=
 target/probe`): `measure_open_tab_with_mocks`,

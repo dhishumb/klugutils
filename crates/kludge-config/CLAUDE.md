@@ -123,12 +123,13 @@ no-op.
   confirm instead of quitting; kludge-core caches it per session and
   follows `!reload` (`sync_config`). Test:
   `ui_confirm_quit_defaults_on_and_opts_out`.
-  `markdown_viewer` (default empty): the external markdown viewer the
+  `markdown_viewer` (default `"mdx"`, `DEFAULT_MARKDOWN_VIEWER`): the external markdown viewer the
   Files / Notes `O` and the Editor's `:preview!` run
-  (`kludge_buffer::markdown::launch_external`); empty means the OS
-  opener. Files and Notes get it through `config_changed` (kludge-core
+  (`kludge_buffer::markdown::launch_external`); a viewer not on `PATH`
+  falls back to the OS opener (`mdx not found: opened with open`);
+  empty means the OS opener only. Files and Notes get it through `config_changed` (kludge-core
   calls it once at session start), the Editor from `EditorTab::new`.
-  Test: `ui_markdown_viewer_defaults_empty_and_parses`.
+  Test: `ui_markdown_viewer_defaults_to_mdx_and_parses`.
 - `[profiles]` — `active` (default `"local"`): the profile (`KEY=value`
   set) a **new** session starts on (`ProfilesConfig::starting_profile()`, lowercased - profile names are
   case-insensitive -,

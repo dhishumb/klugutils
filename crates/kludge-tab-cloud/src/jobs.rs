@@ -33,7 +33,7 @@ pub enum ViewId {
 }
 
 impl ViewId {
-    /// All four, in `1` .. `4` order.
+    /// All four: `1` .. `3`, then Adapt (no digit; opened by `A`).
     pub const ALL: [ViewId; 4] = [ViewId::Valkey, ViewId::S3, ViewId::Dynamo, ViewId::Adapt];
 
     /// Position in [`ViewId::ALL`].

@@ -41,7 +41,7 @@ build with `tab-notes` but not `tab-db` has no header and no DB view.
 | `P`             | Toggle pin (`*` marker) — pinned notes sort to top              |
 | `f`             | Follow the first `[[wiki-link]]` in the focused body    |
 | `r`             | The detail: raw markdown / rendered (the default)       |
-| `O`             | Open the note (written to a temp `.md`) in `[ui] markdown_viewer`; unset, the OS opener |
+| `O`             | Open the note (written to a temp `.md`) in `[ui] markdown_viewer` (default `mdx`); missing or empty, the OS opener |
 | `E`             | Bulk-export every note as `<slug>.md` to a typed dir    |
 | `i`             | Attach image (≤ 8MB; decoded for format + dims)         |
 | `da`            | Detach chord — `0`-`9` removes the Nth attachment       |

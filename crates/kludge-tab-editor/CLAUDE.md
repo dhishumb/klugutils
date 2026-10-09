@@ -367,7 +367,7 @@ hit.
 | `<leader> l` (rightmost pane) | Give the preview the keys |
 | `:q` (preview focused) | Close the preview |
 | `Esc` / `h` at col 0 / `<leader> h` (preview focused) | Back to the buffer |
-| `:preview!` / `<leader> m o` | Open the file in `[ui] markdown_viewer` (unset: the OS opener) |
+| `:preview!` / `<leader> m o` | Open the file in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
 
 `md_preview: Option<MdPreview { path, view: MarkdownView, rev, cursor_row
 }>` lives outside the `SplitTree`: `render` splits the panes' area 50/50

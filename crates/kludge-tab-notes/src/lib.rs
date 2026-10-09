@@ -2029,7 +2029,7 @@ impl NotesTab {
                     ("r", "The detail: raw markdown / rendered (the default)"),
                     (
                         "O",
-                        "Open the note (exported to a temp .md) in [ui] markdown_viewer; empty: the OS opener",
+                        "Open the note (exported to a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
                     ),
                 ],
             },
@@ -2150,7 +2150,7 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "O",
         "md viewer",
-        "Open the note (a temp .md) in [ui] markdown_viewer (empty: the OS opener)",
+        "Open the note (a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
     ),
 ];
 
@@ -2185,7 +2185,7 @@ const NOTES_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "O",
         "md viewer",
-        "Open the note (a temp .md) in [ui] markdown_viewer (empty: the OS opener)",
+        "Open the note (a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
     ),
     (
         "f / P / t / C / s",

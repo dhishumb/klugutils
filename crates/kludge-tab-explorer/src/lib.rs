@@ -1239,7 +1239,7 @@ impl Tab for ExplorerTab {
                     ("o", "Open in OS default app (PDF, MS docs, anything)"),
                     (
                         "O",
-                        "Markdown: open in [ui] markdown_viewer (e.g. mdx; empty: the OS opener)",
+                        "Markdown: open in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
                     ),
                     ("Y", "Copy path of highlighted entry to system clipboard"),
                     ("f", "Fuzzy file find via fzf"),
@@ -2421,9 +2421,9 @@ mod md_preview_tests {
     }
 
     /// `O` with `[ui] markdown_viewer` set runs it with the path (a fake
-    /// viewer records its argv); unset, the OS opener (a fake `open` /
-    /// `xdg-open` first on the child env's PATH); a missing viewer says
-    /// so on the status line.
+    /// viewer records its argv); empty, the OS opener (a fake `open` /
+    /// `xdg-open` first on the child env's PATH); the default `mdx` not
+    /// installed falls back to the opener and says so.
     #[cfg(unix)]
     #[test]
     fn capital_o_launches_the_viewer_or_the_os_opener() {
@@ -2451,20 +2451,43 @@ mod md_preview_tests {
         assert!(wait_for(&viewer_out).contains("a.md"));
         keys(&mut f.tab, "[");
 
-        // Unset: the OS opener, found on the session's PATH.
+        // Empty: the OS opener, found on the session's PATH.
         let opener_out = f.dir.join("opener.txt");
         fake_program(&bin, markdown::os_opener(), &opener_out);
         f.tab
             .ctx
             .set_child_env(vec![("PATH".into(), bin.display().to_string())]);
-        f.tab
-            .config_changed(&Arc::new(kludge_config::Config::default()));
+        let mut cfg = kludge_config::Config::default();
+        cfg.ui.markdown_viewer = String::new();
+        f.tab.config_changed(&Arc::new(cfg));
         keys(&mut f.tab, "O");
         let (msg, ok) = settle_launch(&mut f.tab);
         assert!(ok && msg.contains(markdown::os_opener()), "{msg}");
         assert_eq!(wait_for(&opener_out).trim(), f.dir.join("a.md").display().to_string());
 
-        // A viewer that isn't there.
+        // The default (`mdx`) not installed: the OS opener, and it says so.
+        let _ = fs::remove_file(&opener_out);
+        f.tab
+            .config_changed(&Arc::new(kludge_config::Config::default()));
+        keys(&mut f.tab, "O");
+        assert_eq!(
+            settle_launch(&mut f.tab),
+            (
+                format!("mdx not found: opened with {}", markdown::os_opener()),
+                true
+            )
+        );
+        assert_eq!(
+            wait_for(&opener_out).trim(),
+            f.dir.join("a.md").display().to_string()
+        );
+
+        // Neither the viewer nor the opener on the PATH.
+        let empty = f.dir.join("empty-bin");
+        fs::create_dir_all(&empty).unwrap();
+        f.tab
+            .ctx
+            .set_child_env(vec![("PATH".into(), empty.display().to_string())]);
         let mut cfg = kludge_config::Config::default();
         cfg.ui.markdown_viewer = "kludge-no-such-mdviewer".into();
         f.tab.config_changed(&Arc::new(cfg));
@@ -2472,7 +2495,10 @@ mod md_preview_tests {
         assert_eq!(
             settle_launch(&mut f.tab),
             (
-                "markdown viewer not found on PATH: kludge-no-such-mdviewer".into(),
+                format!(
+                    "markdown viewer not found on PATH: kludge-no-such-mdviewer (nor {})",
+                    markdown::os_opener()
+                ),
                 false
             )
         );
@@ -2567,7 +2593,7 @@ const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "O",
         "md viewer",
-        "A markdown file: open it in [ui] markdown_viewer (empty: the OS opener)",
+        "A markdown file: open it in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
     ),
     ("Y", "copy path", "Copy the entry's path to the clipboard"),
     (
@@ -2609,7 +2635,7 @@ const FILES_PREVIEW_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "O",
         "md viewer",
-        "A markdown file: open it in [ui] markdown_viewer (empty: the OS opener)",
+        "A markdown file: open it in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
     ),
     ("[ / Esc / h at col 0", "back", "Back to the listing"),
 ];

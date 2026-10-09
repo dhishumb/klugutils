@@ -4839,10 +4839,11 @@ mod glyph_guard_tests {
             type_str(&mut app, "/c2\n");
             out.push(("cloud:dynamo-filter-plain".into(), snapshot(&mut app, W, H)));
 
-            // Adapt (view 4): not configured, the provider list, a
-            // prompt, every section, a version diff, an install opened,
-            // the export form, and the error states (a store missing,
-            // Valkey down).
+            // Adapt (`A` in the Valkey keys - its only way in): not
+            // configured, the provider list, a prompt, every section, a
+            // version diff, an install opened, the export form, and the
+            // error states (a store missing, Valkey down). The view row
+            // with and without Adapt open.
             {
                 let mocks = kludge_tab_cloud::mock::Mocks::sample();
                 let t = app.tabs[cloud].as_any_mut().unwrap();
@@ -4850,8 +4851,21 @@ mod glyph_guard_tests {
                 c.install_for_tests(mocks.backends(), configured_env("adapt-bare"));
             }
             press(&mut app, KeyCode::Char('['), NONE);
-            press(&mut app, KeyCode::Char('4'), NONE);
-            assert_eq!(app.active, cloud, "4 is a Cloud view, not a tab jump");
+            press(&mut app, KeyCode::Char('1'), NONE);
+            press(&mut app, KeyCode::Char(']'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            let row = text
+                .lines()
+                .find(|l| l.contains(" 1 Valkey "))
+                .unwrap_or_default();
+            assert!(
+                row.contains(" 3 DynamoDB ") && !row.contains("Adapt"),
+                "{text}"
+            );
+            out.push(("cloud:view-row-adapt-closed".into(), buf));
+            press(&mut app, KeyCode::Char('A'), NONE);
+            assert_eq!(app.active, cloud);
             out.push((
                 "cloud:adapt-not-configured".into(),
                 settle(&mut app, 3, |t| t.contains("ADAPT_PROVIDER_TABLE")),
@@ -4863,10 +4877,18 @@ mod glyph_guard_tests {
                 c.install_for_tests(mocks.backends(), kludge_tab_cloud::mock::adapt_env("adapt"));
             }
             let _ = settle(&mut app, 3, |t| t.contains("providers 6"));
-            out.push((
-                "cloud:adapt-list".into(),
-                settle(&mut app, 3, |t| t.contains("COMPLETED 2h")),
-            ));
+            let buf = settle(&mut app, 3, |t| t.contains("COMPLETED 2h"));
+            let text = screen_text(&buf);
+            let row = text
+                .lines()
+                .find(|l| l.contains(" 1 Valkey "))
+                .unwrap_or_default();
+            assert!(
+                row.contains(" Adapt ") && !row.contains("4 Adapt"),
+                "{text}"
+            );
+            out.push(("cloud:adapt-list".into(), buf.clone()));
+            out.push(("cloud:view-row-adapt-open".into(), buf));
             type_str(&mut app, "/cg");
             out.push(("cloud:adapt-filter-prompt".into(), snapshot(&mut app, W, H)));
             press(&mut app, KeyCode::Esc, NONE);
@@ -6585,16 +6607,17 @@ mod cloud_tests {
     use super::test_support::*;
     use super::*;
 
-    /// The Cloud tab claims `1`..`4` for its views (`Tab::claims_digit_key`);
-    /// other digits and `<leader> N` still jump tabs.
+    /// The Cloud tab claims `1`..`3` for its views (`Tab::claims_digit_key`;
+    /// Adapt has no digit, `A` opens it); other digits and `<leader> N`
+    /// still jump tabs.
     #[test]
-    fn cloud_takes_one_to_four_and_other_digits_still_jump() {
+    fn cloud_takes_one_to_three_and_other_digits_still_jump() {
         let dir = crate::search::test_dir("cloud-digits");
         let mut a = test_app(test_services(), dir.clone());
         let cloud = a.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
         a.activate(cloud);
-        press(&mut a, KeyCode::Char('4'), KeyModifiers::NONE);
-        assert_eq!(a.active, cloud, "4 is the Adapt view here");
+        press(&mut a, KeyCode::Char('3'), KeyModifiers::NONE);
+        assert_eq!(a.active, cloud, "3 is the DynamoDB view here");
         press(&mut a, KeyCode::Char('2'), KeyModifiers::NONE);
         assert_eq!(a.active, cloud, "2 is the S3 view here");
         press(&mut a, KeyCode::Char(' '), KeyModifiers::NONE);

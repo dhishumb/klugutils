@@ -91,7 +91,7 @@ keys: it is a read-only vim viewer (motions, `v` / `V` + `y`, `/` `?`),
 buffer. Closing the buffer closes the preview.
 
 `:preview!` (`<leader> m o`) opens the file in `[ui] markdown_viewer`
-(`mdx`, `glow -p`, ...; unset: the OS opener) instead. It shows the
+(default `mdx`, or `glow -p`, ...; not installed or empty: the OS opener) instead. It shows the
 file on disk, so save first.
 
 ## Project replace

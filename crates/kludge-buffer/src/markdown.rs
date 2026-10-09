@@ -21,7 +21,8 @@
 //! an edit outside a fence doesn't re-run syntect over it.
 //!
 //! [`launch_external`] runs the `[ui] markdown_viewer` (or the OS
-//! opener) on a worker thread, detached, with the session's child env.
+//! opener, also when the viewer isn't on `PATH`) on a worker thread,
+//! detached, with the session's child env.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -1513,9 +1514,10 @@ fn find_program(prog: &str, env: &[(String, String)]) -> Option<PathBuf> {
 
 /// Run `viewer` (words split on spaces; empty: the OS opener) on `path`
 /// on a worker thread, detached from the terminal (null stdio, its own
-/// process group), with `env` applied (the session's child env). The
-/// report: `opened <file> in <viewer>` or why not (`not found on
-/// PATH`).
+/// process group), with `env` applied (the session's child env). A
+/// viewer not on `PATH` falls back to the OS opener. The report:
+/// `opened <file> in <viewer>`, `<viewer> not found: opened with
+/// <opener>`, or why not (`not found on PATH`).
 pub fn launch_external(viewer: &str, path: &Path, env: Vec<(String, String)>) -> Launch {
     launch_inner(viewer, path, None, env)
 }
@@ -1551,15 +1553,36 @@ fn launch_inner(
                 return;
             }
         }
-        let words: Vec<&str> = if viewer.is_empty() {
+        let mut words: Vec<&str> = if viewer.is_empty() {
             vec![os_opener()]
         } else {
             viewer.split_whitespace().collect()
         };
-        let prog = words[0];
-        let Some(bin) = find_program(prog, &env) else {
-            let _ = tx.send(Err(format!("markdown viewer not found on PATH: {prog}")));
-            return;
+        let mut prog = words[0];
+        // A configured viewer that isn't installed falls back to the OS
+        // opener (the default `mdx` is optional); the report says so.
+        let mut missing = None;
+        let bin = match find_program(prog, &env) {
+            Some(bin) => bin,
+            None if !viewer.is_empty() => match find_program(os_opener(), &env) {
+                Some(bin) => {
+                    missing = Some(prog);
+                    words = vec![os_opener()];
+                    prog = os_opener();
+                    bin
+                }
+                None => {
+                    let _ = tx.send(Err(format!(
+                        "markdown viewer not found on PATH: {prog} (nor {})",
+                        os_opener()
+                    )));
+                    return;
+                }
+            },
+            None => {
+                let _ = tx.send(Err(format!("markdown viewer not found on PATH: {prog}")));
+                return;
+            }
         };
         let mut cmd = std::process::Command::new(&bin);
         cmd.args(&words[1..])
@@ -1579,7 +1602,10 @@ fn launch_inner(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                let _ = tx.send(Ok(format!("opened {name} in {prog}")));
+                let _ = tx.send(Ok(match missing {
+                    Some(m) => format!("{m} not found: opened with {prog}"),
+                    None => format!("opened {name} in {prog}"),
+                }));
                 // Reap it when it exits (no zombie under the daemon).
                 let _ = child.wait();
             }

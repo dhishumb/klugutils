@@ -3,7 +3,7 @@
 //! `kludge-core` (default-on); `TabRole::Other`.
 //!
 //! ```text
-//!  1 Valkey   2 S3   3 DynamoDB   4 Adapt                         read-only
+//!  1 Valkey   2 S3   3 DynamoDB                                  read-only
 //! + buckets  2 ---+ s3://logs/2024/  3 ----+ s3://logs/config.json  L1/4 -+
 //! | assets        | 01/                    | 41 B  application/json  ...  |
 //! | logs          | 02/                    | {                            |
@@ -12,7 +12,8 @@
 //!  profile:dev  region:us-east-1  creds:static  | last note or error
 //! ```
 //!
-//! The shape: a view strip (`1` .. `4`), three panes per view
+//! The shape: a view strip (`1` .. `3`; Adapt, opened by `A`, joins it
+//! while it is open), three panes per view
 //! (`views/`: left list, middle list, detail; `[` / `]` move between
 //! them), a status row. Keys are handled on the session thread and never
 //! block: a [`jobs::Job`] runs on the shared runtime (credentials fetched
@@ -262,6 +263,9 @@ pub struct CloudTab {
     /// The running export's cancel flag (`Esc`).
     export_cancel: Option<Arc<AtomicBool>>,
     view: ViewId,
+    /// The view Adapt was opened from (`Esc` / `[` there go back to it;
+    /// `A` in Valkey is the only way in today).
+    adapt_from: ViewId,
     valkey: ValkeyView,
     s3: S3View,
     dynamo: DynamoView,
@@ -342,6 +346,7 @@ impl CloudTab {
             value_search_max: kludge_config::CloudConfig::default().value_search_max_keys,
             export_cancel: None,
             view: ViewId::Valkey,
+            adapt_from: ViewId::Valkey,
             valkey: ValkeyView::default(),
             s3: S3View::default(),
             dynamo: DynamoView::default(),
@@ -815,59 +820,46 @@ impl CloudTab {
         }
     }
 
-    /// `A` in the Valkey keys / the DynamoDB items: Adapt on that
-    /// provider.
+    /// `A` in the Valkey keys: the Adapt view (reached only this way).
+    /// A key under `ADAPT_LIVE_PREFIX` opens that provider; any other
+    /// key (or none) opens on the provider list.
     fn open_in_adapt(&mut self) {
         let v = self.view;
+        if v != ViewId::Valkey {
+            return;
+        }
         let cfg = match self.adapt_config() {
             Some(Ok(c)) => c,
             _ => {
-                self.switch(ViewId::Adapt);
+                self.enter_adapt(v);
                 self.note =
                     Some("A: the Adapt view is not configured (its keys are listed)".into());
                 return;
             }
         };
-        let pick = match v {
-            ViewId::Valkey => match self.valkey.copy_row(Focus::Middle) {
-                Some(k) => match k.strip_prefix(&cfg.live_prefix) {
-                    Some(name) if !name.is_empty() => Pick::Name(name.to_string()),
-                    _ => {
-                        self.note = Some(format!(
-                            "A opens a key under {} ({}) in Adapt",
-                            adapt::KEY_LIVE_PREFIX,
-                            cfg.live_prefix
-                        ));
-                        return;
-                    }
-                },
-                None => {
-                    self.note = Some("A: move to a key first".into());
-                    return;
-                }
-            },
-            ViewId::Dynamo => {
-                let item = (self.dynamo.table.as_deref() == Some(cfg.provider_table.as_str()))
-                    .then(|| self.dynamo.copy_row(Focus::Middle))
-                    .flatten()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-                match item.as_ref().and_then(|i| adapt::text(i, "id")) {
-                    Some(id) => Pick::Id(id),
-                    None => {
-                        self.note = Some(format!(
-                            "A opens an item of {} ({}) in Adapt",
-                            adapt::KEY_PROVIDER_TABLE,
-                            cfg.provider_table
-                        ));
-                        return;
-                    }
+        let key = self.valkey.copy_row(Focus::Middle);
+        let name = key
+            .as_deref()
+            .and_then(|k| k.strip_prefix(cfg.live_prefix.as_str()))
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        self.enter_adapt(v);
+        match name {
+            Some(name) => {
+                let a = self.adapt.pick(Pick::Name(name));
+                self.act(a);
+            }
+            None => {
+                self.adapt.base.focus = Focus::Left;
+                if let Some(k) = key {
+                    self.note = Some(format!(
+                        "Adapt: {k} is not under {} ({}): the provider list",
+                        adapt::KEY_LIVE_PREFIX,
+                        cfg.live_prefix
+                    ));
                 }
             }
-            _ => return,
-        };
-        self.switch(ViewId::Adapt);
-        let a = self.adapt.pick(pick);
-        self.act(a);
+        }
     }
 
     // ------------------------------------------------------------ profile
@@ -1376,6 +1368,19 @@ impl CloudTab {
         self.note = None;
     }
 
+    /// Adapt in front, remembering `from` to go back to.
+    fn enter_adapt(&mut self, from: ViewId) {
+        if from != ViewId::Adapt {
+            self.adapt_from = from;
+        }
+        self.switch(ViewId::Adapt);
+    }
+
+    /// Leave Adapt for the view it was opened from.
+    fn leave_adapt(&mut self) {
+        self.switch(self.adapt_from);
+    }
+
     fn submit_form(&mut self, kind: FormKind, form: Form) {
         match &kind {
             FormKind::DdbQuery { .. } => match self.dynamo.submit_query(form) {
@@ -1590,8 +1595,13 @@ impl CloudTab {
             return self.detail_key(key);
         }
         match key.code {
-            KeyCode::Char(c @ '1'..='4') => {
+            KeyCode::Char(c @ '1'..='3') => {
                 return self.switch(ViewId::ALL[(c as u8 - b'1') as usize]);
+            }
+            // Adapt is reached through `A` only: `[` from its leftmost
+            // pane goes back to the view it was opened from.
+            KeyCode::Char('[') if v == ViewId::Adapt && focus == Focus::Left => {
+                return self.leave_adapt();
             }
             KeyCode::Char(']') => return self.move_focus(true),
             KeyCode::Char('[') => return self.move_focus(false),
@@ -1600,11 +1610,9 @@ impl CloudTab {
                 let a = self.adapt.cycle_sort();
                 return self.act(a);
             }
-            // A Valkey key under the live prefix / a provider-store item:
-            // that provider in Adapt.
-            KeyCode::Char('A')
-                if focus == Focus::Middle && matches!(v, ViewId::Valkey | ViewId::Dynamo) =>
-            {
+            // A Valkey key: Adapt (on that provider when the key is under
+            // the live prefix) - the view's only way in.
+            KeyCode::Char('A') if focus == Focus::Middle && v == ViewId::Valkey => {
                 return self.open_in_adapt();
             }
             KeyCode::Char('s') => {
@@ -1723,6 +1731,11 @@ impl CloudTab {
             }
             KeyCode::Esc => {
                 let a = self.view_mut(v).clear(f);
+                // Adapt's list with nothing to close: back to the view
+                // `A` came from.
+                if v == ViewId::Adapt && f == Focus::Left && matches!(a, Act::None) {
+                    return self.leave_adapt();
+                }
                 self.act(a);
             }
             KeyCode::Char('/') => {
@@ -2079,8 +2092,16 @@ impl CloudTab {
 
     fn render_strip(&self, frame: &mut Frame, area: Rect) {
         let mut spans = vec![Span::raw(" ")];
+        // Adapt has no digit: it is in the strip only while it is open.
         for v in ViewId::ALL {
-            let label = format!(" {} {} ", v.index() + 1, v.label());
+            if v == ViewId::Adapt && self.view != ViewId::Adapt {
+                continue;
+            }
+            let label = if v == ViewId::Adapt {
+                format!(" {} ", v.label())
+            } else {
+                format!(" {} {} ", v.index() + 1, v.label())
+            };
             let st = if v == self.view {
                 Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
@@ -2419,7 +2440,7 @@ impl Tab for CloudTab {
 
     fn claims_digit_key(&self, c: char) -> bool {
         // The detail takes every digit as a count (a vim viewer).
-        !self.captures_input() && (matches!(c, '1'..='4') || self.detail_focused())
+        !self.captures_input() && (matches!(c, '1'..='3') || self.detail_focused())
     }
 
     fn claims_help_key(&self) -> bool {
@@ -2445,12 +2466,12 @@ impl Tab for CloudTab {
                 title: "Cloud",
                 bindings: vec![
                     (
-                        "1 / 2 / 3 / 4",
-                        "Valkey / S3 / DynamoDB / Adapt view (<leader> N still jumps tabs)",
+                        "1 / 2 / 3",
+                        "Valkey / S3 / DynamoDB view (<leader> N still jumps tabs)",
                     ),
                     (
                         "A",
-                        "Valkey key under ADAPT_LIVE_PREFIX / provider-store item: that provider in the Adapt view",
+                        "Valkey key: the Adapt view (its only way in), on that provider when the key is under ADAPT_LIVE_PREFIX",
                     ),
                     ("] / [", "Next / previous pane: left, middle, detail"),
                     ("j/k  g/G  PgDn/PgUp", "Move in the list"),
@@ -2538,8 +2559,12 @@ impl Tab for CloudTab {
                 title: "Cloud Adapt",
                 bindings: vec![
                     (
-                        "4",
+                        "A (Valkey keys)",
                         "Providers across the provider store, RBAC, installs, runtime registry and Valkey (read-only)",
+                    ),
+                    (
+                        "Esc / [ (list)",
+                        "Back to the view Adapt was opened from (Esc clears a filter first)",
                     ),
                     ("Enter (list)", "Open the provider: its sections"),
                     ("/ (list)", "Filter by name / id / change group"),
@@ -2599,6 +2624,8 @@ impl CloudTab {
         if self.env.is_some() && self.not_configured(v).is_some() {
             return if v == ViewId::Valkey {
                 ("Here: Valkey not configured", CLOUD_VALKEY_UNSET_HERE)
+            } else if v == ViewId::Adapt {
+                ("Here: Adapt not configured", CLOUD_ADAPT_UNSET_HERE)
             } else {
                 ("Here: not configured", CLOUD_UNSET_HERE)
             };
@@ -2699,7 +2726,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     ("/", "filter", "Filter the list live"),
     ("R", "re-read", "Re-read the connections and the keys"),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2724,7 +2751,12 @@ const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("h / [", "connections", "The left pane"),
     ("R", "re-read", "SCAN again"),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    (
+        "A",
+        "adapt",
+        "The Adapt view: on this provider for a key under ADAPT_LIVE_PREFIX, else the list (Esc / [ back)",
+    ),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2738,7 +2770,7 @@ const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     ("y", "copy", "Copy the name"),
     ("R", "re-read", "List again"),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2766,7 +2798,7 @@ const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete the object / put a local file ([cloud] allow_writes)",
     ),
     ("y", "copy", "Copy the key"),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2807,7 +2839,7 @@ const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete the item / put one ([cloud] allow_writes)",
     ),
     ("h", "tables", "Back to the tables"),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_ADAPT_LIST_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2833,8 +2865,13 @@ const CLOUD_ADAPT_LIST_HERE: &[kludge_tab_api::HereKey] = &[
         "re-read",
         "Read the provider list, Valkey keys and registry again",
     ),
-    ("] / [", "panes", "Next / previous pane"),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("]", "sections", "Next pane: the provider's sections"),
+    (
+        "Esc / [",
+        "back",
+        "Back to the view Adapt was opened from (Esc clears a filter first)",
+    ),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2848,7 +2885,7 @@ const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
     ("y", "copy", "Copy the section's text"),
     ("R", "re-read", "Read the provider's stores again"),
     ("h / [", "providers", "Back to the list"),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_ADAPT_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2944,13 +2981,23 @@ const CLOUD_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
     ),
 ];
 
+const CLOUD_ADAPT_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "e",
+        "edit profile",
+        "Open the profile in the Settings tab to set the Adapt keys",
+    ),
+    ("Esc / [", "back", "Back to the view Adapt was opened from"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("R", "retry", "Try the login again"),
+];
 const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "e",
         "edit profile",
         "Open the profile in the Settings tab to set the keys",
     ),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
     ("R", "retry", "Try the login again"),
 ];
 
@@ -2965,7 +3012,7 @@ const CLOUD_VALKEY_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
         "edit profile",
         "Open the profile in the Settings tab (its cloud credentials)",
     ),
-    ("1 / 2 / 3 / 4", "views", "Valkey / S3 / DynamoDB / Adapt"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
 const CLOUD_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[

@@ -6,6 +6,24 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **`mdx` is the default markdown viewer.** `[ui] markdown_viewer`
+  defaults to `"mdx"` (`O` in Files / Notes, `:preview!` in the
+  Editor). A viewer that is not on `PATH` (looked up through the
+  session's profile env) falls back to the OS opener (`open` /
+  `xdg-open`) and the status line says so - `mdx not found: opened with
+  open`; neither found is an error naming both. An explicitly empty
+  value still means "the OS opener only".
+- **Cloud: the Adapt view is reached only through `A`.** It no longer
+  has a digit: the tab keeps `1`..`3` (`4` jumps tabs again) and the
+  view row shows `1 Valkey  2 S3  3 DynamoDB`, appending ` Adapt ` only
+  while it is open. `A` opens it from the Valkey keys only - on that
+  provider for a key under `ADAPT_LIVE_PREFIX`, on the provider list for
+  any other key (or none); the DynamoDB items no longer take `A`.
+  Inside, `Esc` on the list with nothing to close and `[` from the list
+  go back to the view it was opened from.
+
 ## [3.29.0] — 2026-10-09
 
 ### Upgrading

@@ -7,7 +7,7 @@ gateway's providers across them in the **Adapt** view. It is an addon
 it out).
 
 ```
- 1 Valkey   2 S3   3 DynamoDB   4 Adapt                         read-only
+ 1 Valkey   2 S3   3 DynamoDB                                  read-only
 + buckets  2 ---+ s3://logs/2024/  3 ----+ s3://logs/config.json  L1/4 -+
 | assets        | 01/                    | 41 B  application/json  ...  |
 | logs          | 02/                    | {                            |
@@ -38,7 +38,7 @@ part; a key the env part doesn't set (or leaves empty) is looked up in
 its **http** part. Every profile already has the cloud keys in its env
 part, empty - `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD` (a secret),
 `CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `S3_BUCKETS`,
-`DYNAMODB_TABLES`, and the [Adapt](#adapt-view-4) keys `ADAPT_PROVIDER_TABLE`,
+`DYNAMODB_TABLES`, and the [Adapt](#adapt) keys `ADAPT_PROVIDER_TABLE`,
 `ADAPT_RBAC_TABLE`, `ADAPT_INSTALL_TABLE`, `ADAPT_RUNTIME_TABLE`,
 `ADAPT_LIVE_PREFIX`, `ADAPT_VALKEY`, `ADAPT_EXTRA_TABLES` - so you fill
 in values rather than remember names (profiles that predate a key get
@@ -457,8 +457,8 @@ configured service fails, or when nothing is configured at all; else 0.
 
 | Key | |
 | --- | --- |
-| `1` / `2` / `3` / `4` | Valkey / S3 / DynamoDB / Adapt, from the lists. The tab keeps plain `1`..`4`; `<leader> N` still jumps tabs, other digits jump as usual. In the detail every digit is a count (leave it with `[` first). Each view keeps its panes, cursors and detail |
-| `A` | On a Valkey key under `ADAPT_LIVE_PREFIX`, or an item of the `ADAPT_PROVIDER_TABLE` table: that provider in the [Adapt](#adapt-view-4) view |
+| `1` / `2` / `3` | Valkey / S3 / DynamoDB, from the lists. The tab keeps plain `1`..`3`; `<leader> N` still jumps tabs, other digits (`4` too) jump as usual. In the detail every digit is a count (leave it with `[` first). Each view keeps its panes, cursors and detail |
+| `A` | In the Valkey keys: the [Adapt](#adapt) view - its only way in. On a key under `ADAPT_LIVE_PREFIX` it opens that provider; on any other key, the provider list. `Esc` on the list (nothing to close) or `[` from the list goes back to Valkey |
 | `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
 | `s` | Export what the focused pane shows (see [Export](#export)) |
 | `R` | Re-read the focused pane's level (the detail: the open key / object) |
@@ -669,7 +669,7 @@ overwrites, anything else leaves it). A CSV of a whole table keeps the
 items in memory until the end (its columns need every item); JSON
 lines streams.
 
-## Adapt (view 4)
+## Adapt
 
 For a template-based API gateway whose **provider** is spread over
 several stores: a provider store in DynamoDB (`$LATEST` = the editable
@@ -677,9 +677,16 @@ record, with `version = 9007199254740991`; numbered versions are
 immutable snapshots), an RBAC store, an install history, a runtime
 registry (`LIVE` / `STAGING` rows), a Valkey hash per provider (the
 runtime-ready copy the gateway reads) and an artifact ZIP per version.
-View `4` shows one provider across all of them, with the connections
-and credentials you already have. It is **read-only**, even with
-`[cloud] allow_writes`.
+The Adapt view shows one provider across all of them, with the
+connections and credentials you already have. It is **read-only**,
+even with `[cloud] allow_writes`.
+
+It has no digit: `A` on a key in the Valkey view opens it - on that
+provider when the key is under `ADAPT_LIVE_PREFIX`, on the provider
+list otherwise - and the view row shows ` Adapt ` after `3 DynamoDB`
+only while it is open. `Esc` on the provider list with nothing to close
+(no filter, no popup) and `[` from the list go back to the view it was
+opened from; `1` / `2` / `3` switch views as anywhere.
 
 ```
  name            id     ver  change   state    runtime  last install   cache

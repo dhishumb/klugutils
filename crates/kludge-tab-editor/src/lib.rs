@@ -2732,7 +2732,7 @@ impl Tab for EditorTab {
                     ("Esc / h at col 0 / <leader> h", "Back to the buffer"),
                     (
                         ":preview! / <leader> m o",
-                        "Open the file in [ui] markdown_viewer (e.g. mdx; empty: the OS opener)",
+                        "Open the file in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
                     ),
                 ],
             },

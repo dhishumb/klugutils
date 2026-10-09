@@ -177,12 +177,15 @@ pub struct UiConfig {
     /// the daemon): `y` / a second `q` confirms, any other key stays.
     /// `false` quits at once.
     pub confirm_quit: bool,
-    /// External markdown viewer (`mdx`, `glow -p`, ...): `O` in Files /
-    /// Notes and `:preview!` in the Editor run `<viewer> <path>`
-    /// detached. Empty (the default): the OS opener (`open` /
-    /// `xdg-open`).
+    /// External markdown viewer (`mdx`, the default; `glow -p`, ...): `O`
+    /// in Files / Notes and `:preview!` in the Editor run `<viewer>
+    /// <path>` detached. Not on `PATH`: the OS opener (`open` /
+    /// `xdg-open`) instead. Empty: the OS opener only.
     pub markdown_viewer: String,
 }
+
+/// Default for `[ui] markdown_viewer`.
+pub const DEFAULT_MARKDOWN_VIEWER: &str = "mdx";
 
 /// Default for `[ui] tabs`: every tab kludge knows, in the default order.
 pub const DEFAULT_TABS: [&str; 7] = [
@@ -195,7 +198,7 @@ impl Default for UiConfig {
             overlay_background: DEFAULT_OVERLAY_BACKGROUND.into(),
             tabs: DEFAULT_TABS.iter().map(|s| s.to_string()).collect(),
             confirm_quit: true,
-            markdown_viewer: String::new(),
+            markdown_viewer: DEFAULT_MARKDOWN_VIEWER.into(),
         }
     }
 }
@@ -1519,8 +1522,10 @@ tabs = ["editor", "git", "http", "cloud", "notes", "settings", "files"]
 confirm_quit = true
 # External markdown viewer: `O` on a markdown file in Files, `O` on a note
 # and `:preview!` in the Editor run `<viewer> <path>` (words split on
-# spaces, e.g. "mdx" or "glow -p"). Empty: the OS opener (open / xdg-open).
-markdown_viewer = ""
+# spaces, e.g. "mdx" or "glow -p"). A viewer not on PATH falls back to the
+# OS opener (open / xdg-open) and the status line says so. Empty: the OS
+# opener only.
+markdown_viewer = "mdx"
 
 # Profiles: named KEY=value sets in two parts - [http] (the HTTP tab's
 # {{KEY}}: base URLs, tokens) and [env] (exported to what the session
@@ -1957,12 +1962,17 @@ mod tests {
     }
 
     #[test]
-    fn ui_markdown_viewer_defaults_empty_and_parses() {
+    fn ui_markdown_viewer_defaults_to_mdx_and_parses() {
         let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
-        assert_eq!(cfg.ui.markdown_viewer, "");
-        assert_eq!(Config::default().ui.markdown_viewer, "");
-        let cfg: Config = toml::from_str("[ui]\nmarkdown_viewer = \"mdx\"").unwrap();
         assert_eq!(cfg.ui.markdown_viewer, "mdx");
+        assert_eq!(Config::default().ui.markdown_viewer, "mdx");
+        let cfg: Config = toml::from_str("[ui]\nconfirm_quit = true").unwrap();
+        assert_eq!(cfg.ui.markdown_viewer, "mdx");
+        let cfg: Config = toml::from_str("[ui]\nmarkdown_viewer = \"glow -p\"").unwrap();
+        assert_eq!(cfg.ui.markdown_viewer, "glow -p");
+        // Explicitly empty: the OS opener only.
+        let cfg: Config = toml::from_str("[ui]\nmarkdown_viewer = \"\"").unwrap();
+        assert_eq!(cfg.ui.markdown_viewer, "");
     }
 
     #[test]
