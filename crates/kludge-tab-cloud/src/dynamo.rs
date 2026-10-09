@@ -117,6 +117,9 @@ pub struct QuerySpec {
     pub filter_cond: Option<Cond>,
     /// What the pane footer says: `pk = "user#1" AND sk begins_with "o"`.
     pub summary: String,
+    /// `ProjectionExpression` (`#p..` placeholders, in `names`): only
+    /// these attributes come back. `None` = the whole item.
+    pub projection: Option<String>,
 }
 
 /// The `Scan` request body: `filter` as `FilterExpression`.
@@ -155,6 +158,9 @@ pub fn query_body(table: &str, q: &QuerySpec, limit: u32, start: Option<&Value>)
     }
     if q.consistent {
         body["ConsistentRead"] = json!(true);
+    }
+    if let Some(p) = &q.projection {
+        body["ProjectionExpression"] = json!(p);
     }
     with_start(body, start)
 }

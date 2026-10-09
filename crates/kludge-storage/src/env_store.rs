@@ -55,6 +55,20 @@ const META_CLOUD_KEYS_V3: &str = "cloud_keys_v3";
 /// The seed keys added after `cloud_keys_v2` ran (resource-scoped
 /// browsing): a store that ran v2 gets only these.
 const CLOUD_KEYS_V3: &[&str] = &["S3_BUCKETS", "DYNAMODB_TABLES"];
+/// Set once every profile got the keys [`CLOUD_SEED_KEYS`] gained after
+/// v3 ([`CLOUD_KEYS_V4`]).
+const META_CLOUD_KEYS_V4: &str = "cloud_keys_v4";
+/// The seed keys added after `cloud_keys_v3` ran (the Cloud tab's Adapt
+/// view): a store that ran v3 gets only these.
+const CLOUD_KEYS_V4: &[&str] = &[
+    "ADAPT_PROVIDER_TABLE",
+    "ADAPT_RBAC_TABLE",
+    "ADAPT_INSTALL_TABLE",
+    "ADAPT_RUNTIME_TABLE",
+    "ADAPT_LIVE_PREFIX",
+    "ADAPT_VALKEY",
+    "ADAPT_EXTRA_TABLES",
+];
 /// Set once the empty `VALKEY_URL` the v3.18 seed added was removed.
 const META_VALKEY_UNSEEDED: &str = "valkey_url_unseeded_v1";
 /// Set once the `*.example` profiles a v3.18.0 Bruno import made were
@@ -472,18 +486,20 @@ impl EnvStore {
     /// part lacks (never touching a value). Marked done in `env/meta`, so
     /// a key the user later deletes stays deleted; a store that ran an
     /// earlier generation gets only the keys added since (v2:
-    /// `CLOUD_LOGIN_URL`; v3: `S3_BUCKETS`, `DYNAMODB_TABLES`), once.
+    /// `CLOUD_LOGIN_URL`; v3: `S3_BUCKETS`, `DYNAMODB_TABLES`; v4: the
+    /// `ADAPT_*` keys), once.
     /// Returns how many profiles got keys.
     pub fn seed_cloud_keys(&self) -> StorageResult<usize> {
         let done = |m: &str| -> StorageResult<bool> {
             Ok(self.kv.get(ENV_META_TABLE, m.as_bytes())?.is_some())
         };
-        let (v1, v2, v3) = (
+        let (v1, v2, v3, v4) = (
             done(META_CLOUD_KEYS)?,
             done(META_CLOUD_KEYS_V2)?,
             done(META_CLOUD_KEYS_V3)?,
+            done(META_CLOUD_KEYS_V4)?,
         );
-        if v1 && v2 && v3 {
+        if v1 && v2 && v3 && v4 {
             return Ok(0);
         }
         // Before v1: every seed key. After it: only the later ones.
@@ -494,6 +510,9 @@ impl EnvStore {
             }
             if !v3 {
                 k.extend_from_slice(CLOUD_KEYS_V3);
+            }
+            if !v4 {
+                k.extend_from_slice(CLOUD_KEYS_V4);
             }
             k
         } else {
@@ -507,7 +526,12 @@ impl EnvStore {
                 n += 1;
             }
         }
-        for m in [META_CLOUD_KEYS, META_CLOUD_KEYS_V2, META_CLOUD_KEYS_V3] {
+        for m in [
+            META_CLOUD_KEYS,
+            META_CLOUD_KEYS_V2,
+            META_CLOUD_KEYS_V3,
+            META_CLOUD_KEYS_V4,
+        ] {
             self.kv.put(
                 ENV_META_TABLE,
                 m.as_bytes(),
@@ -1298,8 +1322,8 @@ mod tests {
         qa.set(Section::Http, "CLOUD_LOGIN_URL", "https://sso.example/idp");
         s.save(&qa).unwrap();
         // v1 already ran (CLOUD_ROLE etc. were deleted by the user since);
-        // v3 too, so only the v2 key is in play here.
-        for m in [META_CLOUD_KEYS, META_CLOUD_KEYS_V3] {
+        // v3 and v4 too, so only the v2 key is in play here.
+        for m in [META_CLOUD_KEYS, META_CLOUD_KEYS_V3, META_CLOUD_KEYS_V4] {
             kv.put(ENV_META_TABLE, m.as_bytes(), b"1").unwrap();
         }
         assert_eq!(s.seed_cloud_keys().unwrap(), 1, "dev only");
@@ -1348,7 +1372,7 @@ mod tests {
         qa.set(Section::Http, "S3_BUCKETS", "logs");
         qa.set(Section::Env, "DYNAMODB_TABLES", "users");
         s.save(&qa).unwrap();
-        for m in [META_CLOUD_KEYS, META_CLOUD_KEYS_V2] {
+        for m in [META_CLOUD_KEYS, META_CLOUD_KEYS_V2, META_CLOUD_KEYS_V4] {
             kv.put(ENV_META_TABLE, m.as_bytes(), b"1").unwrap();
         }
         assert_eq!(s.seed_cloud_keys().unwrap(), 1, "dev only");
@@ -1407,6 +1431,61 @@ mod tests {
             assert!(dev.get(Section::Env, k).is_some(), "{k}");
         }
         assert!(dev.get(Section::Env, "CLOUD_USER").is_none(), "v1 key");
+    }
+
+    /// A store that ran the v1..v3 seeds gets the Adapt keys once
+    /// (`cloud_keys_v4`): empty, values untouched, a key set in the http
+    /// part not added, an older deleted key not brought back, and a
+    /// deleted v4 key stays deleted.
+    #[test]
+    fn the_adapt_keys_reach_profiles_seeded_before_them() {
+        let (s, kv) = mem();
+        let mut dev = EnvProfile::new("dev");
+        dev.set(Section::Env, "AWS_REGION", "eu-west-1");
+        s.save(&dev).unwrap();
+        let mut qa = EnvProfile::new("qa");
+        qa.set(Section::Http, "ADAPT_LIVE_PREFIX", "live:");
+        qa.set(Section::Env, "ADAPT_PROVIDER_TABLE", "providers");
+        s.save(&qa).unwrap();
+        for m in [META_CLOUD_KEYS, META_CLOUD_KEYS_V2, META_CLOUD_KEYS_V3] {
+            kv.put(ENV_META_TABLE, m.as_bytes(), b"1").unwrap();
+        }
+        assert_eq!(s.seed_cloud_keys().unwrap(), 2);
+        let dev = s.load("dev").unwrap().unwrap();
+        for k in CLOUD_KEYS_V4 {
+            assert!(dev.get(Section::Env, k).unwrap().value.is_empty(), "{k}");
+        }
+        assert!(dev.get(Section::Env, "S3_BUCKETS").is_none(), "a v3 key");
+        assert_eq!(
+            dev.get(Section::Env, "AWS_REGION").unwrap().value,
+            "eu-west-1"
+        );
+        let qa = s.load("qa").unwrap().unwrap();
+        assert!(
+            qa.get(Section::Env, "ADAPT_LIVE_PREFIX").is_none(),
+            "set in http"
+        );
+        assert_eq!(
+            qa.get(Section::Env, "ADAPT_PROVIDER_TABLE").unwrap().value,
+            "providers"
+        );
+        assert!(
+            kv.get(ENV_META_TABLE, META_CLOUD_KEYS_V4.as_bytes())
+                .unwrap()
+                .is_some()
+        );
+        let mut dev = dev;
+        dev.remove(Section::Env, "ADAPT_VALKEY");
+        s.save(&dev).unwrap();
+        assert_eq!(s.seed_cloud_keys().unwrap(), 0, "once");
+        assert!(
+            s.load("dev")
+                .unwrap()
+                .unwrap()
+                .get(Section::Env, "ADAPT_VALKEY")
+                .is_none(),
+            "a deleted key stays deleted"
+        );
     }
 
     /// A save that changes only the `env` part is a version too.

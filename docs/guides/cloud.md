@@ -1,12 +1,13 @@
 # Cloud tab
 
 Tab 4 browses **Valkey** (and Redis), **S3** and **DynamoDB** with the
-credentials of the profile active in this terminal. It is an addon
+credentials of the profile active in this terminal, and joins one
+gateway's providers across them in the **Adapt** view. It is an addon
 (`tab-cloud`, on by default; `cargo build --no-default-features` leaves
 it out).
 
 ```
- 1 Valkey   2 S3   3 DynamoDB                                   read-only
+ 1 Valkey   2 S3   3 DynamoDB   4 Adapt                         read-only
 + buckets  2 ---+ s3://logs/2024/  3 ----+ s3://logs/config.json  L1/4 -+
 | assets        | 01/                    | 41 B  application/json  ...  |
 | logs          | 02/                    | {                            |
@@ -15,7 +16,7 @@ it out).
  profile:dev  region:us-east-1  creds:static  | last note or error
 ```
 
-- The **strip** at the top: the three views, and whether writes are on.
+- The **strip** at the top: the four views, and whether writes are on.
 - Three **panes** per view. **Left**: the top-level list - Valkey
   namespaces (`user:*`, from the keys seen so far), S3 buckets,
   DynamoDB tables. **Middle**: what the left one holds - the keys
@@ -37,9 +38,13 @@ part; a key the env part doesn't set (or leaves empty) is looked up in
 its **http** part. Every profile already has the cloud keys in its env
 part, empty - `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD` (a secret),
 `CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `S3_BUCKETS`,
-`DYNAMODB_TABLES` - so you fill in values rather than remember names
-(profiles that predate the last two get them once at startup, the
-`cloud_keys_v3` marker; a key you delete stays deleted). Valkey is not a profile key: add its
+`DYNAMODB_TABLES`, and the [Adapt](#adapt-view-4) keys `ADAPT_PROVIDER_TABLE`,
+`ADAPT_RBAC_TABLE`, `ADAPT_INSTALL_TABLE`, `ADAPT_RUNTIME_TABLE`,
+`ADAPT_LIVE_PREFIX`, `ADAPT_VALKEY`, `ADAPT_EXTRA_TABLES` - so you fill
+in values rather than remember names (profiles that predate a key get
+it once at startup: `S3_BUCKETS` / `DYNAMODB_TABLES` by the
+`cloud_keys_v3` marker, the `ADAPT_*` ones by `cloud_keys_v4`; a key
+you delete stays deleted). Valkey is not a profile key: add its
 connections in the Valkey view (`n`, see below). The empty `VALKEY_URL`
 that 3.18 seeded is removed once at startup; a `VALKEY_URL` you set is
 never touched. Empty means unset
@@ -452,7 +457,8 @@ configured service fails, or when nothing is configured at all; else 0.
 
 | Key | |
 | --- | --- |
-| `1` / `2` / `3` | Valkey / S3 / DynamoDB, from the lists. The tab keeps plain `1`..`3`; `<leader> N` still jumps tabs, other digits jump as usual. In the detail every digit is a count (leave it with `[` first). Each view keeps its panes, cursors and detail |
+| `1` / `2` / `3` / `4` | Valkey / S3 / DynamoDB / Adapt, from the lists. The tab keeps plain `1`..`4`; `<leader> N` still jumps tabs, other digits jump as usual. In the detail every digit is a count (leave it with `[` first). Each view keeps its panes, cursors and detail |
+| `A` | On a Valkey key under `ADAPT_LIVE_PREFIX`, or an item of the `ADAPT_PROVIDER_TABLE` table: that provider in the [Adapt](#adapt-view-4) view |
 | `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
 | `s` | Export what the focused pane shows (see [Export](#export)) |
 | `R` | Re-read the focused pane's level (the detail: the open key / object) |
@@ -663,6 +669,129 @@ overwrites, anything else leaves it). A CSV of a whole table keeps the
 items in memory until the end (its columns need every item); JSON
 lines streams.
 
+## Adapt (view 4)
+
+For a template-based API gateway whose **provider** is spread over
+several stores: a provider store in DynamoDB (`$LATEST` = the editable
+record, with `version = 9007199254740991`; numbered versions are
+immutable snapshots), an RBAC store, an install history, a runtime
+registry (`LIVE` / `STAGING` rows), a Valkey hash per provider (the
+runtime-ready copy the gateway reads) and an artifact ZIP per version.
+View `4` shows one provider across all of them, with the connections
+and credentials you already have. It is **read-only**, even with
+`[cloud] allow_writes`.
+
+```
+ name            id     ver  change   state    runtime  last install   cache
++ providers 6 (1 valkey only)  sort name ------------------+-- sections -+-- detail --+
+|orphan-provider -      -    -        no row   -        -              ok     |              |            |
+|provider-000    0000c~ v2   cg-0     active   LIVE v2  COMPLETED 2h   ok     |              |            |
+|provider-001    0001c~ v3   cg-1     active   LIVE v2  FAILED 2h      ok     |              |            |
+|provider-002    0002c~ v4   cg-2     disabled LIVE v4  COMPLETED 2h   missing|              |            |
+|provider-003    0003c~ v2   cg-3     active   LIVE v2  COMPLETED 2h   stale  |              |            |
+```
+
+### Setting it up
+
+Profile keys (env part, the http part as the fallback; seeded empty):
+
+| Key | |
+| --- | --- |
+| `ADAPT_PROVIDER_TABLE` | the provider store (PK `id`, SK `version`) |
+| `ADAPT_RBAC_TABLE` | the RBAC store (PK `entityId` = the provider id) |
+| `ADAPT_INSTALL_TABLE` | the install history (GSI `provider-id-index`: `provider_id` + `createdAt`) |
+| `ADAPT_RUNTIME_TABLE` | the runtime registry (PK `provider_id`, SK `segment`; GSI `segment-index`) |
+| `ADAPT_LIVE_PREFIX` | the Valkey key prefix: a provider's hash is `<prefix><providername>` |
+| `ADAPT_VALKEY` | optional: the Valkey connection to read the hashes with (an alias from the Valkey view); default: the Valkey view's current connection |
+| `ADAPT_EXTRA_TABLES` | optional: further tables queried by the provider id, `label:table:keyattr[:gsi],...` - each its own section |
+| `ADAPT_INDEX_VERSION` / `_NAME` / `_INSTALL` / `_SEGMENT` | optional index names; defaults `provider-version-index`, `provider-name-index`, `provider-id-index`, `segment-index` |
+
+The first five are required; the "not configured" screen lists the ones
+missing (and the optional ones), `e` opens the profile. The DynamoDB
+credentials are the profile's, as for view 3.
+
+### What it reads
+
+Every read is a `Query` by primary key or index - never a `Scan`:
+
+| What | Table | Index | Key condition |
+| --- | --- | --- | --- |
+| the list | `ADAPT_PROVIDER_TABLE` | `provider-version-index` | `version = 9007199254740991` (every page; without `mappings`) |
+| the list's Valkey half | Valkey | - | `SCAN MATCH <prefix>*` to the end |
+| the runtime column | `ADAPT_RUNTIME_TABLE` | `segment-index` | `segment = "LIVE"`, `segment = "STAGING"` (once) |
+| the last-install column | `ADAPT_INSTALL_TABLE` | `provider-id-index` | `provider_id = <id>`, newest first, `Limit 1` (per visible row, once) |
+| the cache column | Valkey | - | `HGET <prefix><name> metadata` (per visible row, once) |
+| Versions, Mappings | `ADAPT_PROVIDER_TABLE` | - | `id = <id>`, newest first (`$LATEST` and up to 100 numbered) |
+| Access | `ADAPT_RBAC_TABLE` | - | `entityId = <id>` |
+| Installs | `ADAPT_INSTALL_TABLE` | `provider-id-index` | `provider_id = <id>`, newest first (50) |
+| Runtime | `ADAPT_RUNTIME_TABLE` | - | `provider_id = <id>` |
+| Cache | Valkey | - | `HGETALL <prefix><name>` |
+| an extra table | its table | its GSI, if given | `<keyattr> = <id>`, newest first (100) |
+
+Each store is read on its own job; one that fails says so in its own
+section (`RBAC store failed: dynamodb 400 Query: ...`) or, for the list,
+on the list's bottom border, while the others show. Nothing is cached
+to disk.
+
+### The panes
+
+- **Left: the providers** - the `$LATEST` records joined by name with
+  the `<prefix>*` keys. A key with no record is `no row` (`(N valkey
+  only)` in the title); a record with no key has the cache `missing`.
+  Columns: name, id (cut), latest version, change group, state
+  (`active` / `disabled`), runtime (`LIVE v3`, `STG v4` with only a
+  STAGING row, `-`), last install (`COMPLETED 2h`, `FAILED 3d`, `-`),
+  cache (`ok`, `missing`, `stale` = the hash's `metadata.version` is not
+  LIVE's, `?` = no readable metadata). `...` while a column is read, `!`
+  when its store failed. `/` filters by name / id / change group; `s`
+  sorts by name, last update, last install; `y` copies the id; `R`
+  reads every store again; `Enter` opens the provider.
+- **Middle: the sections** - `Overview` (identity, state, ownership,
+  audit, checksum: at once, from the list's record), `Access` (each
+  role's users and AD groups), `Versions`, `Installs`, `Runtime` (LIVE
+  and STAGING: version, install id, time), `Cache` (the hash's fields
+  with their sizes and `metadata.version`), `Mappings` (`$LATEST`'s
+  schema / datasource / req.j2 / res.j2 / README / ...), `Health`,
+  `Artifact` (the ZIP path `<id>/<version>.zip` per version: Artifactory
+  is not reachable from kludge, `yy` copies a path), then one per extra
+  table. The labels count and flag (`Installs 2`, `Cache missing`,
+  `Health 1!`, `Access !`). `j` / `k` show a section in the detail;
+  `R` reads the provider's stores again.
+- **Right: the detail** - the section in the read-only vim viewer
+  (motions, `/`, `v` / `V` + `y`, `yy`, `Y`, `f` full size). `Enter`
+  on a line opens it over the section (`Esc` / `h` back): a **version**
+  - the unified diff of its mappings against `$LATEST`'s; an
+  **install** - `status`, `errorMessage`, then the whole record; a
+  **runtime row**, a **cache field**, a **mapping** (README as text,
+  never HTML), an **extra row** - the whole of it.
+- Times are epoch ms: shown as `2026-10-09 12:34:56Z (2h ago)`, `2h` in
+  the list.
+
+### Health
+
+Derived from what was read - each store is independent, so a
+provider-store row is no proof the runtime or the cache is current
+(a COMPLETED install is the strongest sign they are):
+
+| Flag | Warns when |
+| --- | --- |
+| LATEST vs LIVE | `$LATEST`'s `latestVersion` is newer than LIVE's version, or there is no LIVE row |
+| LIVE vs installs | LIVE's version is not the last COMPLETED install's, or nothing completed |
+| cache | the hash is missing while LIVE exists |
+| cache version | the hash's `metadata.version` is not LIVE's |
+| RBAC | no RBAC record |
+| disabled | the provider is disabled but has a LIVE runtime |
+
+A flag whose store failed or is still loading reads `[?]` and says
+which.
+
+### Export
+
+`s` on the sections or the detail: `what` = `provider` writes the
+combined JSON `{name, provider, rbac, versions, installs, runtime,
+cache, health}` (the cache as field sizes and its metadata, never the
+values), `section` the text on screen. On the list `s` sorts.
+
 ## Writes
 
 Off by default. With
@@ -734,6 +863,9 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
   `TokenExchange` trait is there for it.
 - Valkey writes, S3 multipart uploads, hash paging (`HSCAN`: a hash is
   read whole).
+- Adapt writes (edits, installs, rollbacks): the gateway's service
+  orchestrates them; the view only reads. Artifactory itself (the view
+  shows the ZIP path).
 
 ## Limits
 
@@ -744,6 +876,8 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
 | A Valkey value on a table row | 80 characters (`Enter` shows it whole) |
 | A DynamoDB query page | the form's `limit` (100), one request (`n` more) |
 | `?` value search | `[cloud] value_search_max_keys` keys (2000) |
+| The Adapt list | 100 pages of 1000 `$LATEST` records; the Valkey keys under the prefix to the end of `SCAN` |
+| An Adapt provider | 100 versions, 50 installs, 100 rows per extra table (newest first, one page) |
 | A DynamoDB page | 1000 items (up to 20 requests) |
 | `G` | stops at 100,000 rows (`G` again goes on) |
 | An S3 object in the detail | 1 MB at a time, 16 MB in all (`s` exports the whole) |

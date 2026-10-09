@@ -295,6 +295,7 @@ pub fn spec_from_form(form: &Form, desc: &TableDesc) -> Result<QuerySpec, String
         key_cond: cond,
         filter_cond: filter.map(|f| f.cond),
         summary,
+        projection: None,
     })
 }
 

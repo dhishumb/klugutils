@@ -73,6 +73,18 @@ pub const PROFILE_KEYS: &[&str] = &[
     "AWS_SAML_ACCOUNT",
     "DYNAMODB_TABLES",
     "AWS_DYNAMODB_TABLES",
+    // The Adapt view (`adapt::PROFILE_KEYS`).
+    "ADAPT_PROVIDER_TABLE",
+    "ADAPT_RBAC_TABLE",
+    "ADAPT_INSTALL_TABLE",
+    "ADAPT_RUNTIME_TABLE",
+    "ADAPT_LIVE_PREFIX",
+    "ADAPT_VALKEY",
+    "ADAPT_EXTRA_TABLES",
+    "ADAPT_INDEX_VERSION",
+    "ADAPT_INDEX_NAME",
+    "ADAPT_INDEX_INSTALL",
+    "ADAPT_INDEX_SEGMENT",
 ];
 
 /// The profile's variables as this tab sees them: the `env` part, then

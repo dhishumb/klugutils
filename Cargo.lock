@@ -3699,6 +3699,7 @@ dependencies = [
  "roxmltree",
  "serde_json",
  "sha2",
+ "similar",
  "tokio",
  "tokio-rustls",
  "webpki-roots 1.0.7",

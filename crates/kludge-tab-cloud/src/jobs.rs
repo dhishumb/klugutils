@@ -16,23 +16,25 @@ use crate::Backends;
 use crate::auth::CloudEnv;
 use crate::aws::{Access, CloudResult};
 use crate::detail::{KvTable, Ranged};
-use crate::dynamo::{self, ItemSource, ItemsPage, TableDesc, TablesPage};
+use crate::dynamo::{self, ItemSource, ItemsPage, QuerySpec, TableDesc, TablesPage};
 use crate::export::{self, ExportSpec};
 use crate::s3::{self, Bucket, ListPage, ObjectMeta};
 use crate::scoped;
 use crate::valkey::{self, PageAt, ScanPage, Shape, Typed};
 
-/// Which of the three views.
+/// Which of the four views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewId {
     Valkey,
     S3,
     Dynamo,
+    /// Providers across Valkey + DynamoDB (`views/adapt.rs`).
+    Adapt,
 }
 
 impl ViewId {
-    /// All three, in `1` / `2` / `3` order.
-    pub const ALL: [ViewId; 3] = [ViewId::Valkey, ViewId::S3, ViewId::Dynamo];
+    /// All four, in `1` .. `4` order.
+    pub const ALL: [ViewId; 4] = [ViewId::Valkey, ViewId::S3, ViewId::Dynamo, ViewId::Adapt];
 
     /// Position in [`ViewId::ALL`].
     pub fn index(self) -> usize {
@@ -40,6 +42,7 @@ impl ViewId {
             ViewId::Valkey => 0,
             ViewId::S3 => 1,
             ViewId::Dynamo => 2,
+            ViewId::Adapt => 3,
         }
     }
 
@@ -49,8 +52,73 @@ impl ViewId {
             ViewId::Valkey => "Valkey",
             ViewId::S3 => "S3",
             ViewId::Dynamo => "DynamoDB",
+            ViewId::Adapt => "Adapt",
         }
     }
+}
+
+/// What an Adapt job's answer is for (the view merges it by this).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdaptTag {
+    /// Every `$LATEST` record (the list).
+    Providers,
+    /// The `<prefix>*` keys (the list's Valkey half).
+    CacheKeys,
+    /// The runtime registry, `LIVE` then `STAGING`.
+    Registry,
+    /// The newest install of each provider id (one query each).
+    LastInstalls(Vec<String>),
+    /// `metadata` of each listed hash key.
+    CacheMeta(Vec<String>),
+    /// A section of the selected provider (`gen`: the selection).
+    Part { generation: u64, part: AdaptPart },
+}
+
+/// A section's store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaptPart {
+    Versions,
+    Rbac,
+    Installs,
+    Runtime,
+    Cache,
+    Extra(usize),
+}
+
+/// What an Adapt job reads. Every DynamoDB read is a `Query`.
+#[derive(Clone, Debug)]
+pub enum AdaptWork {
+    /// `specs` on `table`, each up to `pages` pages.
+    Query {
+        table: String,
+        specs: Vec<QuerySpec>,
+        pages: usize,
+    },
+    /// `SCAN MATCH pattern` to the end.
+    Scan { pattern: String },
+    /// `HGETALL key` (empty = no such key).
+    Hash { key: String },
+    /// `HGET key field` per key.
+    Field { keys: Vec<String>, field: String },
+}
+
+impl AdaptWork {
+    /// Does it talk to Valkey (the Adapt connection) rather than DynamoDB?
+    pub fn valkey(&self) -> bool {
+        !matches!(self, AdaptWork::Query { .. })
+    }
+}
+
+/// An Adapt job's answer.
+#[derive(Clone, Debug)]
+pub enum AdaptData {
+    /// Plain-JSON items per spec, in spec order.
+    Items(Vec<Vec<Value>>),
+    Keys(Vec<String>),
+    /// The hash's `(field, value)`s; `None` = no such key.
+    Hash(Option<Vec<(String, String)>>),
+    /// One value per key asked.
+    Fields(Vec<Option<String>>),
 }
 
 /// Keys per `SCAN` call, and the calls one job makes at most.
@@ -142,6 +210,12 @@ pub enum Job {
         table: String,
         key: Value,
     },
+    /// An Adapt read (a store failure is in the outcome, never the job's
+    /// error: one store down never blocks the others).
+    Adapt {
+        tag: AdaptTag,
+        work: AdaptWork,
+    },
     /// `s`: write `spec` to `path` (never over a file unless `overwrite`).
     Export {
         view: ViewId,
@@ -168,6 +242,7 @@ impl Job {
             | Job::S3Put { .. }
             | Job::S3Delete { .. } => ViewId::S3,
             Job::Export { view, .. } => *view,
+            Job::Adapt { .. } => ViewId::Adapt,
             _ => ViewId::Dynamo,
         }
     }
@@ -191,10 +266,17 @@ impl Job {
 
     /// Does it need AWS credentials (fetched before the call)?
     pub fn needs_creds(&self, env: &CloudEnv) -> bool {
-        match self.view() {
-            ViewId::Valkey => valkey::needs_creds(env),
+        match self {
+            Job::Adapt { work, .. } if work.valkey() => valkey::needs_creds(env),
+            _ if self.view() == ViewId::Valkey => valkey::needs_creds(env),
             _ => true,
         }
+    }
+
+    /// An Adapt job that reads Valkey (it runs against the Adapt
+    /// connection).
+    pub fn adapt_valkey(&self) -> bool {
+        matches!(self, Job::Adapt { work, .. } if work.valkey())
     }
 }
 
@@ -279,6 +361,11 @@ pub enum Outcome {
         view: ViewId,
         spec: ExportSpec,
         path: PathBuf,
+    },
+    /// An Adapt read: the data, or the store's error.
+    Adapt {
+        tag: AdaptTag,
+        result: Result<AdaptData, String>,
     },
 }
 
@@ -646,6 +733,10 @@ pub async fn execute(
             b.ddb.delete_item(a, &table, &key).await?;
             Outcome::Written(format!("deleted an item from {table}"))
         }
+        Job::Adapt { tag, work } => Outcome::Adapt {
+            tag,
+            result: adapt_work(b, a, work).await,
+        },
         Job::Export {
             view,
             spec,
@@ -656,6 +747,67 @@ pub async fn execute(
             Some(msg) => Outcome::Exported(msg),
             None => Outcome::ExportExists { view, spec, path },
         },
+    })
+}
+
+/// Run an Adapt read; its error is the answer, not the job's.
+async fn adapt_work(b: &Backends, a: &Access, work: AdaptWork) -> CloudResult<AdaptData> {
+    let text = |v: Vec<u8>| String::from_utf8_lossy(&v).into_owned();
+    Ok(match work {
+        AdaptWork::Query {
+            table,
+            specs,
+            pages,
+        } => {
+            let mut out = Vec::with_capacity(specs.len());
+            for q in &specs {
+                let mut items = Vec::new();
+                let mut start: Option<Value> = None;
+                for _ in 0..pages.max(1) {
+                    let p = b
+                        .ddb
+                        .query(a, &table, q, q.limit, start.as_ref())
+                        .await
+                        .map_err(|e| scoped::hint(e, "dynamodb:Query", &table))?;
+                    items.extend(p.items.iter().map(dynamo::plain_item));
+                    start = p.next;
+                    if start.is_none() {
+                        break;
+                    }
+                }
+                out.push(items);
+            }
+            AdaptData::Items(out)
+        }
+        AdaptWork::Scan { pattern } => {
+            let mut keys = Vec::new();
+            let mut cursor = 0;
+            for _ in 0..SCAN_CALLS * 50 {
+                let p = b.kv.scan(a, cursor, &pattern, SCAN_COUNT).await?;
+                keys.extend(p.keys);
+                cursor = p.cursor;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            keys.sort();
+            keys.dedup();
+            AdaptData::Keys(keys)
+        }
+        AdaptWork::Hash { key } => {
+            let pairs = b.kv.hgetall(a, &key).await?;
+            AdaptData::Hash(
+                (!pairs.is_empty())
+                    .then(|| pairs.into_iter().map(|(f, v)| (text(f), text(v))).collect()),
+            )
+        }
+        AdaptWork::Field { keys, field } => {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in &keys {
+                out.push(b.kv.hget(a, k, &field).await?.map(text));
+            }
+            AdaptData::Fields(out)
+        }
     })
 }
 

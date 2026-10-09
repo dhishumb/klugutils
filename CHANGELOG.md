@@ -6,6 +6,40 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Cloud: the Adapt view (`4`).** One provider of a template-based API
+  gateway across its stores, read-only: the provider list is every
+  `$LATEST` record (`provider-version-index`, `version =
+  9007199254740991`, every page, without `mappings`) joined by name with
+  the `SCAN MATCH <prefix>*` Valkey keys - a Valkey-only provider shows
+  `no row`, a record without a hash `missing` - with runtime (`LIVE v3`,
+  the registry read once over `segment-index`), last install
+  (`COMPLETED 2h` / `FAILED 3d`, `provider-id-index`, `Limit 1`) and
+  cache (`ok` / `missing` / `stale` against `metadata.version`) filled in
+  per visible row. `/` filters by name / id / change group, `s` sorts by
+  name / updated / last install. `Enter` opens the provider's sections:
+  Overview (at once, from the list's record), Access (RBAC roles -> users
+  / AD groups), Versions (`Enter`: a unified diff of the version's
+  mappings against `$LATEST`), Installs (`Enter`: `errorMessage` and the
+  whole record), Runtime (LIVE / STAGING), Cache (the hash's fields and
+  sizes), Mappings (each one in the viewer; README as text), Health
+  (`$LATEST` newer than LIVE, LIVE != the last COMPLETED install, cache
+  missing / stale, no RBAC record, disabled with a LIVE runtime),
+  Artifact (the `<id>/<version>.zip` path) and one section per
+  `ADAPT_EXTRA_TABLES` entry. Every store is its own job; a failed one
+  says so in its section while the others render. `A` on a Valkey key
+  under the prefix or a provider-store item in the DynamoDB view opens
+  that provider; `s` exports the combined provider JSON or the section.
+  Every read is a `Query` by key or index, never a `Scan`; nothing is
+  written to disk but an export. Profile keys `ADAPT_PROVIDER_TABLE`,
+  `ADAPT_RBAC_TABLE`, `ADAPT_INSTALL_TABLE`, `ADAPT_RUNTIME_TABLE`,
+  `ADAPT_LIVE_PREFIX`, `ADAPT_VALKEY` (the connection; default: the
+  Valkey view's), `ADAPT_EXTRA_TABLES` (`label:table:keyattr[:gsi],...`),
+  seeded empty into every profile once (`cloud_keys_v4`), and
+  `ADAPT_INDEX_VERSION` / `_NAME` / `_INSTALL` / `_SEGMENT` overrides.
+  See `docs/guides/cloud.md` (Adapt).
+
 ## [3.28.1] — 2026-10-08
 
 ### Fixed

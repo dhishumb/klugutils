@@ -390,6 +390,23 @@ pub trait KvBrowser: Send + Sync {
     fn get<'a>(&'a self, a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<Option<Vec<u8>>>>;
     /// `HGETALL key`.
     fn hgetall<'a>(&'a self, a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<Pairs>>;
+    /// `HGET key field` (`None`: no such field, or no such key). The
+    /// default reads the whole hash (`Down`, older mocks).
+    fn hget<'a>(
+        &'a self,
+        a: &'a Access,
+        key: &'a str,
+        field: &'a str,
+    ) -> BoxFut<'a, CloudResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            Ok(self
+                .hgetall(a, key)
+                .await?
+                .into_iter()
+                .find(|(f, _)| f == field.as_bytes())
+                .map(|(_, v)| v))
+        })
+    }
     /// `LRANGE key start stop`.
     fn lrange<'a>(
         &'a self,
@@ -951,6 +968,25 @@ impl KvBrowser for RealValkey {
 
     fn hgetall<'a>(&'a self, a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<Pairs>> {
         Box::pin(async move { pairs(self.command(a, &[b"HGETALL", key.as_bytes()]).await?) })
+    }
+
+    fn hget<'a>(
+        &'a self,
+        a: &'a Access,
+        key: &'a str,
+        field: &'a str,
+    ) -> BoxFut<'a, CloudResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            Ok(
+                match self
+                    .command(a, &[b"HGET", key.as_bytes(), field.as_bytes()])
+                    .await?
+                {
+                    Resp::Null => None,
+                    v => v.bytes().map(<[u8]>::to_vec),
+                },
+            )
+        })
     }
 
     fn lrange<'a>(

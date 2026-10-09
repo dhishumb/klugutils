@@ -458,6 +458,12 @@ pub enum Pending {
     },
     /// Valkey middle: choice `format` (json / jsonl).
     KvKeys { keys: Vec<String> },
+    /// Adapt: choice `what` - the combined provider JSON, or the section
+    /// on screen.
+    Adapt {
+        provider: Arc<String>,
+        section: Arc<String>,
+    },
 }
 
 /// The export chooser: a path field and zero or more choice rows.
@@ -502,6 +508,7 @@ impl ExportForm {
                 vec![("items", items, 0), ("format", vec!["jsonl", "csv"], 0)]
             }
             Pending::KvKeys { .. } => vec![("format", vec!["json", "jsonl"], 0)],
+            Pending::Adapt { .. } => vec![("what", vec!["provider", "section"], 0)],
         };
         Self {
             title: title.into(),
@@ -612,6 +619,12 @@ impl ExportForm {
                 format: match self.chosen("format") {
                     Some("jsonl") => Format::Jsonl,
                     _ => Format::Json,
+                },
+            },
+            Pending::Adapt { provider, section } => ExportSpec::Text {
+                text: match self.chosen("what") {
+                    Some("section") => section.clone(),
+                    _ => provider.clone(),
                 },
             },
         }

@@ -326,9 +326,9 @@ mod tests {
         );
         assert!(lines.iter().any(|l| l.starts_with("staging")));
         let dev = lines.iter().find(|l| l.starts_with("dev ")).unwrap();
-        // 1 http, 3 + the 9 seeded cloud keys env, 2 secrets (API_TOKEN and
+        // 1 http, 3 + the 16 seeded cloud keys env, 2 secrets (API_TOKEN and
         // the empty CLOUD_PASSWORD).
-        assert!(dev.contains("    1    12        2"), "{dev}");
+        assert!(dev.contains("    1    19        2"), "{dev}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

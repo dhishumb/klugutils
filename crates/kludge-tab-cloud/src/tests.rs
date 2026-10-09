@@ -859,8 +859,8 @@ fn filter_more_and_copy() {
 fn digits_are_claimed_only_outside_popups() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
-    assert!(t.claims_digit_key('1') && t.claims_digit_key('3'));
-    assert!(!t.claims_digit_key('4'));
+    assert!(t.claims_digit_key('1') && t.claims_digit_key('4'));
+    assert!(!t.claims_digit_key('5'));
     press(&mut t, KeyCode::Char('/'));
     assert!(
         !t.claims_digit_key('2'),
@@ -1332,7 +1332,10 @@ fn detail_folds_searches_and_shows_raw() {
     // `f` full size: the lists are gone; `f` again brings them back.
     press(&mut t, KeyCode::Char('f'));
     assert!(t.captures_input(), "full size takes q");
-    assert!(t.allows_leader(), "nothing typed: the global leader chords apply");
+    assert!(
+        t.allows_leader(),
+        "nothing typed: the global leader chords apply"
+    );
     let s = screen(&mut t);
     assert!(
         s.contains("full size: f back") && !s.contains("buckets  2"),
@@ -2965,3 +2968,6 @@ fn measure_hash_view_and_filter_parse() {
         d.view.built.get()
     );
 }
+
+/// The Adapt view (plan `cloud-adapt-view.md` tests 3 and 4, the probes).
+mod adapt;

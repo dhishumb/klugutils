@@ -4789,6 +4789,98 @@ mod glyph_guard_tests {
             ));
             type_str(&mut app, "/c2\n");
             out.push(("cloud:dynamo-filter-plain".into(), snapshot(&mut app, W, H)));
+
+            // Adapt (view 4): not configured, the provider list, a
+            // prompt, every section, a version diff, an install opened,
+            // the export form, and the error states (a store missing,
+            // Valkey down).
+            {
+                let mocks = kludge_tab_cloud::mock::Mocks::sample();
+                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let c = t.downcast_mut::<CloudTab>().unwrap();
+                c.install_for_tests(mocks.backends(), configured_env("adapt-bare"));
+            }
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('4'), NONE);
+            assert_eq!(app.active, cloud, "4 is a Cloud view, not a tab jump");
+            out.push((
+                "cloud:adapt-not-configured".into(),
+                settle(&mut app, 3, |t| t.contains("ADAPT_PROVIDER_TABLE")),
+            ));
+            {
+                let mocks = kludge_tab_cloud::mock::adapt_mocks(5, 0);
+                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let c = t.downcast_mut::<CloudTab>().unwrap();
+                c.install_for_tests(mocks.backends(), kludge_tab_cloud::mock::adapt_env("adapt"));
+            }
+            let _ = settle(&mut app, 3, |t| t.contains("providers 6"));
+            out.push((
+                "cloud:adapt-list".into(),
+                settle(&mut app, 3, |t| t.contains("COMPLETED 2h")),
+            ));
+            type_str(&mut app, "/cg");
+            out.push(("cloud:adapt-filter-prompt".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            type_str(&mut app, "gjj\n");
+            let buf = settle(&mut app, 3, |t| t.contains("Health 1!"));
+            assert!(
+                screen_text(&buf).contains("Overview: provider-001"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:adapt-overview".into(), buf));
+            for name in [
+                "access", "versions", "installs", "runtime", "cache", "mappings", "health",
+                "artifact",
+            ] {
+                press(&mut app, KeyCode::Char('j'), NONE);
+                out.push((format!("cloud:adapt-{name}"), snapshot(&mut app, W, H)));
+            }
+            type_str(&mut app, "kkkkkk\njjj\n");
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("diff v3 -> $LATEST"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:adapt-version-diff".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            type_str(&mut app, "jj\n");
+            out.push(("cloud:adapt-install".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('f'), NONE);
+            out.push(("cloud:adapt-full-detail".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Char('f'), NONE);
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('s'), NONE);
+            out.push(("cloud:adapt-export-form".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            {
+                let mocks = kludge_tab_cloud::mock::adapt_mocks(3, 0);
+                let b = kludge_tab_cloud::Backends {
+                    kv: std::sync::Arc::new(kludge_tab_cloud::mock::Down::new(
+                        "valkey: connection refused",
+                    )),
+                    ..mocks.backends()
+                };
+                let base = kludge_tab_cloud::mock::adapt_env("adapt-errors");
+                let mut env = base.env_part().to_vec();
+                env.push(("ADAPT_RBAC_TABLE".into(), "missing-rbac".into()));
+                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let c = t.downcast_mut::<CloudTab>().unwrap();
+                c.install_for_tests(b, CloudEnv::new("adapt-errors", env, vec![]));
+            }
+            out.push((
+                "cloud:adapt-list-errors".into(),
+                settle(&mut app, 3, |t| t.contains("connection refused")),
+            ));
+            press(&mut app, KeyCode::Enter, NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("Access !"));
+            press(&mut app, KeyCode::Char('j'), NONE);
+            out.push(("cloud:adapt-section-error".into(), snapshot(&mut app, W, H)));
             for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
                 assert!(
                     !screen_text(buf).contains("mock-secret-do-not-show"),
@@ -6444,14 +6536,16 @@ mod cloud_tests {
     use super::test_support::*;
     use super::*;
 
-    /// The Cloud tab claims `1`..`3` for its views (`Tab::claims_digit_key`);
+    /// The Cloud tab claims `1`..`4` for its views (`Tab::claims_digit_key`);
     /// other digits and `<leader> N` still jump tabs.
     #[test]
-    fn cloud_takes_one_to_three_and_other_digits_still_jump() {
+    fn cloud_takes_one_to_four_and_other_digits_still_jump() {
         let dir = crate::search::test_dir("cloud-digits");
         let mut a = test_app(test_services(), dir.clone());
         let cloud = a.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
         a.activate(cloud);
+        press(&mut a, KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(a.active, cloud, "4 is the Adapt view here");
         press(&mut a, KeyCode::Char('2'), KeyModifiers::NONE);
         assert_eq!(a.active, cloud, "2 is the S3 view here");
         press(&mut a, KeyCode::Char(' '), KeyModifiers::NONE);

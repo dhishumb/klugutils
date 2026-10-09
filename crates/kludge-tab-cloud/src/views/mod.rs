@@ -1,12 +1,13 @@
-//! The three views: each three panes over the shared [`Base`] - left
+//! The four views: each three panes over the shared [`Base`] - left
 //! (the top-level list: Valkey connections + namespaces, S3 buckets,
-//! DynamoDB tables),
+//! DynamoDB tables, Adapt providers),
 //! middle (the drill-down: keys, prefixes and objects, items) and the
 //! detail - behind the [`View`] trait the tab dispatches to. The tab
 //! owns the keys that mean the same everywhere (moving, `/`, paging,
 //! `[` / `]`); a view says what opening, going up, re-reading, copying,
 //! exporting and writing mean for it.
 
+pub mod adapt;
 pub mod dynamo;
 pub mod s3;
 pub mod valkey;
@@ -124,6 +125,19 @@ pub trait View {
     fn base_mut(&mut self) -> &mut Base;
     /// The first listing.
     fn initial(&mut self) -> Job;
+    /// The first listing as an act (a view that starts with several
+    /// reads at once returns a batch).
+    fn initial_act(&mut self) -> Act {
+        Act::Run(self.initial())
+    }
+    /// The three panes' widths in percent (left, middle, detail).
+    fn widths(&self) -> [u16; 3] {
+        [22, 33, 45]
+    }
+    /// The cursor of list `f` moved (`j` / `k` / `g` / `G` / a page).
+    fn moved(&mut self, _f: Focus) -> Act {
+        Act::None
+    }
     /// `Enter` / `l` on the left list.
     fn open_left(&mut self) -> Act;
     /// `Enter` / `l` on the middle list.

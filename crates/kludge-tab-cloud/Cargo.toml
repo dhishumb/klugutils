@@ -39,6 +39,9 @@ base64 = "0.22"
 roxmltree = "0.21"
 # `y` copies (as the Settings / HTTP tabs).
 arboard = "3"
+# The Adapt view's version diff (mappings vs `$LATEST`). Already in the
+# tree: kludge-core and three other tab crates use the same 2.x.
+similar = "2"
 
 [dev-dependencies]
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
