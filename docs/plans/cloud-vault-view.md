@@ -45,28 +45,30 @@ can be copied into a kludge profile.
 
 ## Design
 
-- **Profile keys** (not seeded; the "not configured" screen names
-  them): required `VAULT_ADDRESS`; optional `VAULT_PLATFORM_FOLDER`
-  (when set, the browser starts inside `<ap>/<folder>/` and shows paths
-  relative to it; the raw tree is reachable with `..`), `VAULT_MOUNT`,
-  `VAULT_KV_MOUNT`, `VAULT_ROLE`, `VAULT_IAM_SERVER_ID`,
-  `AWS_STS_REGION`, `VAULT_NAMESPACE` (sent as `X-Vault-Namespace`
-  when set), `VAULT_CACERT` (a PEM file path for a private CA; else
-  system roots - the tab's reqwest client is shared, so this builds a
-  second client only when set). Credentials: the Cloud tab's resolved
-  AWS set (`source_for`), nothing new.
-- **Three panes.** Left: applications = `LIST <kv>/metadata/` top
-  level (`ap131797/`, ...), `/` filters, `Enter` opens. Middle: the
-  tree under the application (lazy `LIST` per folder, `Enter` expands
-  a folder or opens a secret, `h` collapses, `/` filters loaded
-  nodes, `R` reloads). Right: the secret as a `key | value` table
-  (values masked `********`, `v` reveals the row, `V` reveals all for
-  this secret until it is left; a reveal never persists), header
-  `path  version N of M  created <date>  by <entity if present>`,
-  `[` / `]` step versions, `m` shows the metadata JSON in the viewer;
-  the table is the read-only vim viewer (yank yanks the *real* value
-  of the row under the cursor with a status line saying so; `Y` is
-  refused on a masked table).
+- **One profile key**: `VAULT_ADDRESS`. Everything else is either
+  derived or typed in the view. Optional overrides exist for odd
+  deployments but are never asked for: `VAULT_MOUNT` (`aws`),
+  `VAULT_KV_MOUNT` (`kv2`), `VAULT_ROLE` (derived from the role ARN),
+  `VAULT_IAM_SERVER_ID`, `VAULT_NAMESPACE`, `VAULT_CACERT`,
+  `AWS_STS_REGION`. No platform-folder key: `LIST <kv>/metadata/<ap>/`
+  returns it as the first level of the tree. Credentials: the Cloud
+  tab's resolved AWS set (`source_for`), nothing new.
+- **Three panes.** Left: **applications you typed** - `a` prompts for
+  an ap number (`ap131797`), `Enter` lists `LIST <kv>/metadata/<ap>/`
+  and adds it to the session's list (remembered for the session; `d`
+  forgets); if the top-level `LIST <kv>/metadata/` is permitted, its
+  entries are shown too under a `--- all ---` divider, else that line
+  reads `(top-level list not permitted; type an ap number)`. `/`
+  filters. Middle: the tree under the application (the platform folder
+  is just its first level; lazy `LIST` per folder, `Enter` expands a
+  folder or opens a secret, `h` collapses, `/` filters loaded nodes,
+  `R` reloads). Right: the secret as a `key | value` table (values
+  masked `********`, `v` reveals the row, `V` reveals all for this
+  secret until it is left; a reveal never persists), header `path
+  version N of M  created <date>`, `[` / `]` step versions, `m` shows
+  the metadata JSON in the viewer; the table is the read-only vim
+  viewer (yank yanks the *real* value of the row under the cursor with
+  a status line saying so; `Y` is refused on a masked table).
 - **Copy to profile** `p`: a form (profile, section `http` / `env`,
   key prefix optional) that writes the secret's pairs into that
   profile through `EnvStore` as secret-flagged vars (the profile grid's
@@ -111,7 +113,7 @@ Here tables), check.rs, mock.rs (fake Vault), export.rs}`,
    when set; a 403 with `errors` surfaces verbatim; an expired lease
    triggers renew, a non-renewable one re-login; two tabs over one hub
    log in once.
-3. View: applications list, lazy tree, a secret masked, `v` / `V`
+3. View: `a` prompt lists the application, a permitted top-level list shows under the divider and a forbidden one shows the hint, lazy tree, a secret masked, `v` / `V`
    reveal and un-reveal on leaving, version stepping, `m` metadata,
    yank of the real value with the status line, `Y` refused while
    masked; `p` writes secret-flagged vars into the chosen profile
