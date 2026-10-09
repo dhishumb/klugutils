@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.30.0] — 2026-10-09
+
 ### Changed
 
 - **Cloud: the Adapt view is about one provider (revision 2).** Select
