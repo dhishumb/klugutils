@@ -22,20 +22,32 @@ use crate::hub::Listed;
 use crate::s3::{self, Bucket, ListPage, ObjectMeta};
 use crate::scoped;
 use crate::valkey::{self, PageAt, ScanPage, Shape, Typed};
+use crate::vault::{SecretData, VaultConfig, VaultError};
 
-/// Which of the four views.
+/// Which of the five views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewId {
     Valkey,
     S3,
     Dynamo,
+    /// HashiCorp Vault KV v2 over AWS IAM auth (`views/vault.rs`).
+    Vault,
     /// One provider joined from its Valkey hash (`views/adapt.rs`).
     Adapt,
 }
 
 impl ViewId {
-    /// All four: `1` .. `3`, then Adapt (no digit; opened by `A`).
-    pub const ALL: [ViewId; 4] = [ViewId::Valkey, ViewId::S3, ViewId::Dynamo, ViewId::Adapt];
+    /// All five: `1` .. `4`, then Adapt (no digit; opened by `A`).
+    pub const ALL: [ViewId; 5] = [
+        ViewId::Valkey,
+        ViewId::S3,
+        ViewId::Dynamo,
+        ViewId::Vault,
+        ViewId::Adapt,
+    ];
+
+    /// The views with a digit (`1` .. `4`), in order.
+    pub const DIGITS: usize = 4;
 
     /// Position in [`ViewId::ALL`].
     pub fn index(self) -> usize {
@@ -43,7 +55,8 @@ impl ViewId {
             ViewId::Valkey => 0,
             ViewId::S3 => 1,
             ViewId::Dynamo => 2,
-            ViewId::Adapt => 3,
+            ViewId::Vault => 3,
+            ViewId::Adapt => 4,
         }
     }
 
@@ -53,9 +66,41 @@ impl ViewId {
             ViewId::Valkey => "Valkey",
             ViewId::S3 => "S3",
             ViewId::Dynamo => "DynamoDB",
+            ViewId::Vault => "Vault",
             ViewId::Adapt => "Adapt",
         }
     }
+}
+
+/// What a Vault job reads (KV v2 paths are relative to the KV mount).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultWork {
+    /// The token (a login when none is held; `fresh`: a new one), then
+    /// `LIST <kv>/metadata/` - the top level, which may be refused.
+    Top { fresh: bool },
+    /// `LIST <kv>/metadata/<path>` (`path` ends `/`).
+    List { path: String },
+    /// `GET <kv>/data/<path>` (`version`: an older one) and `GET
+    /// <kv>/metadata/<path>`, together.
+    Secret { path: String, version: Option<u64> },
+}
+
+/// A Vault job's answer.
+#[derive(Clone, Debug)]
+pub enum VaultData {
+    /// The lease left on the token, and the top level (or why not).
+    Top {
+        lease: Option<std::time::Duration>,
+        list: Result<Vec<String>, VaultError>,
+    },
+    /// A folder's names (folders end `/`).
+    Keys(Vec<String>),
+    /// A secret version and its metadata (or why not: a policy may grant
+    /// the data and not the metadata).
+    Secret {
+        data: SecretData,
+        meta: Result<Value, VaultError>,
+    },
 }
 
 /// What an Adapt job's answer is for (the view merges it by this).
@@ -225,6 +270,12 @@ pub enum Job {
         tag: AdaptTag,
         work: AdaptWork,
     },
+    /// A Vault read (`request`: the view drops an answer it no longer
+    /// waits for). Its failure is in the outcome, never the job's error.
+    Vault {
+        request: u64,
+        work: VaultWork,
+    },
     /// `s`: write `spec` to `path` (never over a file unless `overwrite`).
     Export {
         view: ViewId,
@@ -252,6 +303,7 @@ impl Job {
             | Job::S3Delete { .. } => ViewId::S3,
             Job::Export { view, .. } => *view,
             Job::Adapt { .. } => ViewId::Adapt,
+            Job::Vault { .. } => ViewId::Vault,
             _ => ViewId::Dynamo,
         }
     }
@@ -380,6 +432,12 @@ pub enum Outcome {
     Adapt {
         tag: AdaptTag,
         result: Result<AdaptData, String>,
+    },
+    /// A Vault read: the data, or Vault's error.
+    Vault {
+        request: u64,
+        work: VaultWork,
+        result: Result<VaultData, VaultError>,
     },
 }
 
@@ -759,6 +817,11 @@ pub async fn execute(
             tag,
             result: adapt_work(b, a, work).await,
         },
+        Job::Vault { request, work } => Outcome::Vault {
+            request,
+            work: work.clone(),
+            result: vault_work(b, a, work).await,
+        },
         Job::Export {
             view,
             spec,
@@ -850,6 +913,33 @@ async fn adapt_work(b: &Backends, a: &Access, work: AdaptWork) -> CloudResult<Ad
                 (!pairs.is_empty())
                     .then(|| pairs.into_iter().map(|(f, v)| (text(f), text(v))).collect()),
             )
+        }
+    })
+}
+
+/// Run a Vault read against the hub's token cache; its error is the
+/// answer, not the job's.
+async fn vault_work(b: &Backends, a: &Access, work: VaultWork) -> Result<VaultData, VaultError> {
+    let cfg = match VaultConfig::from_env(&a.env) {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => return Err(VaultError::plain(e)),
+        None => return Err(VaultError::plain("VAULT_ADDRESS is not set in the profile")),
+    };
+    let v = &b.vault;
+    Ok(match work {
+        VaultWork::Top { fresh } => {
+            let t = v.token(&cfg, a, fresh).await?;
+            let lease = t.left(v.now());
+            VaultData::Top {
+                lease,
+                list: v.list(&cfg, a, "").await,
+            }
+        }
+        VaultWork::List { path } => VaultData::Keys(v.list(&cfg, a, &path).await?),
+        VaultWork::Secret { path, version } => {
+            let (data, meta) =
+                tokio::join!(v.read(&cfg, a, &path, version), v.metadata(&cfg, a, &path));
+            VaultData::Secret { data: data?, meta }
         }
     })
 }

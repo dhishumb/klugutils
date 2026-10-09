@@ -1,6 +1,7 @@
 //! `kludge cloud check [profile]` - resolve a profile's cloud
 //! credentials and run one read-only probe per configured service
-//! (`kludge_tab_cloud::check`). Opens LanceDB directly (no server
+//! (`kludge_tab_cloud::check`; with `VAULT_ADDRESS`, the Vault login
+//! and a top-level `LIST`). Opens LanceDB directly (no server
 //! needed): stored temporary credentials (`cloud/creds`) are used while
 //! valid, else the login runs and its set is stored - the only write.
 //!
@@ -468,7 +469,9 @@ fn print_help() {
                  Stored temporary credentials are used while valid (`stored, 54m\n      \
                  left`); else the login runs and its set is stored. With S3_BUCKETS /\n      \
                  DYNAMODB_TABLES set, the first configured bucket (ListObjectsV2,\n      \
-                 one key) / table (DescribeTable) is probed instead of the list.\n  \
+                 one key) / table (DescribeTable) is probed instead of the list.\n      \
+                 With VAULT_ADDRESS set, a vault line: the AWS IAM login and a LIST\n      \
+                 of the KV top level (never a secret read) - address, role, lease.\n  \
              kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>\n      \
                  The Valkey connections the Cloud tab lists, in two sections.\n      \
                  --manual (alias --url): the credentials are in the url\n      \
@@ -563,6 +566,32 @@ mod tests {
         assert!(
             text.contains("dynamodb     fail: dynamodb: UnrecognizedClientException"),
             "{text}"
+        );
+
+        // VAULT_ADDRESS set: the vault line (the login and the top level
+        // of the fake Vault on loopback), no secret read, no token shown.
+        let f = kludge_tab_cloud::mock::vault_fake(kludge_tab_cloud::mock::VaultState::sample());
+        let mut with_vault = full.to_vec();
+        with_vault.push(("VAULT_ADDRESS", f.address.as_str()));
+        with_vault.push(("CLOUD_ROLE", kludge_tab_cloud::mock::VAULT_ROLE_ARN));
+        save(&kv, "vault", &with_vault);
+        let (text, code) = check_text(kv.clone(), Some("vault"), &mocks.backends(), &rt).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains(&format!(
+                "vault        ok    {} role 111111111111_reader lease 59m, top level: 2 entries",
+                f.address
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("hvs.") && !text.contains("check-secret"),
+            "{text}"
+        );
+        assert!(
+            !f.lines().iter().any(|l| l.contains("/data/")),
+            "{:?}",
+            f.lines()
         );
 
         let err = check_text(kv, Some("nope"), &mocks.backends(), &rt).unwrap_err();

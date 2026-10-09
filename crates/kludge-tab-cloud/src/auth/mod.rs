@@ -80,6 +80,16 @@ pub const PROFILE_KEYS: &[&str] = &[
     "ADAPT_RUNTIME_TABLE",
     "ADAPT_USER_TABLE",
     "ADAPT_INDEX_INSTALL",
+    // The Vault view's (`vault::PROFILE_KEYS`): the address, and the
+    // overrides odd deployments need.
+    "VAULT_ADDRESS",
+    "VAULT_MOUNT",
+    "VAULT_KV_MOUNT",
+    "VAULT_ROLE",
+    "VAULT_IAM_SERVER_ID",
+    "VAULT_NAMESPACE",
+    "VAULT_CACERT",
+    "AWS_STS_REGION",
 ];
 
 /// The profile's variables as this tab sees them: the `env` part, then

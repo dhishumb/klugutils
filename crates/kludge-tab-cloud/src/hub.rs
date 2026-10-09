@@ -11,7 +11,10 @@
 //! - the HTTP client (the process-wide `reqwest::Client`, `aws::http_client`);
 //! - the S3 bucket / DynamoDB table lists per (profile fingerprint,
 //!   region), for [`LIST_TTL`] (`R` invalidates; the Adapt view's table
-//!   discovery reads the DynamoDB one).
+//!   discovery reads the DynamoDB one);
+//! - the Vault tokens ([`crate::vault::VaultHub`], in `Backends::vault`):
+//!   one login per (profile fingerprint, address, mount, role), held to
+//!   `lease - 60 s`, renewed or logged in again - memory only.
 //!
 //! What a session chooses stays in its tab: the active profile (which
 //! entry / cred it uses), cursors, filters, forms, the open view. Nothing
@@ -120,6 +123,7 @@ impl CloudHub {
             s3: Arc::new(crate::s3::RealS3),
             ddb: Arc::new(crate::dynamo::RealDynamo),
             lists: Arc::new(ListCache::default()),
+            vault: Arc::default(),
         };
         Arc::new(Self {
             creds: Arc::new(CredCache::new().with_store(CredStore::new(kv))),
@@ -161,6 +165,11 @@ impl CloudHub {
     /// The shared clients (and list cache).
     pub fn backends(&self) -> Backends {
         self.backends.clone()
+    }
+
+    /// The shared Vault token cache (and its HTTP client).
+    pub fn vault(&self) -> Arc<crate::vault::VaultHub> {
+        self.backends.vault.clone()
     }
 
     /// The shared Valkey pool, when real.

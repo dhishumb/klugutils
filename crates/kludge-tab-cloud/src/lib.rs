@@ -1,5 +1,5 @@
-//! Cloud tab: browse Valkey, S3 and DynamoDB with the active profile's
-//! credentials. Addon crate behind the `tab-cloud` feature on
+//! Cloud tab: browse Valkey, S3, DynamoDB and Vault (KV v2, read-only)
+//! with the active profile's credentials. Addon crate behind the `tab-cloud` feature on
 //! `kludge-core` (default-on); `TabRole::Other`.
 //!
 //! ```text
@@ -12,7 +12,7 @@
 //!  profile:dev  region:us-east-1  creds:static  | last note or error
 //! ```
 //!
-//! The shape: a view strip (`1` .. `3`; Adapt, opened by `A`, joins it
+//! The shape: a view strip (`1` .. `4`; Adapt, opened by `A`, joins it
 //! while it is open), three panes per view
 //! (`views/`: left list, middle list, detail; `[` / `]` move between
 //! them), a status row. Keys are handled on the session thread and never
@@ -42,6 +42,7 @@ pub mod mock;
 pub mod s3;
 pub mod scoped;
 pub mod valkey;
+pub mod vault;
 pub mod views;
 pub mod window;
 
@@ -72,25 +73,30 @@ use crate::connections::{ConnAuth, ConnStore, PROFILE_CONN, ValkeyConn};
 use crate::detail::DetailAct;
 use crate::dynamo::TableStore;
 use crate::export::{ExportForm, FormKey};
-use crate::jobs::{AdaptTag, Job, Outcome, ViewId};
+use crate::jobs::{AdaptTag, Job, Outcome, VaultWork, ViewId};
 use crate::s3::ObjectStore;
 use crate::valkey::KvBrowser;
 use crate::views::adapt::AdaptView;
 use crate::views::dynamo::DynamoView;
 use crate::views::s3::S3View;
 use crate::views::valkey::ValkeyView;
+use crate::views::vault::VaultView;
 use crate::views::{Act, Focus, FormKind, View};
 use crate::window::{Prompt, sanitize};
 
 /// The three clients the tab talks to (real ones, or mocks in tests),
-/// and the bucket / table list cache. Shared through the
-/// [`hub::CloudHub`]: every session's tab holds clones of one set.
+/// the bucket / table list cache and the Vault token cache. Shared
+/// through the [`hub::CloudHub`]: every session's tab holds clones of
+/// one set.
 #[derive(Clone)]
 pub struct Backends {
     pub kv: Arc<dyn KvBrowser>,
     pub s3: Arc<dyn ObjectStore>,
     pub ddb: Arc<dyn TableStore>,
     pub lists: Arc<hub::ListCache>,
+    /// Vault: the tokens (one login per profile, address and role) and
+    /// the HTTP client. Real HTTP always; tests run a fake on loopback.
+    pub vault: Arc<vault::VaultHub>,
 }
 
 impl Backends {
@@ -103,6 +109,7 @@ impl Backends {
             s3: Arc::new(s3::RealS3),
             ddb: Arc::new(dynamo::RealDynamo),
             lists: Arc::new(hub::ListCache::default()),
+            vault: Arc::default(),
         }
     }
 }
@@ -154,6 +161,8 @@ struct Reply {
     export: bool,
     /// An Adapt job's tag: a dropped worker still answers its section.
     adapt: Option<AdaptTag>,
+    /// A Vault job's request and work: the same for the Vault view.
+    vault: Option<(u64, VaultWork)>,
     sent: bool,
 }
 
@@ -174,17 +183,36 @@ impl Drop for Reply {
                 partial: false,
                 page: self.page,
                 export: self.export,
-                result: match self.adapt.take() {
-                    Some(tag) => Ok(Outcome::Adapt {
-                        tag,
-                        result: Err("the request failed (worker stopped)".into()),
-                    }),
-                    None => Err("the request failed (worker stopped)".into()),
-                },
+                result: failed_outcome(
+                    self.adapt.take(),
+                    self.vault.take(),
+                    "the request failed (worker stopped)".into(),
+                ),
                 auth: None,
                 cred: None,
             });
         }
+    }
+}
+
+/// A job's failure as its answer: an Adapt or Vault read answers its
+/// view (so its section / node stops waiting), anything else is an error.
+fn failed_outcome(
+    adapt: Option<AdaptTag>,
+    vault: Option<(u64, VaultWork)>,
+    msg: String,
+) -> Result<Outcome, String> {
+    match (adapt, vault) {
+        (Some(tag), _) => Ok(Outcome::Adapt {
+            tag,
+            result: Err(msg),
+        }),
+        (None, Some((request, work))) => Ok(Outcome::Vault {
+            request,
+            work,
+            result: Err(vault::VaultError::plain(msg)),
+        }),
+        (None, None) => Err(msg),
     }
 }
 
@@ -231,7 +259,7 @@ pub const READ_ONLY: &str = "read-only: set [cloud] allow_writes = true to write
 /// `G` stops loading pages after this many more rows (`G` again goes on).
 pub const LOAD_ALL_MAX: usize = 100_000;
 
-/// Tab 8: Valkey / S3 / DynamoDB / Adapt.
+/// The Cloud tab: Valkey / S3 / DynamoDB / Vault / Adapt.
 pub struct CloudTab {
     rt: Handle,
     ctx: SessionCtx,
@@ -274,6 +302,7 @@ pub struct CloudTab {
     valkey: ValkeyView,
     s3: S3View,
     dynamo: DynamoView,
+    vault: VaultView,
     adapt: AdaptView,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
@@ -377,6 +406,7 @@ impl CloudTab {
             valkey: ValkeyView::default(),
             s3: S3View::default(),
             dynamo: DynamoView::default(),
+            vault: VaultView::default(),
             adapt: AdaptView::default(),
             tx,
             rx,
@@ -800,6 +830,7 @@ impl CloudTab {
             ViewId::Valkey => &self.valkey,
             ViewId::S3 => &self.s3,
             ViewId::Dynamo => &self.dynamo,
+            ViewId::Vault => &self.vault,
             ViewId::Adapt => &self.adapt,
         }
     }
@@ -809,6 +840,7 @@ impl CloudTab {
             ViewId::Valkey => &mut self.valkey,
             ViewId::S3 => &mut self.s3,
             ViewId::Dynamo => &mut self.dynamo,
+            ViewId::Vault => &mut self.vault,
             ViewId::Adapt => &mut self.adapt,
         }
     }
@@ -816,6 +848,11 @@ impl CloudTab {
     /// The Adapt view (tests and the glyph guard read its state).
     pub fn adapt_view(&self) -> &AdaptView {
         &self.adapt
+    }
+
+    /// The Vault view (tests and the glyph guard read its state).
+    pub fn vault_view(&self) -> &VaultView {
+        &self.vault
     }
 
     /// The Valkey connection Adapt reads hashes with: the Valkey view's.
@@ -920,6 +957,7 @@ impl CloudTab {
             self.valkey = ValkeyView::default();
             self.s3 = S3View::default();
             self.dynamo = DynamoView::default();
+            self.vault = VaultView::default();
             self.adapt = AdaptView::default();
             self.auth_note = None;
             self.cred_info = None;
@@ -930,6 +968,7 @@ impl CloudTab {
             self.auto_after = None;
             if let Some(env) = &self.env {
                 self.adapt.set_config(adapt::AdaptConfig::from_env(env));
+                self.vault.set_config(vault::VaultConfig::from_env(env));
             }
         }
         self.sync_valkey_rows();
@@ -1045,6 +1084,10 @@ impl CloudTab {
             Job::Adapt { tag, .. } => Some(tag.clone()),
             _ => None,
         };
+        let vault_tag = match &job {
+            Job::Vault { request, work } => Some((*request, work.clone())),
+            _ => None,
+        };
         // Valkey runs against the picked connection: its env is the
         // profile with the connection's `VALKEY_*` keys (credentials are
         // still fetched for the profile itself). Adapt reads its hash
@@ -1111,6 +1154,7 @@ impl CloudTab {
             page,
             export,
             adapt: adapt_tag.clone(),
+            vault: vault_tag.clone(),
             sent: false,
         };
         let progress_tx = Mutex::new(self.tx.clone());
@@ -1136,15 +1180,9 @@ impl CloudTab {
                         Some(c)
                     }
                     Err(e) => {
-                        // An Adapt read answers its section with the
-                        // failure (the others go on).
-                        done.result = match adapt_tag {
-                            Some(tag) => Ok(Outcome::Adapt {
-                                tag,
-                                result: Err(e.to_string()),
-                            }),
-                            None => Err(e.to_string()),
-                        };
+                        // An Adapt / Vault read answers its section with
+                        // the failure (the others go on).
+                        done.result = failed_outcome(adapt_tag, vault_tag, e.to_string());
                         done.auth = Some(e);
                         reply.send(done);
                         return;
@@ -1197,7 +1235,7 @@ impl CloudTab {
         // A credentials failure that came back as an Adapt answer (said
         // after the merge, which clears the error line).
         let adapt_auth = match (&d.auth, &d.result) {
-            (Some(e), Ok(Outcome::Adapt { .. })) => Some(e.clone()),
+            (Some(e), Ok(Outcome::Adapt { .. } | Outcome::Vault { .. })) => Some(e.clone()),
             _ => None,
         };
         match d.result {
@@ -1303,10 +1341,12 @@ impl CloudTab {
             Act::None => {}
             Act::Run(job) => self.run(job),
             Act::Copy(text) => self.copy(&text, &format!("{} bytes", text.len())),
+            Act::CopyAs(text, what) => self.copy(&text, &what),
             Act::Note(n) => {
                 self.error = None;
                 self.note = Some(n)
             }
+            Act::Error(e) => self.error = Some(e),
             Act::Confirm { msg, job } => {
                 if !job.is_write() || self.allow_writes {
                     self.mode = Mode::Confirm { msg, job };
@@ -1357,6 +1397,10 @@ impl CloudTab {
     }
 
     fn switch(&mut self, v: ViewId) {
+        if self.view == ViewId::Vault && v != ViewId::Vault {
+            // A reveal lasts until the secret is left.
+            self.vault.leave_secret();
+        }
         self.view = v;
         self.note = None;
     }
@@ -1588,7 +1632,7 @@ impl CloudTab {
             return self.detail_key(key);
         }
         match key.code {
-            KeyCode::Char(c @ '1'..='3') => {
+            KeyCode::Char(c @ '1'..='4') => {
                 return self.switch(ViewId::ALL[(c as u8 - b'1') as usize]);
             }
             // Adapt is reached through `A` only: `[` from its leftmost
@@ -1596,8 +1640,26 @@ impl CloudTab {
             KeyCode::Char('[') if v == ViewId::Adapt && focus == Focus::Left => {
                 return self.leave_adapt();
             }
+            // Vault: `[` / `]` on an open secret step its versions.
+            KeyCode::Char(c @ ('[' | ']'))
+                if v == ViewId::Vault
+                    && focus == Focus::Detail
+                    && self.vault.secret().is_some() =>
+            {
+                if let Some(a) = self.vault.detail_key(c) {
+                    return self.act(a);
+                }
+            }
             KeyCode::Char(']') => return self.move_focus(true),
             KeyCode::Char('[') => return self.move_focus(false),
+            // Vault: `a` asks for an application, `d` forgets a typed one.
+            KeyCode::Char('a') if v == ViewId::Vault && focus != Focus::Detail => {
+                return self.vault.prompt_app();
+            }
+            KeyCode::Char('d') if v == ViewId::Vault && focus == Focus::Left => {
+                let a = self.vault.forget_selected();
+                return self.act(a);
+            }
             // Adapt: `d` on a numbered version diffs it against LATEST.
             KeyCode::Char('d') if v == ViewId::Adapt && focus != Focus::Left => {
                 let a = self.adapt.diff();
@@ -1680,6 +1742,9 @@ impl CloudTab {
             && base.focus != Focus::Detail
         {
             d.view.full = false;
+        }
+        if self.view == ViewId::Vault && self.vault.base().focus != Focus::Detail {
+            self.vault.leave_secret();
         }
     }
 
@@ -1808,6 +1873,10 @@ impl CloudTab {
                     self.act(a);
                 }
             }
+            KeyCode::Enter if kind == Prompt::App => {
+                let a = self.vault.add_app(&q);
+                self.act(a);
+            }
             KeyCode::Enter => match kind {
                 Prompt::Filter => {
                     let a = self.view_mut(v).filter_done(f);
@@ -1818,6 +1887,7 @@ impl CloudTab {
                     let a = self.valkey.start_value_search(&q, max);
                     self.act(a);
                 }
+                Prompt::App => {}
             },
             KeyCode::Backspace => {
                 q.pop();
@@ -1860,6 +1930,20 @@ impl CloudTab {
     fn detail_key(&mut self, key: KeyEvent) {
         let v = self.view;
         let drilled = v == ViewId::Adapt && self.adapt.drilled();
+        // Vault: over the masked table `v` / `V` reveal, `Y` is refused
+        // while masked, and a yank copies the real value of the revealed
+        // row; `m` toggles the metadata (not while a count, a chord or a
+        // query is half typed).
+        let vault_table = v == ViewId::Vault && self.vault.table_shown();
+        if v == ViewId::Vault
+            && let Some(d) = self.vault.base().detail.as_ref()
+            && !d.typing()
+            && !d.view.keys.is_pending()
+            && let KeyCode::Char(c @ ('v' | 'V' | 'Y' | 'm')) = key.code
+            && let Some(a) = self.vault.detail_key(c)
+        {
+            return self.act(a);
+        }
         let Some(d) = self.view_mut(v).base_mut().detail.as_mut() else {
             self.view_mut(v).base_mut().focus = Focus::Middle;
             return;
@@ -1872,6 +1956,13 @@ impl CloudTab {
             DetailAct::Back => {
                 d.view.full = false;
                 self.view_mut(v).base_mut().focus = Focus::Middle;
+                if v == ViewId::Vault {
+                    self.vault.leave_secret();
+                }
+            }
+            DetailAct::Copy(..) if vault_table => {
+                let a = self.vault.yank();
+                self.act(a);
             }
             DetailAct::Copy(text, what) => self.copy(&text, &what),
             DetailAct::Note(n) => {
@@ -1958,6 +2049,7 @@ impl CloudTab {
                 Some(Ok(t)) => t.iam.is_none() || aws,
                 _ => false,
             },
+            ViewId::Vault => aws && matches!(vault::VaultConfig::from_env(env), Some(Ok(_))),
             _ => aws,
         }
     }
@@ -2049,6 +2141,43 @@ impl CloudTab {
                 "  DYNAMODB_ENDPOINT       (optional: DynamoDB Local)",
             )
             .map(with_edit),
+            ViewId::Vault => {
+                let vault_lines = match vault::VaultConfig::from_env(env) {
+                    Some(Ok(_)) => None,
+                    found => {
+                        let mut l = vec![
+                            "The Vault view reads HashiCorp Vault KV v2 secrets (read-only),"
+                                .into(),
+                            format!("logging in with profile `{p}`'s AWS credentials (Vault's"),
+                            "AWS IAM auth). One key in the profile's env section:".into(),
+                            String::new(),
+                            "  VAULT_ADDRESS           e.g. https://vault.example:8200".into(),
+                            String::new(),
+                            "The role is <account>_<role> from CLOUD_ROLE (an ARN, or a name"
+                                .into(),
+                            "with CLOUD_ACCOUNT). Overrides, for odd deployments only:".into(),
+                            "  VAULT_ROLE  VAULT_MOUNT (aws)  VAULT_KV_MOUNT (kv2)".into(),
+                            "  VAULT_IAM_SERVER_ID  VAULT_NAMESPACE  VAULT_CACERT  AWS_STS_REGION"
+                                .into(),
+                        ];
+                        if let Some(Err(e)) = found {
+                            l.push(String::new());
+                            l.extend(wrap_words(&e, 70));
+                        }
+                        Some(l)
+                    }
+                };
+                match (vault_lines, creds_lines("Vault (AWS IAM auth)", "")) {
+                    (None, None) => None,
+                    (Some(a), None) => Some(with_edit(a)),
+                    (None, Some(c)) => Some(with_edit(c)),
+                    (Some(mut a), Some(c)) => {
+                        a.push(String::new());
+                        a.extend(c);
+                        Some(with_edit(a))
+                    }
+                }
+            }
         }
     }
 
@@ -2117,10 +2246,10 @@ impl CloudTab {
         let widths = self.view_ref(v).widths();
         // Adapt: a row above the panes naming the open provider.
         let whole = area;
-        let adapt_header = if v == ViewId::Adapt {
-            self.adapt.header()
-        } else {
-            None
+        let adapt_header = match v {
+            ViewId::Adapt => self.adapt.header(),
+            ViewId::Vault => self.vault.header(),
+            _ => None,
         };
         let header =
             (adapt_header.is_some() && area.height > 3).then_some(Rect { height: 1, ..area });
@@ -2409,7 +2538,7 @@ impl Tab for CloudTab {
 
     fn claims_digit_key(&self, c: char) -> bool {
         // The detail takes every digit as a count (a vim viewer).
-        !self.captures_input() && (matches!(c, '1'..='3') || self.detail_focused())
+        !self.captures_input() && (matches!(c, '1'..='4') || self.detail_focused())
     }
 
     fn claims_help_key(&self) -> bool {
@@ -2435,8 +2564,8 @@ impl Tab for CloudTab {
                 title: "Cloud",
                 bindings: vec![
                     (
-                        "1 / 2 / 3",
-                        "Valkey / S3 / DynamoDB view (<leader> N still jumps tabs)",
+                        "1 / 2 / 3 / 4",
+                        "Valkey / S3 / DynamoDB / Vault view (<leader> N still jumps tabs)",
                     ),
                     (
                         "A",
@@ -2525,6 +2654,42 @@ impl Tab for CloudTab {
                 ],
             },
             HelpSection {
+                title: "Cloud Vault",
+                bindings: vec![
+                    (
+                        "4",
+                        "The Vault view: KV v2 over AWS IAM auth with the profile's credentials (VAULT_ADDRESS; read-only, no export)",
+                    ),
+                    (
+                        "a (applications / tree)",
+                        "Type an application (ap number): Enter lists it and keeps it for the session",
+                    ),
+                    ("d (applications)", "Forget a typed application"),
+                    (
+                        "Enter / l (tree)",
+                        "Expand a folder (one LIST) or open a secret, masked",
+                    ),
+                    ("h (tree)", "Collapse the folder, or its parent"),
+                    (
+                        "v / V (secret)",
+                        "Reveal the row / every row until you leave the secret",
+                    ),
+                    (
+                        "yy (secret)",
+                        "Copy the real value of the revealed row under the cursor; Y needs every row revealed",
+                    ),
+                    ("[ / ] (secret)", "The previous / next version"),
+                    (
+                        "m (secret)",
+                        "The metadata JSON (m again: the values, masked)",
+                    ),
+                    (
+                        "R",
+                        "Applications: log in again and list; tree: re-list; secret: read again",
+                    ),
+                ],
+            },
+            HelpSection {
                 title: "Cloud Adapt",
                 bindings: vec![
                     (
@@ -2591,10 +2756,30 @@ impl CloudTab {
         if self.env.is_some() && self.not_configured(v).is_some() {
             return if v == ViewId::Valkey {
                 ("Here: Valkey not configured", CLOUD_VALKEY_UNSET_HERE)
+            } else if v == ViewId::Vault {
+                ("Here: Vault not configured", CLOUD_UNSET_HERE)
             } else if v == ViewId::Adapt {
                 ("Here: Adapt not configured", CLOUD_ADAPT_UNSET_HERE)
             } else {
                 ("Here: not configured", CLOUD_UNSET_HERE)
+            };
+        }
+        if v == ViewId::Vault {
+            let base = self.vault.base();
+            if let Some((kind, _)) = base.pane(base.focus).and_then(|p| p.prompt.as_ref()) {
+                return if *kind == Prompt::App {
+                    ("Here: Vault application", CLOUD_VAULT_PROMPT_HERE)
+                } else {
+                    ("Here: prompt", CLOUD_PROMPT_HERE)
+                };
+            }
+            return match base.focus {
+                Focus::Left => ("Here: Vault applications", CLOUD_VAULT_APPS_HERE),
+                Focus::Middle => ("Here: Vault secrets", CLOUD_VAULT_TREE_HERE),
+                Focus::Detail if self.vault.table_shown() => {
+                    ("Here: Vault secret", CLOUD_VAULT_SECRET_HERE)
+                }
+                Focus::Detail => ("Here: detail", CLOUD_DETAIL_HERE),
             };
         }
         if v == ViewId::Adapt {
@@ -2621,6 +2806,7 @@ impl CloudTab {
             (ViewId::Dynamo, Focus::Left) => ("Here: DynamoDB tables", CLOUD_LEFT_HERE),
             (ViewId::Dynamo, _) => ("Here: DynamoDB items", CLOUD_DDB_MID_HERE),
             (ViewId::Adapt, _) => ("Here: Adapt", CLOUD_ADAPT_SECTIONS_HERE),
+            (ViewId::Vault, _) => ("Here: Vault", CLOUD_VAULT_APPS_HERE),
         }
     }
 }
@@ -2693,7 +2879,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     ("/", "filter", "Filter the list live"),
     ("R", "re-read", "Re-read the connections and the keys"),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
 ];
 
 const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2723,7 +2909,7 @@ const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "adapt",
         "The Adapt view on this provider (a hash with metadata.provider_id; Esc / [ back)",
     ),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
 ];
 
 const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2737,7 +2923,7 @@ const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     ("y", "copy", "Copy the name"),
     ("R", "re-read", "List again"),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
 ];
 
 const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2765,7 +2951,7 @@ const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete the object / put a local file ([cloud] allow_writes)",
     ),
     ("y", "copy", "Copy the key"),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
 ];
 
 const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2806,7 +2992,112 @@ const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete the item / put one ([cloud] allow_writes)",
     ),
     ("h", "tables", "Back to the tables"),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+];
+
+const CLOUD_VAULT_APPS_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "a",
+        "application",
+        "Type an application (ap number): Enter lists it and keeps it for the session",
+    ),
+    (
+        "Enter / l",
+        "open",
+        "List the application (a typed one, or one under --- all ---)",
+    ),
+    (
+        "d",
+        "forget",
+        "Forget the typed application under the cursor",
+    ),
+    ("/", "filter", "Filter the list live"),
+    ("y", "copy", "Copy the application's name"),
+    (
+        "R",
+        "log in again",
+        "A new Vault login, then the top level and the open application",
+    ),
+    ("] / [", "panes", "Next / previous pane"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+];
+
+const CLOUD_VAULT_TREE_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Folders (+ / -) and secrets of the application",
+    ),
+    (
+        "Enter / l",
+        "open",
+        "A folder: expand it (one LIST); a secret: its keys, values masked",
+    ),
+    ("h", "collapse", "Collapse the folder, or its parent"),
+    ("/", "filter", "Filter the loaded folders and secrets"),
+    ("a", "application", "Type another application"),
+    ("y", "copy", "Copy the path (never a value)"),
+    (
+        "R",
+        "re-list",
+        "LIST the application and every opened folder again",
+    ),
+    ("] / [", "panes", "Next / previous pane"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+];
+
+const CLOUD_VAULT_SECRET_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "v",
+        "reveal row",
+        "Reveal / mask the value under the cursor (until you leave the secret)",
+    ),
+    (
+        "V",
+        "reveal all",
+        "Reveal / mask every value of this secret",
+    ),
+    (
+        "yy",
+        "copy value",
+        "Copy the real value of the revealed row under the cursor",
+    ),
+    (
+        "Y",
+        "copy all",
+        "Copy every key and value - refused while anything is masked",
+    ),
+    (
+        "[ / ]",
+        "versions",
+        "The previous / next version of the secret",
+    ),
+    (
+        "m",
+        "metadata",
+        "The metadata JSON (m again: the values, masked)",
+    ),
+    (
+        "j k / ? n N",
+        "move / search",
+        "vim motions and search over what is shown (read-only)",
+    ),
+    ("R", "re-read", "Read the secret again"),
+    (
+        "h at col 0 / Esc",
+        "back",
+        "Back to the tree (the values are masked again)",
+    ),
+];
+
+const CLOUD_VAULT_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "application", "The ap number (e.g. ap000001)"),
+    (
+        "Enter",
+        "list",
+        "List it (LIST <kv>/metadata/<ap>/) and keep it for the session",
+    ),
+    ("Esc", "cancel", "Nothing changes"),
 ];
 
 const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2829,7 +3120,7 @@ const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
         "back",
         "Back to the view Adapt was opened from (Esc clears a filter first)",
     ),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
 ];
 
 const CLOUD_ADAPT_ITEMS_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2960,7 +3251,7 @@ const CLOUD_ADAPT_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
         "Open the profile in the Settings tab (its cloud credentials)",
     ),
     ("Esc / [", "back", "Back to the view Adapt was opened from"),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
     ("R", "retry", "Try the login again"),
 ];
 const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2969,7 +3260,7 @@ const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
         "edit profile",
         "Open the profile in the Settings tab to set the keys",
     ),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
     ("R", "retry", "Try the login again"),
 ];
 
@@ -2984,7 +3275,7 @@ const CLOUD_VALKEY_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
         "edit profile",
         "Open the profile in the Settings tab (its cloud credentials)",
     ),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
 ];
 
 const CLOUD_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[

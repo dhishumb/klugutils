@@ -1,6 +1,6 @@
-//! The four views: each three panes over the shared [`Base`] - left
+//! The five views: each three panes over the shared [`Base`] - left
 //! (the top-level list: Valkey connections + namespaces, S3 buckets,
-//! DynamoDB tables, the Adapt sections),
+//! DynamoDB tables, the Vault applications, the Adapt sections),
 //! middle (the drill-down: keys, prefixes and objects, items) and the
 //! detail - behind the [`View`] trait the tab dispatches to. The tab
 //! owns the keys that mean the same everywhere (moving, `/`, paging,
@@ -11,6 +11,7 @@ pub mod adapt;
 pub mod dynamo;
 pub mod s3;
 pub mod valkey;
+pub mod vault;
 
 use kludge_tab_api::Form;
 
@@ -91,7 +92,11 @@ pub enum Act {
     None,
     Run(Job),
     Copy(String),
+    /// Copy `.0`; the status line says `copied <.1>`.
+    CopyAs(String, String),
     Note(String),
+    /// The status line's error.
+    Error(String),
     /// A write: the tab checks `[cloud] allow_writes` first.
     Confirm {
         msg: String,

@@ -1,4 +1,4 @@
-# kludge-tab-cloud - Cloud tab (Valkey / S3 / DynamoDB; Adapt via `A`)
+# kludge-tab-cloud - Cloud tab (Valkey / S3 / DynamoDB / Vault; Adapt via `A`)
 
 Addon crate behind the `tab-cloud` feature on `kludge-core`
 (default-on); `TabRole::Other`. Plan: `docs/plans/cloud-tab.md`
@@ -20,8 +20,9 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 
 | File | What |
 | --- | --- |
-| `lib.rs` | `CloudTab` (the shell: strip, body, status row, keys, jobs, poll; `new(kv, rt, ctx, hub)`, `over_hub` for tests), `Backends` (`kv` / `s3` / `ddb` + `lists: Arc<hub::ListCache>`), `SystemClip`, `MemClip` |
-| `hub.rs` | `CloudHub` (server-wide: `creds()`, `backends()`, `valkey()` pool, `http()`; `new(kv)`, `with_parts`, `with_pool`), `ListCache` (`get` / `put` / `invalidate` by `profile_print(env)` + region + service, `LIST_TTL` 60 s), `Listed::{Buckets, Tables}` |
+| `lib.rs` | `CloudTab` (the shell: strip, body, status row, keys, jobs, poll; `new(kv, rt, ctx, hub)`, `over_hub` for tests), `Backends` (`kv` / `s3` / `ddb` + `lists: Arc<hub::ListCache>` + `vault: Arc<vault::VaultHub>`), `failed_outcome` (an Adapt / Vault job's failure as its answer), `SystemClip`, `MemClip` |
+| `vault.rs` | HashiCorp Vault: `VaultConfig::from_env` (`None` without `VAULT_ADDRESS`), `PROFILE_KEYS`, `derive_role` / `role_from_arn`, `sts_url`, `login_request` -> `LoginRequest { path, body, sts_url, sts_headers, signed }`, `Token` (redacted `Debug`; `fresh_at` / `alive_at` / `left`), `lease_text`, `VaultError { status, text }` (`plain`, `forbidden`), `SecretData` (keys-only `Debug`), `value_text`, `versions_of`, `VaultHub` (the token cache + clients: `token(cfg, a, fresh)`, `list`, `read`, `metadata`, `logins` / `renewals` / `held`, `with_clock`); tests in `vault/tests.rs` |
+| `hub.rs` | `CloudHub` (server-wide: `creds()`, `backends()`, `valkey()` pool, `vault()` (the Vault token cache, `Backends::vault`), `http()`; `new(kv)`, `with_parts`, `with_pool`), `ListCache` (`get` / `put` / `invalidate` by `profile_print(env)` + region + service, `LIST_TTL` 60 s), `Listed::{Buckets, Tables}` |
 | `auth/mod.rs` | `CloudEnv` (profile vars: `env` part, then `http`), `Creds` (redacted `Debug`), `CredInfo`, `AuthError`, `CredentialSource`, `source_for`, `CredCache` |
 | `auth/sigv4.rs` | `hmac_sha256`, `uri_encode`, `AmzTime`, `sign` (header form), `presign` (query form), `elasticache_token` |
 | `auth/static_keys.rs` | `StaticKeys` |
@@ -38,8 +39,10 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `filter_expr.rs` | DynamoDB condition expressions typed with literals: `parse` -> `Cond` (`Operand`, `Lit`, `Seg`, `Cmp`, `Func`), `render` with `Placeholders` (`#n` / `:v`, or `#k` / `:k` for a key condition), `compile` -> `Compiled { expression, names, values, cond, source }`, `matches` (evaluates a `Cond` on a DynamoDB-JSON item: the mocks) |
 | `s3.rs` | `ObjectStore` (+ `probe`, default over `list`), `parse_buckets` / `parse_list` / `parse_error` / `error_line`, `request` / `list_request` / `probe_request`, `RealS3` |
 | `dynamo.rs` | `TableStore`, `TableDesc` (+ `indexes: Vec<IndexDef>`, `attr_types`, `keys_of(index)`, `attr_type`), `ItemSource::{Scan(Option<Compiled>), Query(QuerySpec)}`, `QuerySpec`, `scan_body` / `query_body` (the request bodies; the mock logs them), `parse_tables` / `parse_describe` / `describe_table` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
-| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Adapt`), `Job` (`KvMeta { keys, cancel }`, `KvInspect { key, request }`), `Outcome` (incl. partial `Progress` / `KvValueHits`; `KvMeta { meta, skipped }`, `KvDetail { request, .. }`), `execute(job, b, a, cwd, progress)`, `cached_buckets` / `cached_tables` (the hub's list cache), page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag::{Open, Tables, Part}, work: AdaptWork::{Query, Get, Tables, Hash} }` -> `Outcome::Adapt { tag, result: Result<AdaptData::{Items, Got, Tables, Hash}, String> }` (`adapt_work`) |
+| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Vault Adapt`; `DIGITS` 4), Vault: `Job::Vault { request, work: VaultWork::{Top { fresh }, List { path }, Secret { path, version }} }` -> `Outcome::Vault { request, work, result: Result<VaultData::{Top { lease, list }, Keys, Secret { data, meta }}, VaultError> }` (`vault_work`), `Job` (`KvMeta { keys, cancel }`, `KvInspect { key, request }`), `Outcome` (incl. partial `Progress` / `KvValueHits`; `KvMeta { meta, skipped }`, `KvDetail { request, .. }`), `execute(job, b, a, cwd, progress)`, `cached_buckets` / `cached_tables` (the hub's list cache), page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag::{Open, Tables, Part}, work: AdaptWork::{Query, Get, Tables, Hash} }` -> `Outcome::Adapt { tag, result: Result<AdaptData::{Items, Got, Tables, Hash}, String> }` (`adapt_work`) |
 | `adapt.rs` | The Adapt model: `Role` (`suffix`, `key`, `label`), `AdaptConfig::from_env` (overrides), `PROFILE_KEYS`, `discover` -> `Tables` (`of`, `failed`), `key_parts`, `Hash` (`provider_id`, `metadata_version`), the requests (`key_query`, `versions_query`, `runtime_query` + `RUNTIME_FIELDS`, `installs_query`, `rbac_key` / `install_key` / `user_key`), `LATEST_VERSION` / `is_latest` / `version_label`, `Runtime` / `Install` / `RoleUsers` / `roles` / `notify_ids`, `Loaded`, `Tags` / `people`, `jwt_claims` / `shown_claims` / `mask_user` / `Person` / `MASKED` / `epoch_ms`, `health` (`Facts` -> `Flag { Level, text }`), `age` / `ago` / `stamp` / `when`, `mapping_keys` / `mapping_text` / `mappings_doc` / `unified`; tests in `adapt/tests.rs` |
+| `views/vault.rs` | `VaultView`: `set_config`, `header`, `prompt_app` / `add_app` / `forget_selected`, the tree (`Node`, `walk`, lazy `Folder`s, `expanded`, `visible` via `Pane::set_only`), the secret (`Open`: `revealed`, `all`, `showing_meta`; `secret_text`, `title`, `meta_line`, `meta_doc`, `redraw`), `detail_key` (`v V Y m [ ]`), `yank`, `step`, `leave_secret`, `MASK`, `DIVIDER`, `FORBIDDEN` |
+| `mock/vault.rs` | The fake Vault on loopback (std threads, `connection: close`): `vault_fake(VaultState)` -> `FakeVault { address, log, state }` (`lines`, `count`, `logins`), `VaultState` (`sample`: `ap000001` / `ap000002` under `plat/`, a deleted version; `wide(n, per)`; `top_forbidden`, `forbidden`, `lease`, `renewable`, `server_id`, `role`), `vault_env`, `VAULT_SECRET` / `VAULT_ROLE` / `VAULT_ROLE_ARN`; re-exported from `mock` |
 | `views/` | `View` trait (+ `initial_act`, `widths`, `moved`, `left_back`, `filter_changed`, `wanted`, `busy`) + `Base` (left / mid `Pane`, `detail`, `Focus` = Left / Middle / Detail, loaded, loading, paging, load_all), `Act` (+ `Batch`, `Show(ViewId)`), `FormKind` (+ `DdbQuery`, `is_write`), `count`; `adapt.rs` (`AdaptView`: `request_open`, `Open` (the provider's stores), `Section`, `Item`, `items_of`, `detail_of`, `diff` / `pop_drill`, `combined`, `header`, `README_WIDTH`); `valkey.rs` (the namespace tree: `NsNode`, `add_to_tree`, `tree_rows` -> `TreeRow`, `glob_escape`; keys, badges per screenful, `request_detail`, `PREVIEW_DELAY`, `ValueSearch`, `key_row`, `meta_line`), `s3.rs` (buckets, prefixes with a scroll stack), `dynamo.rs` (tables, items, `source`, the query form: `qf`, `query_form`, `sync_query_form`, `spec_from_form`, `key_literal`) |
 | `window.rs` | `Pane` (windowed list; lowercased `hay` per row; incremental live filter; `only` restriction; `Prompt` row; `footer` on the bottom border), `sanitize`, `border` |
 | `detail.rs` | `Detail`: the response viewer over `kludge_buffer::json_view` (`JsonDoc` + `DocView`), meta line, raw form (`r`), `.` path filter thread, S3 `Ranged` reads, a Valkey `KvTable` (`cell`, `TABLE_HEAD`, `CELL_MAX`; `.` row filter, `Enter` zoom, `m` -> `DetailAct::MoreKv`); `DetailAct` |
@@ -628,6 +631,128 @@ fixture's are `alpha-adapt-*`, its keys `adaptv2:dev:<name>`, its users
   per-line style); versions / installs are one page; the README is laid
   out at a fixed width.
 
+## The Vault view (`vault.rs`, `views/vault.rs`)
+
+Plan: `docs/plans/cloud-vault-view.md`. `4 Vault` in the view row (`4`
+selects it; `ViewId::Vault` is index 3, Adapt moved to 4 and still has
+no digit). **Strictly read-only**: no write, no export (`s` / `D` / `P`
+say `read-only`), no copy-to-profile. Nothing from Vault is written to
+disk: the token and the values live in memory (the `VaultHub` in the
+`CloudHub`, the session's `VaultView`); `Debug` of `Token`,
+`SecretData`, `LoginRequest` (none) never shows a token or a value.
+
+- **Config** (`VaultConfig::from_env`): `VAULT_ADDRESS` (trailing `/`
+  and `/v1` dropped; must be `http(s)://`, else the not-configured
+  screen says why); `VAULT_MOUNT` (`aws`), `VAULT_KV_MOUNT` (`kv2`),
+  `VAULT_ROLE` (else `derive_role`: `CLOUD_ROLE` as an ARN - `role/`,
+  a `role/path/name`, `assumed-role/` - or `arn:aws:iam::<CLOUD_ACCOUNT>
+  (dashes / spaces dropped):role/<CLOUD_ROLE>` -> `<account>_<name>`),
+  `VAULT_IAM_SERVER_ID`, `VAULT_NAMESPACE` (`X-Vault-Namespace` on every
+  call), `VAULT_CACERT` (a PEM root; its own client), `AWS_STS_REGION`
+  (else `AWS_REGION`, else `us-east-1`; `global` = `sts.amazonaws.com`
+  signed for `us-east-1`; `cn-*` -> `.amazonaws.com.cn`). All in
+  `auth::PROFILE_KEYS` (a change resets the view); none is seeded.
+- **Login** (`login_request`): `POST https://sts.<region>.amazonaws.com/`
+  body `Action=GetCallerIdentity&Version=2011-06-15`, signed (service
+  `sts`) over `content-type: application/x-www-form-urlencoded;
+  charset=utf-8`, `host`, `x-amz-date`, the session token and, when
+  set, `x-vault-aws-iam-server-id`. Posted to `/v1/auth/<mount>/login`
+  as `{role, iam_http_request_method: "POST", iam_request_url,
+  iam_request_body, iam_request_headers}` (the last three base64; the
+  headers a JSON map `Name -> [value]`: `Content-Type`, the server id,
+  `X-Amz-Date`, `X-Amz-Security-Token`, `Authorization` - no `Host`,
+  Vault takes it from the URL). Never sent to AWS from here.
+- **Tokens** (`VaultHub::token`): keyed by `hub::profile_print(env)`,
+  address, mount, role; a tokio mutex held across the login, so
+  concurrent reads (two sessions, the secret's data + metadata) share
+  one. Used while `now + 60 s < obtained + lease` (`LEASE_MARGIN`;
+  lease 0 = no expiry); past that, a renewable one still alive is
+  renewed (`POST auth/token/renew-self`; a renewed lease <= 60 s logs in
+  instead), else a new login; `fresh` (`R` on the applications) always
+  logs in. Errors: `vault login <status> (auth/<mount>, role <r>):
+  <errors>`, `vault <status> LIST kv2/metadata/<p>: <errors> (role
+  <r>)`, `GET kv2/data/..`, `GET kv2/metadata/..`, `vault renew-self ..`,
+  `vault <req>: the request failed: <reqwest error without url>` - Vault's
+  `errors` joined `; ` (`(no message)`), never a token.
+- **Reads**: `LIST` as `GET <kv>/metadata/<path>?list=true` (`data.keys`;
+  404 = empty), `GET <kv>/data/<path>[?version=N]` (`parse_secret`:
+  `data.data` key order, a non-string value compact JSON; a 404 with
+  `data.metadata` = a deleted / destroyed version, no pairs),
+  `GET <kv>/metadata/<path>` (`data`: `current_version`, `versions`,
+  `custom_metadata`). Path segments percent-encoded (`enc_path`).
+  `VaultWork::Secret` runs data and metadata together (`tokio::join!`);
+  a refused metadata keeps the data (`M` = `?`).
+- **HTTP client** (`VaultHub::client`): the process-wide one
+  (`aws::http_client`); plain `http` on loopback (a dev server, the
+  fake) gets a process-wide client with `no_proxy` and no built-in TLS
+  roots - loading the native roots took ~14 s on first use on this
+  machine, which made every fake-Vault test slow; `VAULT_CACERT` a
+  client of its own per path, cached in the hub.
+- **The view** (`widths` `30 30 40`; a header row `Vault: <address>  role
+  <role>  lease 59m` once the login answered): entry runs `Top { fresh:
+  false }` = the login + `LIST <kv>/metadata/` (two requests). Left:
+  `* ap000001` (typed, `*` = open), `--- all ---`, then the top level
+  (`  ap000001/` ...), or `FORBIDDEN` (two rows: `(top-level list not
+  permitted;` / ` type an ap number)`) on a 403, `(listing the top
+  level...)`, `(the login failed: R retries)`, `(nothing at the top
+  level)`. `a` (lists, `Prompt::App`, lead `ap `) -> `add_app` (trimmed,
+  `/` stripped, no whitespace) -> `open_app` -> `LIST <ap>/`, focus
+  Middle; `d` forgets a typed one (closes it when open); `Enter` on a
+  top-level `x/` opens it as an application, on a top-level secret
+  opens the secret. Middle: every loaded node is a row (`{indent}{+|-}
+  name/[  ...|  !]`, secrets `{indent}  name`; the hay is the path);
+  collapsed ones hidden by `set_only(visible)`, lifted while `/` is
+  typed. `Enter` on a folder: listed -> expand; not listed -> `Loading`
+  + one `LIST`; on a secret -> `open_secret` (focus Detail). `h`
+  (`up_mid`): collapse the folder, else its parent (cursor to it), at
+  the top the left pane. Answers carry `request` (`top_req`,
+  `tree_req`, `secret_req`): an answer for an older open is dropped.
+  `R`: left = `Top { fresh: true }` + the open application again;
+  middle = the application and every expanded folder; detail = the
+  secret again.
+- **The secret** (`Open`): `JsonDoc::plain` of `key | value` (the key
+  column padded to the widest key, max 40; a rule; one row per key,
+  `detail::cell` for a revealed value, `MASK` otherwise), title
+  `(masked) <path>` / `(1 of 3 revealed) <path>` / `(revealed) <path>` /
+  `metadata <path>` (state first: a narrow pane cuts the path), meta
+  `version N of M  created YYYY-MM-DD HH:MM:SS`; the cursor starts on
+  the first row (`TABLE_HEAD` 2). The tab routes, before the viewer and
+  only while no count / chord / query is pending: `v` (the row), `V`
+  (all; `v` on a row then leaves "all", keeping the others), `Y`
+  (refused while `masked_any`, else the pairs as pretty JSON with the
+  real values, `Act::CopyAs`), `m` (metadata JSON: the endpoint's, else
+  the version's own with the refusal; reveals cleared); `[` / `]` in
+  the detail (ahead of `move_focus`) = `step` (1..=`current_version`,
+  else the version shown; `version 1 is the oldest` / `.. is the
+  newest`). A viewer copy (`yy`, `y{motion}`) over the table becomes
+  `yank`: the cursor row's real value when revealed (`copied the real
+  value of `k` (N bytes)`), else `y: `k` is masked - v reveals it
+  first`, on the header `y: move to a row`. `leave_secret` (any reveal
+  -> masked, redrawn) runs on `DetailAct::Back`, `move_focus` off the
+  detail, `switch` away from Vault, and every new open / version step
+  starts masked. `Act::Error` (new) puts a view's error on the status
+  line.
+- **Here**: `CLOUD_VAULT_APPS_HERE`, `CLOUD_VAULT_TREE_HERE`,
+  `CLOUD_VAULT_SECRET_HERE` (the table; the metadata / a deleted
+  version use `CLOUD_DETAIL_HERE`), `CLOUD_VAULT_PROMPT_HERE`;
+  not configured `CLOUD_UNSET_HERE` titled `Here: Vault not configured`.
+  Help section `Cloud Vault`.
+- **`kludge cloud check`** (`check::probe_vault`, only when
+  `VAULT_ADDRESS` is set, so older reports are unchanged): `vault ok
+  <address> role <role> lease 59m, top level: N entries` (`1 entry`, or
+  `not permitted (type an ap number in the view)`), `fail: <the login
+  error>`, `fail: <head>, but <the LIST error>`; no credentials -> the
+  AWS services' skip / fail wording.
+- **Measured** (`tests::vault::measure_vault_tree`, `#[ignore]`,
+  release): see the plan's Measurement; entry is the login + one LIST,
+  a 500-folder application costs one LIST per opened folder.
+- **Not done**: `VAULT_ADDRESS` is not seeded into profiles; a 403 on a
+  read with a held token does not retry with a new login (`R` on the
+  applications does); the STS endpoint is regional unless
+  `AWS_STS_REGION=global` - a Vault whose `sts_endpoint` is the global
+  one needs that; written against Vault's documented API and its Go
+  client's request shape, not a live Vault.
+
 ## The Valkey namespace tree (`views/valkey.rs`)
 
 The left pane's namespaces are a tree over every `:` segment of the keys
@@ -734,7 +859,8 @@ b's filter / pattern / detail untouched by a).
 "not configured" (Valkey's with `n`), a prompt, the detail, the Valkey
 connections / keys, S3 buckets / objects, DynamoDB tables / items,
 Adapt sections / items / detail and Adapt "not configured" (its
-credentials; `Esc` / `[` back) - titled `Here: <pane>`. The Valkey
+credentials; `Esc` / `[` back), the Vault applications / tree / secret
+/ `a` prompt - titled `Here: <pane>`. The Valkey
 keys' table lists `A`. In the Valkey view a bare `?` is still
 the value search (from the lists; in the detail it searches the value
 backward); `F1` opens help there.
@@ -748,8 +874,9 @@ backward); `F1` opens help there.
   right = `Detail`. Valkey starts focused on the middle, S3 / DynamoDB
   on the left. `]` / `[` move focus (Left -> Middle -> Detail, the
   detail only once open; no wrap) - they do **not** switch views any
-  more (`1`..`3`, claimed via `claims_digit_key`, do; Adapt has no
-  digit - `A` in Valkey opens it, and `[` from its sections leaves it).
+  more (`1`..`4`, claimed via `claims_digit_key`, do; Adapt has no
+  digit - `A` in Valkey opens it, and `[` from its sections leaves it;
+  in the Vault secret `[` / `]` step versions instead).
   Each view sets its pane widths (`View::widths`: `22 33 45`; Adapt's
   `18 38 44`). `Enter` / `l`
   drill (`open_left` / `open_mid`); `h` / `Left` / `Backspace` in the
@@ -1091,5 +1218,36 @@ target/probe`): `measure_open_tab_with_mocks`,
 (< 50 ms), `measure_adapt_view` (`A` to the Provider section drawn:
 median 5.5 ms, max 13; a 2 MB README in Cache: median 27 ms, max 28),
 `measure_namespace_tree` (10k keys: median 3.5 ms, max 4.8),
-`measure_pipelined_badges_and_detail` (above). No test touches the network: backends are mocks or a
+`measure_pipelined_badges_and_detail` (above), `measure_vault_tree`.
+Vault (plan `cloud-vault-view.md`): `vault::tests` (test 1:
+`the_login_request_is_signed_and_encoded` - the canonical request,
+string to sign and signature against a vector computed independently
+with Python's `hashlib` / `hmac` from the AWS suite's credentials and
+time, the session token and server id signed and replayed, the body's
+base64 fields, the STS region / `global` / `cn-`; `the_role_is_derived`;
+`the_config_comes_from_the_profile`; test 2 against the fake:
+`reads_against_a_fake_vault` - the exact request lines, the token on
+every read, the namespace header, versions, a deleted version,
+`Debug` value-free -, `vault_errors_surface_verbatim` - a missing
+server-id header, a 403, an unknown role, no credentials (nothing
+sent) -, `the_lease_renews_or_logs_in_again` - a moving clock: reuse,
+`renew-self`, past the lease a login, non-renewable a login, `fresh`),
+`tests::vault` (test 3: `a_lists_an_application_and_the_tree_is_lazy`
+- entry = 2 requests, `a`, `--- all ---`, one LIST per opened folder,
+`h`, `/`, `d` -, `a_forbidden_top_level_shows_the_hint`,
+`a_secret_is_masked_until_revealed_and_again_when_left` - the value on
+exactly the revealed row, `yy` / `Y` refused while masked, the real
+value copied with its status line, `V`, masked again on `h` and on a
+view switch, the chat context value-free -,
+`versions_step_and_m_shows_the_metadata`, `no_write_or_export_key_exists`,
+`every_vault_state_is_ascii` (not configured, three sizes, full size,
+a refused login and `R`), `two_tabs_over_one_hub_log_in_once`,
+`a_wide_application_lists_one_folder_per_open`; probe
+`measure_vault_tree`), `check::tests::the_vault_line_logs_in_and_lists_the_top_level`
+(test 4), kludge-core's `cloud_cmd::tests::check_reports_and_exit_codes`
+(the vault line through the CLI) and the glyph guard's `cloud:vault-*`
+screens (top level, `a` prompt, tree, masked / one row revealed / all
+revealed, a deleted version, metadata, left again, the top level
+forbidden, a refused login; the value on screen only in the revealed
+ones, never a token). No test touches the network: backends are mocks or a
 loopback fake.

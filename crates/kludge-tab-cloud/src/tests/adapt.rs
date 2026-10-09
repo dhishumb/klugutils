@@ -466,19 +466,19 @@ fn two_deployments_and_a_missing_store() {
     assert!(s.contains("Provider 3"), "{s}");
 }
 
-/// Adapt is left by `Esc` / `[` from the sections (back to Valkey); `4`
-/// is not claimed; the strip shows Adapt only while open; `R` reads
-/// again.
+/// Adapt is left by `Esc` / `[` from the sections (back to Valkey); it
+/// has no digit (`4` is the Vault view's, `5` is not claimed); the strip
+/// shows Adapt only while open; `R` reads again.
 #[test]
 fn adapt_is_left_by_esc_or_bracket() {
     let mocks = adapt_mocks(3, 0);
     let (mut t, _) = tab(&mocks, adapt_env("dev"));
     settle(&mut t);
-    assert!(!t.claims_digit_key('4'));
+    assert!(t.claims_digit_key('4') && !t.claims_digit_key('5'));
     let s = screen(&mut t);
     assert!(!s.lines().next().unwrap().contains("Adapt"), "{s}");
     open_provider(&mut t, 0);
-    assert!(!t.claims_digit_key('4'));
+    assert!(!t.claims_digit_key('5'));
     assert_eq!(t.focus(), Focus::Left);
     typ(&mut t, "/peo\n");
     press(&mut t, KeyCode::Esc);

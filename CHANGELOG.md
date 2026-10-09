@@ -6,6 +6,32 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Cloud: a Vault view (`4 Vault`).** HashiCorp Vault KV v2 secrets,
+  strictly read-only, logged into with the AWS credentials the tab
+  already resolves (static keys, the login command or Ping SSO) through
+  Vault's AWS IAM auth: kludge signs an STS `GetCallerIdentity` (SigV4,
+  the session token and an optional `X-Vault-AWS-IAM-Server-ID`
+  included) and posts it to `auth/<mount>/login`; Vault replays it. One
+  profile key, `VAULT_ADDRESS`; the role is `<account>_<role>` from
+  `CLOUD_ROLE` / `CLOUD_ACCOUNT` (`VAULT_ROLE`, `VAULT_MOUNT`,
+  `VAULT_KV_MOUNT`, `VAULT_IAM_SERVER_ID`, `VAULT_NAMESPACE`,
+  `VAULT_CACERT`, `AWS_STS_REGION` override for odd deployments). Left:
+  the applications you type (`a`, an ap number; `d` forgets one) and,
+  under `--- all ---`, the top level when the policy may list it (else
+  `(top-level list not permitted; type an ap number)`). Middle: the tree,
+  one `LIST` per opened folder. Right: the secret as a `key | value`
+  table, every value `********` until `v` (the row) or `V` (all) reveals
+  it - masked again once you leave the secret; `yy` copies the revealed
+  row's real value, `Y` is refused while anything is masked, `[` / `]`
+  step versions, `m` shows the metadata. No writes, no export. The token
+  is shared by every terminal on the server, held to a minute before its
+  lease ends, renewed or logged in again, and never written to disk;
+  errors are Vault's own `errors`, with the status, request and role.
+  `kludge cloud check` prints a `vault` line (the login and a top-level
+  `LIST`, never a secret read) when `VAULT_ADDRESS` is set.
+
 ## [3.30.0] — 2026-10-09
 
 ### Changed

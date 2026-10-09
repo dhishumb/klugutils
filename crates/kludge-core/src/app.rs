@@ -4462,7 +4462,7 @@ mod glyph_guard_tests {
                 "{bar}"
             );
             install(&mut app, CloudEnv::new("guard", vec![], vec![]), false);
-            for (d, name) in [('1', "valkey"), ('2', "s3"), ('3', "dynamo")] {
+            for (d, name) in [('1', "valkey"), ('2', "s3"), ('3', "dynamo"), ('4', "vault")] {
                 press(&mut app, KeyCode::Char(d), NONE);
                 assert_eq!(app.active, cloud, "{d} is a Cloud view, not a tab jump");
                 let buf = settle(&mut app, 2, |t| t.contains("not configured"));
@@ -5011,6 +5011,106 @@ mod glyph_guard_tests {
                     t.contains("- a:  3") && t.contains("b:  2")
                 }),
             ));
+            // Vault (`4`, over the fake Vault on loopback): the top level
+            // under the divider, the hint when it may not be listed, the
+            // `a` prompt, the lazy tree, a secret masked / one row
+            // revealed / all revealed, a deleted version, the metadata, a
+            // refused login. The value is on screen only where revealed.
+            {
+                use kludge_tab_cloud::mock::{VAULT_SECRET, VaultState, vault_env, vault_fake};
+                let vault_screens_from = out.len();
+                let f = vault_fake(VaultState::sample());
+                let mocks = kludge_tab_cloud::mock::Mocks::sample();
+                reinstall(&mut app, mocks.backends(), vault_env("vault", &f.address));
+                press(&mut app, KeyCode::Char('['), NONE);
+                press(&mut app, KeyCode::Char('['), NONE);
+                press(&mut app, KeyCode::Char('4'), NONE);
+                assert_eq!(app.active, cloud, "4 is the Vault view");
+                out.push((
+                    "cloud:vault-top-level".into(),
+                    settle(&mut app, 3, |t| t.contains("  ap000002/")),
+                ));
+                press(&mut app, KeyCode::Char('a'), NONE);
+                type_str(&mut app, "ap000001");
+                out.push(("cloud:vault-app-prompt".into(), snapshot(&mut app, W, H)));
+                type_str(&mut app, "\n");
+                let _ = settle(&mut app, 3, |t| t.contains("+ plat/"));
+                type_str(&mut app, "\n");
+                let _ = settle(&mut app, 3, |t| t.contains("+ tenant01/"));
+                type_str(&mut app, "j\n");
+                out.push((
+                    "cloud:vault-tree".into(),
+                    settle(&mut app, 3, |t| t.contains("userName")),
+                ));
+                type_str(&mut app, "jj\n");
+                let buf = settle(&mut app, 3, |t| t.contains("password | ********"));
+                let text = screen_text(&buf);
+                assert!(!text.contains(VAULT_SECRET), "masked:\n{text}");
+                out.push(("cloud:vault-secret-masked".into(), buf));
+                press(&mut app, KeyCode::Char('v'), NONE);
+                let buf = snapshot(&mut app, W, H);
+                let text = screen_text(&buf);
+                let rows: Vec<&str> = text.lines().filter(|l| l.contains(VAULT_SECRET)).collect();
+                assert!(
+                    rows.len() == 1 && rows[0].contains("password | "),
+                    "exactly the revealed row:\n{text}"
+                );
+                out.push(("cloud:vault-secret-row-revealed".into(), buf));
+                press(&mut app, KeyCode::Char('V'), NONE);
+                let buf = snapshot(&mut app, W, H);
+                assert!(screen_text(&buf).contains("svc-user"));
+                out.push(("cloud:vault-secret-revealed".into(), buf));
+                press(&mut app, KeyCode::Char('['), NONE);
+                out.push((
+                    "cloud:vault-secret-deleted-version".into(),
+                    settle(&mut app, 3, |t| t.contains("version 2 is deleted")),
+                ));
+                press(&mut app, KeyCode::Char(']'), NONE);
+                let _ = settle(&mut app, 3, |t| t.contains("version 3 of 3"));
+                press(&mut app, KeyCode::Char('m'), NONE);
+                out.push(("cloud:vault-metadata".into(), snapshot(&mut app, W, H)));
+                press(&mut app, KeyCode::Char('m'), NONE);
+                press(&mut app, KeyCode::Char('h'), NONE);
+                let buf = snapshot(&mut app, W, H);
+                assert!(
+                    !screen_text(&buf).contains(VAULT_SECRET),
+                    "masked again once left"
+                );
+                out.push(("cloud:vault-secret-left".into(), buf));
+                let mut st = VaultState::sample();
+                st.top_forbidden = true;
+                let f2 = vault_fake(st);
+                reinstall(
+                    &mut app,
+                    mocks.backends(),
+                    vault_env("vault-403", &f2.address),
+                );
+                out.push((
+                    "cloud:vault-top-forbidden".into(),
+                    settle(&mut app, 3, |t| {
+                        t.contains("(top-level list not permitted;")
+                    }),
+                ));
+                let mut st = VaultState::sample();
+                st.role = "someone-else".into();
+                let f3 = vault_fake(st);
+                reinstall(
+                    &mut app,
+                    mocks.backends(),
+                    vault_env("vault-bad", &f3.address),
+                );
+                out.push((
+                    "cloud:vault-login-failed".into(),
+                    settle(&mut app, 3, |t| t.contains("(the login failed: R retries)")),
+                ));
+                for (name, buf) in &out[vault_screens_from..] {
+                    let t = screen_text(buf);
+                    assert!(!t.contains("hvs."), "{name} shows a token");
+                    if !name.contains("revealed") {
+                        assert!(!t.contains(VAULT_SECRET), "{name} shows a value");
+                    }
+                }
+            }
             for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
                 assert!(
                     !screen_text(buf).contains("mock-secret-do-not-show"),

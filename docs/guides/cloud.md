@@ -1,14 +1,16 @@
 # Cloud tab
 
-Tab 4 browses **Valkey** (and Redis), **S3** and **DynamoDB** with the
-credentials of the profile active in this terminal, and joins one
+Tab 4 browses **Valkey** (and Redis), **S3**, **DynamoDB** and
+**HashiCorp Vault** KV v2 secrets (read-only, through Vault's AWS IAM
+auth) with the credentials of the profile active in this terminal, and
+joins one
 gateway provider - picked by its Valkey hash - across its stores in the
 **Adapt** view. It is an addon
 (`tab-cloud`, on by default; `cargo build --no-default-features` leaves
 it out).
 
 ```
- 1 Valkey   2 S3   3 DynamoDB                                  read-only
+ 1 Valkey   2 S3   3 DynamoDB   4 Vault                       read-only
 + buckets  2 ---+ s3://logs/2024/  3 ----+ s3://logs/config.json  L1/4 -+
 | assets        | 01/                    | 41 B  application/json  ...  |
 | logs          | 02/                    | {                            |
@@ -17,7 +19,8 @@ it out).
  profile:dev  region:us-east-1  creds:static  | last note or error
 ```
 
-- The **strip** at the top: the four views, and whether writes are on.
+- The **strip** at the top: the four views (Adapt joins it while it is
+  open), and whether writes are on.
 - Three **panes** per view. **Left**: the top-level list - the Valkey
   namespace tree (`adaptv2:` > `dev:` > ..., from the keys seen so far),
   S3 buckets,
@@ -291,6 +294,28 @@ connection; nothing else needs them.
 
 A view that can't run shows what to set instead of a list.
 
+### Vault
+
+| Key | |
+| --- | --- |
+| `VAULT_ADDRESS` | The one key: `https://vault.example:8200` (a trailing `/` or `/v1` is dropped) |
+
+Everything else is derived or typed in the view. The login uses the
+AWS credentials above (static keys, the login command or Ping SSO) and
+the **role** `<account>_<role name>` of the role ARN - `CLOUD_ROLE` when
+it is an ARN, else `arn:aws:iam::<CLOUD_ACCOUNT>:role/<CLOUD_ROLE>`.
+For odd deployments only, these override:
+
+| Key | Default |
+| --- | --- |
+| `VAULT_ROLE` | `<account>_<role name>` from `CLOUD_ROLE` / `CLOUD_ACCOUNT` |
+| `VAULT_MOUNT` | `aws` (the AWS auth method's mount) |
+| `VAULT_KV_MOUNT` | `kv2` |
+| `VAULT_IAM_SERVER_ID` | none; the value a mount's `iam_server_id_header_value` wants (sent, and signed, as `X-Vault-AWS-IAM-Server-ID`) |
+| `VAULT_NAMESPACE` | none (`X-Vault-Namespace`) |
+| `VAULT_CACERT` | none; a PEM file of the CA that signed Vault's certificate |
+| `AWS_STS_REGION` | `AWS_REGION`, else `us-east-1`; `global` signs for `sts.amazonaws.com` |
+
 ### Valkey connections
 
 Valkey connections live in the app, not in a profile: the
@@ -444,6 +469,14 @@ valkey       skip: not configured (no connection: n in the Cloud tab's Valkey vi
 result: ok
 ```
 
+With `VAULT_ADDRESS` set there is a `vault` line: the login and a
+`LIST` of the KV top level - never a secret read:
+
+```
+vault        ok    https://vault.example:8200 role 123456789012_reader lease 59m, top level: not permitted (type an ap number in the view)  (180 ms)
+vault        fail: vault login 400 (auth/aws, role 123456789012_reader): missing header "X-Vault-AWS-IAM-Server-ID"
+```
+
 Each line is `ok`, `fail: <error>` or `skip: <why>` (not configured in
 the profile), with its time. The credentials line names the source
 (`static`, `login command`, `ping (CLOUD_LOGIN_URL)`) and the expiry,
@@ -458,7 +491,7 @@ configured service fails, or when nothing is configured at all; else 0.
 
 | Key | |
 | --- | --- |
-| `1` / `2` / `3` | Valkey / S3 / DynamoDB, from the lists. The tab keeps plain `1`..`3`; `<leader> N` still jumps tabs, other digits (`4` too) jump as usual. In the detail every digit is a count (leave it with `[` first). Each view keeps its panes, cursors and detail |
+| `1` / `2` / `3` / `4` | Valkey / S3 / DynamoDB / Vault, from the lists. The tab keeps plain `1`..`4`; `<leader> N` still jumps tabs, other digits (`5` too) jump as usual. In the detail every digit is a count (leave it with `[` first; in Vault's secret `h` / `Esc`, since `[` / `]` step versions there). Each view keeps its panes, cursors and detail |
 | `A` | In the Valkey keys: the [Adapt](#adapt) view on the provider whose hash is under the cursor - its only way in. A key whose hash has no `metadata.provider_id` says `A: not an Adapt provider hash (no metadata.provider_id)` and stays. `Esc` on the sections (nothing to close) or `[` from them goes back to Valkey |
 | `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
 | `s` | Export what the focused pane shows (see [Export](#export)) |
@@ -688,6 +721,76 @@ overwrites, anything else leaves it). A CSV of a whole table keeps the
 items in memory until the end (its columns need every item); JSON
 lines streams.
 
+## Vault
+
+HashiCorp Vault KV v2, **strictly read-only**: the view is a window
+onto a secret you would otherwise read through a debugger - no writes,
+no export, no copy into a profile. Press **`4`**.
+
+```
+ 1 Valkey   2 S3   3 DynamoDB   4 Vault                       read-only
+ Vault: https://vault.example:8200  role 123456789012_reader  lease 59m
++ applications 1 --------+ ap000001  5 ----------+ (masked) ap000001/plat/te...  L3/5 +
+| * ap000001             | - plat/               | version 3 of 3  created 2026-01-03  |
+| --- all ---            |   - tenant01/         | key      | value                    |
+| (top-level list not    |       db              | ---------+---------               |
+|  permitted; type an ap |       userName        | password | ********                 |
+|  number)               |   + tenant02/         | userName | ********                 |
+```
+
+**The login** (Vault's `aws` auth method, `iam` type): kludge signs an
+STS `GetCallerIdentity` request with the profile's AWS credentials
+(SigV4, the session token included; with `VAULT_IAM_SERVER_ID` that
+header is signed too) and posts it to `<VAULT_ADDRESS>/v1/auth/<mount>/login`
+as `{role, iam_http_request_method, iam_request_url, iam_request_body,
+iam_request_headers}`; Vault replays it to STS. The request never goes
+to AWS from kludge. The token is kept **in memory only**, shared by
+every terminal on the server for the same profile, address and role,
+until a minute before its lease ends; then it is renewed
+(`renew-self`) when renewable, else a new login runs. Entering the view
+costs two requests: the login and a `LIST` of the top level.
+
+**Left: applications.** `a` asks for an application (an ap number,
+`ap000001`); `Enter` lists `<kv>/metadata/<ap>/` and keeps it in the
+list for this terminal's session (`d` forgets it). When the policy may
+list the top level, its entries follow under `--- all ---`; when it
+may not, that line says `(top-level list not permitted; type an ap
+number)`. `R` here logs in again and re-lists.
+
+**Middle: the tree** under the application. The platform folder is just
+its first level. Folders are listed lazily, one `LIST` each when opened:
+`Enter` / `l` expands a folder or opens a secret, `h` collapses (the
+folder, or its parent), `/` filters what is loaded, `R` re-lists the
+application and every opened folder, `y` copies a path.
+
+**Right: the secret** as a `key | value` table in the read-only viewer,
+every value `********`:
+
+| Key | |
+| --- | --- |
+| `v` | Reveal / mask the value under the cursor |
+| `V` | Reveal / mask every value of this secret |
+| `yy` | Copy the **real** value of the revealed row under the cursor (the status line says so); a masked row's is refused |
+| `Y` | Copy every key and value as JSON - refused while anything is masked |
+| `[` / `]` | The previous / next version (`version N of M` above the table; a deleted one says so) |
+| `m` | The metadata JSON (versions, custom metadata - no values); `m` again: the values, masked |
+| `R` | Read the secret again |
+| `h` at column 0 / `Esc` | Back to the tree |
+
+A reveal never outlives the secret: another secret, a version step, the
+focus leaving the detail or another view masks every value again, and
+nothing revealed is kept anywhere. Motions and `/` search work over what
+is shown, so a masked value can't be found by searching.
+
+**Errors** are one line: Vault's `errors` (Vault never echoes
+credentials there), the status, the request and the role -
+`vault 403 LIST kv2/metadata/: permission denied (role
+123456789012_reader)`, `vault login 400 (auth/aws, role ...): missing
+header "X-Vault-AWS-IAM-Server-ID"` - so a wrong mount, role or
+server-id header is one message away from fixed. No token, no value
+is ever in a message, the chat context (paths and key counts only) or
+a log.
+
 ## Adapt
 
 One gateway provider, joined across its stores, **read-only**. The
@@ -836,7 +939,9 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
   ones are stored until they expire (above), static ones stay in the
   profile. Nothing else from the cloud is cached to disk.
 - Secrets never reach the screen: the status row names the kind and the
-  time left, the chat context names views and counts.
+  time left, the chat context names views and counts. A Vault value is
+  masked until you reveal its row, and masked again when you leave the
+  secret; the Vault token and values are never written to disk.
 - No AWS SDK: requests are signed with SigV4 in kludge itself (checked
   against the AWS test-suite vectors), Valkey speaks RESP directly.
 
@@ -846,6 +951,8 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
   `TokenExchange` trait is there for it.
 - Valkey writes, S3 multipart uploads, hash paging (`HSCAN`: a hash is
   read whole).
+- Vault: other secret engines than KV v2, other auth methods than AWS
+  IAM, a token cached across server restarts (by design: memory only).
 - Adapt writes (edits, installs, rollbacks): the gateway's service
   orchestrates them; the view only reads. Artifactory itself (the view
   shows the ZIP path).
@@ -864,4 +971,5 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
 | `G` | stops at 100,000 rows (`G` again goes on) |
 | An S3 object in the detail | 1 MB at a time, 16 MB in all (`s` exports the whole) |
 | An S3 put | 5 MB, one request |
+| A Vault answer | 16 MB; a value on a table row: 80 characters (`yy` copies it whole) |
 | Search hits in the detail | 10,000 (the count says `10000+`) |

@@ -38,6 +38,8 @@ pub enum Prompt {
     Filter,
     /// `?`: a Valkey value search (runs on `Enter`).
     Values,
+    /// `a` in the Vault view: an application (ap number) to list.
+    App,
 }
 
 /// A filterable, windowed list: `rows` are the display labels, `hay` the
@@ -260,6 +262,7 @@ impl Pane {
             let (lead, hint) = match kind {
                 Prompt::Filter => ("/", "  Enter keep  Esc clear"),
                 Prompt::Values => ("?", "  Enter search values  Esc cancel"),
+                Prompt::App => ("ap ", "  Enter lists it  Esc cancel"),
             };
             let q = sanitize(q, q.chars().count().saturating_sub(w.saturating_sub(3)), w);
             lines.push(Line::from(vec![

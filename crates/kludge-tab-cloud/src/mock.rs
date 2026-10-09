@@ -15,6 +15,14 @@ use crate::dynamo::{self, ItemsPage, QuerySpec, TableDesc, TableStore, TablesPag
 use crate::filter_expr::{self, Compiled};
 use crate::s3::{Bucket, ListPage, ObjectMeta, ObjectStore, S3Object};
 use crate::valkey::{KvBrowser, Pairs, ScanPage, Scored, StreamEntry, glob};
+use crate::vault::VaultHub;
+
+/// The fake Vault on loopback (the Vault view's tests, the glyph guard).
+pub mod vault;
+pub use vault::{
+    FakeVault, VAULT_ROLE, VAULT_ROLE_ARN, VAULT_SECRET, VaultReq, VaultState, vault_env,
+    vault_fake,
+};
 
 fn log<T>(calls: &Mutex<Vec<T>>, s: T) {
     calls.lock().unwrap_or_else(|e| e.into_inner()).push(s);
@@ -993,6 +1001,9 @@ pub struct Mocks {
     pub kv: Arc<MockKv>,
     pub s3: Arc<MockS3>,
     pub ddb: Arc<MockDynamo>,
+    /// The Vault token cache every `backends()` shares (the fake Vault
+    /// is real HTTP on loopback: [`vault_fake`]).
+    pub vault: Arc<VaultHub>,
 }
 
 impl Mocks {
@@ -1002,6 +1013,7 @@ impl Mocks {
             kv: Arc::new(MockKv::sample()),
             s3: Arc::new(MockS3::sample()),
             ddb: Arc::new(MockDynamo::sample()),
+            vault: Arc::default(),
         }
     }
 
@@ -1015,6 +1027,7 @@ impl Mocks {
             kv: Arc::new(MockKv::typed()),
             s3: Arc::new(MockS3::sample()),
             ddb: Arc::new(ddb),
+            vault: Arc::default(),
         }
     }
 
@@ -1025,6 +1038,7 @@ impl Mocks {
             s3: self.s3.clone(),
             ddb: self.ddb.clone(),
             lists: Arc::default(),
+            vault: self.vault.clone(),
         }
     }
 }
@@ -1418,6 +1432,7 @@ pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
         }),
         s3: Arc::new(MockS3::sample()),
         ddb: Arc::new(ddb),
+        vault: Arc::default(),
     }
 }
 

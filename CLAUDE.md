@@ -33,11 +33,16 @@ one consistent interface:
   request params/headers/body/auth, and a response pane underneath showing
   status/headers/body. Collections, history, and environments persisted in
   the embedded [LanceDB].
-- **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB browser over the
+- **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB / Vault browser
+  (`1 Valkey  2 S3  3 DynamoDB  4 Vault`; Adapt opens with `A` in
+  Valkey) over the
   active profile's credentials (static keys, or an account login -
   stubbed until specified), cached in memory per session. Valkey
   connections are managed in the app (`cloud/valkey`: `n` / `e` / `d`,
-  `Enter` connects; `kludge cloud valkey`). No AWS SDK:
+  `Enter` connects; `kludge cloud valkey`). The Vault view reads
+  HashiCorp Vault KV v2 through Vault's AWS IAM auth (`VAULT_ADDRESS`;
+  values masked until revealed; strictly read-only, no export; the
+  token in memory only). No AWS SDK:
   SigV4 and RESP in-crate; clients behind traits with mocks. Read-only
   unless `[cloud] allow_writes`; writes confirm.
 - **Tab 5 — Notes (addon).** Markdown notes persisted as rows in the
@@ -129,7 +134,7 @@ kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on; implies `tab-notes`) — the Notes tab's DB view
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
 kludge-tab-settings/     # addon, feature `tab-settings` (default-on)
-kludge-tab-cloud/        # addon, feature `tab-cloud` (default-on) — Valkey / S3 / DynamoDB
+kludge-tab-cloud/        # addon, feature `tab-cloud` (default-on) — Valkey / S3 / DynamoDB / Vault
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 vendor/edtui/            # edtui 0.11.3 (MIT) with KLUDGE-PATCH hunks — a workspace member, so its tests run too
 ```
@@ -392,7 +397,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused) - asks first over the tab's bottom row: `y` / `q` ends this session (quits with `--standalone`), `Esc` or any other key stays and is dropped; `[ui] confirm_quit = false` quits at once. `Q` stays the tab's |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
-| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`3` (its Adapt view opens with `A` in Valkey) and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
+| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`4` (its Adapt view opens with `A` in Valkey) and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |

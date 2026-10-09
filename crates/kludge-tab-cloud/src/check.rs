@@ -8,8 +8,11 @@
 //! probed on its first configured bucket (`ListObjectsV2`, one key) /
 //! table (`DescribeTable`) instead of the account-wide listing, and the
 //! line says so.
+//! With `VAULT_ADDRESS` set, a `vault` line: the AWS IAM login and a
+//! `LIST` of the KV top level (never a secret read) - the address, the
+//! role, the lease, or Vault's error.
 //! Nothing secret is printed: the credentials line names the source
-//! kind and the expiry, never a value.
+//! kind and the expiry, never a value; the vault line never the token.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,6 +25,7 @@ use crate::aws::Access;
 use crate::connections::{self, PROFILE_CONN, ValkeyConn};
 use crate::scoped;
 use crate::valkey;
+use crate::vault::{self, VaultConfig};
 use crate::window::sanitize;
 
 /// `ListTables` pages one check reads at most (100 names a page).
@@ -412,9 +416,69 @@ pub async fn run_with(
         lines.push(line);
     }
 
+    // Vault: the login and the top level, when the profile names one.
+    if let Some(cfg) = VaultConfig::from_env(env) {
+        lines.push(probe_vault(cfg, b, &access, no_creds()).await);
+    }
+
     Report {
         profile: env.profile.clone(),
         lines,
+    }
+}
+
+/// The Vault login (`auth/<mount>/login`) and `LIST <kv>/metadata/`:
+/// `<address> role <role> lease 59m, top level: N entries` (or `not
+/// permitted`), else Vault's error. Never a secret read.
+async fn probe_vault(
+    cfg: Result<VaultConfig, String>,
+    b: &Backends,
+    access: &Access,
+    no_creds: Status,
+) -> Line {
+    let what = "vault".to_string();
+    let cfg = match cfg {
+        Ok(c) => c,
+        Err(e) => {
+            return Line {
+                what,
+                status: Status::Fail(e),
+                took: None,
+            };
+        }
+    };
+    if access.creds.is_none() {
+        return Line {
+            what,
+            status: match no_creds {
+                Status::Skip(_) => Status::Fail(
+                    "Vault's AWS IAM auth needs AWS credentials, and the profile has none".into(),
+                ),
+                s => s,
+            },
+            took: None,
+        };
+    }
+    let t = Instant::now();
+    let status = match b.vault.token(&cfg, access, false).await {
+        Err(e) => Status::Fail(e.text),
+        Ok(tok) => {
+            let lease = vault::lease_text(tok.left(b.vault.now()));
+            let head = format!("{} role {} lease {lease}", cfg.address, cfg.role_label());
+            match b.vault.list(&cfg, access, "").await {
+                Ok(k) if k.len() == 1 => Status::Ok(format!("{head}, top level: 1 entry")),
+                Ok(k) => Status::Ok(format!("{head}, top level: {} entries", k.len())),
+                Err(e) if e.forbidden() => Status::Ok(format!(
+                    "{head}, top level: not permitted (type an ap number in the view)"
+                )),
+                Err(e) => Status::Fail(format!("{head}, but {}", e.text)),
+            }
+        }
+    };
+    Line {
+        what,
+        status,
+        took: Some(t.elapsed()),
     }
 }
 
@@ -440,6 +504,77 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Plan test 4: the vault line - the login and the top level, never
+    /// a secret read, never the token or a value; a refusal said.
+    #[test]
+    fn the_vault_line_logs_in_and_lists_the_top_level() {
+        use crate::mock::{VAULT_SECRET, VaultState, vault_env, vault_fake};
+        let f = vault_fake(VaultState::sample());
+        let m = Mocks::sample();
+        let env = vault_env("dev", &f.address);
+        let r = rt().block_on(run(
+            &env,
+            &m.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        let text = untimed(&r.render());
+        assert!(
+            text.contains(&format!(
+                "vault        ok    {} role 111111111111_reader lease 59m, top level: 2 entries\n",
+                f.address
+            )),
+            "{text}"
+        );
+        assert_eq!(r.exit_code(), 0, "{text}");
+        assert_eq!(
+            f.lines(),
+            vec!["POST /v1/auth/aws/login", "GET /v1/kv2/metadata/?list=true"],
+            "no secret is read"
+        );
+        for bad in [VAULT_SECRET, "hvs.", "mock-secret-do-not-show"] {
+            assert!(!text.contains(bad), "{bad}: {text}");
+        }
+        // The top level refused: still ok, and said.
+        let mut st = VaultState::sample();
+        st.top_forbidden = true;
+        let f = vault_fake(st);
+        let r = rt().block_on(run(
+            &vault_env("dev", &f.address),
+            &m.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        let text = untimed(&r.render());
+        assert!(text.contains("top level: not permitted"), "{text}");
+        // A login the mount refuses: Vault's error, and the check fails.
+        let mut st = VaultState::sample();
+        st.server_id = Some("vault.example".into());
+        let f = vault_fake(st);
+        let r = rt().block_on(run(
+            &vault_env("dev", &f.address),
+            &m.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        let text = untimed(&r.render());
+        assert!(
+            text.contains(
+                "vault        fail: vault login 400 (auth/aws, role 111111111111_reader): missing header \"X-Vault-AWS-IAM-Server-ID\""
+            ),
+            "{text}"
+        );
+        assert_eq!(r.exit_code(), 1);
+        // No VAULT_ADDRESS: no vault line at all.
+        let r = rt().block_on(run(
+            &configured_env("dev"),
+            &m.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        assert!(!r.render().contains("vault "), "{}", r.render());
     }
 
     #[test]
@@ -786,6 +921,7 @@ mod tests {
             s3: down.clone(),
             ddb: down.clone(),
             lists: Default::default(),
+            vault: Default::default(),
         };
         let r = rt().block_on(run(&env, &b, &CredCache::new(), SystemTime::now()));
         let t = untimed(&r.render());
