@@ -580,6 +580,9 @@ them, generalised. Check these before claiming daemon code works.
   Drain in `Tab::poll` (runs every loop, returns whether to redraw);
   keep `render` pure. This is the same tick-vs-render split chat already
   has.
+  And every source of change must feed `last_change`: pty output did
+  not (`pump` only reported the exit), so a running `uv sync` froze on
+  screen 1.5 s after Enter while the process finished behind it (v3.28.1).
 - **Test multi-client behaviour with two live clients.** Every finding
   above is invisible from one terminal. Drive a second `kludge` under
   `script(1)` against an *isolated* daemon (`XDG_RUNTIME_DIR=/tmp/x

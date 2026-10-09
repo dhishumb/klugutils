@@ -1071,11 +1071,18 @@ impl App {
         let mut last_change = std::time::Instant::now();
         while !self.quit && !fe.finished() {
             self.tick_attach(fe.attached(), Instant::now());
-            if let Some(term) = self.terminal.as_mut()
-                && term.pump()
-            {
-                self.terminal = None;
-                self.term_focused = false;
+            if let Some(term) = self.terminal.as_mut() {
+                let (output, exited) = term.pump();
+                if output {
+                    // Output is a change: a long-running command keeps
+                    // painting past the settle window of the keystroke
+                    // that started it.
+                    last_change = std::time::Instant::now();
+                }
+                if exited {
+                    self.terminal = None;
+                    self.term_focused = false;
+                }
             }
             if self.poll_async() {
                 last_change = std::time::Instant::now();

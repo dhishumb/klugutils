@@ -97,11 +97,19 @@ impl TerminalPane {
     }
 
     /// Drain any pending output from the pty into the screen parser.
-    /// Returns true if the child has exited and the pane should close.
-    pub fn pump(&mut self) -> bool {
+    /// Returns `(output, exited)`: whether any bytes arrived - the loop
+    /// counts that as a change, or a running `uv sync` froze on screen
+    /// once the settle window after the keystroke closed, while the
+    /// process itself finished - and whether the child has exited so
+    /// the pane should close.
+    pub fn pump(&mut self) -> (bool, bool) {
+        let mut output = false;
         loop {
             match self.rx.try_recv() {
-                Ok(bytes) => self.parser.process(&bytes),
+                Ok(bytes) => {
+                    self.parser.process(&bytes);
+                    output = true;
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.dead = true;
@@ -114,7 +122,7 @@ impl TerminalPane {
                 self.dead = true;
             }
         }
-        self.dead
+        (output, self.dead)
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
@@ -292,6 +300,45 @@ mod tests {
     }
 
     use super::*;
+
+    /// `pump` reports output as it arrives and the exit when the shell
+    /// ends - the loop paints on the first and closes the pane on the
+    /// second. (A `uv sync` used to freeze on screen: output never
+    /// counted as a change once the keystroke's settle window closed.)
+    #[test]
+    fn pump_reports_output_then_exit() {
+        use crossterm::event::KeyEvent;
+        let ctx = SessionCtx::new(std::env::temp_dir(), "sh".into());
+        let mut t = TerminalPane::spawn(10, 40, &ctx).expect("pty");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait = |t: &mut TerminalPane, want_exit: bool| -> bool {
+            while std::time::Instant::now() < deadline {
+                let (output, exited) = t.pump();
+                if (want_exit && exited) || (!want_exit && output) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        };
+        for c in "echo marker-42\n".chars() {
+            let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+            t.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        assert!(wait(&mut t, false), "output after the command");
+        let mut seen = false;
+        while std::time::Instant::now() < deadline && !seen {
+            t.pump();
+            seen = t.parser.screen().contents().contains("marker-42");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(seen, "the echo reached the screen");
+        for c in "exit\n".chars() {
+            let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+            t.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        assert!(wait(&mut t, true), "exit reported");
+    }
 
     /// The pty's shell gets the session's child env: a value is set, an
     /// empty value unsets, and `TERM` stays ours.

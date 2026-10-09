@@ -6,6 +6,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Inline terminal froze during long-running commands.** Output from
+  the pty did not count as a change, so the pane stopped repainting
+  1.5 s after the keystroke that started a command (`uv sync` looked
+  hung while it had finished). Output now keeps the pane painting.
+
 ## [3.28.0] — 2026-10-07
 
 ### Changed
