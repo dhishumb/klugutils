@@ -6,6 +6,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.31.0] — 2026-10-09
+
+### Upgrading
+
+`git pull && git checkout v3.31.0 && ./scripts/install.sh --upgrade`. Set
+`VAULT_ADDRESS` in the profile to use `4 Vault`; nothing else.
+
 ### Added
 
 - **Cloud: a Vault view (`4 Vault`).** HashiCorp Vault KV v2 secrets,
