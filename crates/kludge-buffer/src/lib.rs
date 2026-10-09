@@ -14,6 +14,7 @@ pub mod jumps;
 pub mod json;
 pub mod json_view;
 pub mod macros;
+pub mod markdown;
 pub mod marks;
 pub mod pairs;
 pub mod registers;

@@ -72,6 +72,7 @@ Each opens a footer prompt — `Esc` cancels, `Enter` submits.
 | `l` / `→` / `⏎` | Open text files in kludge's internal modal editor       |
 | `e`   | Open the cursor file in `$EDITOR` (kludge suspends to it)       |
 | `o`   | Open in OS default app — macOS `open`, Linux `xdg-open`         |
+| `O`   | A markdown file: open it in `[ui] markdown_viewer` (e.g. `mdx`); unset, the OS opener. The status line says what was launched, or that the viewer is not on `PATH` |
 | `Y`   | Copy the cursor entry's full path to the system clipboard       |
 
 `o` is what you use for PDFs, MS docs, images you want a real viewer for,
@@ -130,11 +131,17 @@ editor still works as a plain modal editor.
 | Type                           | What you see                                |
 | ------------------------------ | ------------------------------------------- |
 | Text                           | Syntect-highlighted contents (truncated)    |
+| Markdown (`.md`, `.markdown`, `README`) | Rendered: headings, wrapped paragraphs, lists and `[x]` boxes, quotes, highlighted code blocks, tables, links as `text (url)`; `r` in the focused preview shows the raw text |
 | Directory                      | Listing of the directory                    |
 | Image (`png/jpg/jpeg/gif/webp/bmp`) | Inline render via `ratatui-image`           |
 | SVG                            | Rasterised via `resvg` then rendered inline |
 | PDF / MS Office / OpenDocument / iWork / RTF | `[<kind>]` placeholder · press `o` to open |
 | Binary                         | `[binary · N bytes]` placeholder            |
+
+The text preview is a read-only vim viewer: `]` focuses it (motions,
+`v` / `V` + `y`, `/` `?`), `[` / `Esc` goes back. A markdown file's
+preview is the rendered text, re-wrapped to the pane - `V j y` copies
+rendered rows; `r` flips to the raw markdown and back.
 
 Inline images need a terminal that speaks an inline-graphics protocol
 (Kitty, Ghostty, WezTerm, iTerm2). zellij and tmux often block these

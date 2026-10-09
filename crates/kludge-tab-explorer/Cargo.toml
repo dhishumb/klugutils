@@ -9,6 +9,8 @@ license = "MIT"
 kludge-buffer  = { path = "../kludge-buffer" }
 kludge-lsp     = { path = "../kludge-lsp" }
 kludge-tab-api = { path = "../kludge-tab-api" }
+# `Tab::config_changed`'s argument (`[ui] markdown_viewer`); in-repo.
+kludge-config  = { path = "../kludge-config" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"

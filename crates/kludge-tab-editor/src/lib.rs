@@ -39,8 +39,11 @@ use kludge_buffer::{
 
 mod daily;
 mod lsp_ui;
+mod preview;
 use daily::{EDITOR_BLOCK_HERE, EDITOR_LSP_PICKER_HERE, EDITOR_RENAME_HERE, prep, same_line};
+use kludge_buffer::json_view::PaneKey;
 use lsp_ui::{PickItem, PickOutcome, Picker};
+use preview::{EDITOR_PREVIEW_HERE, MdPreview};
 
 /// A cross-file location: path, 0-based row and char column.
 type JumpLoc = (PathBuf, usize, usize);
@@ -266,6 +269,17 @@ pub struct EditorTab {
     rename_prompt: Option<String>,
     /// Two-stage chord state: true after `<leader> r` (LSP).
     leader_r_pending: bool,
+    /// Two-stage chord state: true after `<leader> m` (markdown).
+    leader_m_pending: bool,
+    /// `:preview`: a buffer's rendered markdown, a vertical split at the
+    /// right of the panes (`preview.rs`).
+    md_preview: Option<MdPreview>,
+    /// The preview has the keys.
+    preview_focused: bool,
+    /// `[ui] markdown_viewer`, for `:preview!`.
+    markdown_viewer: String,
+    /// A `:preview!` launch in flight; its report lands in `poll`.
+    md_launch: Option<kludge_buffer::markdown::Launch>,
 }
 
 /// What one `:set` argument did to the decoration options.
@@ -635,6 +649,11 @@ impl EditorTab {
             picker: None,
             rename_prompt: None,
             leader_r_pending: false,
+            leader_m_pending: false,
+            md_preview: None,
+            preview_focused: false,
+            markdown_viewer: config.ui.markdown_viewer.clone(),
+            md_launch: None,
         };
         tab.refresh_breakpoint_markers();
         tab
@@ -1175,6 +1194,24 @@ impl EditorTab {
     fn handle_command(&mut self, raw: &str) {
         let cmd = raw.trim();
         if cmd.is_empty() {
+            return;
+        }
+        // `:q` typed in the markdown preview closes the preview.
+        if self.preview_focused
+            && matches!(
+                cmd,
+                ":q" | ":q!" | ":quit" | ":close" | ":close!" | ":wq" | ":x"
+            )
+        {
+            self.close_preview();
+            return;
+        }
+        if cmd == ":preview" || cmd == ":pre" {
+            self.open_preview();
+            return;
+        }
+        if cmd == ":preview!" || cmd == ":pre!" {
+            self.launch_preview_external();
             return;
         }
         // :enew — empty unnamed scratch buffer.
@@ -1923,12 +1960,14 @@ impl Tab for EditorTab {
         if std::mem::take(&mut self.workspace_dirty) {
             self.flush_auto_workspace();
         }
+        // The markdown preview follows its buffer (text + cursor).
+        let preview = self.sync_preview();
         // Redraw if a jump or a cross-session edit landed, or while
         // async work is live: a running debug session streams events
         // that need repainting, so keep drawing while it's active. An
         // idle editor (static file, no debugger) returns false → the
         // shell skips its render, which is the whole point.
-        jumped || lsp || synced || folds || self.dap_session.is_some()
+        jumped || lsp || synced || folds || preview || self.dap_session.is_some()
     }
 
     /// Detached long enough: every buffer drops its render caches
@@ -1950,6 +1989,7 @@ impl Tab for EditorTab {
         self.auto_indent = config.editor.auto_indent;
         self.auto_pairs = config.editor.auto_pairs;
         self.format_on_save = config.editor.format_on_save.clone();
+        self.markdown_viewer = config.ui.markdown_viewer.clone();
         for b in self.buffers.iter_mut() {
             prep(b, &self.registers, self.auto_indent, self.auto_pairs, &self.format_on_save);
         }
@@ -2036,7 +2076,15 @@ impl Tab for EditorTab {
             self.render_buffer_bar(frame, right_of_explorer(v[idx]));
             idx += 1;
             let middle_top = v[idx];
-            self.render_layout(frame, right_of_explorer(v[idx]));
+            let panes = right_of_explorer(v[idx]);
+            if self.md_preview.is_some() && panes.width >= 20 {
+                let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)])
+                    .split(panes);
+                self.render_layout(frame, cols[0]);
+                self.render_preview_pane(frame, cols[1]);
+            } else {
+                self.render_layout(frame, panes);
+            }
             idx += 1;
             let mut middle_bottom = middle_top;
             if show_dap_panel {
@@ -2130,6 +2178,12 @@ impl Tab for EditorTab {
         if self.leader_r_pending {
             self.leader_r_pending = false;
             self.handle_leader_r_key(key.code);
+            return;
+        }
+        // Two-stage markdown chord — `<leader> m` set this.
+        if self.leader_m_pending {
+            self.leader_m_pending = false;
+            self.handle_leader_m_key(key.code);
             return;
         }
 
@@ -2341,6 +2395,13 @@ impl Tab for EditorTab {
             self.handle_explorer_key(key);
             return;
         }
+
+        // The markdown preview has the keys: a read-only viewer.
+        if self.preview_focused && self.md_preview.is_some() {
+            self.preview_key(key);
+            return;
+        }
+        self.preview_focused = false;
 
         // Leader handling first — only meaningful while an active buffer
         // is in NORMAL mode and the leader pending flag is set or about to
@@ -2654,6 +2715,25 @@ impl Tab for EditorTab {
                     ("Shift + Left/Right/Up/Down", "Resize nearest ancestor divider 5%"),
                     ("<leader> z", "Toggle maximize active pane"),
                     ("<leader> n / N", "Next / previous pane (also <leader> Tab / S-Tab)"),
+                ],
+            },
+            HelpSection {
+                title: "Editor - markdown preview",
+                bindings: vec![
+                    (
+                        ":preview / <leader> m p",
+                        "Rendered markdown of the buffer in a split at the right; it follows edits and the cursor's heading",
+                    ),
+                    (
+                        "<leader> l / <leader> m p",
+                        "Give the preview the keys (a read-only vim viewer: motions, v / V, y, / ?)",
+                    ),
+                    (":q (in the preview)", "Close the preview"),
+                    ("Esc / h at col 0 / <leader> h", "Back to the buffer"),
+                    (
+                        ":preview! / <leader> m o",
+                        "Open the file in [ui] markdown_viewer (e.g. mdx; empty: the OS opener)",
+                    ),
                 ],
             },
             HelpSection {
@@ -2980,6 +3060,9 @@ impl Tab for EditorTab {
         if self.leader_r_pending {
             return Some(leader_sheet(self.leader_char, false, &["r"]));
         }
+        if self.leader_m_pending {
+            return Some(leader_sheet(self.leader_char, false, &["m"]));
+        }
         let path = leader_level(
             self.leader_pending,
             self.leader_w_pending,
@@ -3000,6 +3083,7 @@ impl Tab for EditorTab {
             self.leader_d_pending = false;
             self.leader_t_pending = false;
             self.leader_r_pending = false;
+            self.leader_m_pending = false;
             return owned;
         }
         let buf = self.active_buf_idx().and_then(|i| self.buffers.get(i));
@@ -3059,6 +3143,9 @@ impl EditorTab {
         if self.explorer_focused {
             return ("Here: explorer sidebar", EDITOR_EXPLORER_HERE);
         }
+        if self.preview_focused && self.md_preview.is_some() && self.command.is_none() {
+            return ("Here: markdown preview", EDITOR_PREVIEW_HERE);
+        }
         if self.command.is_some() {
             return ("Here: command line", EDITOR_COMMAND_HERE);
         }
@@ -3099,6 +3186,11 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete / yank the line, put after the cursor (the system clipboard)",
     ),
     ("za zM zR", "fold", "Toggle the fold / close all / open all"),
+    (
+        ":preview / <leader> m p",
+        "md preview",
+        "Rendered markdown in a split that follows the buffer (:preview! / <leader> m o: the external viewer)",
+    ),
     (
         "gcc / gc{motion}",
         "comment",
@@ -3349,6 +3441,8 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("v", "visual block"),
     ("[", "jump back"),
     ("]", "jump forward"),
+    ("m p", "markdown preview"),
+    ("m o", "open in md viewer"),
 ];
 
 
@@ -3375,6 +3469,7 @@ const LEADER_GROUPS: &[(&str, &str)] = &[
     ("D", "debug"),
     ("t", "test"),
     ("r", "lsp"),
+    ("m", "markdown"),
 ];
 
 impl EditorTab {
@@ -3451,11 +3546,25 @@ impl EditorTab {
                 true
             }
             KeyCode::Char('l') => {
+                let before = self.active_leaf;
                 self.move_focus(GeomDir::Right, area);
+                // Nothing to the right: the markdown preview, when open.
+                if self.active_leaf == before && self.md_preview.is_some() {
+                    self.preview_focused = true;
+                }
                 true
             }
             KeyCode::Char('z') => {
                 self.maximized = !self.maximized;
+                true
+            }
+            // `<leader> m ...` — markdown: `p` preview, `o` external viewer.
+            KeyCode::Char('m') => {
+                self.leader_m_pending = true;
+                self.set_status(
+                    "markdown: p preview | o open in viewer | Esc".into(),
+                    StatusKind::Info,
+                );
                 true
             }
             KeyCode::Char('e') => {
@@ -3729,7 +3838,8 @@ impl EditorTab {
             };
             let line_mode = self.line_numbers;
             let opts = self.render_opts.clone();
-            self.render_leaf(frame, area, leaf.buf, true, line_mode, &opts);
+            let focused = !self.preview_focused;
+            self.render_leaf(frame, area, leaf.buf, focused, line_mode, &opts);
             return;
         }
 
@@ -3741,7 +3851,8 @@ impl EditorTab {
         let opts = self.render_opts.clone();
         for (id, buf) in leaves {
             if let Some(r) = rects.get(&id).copied() {
-                self.render_leaf(frame, r, buf, id == active, line_mode, &opts);
+                let focused = id == active && !self.preview_focused;
+                self.render_leaf(frame, r, buf, focused, line_mode, &opts);
             }
         }
     }

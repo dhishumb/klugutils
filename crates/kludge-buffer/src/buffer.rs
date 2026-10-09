@@ -387,6 +387,12 @@ impl Buffer {
         b
     }
 
+    /// Bumped on every real text change (a host's cache key: the
+    /// Editor's markdown preview re-lays out only when it moves).
+    pub fn text_rev(&self) -> u64 {
+        self.text_rev
+    }
+
     /// Extract the current text. Cheap (clones the rope-style Lines
     /// and serialises). Used by host-persisted buffers to read the
     /// buffer's content out of band of the save flow.

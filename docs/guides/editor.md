@@ -78,6 +78,22 @@ panel and focus chat).
 A server that doesn't offer a request says so on the status line
 (`LSP: this server has no rename`).
 
+## Markdown preview
+
+`:preview` (or `<leader> m p`) on a markdown buffer opens its rendered
+form in a split at the right of the panes: headings, wrapped
+paragraphs, lists, quotes, highlighted code blocks, tables. It follows
+the buffer - every edit re-renders it, and it scrolls to the heading
+above your cursor - while the keys stay in the buffer. `<leader> l`
+from the rightmost pane (or `<leader> m p` again) gives the preview the
+keys: it is a read-only vim viewer (motions, `v` / `V` + `y`, `/` `?`),
+`:q` closes it, `Esc` / `h` at column 0 / `<leader> h` go back to the
+buffer. Closing the buffer closes the preview.
+
+`:preview!` (`<leader> m o`) opens the file in `[ui] markdown_viewer`
+(`mdx`, `glow -p`, ...; unset: the OS opener) instead. It shows the
+file on disk, so save first.
+
 ## Project replace
 
 In the search modal's Text mode (`<leader> /`), `F2` opens a replace

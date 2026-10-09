@@ -631,6 +631,56 @@ the Git tab's `DiffView` and `ReviewUi` implement it.
   `Buffer`, PgDn / PgUp / `zz`, `Esc`, the edit keys inert in normal
   and visual mode, `read-only` in the mode).
 
+## Rendered markdown (`src/markdown.rs`)
+
+One renderer for the Files preview, the Editor's `:preview` split and
+the Notes detail. No dependency: a small block parser - ATX / setext
+headings (H1 / H2 get a `=` / `-` underline row), paragraphs joined and
+soft-wrapped to the width (hard breaks: two trailing spaces or `\`),
+bullet / numbered lists with nesting (`-` for every bullet, the number
+as written, `[ ]` / `[x]` boxes, wrapped rows hang under the text, loose
+lists keep their blank rows), block quotes (`| ` bar, nested, lazy
+continuation), fenced code (indented two columns, not wrapped,
+highlighted by `syntax_set().find_syntax_by_token(lang)`) and indented
+code, tables (`│` / `─┼─`, column alignment from the delimiter row),
+rules (`-` x width, at most 80) - and inline: code spans, `**` / `__`
+bold, `*` / `_` italic (`_` not intraword), `~~` strike, `\` escapes,
+`[text](url)` -> `text (url)` (just the url when they match), `<url>`
+autolinks, `![alt](..)` -> `[image: alt]`, `[[wiki]]` kept verbatim
+(cyan). Everything the renderer adds is ASCII or box drawing.
+
+- `layout(src, width) -> Rendered`: `text` (the rows joined by `\n` -
+  what the viewer shows and yanks), `segs` (each row's styled byte
+  ranges, covering it), `src` (each row's source line, non-decreasing;
+  a blank separator row maps to the blank source line, so a block's own
+  line finds the block), `headings` (rows). `row_of_source`,
+  `source_of_row`, `heading_at_or_before`. `render(src, width) ->
+  Vec<Line>` for simple hosts (the Notes image layout's text runs).
+- `MarkdownView`: the source, its layout and a `ViewerPane` over the
+  rows (the viewer rule: motions, `/`, `V y`). Re-laid out only when
+  the `(revision, width)` key moves (`set_source(text, rev)`,
+  `ensure(width)`; `render` calls `ensure` with the pane's width); the
+  cursor and top stay on their source lines across a re-layout.
+  `follow_source_line(line)`: the cursor to that line's row, the top to
+  the heading above it when it fits (the Editor's follow). `CodeCache`
+  keeps highlighted fences by `(lang, code)` (256 entries), so an edit
+  outside a fence highlights nothing; per layout at most 1 MiB of code is
+  highlighted, a block over 256 KiB stays plain. `render(.., extra)`
+  overlays a host's non-default colours (Notes' known / unknown links).
+- `is_markdown_path` (`.md` `.markdown` `.mdown` `.mkd`, a bare
+  `README`); `launch_external(viewer, path, env)` /
+  `launch_external_text` (writes the file first): a worker thread
+  resolves the viewer's first word on `PATH` (the child env's `PATH`
+  when it sets one; empty viewer: `os_opener()`), spawns it with null
+  stdio in its own process group and `apply_env`, reports `opened <file>
+  in <prog>` / `markdown viewer not found on PATH: <prog>` through
+  `Launch::poll`, then reaps the child.
+- Tests (`markdown/tests.rs`): every construct against expected rows,
+  40 vs 120 re-wrap, Rust / JSON fences highlighted, ASCII-or-box-drawing
+  output, `a_megabyte_document_renders_fast` (PROBE: 32 ms in release;
+  the debug bound is a hang-catcher), the view's cache and follow, `V j
+  y`, the launcher with a fake viewer and a missing one.
+
 ## Markdown formatter helpers
 
 Pure functions on `Buffer` for the four toggle commands:

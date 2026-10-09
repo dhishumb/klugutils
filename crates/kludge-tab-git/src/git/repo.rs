@@ -156,6 +156,20 @@ pub fn repo_root_for(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The session's default repo: the work tree containing `cwd` (walking
+/// up to the nearest `.git` dir or gitlink file - a linked worktree or a
+/// submodule resolves to that checkout). Already in `repos` -> its
+/// index; else inserted first and `0`. `None` when `cwd` is in no repo.
+/// The second value says whether it was inserted.
+pub fn place_cwd_repo(repos: &mut Vec<Repo>, cwd: &Path) -> Option<(usize, bool)> {
+    let top = repo_root_for(cwd)?;
+    if let Some(i) = repos.iter().position(|r| same_dir(&r.path, &top)) {
+        return Some((i, false));
+    }
+    repos.insert(0, repo_at(top));
+    Some((0, true))
+}
+
 /// True when `a` and `b` name the same directory, allowing for
 /// symlinked spellings (`/var` vs `/private/var` on macOS).
 pub fn same_dir(a: &Path, b: &Path) -> bool {

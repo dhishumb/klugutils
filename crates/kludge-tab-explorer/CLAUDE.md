@@ -20,6 +20,7 @@ listing for directories).
 | `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
 | `e`            | Open highlighted file in `$EDITOR` (your nvim / vim / etc.) |
 | `o`            | Open in OS default app (PDF, MS docs, …)|
+| `O`            | A markdown file: open it in `[ui] markdown_viewer` (unset: the OS opener) |
 | `Y`            | Copy highlighted path to system clipboard|
 | `f`            | Fuzzy-find files under cwd via `fzf`    |
 | `/`            | Fuzzy-grep text under cwd via `fzf`     |
@@ -54,6 +55,30 @@ The pane's border lights up and its title reads ` preview  L3/40
 read-only `. Here: `FILES_PREVIEW_HERE`. Test:
 `the_preview_is_a_vim_viewer` (plan test 7); the glyph guard's
 `files:preview-visual`.
+
+## Markdown preview
+
+A markdown file (`kludge_buffer::markdown::is_markdown_path`: `.md`,
+`.markdown`, a bare `README`) previews **rendered**: `TextPreview::markdown`
+keeps the whole file (under the 256 KiB cap - no 500-line cut) in a
+`MarkdownView` (`md`), laid out at the first frame to the pane's inner
+width (`render_preview` calls `ensure` before the title, so `L1/N`
+counts rendered rows) and re-laid out on a resize; the title adds
+` rendered` / ` raw`. In the focused preview `r` flips `raw`: the raw
+`ViewerPane` (`pane`), whose syntect colours are made on the first `r`
+(`toggle_raw`). `front()` / `front_mut()` is whichever is shown, so the
+viewer keys, `captures_input` and the title follow it. `O` (browse or
+the focused preview) runs `open_external`: a markdown file in `[ui]
+markdown_viewer` (`config_changed`; kludge-core seeds it at session
+start), anything else in the OS opener, through
+`markdown::launch_external` with `ctx.child_env()` on a worker; `poll`
+puts its report on the status line. Here: `r` and `O` in
+`FILES_PREVIEW_HERE`, `O` in `FILES_BROWSE_HERE`. Tests
+(`md_preview_tests`): `markdown_renders_r_toggles_raw_and_v_j_y_yanks_rendered_rows`,
+`capital_o_launches_the_viewer_or_the_os_opener` (a fake viewer and a
+fake `open` / `xdg-open` first on the child env's `PATH`; a missing
+viewer), `probe_a_5k_line_markdown_preview` (PROBE: 8 ms in release);
+the glyph guard's `files:md-preview` / `files:md-raw`.
 
 ## Inline preview-edit (`I`)
 

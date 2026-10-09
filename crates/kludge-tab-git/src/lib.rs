@@ -80,6 +80,12 @@ pub struct GitTab {
     repos: Vec<Repo>,
     repo_idx: Option<usize>,
     error: Option<String>,
+    /// The work tree the session's cwd is in (`(cwd)` in the dropdown):
+    /// the repo the tab opens on.
+    cwd_repo: Option<std::path::PathBuf>,
+    /// A repo was picked from the dropdown: it sticks for the session (a
+    /// rescan doesn't move back to the cwd's repo).
+    repo_chosen: bool,
 
     branches: Vec<Branch>,
     status: Vec<FileStatus>,
@@ -631,6 +637,8 @@ impl GitTab {
             repo_idx: (!repos.is_empty()).then_some(0),
             error: build_repo_error(&config, &repos),
             repos,
+            cwd_repo: None,
+            repo_chosen: false,
             branches: Vec::new(),
             status: Vec::new(),
             commits: Vec::new(),
@@ -688,6 +696,9 @@ impl GitTab {
             clipboard: system_clipboard,
             last_copied: None,
         };
+        // Open on the repo the session was launched in, not the first
+        // configured one. Stats only (no child process).
+        tab.apply_cwd_repo();
         if let Some(name) = tab.current_repo().map(|r| r.name.clone()) {
             tab.diff.set("(preview)", &format!("loading {name}..."));
             tab.preview_awaits_refresh = true;
@@ -1965,6 +1976,50 @@ impl GitTab {
         self.error = None;
         if self.repo_idx != Some(idx) {
             self.select_repo(idx);
+        }
+    }
+
+    /// Make the session cwd's work tree the default repo: listed first
+    /// (marked `(cwd)`) when `[git] repos` lacks it, and selected unless
+    /// the user picked one from the dropdown. Outside any repo the first
+    /// configured entry stays, and the status line says so. Doesn't
+    /// refresh: the caller does when the selection moved.
+    fn apply_cwd_repo(&mut self) {
+        let cwd = self.ctx.cwd_buf();
+        match git::place_cwd_repo(&mut self.repos, &cwd) {
+            Some((idx, inserted)) => {
+                if inserted && let Some(i) = self.repo_idx.as_mut() {
+                    *i += 1;
+                }
+                self.cwd_repo = Some(self.repos[idx].path.clone());
+                self.error = None;
+                if !self.repo_chosen || self.repo_idx.is_none() {
+                    self.repo_idx = Some(idx);
+                }
+            }
+            None => {
+                self.cwd_repo = None;
+                if !self.repo_chosen
+                    && let Some(first) = self.repos.first()
+                {
+                    self.last_status_msg = Some(format!(
+                        "not a git repo: {}; showing {}",
+                        cwd.display(),
+                        first.name
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The dropdown's label for repo `i` (`(cwd)` on the session's).
+    fn repo_label(&self, i: usize) -> String {
+        let r = &self.repos[i];
+        let label = display_label(r);
+        if self.cwd_repo.as_ref().is_some_and(|c| *c == r.path) {
+            format!("{label}  (cwd)")
+        } else {
+            label
         }
     }
 
@@ -4127,10 +4182,22 @@ impl Tab for GitTab {
             .map(|r| r.path.clone());
         self.repos = discover_repos(&self.config.git.repos);
         self.error = build_repo_error(&self.config, &self.repos);
-        let keep = selected.and_then(|p| self.repos.iter().position(|r| r.path == p));
-        // The selected repo is gone (or there was none): the new first
-        // one needs its first refresh.
-        let refresh = keep.is_none() && !self.repos.is_empty();
+        // The session's cwd repo stays listed first; a dropdown choice
+        // sticks, else the cwd repo is the default again.
+        self.repo_idx = None;
+        self.apply_cwd_repo();
+        let chosen = selected
+            .as_ref()
+            .and_then(|p| self.repos.iter().position(|r| r.path == *p));
+        let keep = if self.repo_chosen || self.repo_idx.is_none() {
+            chosen.or(self.repo_idx)
+        } else {
+            self.repo_idx
+        };
+        // The selected repo moved or is gone (or there was none): the
+        // new one needs its first refresh.
+        let refresh = !self.repos.is_empty()
+            && keep.and_then(|i| self.repos.get(i)).map(|r| &r.path) != selected.as_ref();
         self.repo_idx = keep.or((!self.repos.is_empty()).then_some(0));
         if refresh {
             self.dispatch(GitOp::Refresh);
@@ -4352,6 +4419,8 @@ impl Tab for GitTab {
                 KeyCode::Enter => {
                     let idx = self.dropdown_cursor;
                     self.dropdown_open = false;
+                    // An explicit choice sticks for the session.
+                    self.repo_chosen = true;
                     self.select_repo(idx);
                 }
                 _ => {}
@@ -4365,8 +4434,10 @@ impl Tab for GitTab {
             if matches!(key.code, KeyCode::Char('r')) {
                 self.repos = discover_repos(&self.config.git.repos);
                 self.error = build_repo_error(&self.config, &self.repos);
+                self.repo_idx = None;
+                self.apply_cwd_repo();
                 if !self.repos.is_empty() {
-                    self.repo_idx = Some(0);
+                    self.repo_idx = self.repo_idx.or(Some(0));
                     self.dispatch(GitOp::Refresh);
                 }
             }
@@ -5432,10 +5503,8 @@ impl GitTab {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let items: Vec<ListItem> = self
-            .repos
-            .iter()
-            .map(|r| ListItem::new(display_label(r)))
+        let items: Vec<ListItem> = (0..self.repos.len())
+            .map(|i| ListItem::new(self.repo_label(i)))
             .collect();
         let list = List::new(items).highlight_style(
             Style::default()
@@ -8993,6 +9062,129 @@ mod follow_root_tests {
         t.follow_root(&plain);
         assert_eq!(selected(&t), Some(a.clone()));
         assert_eq!(t.repos.len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A session launched in `cwd` with `[git] repos = repos`.
+    fn tab_in(cwd: &Path, repos: &[&Path]) -> GitTab {
+        let mut config = Config::default();
+        config.git.repos = repos.iter().map(|p| p.display().to_string()).collect();
+        GitTab::new(
+            rt(),
+            Arc::new(config),
+            SessionCtx::new(cwd.to_path_buf(), "sh".into()),
+            Arc::new(review::viewed::mem::MemKv::default()),
+        )
+    }
+
+    fn press(t: &mut GitTab, c: KeyCode) {
+        t.handle_event(&Event::Key(crossterm::event::KeyEvent::new(
+            c,
+            crossterm::event::KeyModifiers::NONE,
+        )));
+    }
+
+    /// Plan test 1: a cwd inside repo B with `[git] repos = [A]` opens on
+    /// B, listed first and marked `(cwd)`.
+    #[test]
+    fn opens_on_the_cwd_repo_listed_first() {
+        let d = scratch("cwd-b");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fake_repo(&a);
+        fake_repo(&b);
+        std::fs::create_dir_all(b.join("src/deep")).unwrap();
+        let t = tab_in(&b.join("src/deep"), &[&a]);
+        assert_eq!(selected(&t), Some(b.clone()));
+        assert_eq!(t.repos.len(), 2);
+        assert_eq!(t.repos[0].path, b);
+        assert!(t.repo_label(0).ends_with("(cwd)"), "{}", t.repo_label(0));
+        assert!(!t.repo_label(1).contains("(cwd)"));
+        assert!(t.error.is_none());
+        // Configured already: selected where it is, nothing added.
+        let t = tab_in(&b, &[&a, &b]);
+        assert_eq!(selected(&t), Some(b.clone()));
+        assert_eq!(t.repos.len(), 2);
+        // No repos configured at all: the cwd repo, no error.
+        let t = tab_in(&b, &[]);
+        assert_eq!(selected(&t), Some(b.clone()));
+        assert!(t.error.is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A cwd outside any repo opens on the first configured one, and the
+    /// status line says why.
+    #[test]
+    fn outside_a_repo_opens_on_the_first_configured_one() {
+        let d = scratch("cwd-out");
+        let a = d.join("a");
+        fake_repo(&a);
+        let plain = d.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let t = tab_in(&plain, &[&a]);
+        assert_eq!(selected(&t), Some(a.clone()));
+        assert_eq!(t.repos.len(), 1);
+        assert_eq!(
+            t.last_status_msg.as_deref(),
+            Some(format!("not a git repo: {}; showing a", plain.display()).as_str())
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A repo picked from the dropdown sticks across a config reload;
+    /// without a pick the reload goes back to the cwd's repo.
+    #[test]
+    fn an_explicit_dropdown_choice_is_kept() {
+        let d = scratch("cwd-pick");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fake_repo(&a);
+        fake_repo(&b);
+        let mut config = Config::default();
+        config.git.repos = vec![a.display().to_string()];
+        let config = Arc::new(config);
+        let mut t = tab_in(&b, &[&a]);
+        assert_eq!(selected(&t), Some(b.clone()));
+        // `r` opens the dropdown on the current repo; `j` `Enter` picks A.
+        press(&mut t, KeyCode::Char('r'));
+        assert!(t.dropdown_open);
+        press(&mut t, KeyCode::Char('j'));
+        press(&mut t, KeyCode::Enter);
+        assert_eq!(selected(&t), Some(a.clone()));
+        t.config_changed(&config);
+        assert_eq!(selected(&t), Some(a.clone()), "the choice sticks");
+        assert_eq!(t.repos[0].path, b, "the cwd repo is still listed first");
+        // No choice: a reload keeps (or returns to) the cwd repo.
+        let mut t = tab_in(&b, &[&a]);
+        t.config_changed(&config);
+        assert_eq!(selected(&t), Some(b.clone()));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A cwd in a linked worktree or a submodule (a `.git` gitlink file)
+    /// resolves to that checkout, not the superproject / main tree.
+    #[test]
+    fn a_worktree_or_submodule_cwd_resolves_to_that_checkout() {
+        let d = scratch("cwd-wt");
+        let main = d.join("main");
+        fake_repo(&main);
+        // Linked worktree: `<wt>/.git` -> `main/.git/worktrees/wt`.
+        let wt = d.join("wt");
+        let wt_gitdir = main.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_gitdir.display())).unwrap();
+        let t = tab_in(&wt.join("src"), &[&main]);
+        assert_eq!(selected(&t), Some(wt.clone()));
+        assert_eq!(t.repos[0].path, wt);
+        // Submodule: `main/sub/.git` -> `../.git/modules/sub` (relative).
+        let sub = main.join("sub");
+        let sub_gitdir = main.join(".git/modules/sub");
+        std::fs::create_dir_all(&sub_gitdir).unwrap();
+        std::fs::write(sub_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(sub.join("lib")).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        let t = tab_in(&sub.join("lib"), &[&main]);
+        assert_eq!(selected(&t), Some(sub.clone()));
         let _ = std::fs::remove_dir_all(d);
     }
 }

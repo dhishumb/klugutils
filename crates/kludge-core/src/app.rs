@@ -527,15 +527,12 @@ impl App {
         // protocol stream.
         #[cfg(feature = "tab-notes")]
         let notes_picker = picker.clone();
-        built.push((
-            "files",
-            Box::new(ExplorerTab::new(
-                picker,
-                lsp.clone(),
-                ctx.clone(),
-                docs.clone(),
-            )),
-        ));
+        {
+            let mut files = ExplorerTab::new(picker, lsp.clone(), ctx.clone(), docs.clone());
+            // `[ui] markdown_viewer`; reloads arrive via `config_changed`.
+            files.config_changed(&config);
+            built.push(("files", Box::new(files)));
+        }
         #[cfg(feature = "tab-http")]
         {
             let mut http = HttpTab::new(kv.clone(), rt.clone(), &ctx);
@@ -567,13 +564,16 @@ impl App {
         // `H` / `L`) when `tab-db` is on.
         #[cfg(feature = "tab-notes")]
         {
-            let notes = NotesTab::new(
+            let mut notes = NotesTab::new(
                 kv.clone(),
                 vec.clone(),
                 embed_client.clone(),
                 rt.clone(),
                 notes_picker,
-            );
+            )
+            .with_session(ctx.clone());
+            // `[ui] markdown_viewer`; reloads arrive via `config_changed`.
+            notes.config_changed(&config);
             #[cfg(feature = "tab-db")]
             let notes =
                 notes.with_db_view(Box::new(db_view(kv.clone(), index.clone(), rt.clone())));
@@ -3648,6 +3648,30 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Char('['), NONE);
             press(&mut app, KeyCode::Char('g'), NONE);
+            // README.md: the rendered markdown preview, then raw (`r`).
+            for _ in 0..12 {
+                let buf = snapshot(&mut app, W, H);
+                if screen_text(&buf).contains(" rendered ") {
+                    break;
+                }
+                press(&mut app, KeyCode::Char('j'), NONE);
+            }
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(t.contains(" rendered ") && !t.contains("# guard"), "{t}");
+            out.push(("files:md-preview".into(), buf));
+            press(&mut app, KeyCode::Char(']'), NONE);
+            press(&mut app, KeyCode::Char('r'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("# guard"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("files:md-raw".into(), buf));
+            press(&mut app, KeyCode::Char('r'), NONE);
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('g'), NONE);
         }
 
         // The Git tab reached from the Files tab, the way a user does.
@@ -3852,6 +3876,12 @@ mod glyph_guard_tests {
             type_str(&mut app, "lV");
             out.push(("notes:detail-visual".into(), snapshot(&mut app, W, H)));
             press(&mut app, KeyCode::Esc, NONE);
+            // The detail renders the note's markdown (`# Guard note` is a
+            // heading, `- one` a list).
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(t.contains("rendered") && !t.contains("# Guard note"), "{t}");
+            out.push(("notes:md-render".into(), buf));
             press(&mut app, KeyCode::Char('h'), NONE);
             press(&mut app, KeyCode::Char('e'), NONE);
             out.push(("notes:editor".into(), settle(&mut app, 1, |_| true)));
@@ -4363,6 +4393,25 @@ mod glyph_guard_tests {
         }
         out.push(("editor:block".into(), snapshot(&mut app, W, H)));
         press(&mut app, KeyCode::Esc, NONE);
+        // `:preview` on the README: the rendered markdown split.
+        app.open_at(OpenTarget {
+            path: dir.join("README.md"),
+            line: Some(1),
+            col: None,
+        });
+        type_str(&mut app, ":preview\n");
+        app.poll_async();
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains("preview: README.md"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("editor:md-preview".into(), buf));
+        // `<leader> l` gives it the keys; `:q` there closes it.
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('l'), NONE);
+        type_str(&mut app, ":q\n");
 
         // Cloud: every view not configured (no keys in the profile), then
         // the three views over the mocks - lists, details, the filter

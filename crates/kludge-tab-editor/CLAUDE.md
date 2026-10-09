@@ -359,6 +359,39 @@ back through `TabAction::OpenAt` → `open_path_at`, which opens the file
 (switching auto-workspace like `open_path`) and puts the cursor on the
 hit.
 
+## Markdown preview (`src/preview.rs`)
+
+| Key | Action |
+| --- | ------ |
+| `:preview` / `<leader> m p` | Open the active markdown buffer's rendered view in a split at the right (again: move the keys to / from it) |
+| `<leader> l` (rightmost pane) | Give the preview the keys |
+| `:q` (preview focused) | Close the preview |
+| `Esc` / `h` at col 0 / `<leader> h` (preview focused) | Back to the buffer |
+| `:preview!` / `<leader> m o` | Open the file in `[ui] markdown_viewer` (unset: the OS opener) |
+
+`md_preview: Option<MdPreview { path, view: MarkdownView, rev, cursor_row
+}>` lives outside the `SplitTree`: `render` splits the panes' area 50/50
+and draws `render_preview_pane` at the right (bordered, ` preview:
+<file>  L3/40 read-only `), so no leaf / buffer-index code knows about
+it. It follows **its buffer** (by path): `poll` -> `sync_preview` pulls
+the text only when `Buffer::text_rev()` moved (`set_source(text, rev)`;
+the layout itself runs at the next frame, keyed on `(rev, width)`, code
+fences cached) and, while it doesn't have the keys, calls
+`follow_source_line(cursor row)` (top on the heading above it). Its
+buffer gone -> it closes. `preview_focused` routes keys to
+`preview_key` (after the explorer, before the leader): the viewer
+vocabulary over the rendered rows, `:` opens the tab-level command line
+(`handle_command` closes the preview on `:q` / `:close` / `:wq` while
+focused), the leader works (`<leader> h` back). The leaf under it draws
+unfocused. `<leader> m` is a group (`leader_m_pending`, `LEADER_TREE`
+`m p` / `m o`, `LEADER_GROUPS` `m`); `:preview!` uses
+`markdown::launch_external` with `ctx.child_env()` and reports through
+`poll`. Here: `EDITOR_PREVIEW_HERE`. Tests (`preview::tests`):
+`preview_opens_follows_an_edit_and_q_closes_it`,
+`preview_refuses_a_non_markdown_buffer`, `preview_bang_launches_the_viewer`,
+`probe_preview_rerender_per_keystroke` (PROBE: 0.38 ms mean in release
+for a 500-line document); the glyph guard's `editor:md-preview`.
+
 ## Debugger
 
 LSP-integration details live in

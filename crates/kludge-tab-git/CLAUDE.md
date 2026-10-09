@@ -319,6 +319,27 @@ The viewer rule's tests (plan test 7): `review::tests::the_review_diff_is_a_vim_
 `2j`, digits and `?` claimed, `h` at column 0 leaves); the glyph guard's
 `git:preview-visual` / `git:review-visual`.
 
+## Opening on the session's repo
+
+`GitTab::new` calls `apply_cwd_repo`: `git::place_cwd_repo(repos,
+ctx.cwd())` walks the session's cwd up with `repo_root_for` (stats
+only; a linked worktree's or a submodule's `.git` gitlink file resolves
+to that checkout, not the main tree / superproject). A repo already in
+`repos` is selected where it is; otherwise it is inserted at index 0.
+Either way `cwd_repo` remembers it (the dropdown labels it `(cwd)`,
+`repo_label`) and the "no repos" error clears. Outside any repo the
+first configured entry stays selected and `last_status_msg` says `not a
+git repo: <cwd>; showing <name>`. Picking a repo in the dropdown
+(`Enter`) sets `repo_chosen`: `config_changed` and the error-state `r`
+rescan re-run `apply_cwd_repo` (the cwd repo stays listed first) but
+keep a chosen repo selected; without a choice they return to the cwd's.
+The session cwd is fixed at attach, so creation (and those rescans) is
+the only time it is read; `follow_root` below is unchanged. Tests:
+`follow_root_tests::opens_on_the_cwd_repo_listed_first`,
+`outside_a_repo_opens_on_the_first_configured_one`,
+`an_explicit_dropdown_choice_is_kept`,
+`a_worktree_or_submodule_cwd_resolves_to_that_checkout`.
+
 ## Following the previous tab's repo
 
 Switching to the Git tab calls `Tab::follow_root` with the previous

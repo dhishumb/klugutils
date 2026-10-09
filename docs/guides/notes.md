@@ -40,9 +40,16 @@ build with `tab-notes` but not `tab-db` has no header and no DB view.
 | `s`             | Vector search prompt                                     |
 | `P`             | Toggle pin (`*` marker) — pinned notes sort to top              |
 | `f`             | Follow the first `[[wiki-link]]` in the focused body    |
+| `r`             | The detail: raw markdown / rendered (the default)       |
+| `O`             | Open the note (written to a temp `.md`) in `[ui] markdown_viewer`; unset, the OS opener |
 | `E`             | Bulk-export every note as `<slug>.md` to a typed dir    |
 | `i`             | Attach image (≤ 8MB; decoded for format + dims)         |
 | `da`            | Detach chord — `0`-`9` removes the Nth attachment       |
+
+The detail pane renders the note's markdown (headings, lists, quotes,
+highlighted code blocks, tables; `[[links]]` cyan when the note exists,
+red when not) and is a read-only vim viewer once focused (`l`): `V j y`
+copies rendered rows. `r` shows the raw text and back.
 
 Edit mode uses the standard `kludge_buffer::Buffer` (vim modes,
 `:wq` / `ZZ` to save, `:q!` / `ZQ` to discard).

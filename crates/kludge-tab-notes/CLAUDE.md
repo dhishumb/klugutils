@@ -161,6 +161,25 @@ read-only`. With the detail focused the tab claims digits (counts) and
 `NOTES_DETAIL_HERE`. Test: `the_detail_is_a_vim_viewer` (plan test 7);
 the glyph guard's `notes:detail-visual`.
 
+## The detail renders markdown
+
+The detail shows the note **rendered** (`kludge_buffer::markdown`):
+`detail_md` (a `MarkdownView`, rebuilt by `ensure_detail_md` when the
+body changes), laid out to the pane before the title is drawn (`L3/12
+read-only rendered`), with `wiki_segments` laid over it (`[[known]]`
+cyan, `[[unknown]]` red). `r` (list or detail) flips `raw`: the raw
+`detail_pane` as before. `detail_front()` is whichever is shown, so the
+viewer keys hit it. The image layout's text runs (an unfocused note
+with images, a search hit) render through `md_lines` unless `raw`. `O`
+(list or detail) writes the note (`# Title` + body) to
+`$TMPDIR/kludge-notes/<slug>.md` and runs `[ui] markdown_viewer` on it
+(empty: the OS opener) with the session's child env
+(`with_session(ctx)`, set by kludge-core) - both on a worker
+(`markdown::launch_external_text`); `poll` puts the report in the
+status. Tests: `the_detail_renders_r_shows_raw_and_o_launches_on_a_temp_file`,
+`the_detail_is_a_vim_viewer` (now over list rows); the glyph guard's
+`notes:md-render`.
+
 ## Image attachments
 
 `i` (from the list) prompts for an image file path; on Enter

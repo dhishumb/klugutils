@@ -28,10 +28,11 @@ use tokio::runtime::Handle;
 
 use kludge_agents::embeddings::EmbeddingClient;
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
+use kludge_buffer::markdown::{self, Launch, MarkdownView};
 use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome};
 use kludge_storage::{KvStore, VectorRow, VectorStore};
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction};
+use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction};
 
 const NOTES_TABLE: &str = kludge_storage::NOTES_TABLE;
 /// KV table holding raw image bytes for note attachments. The vector
@@ -185,9 +186,21 @@ pub struct NotesTab {
     /// The focused note's body as a read-only vim viewer
     /// (`kludge_buffer::viewer`), rebuilt when the body changes.
     detail_pane: Option<ViewerPane>,
+    /// The focused note's body rendered (`kludge_buffer::markdown`): what
+    /// the detail shows unless `raw`.
+    detail_md: Option<MarkdownView>,
+    /// `r`: the detail shows the raw markdown.
+    raw: bool,
     /// Where the detail viewer's yanks go (the editor's registers:
     /// unnamed = the system clipboard).
     regs: Registers,
+    /// `[ui] markdown_viewer`: what `O` runs on the note (exported to a
+    /// temp `.md`); empty: the OS opener.
+    markdown_viewer: String,
+    /// The session (its child env goes to the viewer); `with_session`.
+    session: Option<SessionCtx>,
+    /// An `O` launch in flight; its report lands in `poll`.
+    launch: Option<Launch>,
 
     mode: Mode,
     last_status: Option<String>,
@@ -258,7 +271,12 @@ impl NotesTab {
             focus: Pane::List,
             detail: None,
             detail_pane: None,
+            detail_md: None,
+            raw: false,
             regs: Registers::new(),
+            markdown_viewer: String::new(),
+            session: None,
+            launch: None,
             mode: Mode::Browse,
             last_status: None,
             tx,
@@ -644,6 +662,10 @@ impl NotesTab {
                 }
             }
             KeyCode::Char('R') => self.reload(),
+            // `r`: the detail's raw markdown / rendered view.
+            KeyCode::Char('r') => self.toggle_raw(),
+            // `O`: the note in the external markdown viewer.
+            KeyCode::Char('O') => self.open_external(),
             KeyCode::Char('/') => self.mode = Mode::Filter(String::new()),
             // `\` would collide with the global chat-toggle shortcut
             // (app.rs::cycle_chat_state) since Notes browse mode
@@ -710,6 +732,82 @@ impl NotesTab {
         self.detail_pane.as_mut()
     }
 
+    /// The focused note's body rendered, (re)built when the body changed.
+    fn ensure_detail_md(&mut self) -> Option<&mut MarkdownView> {
+        let body = self.detail.as_ref()?.body_md.as_str();
+        let stale = self.detail_md.as_ref().is_none_or(|m| m.source() != body);
+        if stale {
+            self.detail_md = Some(MarkdownView::new(body.to_string()));
+        }
+        self.detail_md.as_mut()
+    }
+
+    /// The detail's viewer in front: the rendered note, or the raw text
+    /// after `r`. Keys before the first frame lay the note out at a
+    /// nominal width (the frame re-lays it out, keeping the line).
+    fn detail_front(&mut self) -> Option<&mut ViewerPane> {
+        if self.raw {
+            return self.ensure_detail_pane();
+        }
+        let md = self.ensure_detail_md()?;
+        if md.rendered().rows() == 0 {
+            md.ensure(80);
+        }
+        Some(md.pane_mut())
+    }
+
+    /// `r`: raw <-> rendered detail.
+    fn toggle_raw(&mut self) {
+        self.raw = !self.raw;
+        self.last_status = Some(
+            if self.raw {
+                "raw markdown"
+            } else {
+                "rendered markdown"
+            }
+            .into(),
+        );
+    }
+
+    /// `O`: the focused note, exported to a temp `.md`, in `[ui]
+    /// markdown_viewer` (empty: the OS opener) - written and launched on
+    /// a worker, detached, with the session's child env.
+    fn open_external(&mut self) {
+        let Some(d) = self.detail.as_ref() else {
+            self.last_status = Some("no note selected".into());
+            return;
+        };
+        let slug = slugify_title(&d.title);
+        let slug = if slug.is_empty() { "note".to_string() } else { slug };
+        let path = std::env::temp_dir()
+            .join("kludge-notes")
+            .join(format!("{slug}.md"));
+        let text = if d.body_md.starts_with(&format!("# {}", d.title)) {
+            d.body_md.clone()
+        } else {
+            format!("# {}\n\n{}", d.title, d.body_md)
+        };
+        let env = self
+            .session
+            .as_ref()
+            .map(SessionCtx::child_env)
+            .unwrap_or_default();
+        self.launch = Some(markdown::launch_external_text(
+            &self.markdown_viewer,
+            &path,
+            text,
+            env,
+        ));
+        self.last_status = Some(format!("opening {} ...", path.display()));
+    }
+
+    /// The session this tab belongs to: its child env goes to what `O`
+    /// launches.
+    pub fn with_session(mut self, ctx: SessionCtx) -> Self {
+        self.session = Some(ctx);
+        self
+    }
+
     /// Yanks go to `regs` (tests: a store over an in-memory clipboard).
     #[doc(hidden)]
     pub fn set_registers(&mut self, regs: Registers) {
@@ -722,7 +820,7 @@ impl NotesTab {
     /// go back to the list. Whether it took the key.
     fn detail_view_key(&mut self, k: &crossterm::event::KeyEvent) -> bool {
         let regs = self.regs.clone();
-        let Some(pane) = self.ensure_detail_pane() else {
+        let Some(pane) = self.detail_front() else {
             return false;
         };
         if !pane.busy() {
@@ -735,10 +833,15 @@ impl NotesTab {
                     self.start_edit();
                     return true;
                 }
-                KeyCode::Tab | KeyCode::Char('f' | 'P' | 't' | 'C' | 's' | 'R') => return false,
+                KeyCode::Tab | KeyCode::Char('f' | 'P' | 't' | 'C' | 's' | 'R' | 'r' | 'O') => {
+                    return false;
+                }
                 _ => {}
             }
         }
+        let Some(pane) = self.detail_front() else {
+            return false;
+        };
         match pane.key(k, &regs) {
             PaneKey::Pass => {
                 if k.code == KeyCode::Esc {
@@ -1387,9 +1490,18 @@ impl NotesTab {
             .any(|s| matches!(s, BodySegment::ImageRef { .. }));
         let viewer =
             matches!(self.mode, Mode::Browse) && self.detail.is_some() && (focused || !has_images);
-        let shown_title = match self.ensure_detail_pane().filter(|_| viewer) {
+        // Lay the note out for the pane first, so the title counts its
+        // rendered rows.
+        if viewer
+            && !self.raw
+            && let Some(md) = self.ensure_detail_md()
+        {
+            md.ensure(area.width.saturating_sub(2) as usize);
+        }
+        let kind = if self.raw { "raw" } else { "rendered" };
+        let shown_title = match self.detail_front().filter(|_| viewer) {
             Some(pane) => format!(
-                "{display_title}  L{}/{} {}",
+                "{display_title}  L{}/{} {} {kind}",
                 pane.view.cursor + 1,
                 pane.doc.lines(),
                 pane.view.mode_label()
@@ -1431,12 +1543,23 @@ impl NotesTab {
         if viewer {
             let known: BTreeSet<String> =
                 self.notes.iter().map(|n| n.title.to_lowercase()).collect();
-            if let Some(pane) = self.ensure_detail_pane() {
-                pane.render(
+            if self.raw {
+                if let Some(pane) = self.ensure_detail_pane() {
+                    pane.render(
+                        frame,
+                        body_area,
+                        focused,
+                        false,
+                        Some(&|_, text| wiki_segments(text, &known)),
+                    );
+                }
+            } else if let Some(md) = self.ensure_detail_md() {
+                // The markdown's own colours, `[[known]]` / `[[unknown]]`
+                // links on top.
+                md.render(
                     frame,
                     body_area,
                     focused,
-                    false,
                     Some(&|_, text| wiki_segments(text, &known)),
                 );
             }
@@ -1523,10 +1646,13 @@ impl NotesTab {
             }
             match seg {
                 BodySegment::Text(text) => {
-                    let lines: Vec<Line<'static>> = text
-                        .split('\n')
-                        .map(|raw| highlight_wiki_links(raw, &known_titles))
-                        .collect();
+                    let lines: Vec<Line<'static>> = if self.raw {
+                        text.split('\n')
+                            .map(|raw| highlight_wiki_links(raw, &known_titles))
+                            .collect()
+                    } else {
+                        md_lines(text, area.width as usize, &known_titles)
+                    };
                     // Estimate height: a wrapped Paragraph uses
                     // ⌈chars / width⌉ rows per line, but we don't
                     // have render-time width math here — use raw
@@ -1654,7 +1780,15 @@ impl NotesTab {
 
     /// Merge async results here, every loop — never in `render`.
     fn notes_poll(&mut self) -> bool {
-        self.drain_async()
+        let mut changed = self.drain_async();
+        if let Some(r) = self.launch.as_ref().and_then(Launch::poll) {
+            self.launch = None;
+            self.last_status = Some(match r {
+                Ok(m) | Err(m) => m,
+            });
+            changed = true;
+        }
+        changed
     }
 
     fn notes_render(&mut self, frame: &mut Frame, area: Rect) {
@@ -1866,6 +2000,8 @@ impl NotesTab {
                 ("E", "export all"),
                 ("/", "filter"),
                 ("s", "vector search"),
+                ("r", "raw / rendered"),
+                ("O", "md viewer"),
             ],
         }
     }
@@ -1890,6 +2026,11 @@ impl NotesTab {
                     ("t", "Filter by tag substring"),
                     ("C", "Filter by category substring (set `category:` in front-matter to assign)"),
                     ("s", "Vector search prompt"),
+                    ("r", "The detail: raw markdown / rendered (the default)"),
+                    (
+                        "O",
+                        "Open the note (exported to a temp .md) in [ui] markdown_viewer; empty: the OS opener",
+                    ),
                 ],
             },
             HelpSection {
@@ -2001,6 +2142,16 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "Write every note as <slug>.md into a directory",
     ),
     ("R", "reload", "Re-read the notes from the store"),
+    (
+        "r",
+        "raw / rendered",
+        "The detail: the raw markdown / the rendered view",
+    ),
+    (
+        "O",
+        "md viewer",
+        "Open the note (a temp .md) in [ui] markdown_viewer (empty: the OS opener)",
+    ),
 ];
 
 /// The detail pane: a read-only vim viewer over the body.
@@ -2026,6 +2177,16 @@ const NOTES_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
         "Search the note forward / back; next / previous",
     ),
     ("Enter", "edit", "Edit the note (inline vim editor)"),
+    (
+        "r",
+        "raw / rendered",
+        "The raw markdown / the rendered view",
+    ),
+    (
+        "O",
+        "md viewer",
+        "Open the note (a temp .md) in [ui] markdown_viewer (empty: the OS opener)",
+    ),
     (
         "f / P / t / C / s",
         "note keys",
@@ -2228,6 +2389,7 @@ impl Tab for NotesTab {
     }
 
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
+        self.markdown_viewer = config.ui.markdown_viewer.clone();
         if let Some(db) = self.db.as_mut() {
             db.config_changed(config);
         }
@@ -2587,6 +2749,29 @@ fn parse_image_line(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((alt, id.to_string()))
+}
+
+/// `text` rendered as markdown for `width` columns, `[[known]]` /
+/// `[[unknown]]` links coloured on top (the image layout's text runs).
+fn md_lines(text: &str, width: usize, known_titles: &BTreeSet<String>) -> Vec<Line<'static>> {
+    let r = markdown::layout(text, width);
+    r.text
+        .split('\n')
+        .zip(r.segs.iter())
+        .map(|(row, segs)| {
+            let mut segs = segs.clone();
+            for (a, b, st) in wiki_segments(row, known_titles) {
+                if st != Style::default() {
+                    segs = kludge_buffer::json_view::overlay(segs, a, b, st);
+                }
+            }
+            Line::from(
+                segs.into_iter()
+                    .map(|(a, b, st)| Span::styled(row[a..b].to_string(), st))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
 /// [`highlight_wiki_links`] as styled byte ranges (the detail viewer's
@@ -3484,7 +3669,7 @@ mod editing_esc_tests {
     fn the_detail_is_a_vim_viewer() {
         let mut f = fixture();
         if let Some(d) = f.tab.detail.as_mut() {
-            d.body_md = "milk\neggs [[bread]]\nbutter\n".into();
+            d.body_md = "- milk\n- eggs [[bread]]\n- butter\n".into();
         }
         let regs = Registers::in_memory();
         f.tab.set_registers(regs.clone());
@@ -3494,21 +3679,21 @@ mod editing_esc_tests {
         for c in "Vjy".chars() {
             press(&mut f.tab, KeyCode::Char(c));
         }
-        assert_eq!(regs.get(None), "milk\neggs [[bread]]");
+        assert_eq!(regs.get(None), "- milk\n- eggs [[bread]]");
         for c in "idxpua".chars() {
             press(&mut f.tab, KeyCode::Char(c));
         }
         assert!(matches!(f.tab.mode, Mode::Browse), "no prompt, no editor");
         assert_eq!(
             f.tab.detail.as_ref().unwrap().body_md,
-            "milk\neggs [[bread]]\nbutter\n"
+            "- milk\n- eggs [[bread]]\n- butter\n"
         );
         for c in "/butter".chars() {
             press(&mut f.tab, KeyCode::Char(c));
         }
         press(&mut f.tab, KeyCode::Enter);
-        assert_eq!(f.tab.detail_pane.as_ref().unwrap().view.cursor, 2);
-        for c in "kwvey".chars() {
+        assert_eq!(f.tab.detail_md.as_ref().unwrap().pane().view.cursor, 2);
+        for c in "k0wwvey".chars() {
             press(&mut f.tab, KeyCode::Char(c));
         }
         assert_eq!(regs.get(None), "[[");
@@ -3529,6 +3714,84 @@ mod editing_esc_tests {
         press(&mut f.tab, KeyCode::Enter);
         assert!(matches!(f.tab.mode, Mode::Editing(_)), "Enter edits");
     }
+    /// Plan test 5: the detail renders the markdown (`# Title` as a
+    /// heading, `**b**` bold without the stars), `r` shows the raw text
+    /// (and back), `V j y` yanks rendered rows; `O` exports the note to a
+    /// temp `.md` and launches the viewer on it.
+    #[test]
+    fn the_detail_renders_r_shows_raw_and_o_launches_on_a_temp_file() {
+        let mut f = fixture();
+        if let Some(d) = f.tab.detail.as_mut() {
+            d.body_md = "# Groceries\n\nBuy **milk** and [[bread]].\n\n1. one\n2. two\n".into();
+        }
+        let regs = Registers::in_memory();
+        f.tab.set_registers(regs.clone());
+        let s = screen(&mut f.tab);
+        assert!(s.contains("Buy milk and [[bread]]."), "{s}");
+        assert!(!s.contains("**milk**") && !s.contains("# Groceries"), "{s}");
+        press(&mut f.tab, KeyCode::Char('l'));
+        let s = screen(&mut f.tab);
+        assert!(s.contains("rendered"), "{s}");
+        // Rows: Groceries, =========, "", Buy..., "", 1. one, 2. two.
+        for c in "GkVjy".chars() {
+            press(&mut f.tab, KeyCode::Char(c));
+        }
+        assert_eq!(regs.get(None), "1. one\n2. two");
+        press(&mut f.tab, KeyCode::Char('r'));
+        let s = screen(&mut f.tab);
+        assert!(
+            s.contains("**milk**") && s.contains("# Groceries"),
+            "raw: {s}"
+        );
+        assert!(s.contains(" raw"), "{s}");
+        press(&mut f.tab, KeyCode::Char('r'));
+        let s = screen(&mut f.tab);
+        assert!(!s.contains("**milk**"), "rendered again: {s}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("kludge-notes-o-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = dir.join("argv.txt");
+            let viewer = dir.join("fakemd");
+            std::fs::write(
+                &viewer,
+                format!("#!/bin/sh\necho \"$@\" > {}\n", out.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut cfg = kludge_config::Config::default();
+            cfg.ui.markdown_viewer = viewer.display().to_string();
+            f.tab.config_changed(&Arc::new(cfg));
+            press(&mut f.tab, KeyCode::Char('O'));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while f.tab.launch.is_some() && std::time::Instant::now() < deadline {
+                f.tab.poll();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let status = f.tab.last_status.clone().unwrap_or_default();
+            assert!(status.starts_with("opened groceries.md in "), "{status}");
+            let argv = loop {
+                if let Ok(t) = std::fs::read_to_string(&out)
+                    && t.ends_with('\n')
+                {
+                    break t;
+                }
+                assert!(std::time::Instant::now() < deadline, "the viewer never ran");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let path = std::path::PathBuf::from(argv.trim());
+            assert!(path.ends_with("kludge-notes/groceries.md"), "{argv}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "# Groceries\n\nBuy **milk** and [[bread]].\n\n1. one\n2. two\n"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// `1` / `2` switch Notes | DB (claimed from the shell while nothing
     /// is typed) and `]` / `[` cycle; the DB view gets the keys, polls,
     /// sheds and its pending action; a typing DB view keeps the digits.

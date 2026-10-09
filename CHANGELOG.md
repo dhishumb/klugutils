@@ -40,6 +40,45 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   `ADAPT_INDEX_VERSION` / `_NAME` / `_INSTALL` / `_SEGMENT` overrides.
   See `docs/guides/cloud.md` (Adapt).
 
+### Fixed
+
+- **The Git tab opens on the repo you launched kludge in.** It used to
+  show the first `[git] repos` entry until a file was opened. The
+  session's cwd is walked up to the nearest `.git` (a linked worktree
+  or a submodule resolves to that checkout); that repo is selected and,
+  when `[git] repos` doesn't list it, added first in the dropdown,
+  marked `(cwd)`. Outside any repo the first configured entry is shown
+  and the status line says `not a git repo: <cwd>; showing <name>`. A
+  repo picked from the dropdown sticks for the session (a config reload
+  doesn't move back); switching to Git from the Editor / Files still
+  follows their repo.
+
+### Added
+
+- **Rendered markdown preview.** One shared renderer
+  (`kludge_buffer::markdown`, no new dependency): headings, wrapped
+  paragraphs, nested bullet / numbered lists with `[ ]` / `[x]` boxes,
+  block quotes, fenced code highlighted by the fence language, inline
+  code / bold / italic / strike, links as `text (url)`, images as
+  `[image: alt]`, `[[wiki links]]`, tables as aligned columns, rules -
+  ASCII plus box drawing, re-wrapped on resize. It is a read-only vim
+  viewer, so motions, `/` and `V y` work on the rendered text.
+  - **Files:** `.md` / `.markdown` / `README` previews render; `r` in
+    the focused preview (`]`) toggles raw / rendered.
+  - **Editor:** `:preview` (`<leader> m p`) opens the buffer's rendered
+    markdown in a split at the right that follows edits and the cursor's
+    heading; `<leader> l` gives it the keys, `:q` there closes it.
+  - **Notes:** the detail pane renders the note; `r` toggles raw.
+- **`[ui] markdown_viewer`** (empty by default; e.g. `"mdx"`): `O` in
+  Files on a markdown file, `O` in Notes (the note exported to a temp
+  `.md`) and `:preview!` / `<leader> m o` in the Editor run `<viewer>
+  <path>` detached, with the session's profile env. Unset, they use the
+  OS opener (`open` / `xdg-open`); a viewer not on `PATH` says so on the
+  status line.
+
+Upgrading: nothing to do. Set `[ui] markdown_viewer = "mdx"` (or any
+viewer command) with `kludge config edit` to use an external viewer.
+
 ## [3.28.1] — 2026-10-08
 
 ### Fixed

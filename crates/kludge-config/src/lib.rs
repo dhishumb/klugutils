@@ -177,6 +177,11 @@ pub struct UiConfig {
     /// the daemon): `y` / a second `q` confirms, any other key stays.
     /// `false` quits at once.
     pub confirm_quit: bool,
+    /// External markdown viewer (`mdx`, `glow -p`, ...): `O` in Files /
+    /// Notes and `:preview!` in the Editor run `<viewer> <path>`
+    /// detached. Empty (the default): the OS opener (`open` /
+    /// `xdg-open`).
+    pub markdown_viewer: String,
 }
 
 /// Default for `[ui] tabs`: every tab kludge knows, in the default order.
@@ -190,6 +195,7 @@ impl Default for UiConfig {
             overlay_background: DEFAULT_OVERLAY_BACKGROUND.into(),
             tabs: DEFAULT_TABS.iter().map(|s| s.to_string()).collect(),
             confirm_quit: true,
+            markdown_viewer: String::new(),
         }
     }
 }
@@ -1511,6 +1517,10 @@ tabs = ["editor", "git", "http", "cloud", "notes", "settings", "files"]
 # (or a second `q`) ends this session - quits in --standalone - and any
 # other key stays without doing anything. false: `q` quits at once.
 confirm_quit = true
+# External markdown viewer: `O` on a markdown file in Files, `O` on a note
+# and `:preview!` in the Editor run `<viewer> <path>` (words split on
+# spaces, e.g. "mdx" or "glow -p"). Empty: the OS opener (open / xdg-open).
+markdown_viewer = ""
 
 # Profiles: named KEY=value sets in two parts - [http] (the HTTP tab's
 # {{KEY}}: base URLs, tokens) and [env] (exported to what the session
@@ -1944,6 +1954,15 @@ mod tests {
         assert_eq!(parse_hex_rgb("#12345"), None);
         assert_eq!(parse_hex_rgb("#gg0000"), None);
         assert_eq!(parse_hex_rgb(""), None);
+    }
+
+    #[test]
+    fn ui_markdown_viewer_defaults_empty_and_parses() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert_eq!(cfg.ui.markdown_viewer, "");
+        assert_eq!(Config::default().ui.markdown_viewer, "");
+        let cfg: Config = toml::from_str("[ui]\nmarkdown_viewer = \"mdx\"").unwrap();
+        assert_eq!(cfg.ui.markdown_viewer, "mdx");
     }
 
     #[test]

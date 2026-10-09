@@ -13,6 +13,7 @@ use std::{
 
 use crossterm::event::{Event, KeyCode};
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
+use kludge_buffer::markdown::{self, Launch, MarkdownView};
 use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome, StatusKind, editor_command};
 use kludge_lsp::LspManager;
@@ -69,6 +70,13 @@ pub struct ExplorerTab {
     prompt: Option<Prompt>,
     dd_pending: bool,
     status: Option<(String, StatusKind)>,
+    /// The session (its child env goes to an external viewer).
+    ctx: SessionCtx,
+    /// `[ui] markdown_viewer`: what `O` runs on a markdown file (empty:
+    /// the OS opener).
+    markdown_viewer: String,
+    /// An `O` launch in flight; its report lands in `poll`.
+    launch: Option<Launch>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,32 +130,90 @@ enum Preview {
 
 /// A text preview: the viewer (`kludge_buffer::json_view::ViewerPane`)
 /// and the syntect colours of each line (byte ranges, made once per file).
+/// A markdown file also has its rendered view (`md`), shown unless `raw`
+/// (`r` in the focused preview); its raw colours are made on the first
+/// `r`.
 struct TextPreview {
     pane: ViewerPane,
     segs: Vec<Vec<(usize, usize, Style)>>,
+    md: Option<MarkdownView>,
+    raw: bool,
+    path: PathBuf,
+}
+
+fn highlight_segs(text: &str, path: &Path) -> Vec<Vec<(usize, usize, Style)>> {
+    use kludge_buffer::syntax;
+    let grammar = syntax::syntax_for(path, text.lines().next().unwrap_or(""));
+    syntax::highlight_text(text, grammar)
+        .into_iter()
+        .map(|runs| {
+            let mut at = 0;
+            runs.into_iter()
+                .map(|(t, st)| {
+                    let r = (at, at + t.len(), st);
+                    at += t.len();
+                    r
+                })
+                .collect()
+        })
+        .collect()
 }
 
 impl TextPreview {
     fn new(text: &str, path: &Path) -> Self {
-        use kludge_buffer::syntax;
-        let grammar = syntax::syntax_for(path, text.lines().next().unwrap_or(""));
-        let segs = syntax::highlight_text(text, grammar)
-            .into_iter()
-            .map(|runs| {
-                let mut at = 0;
-                runs.into_iter()
-                    .map(|(t, st)| {
-                        let r = (at, at + t.len(), st);
-                        at += t.len();
-                        r
-                    })
-                    .collect()
-            })
-            .collect();
         Self {
             pane: ViewerPane::new(JsonDoc::plain(text.to_string(), "txt")),
-            segs,
+            segs: highlight_segs(text, path),
+            md: None,
+            raw: false,
+            path: path.to_path_buf(),
         }
+    }
+
+    /// A markdown file: rendered (laid out at the first frame); the raw
+    /// pane's colours wait for `r`.
+    fn markdown(text: &str, path: &Path) -> Self {
+        Self {
+            pane: ViewerPane::new(JsonDoc::plain(text.to_string(), "md")),
+            segs: Vec::new(),
+            md: Some(MarkdownView::new(text)),
+            raw: false,
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// The rendered view is in front.
+    fn rendered(&self) -> bool {
+        self.md.is_some() && !self.raw
+    }
+
+    /// The viewer in front (rendered or raw).
+    fn front(&self) -> &ViewerPane {
+        match &self.md {
+            Some(md) if !self.raw => md.pane(),
+            _ => &self.pane,
+        }
+    }
+
+    fn front_mut(&mut self) -> &mut ViewerPane {
+        match &mut self.md {
+            Some(md) if !self.raw => md.pane_mut(),
+            _ => &mut self.pane,
+        }
+    }
+
+    /// `r`: raw <-> rendered (a markdown file only). Returns the label.
+    fn toggle_raw(&mut self) -> Option<&'static str> {
+        self.md.as_ref()?;
+        self.raw = !self.raw;
+        if self.raw && self.segs.is_empty() {
+            self.segs = highlight_segs(&self.pane.doc.text, &self.path);
+        }
+        Some(if self.raw {
+            "raw markdown"
+        } else {
+            "rendered markdown"
+        })
     }
 }
 
@@ -164,6 +230,32 @@ impl ExplorerTab {
         self.preview_focus && self.edit.is_none() && matches!(self.preview, Preview::Text(_))
     }
 
+    /// `O`: a markdown file in `[ui] markdown_viewer` (or the OS opener
+    /// when that is empty), anything else in the OS opener - on a worker,
+    /// detached, with the session's child env. The report lands in `poll`.
+    fn open_external(&mut self) {
+        let Some(path) = self.current_path().filter(|p| p.is_file()) else {
+            return;
+        };
+        let viewer = if markdown::is_markdown_path(&path) {
+            self.markdown_viewer.as_str()
+        } else {
+            ""
+        };
+        self.launch = Some(markdown::launch_external(
+            viewer,
+            &path,
+            self.ctx.child_env(),
+        ));
+        self.status = Some((
+            format!(
+                "opening {} ...",
+                path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+            ),
+            StatusKind::Info,
+        ));
+    }
+
     /// One key for the focused preview: the viewer vocabulary; `[`, `h`
     /// at column 0 and `Esc` (nothing to drop) go back to the listing.
     fn preview_key(&mut self, key: &crossterm::event::KeyEvent) {
@@ -171,20 +263,38 @@ impl ExplorerTab {
             self.preview_focus = false;
             return;
         };
-        let pane = &mut tp.pane;
-        if !pane.busy() {
+        // Keys before the first frame: lay the markdown out at a nominal
+        // width (the frame re-lays it out to the pane's, keeping the line).
+        if let Some(md) = tp.md.as_mut()
+            && md.rendered().rows() == 0
+        {
+            md.ensure(80);
+        }
+        if !tp.front().busy() {
             match key.code {
                 KeyCode::Char('[') => {
                     self.preview_focus = false;
                     return;
                 }
-                KeyCode::Char('h') | KeyCode::Left if pane.at_left_edge() => {
+                KeyCode::Char('h') | KeyCode::Left if tp.front().at_left_edge() => {
                     self.preview_focus = false;
+                    return;
+                }
+                // A markdown file: raw <-> rendered.
+                KeyCode::Char('r') => {
+                    if let Some(label) = tp.toggle_raw() {
+                        self.status = Some((label.into(), StatusKind::Info));
+                    }
+                    return;
+                }
+                KeyCode::Char('O') => {
+                    self.open_external();
                     return;
                 }
                 _ => {}
             }
         }
+        let pane = tp.front_mut();
         match pane.key(key, &self.regs) {
             PaneKey::Pass if key.code == KeyCode::Esc => {
                 if pane.view.search.take().is_none() {
@@ -201,6 +311,7 @@ impl ExplorerTab {
         // Seed from the session's launch directory, not the process
         // cwd — under the daemon they're different things.
         let cwd = ctx.cwd_buf();
+        let session = ctx.clone();
         let mut tab = Self {
             cwd,
             docs,
@@ -224,6 +335,9 @@ impl ExplorerTab {
             prompt: None,
             dd_pending: false,
             status: None,
+            ctx: session,
+            markdown_viewer: String::new(),
+            launch: None,
         };
         tab.refresh();
         tab
@@ -288,6 +402,12 @@ impl ExplorerTab {
                 match fs::read(&path) {
                     Ok(bytes) if is_binary(&bytes) => {
                         self.preview = Preview::Binary(size);
+                    }
+                    Ok(bytes) if markdown::is_markdown_path(&path) => {
+                        // Rendered: the whole file (under the byte cap),
+                        // laid out at the first frame.
+                        let text = String::from_utf8_lossy(&bytes);
+                        self.preview = Preview::Text(Box::new(TextPreview::markdown(&text, &path)));
                     }
                     Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes);
@@ -952,7 +1072,12 @@ impl Tab for ExplorerTab {
     fn captures_input(&self) -> bool {
         self.edit.is_some()
             || self.prompt.is_some()
-            || matches!(&self.preview, Preview::Text(tp) if self.preview_focus && tp.pane.typing())
+            || matches!(&self.preview, Preview::Text(tp) if self.preview_focus && tp.front().typing())
+    }
+
+    /// `[ui] markdown_viewer`, for `O`.
+    fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
+        self.markdown_viewer = config.ui.markdown_viewer.clone();
     }
 
     fn claims_digit_key(&self, _c: char) -> bool {
@@ -968,7 +1093,16 @@ impl Tab for ExplorerTab {
     /// Keep the inline edit on the shared document: adopt another
     /// session's edits (and its dirty flag) without waiting for a key.
     fn poll(&mut self) -> bool {
-        self.edit.as_mut().is_some_and(Buffer::sync_shared)
+        let mut changed = false;
+        if let Some(r) = self.launch.as_ref().and_then(Launch::poll) {
+            self.launch = None;
+            self.status = Some(match r {
+                Ok(m) => (m, StatusKind::Info),
+                Err(e) => (e, StatusKind::Error),
+            });
+            changed = true;
+        }
+        changed | self.edit.as_mut().is_some_and(Buffer::sync_shared)
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
@@ -1013,6 +1147,7 @@ impl Tab for ExplorerTab {
                 ("I", "inline edit"),
                 ("e", "$EDITOR"),
                 ("o", "OS open"),
+                ("O", "md viewer"),
                 ("Y", "copy path"),
                 ("m", "mark"),
                 ("y/x/p", "yank/cut/paste"),
@@ -1102,6 +1237,10 @@ impl Tab for ExplorerTab {
                     ("I", "Inline preview-edit (yazi-style three-pane edit, in this tab)"),
                     ("e", "Open highlighted file in $EDITOR (your nvim / vim / etc.)"),
                     ("o", "Open in OS default app (PDF, MS docs, anything)"),
+                    (
+                        "O",
+                        "Markdown: open in [ui] markdown_viewer (e.g. mdx; empty: the OS opener)",
+                    ),
                     ("Y", "Copy path of highlighted entry to system clipboard"),
                     ("f", "Fuzzy file find via fzf"),
                     ("/", "Fuzzy text grep via fzf"),
@@ -1281,6 +1420,7 @@ impl Tab for ExplorerTab {
                 }
             }
             KeyCode::Char('o') => self.open_in_default(),
+            KeyCode::Char('O') => self.open_external(),
             KeyCode::Char('Y') => self.copy_path_to_clipboard(),
             KeyCode::Char('f') => {
                 self.pending_fzf = Some(FzfKind::FilesByName);
@@ -1583,13 +1723,29 @@ fn format_entry_marked(e: &Entry, marked: bool) -> Line<'static> {
 }
 
 fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview, focused: bool) {
+    // Lay a markdown file out for the pane first, so the title counts
+    // its rendered rows.
+    if let Preview::Text(tp) = preview
+        && !tp.raw
+        && let Some(md) = tp.md.as_mut()
+    {
+        md.ensure(area.width.saturating_sub(2) as usize);
+    }
     let title = match preview {
-        Preview::Text(tp) => format!(
-            " preview  L{}/{} {} ",
-            tp.pane.view.cursor + 1,
-            tp.pane.doc.lines(),
-            tp.pane.view.mode_label()
-        ),
+        Preview::Text(tp) => {
+            let pane = tp.front();
+            let kind = match (&tp.md, tp.raw) {
+                (Some(_), false) => " rendered",
+                (Some(_), true) => " raw",
+                _ => "",
+            };
+            format!(
+                " preview  L{}/{} {}{kind} ",
+                pane.view.cursor + 1,
+                pane.doc.lines(),
+                pane.view.mode_label()
+            )
+        }
         _ => " preview ".to_string(),
     };
     let border = if focused && matches!(preview, Preview::Text(_)) {
@@ -1605,6 +1761,11 @@ fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview, focused:
     frame.render_widget(block, area);
 
     match preview {
+        Preview::Text(tp) if tp.rendered() => {
+            if let Some(md) = tp.md.as_mut() {
+                md.render(frame, inner, focused, None);
+            }
+        }
         Preview::Text(tp) => {
             let segs = &tp.segs;
             tp.pane.render(
@@ -2137,6 +2298,216 @@ mod shed_tests {
     }
 }
 
+#[cfg(test)]
+mod md_preview_tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use kludge_buffer::new_shared_docs;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::{Duration, Instant};
+
+    struct Fx {
+        tab: ExplorerTab,
+        dir: PathBuf,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const DOC: &str = "# Title\n\nSome **bold** text.\n\n- one\n- two\n";
+
+    fn fx(name: &str) -> Fx {
+        let dir = std::env::temp_dir().join(format!("kludge-explorer-md-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.md"), DOC).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let lsp = Arc::new(LspManager::new(rt.handle().clone()));
+        let ctx = SessionCtx::new(dir.clone(), "sh".into());
+        let tab = ExplorerTab::new(Picker::halfblocks(), lsp, ctx, new_shared_docs());
+        Fx { tab, dir, _rt: rt }
+    }
+
+    fn keys(tab: &mut ExplorerTab, s: &str) {
+        for c in s.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            };
+            tab.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+    }
+
+    fn screen(tab: &mut ExplorerTab) -> String {
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| tab.render(f, f.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    /// Poll until the `O` launch reports (a hang-catcher deadline only).
+    fn settle_launch(tab: &mut ExplorerTab) -> (String, bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while tab.launch.is_some() && Instant::now() < deadline {
+            tab.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (m, k) = tab.status.clone().expect("a status");
+        (m, matches!(k, StatusKind::Info))
+    }
+
+    /// Plan test 3: `.md` renders; `r` toggles raw; `V j y` yanks the
+    /// rendered rows.
+    #[test]
+    fn markdown_renders_r_toggles_raw_and_v_j_y_yanks_rendered_rows() {
+        let mut f = fx("render");
+        let regs = Registers::in_memory();
+        f.tab.set_registers(regs.clone());
+        let s = screen(&mut f.tab);
+        assert!(s.contains("Title") && s.contains("====="), "{s}");
+        assert!(!s.contains("# Title") && !s.contains("**bold**"), "{s}");
+        assert!(s.contains("rendered"), "the title says which: {s}");
+        keys(&mut f.tab, "]");
+        assert!(f.tab.preview_focused());
+        // Rows: Title, =====, "", Some bold text., "", - one, - two.
+        keys(&mut f.tab, "jjjVjy");
+        assert_eq!(regs.get(None), "Some bold text.\n");
+        keys(&mut f.tab, "r");
+        let s = screen(&mut f.tab);
+        assert!(s.contains("# Title") && s.contains("**bold**"), "raw: {s}");
+        assert!(s.contains(" raw "), "{s}");
+        keys(&mut f.tab, "ggVy");
+        assert_eq!(regs.get(None), "# Title");
+        keys(&mut f.tab, "r");
+        let s = screen(&mut f.tab);
+        assert!(!s.contains("# Title"), "rendered again: {s}");
+        // The edit keys stay inert; nothing was written.
+        keys(&mut f.tab, "idxpu");
+        assert!(f.tab.edit.is_none() && f.tab.prompt.is_none());
+        assert_eq!(fs::read_to_string(f.dir.join("a.md")).unwrap(), DOC);
+    }
+
+    #[cfg(unix)]
+    fn fake_program(dir: &Path, name: &str, out: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\necho \"$@\" > {}\n", out.display())).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn wait_for(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(t) = fs::read_to_string(path)
+                && t.ends_with('\n')
+            {
+                return t;
+            }
+            assert!(Instant::now() < deadline, "{} never written", path.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `O` with `[ui] markdown_viewer` set runs it with the path (a fake
+    /// viewer records its argv); unset, the OS opener (a fake `open` /
+    /// `xdg-open` first on the child env's PATH); a missing viewer says
+    /// so on the status line.
+    #[cfg(unix)]
+    #[test]
+    fn capital_o_launches_the_viewer_or_the_os_opener() {
+        let mut f = fx("launch");
+        let bin = f.dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let viewer_out = f.dir.join("viewer.txt");
+        let viewer = fake_program(&bin, "fakemd", &viewer_out);
+        let mut cfg = kludge_config::Config::default();
+        cfg.ui.markdown_viewer = format!("{} --watch", viewer.display());
+        f.tab.config_changed(&Arc::new(cfg));
+        keys(&mut f.tab, "O");
+        assert_eq!(
+            settle_launch(&mut f.tab),
+            (format!("opened a.md in {}", viewer.display()), true)
+        );
+        assert_eq!(
+            wait_for(&viewer_out).trim(),
+            format!("--watch {}", f.dir.join("a.md").display())
+        );
+        // From the focused preview too.
+        let _ = fs::remove_file(&viewer_out);
+        keys(&mut f.tab, "]O");
+        settle_launch(&mut f.tab);
+        assert!(wait_for(&viewer_out).contains("a.md"));
+        keys(&mut f.tab, "[");
+
+        // Unset: the OS opener, found on the session's PATH.
+        let opener_out = f.dir.join("opener.txt");
+        fake_program(&bin, markdown::os_opener(), &opener_out);
+        f.tab
+            .ctx
+            .set_child_env(vec![("PATH".into(), bin.display().to_string())]);
+        f.tab
+            .config_changed(&Arc::new(kludge_config::Config::default()));
+        keys(&mut f.tab, "O");
+        let (msg, ok) = settle_launch(&mut f.tab);
+        assert!(ok && msg.contains(markdown::os_opener()), "{msg}");
+        assert_eq!(wait_for(&opener_out).trim(), f.dir.join("a.md").display().to_string());
+
+        // A viewer that isn't there.
+        let mut cfg = kludge_config::Config::default();
+        cfg.ui.markdown_viewer = "kludge-no-such-mdviewer".into();
+        f.tab.config_changed(&Arc::new(cfg));
+        keys(&mut f.tab, "O");
+        assert_eq!(
+            settle_launch(&mut f.tab),
+            (
+                "markdown viewer not found on PATH: kludge-no-such-mdviewer".into(),
+                false
+            )
+        );
+    }
+
+    /// Measurement: a 5k-line markdown file's preview (read + first
+    /// frame) - printed as a PROBE line; the bound is a hang-catcher.
+    #[test]
+    fn probe_a_5k_line_markdown_preview() {
+        let mut f = fx("probe");
+        let mut doc = String::new();
+        for i in 0..1250 {
+            doc.push_str(&format!(
+                "## Part {i}\n\nA paragraph with **bold** and `code` and a [link](https://x.dev/{i}).\n- item\n"
+            ));
+        }
+        assert!(doc.lines().count() >= 5000);
+        fs::write(f.dir.join("big.md"), &doc).unwrap();
+        f.tab.refresh();
+        let at = f.tab.entries.iter().position(|e| e.name == "big.md").unwrap();
+        f.tab.cursor = at;
+        let _ = screen(&mut f.tab); // warm the syntax set
+        let t = Instant::now();
+        f.tab.update_preview();
+        let s = screen(&mut f.tab);
+        let took = t.elapsed();
+        eprintln!(
+            "PROBE files md preview 5k lines: {:.1} ms",
+            took.as_secs_f64() * 1e3
+        );
+        assert!(s.contains("Part 0"), "{s}");
+        assert!(took < Duration::from_secs(10));
+    }
+}
+
 impl ExplorerTab {
     /// This state's "Here" table and its title.
     fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
@@ -2193,6 +2564,11 @@ const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("e", "$EDITOR", "Open the file in $EDITOR"),
     ("o", "OS open", "Open with the OS default app"),
+    (
+        "O",
+        "md viewer",
+        "A markdown file: open it in [ui] markdown_viewer (empty: the OS opener)",
+    ),
     ("Y", "copy path", "Copy the entry's path to the clipboard"),
     (
         "f / /",
@@ -2224,6 +2600,16 @@ const FILES_PREVIEW_HERE: &[kludge_tab_api::HereKey] = &[
         "/ ? n N",
         "search",
         "Search the file forward / back; next / previous",
+    ),
+    (
+        "r",
+        "raw / rendered",
+        "A markdown file: show the raw text / the rendered view",
+    ),
+    (
+        "O",
+        "md viewer",
+        "A markdown file: open it in [ui] markdown_viewer (empty: the OS opener)",
     ),
     ("[ / Esc / h at col 0", "back", "Back to the listing"),
 ];

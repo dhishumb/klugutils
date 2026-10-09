@@ -2,7 +2,14 @@
 
 A lazygit-style browser for the repos under `[git] repos` in the
 `config` document (or whichever repo the tab you came from is
-in). Two views: the **default view** for moving around, and the
+in). It opens on the repo you launched kludge in: the session's
+directory is walked up to the nearest `.git` (a linked worktree or a
+submodule counts as its own checkout), and that repo is selected -
+listed first in the `r` dropdown, marked `(cwd)`, when `[git] repos`
+doesn't name it. Launched outside any repo, the tab shows the first
+configured entry and the status line says `not a git repo: <dir>;
+showing <name>`. A repo you pick from the dropdown stays picked for the
+session. Two views: the **default view** for moving around, and the
 full-tab **review view** for reading a change.
 
 ## Default view

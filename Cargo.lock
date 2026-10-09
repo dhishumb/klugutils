@@ -3752,6 +3752,7 @@ dependencies = [
  "ignore",
  "image",
  "kludge-buffer",
+ "kludge-config",
  "kludge-lsp",
  "kludge-tab-api",
  "ratatui",

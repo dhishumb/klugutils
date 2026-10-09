@@ -97,6 +97,8 @@ searches back (`F1` still opens help); leave it (`h` at column 0, `Esc`,
 | `f`                | Fuzzy file find via `fzf`                       |
 | `/`                | Fuzzy text grep via `fzf`                       |
 | `]`                | Focus the preview: a read-only vim viewer over the file (`[`, `Esc` or `h` at column 0 back) |
+| `r` (focused preview) | A markdown file: raw / rendered (rendered is the default) |
+| `O`                | A markdown file: open it in `[ui] markdown_viewer` (unset: the OS opener) |
 
 ## Files tab — multi-select & file ops
 
@@ -266,6 +268,8 @@ The response pane is replaced with a streaming transcript.
 | `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
 | `:grep [--root <dir>] <pattern>`     | Workspace search modal, Text mode, pre-filled — over `<dir>` when given (`~`, `..`, relative to the project root). See "Workspace search modal" |
 | `:help` / `:h`                       | Pop the global `?` help overlay         |
+| `:preview` / `<leader> m p`          | Rendered markdown of the buffer in a split at the right (follows edits; `<leader> l` focuses it, `:q` there closes it) |
+| `:preview!` / `<leader> m o`         | Open the file in `[ui] markdown_viewer` (unset: the OS opener) |
 
 ### Folding
 
@@ -449,6 +453,8 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 | `s`             | Vector search prompt                           |
 | `P`             | Toggle pin (`*` marker)                                |
 | `f`             | Follow first `[[wiki-link]]` in the body       |
+| `r`             | Detail: raw markdown / rendered (the default)  |
+| `O`             | Open the note (a temp `.md`) in `[ui] markdown_viewer` (unset: the OS opener) |
 | (auto)          | Detail pane shows `<- backlinks (N)` footer when the focused note is referenced elsewhere |
 | `E`             | Bulk-export to a target directory              |
 | `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) - from the list |
