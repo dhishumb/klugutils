@@ -6,6 +6,16 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.29.0] — 2026-10-09
+
+### Upgrading
+
+`git pull && git checkout v3.29.0 && ./scripts/install.sh --upgrade`. Every
+profile gains the empty `ADAPT_*` keys once; the Cloud tab has a fourth
+view (`4 Adapt`, `A` on a provider key in Valkey). Markdown renders in
+the Files preview, `:preview` in the Editor and the Notes detail (`r`
+for raw); set `[ui] markdown_viewer = "mdx"` for `O` / `:preview!`.
+
 ### Added
 
 - **Cloud: the Adapt view (`4`).** One provider of a template-based API
