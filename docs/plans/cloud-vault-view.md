@@ -6,8 +6,8 @@ A fourth Cloud view, `4 Vault`, that logs into HashiCorp Vault with the
 **same AWS credentials the Cloud tab already resolves** (static keys,
 login command or Ping SSO) through Vault's AWS IAM auth method, then
 browses KV v2 secrets: applications, their paths, and the key / value
-data, masked like profile secrets. Read-only against Vault; a secret
-can be copied into a kludge profile.
+data, masked like profile secrets. Strictly read-only: the view is a
+window onto a secret you would otherwise read through a debugger.
 
 ## How the login works (Vault's `aws` auth method, `iam` type)
 
@@ -69,14 +69,10 @@ can be copied into a kludge profile.
   the metadata JSON in the viewer; the table is the read-only vim
   viewer (yank yanks the *real* value of the row under the cursor with
   a status line saying so; `Y` is refused on a masked table).
-- **Copy to profile** `p`: a form (profile, section `http` / `env`,
-  key prefix optional) that writes the secret's pairs into that
-  profile through `EnvStore` as secret-flagged vars (the profile grid's
-  rules), reporting `added N, replaced M`. That is the only write, and
-  it is to kludge's store, not to Vault.
-- **Export** `s`: the secret as `.env` text or JSON with values
-  **masked** unless the form's `reveal` toggle is on (default off; the
-  status line counts secrets as the profile export does).
+- **Read-only, nothing else.** The view exists to read a secret you
+  would otherwise step through in a debugger: no copy-to-profile, no
+  export, no writes anywhere. Yank of the one revealed value under the
+  cursor is the only way a value leaves the screen.
 - `kludge cloud check <profile>` gains a `vault` line: login + `LIST`
   the top level (never a secret read), reporting `vault ok <address>
   role <role> lease 59m` or the Vault error (`permission denied`,
@@ -97,7 +93,7 @@ can be copied into a kludge profile.
 
 `crates/kludge-tab-cloud/src/{vault.rs (client: login, list, read,
 metadata, renew), views/vault.rs, hub.rs (token cache), lib.rs (view 4,
-Here tables), check.rs, mock.rs (fake Vault), export.rs}`,
+Here tables), check.rs, mock.rs (fake Vault)}`,
 `crates/kludge-core/src/{cloud_cmd.rs, app.rs}`, crate `CLAUDE.md`,
 `docs/guides/cloud.md`, `CHANGELOG.md`.
 
@@ -116,8 +112,7 @@ Here tables), check.rs, mock.rs (fake Vault), export.rs}`,
 3. View: `a` prompt lists the application, a permitted top-level list shows under the divider and a forbidden one shows the hint, lazy tree, a secret masked, `v` / `V`
    reveal and un-reveal on leaving, version stepping, `m` metadata,
    yank of the real value with the status line, `Y` refused while
-   masked; `p` writes secret-flagged vars into the chosen profile
-   section; `s` masked by default and real with `reveal`; the glyph
+   masked; no write or export key exists; the glyph
    guard screens (masked and revealed states assert the secret string
    is absent / present on exactly the revealed row).
 4. `kludge cloud check` prints the vault line and never a secret.
@@ -139,7 +134,7 @@ module and the Ping login (`auth/ping.rs`, `auth/saml.rs`) for the
 request-building style, this plan. No `cargo fmt --all`, no `git
 stash` / `git checkout --` / `git restore` / `git reset`; no live
 binary; no network in tests; no Ctrl/Alt; no bare Space; ASCII chrome;
-nothing from Vault written to disk except through `p` into a profile;
+nothing from Vault written to disk, ever;
 no company names, hostnames or real paths in the tree. Gates: `cargo
 test --workspace --no-fail-fast` exits 0, `cargo check
 --no-default-features -p kludge-core --tests`. Report: the login
