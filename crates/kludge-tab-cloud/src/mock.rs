@@ -261,6 +261,7 @@ impl KvBrowser for MockKv {
     }
 
     fn key_type<'a>(&'a self, _a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<String>> {
+        log(&self.calls, format!("TYPE {key}"));
         let t = self.val(key).map_or("none", MockValue::kind);
         ready(Ok(t.into()))
     }
@@ -906,6 +907,7 @@ impl TableStore for MockDynamo {
         table: &'a str,
         key: &'a Value,
     ) -> BoxFut<'a, CloudResult<Option<Value>>> {
+        log(&self.calls, format!("GetItem {table} {key}"));
         let r = self.table(table).map(|(d, items)| {
             let items = items.lock().unwrap_or_else(|e| e.into_inner());
             items
@@ -1022,6 +1024,7 @@ impl Mocks {
             kv: self.kv.clone(),
             s3: self.s3.clone(),
             ddb: self.ddb.clone(),
+            lists: Arc::default(),
         }
     }
 }
@@ -1046,17 +1049,28 @@ pub fn configured_env(profile: &str) -> CloudEnv {
 
 // ---------------------------------------------------------------- Adapt
 
-/// The Adapt fixture's provider store (generic names: real ones come
-/// from the profile).
-pub const ADAPT_PROVIDERS: &str = "providers";
-/// The fixture's RBAC store.
-pub const ADAPT_RBAC: &str = "provider-rbac";
-/// The fixture's install history.
-pub const ADAPT_INSTALLS: &str = "provider-installs";
-/// The fixture's runtime registry.
-pub const ADAPT_RUNTIME: &str = "provider-runtime";
-/// The fixture's live-hash prefix.
-pub const ADAPT_PREFIX: &str = "live:";
+/// The fixture's deployment: its tables are `alpha-adapt-*` (generic
+/// names: real ones are discovered from the table list).
+pub const ADAPT_DEPLOYMENT: &str = "alpha";
+/// The fixture's Valkey namespace (`adaptv2:<env>:<ProviderName>`).
+pub const ADAPT_NS: &str = "adaptv2:dev:";
+/// A hash under the namespace without `metadata.provider_id`.
+pub const ADAPT_NOT_A_PROVIDER: &str = "adaptv2:dev:not-a-provider";
+
+/// The fixture's table for `role`.
+pub fn adapt_table(role: crate::adapt::Role) -> String {
+    format!("{ADAPT_DEPLOYMENT}{}", role.suffix())
+}
+
+/// The fixture's Valkey key of provider `i`.
+pub fn adapt_key(i: usize) -> String {
+    format!("{ADAPT_NS}{}", adapt_provider(i).1)
+}
+
+/// The fixture's user id `n` (`a000001`).
+pub fn adapt_user(n: usize) -> String {
+    format!("a{n:06}")
+}
 
 /// Plain JSON as DynamoDB JSON (`S` / `N` / `BOOL` / `NULL` / `L` / `M`).
 pub fn to_av(v: &Value) -> Value {
@@ -1085,7 +1099,7 @@ pub fn to_item(v: &Value) -> Value {
 /// `(attribute, HASH | RANGE, S | N)`.
 type KeyDefs<'a> = &'a [(&'a str, &'a str, &'a str)];
 
-fn adapt_table(name: &str, keys: KeyDefs, gsis: &[(&str, KeyDefs)]) -> Value {
+fn described(name: &str, keys: KeyDefs, gsis: &[(&str, KeyDefs)]) -> Value {
     let ks = |k: KeyDefs| {
         k.iter()
             .map(|(a, t, _)| json!({"AttributeName": a, "KeyType": t}))
@@ -1109,20 +1123,9 @@ fn adapt_table(name: &str, keys: KeyDefs, gsis: &[(&str, KeyDefs)]) -> Value {
     })
 }
 
-/// [`configured_env`] plus the Adapt keys naming the fixture's tables.
+/// The Adapt fixture needs no profile keys: [`configured_env`].
 pub fn adapt_env(profile: &str) -> CloudEnv {
-    let base = configured_env(profile);
-    let mut env: Vec<(String, String)> = base.env_part().to_vec();
-    for (k, v) in [
-        ("ADAPT_PROVIDER_TABLE", ADAPT_PROVIDERS),
-        ("ADAPT_RBAC_TABLE", ADAPT_RBAC),
-        ("ADAPT_INSTALL_TABLE", ADAPT_INSTALLS),
-        ("ADAPT_RUNTIME_TABLE", ADAPT_RUNTIME),
-        ("ADAPT_LIVE_PREFIX", ADAPT_PREFIX),
-    ] {
-        env.push((k.into(), v.into()));
-    }
-    CloudEnv::new(profile, env, vec![])
+    configured_env(profile)
 }
 
 /// The fixture's provider `i`: its id and name.
@@ -1133,23 +1136,55 @@ pub fn adapt_provider(i: usize) -> (String, String) {
     )
 }
 
-/// `n` providers (`provider-000` ..) across the four tables and the live
-/// hashes, plus `live:orphan-provider` (a hash with no record). Each has
-/// versions `1..=2 + i % 3`, a `$LATEST` record (`latestVersion` the
-/// newest), an RBAC record, installs, a LIVE row and a hash, with the
-/// health cases on the first four:
-/// - `provider-000`: healthy (LIVE = latest = the last COMPLETED install
-///   = the cache's `metadata.version`);
-/// - `provider-001`: `$LATEST` newer than LIVE, the newest install
+/// A fake session token for user `n`: `header.claims.signature`, the
+/// signature holding the marker the screen tests look for (never shown).
+pub fn adapt_jwt(n: usize, exp_s: i64) -> String {
+    let b64 = |v: &Value| {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+    };
+    let claims = json!({
+        "aud": "example-aud",
+        "companyname": "example",
+        "department": format!("dept-{n}"),
+        "email": format!("given{n}.family@example.com"),
+        "employeeid": format!("e{n:04}"),
+        "exp": exp_s,
+        "family_name": format!("Family{n}"),
+        "given_name": format!("Given{n}"),
+        "groups": ["grp-a", "grp-b", format!("grp-{n}")],
+    });
+    format!(
+        "{}.{}.mock-secret-do-not-show-sig{n}",
+        b64(&json!({"alg": "none"})),
+        b64(&claims)
+    )
+}
+
+/// `n` providers (`provider-000` ..) across the five `alpha-adapt-*`
+/// tables, each with its hash `adaptv2:dev:<name>` (plus
+/// `adaptv2:dev:not-a-provider`, a hash without `metadata.provider_id`,
+/// and the string `config:flag`), and the users `a000001` .. `a000003`,
+/// `a000005` (`a000004` is named but not in the user store). Each
+/// provider has versions `1..=2 + i % 3` and a `$LATEST` record created
+/// by `a000001`, updated by `a000002`, notifying `a000003, a000004`; an
+/// RBAC record (ADMIN `a000001`, RELEASE none, READ a group); installs
+/// by `a000001`; a LIVE row. The health cases:
+/// - `provider-000`: healthy;
+/// - `provider-001`: `LATEST` newer than LIVE, the newest install
 ///   FAILED (with an `errorMessage`), LIVE = the COMPLETED one before;
-/// - `provider-002`: disabled with a LIVE runtime, no hash, no RBAC;
-/// - `provider-003`: the hash's `metadata.version` behind LIVE (stale),
-///   a STAGING row too.
+/// - `provider-002`: disabled with a LIVE runtime, no RBAC record;
+/// - `provider-003`: the hash's `metadata.version` behind LIVE, a
+///   STAGING row, no ADMIN user, the LIVE install IN_PROGRESS;
+/// - `provider-004`: its install records carry no `provider_id` (the
+///   index page is empty), the LIVE one resolves by `GetItem`;
+/// - `provider-005`: the LIVE `install_id` has no install record; the
+///   installer `a000005`'s API key has expired.
 ///
-/// `readme` > 0 makes `provider-000`'s `$LATEST` README that many bytes.
-/// Times are relative to now (installs `2h` ago and older).
+/// `readme` > 0 makes `provider-000`'s README (`LATEST` and the hash)
+/// that many bytes. Times are relative to now.
 pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
-    use crate::adapt::{LATEST_VERSION, now_ms};
+    use crate::adapt::{LATEST_VERSION, Role, now_ms};
     let now = now_ms();
     let h = 3_600_000_i64;
     let mut providers = Vec::new();
@@ -1162,24 +1197,24 @@ pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
         let k = 2 + (i % 3) as i64;
         let mappings = |v: i64, big: usize| {
             let readme = if big > 0 {
-                let mut t = format!("# {name}\n\nversion {v}\n");
+                let mut t = format!("# {name}\n\nversion {v}\n\n");
                 let line = "This provider maps the request onto the datasource and back.\n";
                 while t.len() < big {
                     t.push_str(line);
                 }
                 t
             } else {
-                format!("# {name}\n\nversion {v}\n")
+                format!("# {name}\n\nversion {v}\n\n- maps the request\n- maps the response\n")
             };
             json!({
                 "schema": format!("{{\"type\":\"object\",\"version\":{v}}}"),
-                "datasource": format!("{{\"url\":\"https://backend.invalid/{name}\",\"timeout\":{}}}", 10 + v),
+                "datasource": format!("{{\"url\":\"https://backend.example.com/{name}\",\"timeout\":{}}}", 10 + v),
                 "req.j2": format!("{{{{ request.body }}}} v{v}\n"),
                 "res.j2": format!("{{{{ response.body | tojson }}}}\nline 2\nversion {v}\n"),
                 "README": readme,
-                "endpoints": ["/get", "/list"],
             })
         };
+        let big = if i == 0 { readme } else { 0 };
         let record = |v: u64, maps: Value| {
             to_item(&json!({
                 "id": id,
@@ -1189,109 +1224,148 @@ pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
                 "latestVersion": k,
                 "checksum": format!("sha-{i}-{v}"),
                 "changeGroup": format!("cg-{}", i % 5),
-                "acl": "acl-team",
+                "acl": {"BU": [format!("bu-{}", i % 2)]},
                 "workspaces": ["ws-a", "ws-b"],
-                "installNotificationList": ["ops-list"],
+                "installNotificationList": [format!("{}, {}", adapt_user(3), adapt_user(4))],
                 "createdAt": now - (i as i64 + 10) * 24 * h,
-                "createdBy": "user-a",
+                "createdBy": adapt_user(1),
                 "updatedAt": now - (i as i64 + 1) * h,
-                "updatedBy": "user-b",
+                "updatedBy": adapt_user(2),
                 "disabled": i == 2,
-                "disabledBy": if i == 2 { "user-c" } else { "" },
+                "disabledBy": if i == 2 { adapt_user(2) } else { String::new() },
                 "mappings": maps,
             }))
         };
-        providers.push(record(
-            LATEST_VERSION,
-            mappings(k + 1, if i == 0 { readme } else { 0 }),
-        ));
+        providers.push(record(LATEST_VERSION, mappings(k + 1, big)));
         for v in 1..=k {
             providers.push(record(v as u64, mappings(v, 0)));
         }
         if i != 2 {
+            let admins: Vec<String> = if i == 3 {
+                Vec::new()
+            } else {
+                vec![adapt_user(1)]
+            };
             rbac.push(to_item(&json!({
                 "entityId": id,
                 "type": "PROVIDER",
                 "rbac": [
-                    {"role": "ADMIN", "users": ["user-a"], "activeDirectoryGroups": ["grp-admins"]},
-                    {"role": "READ", "users": [], "activeDirectoryGroups": ["grp-all"]},
+                    {"role": "ADMIN", "users": admins, "activeDirectoryGroups": ["grp-admins"]},
+                    {"role": "RELEASE", "users": [], "activeDirectoryGroups": []},
+                    {"role": "READ", "users": [adapt_user(2)], "activeDirectoryGroups": ["grp-all"]},
                 ],
             })));
         }
         let live = if i == 1 { k - 1 } else { k };
+        let installer = if i == 5 { adapt_user(5) } else { adapt_user(1) };
         let install = |n: usize, v: i64, status: &str, ago: i64, err: &str| {
-            to_item(&json!({
-                "id": format!("inst-{i:03}-{n}"),
+            let mut x = json!({
+                "install_id": format!("inst-{i:03}-{n}"),
                 "provider_id": id,
-                "version": v,
                 "status": status,
-                "errorMessage": err,
+                "installedBy": installer,
                 "createdAt": now - ago,
-                "metadata": {"acl": "acl-team", "change_group": format!("cg-{}", i % 5), "installed_at": now - ago, "cm_number": format!("CM{i:04}"), "emergency_install": false},
-            }))
+                "updatedAt": now - ago + 60_000,
+                "metadata": {"acl": {"BU": ["bu-0"]}, "change_group": format!("cg-{}", i % 5), "installed_at": now - ago, "provider_id": id, "version": v},
+            });
+            if !err.is_empty() {
+                x["errorMessage"] = json!(err);
+            }
+            if i == 4 {
+                // Not on the provider-id index (a sparse GSI).
+                x.as_object_mut().unwrap().remove("provider_id");
+            }
+            to_item(&x)
         };
-        if i == 1 {
-            installs.push(install(
-                2,
-                k,
-                "FAILED",
-                2 * h,
-                "template render failed: res.j2 line 3",
-            ));
-            installs.push(install(1, live, "COMPLETED", 30 * h, ""));
-        } else {
-            installs.push(install(1, k, "COMPLETED", 2 * h + i as i64 * 60_000, ""));
-            installs.push(install(0, k - 1, "COMPLETED", 50 * h, ""));
+        match i {
+            1 => {
+                installs.push(install(
+                    2,
+                    k,
+                    "FAILED",
+                    2 * h,
+                    "template render failed: res.j2 line 3",
+                ));
+                installs.push(install(1, live, "COMPLETED", 30 * h, ""));
+            }
+            3 => {
+                installs.push(install(1, k, "IN_PROGRESS", 2 * h, ""));
+                installs.push(install(0, k - 1, "COMPLETED", 50 * h, ""));
+            }
+            _ => {
+                installs.push(install(1, k, "COMPLETED", 2 * h + i as i64 * 60_000, ""));
+                installs.push(install(0, k - 1, "COMPLETED", 50 * h, ""));
+            }
         }
-        let row = |seg: &str, v: i64| {
+        let live_install = if i == 5 {
+            format!("inst-{i:03}-9")
+        } else {
+            format!("inst-{i:03}-1")
+        };
+        let row = |seg: &str, v: i64, inst: &str| {
             to_item(&json!({
                 "provider_id": id,
                 "segment": seg,
                 "name": name,
-                "install_id": format!("inst-{i:03}-1"),
+                "install_id": inst,
                 "createdAt": now - 2 * h,
-                "metadata": {"provider_id": id, "version": v, "acl": "acl-team", "change_group": format!("cg-{}", i % 5), "installed_at": now - 2 * h},
+                "metadata": {"provider_id": id, "version": v, "acl": {"BU": ["bu-0"]}, "change_group": format!("cg-{}", i % 5), "installed_at": now - 2 * h},
                 "mappings": mappings(v, 0),
             }))
         };
-        runtime.push(row("LIVE", live));
+        runtime.push(row("LIVE", live, &live_install));
         if i == 3 {
-            runtime.push(row("STAGING", k));
+            runtime.push(row("STAGING", k, &format!("inst-{i:03}-1")));
         }
-        if i != 2 {
-            let meta = if i == 3 { live - 1 } else { live };
-            let m = mappings(live, 0);
-            let field = |k: &str| m[k].as_str().unwrap_or_default().to_string();
-            keys.insert(
-                format!("{ADAPT_PREFIX}{name}"),
-                (
-                    MockValue::Hash(vec![
-                        ("providername".into(), name.clone()),
-                        ("datasource".into(), field("datasource")),
-                        ("schema".into(), field("schema")),
-                        ("req".into(), field("req.j2")),
-                        ("resp".into(), field("res.j2")),
-                        ("readme".into(), field("README")),
-                        (
-                            "metadata".into(),
-                            json!({"version": meta, "provider_id": id}).to_string(),
-                        ),
-                    ]),
-                    -1,
-                ),
-            );
-        }
+        let meta = if i == 3 { live - 1 } else { live };
+        let m = mappings(live, big);
+        let field = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+        keys.insert(
+            adapt_key(i),
+            (
+                MockValue::Hash(vec![
+                    ("datasource".into(), field("datasource")),
+                    (
+                        "metadata".into(),
+                        json!({"provider_id": id, "version": meta, "acl": {"BU": ["bu-0"]}, "change_group": format!("cg-{}", i % 5), "installed_at": now - 2 * h}).to_string(),
+                    ),
+                    ("schema".into(), field("schema")),
+                    ("req.j2".into(), field("req.j2")),
+                    ("resp.j2".into(), field("res.j2")),
+                    ("README".into(), field("README")),
+                ]),
+                -1,
+            ),
+        );
     }
     keys.insert(
-        format!("{ADAPT_PREFIX}orphan-provider"),
+        ADAPT_NOT_A_PROVIDER.into(),
         (
             MockValue::Hash(vec![
-                ("providername".into(), "orphan-provider".into()),
+                ("README".into(), "# not a provider".into()),
                 ("metadata".into(), json!({"version": 1}).to_string()),
             ]),
             -1,
         ),
     );
+    keys.insert("config:flag".into(), (MockValue::Str("on".into()), -1));
+    let user = |n: usize, key_exp: i64| {
+        to_item(&json!({
+            "userId": adapt_user(n),
+            "apiKey": format!("mock-secret-do-not-show-key{n}"),
+            "apiKeyExpiresAt": key_exp,
+            "session": {
+                "expiresAt": now + 8 * h,
+                "jwt": adapt_jwt(n, (now + 8 * h) / 1000),
+            },
+        }))
+    };
+    let users = vec![
+        user(1, now + 30 * 24 * h),
+        user(2, now + 30 * 24 * h),
+        user(3, now + 30 * 24 * h),
+        user(5, now - 24 * h),
+    ];
     let mut ddb = MockDynamo {
         tables: BTreeMap::new(),
         page: 100,
@@ -1299,45 +1373,42 @@ pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
         bodies: Mutex::new(Vec::new()),
     };
     ddb.add_described(
-        adapt_table(
-            ADAPT_PROVIDERS,
+        described(
+            &adapt_table(Role::Provider),
             &[("id", "HASH", "S"), ("version", "RANGE", "N")],
-            &[
-                ("provider-version-index", &[("version", "HASH", "N")]),
-                ("provider-name-index", &[("name", "HASH", "S")]),
-            ],
+            &[("provider-version-index", &[("version", "HASH", "N")])],
         ),
         providers,
     );
     ddb.add_described(
-        adapt_table(ADAPT_RBAC, &[("entityId", "HASH", "S")], &[]),
+        described(&adapt_table(Role::Rbac), &[("entityId", "HASH", "S")], &[]),
         rbac,
     );
     ddb.add_described(
-        adapt_table(
-            ADAPT_INSTALLS,
-            &[("id", "HASH", "S")],
-            &[
-                (
-                    "provider-id-index",
-                    &[("provider_id", "HASH", "S"), ("createdAt", "RANGE", "N")],
-                ),
-                (
-                    "install-status-index",
-                    &[("status", "HASH", "S"), ("createdAt", "RANGE", "N")],
-                ),
-            ],
+        described(
+            &adapt_table(Role::Install),
+            &[("install_id", "HASH", "S")],
+            &[(
+                "provider-id-index",
+                &[("provider_id", "HASH", "S"), ("createdAt", "RANGE", "N")],
+            )],
         ),
         installs,
     );
     ddb.add_described(
-        adapt_table(
-            ADAPT_RUNTIME,
+        described(
+            &adapt_table(Role::Runtime),
             &[("provider_id", "HASH", "S"), ("segment", "RANGE", "S")],
-            &[("segment-index", &[("segment", "HASH", "S")])],
+            &[],
         ),
         runtime,
     );
+    ddb.add_described(
+        described(&adapt_table(Role::User), &[("userId", "HASH", "S")], &[]),
+        users,
+    );
+    // An unrelated table in the list.
+    ddb.add_table("orders", 0);
     Mocks {
         kv: Arc::new(MockKv {
             keys,

@@ -1,7 +1,9 @@
 //! Valkey: the connections (the profile's own `VALKEY_*` one, then the
 //! stored `cloud/valkey` rows; `@` = this session's, `Enter` connects)
-//! and, once connected, the namespaces (`user:*`, from the keys seen so
-//! far) on the left,
+//! and, once connected, the namespace tree (every `:` segment of the
+//! keys seen so far: `adaptv2:` > `dev:` > ...; `Enter` / `l` expands or
+//! lists a node's keys, `h` collapses, a one-child chain is one row) on
+//! the left,
 //! the keys `SCAN MATCH` finds in the middle (type and TTL filled in by a
 //! follow-up job), the selected key's value on the right. `/` in the
 //! middle filters the loaded keys live and, on `Enter`, becomes the
@@ -12,7 +14,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::{Act, Base, Focus, View, count};
 use crate::connections::{ConnAuth, ConnEntry};
@@ -20,6 +23,14 @@ use crate::detail::Detail;
 use crate::export::{ExportForm, ExportSpec, Pending, file_name};
 use crate::jobs::{Job, Outcome, ViewId, size, ttl_text};
 use crate::valkey::{Typed, badge};
+
+/// A cursor move in the key list opens the detail after this long
+/// without another move (scrolling past keys reads none of them).
+pub const PREVIEW_DELAY: Duration = Duration::from_millis(120);
+
+/// The badges' screenful before the first frame (the pane's height is
+/// known after one).
+const FIRST_SCREEN: usize = 50;
 
 /// A `?` value search.
 #[derive(Debug)]
@@ -45,8 +56,149 @@ pub enum LeftRow {
     Section(ConnAuth),
     /// A connection, by name.
     Conn(String),
-    /// A namespace (`*` = every key).
+    /// A namespace node by its full prefix (`a:b:`; `*` = every key).
     Ns(String),
+}
+
+/// A namespace node: the keys under its prefix, and those whose last
+/// `:` is its own (not under a deeper node).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NsNode {
+    pub count: usize,
+    pub direct: usize,
+}
+
+/// A row of the namespace tree as drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeRow {
+    /// The node's full prefix (`adaptv2:dev:`): what its keys match.
+    pub prefix: String,
+    /// What the row shows: the prefix past its drawn parent's (a merged
+    /// one-child chain shows the whole run, `adaptv2:rest:`).
+    pub label: String,
+    pub depth: usize,
+    pub count: usize,
+    /// Child rows (0: a leaf node).
+    pub children: usize,
+    /// Every drawn ancestor is expanded.
+    pub visible: bool,
+    /// The drawn parent's prefix.
+    pub parent: Option<String>,
+}
+
+/// Count `key` into `nodes`: one node per `:`-terminated prefix.
+pub fn add_to_tree(nodes: &mut BTreeMap<String, NsNode>, key: &str) {
+    let mut last = None;
+    for (i, _) in key.match_indices(':') {
+        let p = &key[..=i];
+        match nodes.get_mut(p) {
+            Some(n) => n.count += 1,
+            None => {
+                nodes.insert(
+                    p.to_string(),
+                    NsNode {
+                        count: 1,
+                        direct: 0,
+                    },
+                );
+            }
+        }
+        last = Some(i);
+    }
+    if let Some(i) = last
+        && let Some(n) = nodes.get_mut(&key[..=i])
+    {
+        n.direct += 1;
+    }
+}
+
+/// The tree's rows in order (the nodes' prefixes sort into a preorder):
+/// a node with no keys of its own and exactly one child is merged into
+/// that child's row. `expanded` holds the drawn rows' prefixes.
+pub fn tree_rows(nodes: &BTreeMap<String, NsNode>, expanded: &HashSet<String>) -> Vec<TreeRow> {
+    let list: Vec<(&str, &NsNode)> = nodes.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let depth = |p: &str| p.matches(':').count() - 1;
+    // Pass 1: each node's child count (the parent is the stack's top).
+    let mut children = vec![0usize; list.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, (p, _)) in list.iter().enumerate() {
+        let d = depth(p);
+        while stack.len() > d {
+            stack.pop();
+        }
+        if let Some(&top) = stack.last()
+            && p.starts_with(list[top].0)
+        {
+            children[top] += 1;
+        }
+        stack.push(i);
+    }
+    // Pass 2: merge one-child chains, place and show the rows.
+    struct At {
+        idx: usize,
+        merged: bool,
+        // For a merged node: what its child inherits.
+        cut: usize,
+        row_depth: usize,
+        visible: bool,
+        parent: Option<String>,
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<At> = Vec::new();
+    for (i, (p, n)) in list.iter().enumerate() {
+        let d = depth(p);
+        while stack.len() > d {
+            stack.pop();
+        }
+        let (cut, row_depth, visible, parent) = match stack.last() {
+            Some(top) if top.merged => (top.cut, top.row_depth, top.visible, top.parent.clone()),
+            Some(top) => {
+                let tp = list[top.idx].0;
+                (
+                    tp.len(),
+                    top.row_depth + 1,
+                    top.visible && expanded.contains(tp),
+                    Some(tp.to_string()),
+                )
+            }
+            None => (0, 0, true, None),
+        };
+        let merged = n.direct == 0 && children[i] == 1;
+        if !merged {
+            out.push(TreeRow {
+                prefix: p.to_string(),
+                label: p[cut..].to_string(),
+                depth: row_depth,
+                count: n.count,
+                children: children[i],
+                visible,
+                parent: parent.clone(),
+            });
+        }
+        stack.push(At {
+            idx: i,
+            merged,
+            cut,
+            row_depth,
+            visible,
+            parent,
+        });
+    }
+    // A merged node's single child is the drawn row: its child count
+    // already is the drawn row's.
+    out
+}
+
+/// `s` with the `SCAN MATCH` glob characters escaped.
+pub fn glob_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The Valkey view.
@@ -62,8 +214,14 @@ pub struct ValkeyView {
     /// The middle rows' keys.
     keys: Vec<String>,
     index: HashMap<String, usize>,
-    /// Namespace (`user:*`) -> keys seen in it.
-    namespaces: BTreeMap<String, usize>,
+    /// Namespace node (`user:`, `user:eu:`) -> keys seen under it.
+    namespaces: BTreeMap<String, NsNode>,
+    /// The drawn tree nodes that are expanded (by prefix).
+    expanded: HashSet<String>,
+    /// The tree as drawn last (`rebuild_left`), by prefix.
+    tree: HashMap<String, TreeRow>,
+    /// The left rows shown with no filter (the collapsed tree's).
+    visible: HashSet<usize>,
     seen: HashSet<String>,
     ns_rows: Vec<LeftRow>,
     /// The connections listed first on the left (`set_conns`).
@@ -72,6 +230,17 @@ pub struct ValkeyView {
     pub connected: Option<String>,
     /// The key the detail pane is for.
     open_key: Option<String>,
+    /// `TYPE` / `TTL` read per key, for the list's lifetime (scrolling
+    /// back reads nothing again; `R` forgets them).
+    meta: HashMap<String, (String, i64)>,
+    /// Keys whose badges are asked (in a batch not answered yet).
+    asked: HashSet<String>,
+    /// The badge batches in flight: a detail request cancels them.
+    badge_cancels: Vec<Arc<AtomicBool>>,
+    /// The detail request in force (an older answer is dropped).
+    detail_req: u64,
+    /// A cursor move's detail, due at that time.
+    preview: Option<(Instant, String)>,
     pub vsearch: Option<ValueSearch>,
     vgen: u64,
 }
@@ -89,19 +258,23 @@ impl Default for ValkeyView {
             keys: Vec::new(),
             index: HashMap::new(),
             namespaces: BTreeMap::new(),
+            expanded: HashSet::new(),
+            tree: HashMap::new(),
+            visible: HashSet::new(),
             seen: HashSet::new(),
             ns_rows: Vec::new(),
             conns: Vec::new(),
             connected: None,
             open_key: None,
+            meta: HashMap::new(),
+            asked: HashSet::new(),
+            badge_cancels: Vec::new(),
+            detail_req: 0,
+            preview: None,
             vsearch: None,
             vgen: 0,
         }
     }
-}
-
-fn namespace(key: &str) -> Option<String> {
-    key.find(':').map(|i| format!("{}*", &key[..=i]))
 }
 
 /// A key's row: the type badge (blank until `TYPE` answers), the key,
@@ -220,12 +393,30 @@ impl ValkeyView {
         }
         // Namespaces only mean something with a connection (or with no
         // connection list at all: the profile's own, as before).
+        let mut visible: HashSet<usize> = (0..rows.len()).collect();
+        self.tree.clear();
         if self.connected.is_some() || self.conns.is_empty() {
+            visible.insert(rows.len());
             rows.push(format!("*  all keys  {}", self.seen.len()));
             keys.push(LeftRow::Ns("*".into()));
-            for (n, c) in &self.namespaces {
-                rows.push(format!("{n}  {c}"));
-                keys.push(LeftRow::Ns(n.clone()));
+            for r in tree_rows(&self.namespaces, &self.expanded) {
+                let mark = match (r.children, self.expanded.contains(&r.prefix)) {
+                    (0, _) => ' ',
+                    (_, true) => '-',
+                    (_, false) => '+',
+                };
+                if r.visible {
+                    visible.insert(rows.len());
+                }
+                rows.push(format!(
+                    "{:indent$}{mark} {}  {}",
+                    "",
+                    r.label,
+                    r.count,
+                    indent = 2 * r.depth
+                ));
+                keys.push(LeftRow::Ns(r.prefix.clone()));
+                self.tree.insert(r.prefix.clone(), r);
             }
         }
         let hay = keys
@@ -237,7 +428,9 @@ impl ValkeyView {
             .collect();
         let ns = keys;
         self.ns_rows = ns;
+        self.visible = visible;
         self.base.left.set_rows_with(rows, hay, true);
+        self.apply_tree_filter();
         // Keep the cursor's row; with none yet, start on the first
         // connection rather than a section header.
         let at = sel
@@ -253,14 +446,49 @@ impl ValkeyView {
     }
 
     fn add_keys(&mut self, keys: &[String]) {
+        let mut grew = false;
         for k in keys {
-            if self.seen.insert(k.clone())
-                && let Some(n) = namespace(k)
-            {
-                *self.namespaces.entry(n).or_default() += 1;
+            if self.seen.insert(k.clone()) {
+                add_to_tree(&mut self.namespaces, k);
+                grew = true;
             }
         }
-        self.rebuild_left();
+        if grew || self.ns_rows.is_empty() {
+            self.rebuild_left();
+        }
+    }
+
+    /// The collapsed tree hides rows; a `/` filter searches every node.
+    fn apply_tree_filter(&mut self) {
+        let only = self
+            .base
+            .left
+            .filter
+            .is_empty()
+            .then(|| self.visible.clone());
+        self.base.left.set_only(only);
+    }
+
+    /// The tree rows (tests and the probe).
+    pub fn tree(&self) -> Vec<TreeRow> {
+        tree_rows(&self.namespaces, &self.expanded)
+    }
+
+    /// Count `keys` into the tree as a SCAN page would (the probe).
+    #[doc(hidden)]
+    pub fn add_keys_for_tests(&mut self, keys: &[String]) {
+        self.add_keys(keys);
+    }
+
+    /// Put the left cursor on the namespace node `prefix`.
+    fn select_ns(&mut self, prefix: &str) {
+        if let Some(i) = self
+            .ns_rows
+            .iter()
+            .position(|r| *r == LeftRow::Ns(prefix.to_string()))
+        {
+            self.base.left.select_row(i);
+        }
     }
 
     fn set_keys(&mut self, keys: Vec<String>, append: bool) {
@@ -274,13 +502,76 @@ impl ValkeyView {
             self.index.insert(k.clone(), base + i);
         }
         self.keys.extend(keys.iter().cloned());
-        let rows = keys.iter().map(|k| key_row(k, None, None)).collect();
+        let rows = keys
+            .iter()
+            .map(|k| match self.meta.get(k) {
+                Some((t, ttl)) => key_row(k, Some(t), Some(*ttl)),
+                None => key_row(k, None, None),
+            })
+            .collect();
         let hay = keys;
         if append {
             self.base.mid.extend_with(rows, hay);
         } else {
             self.base.mid.set_rows_with(rows, hay, false);
         }
+    }
+
+    /// Ask for `key`'s detail now (`Enter`, or a settled cursor move):
+    /// the badge batches not started yet are cancelled, so the detail is
+    /// never behind them.
+    pub fn request_detail(&mut self, key: String, focus: bool) -> Job {
+        self.preview = None;
+        for c in self.badge_cancels.drain(..) {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.detail_req += 1;
+        let full = self.base.detail.as_ref().is_some_and(|d| d.view.full);
+        let mut d = Detail::loading(key.clone());
+        d.view.full = full;
+        self.base.detail = Some(d);
+        if focus {
+            self.base.focus = Focus::Detail;
+        }
+        self.open_key = Some(key.clone());
+        Job::KvInspect {
+            key,
+            request: self.detail_req,
+        }
+    }
+
+    /// The badges of the rows on screen not read or asked yet: one batch
+    /// (one pipeline) per screenful.
+    fn badge_job(&mut self) -> Option<Job> {
+        let p = &self.base.mid;
+        let h = if p.height == 0 {
+            FIRST_SCREEN
+        } else {
+            p.height
+        };
+        let keys: Vec<String> = p
+            .shown
+            .iter()
+            .skip(p.top)
+            .take(h)
+            .filter_map(|&i| self.keys.get(i))
+            .filter(|k| !self.meta.contains_key(*k) && !self.asked.contains(*k))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        for k in &keys {
+            self.asked.insert(k.clone());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.badge_cancels.push(cancel.clone());
+        Some(Job::KvMeta { keys, cancel })
+    }
+
+    /// A cursor move's detail is waiting for its delay.
+    pub fn preview_pending(&self) -> bool {
+        self.preview.is_some()
     }
 
     /// The keys the middle pane lists (filter and hits applied).
@@ -370,7 +661,30 @@ impl View for ValkeyView {
             .selected()
             .and_then(|i| self.ns_rows.get(i).cloned())
         {
-            Some(LeftRow::Ns(ns)) => ns,
+            Some(LeftRow::Ns(ns)) if ns == "*" => ns,
+            Some(LeftRow::Ns(prefix)) => {
+                let row = self.tree.get(&prefix).cloned();
+                // A collapsed node with children: expand it (a second
+                // `Enter` lists its keys).
+                if let Some(r) = &row
+                    && r.children > 0
+                    && !self.expanded.contains(&prefix)
+                    && self.base.left.filter.is_empty()
+                {
+                    self.expanded.insert(prefix.clone());
+                    self.rebuild_left();
+                    self.select_ns(&prefix);
+                    return Act::None;
+                }
+                // Found through a filter: open its ancestors, so it is
+                // still in view once the filter is cleared.
+                let mut up = row.and_then(|r| r.parent);
+                while let Some(p) = up {
+                    self.expanded.insert(p.clone());
+                    up = self.tree.get(&p).and_then(|r| r.parent.clone());
+                }
+                format!("{}*", glob_escape(&prefix))
+            }
             Some(LeftRow::Conn(name)) => return Act::Connect(name),
             Some(LeftRow::Section(a)) => {
                 return Act::Note(format!(
@@ -396,20 +710,89 @@ impl View for ValkeyView {
         else {
             return Act::None;
         };
-        self.base.detail = Some(Detail::loading(key.clone()));
-        self.base.focus = Focus::Detail;
-        self.open_key = Some(key.clone());
-        Act::Run(Job::KvInspect { key })
+        Act::Run(self.request_detail(key, true))
+    }
+
+    fn moved(&mut self, f: Focus) -> Act {
+        if f == Focus::Middle {
+            let key = self
+                .base
+                .mid
+                .selected()
+                .and_then(|i| self.keys.get(i).cloned());
+            self.preview = match key {
+                Some(k) if self.open_key.as_ref() != Some(&k) => {
+                    Some((Instant::now() + PREVIEW_DELAY, k))
+                }
+                _ => None,
+            };
+        }
+        Act::None
+    }
+
+    fn wanted(&mut self) -> Vec<Job> {
+        let mut jobs = Vec::new();
+        if let Some((due, key)) = self.preview.clone()
+            && Instant::now() >= due
+        {
+            jobs.push(self.request_detail(key, false));
+        }
+        if let Some(j) = self.badge_job() {
+            jobs.push(j);
+        }
+        jobs
+    }
+
+    fn busy(&self) -> bool {
+        self.preview_pending()
     }
 
     fn up_mid(&mut self) -> Option<Act> {
         None
     }
 
+    fn left_back(&mut self) -> bool {
+        let Some(LeftRow::Ns(prefix)) = self
+            .base
+            .left
+            .selected()
+            .and_then(|i| self.ns_rows.get(i).cloned())
+        else {
+            return false;
+        };
+        let Some(row) = self.tree.get(&prefix).cloned() else {
+            return false;
+        };
+        let target = if row.children > 0 && self.expanded.remove(&prefix) {
+            prefix
+        } else if let Some(p) = row.parent {
+            self.expanded.remove(&p);
+            p
+        } else {
+            return false;
+        };
+        self.rebuild_left();
+        self.select_ns(&target);
+        true
+    }
+
+    fn filter_changed(&mut self, f: Focus) {
+        if f == Focus::Left {
+            self.apply_tree_filter();
+        }
+    }
+
     fn refresh(&mut self, f: Focus) -> Act {
         match (f, &self.open_key) {
-            (Focus::Detail, Some(k)) => Act::Run(Job::KvInspect { key: k.clone() }),
-            _ => Act::Run(self.scan()),
+            (Focus::Detail, Some(k)) => {
+                let k = k.clone();
+                Act::Run(self.request_detail(k, true))
+            }
+            _ => {
+                self.meta.clear();
+                self.asked.clear();
+                Act::Run(self.scan())
+            }
         }
     }
 
@@ -477,6 +860,7 @@ impl View for ValkeyView {
         if f != Focus::Middle {
             if !self.base.left.filter.is_empty() {
                 self.base.left.set_filter("");
+                self.apply_tree_filter();
             }
             return Act::None;
         }
@@ -524,26 +908,33 @@ impl View for ValkeyView {
                 append,
             } if pattern == self.pattern => {
                 self.add_keys(&page.keys);
-                let meta = page.keys.clone();
                 self.set_keys(page.keys, append);
                 self.cursor = page.cursor;
                 self.base.loaded = true;
-                if meta.is_empty() {
-                    Act::None
-                } else {
-                    Act::Run(Job::KvMeta { keys: meta })
-                }
+                // The badges follow for the rows on screen (`wanted`).
+                Act::None
             }
-            Outcome::KvMeta(m) => {
-                for (k, t, ttl) in m {
+            Outcome::KvMeta { meta, skipped } => {
+                self.badge_cancels.retain(|c| !c.load(Ordering::Relaxed));
+                for k in skipped {
+                    self.asked.remove(&k);
+                }
+                for (k, t, ttl) in meta {
+                    self.asked.remove(&k);
                     if let Some(&i) = self.index.get(&k) {
                         self.base.mid.set_label(i, key_row(&k, Some(&t), Some(ttl)));
                     }
+                    self.meta.insert(k, (t, ttl));
                 }
                 Act::None
             }
-            Outcome::KvDetail { typed, doc, table }
-                if self.open_key.as_deref() == Some(typed.key.as_str()) =>
+            Outcome::KvDetail {
+                request,
+                typed,
+                doc,
+                table,
+            } if request == self.detail_req
+                && self.open_key.as_deref() == Some(typed.key.as_str()) =>
             {
                 let meta = meta_line(&typed);
                 let full = self.base.detail.as_ref().is_some_and(|d| d.view.full);
@@ -610,14 +1001,11 @@ impl View for ValkeyView {
     }
 
     fn left_title(&self) -> String {
+        let top = self.tree.values().filter(|r| r.parent.is_none()).count();
         if self.conns.is_empty() {
-            format!("namespaces  {}", self.namespaces.len())
+            format!("namespaces  {top}")
         } else {
-            format!(
-                "connections {}  namespaces {}",
-                self.conns.len(),
-                self.namespaces.len()
-            )
+            format!("connections {}  namespaces {top}", self.conns.len())
         }
     }
 

@@ -12,6 +12,7 @@ use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
 
 use super::*;
+use crate::auth::CredStore;
 use crate::mock::{MockKv, MockS3, Mocks, configured_env};
 
 fn rt() -> Handle {
@@ -148,7 +149,7 @@ fn three_views_render_with_mocks() {
             && s.contains("[aws]  0")
             && s.contains("[manual]  1")
             && s.contains("@ profile  VALKEY_U")
-            && s.contains("user:*  2")
+            && s.contains("  user:  2")
             && s.contains("zset leaderboard  ttl 90s"),
         "{s}"
     );
@@ -1139,7 +1140,7 @@ fn three_pane_navigation_per_view() {
     switch(&mut t, '1');
     assert_eq!(t.focus(), Focus::Middle);
     press(&mut t, KeyCode::Char('['));
-    // the `profile` connection, `*`, profile:*, queue:*, user:*
+    // the `profile` connection, `*`, profile:, queue:, user:
     typ(&mut t, "jjjj\n");
     settle(&mut t);
     let s = screen(&mut t);
@@ -2417,6 +2418,7 @@ fn a_refused_configured_resource_names_the_permission() {
         kv: mocks.kv.clone(),
         s3: down.clone(),
         ddb: ddb_down.clone(),
+        lists: Default::default(),
     };
     let env = configured_env("dev").with_overrides(
         &[],
@@ -2971,3 +2973,12 @@ fn measure_hash_view_and_filter_parse() {
 
 /// The Adapt view (plan `cloud-adapt-view.md` tests 3 and 4, the probes).
 mod adapt;
+
+/// The Valkey namespace tree (plan `cloud-adapt-view.md` revision 2).
+mod tree;
+
+/// Badges per screenful and the debounced detail.
+mod pipeline;
+
+/// The server-wide `CloudHub` shared by two sessions.
+mod hub;

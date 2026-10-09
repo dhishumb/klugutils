@@ -20,7 +20,8 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 
 | File | What |
 | --- | --- |
-| `lib.rs` | `CloudTab` (the shell: strip, body, status row, keys, jobs, poll), `Backends`, `SystemClip`, `MemClip` |
+| `lib.rs` | `CloudTab` (the shell: strip, body, status row, keys, jobs, poll; `new(kv, rt, ctx, hub)`, `over_hub` for tests), `Backends` (`kv` / `s3` / `ddb` + `lists: Arc<hub::ListCache>`), `SystemClip`, `MemClip` |
+| `hub.rs` | `CloudHub` (server-wide: `creds()`, `backends()`, `valkey()` pool, `http()`; `new(kv)`, `with_parts`, `with_pool`), `ListCache` (`get` / `put` / `invalidate` by `profile_print(env)` + region + service, `LIST_TTL` 60 s), `Listed::{Buckets, Tables}` |
 | `auth/mod.rs` | `CloudEnv` (profile vars: `env` part, then `http`), `Creds` (redacted `Debug`), `CredInfo`, `AuthError`, `CredentialSource`, `source_for`, `CredCache` |
 | `auth/sigv4.rs` | `hmac_sha256`, `uri_encode`, `AmzTime`, `sign` (header form), `presign` (query form), `elasticache_token` |
 | `auth/static_keys.rs` | `StaticKeys` |
@@ -33,17 +34,17 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db, cache, serverless }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
 | `aws.rs` | `Access` (env + creds for one call; `region()`, `region_for(service)`), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
 | `scoped.rs` | Resource-scoped browsing: `split_names`, `bucket_name`, `configured_buckets` / `configured_tables`, `prefix_account` / `prefix_buckets`, `is_access_denied`, `hint`, `list_buckets` / `list_tables` (what the `S3Buckets` / `DdbTables` jobs run) |
-| `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser`, `inspect` (JSON body: value search, export), `inspect_typed` / `typed_page` -> `Typed { kind, ttl, encoding, memory, len, shape: Shape, next: Option<PageAt> }`, `badge`, `TYPED_PAGE` (200) / `STREAM_LAST` (100), `RealValkey`; `#[cfg(test)] fake` (the loopback fake Valkey of every type, many connections, `MEMORY` refused) |
+| `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser` (+ `typed_fast` / `meta_fast`, default `None`), `inspect` (JSON body: value search, export), `inspect_typed` (fast path, else `inspect_typed_serial`) / `typed_page` -> `Typed { kind, ttl, encoding, memory, len, shape: Shape, next: Option<PageAt> }`, `meta_batch` (the badges), `badge`, `TYPED_PAGE` (200) / `STREAM_LAST` (100), `Conn::pipeline`, `RealValkey` (the pool: `Slot::{List, Detail}`, `command` / `command_on` / `pipeline`, `connects`, `entries`, `POOL_IDLE`), `typed_on` (the two-pipeline detail); `#[cfg(test)] fake` (the loopback fake Valkey of every type, many connections, `MEMORY` refused; `serve_with(keys, latency)` -> `Fake { port, log, batches, accepts }`); `pipeline_tests` |
 | `filter_expr.rs` | DynamoDB condition expressions typed with literals: `parse` -> `Cond` (`Operand`, `Lit`, `Seg`, `Cmp`, `Func`), `render` with `Placeholders` (`#n` / `:v`, or `#k` / `:k` for a key condition), `compile` -> `Compiled { expression, names, values, cond, source }`, `matches` (evaluates a `Cond` on a DynamoDB-JSON item: the mocks) |
 | `s3.rs` | `ObjectStore` (+ `probe`, default over `list`), `parse_buckets` / `parse_list` / `parse_error` / `error_line`, `request` / `list_request` / `probe_request`, `RealS3` |
 | `dynamo.rs` | `TableStore`, `TableDesc` (+ `indexes: Vec<IndexDef>`, `attr_types`, `keys_of(index)`, `attr_type`), `ItemSource::{Scan(Option<Compiled>), Query(QuerySpec)}`, `QuerySpec`, `scan_body` / `query_body` (the request bodies; the mock logs them), `parse_tables` / `parse_describe` / `describe_table` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
-| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Adapt`), `Job`, `Outcome` (incl. partial `Progress` / `KvValueHits`), `execute(job, b, a, cwd, progress)`, page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag, work: AdaptWork }` -> `Outcome::Adapt { tag, result: Result<AdaptData, String> }` (`adapt_work`) |
-| `adapt.rs` | The Adapt model: profile keys (`SEED_KEYS`, `REQUIRED_KEYS`, `INDEX_KEYS`, `PROFILE_KEYS`), `AdaptConfig::from_env`, `parse_extra` / `ExtraTable`, the queries (`key_query`, `latest_query`, `versions_query`, `rbac_query`, `installs_query`, `segment_query`, `runtime_query`, `extra_query`; `LIST_FIELDS` / `RUNTIME_FIELDS` projections), `LATEST_VERSION` / `is_latest`, `Provider` / `Runtime` / `Install` / `Cache`, `Loaded`, `Row` / `join`, `CacheCol` / `cache_col`, `health` (`Facts` -> `Flag { Level, text }`), `age` / `ago` / `stamp` / `when`, `mapping_keys` / `mapping_text` / `mappings_doc` / `unified`, `combined`; tests in `adapt/tests.rs` |
-| `views/` | `View` trait (+ `initial_act`, `widths`, `moved`) + `Base` (left / mid `Pane`, `detail`, `Focus` = Left / Middle / Detail, loaded, loading, paging, load_all), `Act` (+ `Batch`), `FormKind` (+ `DdbQuery`, `is_write`), `count`; `adapt.rs` (`AdaptView`: the provider list, `Selected`, `Section`, `Sort`, `Pick`, the section docs, `enter` / `pop_drill`, `wanted`, `header`); `valkey.rs` (namespaces, keys, `ValueSearch`, `key_row`, `meta_line`), `s3.rs` (buckets, prefixes with a scroll stack), `dynamo.rs` (tables, items, `source`, the query form: `qf`, `query_form`, `sync_query_form`, `spec_from_form`, `key_literal`) |
+| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Adapt`), `Job` (`KvMeta { keys, cancel }`, `KvInspect { key, request }`), `Outcome` (incl. partial `Progress` / `KvValueHits`; `KvMeta { meta, skipped }`, `KvDetail { request, .. }`), `execute(job, b, a, cwd, progress)`, `cached_buckets` / `cached_tables` (the hub's list cache), page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag::{Open, Tables, Part}, work: AdaptWork::{Query, Get, Tables, Hash} }` -> `Outcome::Adapt { tag, result: Result<AdaptData::{Items, Got, Tables, Hash}, String> }` (`adapt_work`) |
+| `adapt.rs` | The Adapt model: `Role` (`suffix`, `key`, `label`), `AdaptConfig::from_env` (overrides), `PROFILE_KEYS`, `discover` -> `Tables` (`of`, `failed`), `key_parts`, `Hash` (`provider_id`, `metadata_version`), the requests (`key_query`, `versions_query`, `runtime_query` + `RUNTIME_FIELDS`, `installs_query`, `rbac_key` / `install_key` / `user_key`), `LATEST_VERSION` / `is_latest` / `version_label`, `Runtime` / `Install` / `RoleUsers` / `roles` / `notify_ids`, `Loaded`, `Tags` / `people`, `jwt_claims` / `shown_claims` / `mask_user` / `Person` / `MASKED` / `epoch_ms`, `health` (`Facts` -> `Flag { Level, text }`), `age` / `ago` / `stamp` / `when`, `mapping_keys` / `mapping_text` / `mappings_doc` / `unified`; tests in `adapt/tests.rs` |
+| `views/` | `View` trait (+ `initial_act`, `widths`, `moved`, `left_back`, `filter_changed`, `wanted`, `busy`) + `Base` (left / mid `Pane`, `detail`, `Focus` = Left / Middle / Detail, loaded, loading, paging, load_all), `Act` (+ `Batch`, `Show(ViewId)`), `FormKind` (+ `DdbQuery`, `is_write`), `count`; `adapt.rs` (`AdaptView`: `request_open`, `Open` (the provider's stores), `Section`, `Item`, `items_of`, `detail_of`, `diff` / `pop_drill`, `combined`, `header`, `README_WIDTH`); `valkey.rs` (the namespace tree: `NsNode`, `add_to_tree`, `tree_rows` -> `TreeRow`, `glob_escape`; keys, badges per screenful, `request_detail`, `PREVIEW_DELAY`, `ValueSearch`, `key_row`, `meta_line`), `s3.rs` (buckets, prefixes with a scroll stack), `dynamo.rs` (tables, items, `source`, the query form: `qf`, `query_form`, `sync_query_form`, `spec_from_form`, `key_literal`) |
 | `window.rs` | `Pane` (windowed list; lowercased `hay` per row; incremental live filter; `only` restriction; `Prompt` row; `footer` on the bottom border), `sanitize`, `border` |
 | `detail.rs` | `Detail`: the response viewer over `kludge_buffer::json_view` (`JsonDoc` + `DocView`), meta line, raw form (`r`), `.` path filter thread, S3 `Ranged` reads, a Valkey `KvTable` (`cell`, `TABLE_HEAD`, `CELL_MAX`; `.` row filter, `Enter` zoom, `m` -> `DetailAct::MoreKv`); `DetailAct` |
 | `export.rs` | `ExportSpec`, `Format`, `run` (create_new / overwrite, cancel, progress), CSV / JSON lines writers, `ExportForm` (path + choices chooser), `Pending`, `resolve`, `file_name` |
-| `mock.rs` | Adapt: `adapt_mocks(n, readme)` (n providers over four tables + the live hashes, the health cases on the first four, `live:orphan-provider`), `adapt_env`, `adapt_provider`, `to_item` / `to_av`, the `ADAPT_*` fixture names; `MockDynamo::query` honours `ProjectionExpression`; `MockKv` logs `HGETALL` / `HGET`. `MockKv` (`get_delay`; `typed()` adds a stream and 450-element collections; ranges honoured) / `MockS3` / `MockDynamo` (`add_table`, `add_described`, `bodies()`: every `Scan` / `Query` body; a filtered scan and a query evaluated with `filter_expr::matches`, sorted by the sort key, `ScanIndexForward` honoured), `orders_fixture` (a `DescribeTable` with two GSIs and an LSI + 250 items), call logs, `Mocks` (`sample`, `typed`), `configured_env`, `Down`, `MemStore` (an in-memory `KvStore`), `login_script` / `script_runs` (a counting `CLOUD_LOGIN_CMD`) - not `cfg(test)`: kludge-core's tests and glyph guard use them |
+| `mock.rs` | Adapt: `adapt_mocks(n, readme)` (n providers over the five `alpha-adapt-*` tables + their hashes `adaptv2:dev:<name>`, `adaptv2:dev:not-a-provider`, `config:flag`, users `a000001`..`a000003` / `a000005`; the health cases on the first six), `adapt_env`, `adapt_provider`, `adapt_key`, `adapt_user`, `adapt_jwt`, `adapt_table(role)`, `to_item` / `to_av`, `ADAPT_DEPLOYMENT` / `ADAPT_NS` / `ADAPT_NOT_A_PROVIDER`; `MockDynamo::query` honours `ProjectionExpression`, `get_item` logs `GetItem <table> <key>`; `MockKv` logs `TYPE` / `HGETALL` / `HGET`. `MockKv` (`get_delay`; `typed()` adds a stream and 450-element collections; ranges honoured) / `MockS3` / `MockDynamo` (`add_table`, `add_described`, `bodies()`: every `Scan` / `Query` body; a filtered scan and a query evaluated with `filter_expr::matches`, sorted by the sort key, `ScanIndexForward` honoured), `orders_fixture` (a `DescribeTable` with two GSIs and an LSI + 250 items), call logs, `Mocks` (`sample`, `typed`), `configured_env`, `Down`, `MemStore` (an in-memory `KvStore`), `login_script` / `script_runs` (a counting `CLOUD_LOGIN_CMD`) - not `cfg(test)`: kludge-core's tests and glyph guard use them |
 
 ## Credentials
 
@@ -275,7 +276,11 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
   200), `Set` (`SSCAN COUNT 200`, up to 10 calls to fill a page),
   `Stream` (`XREVRANGE + - COUNT 100`), `Other` (gone / unknown) - and
   `next: Option<PageAt::{List(rank), Set(cursor), Zset(rank)}>`
-  (`typed_page` reads the page at one: `m`).
+  (`typed_page` reads the page at one: `m`). A client that pipelines
+  answers `typed_fast` / `meta_fast` (`RealValkey`); the mocks and
+  `Down` answer `None` and the free functions ask call by call
+  (`inspect_typed_serial`, `meta_batch`'s loop) - see "Valkey
+  pipelining and the pool".
   Target: `VALKEY_URL` (`redis://` / `rediss://`, `user:pass@`, `/db`)
   wins; else `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_USER` with the IAM
   token as the `AUTH` password (`VALKEY_CACHE`, default the host's first
@@ -283,9 +288,9 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
   `VALKEY_TIMEOUT_MS` (100..=120000, default 5000; `Target::timeout`)
   bounds the TCP connect, the TLS handshake and every read (was a fixed
   15 s).
-  `RealValkey` keeps one connection per session, reopened when the
-  target / credentials change or after an I/O error (a server error
-  reply keeps it).
+  `RealValkey` is the server-wide pool (one per `CloudHub`): an entry
+  per connection fingerprint with a list and a detail connection,
+  reopened after an I/O error (a server error reply keeps it).
 - **`ObjectStore`**: `list_buckets`, `list` (prefix, delimiter,
   continuation), `head`, `get_range`, `put` (<= 5 MB), `delete`,
   `probe` (`ListObjectsV2 max-keys=1`, `kludge cloud check`; the
@@ -503,139 +508,250 @@ export form take the first line; otherwise the focused pane's prompt
 
 ## The Adapt view (`adapt.rs`, `views/adapt.rs`)
 
-Plan: `docs/plans/cloud-adapt-view.md`. Reached **only** through `A` on
-a key in the Valkey view (no digit, no `]` / `[` cycling; the view row
-shows `1 Valkey  2 S3  3 DynamoDB` and appends ` Adapt ` only while it
-is open). `Esc` on the provider list with nothing to close (no filter,
-no popup, the list focused) and `[` from the list go back to the view
-it was opened from (`adapt_from`, `enter_adapt` / `leave_adapt`). One gateway
-provider across the provider store (`$LATEST` + numbered versions),
-the RBAC store, the install history, the runtime registry and the
-Valkey hash. **Read-only always** (no `D` / `P`, `allow_writes` or
-not). No company or real table names anywhere: the tables come from
-the profile; the fixture's are `providers` / `provider-rbac` /
-`provider-installs` / `provider-runtime`, prefix `live:`.
+Plan: `docs/plans/cloud-adapt-view.md` (revision 2). **One provider**,
+opened by `A` on its Valkey hash in the keys pane (no digit, no `]` /
+`[` cycling; the view row shows `1 Valkey  2 S3  3 DynamoDB` and appends
+` Adapt ` only while it is open). `Esc` on the sections with nothing to
+close and `[` from them go back to the view it was opened from
+(`adapt_from`, `enter_adapt` / `leave_adapt`). **Read-only always.** No
+company or real table names anywhere: the tables are discovered; the
+fixture's are `alpha-adapt-*`, its keys `adaptv2:dev:<name>`, its users
+`a000001`.., emails `@example.com`.
 
-- **Profile keys** (`adapt::PROFILE_KEYS`, all in `auth::PROFILE_KEYS`,
-  so an edit starts every view over): required
-  `ADAPT_PROVIDER_TABLE ADAPT_RBAC_TABLE ADAPT_INSTALL_TABLE
-  ADAPT_RUNTIME_TABLE ADAPT_LIVE_PREFIX`; optional `ADAPT_VALKEY` (a
-  connection alias resolved with `connections::resolve`; default the
-  Valkey view's `valkey_target`), `ADAPT_EXTRA_TABLES`
-  (`label:table:keyattr[:gsi]`, commas / newlines; a bad entry is a
-  "not configured" line), `ADAPT_INDEX_VERSION / _NAME / _INSTALL /
-  _SEGMENT` (defaults `provider-version-index provider-name-index
-  provider-id-index segment-index`; the name index is configurable but
-  unused - the `$LATEST` list covers lookups by name). The seven
-  `SEED_KEYS` are in `CLOUD_SEED_KEYS` (kludge-profiles) and reach older
-  profiles once by `cloud_keys_v4` (kludge-storage). `AdaptConfig::
-  from_env` -> `Err(lines)` names each missing key (`KEY  what
-  (missing)`); `CloudTab::adopt_env` hands the view `set_config`.
-  `configured(Adapt)` = AWS configured and a config; `not_configured`
-  lists the missing keys, the optional ones, and the credentials lines
-  when those are missing too.
-- **Jobs**: one `Job::Adapt { tag, work }` per store read, run by
-  `jobs::adapt_work`: `AdaptWork::Query { table, specs, pages }` (each
-  spec paged up to `pages`; items made plain on the worker),
-  `Scan { pattern }` (`SCAN MATCH` to the end), `Hash { key }`
-  (`HGETALL`; empty = missing), `Field { keys, field }` (`HGET` each). A
-  store's error is the outcome's `result: Err` - never the job's - so
-  one store down never blocks the others; a credentials failure comes
-  back the same way (`run` maps it, `merge_done` still sets the status
-  / auth note) and a dropped worker too (`Reply::adapt`). Valkey work
-  runs over `adapt_valkey_target()`; no connection answers the tag with
-  the reason without running. `Job::needs_creds`: Valkey work per
-  `valkey::needs_creds`, DynamoDB always.
-- **Queries** (`key_query(attr, lit, index, forward, limit,
-  projection)`: `#k0 = :k0`, `ProjectionExpression` with `#p..`):
-  `latest_query` (`version = 2^53-1` on the version index, pages of
-  1000, `LIST_FIELDS` = all but `mappings`), `segment_query` (`LIVE` /
-  `STAGING` on the segment index, `RUNTIME_FIELDS`), `installs_query`
-  (`provider_id` on the install index, newest first: `Limit 1` for the
-  list column, 50 for the section), `versions_query` (`id` by PK, newest
-  first, 100 - `$LATEST` first, with `mappings`), `rbac_query`
-  (`entityId`), `runtime_query` (`provider_id` by PK), `extra_query`.
-  Never a `Scan`.
-- **The list** (`AdaptView`): `initial_act` = three jobs (providers,
-  cache keys, registry); each merge `rebuild`s `rows = join(providers,
-  keys, prefix)` (by name, exactly then ignoring case; Valkey-only rows
-  have no provider; sorted by name), applies the `Sort` (`s`: name,
-  updated desc, last install desc), relabels, keeps the cursor on its
-  provider, and resolves a pending `Pick`. Columns (`header()` /
-  `row_label`, widths `W_*`): name 15, id 6 (`~` marks a cut), latest,
-  change group, state (`active` / `disabled` / `no row`), runtime (`LIVE
-  v3` / `STG v4` / `-`), last install (`STATUS age`), cache
-  (`CacheCol`: `...` / `missing` / `ok` / `stale` / `?`); `...` pending,
-  `!` failed. Lazy columns: `poll` asks `wanted()` for the rows on
-  screen (`Pane::top` / `height`) not asked yet: one `LastInstalls(ids)`
-  job (a `Limit 1` query each) and one `CacheMeta(keys)` job (`HGET
-  metadata`). The left footer names a failed list store. The header row
-  is drawn above the panes, cut to the list's width. Widths follow the
-  focus (`widths`: `66 12 22` on the list, `30 14 56` otherwise).
-- **Sections** (`select(i)`, `Enter`, or `A` on a prefixed key): `generation` bumps (an
-  older section answer is dropped), `Selected` gets every store
-  `Pending` (a Valkey-only row: `Skip`), one job per store, the middle
-  lists `Section`s (+ one per extra table) with labels that count / flag
-  (`relabel_sections`), and `show_section` draws Overview at once from
-  the list's record. `j` / `k` in the middle (`View::moved`) show the
-  section; a store's answer (`merge_part`) relabels and redraws the
-  shown section in place (`Detail::replace`, cursor kept; under a drill
-  the saved section is updated). Section text is `Doc` (lines + the
-  `Target` lines `Enter` opens); the detail is the stock read-only
-  viewer over `JsonDoc::plain`. `enter(line)` (the tab routes `Enter` in
-  the Adapt detail there first, unless typing / pending / drilled):
-  `Version` -> `unified(mappings_doc(v), mappings_doc($LATEST))`
-  (`similar`, 3 lines of context); `Install` -> `status`,
-  `errorMessage`, the pretty record; `Runtime` / `CacheField` /
-  `Mapping` (README as text) / `Extra` -> `JsonDoc::build` of it. The
-  section's detail is kept in `drill`; `DetailAct::Back` (Esc chain, `h`
-  at col 0, Backspace) pops it first.
-- **Health** (`adapt::health`, six flags in order): `$LATEST`'s
-  `latestVersion` > LIVE (or no LIVE row); LIVE != the last COMPLETED
-  install (or none completed); cache missing while LIVE exists; cache
-  `metadata.version` != LIVE; no RBAC record; disabled with a LIVE row.
-  `Level::{Ok, Warn, Unknown}` (`[ok]` / `[warn]` / `[?]`): a check whose
-  store is pending / failed / skipped says which (`runtime failed:
-  ..`).
-- **Export** (`s` on the sections / detail; on the list `s` sorts):
-  `Pending::Adapt { provider, section }`, choice `what` (`provider` /
-  `section`) -> `ExportSpec::Text`. `combined` = `{name, provider, rbac,
-  versions, installs, runtime, cache: {key, field_sizes, metadata},
-  health}` - never the hash's values.
-- **`A`** (`open_in_adapt`, the Valkey keys pane only): the key minus
-  `ADAPT_LIVE_PREFIX` -> `Pick::Name`, `pick` opens it now or once the
-  list is in; any other key (or none, e.g. Valkey down) opens Adapt on
-  the list (focus Left, a note naming the key). Not configured: Adapt
-  shows its missing keys. The DynamoDB items have no `A` (`Pick::Id`
-  stays for the view's API).
-- **Not done**: the status column is not coloured (the shared viewer
-  has no per-line style); the name index is unused; versions / installs
-  are one page.
+- **Entry** (`open_in_adapt`): `A` runs `Job::Adapt { tag: Open { key,
+  request }, work: Hash { key } }` (`HGETALL` on the Valkey view's
+  connection - `adapt_valkey_target` = `valkey_target`); the view's
+  merge opens the provider when the hash's `metadata` (JSON) has a
+  `provider_id` (`Act::Show(ViewId::Adapt)`), else the status line says
+  `A: not an Adapt provider hash (no metadata.provider_id)` (`A: <key>
+  is no hash: ...` for a missing / non-hash key, `A: <key>: <error>` on
+  a failure) and the tab stays. An older `request` is dropped. The
+  header row above the panes reads `Adapt: <name> (<env>)  provider_id
+  <pid>  key <key>` (`key_parts`: the key's last segment and the one
+  before). `R` re-reads the hash and every store (`refresh` ->
+  `request_open`; the table list too: the tab invalidates the hub's
+  list cache, the view its memo).
+- **Tables are discovered** (`adapt::discover(names, cfg, env)`): each
+  `Role` (`Provider Rbac Install Runtime User`) has a suffix
+  (`-adapt-provider-store`, `-adapt-rbac-store`,
+  `-adapt-provider-install-store`, `-adapt-runtime-registry`,
+  `-adapt-user-store`). The names come from `AdaptWork::Tables`
+  (`jobs::cached_tables`: the hub's list cache, else
+  `scoped::list_tables` - `DYNAMODB_TABLES` when set, else `ListTables`),
+  asked once per session (`AdaptView::table_list`, kept across opens)
+  and only when a role is not overridden (`AdaptConfig::needs_list`).
+  **The rule:** every match's prefix (the name minus the suffix) is a
+  candidate deployment; the one covering the most roles wins (ties: the
+  one with a `-` / `_` / `.` word equal to the key's environment, then
+  the alphabetically first); each role takes its match sharing the
+  longest common prefix with it; one match is taken as is. Several
+  matches -> the status line `Adapt: N deployments match; using
+  <prefix>-adapt-* (K of 5 roles; also: ..)` (`Tables::note`). No match
+  -> that role's section reads `no table ending <suffix>` and the rest
+  load. A failed list -> `the table list failed: <e> (or set <KEY>)`.
+  **Overrides** `ADAPT_PROVIDER_TABLE ADAPT_RBAC_TABLE ADAPT_INSTALL_TABLE
+  ADAPT_RUNTIME_TABLE ADAPT_USER_TABLE` (+ `ADAPT_INDEX_INSTALL`, default
+  `provider-id-index`) win when set (`adapt::PROFILE_KEYS`, in
+  `auth::PROFILE_KEYS`; none is seeded - `cloud_keys_v5` removed the
+  v3.29 seed). `ADAPT_LIVE_PREFIX` / `ADAPT_VALKEY` /
+  `ADAPT_EXTRA_TABLES` are gone.
+- **The join** (one job per store, `AdaptTag::Part { generation, part }`;
+  all `Query` / `GetItem`, never a `Scan`): `pid` = `metadata.provider_id`;
+  `Versions` = Query `id = pid` on the provider store, newest first, 100
+  (`LATEST` sorted first); `Rbac` = GetItem `{entityId: pid}`; `Runtime`
+  = Query `provider_id = pid` (`RUNTIME_FIELDS`, no mappings); `Installs`
+  = Query `provider_id = pid` on the install index, newest first, 50;
+  then (`follow_ups`, after each answer) `RuntimeInstalls(ids)` = GetItem
+  `{install_id}` for each id the registry names (asked once each: a LIVE
+  row resolves even when the index page lacks it) and `Users(ids)` =
+  GetItem `{userId}` for each id met not asked yet (`Open::people`:
+  `createdBy` / `updatedBy` / `disabledBy` / `installNotificationList`
+  split on `,` of the LATEST record, every install's `installedBy`, the
+  RBAC users). GetItem one by one (no BatchGetItem on the trait). A
+  store's error is its section's (`Loaded::Failed`); a missing table
+  `Loaded::Skip(<why>)`.
+- **Layout** (`widths` `18 38 44`): sections (`Provider N`, `Access N`,
+  `Installs N`, `Runtime LIVE vN`, `People N[ !| ...]`, `Cache N`,
+  `Health K!|ok`; `...` pending, `!` failed, `-` no table) | the
+  section's items (`items_of`) | the item's detail (`detail_of`, the
+  read-only viewer). `j` / `k` on the sections (`moved(Left)` ->
+  `show_items`) refill the middle, on the items (`moved(Middle)` ->
+  `show_item`) the detail; `/` on the sections moves the cursor
+  (`filter_changed`). A store's answer relabels the sections and
+  refills the shown section (`refresh(touched)`); the detail is rebuilt
+  only when a store it reads moved (`Item::reads` -> `revs`) and kept
+  (folds, cursor) when its text is the same. Items:
+  - Provider: versions `LATEST` / `v3` .. (`<label> <ago>  by <who>`);
+    detail = the record as pretty JSON with `"mappings": {` **folded**
+    (`fold_mappings`; `z a` opens); `d` on a numbered version (items or
+    detail) diffs its `mappings_doc` against LATEST's (`unified`, over
+    the detail; `Esc` / `h` back: `drill`).
+  - Access: one row per RBAC role (`ADMIN    1 user`) and `BU / acl`;
+    detail = the role's users through the user store (`Person::line`:
+    `a000001  Given Family  dept  email`, `(not in the user store)`) and
+    its groups; `BU / acl` = LATEST's `acl` / `changeGroup` / `workspaces`
+    and each role's groups.
+  - Installs: `STATUS  vN  <ago>  by Given Family (id)[  !]`; detail =
+    `errorMessage` first when present, status / version / installed /
+    id, then the record.
+  - Runtime: `LIVE     v3    install <id>  <ago>` / `STAGING  (none)`
+    (`short_id`: 8 chars + `..` past 10); detail = the registry record
+    and `== install <id> ==` with the resolved install record (or `no
+    install record ...`).
+  - People: `id  name  tags` (`Tags::label`: `created updated disabled
+    installed xN <ROLE..> notify`); detail = `user_text` from the
+    **masked** record (`Person::from_record` -> `mask_user`): `apiKey`
+    and any key named like a token / secret / password -> `********
+    (hidden)`; the session's `jwt` -> `jwt_claims` (`shown_claims`:
+    `name email department employeeid exp expired groups_count groups`,
+    a JWT string's payload base64url-decoded, never the token or other
+    claims); dates with `EXPIRED`. A user id with no row: `not in the
+    user store`.
+  - Cache: the hash's fields `field  size  preview`; detail =
+    `JsonDoc::build` (JSON pretty), `README` rendered
+    (`kludge_buffer::markdown::layout(v, README_WIDTH = 100).text`).
+  - Health (`adapt::health`, seven flags in order): LATEST's
+    `latestVersion` newer than LIVE (or no LIVE row / no LATEST); the
+    LIVE install not COMPLETED; LIVE != the cache's `metadata.version`;
+    no RBAC record / no ADMIN user; disabled with a LIVE runtime; a
+    runtime `install_id` with no install record; an installer or admin
+    whose API key / session has expired (`Person::expired`, dates only).
+    `Level::{Ok, Warn, Unknown}` (`[ok]` / `[warn]` / `[?]`): a check
+    whose store is not in says which (`runtime failed: ..`).
+- **Export** (`s`, any pane): `Pending::Adapt { provider, section }`,
+  choice `what` (`provider` = `combined()`: `{key, name, env,
+  provider_id, tables, versions, rbac, runtime, installs,
+  runtime_installs, users (masked records / {missing}), cache: {key,
+  field_sizes, metadata}, health}` - the hash's values never; `section`
+  = what the detail shows).
+- **Not done**: the status words are not coloured (the viewer has no
+  per-line style); versions / installs are one page; the README is laid
+  out at a fixed width.
+
+## The Valkey namespace tree (`views/valkey.rs`)
+
+The left pane's namespaces are a tree over every `:` segment of the keys
+seen (`add_to_tree` per new key into `namespaces: BTreeMap<prefix,
+NsNode { count, direct }>`, incrementally; the counts are of the keys
+the SCANs returned, no extra SCAN). `tree_rows(nodes, expanded)` walks
+the prefixes in order (sorted prefixes are a preorder) twice with a
+stack: child counts, then the rows - a node with no keys of its own and
+one child is merged into that child's row (`adaptv2:rest:` is one row;
+`label` is the prefix past the drawn parent's), `depth`, `visible`
+(every drawn ancestor in `expanded`). Rows: `*  all keys  N`, then
+`{indent}{+|-| } {label}  {count}` (`+` collapsed with children, `-`
+expanded). Every node is a row; the collapsed ones are hidden through
+`Pane::set_only(visible)`, lifted while a `/` filter is typed
+(`View::filter_changed` -> `apply_tree_filter`), so `/` finds any node.
+`Enter` / `l` on a collapsed node with children expands it (focus
+stays); on an expanded or leaf node it lists the keys under the full
+prefix (`SCAN MATCH <glob_escape(prefix)>*`, focus Middle) and opens
+the node's ancestors (a node found through a filter stays in view).
+`h` / `Left` on the left (`View::left_back`) collapses the node, or its
+drawn parent (cursor to it). The left title counts the top-level rows.
+Tests: `tests::tree::the_tree_counts_every_segment` (`a:` 3 -> `b:` 2,
+`c:` 1, `q:` 1, merged chains, a merged run under a parent),
+`the_namespace_tree_in_the_valkey_view` (expand, `SCAN MATCH a:b:*`
+lists exactly its keys, `h`, `/`), the glyph guard's
+`cloud:valkey-tree` / `-tree-expanded`; probe `measure_namespace_tree`
+(10k keys).
+
+## Valkey pipelining and the pool (`valkey.rs`, `views/valkey.rs`)
+
+- **`Conn::pipeline(&[&[&[u8]]])`** encodes every command into one
+  buffer, writes it once and reads the replies in order (`call` is a
+  pipeline of one). Each `Conn` remembers `no_encoding` / `no_memory`
+  after the server's first error reply to `OBJECT ENCODING` / `MEMORY
+  USAGE` and skips them afterwards.
+- **`RealValkey` is a pool**: `HashMap<fingerprint, Arc<Entry { list,
+  detail: tokio::Mutex<Option<Conn>>, used }>>` (fingerprint = sha256 of
+  the target label, user, password, db, the credentials' key id, TLS,
+  timeout - in memory only). `run(slot, a, cmds)` takes the entry (the
+  std pool lock only for the lookup, `unwrap_or_else(into_inner)`),
+  then the slot's async mutex for the network call; an I/O error drops
+  that connection. Entries idle past `POOL_IDLE` (10 min) and not in use
+  are swept on the next lookup (a new IAM token or an edited connection
+  is a new fingerprint). `connects()` / `entries()` count for tests.
+- **Badges**: the key list no longer reads `TYPE` / `TTL` for a whole
+  SCAN page. `View::wanted` (polled for the front view) returns one
+  `Job::KvMeta { keys, cancel }` for the rows on screen not read or asked
+  yet (`badge_job`; before the first frame a screenful is 50 rows);
+  `valkey::meta_batch` sends it as one pipeline (`meta_fast`) on the list
+  connection. Read badges are kept for the list's lifetime
+  (`ValkeyView::meta`, used when rows are rebuilt; `R` clears them).
+- **The detail**: a cursor move in the keys (`moved(Middle)`) sets
+  `preview = (now + PREVIEW_DELAY (120 ms), key)`; `wanted` asks for it
+  once due (`request_detail(key, focus = false)`; `Enter` asks at once
+  with focus). `request_detail` bumps `detail_req` (`Job::KvInspect {
+  key, request }`; an `Outcome::KvDetail` of an older request is
+  dropped) and cancels the badge batches not started yet (their keys,
+  answered as `skipped`, are asked again when on screen). The detail
+  reads on its **own connection** (`Slot::Detail`) in two pipelines
+  (`typed_on`: `TYPE TTL [OBJECT ENCODING] [MEMORY USAGE]`, then the
+  length + the value: `GET` / `HGETALL` / `LRANGE 0 199` / `ZRANGE ..
+  WITHSCORES` / `SSCAN 0 COUNT 200` (more SSCANs fill a page) /
+  `XREVRANGE + - COUNT 100`). `View::busy` (a due preview) keeps `poll`
+  reporting activity. `m` pages stay on the list connection.
+- **Measured** (`valkey::pipeline_tests::measure_pipelined_badges_and_detail`,
+  `#[ignore]`, release; the fake at 20 ms per round trip): a 40-row
+  screen's badges + one hash detail, call by call on one connection
+  (the v3.29 client) 1981 ms; pipelined on the two slots 45 ms.
+- Tests: `valkey::pipeline_tests::a_pipeline_round_trips_in_one_write`
+  (the fake's `batches`: 10 commands in one, the badges `TYPE` / `TTL`
+  interleaved in one), `the_detail_has_its_own_connection_and_skips_what_was_refused`
+  (two accepts, two batches, `MEMORY USAGE` asked once, a set filled
+  over SSCANs, a gone key), `tests::pipeline::badges_are_one_batch_per_screenful_and_cached`,
+  `a_settled_cursor_opens_the_detail_and_a_newer_one_wins`,
+  `a_detail_request_cancels_the_pending_badges`.
+
+## The CloudHub (`hub.rs`): shared per server
+
+One `Arc<CloudHub>` per process (`kludge-core`'s `Services::cloud`,
+built in `Services::with_embed` - server and standalone; no I/O, no
+thread), handed to every session's `CloudTab::new(kv, rt, ctx, hub)`;
+`kludge cloud check` builds its own (`CloudHub::new` in `cloud_cmd::run`).
+It holds the `CredCache` (with the `cloud/creds` store; keyed by profile
++ inputs and checked against `cloud_creds_generation`, so one login
+serves every session on a profile and `kludge cloud logout` voids it
+for all), the Valkey pool (`RealValkey`), the clients (`Backends`
+cloned into each tab), the process-wide HTTP client (`aws::http_client`)
+and the `ListCache`: S3 buckets / DynamoDB tables per `(profile_print(env)
+= profile + the PROFILE_KEYS fingerprint, region, service)` for
+`LIST_TTL` (60 s), read by `jobs::cached_buckets` / `cached_tables`
+(the S3 / DynamoDB lists and the Adapt discovery); `R` on those lists
+or in Adapt `invalidate`s the profile's entries. Per session stay the
+active profile (which entry / cred a session uses), cursors, filters,
+forms, the open view, the login state machine (`login_rx`,
+`auto_after`). Tests: `tests::hub::two_sessions_share_the_login_and_a_logout_voids_it_for_both`
+(one login for two tabs, one `ListBuckets`, `R` re-lists, a logout ->
+`resident` none for both, one new login), `two_sessions_share_the_valkey_pool_but_not_their_views`
+(one accept for both key lists, one more for the detail slot, shared;
+b's filter / pattern / detail untouched by a).
 
 ## The Here section
 
 `CloudTab::here` per pane / popup (`CLOUD_*_HERE`): a form, a confirm,
 "not configured" (Valkey's with `n`), a prompt, the detail, the Valkey
 connections / keys, S3 buckets / objects, DynamoDB tables / items,
-Adapt providers / sections / detail and Adapt "not configured" (with
-`Esc` / `[` back) - titled `Here: <pane>`. The Valkey keys' table lists
-`A`. In the Valkey view a bare `?` is still
+Adapt sections / items / detail and Adapt "not configured" (its
+credentials; `Esc` / `[` back) - titled `Here: <pane>`. The Valkey
+keys' table lists `A`. In the Valkey view a bare `?` is still
 the value search (from the lists; in the detail it searches the value
 backward); `F1` opens help there.
 
 ## The tab
 
 - **Three panes per view** (`views/`, `Base`): left = Valkey connections
-  (above) then namespaces (`ns:*`, from every key seen; `*` = all), S3 buckets, DynamoDB tables;
-  middle = keys (labels get `type  ttl` from a `KvMeta` follow-up job),
+  (above) then the namespace tree (below), S3 buckets, DynamoDB tables;
+  middle = keys (labels get `type  ttl` from the badge batches below),
   a bucket's prefixes + objects under `prefix`, a table's scan items;
   right = `Detail`. Valkey starts focused on the middle, S3 / DynamoDB
   on the left. `]` / `[` move focus (Left -> Middle -> Detail, the
   detail only once open; no wrap) - they do **not** switch views any
   more (`1`..`3`, claimed via `claims_digit_key`, do; Adapt has no
-  digit - `A` in Valkey opens it, and `[` from its list leaves it). Each view sets
-  its pane widths (`View::widths`: `22 33 45`; Adapt's follow the
-  focus). `Enter` / `l`
+  digit - `A` in Valkey opens it, and `[` from its sections leaves it).
+  Each view sets its pane widths (`View::widths`: `22 33 45`; Adapt's
+  `18 38 44`). `Enter` / `l`
   drill (`open_left` / `open_mid`); `h` / `Left` / `Backspace` in the
   middle is `up_mid` (S3: a prefix up, reselecting the child prefix and
   restoring the parent's `top` from `tops`) or, at the top, focus Left.
@@ -778,11 +894,13 @@ backward); `F1` opens help there.
   takes every key; then `Esc` cancels running work (`cancel_running`:
   export, value search, load-all); then the detail's digits / `?` /
   pending viewer keys (`detail_key`); then `1`..`3`, `[` on the Adapt
-  list (`leave_adapt`), `]` / `[`, `s` (Adapt list: the sort), `A`
-  (Valkey middle: `open_in_adapt`),
-  `R` (`refresh(focus)`), `D`, `P`, `?` (Valkey); then `list_key` (which
-  calls `View::moved` after a cursor move) or `detail_key` (Adapt:
-  `Enter` -> `AdaptView::enter`, `Back` -> `pop_drill` first). No Ctrl / Alt. `q`, `i` stay the shell's.
+  sections (`leave_adapt`), `]` / `[`, `d` (Adapt items / detail:
+  `AdaptView::diff`), `A` (Valkey middle: `open_in_adapt`), `s`,
+  `R` (`refresh(focus)`; S3 / DynamoDB left and Adapt also invalidate
+  the hub's list cache), `D`, `P`, `?` (Valkey); then `list_key` (which
+  calls `View::moved` after a cursor move; `h` on the left is
+  `View::left_back`) or `detail_key` (Adapt: `Back` -> `pop_drill`
+  first). No Ctrl / Alt. `q`, `i` stay the shell's.
 - **Writes**: `[cloud] allow_writes` (default `false`,
   `Tab::config_changed`) gates `D` / `P` in `CloudTab::act` and again in
   `run`; with it on, every write goes through a `render_confirm` (`y`
@@ -941,37 +1059,37 @@ states `cloud:logging-in`, `cloud:creds-token`, `cloud:creds-stored`,
 `cloud_cmd::tests::valkey_connections_from_the_cli` (field flags and
 the url form store the same row, the refusals, `list` without the
 password),
-Adapt (plan `cloud-adapt-view.md`): `adapt::tests` (test 1: the
-`$LATEST` sentinel and the list query's body, the config's missing keys
-and `ADAPT_EXTRA_TABLES` parsing, the join with a Valkey-only and a
-Dynamo-only provider, each health rule, epoch ms as age / stamp, the
-mapping diff; test 2: `every_read_is_a_query_on_the_right_index` - the
-`$LATEST` list over 4 pages of 2, projected, `ExclusiveStartKey` after
-the first; the registry once per segment on `segment-index`; versions /
-installs / runtime keys and order; never a `Scan`),
-`views::adapt::tests::the_header_and_a_row_line_up`, `tests::adapt`
-(test 3: `adapt_lists_the_providers_with_their_columns` - the view
-row with Adapt open, the columns,
-the flags, Limit-1 install queries per visible row, `HGET metadata`,
-`/`, `s`; `sections_versions_installs_and_the_export` - Overview before
-the stores answer, the labels, Access, the v3 diff, Esc back, `V j y`,
-`i` inert, the FAILED install's message, Health, Artifact, the combined
-JSON export; `a_opens_adapt_from_valkey_only` (a prefixed key: that
-provider; another key: the list; DynamoDB's `A` inert);
-`adapt_is_reached_by_a_and_left_by_esc_or_bracket` (`4` inert, `Esc`
-clears a filter first then goes back, `[` from the list, the row
-without Adapt);
-`a_failing_store_shows_its_error_in_place` - a missing RBAC table and
-Valkey down; `extra_tables_are_sections_and_four_is_not_claimed`; test 4:
-`not_configured_names_each_adapt_key`; `every_adapt_state_is_ascii`;
-the probe `measure_adapt_view`, `#[ignore]`), kludge-storage's
-`the_adapt_keys_reach_profiles_seeded_before_them` (test 4's seed),
-the glyph guard's `cloud:adapt-*` screens (test 5) and
-`cloud:view-row-adapt-closed` / `cloud:view-row-adapt-open`.
+Adapt (plan `cloud-adapt-view.md` revision 2): `adapt::tests`
+(`tables_are_discovered_by_suffix` - one deployment, two with one
+partial and the note, two complete with the env tie-break and the
+alphabetical one, a missing suffix, an override, the failed list;
+`the_key_names_the_provider_and_its_environment`,
+`the_requests_name_the_right_keys`, `a_user_record_is_masked_and_its_claims_shown`,
+`people_are_gathered_with_their_tags`, `each_health_rule_flags_its_case`
+(all seven), the time and diff helpers), `tests::adapt`
+(`a_opens_the_provider_from_its_hash` - the status line on a hash
+without `provider_id` and on a string, every request a Query / GetItem
+with its keys and no Scan, `ListTables` once per session;
+`the_registry_install_resolves_without_the_index_page`;
+`the_sections_render_from_the_fixture` - LATEST first, mappings folded,
+`d` diff and back, `V j y`, roles with people, the installs' line and
+`errorMessage` first, runtime with its install, People masked and `not
+in the user store`, the README rendered, Health;
+`each_health_flag_from_the_fixture`; `a_failing_user_store_and_the_masked_export`
+(People's error, the rest intact; the export holds no apiKey / raw jwt);
+`two_deployments_and_a_missing_store`; `adapt_is_left_by_esc_or_bracket`
+(`4` inert, `R`); `every_adapt_state_is_ascii`; the probe
+`measure_adapt_view`, `#[ignore]`), kludge-storage's
+`the_adapt_keys_are_unseeded_once_and_a_set_one_kept`, the glyph
+guard's `cloud:adapt-*` screens and `cloud:view-row-adapt-closed` /
+`cloud:view-row-adapt-open`.
 `cloud_cmd::tests::check_uses_stored_credentials_and_logout_removes_them`
 (Lance; `stored, 54m left`, logout, `--all`, the startup prune). Probes (`#[ignore]`, release, `CARGO_TARGET_DIR=
 target/probe`): `measure_open_tab_with_mocks`,
 `measure_ten_thousand_key_frames`, `measure_list_filter_keystrokes`
 (<= 1 ms per keystroke on 10k rows), `measure_two_mb_object_detail`
-(< 50 ms). No test touches the network: backends are mocks or a
+(< 50 ms), `measure_adapt_view` (`A` to the Provider section drawn:
+median 5.5 ms, max 13; a 2 MB README in Cache: median 27 ms, max 28),
+`measure_namespace_tree` (10k keys: median 3.5 ms, max 4.8),
+`measure_pipelined_badges_and_detail` (above). No test touches the network: backends are mocks or a
 loopback fake.

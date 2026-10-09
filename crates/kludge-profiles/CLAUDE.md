@@ -34,14 +34,17 @@ lancedb). Deps: `serde`, `serde_json` (cookies are opaque JSON),
   lowercase.
 - **Cloud keys.** `CLOUD_SEED_KEYS` = `AWS_REGION CLOUD_LOGIN_URL
   CLOUD_USER CLOUD_PASSWORD CLOUD_ROLE CLOUD_ACCOUNT CLOUD_LOGIN_CMD
-  S3_BUCKETS DYNAMODB_TABLES` and the Cloud tab's Adapt view keys
-  `ADAPT_PROVIDER_TABLE ADAPT_RBAC_TABLE ADAPT_INSTALL_TABLE
-  ADAPT_RUNTIME_TABLE ADAPT_LIVE_PREFIX ADAPT_VALKEY ADAPT_EXTRA_TABLES`
-  (16; no Valkey key since v3.18.x: Valkey connections are the Cloud
-  tab's; `CLOUD_LOGIN_URL` since the in-crate Ping login; the `ADAPT_*`
-  ones reach older profiles through `kludge-storage`'s `cloud_keys_v4`
-  marker). An empty one is a placeholder like the rest: not exported by
-  `child_env`.
+  S3_BUCKETS DYNAMODB_TABLES` (9; no Valkey key since v3.18.x: Valkey
+  connections are the Cloud tab's; `CLOUD_LOGIN_URL` since the in-crate
+  Ping login). No `ADAPT_*` key since v3.30: the Adapt view discovers
+  its tables by suffix, and the seven the v3.29 seed added
+  (`ADAPT_PROVIDER_TABLE ADAPT_RBAC_TABLE ADAPT_INSTALL_TABLE
+  ADAPT_RUNTIME_TABLE ADAPT_LIVE_PREFIX ADAPT_VALKEY ADAPT_EXTRA_TABLES`)
+  are removed where empty once by `kludge-storage`'s `cloud_keys_v5`
+  (`unseed_adapt_keys`); a set `ADAPT_<ROLE>_TABLE` stays an override.
+  An empty seed key is a placeholder like the rest: not exported by
+  `child_env` (an empty non-seed key - a leftover `ADAPT_*` one - is an
+  unset, as any empty value).
   `EnvProfile::new_seeded(name)` = `new` + `ensure_cloud_keys()`, which
   adds each one missing from both parts to `env`, empty (the password
   one secret by `is_secret_key`), and returns how many;

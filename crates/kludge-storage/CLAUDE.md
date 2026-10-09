@@ -142,6 +142,12 @@ profile gets the seeded keys it lacks, empty, values never touched, not
 a history version; a key deleted later stays deleted; a store that ran
 v1 gets only the keys added since - `CLOUD_LOGIN_URL` - once, marked
 `cloud_keys_v2`, so a v1 key the user deleted is not brought back) +
+`unseed_adapt_keys()` (once, `env/meta` `cloud_keys_v5`: the seven
+`ADAPT_*` keys the v3.29 seed (`cloud_keys_v4`, no longer adding them -
+the marker is still set) put in profiles' `env` part are removed where
+empty, a set value never touched, not a history version; logs
+`profiles: removed the empty ADAPT_* keys from N profile(s)`; test
+`the_adapt_keys_are_unseeded_once_and_a_set_one_kept`) +
 `unseed_valkey_url()` (once, `env/meta` `valkey_url_unseeded_v1`: an
 `env`-part `VALKEY_URL` whose value is empty - the v3.18 seed - is
 removed, not a history version; a set one is never touched; one added

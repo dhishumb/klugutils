@@ -18,6 +18,7 @@ use crate::aws::{Access, CloudResult};
 use crate::detail::{KvTable, Ranged};
 use crate::dynamo::{self, ItemSource, ItemsPage, QuerySpec, TableDesc, TablesPage};
 use crate::export::{self, ExportSpec};
+use crate::hub::Listed;
 use crate::s3::{self, Bucket, ListPage, ObjectMeta};
 use crate::scoped;
 use crate::valkey::{self, PageAt, ScanPage, Shape, Typed};
@@ -28,7 +29,7 @@ pub enum ViewId {
     Valkey,
     S3,
     Dynamo,
-    /// Providers across Valkey + DynamoDB (`views/adapt.rs`).
+    /// One provider joined from its Valkey hash (`views/adapt.rs`).
     Adapt,
 }
 
@@ -60,32 +61,35 @@ impl ViewId {
 /// What an Adapt job's answer is for (the view merges it by this).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdaptTag {
-    /// Every `$LATEST` record (the list).
-    Providers,
-    /// The `<prefix>*` keys (the list's Valkey half).
-    CacheKeys,
-    /// The runtime registry, `LIVE` then `STAGING`.
-    Registry,
-    /// The newest install of each provider id (one query each).
-    LastInstalls(Vec<String>),
-    /// `metadata` of each listed hash key.
-    CacheMeta(Vec<String>),
-    /// A section of the selected provider (`gen`: the selection).
+    /// `A` (or `R`) on a Valkey key: its hash, read to find
+    /// `metadata.provider_id` (`request`: a newer `A` drops an older one).
+    Open { key: String, request: u64 },
+    /// The DynamoDB table list (`DYNAMODB_TABLES`, else `ListTables`),
+    /// for discovering the stores by suffix.
+    Tables,
+    /// A store's answer for the open provider (`generation`: the open).
     Part { generation: u64, part: AdaptPart },
 }
 
-/// A section's store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A store read for the open provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdaptPart {
+    /// The provider store by primary key (every version).
     Versions,
+    /// The RBAC record (`GetItem`).
     Rbac,
+    /// The install index, newest first.
     Installs,
+    /// The runtime registry by primary key.
     Runtime,
-    Cache,
-    Extra(usize),
+    /// The install records the registry names (`GetItem` each).
+    RuntimeInstalls(Vec<String>),
+    /// User records (`GetItem` each).
+    Users(Vec<String>),
 }
 
-/// What an Adapt job reads. Every DynamoDB read is a `Query`.
+/// What an Adapt job reads. Every DynamoDB read is a `Query` or a
+/// `GetItem` by key - never a `Scan`.
 #[derive(Clone, Debug)]
 pub enum AdaptWork {
     /// `specs` on `table`, each up to `pages` pages.
@@ -94,18 +98,18 @@ pub enum AdaptWork {
         specs: Vec<QuerySpec>,
         pages: usize,
     },
-    /// `SCAN MATCH pattern` to the end.
-    Scan { pattern: String },
+    /// `GetItem` per key (DynamoDB-JSON key objects) on `table`.
+    Get { table: String, keys: Vec<Value> },
+    /// The table list ([`scoped::list_tables`]).
+    Tables,
     /// `HGETALL key` (empty = no such key).
     Hash { key: String },
-    /// `HGET key field` per key.
-    Field { keys: Vec<String>, field: String },
 }
 
 impl AdaptWork {
-    /// Does it talk to Valkey (the Adapt connection) rather than DynamoDB?
+    /// Does it talk to Valkey rather than DynamoDB?
     pub fn valkey(&self) -> bool {
-        !matches!(self, AdaptWork::Query { .. })
+        matches!(self, AdaptWork::Hash { .. })
     }
 }
 
@@ -114,11 +118,11 @@ impl AdaptWork {
 pub enum AdaptData {
     /// Plain-JSON items per spec, in spec order.
     Items(Vec<Vec<Value>>),
-    Keys(Vec<String>),
+    /// One plain item (or none) per key asked.
+    Got(Vec<Option<Value>>),
+    Tables(Vec<String>),
     /// The hash's `(field, value)`s; `None` = no such key.
     Hash(Option<Vec<(String, String)>>),
-    /// One value per key asked.
-    Fields(Vec<Option<String>>),
 }
 
 /// Keys per `SCAN` call, and the calls one job makes at most.
@@ -148,13 +152,18 @@ pub enum Job {
         pattern: String,
         append: bool,
     },
-    /// `TYPE` + `TTL` of listed keys (the middle pane's labels).
+    /// `TYPE` + `TTL` of a screenful of listed keys (the middle pane's
+    /// badges): one pipeline (`valkey::meta_batch`). Skipped when
+    /// `cancel` is set before it runs (a detail was asked meanwhile).
     KvMeta {
         keys: Vec<String>,
+        cancel: Arc<AtomicBool>,
     },
-    /// The key's value, typed (`valkey::inspect_typed`).
+    /// The key's value, typed (`valkey::inspect_typed`); `request`: an
+    /// answer for an older one is dropped.
     KvInspect {
         key: String,
+        request: u64,
     },
     /// `m` in a typed collection: the page at `at`.
     KvMore {
@@ -273,8 +282,8 @@ impl Job {
         }
     }
 
-    /// An Adapt job that reads Valkey (it runs against the Adapt
-    /// connection).
+    /// An Adapt job that reads Valkey (it runs against the Valkey
+    /// view's connection).
     pub fn adapt_valkey(&self) -> bool {
         matches!(self, Job::Adapt { work, .. } if work.valkey())
     }
@@ -288,11 +297,16 @@ pub enum Outcome {
         page: ScanPage,
         append: bool,
     },
-    /// `(key, type, ttl)` per key asked.
-    KvMeta(Vec<(String, String, i64)>),
+    /// `(key, type, ttl)` per key read, and the keys of a batch that was
+    /// cancelled before it ran (asked again when shown).
+    KvMeta {
+        meta: Vec<(String, String, i64)>,
+        skipped: Vec<String>,
+    },
     /// A key read typed: the facts, its doc laid out, and the table of a
     /// collection.
     KvDetail {
+        request: u64,
         typed: Typed,
         doc: Arc<JsonDoc>,
         table: Option<KvTable>,
@@ -482,16 +496,20 @@ pub async fn execute(
                 append,
             }
         }
-        Job::KvMeta { keys } => {
-            let mut out = Vec::with_capacity(keys.len());
-            for k in keys {
-                let t = b.kv.key_type(a, &k).await?;
-                let ttl = b.kv.ttl(a, &k).await?;
-                out.push((k, t, ttl));
+        Job::KvMeta { keys, cancel } => {
+            if cancel.load(Ordering::Relaxed) {
+                Outcome::KvMeta {
+                    meta: Vec::new(),
+                    skipped: keys,
+                }
+            } else {
+                Outcome::KvMeta {
+                    meta: valkey::meta_batch(&*b.kv, a, &keys).await?,
+                    skipped: Vec::new(),
+                }
             }
-            Outcome::KvMeta(out)
         }
-        Job::KvInspect { key } => {
+        Job::KvInspect { key, request } => {
             let typed = valkey::inspect_typed(&*b.kv, a, &key).await?;
             let table = KvTable::from_typed(&typed);
             let doc = match (&table, &typed.shape) {
@@ -501,6 +519,7 @@ pub async fn execute(
                 (None, _) => JsonDoc::plain(String::new(), "txt"),
             };
             Outcome::KvDetail {
+                request,
                 typed,
                 doc: Arc::new(doc),
                 table,
@@ -552,7 +571,7 @@ pub async fn execute(
             }
         }
         Job::S3Buckets => {
-            let (buckets, configured) = scoped::list_buckets(b, a).await?;
+            let (buckets, configured) = cached_buckets(b, a).await?;
             Outcome::S3Buckets {
                 buckets,
                 configured,
@@ -668,8 +687,11 @@ pub async fn execute(
             Outcome::Written(format!("deleted s3://{bucket}/{key}"))
         }
         Job::DdbTables => {
-            let (page, configured) = scoped::list_tables(b, a).await?;
-            Outcome::DdbTables { page, configured }
+            let (names, configured) = cached_tables(b, a).await?;
+            Outcome::DdbTables {
+                page: TablesPage { names, next: None },
+                configured,
+            }
         }
         Job::DdbOpen { table } => {
             // A scoped role may Scan a table it may not describe: a
@@ -750,6 +772,36 @@ pub async fn execute(
     })
 }
 
+/// The bucket list for `a`'s profile, from the shared list cache when it
+/// holds a fresh one (`R` invalidates; [`crate::hub::LIST_TTL`]).
+async fn cached_buckets(b: &Backends, a: &Access) -> CloudResult<(Vec<Bucket>, bool)> {
+    let region = a.region_for("s3").to_string();
+    if let Some(Listed::Buckets(v, c)) = b.lists.get(&a.env, &region, "s3") {
+        return Ok((v, c));
+    }
+    let (v, c) = scoped::list_buckets(b, a).await?;
+    b.lists
+        .put(&a.env, &region, "s3", Listed::Buckets(v.clone(), c));
+    Ok((v, c))
+}
+
+/// The table list for `a`'s profile, from the shared list cache when it
+/// holds a fresh one (the DynamoDB view and the Adapt discovery).
+async fn cached_tables(b: &Backends, a: &Access) -> CloudResult<(Vec<String>, bool)> {
+    let region = a.region_for("dynamodb").to_string();
+    if let Some(Listed::Tables(v, c)) = b.lists.get(&a.env, &region, "dynamodb") {
+        return Ok((v, c));
+    }
+    let (page, c) = scoped::list_tables(b, a).await?;
+    b.lists.put(
+        &a.env,
+        &region,
+        "dynamodb",
+        Listed::Tables(page.names.clone(), c),
+    );
+    Ok((page.names, c))
+}
+
 /// Run an Adapt read; its error is the answer, not the job's.
 async fn adapt_work(b: &Backends, a: &Access, work: AdaptWork) -> CloudResult<AdaptData> {
     let text = |v: Vec<u8>| String::from_utf8_lossy(&v).into_owned();
@@ -779,34 +831,25 @@ async fn adapt_work(b: &Backends, a: &Access, work: AdaptWork) -> CloudResult<Ad
             }
             AdaptData::Items(out)
         }
-        AdaptWork::Scan { pattern } => {
-            let mut keys = Vec::new();
-            let mut cursor = 0;
-            for _ in 0..SCAN_CALLS * 50 {
-                let p = b.kv.scan(a, cursor, &pattern, SCAN_COUNT).await?;
-                keys.extend(p.keys);
-                cursor = p.cursor;
-                if cursor == 0 {
-                    break;
-                }
+        AdaptWork::Get { table, keys } => {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in &keys {
+                let item = b
+                    .ddb
+                    .get_item(a, &table, k)
+                    .await
+                    .map_err(|e| scoped::hint(e, "dynamodb:GetItem", &table))?;
+                out.push(item.as_ref().map(dynamo::plain_item));
             }
-            keys.sort();
-            keys.dedup();
-            AdaptData::Keys(keys)
+            AdaptData::Got(out)
         }
+        AdaptWork::Tables => AdaptData::Tables(cached_tables(b, a).await?.0),
         AdaptWork::Hash { key } => {
             let pairs = b.kv.hgetall(a, &key).await?;
             AdaptData::Hash(
                 (!pairs.is_empty())
                     .then(|| pairs.into_iter().map(|(f, v)| (text(f), text(v))).collect()),
             )
-        }
-        AdaptWork::Field { keys, field } => {
-            let mut out = Vec::with_capacity(keys.len());
-            for k in &keys {
-                out.push(b.kv.hget(a, k, &field).await?.map(text));
-            }
-            AdaptData::Fields(out)
         }
     })
 }

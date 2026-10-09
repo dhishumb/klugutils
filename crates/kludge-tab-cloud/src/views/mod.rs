@@ -1,6 +1,6 @@
 //! The four views: each three panes over the shared [`Base`] - left
 //! (the top-level list: Valkey connections + namespaces, S3 buckets,
-//! DynamoDB tables, Adapt providers),
+//! DynamoDB tables, the Adapt sections),
 //! middle (the drill-down: keys, prefixes and objects, items) and the
 //! detail - behind the [`View`] trait the tab dispatches to. The tab
 //! owns the keys that mean the same everywhere (moving, `/`, paging,
@@ -105,6 +105,9 @@ pub enum Act {
     Export(ExportForm),
     /// `Enter` on a Valkey connection: connect this session to it.
     Connect(String),
+    /// Bring view `v` to the front (Adapt, once `A`'s hash is known to
+    /// be a provider's).
+    Show(ViewId),
     /// Several, in order.
     Batch(Vec<Act>),
 }
@@ -145,6 +148,23 @@ pub trait View {
     /// `h` / `Backspace` on the middle list: up a level, or `None` at
     /// its top (the tab moves to the left pane).
     fn up_mid(&mut self) -> Option<Act>;
+    /// `h` / `Left` on the left list (Valkey: collapse a namespace node).
+    /// Returns whether it did anything.
+    fn left_back(&mut self) -> bool {
+        false
+    }
+    /// The `/` filter of list `f` changed (a keystroke, a paste, a clear).
+    fn filter_changed(&mut self, _f: Focus) {}
+    /// Work the front view wants now, asked from `poll` (the Valkey
+    /// badges of the rows on screen, a settled cursor move's detail).
+    fn wanted(&mut self) -> Vec<Job> {
+        Vec::new()
+    }
+    /// Something is due soon without a job in flight (a debounced
+    /// detail): `poll` reports activity meanwhile.
+    fn busy(&self) -> bool {
+        false
+    }
     /// `R` on pane `f`.
     fn refresh(&mut self, f: Focus) -> Act;
     /// The middle pane's next page, when there is one.

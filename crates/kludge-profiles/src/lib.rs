@@ -32,9 +32,9 @@ pub const MASK: &str = "********";
 /// No Valkey key: Valkey connections are managed in the Cloud tab (`n`),
 /// not as profile keys. `S3_BUCKETS` / `DYNAMODB_TABLES` name the
 /// buckets / tables a resource-scoped role may browse without listing.
-/// The `ADAPT_*` ones configure the Cloud tab's Adapt view (its stores'
-/// table names, the Valkey prefix and connection, extra tables).
-pub const CLOUD_SEED_KEYS: [&str; 16] = [
+/// No `ADAPT_*` key: the Adapt view discovers its tables (the v3.29
+/// seed of seven is undone once by `kludge-storage`'s `cloud_keys_v5`).
+pub const CLOUD_SEED_KEYS: [&str; 9] = [
     "AWS_REGION",
     "CLOUD_LOGIN_URL",
     "CLOUD_USER",
@@ -44,13 +44,6 @@ pub const CLOUD_SEED_KEYS: [&str; 16] = [
     "CLOUD_LOGIN_CMD",
     "S3_BUCKETS",
     "DYNAMODB_TABLES",
-    "ADAPT_PROVIDER_TABLE",
-    "ADAPT_RBAC_TABLE",
-    "ADAPT_INSTALL_TABLE",
-    "ADAPT_RUNTIME_TABLE",
-    "ADAPT_LIVE_PREFIX",
-    "ADAPT_VALKEY",
-    "ADAPT_EXTRA_TABLES",
 ];
 
 /// A profile name as stored and compared: trimmed and lowercased. Names

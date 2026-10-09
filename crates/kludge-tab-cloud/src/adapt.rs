@@ -1,19 +1,24 @@
-//! Adapt: one provider of the template gateway, joined across the stores
-//! that hold it - the provider store (DynamoDB: `$LATEST` = the editable
-//! record, numbered versions = immutable snapshots), the RBAC store, the
-//! install history, the runtime registry (`LIVE` / `STAGING`), the Valkey
-//! hash the gateway reads, and an artifact path per version. The model,
-//! the joins, the health flags, the profile keys and the queries (every
-//! read is a `Query` by primary key or index - never a `Scan`); the view
+//! Adapt: one provider of the template gateway, joined from its Valkey
+//! hash. `A` on a key `<ns>:<env>:<ProviderName>` reads the hash; its
+//! `metadata.provider_id` is the join key into five DynamoDB stores
+//! found by name suffix ([`discover`]): the provider store (`$LATEST` =
+//! the editable record, numbered versions = immutable snapshots), the
+//! RBAC store, the install history, the runtime registry (`LIVE` /
+//! `STAGING`) and the user store. Every read is a `Query` or a `GetItem`
+//! by key - never a `Scan`. The model, the discovery, the requests, the
+//! health flags and the masking of the user records live here; the view
 //! is `views/adapt.rs`.
 //!
 //! The stores are independent: a provider-store row is no proof the
-//! runtime or the cache is current, so each subsystem's state is shown
-//! on its own and [`health`] only compares what was read.
+//! runtime or the cache is current, so each is shown on its own and
+//! [`health`] only compares what was read. A user record's `apiKey` and
+//! its raw session `jwt` are secrets: [`mask_user`] is the only way a
+//! user record reaches the screen or an export.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use serde_json::{Map, Value, json};
 
 use crate::auth::CloudEnv;
@@ -24,215 +29,300 @@ use crate::filter_expr::{self, Cmp, Cond, Lit, Operand, Placeholders, Seg};
 /// editable record, not an installed version.
 pub const LATEST_VERSION: u64 = 9_007_199_254_740_991;
 
-/// The provider store (DynamoDB; PK `id`, SK `version`).
-pub const KEY_PROVIDER_TABLE: &str = "ADAPT_PROVIDER_TABLE";
-/// The RBAC store (PK `entityId` = the provider id).
-pub const KEY_RBAC_TABLE: &str = "ADAPT_RBAC_TABLE";
-/// The install history (GSI `provider-id-index`).
-pub const KEY_INSTALL_TABLE: &str = "ADAPT_INSTALL_TABLE";
-/// The runtime registry (PK `provider_id`, SK `segment`).
-pub const KEY_RUNTIME_TABLE: &str = "ADAPT_RUNTIME_TABLE";
-/// The Valkey key prefix of the live hashes (`<prefix><providername>`).
-pub const KEY_LIVE_PREFIX: &str = "ADAPT_LIVE_PREFIX";
-/// The Valkey connection alias to read the hashes with (default: the
-/// Valkey view's current connection).
-pub const KEY_VALKEY: &str = "ADAPT_VALKEY";
-/// Further tables queried by the provider id: `label:table:keyattr[:gsi],...`.
-pub const KEY_EXTRA_TABLES: &str = "ADAPT_EXTRA_TABLES";
+/// The default name of the install store's GSI by provider id.
+pub const INSTALL_INDEX: &str = "provider-id-index";
+/// Its override key.
+pub const KEY_INSTALL_INDEX: &str = "ADAPT_INDEX_INSTALL";
 
-/// The keys seeded empty into every profile (`cloud_keys_v4`).
-pub const SEED_KEYS: [&str; 7] = [
-    KEY_PROVIDER_TABLE,
-    KEY_RBAC_TABLE,
-    KEY_INSTALL_TABLE,
-    KEY_RUNTIME_TABLE,
-    KEY_LIVE_PREFIX,
-    KEY_VALKEY,
-    KEY_EXTRA_TABLES,
-];
-
-/// The keys the view cannot run without, and what each names.
-pub const REQUIRED_KEYS: [(&str, &str); 5] = [
-    (KEY_PROVIDER_TABLE, "the provider store (DynamoDB)"),
-    (KEY_RBAC_TABLE, "the RBAC store (DynamoDB)"),
-    (KEY_INSTALL_TABLE, "the install history (DynamoDB)"),
-    (KEY_RUNTIME_TABLE, "the runtime registry (DynamoDB)"),
-    (KEY_LIVE_PREFIX, "the Valkey key prefix of the live hashes"),
-];
-
-/// Index-name overrides and their defaults.
-pub const INDEX_KEYS: [(&str, &str); 4] = [
-    ("ADAPT_INDEX_VERSION", "provider-version-index"),
-    ("ADAPT_INDEX_NAME", "provider-name-index"),
-    ("ADAPT_INDEX_INSTALL", "provider-id-index"),
-    ("ADAPT_INDEX_SEGMENT", "segment-index"),
-];
-
-/// Every key the view reads (the tab's `PROFILE_KEYS` include them, so
-/// an edit starts the views over).
-pub const PROFILE_KEYS: [&str; 11] = [
-    KEY_PROVIDER_TABLE,
-    KEY_RBAC_TABLE,
-    KEY_INSTALL_TABLE,
-    KEY_RUNTIME_TABLE,
-    KEY_LIVE_PREFIX,
-    KEY_VALKEY,
-    KEY_EXTRA_TABLES,
-    "ADAPT_INDEX_VERSION",
-    "ADAPT_INDEX_NAME",
-    "ADAPT_INDEX_INSTALL",
-    "ADAPT_INDEX_SEGMENT",
-];
-
-/// The provider-store attributes the list reads (`ProjectionExpression`:
-/// everything but `mappings`, which can be megabytes per provider).
-pub const LIST_FIELDS: [&str; 17] = [
-    "id",
-    "name",
-    "type",
-    "version",
-    "latestVersion",
-    "checksum",
-    "changeGroup",
-    "acl",
-    "workspaces",
-    "installNotificationList",
-    "createdAt",
-    "createdBy",
-    "updatedAt",
-    "updatedBy",
-    "disabled",
-    "disabledBy",
-    "disabledAt",
-];
-
-/// The runtime-registry attributes read (no `mappings`).
-pub const RUNTIME_FIELDS: [&str; 7] = [
-    "provider_id",
-    "segment",
-    "name",
-    "install_id",
-    "createdAt",
-    "metadata",
-    "version",
-];
+/// Versions / installs read for the provider (newest first).
+pub const VERSIONS_LIMIT: u32 = 100;
+pub const INSTALLS_LIMIT: u32 = 50;
 
 /// The registry segments.
 pub const SEGMENTS: [&str; 2] = ["LIVE", "STAGING"];
 
-/// Items per `Query` page (the list) and pages one job reads at most.
-pub const LIST_PAGE: u32 = 1000;
-pub const LIST_PAGES: usize = 100;
-/// Versions / installs read for the selected provider (newest first).
-pub const VERSIONS_LIMIT: u32 = 100;
-pub const INSTALLS_LIMIT: u32 = 50;
+/// What a masked secret reads as.
+pub const MASKED: &str = "******** (hidden)";
 
-/// A further table queried by the provider id (`ADAPT_EXTRA_TABLES`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtraTable {
-    pub label: String,
-    pub table: String,
-    pub key_attr: String,
-    pub index: Option<String>,
+/// The five stores, each found by its table-name suffix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Role {
+    Provider,
+    Rbac,
+    Install,
+    Runtime,
+    User,
 }
 
-/// `label:table:keyattr[:gsi],...` (commas or newlines between entries).
-pub fn parse_extra(s: &str) -> Result<Vec<ExtraTable>, String> {
-    let mut out = Vec::new();
-    for e in s
-        .split([',', '\n'])
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-    {
-        let parts: Vec<&str> = e.split(':').map(str::trim).collect();
-        let all = |v: &[&str]| v.iter().all(|p| !p.is_empty());
-        match parts.as_slice() {
-            [l, t, k] if all(&[*l, *t, *k]) => out.push(ExtraTable {
-                label: l.to_string(),
-                table: t.to_string(),
-                key_attr: k.to_string(),
-                index: None,
-            }),
-            [l, t, k, i] if all(&[*l, *t, *k, *i]) => out.push(ExtraTable {
-                label: l.to_string(),
-                table: t.to_string(),
-                key_attr: k.to_string(),
-                index: Some(i.to_string()),
-            }),
-            _ => {
-                return Err(format!(
-                    "{KEY_EXTRA_TABLES}: `{e}` is not label:table:keyattr[:gsi]"
-                ));
-            }
+impl Role {
+    /// Every role, in display order.
+    pub const ALL: [Role; 5] = [
+        Role::Provider,
+        Role::Rbac,
+        Role::Install,
+        Role::Runtime,
+        Role::User,
+    ];
+
+    /// The table-name suffix [`discover`] looks for.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Role::Provider => "-adapt-provider-store",
+            Role::Rbac => "-adapt-rbac-store",
+            Role::Install => "-adapt-provider-install-store",
+            Role::Runtime => "-adapt-runtime-registry",
+            Role::User => "-adapt-user-store",
         }
     }
-    Ok(out)
+
+    /// The optional profile key that names the table instead.
+    pub fn key(self) -> &'static str {
+        match self {
+            Role::Provider => "ADAPT_PROVIDER_TABLE",
+            Role::Rbac => "ADAPT_RBAC_TABLE",
+            Role::Install => "ADAPT_INSTALL_TABLE",
+            Role::Runtime => "ADAPT_RUNTIME_TABLE",
+            Role::User => "ADAPT_USER_TABLE",
+        }
+    }
+
+    /// The store in words.
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Provider => "provider store",
+            Role::Rbac => "RBAC store",
+            Role::Install => "install store",
+            Role::Runtime => "runtime registry",
+            Role::User => "user store",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
-/// The view's settings, from the profile.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Every profile key the view reads (in `auth::PROFILE_KEYS`, so an edit
+/// starts the views over). None is seeded: they are overrides.
+pub const PROFILE_KEYS: [&str; 6] = [
+    "ADAPT_PROVIDER_TABLE",
+    "ADAPT_RBAC_TABLE",
+    "ADAPT_INSTALL_TABLE",
+    "ADAPT_RUNTIME_TABLE",
+    "ADAPT_USER_TABLE",
+    KEY_INSTALL_INDEX,
+];
+
+/// The profile's overrides: a table per role when set, the install index.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdaptConfig {
-    pub provider_table: String,
-    pub rbac_table: String,
-    pub install_table: String,
-    pub runtime_table: String,
-    pub live_prefix: String,
-    /// `ADAPT_VALKEY`: a connection alias; `None` = the Valkey view's.
-    pub valkey: Option<String>,
-    pub extra: Vec<ExtraTable>,
-    pub version_index: String,
-    pub name_index: String,
+    pub overrides: [Option<String>; 5],
     pub install_index: String,
-    pub segment_index: String,
+}
+
+impl Default for AdaptConfig {
+    fn default() -> Self {
+        Self {
+            overrides: Default::default(),
+            install_index: INSTALL_INDEX.into(),
+        }
+    }
 }
 
 impl AdaptConfig {
-    /// From the profile, or what is missing / wrong (one line each, keys
-    /// only, never a value).
-    pub fn from_env(env: &CloudEnv) -> Result<AdaptConfig, Vec<String>> {
-        let mut problems: Vec<String> = REQUIRED_KEYS
-            .iter()
-            .filter(|(k, _)| env.get(k).is_none())
-            .map(|(k, what)| format!("{k:<22} {what}  (missing)"))
-            .collect();
-        let extra = match env.get(KEY_EXTRA_TABLES).map(parse_extra) {
-            Some(Ok(x)) => x,
-            Some(Err(e)) => {
-                problems.push(e);
-                Vec::new()
-            }
-            None => Vec::new(),
-        };
-        if !problems.is_empty() {
-            return Err(problems);
+    /// From the profile (every key optional).
+    pub fn from_env(env: &CloudEnv) -> AdaptConfig {
+        let mut c = AdaptConfig::default();
+        for r in Role::ALL {
+            c.overrides[r.index()] = env.get(r.key()).map(str::to_string);
         }
-        let get = |k: &str| env.get(k).unwrap_or_default().to_string();
-        let index = |i: usize| {
-            let (k, d) = INDEX_KEYS[i];
-            env.get(k).unwrap_or(d).to_string()
-        };
-        Ok(AdaptConfig {
-            provider_table: get(KEY_PROVIDER_TABLE),
-            rbac_table: get(KEY_RBAC_TABLE),
-            install_table: get(KEY_INSTALL_TABLE),
-            runtime_table: get(KEY_RUNTIME_TABLE),
-            live_prefix: get(KEY_LIVE_PREFIX),
-            valkey: env.get(KEY_VALKEY).map(str::to_string),
-            extra,
-            version_index: index(0),
-            name_index: index(1),
-            install_index: index(2),
-            segment_index: index(3),
-        })
+        if let Some(i) = env.get(KEY_INSTALL_INDEX) {
+            c.install_index = i.to_string();
+        }
+        c
     }
 
-    /// The Valkey key of provider `name`'s live hash.
-    pub fn cache_key(&self, name: &str) -> String {
-        format!("{}{name}", self.live_prefix)
+    /// Does some role still need the table list?
+    pub fn needs_list(&self) -> bool {
+        self.overrides.iter().any(Option::is_none)
     }
 }
 
-// ---------------------------------------------------------------- queries
+// ---------------------------------------------------------------- discovery
+
+/// The table of each role (or why there is none) and, when a choice was
+/// made between deployments, the line that names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tables {
+    pub table: [Result<String, String>; 5],
+    pub note: Option<String>,
+}
+
+impl Tables {
+    /// Role `r`'s table, or why not.
+    pub fn of(&self, r: Role) -> &Result<String, String> {
+        &self.table[r.index()]
+    }
+
+    /// Every role failed for the same reason (the list could not be read).
+    pub fn failed(why: &str, cfg: &AdaptConfig) -> Tables {
+        Tables {
+            table: std::array::from_fn(|i| match &cfg.overrides[i] {
+                Some(t) => Ok(t.clone()),
+                None => Err(format!(
+                    "the table list failed: {why} (or set {})",
+                    Role::ALL[i].key()
+                )),
+            }),
+            note: None,
+        }
+    }
+}
+
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+/// Does `prefix` name the environment `env` (a `-` / `_` / `.` word)?
+fn names_env(prefix: &str, env: &str) -> bool {
+    !env.is_empty()
+        && prefix
+            .split(['-', '_', '.'])
+            .any(|w| w.eq_ignore_ascii_case(env))
+}
+
+/// Each role's table out of `names` (the table list), by suffix. A role
+/// the profile names (`ADAPT_<ROLE>_TABLE`) takes that table as is. Of
+/// several matches, the deployment wins: every match's prefix (the name
+/// minus the suffix) is a candidate deployment, the one that covers the
+/// most roles is chosen (ties: the one naming `env` - the key's
+/// environment - then the alphabetically first), and each role takes
+/// its match sharing the longest common prefix with it. A role without
+/// a match reads `no table ending <suffix>`.
+pub fn discover(names: &[String], cfg: &AdaptConfig, env: &str) -> Tables {
+    let matches: Vec<Vec<&str>> = Role::ALL
+        .iter()
+        .map(|r| {
+            names
+                .iter()
+                .map(String::as_str)
+                .filter(|n| n.len() > r.suffix().len() && n.ends_with(r.suffix()))
+                .collect()
+        })
+        .collect();
+    // Candidate deployments: every prefix, with the roles it covers.
+    let mut cover: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (i, r) in Role::ALL.iter().enumerate() {
+        if cfg.overrides[i].is_some() {
+            continue;
+        }
+        for n in &matches[i] {
+            let p = &n[..n.len() - r.suffix().len()];
+            cover.entry(p).or_default().insert(i);
+        }
+    }
+    let several = Role::ALL
+        .iter()
+        .enumerate()
+        .any(|(i, _)| cfg.overrides[i].is_none() && matches[i].len() > 1);
+    let chosen: Option<&str> = cover
+        .iter()
+        .max_by(|(pa, ca), (pb, cb)| {
+            ca.len()
+                .cmp(&cb.len())
+                .then_with(|| names_env(pa, env).cmp(&names_env(pb, env)))
+                // Alphabetically first wins a tie: reverse for `max_by`.
+                .then_with(|| pb.cmp(pa))
+        })
+        .map(|(p, _)| *p);
+    let table = std::array::from_fn(|i| {
+        let r = Role::ALL[i];
+        if let Some(t) = &cfg.overrides[i] {
+            return Ok(t.clone());
+        }
+        let m = &matches[i];
+        match (m.len(), chosen) {
+            (0, _) => Err(format!("no table ending {}", r.suffix())),
+            (1, _) | (_, None) => Ok(m[0].to_string()),
+            (_, Some(c)) => {
+                let best = m
+                    .iter()
+                    .max_by(|a, b| {
+                        let pa = &a[..a.len() - r.suffix().len()];
+                        let pb = &b[..b.len() - r.suffix().len()];
+                        common_prefix(pa, c)
+                            .cmp(&common_prefix(pb, c))
+                            .then_with(|| b.cmp(a))
+                    })
+                    .copied()
+                    .unwrap_or(m[0]);
+                Ok(best.to_string())
+            }
+        }
+    });
+    let note = match (several, chosen) {
+        (true, Some(c)) => {
+            let others: Vec<&str> = cover.keys().copied().filter(|p| *p != c).collect();
+            Some(format!(
+                "Adapt: {} deployments match; using {c}-adapt-* ({} of 5 roles; also: {})",
+                cover.len(),
+                cover[c].len(),
+                others.join(", ")
+            ))
+        }
+        _ => None,
+    };
+    Tables { table, note }
+}
+
+// ---------------------------------------------------------------- the hash
+
+/// A Valkey key `<ns>:<env>:<ProviderName>` as `(name, env)`: the last
+/// segment and the one before it (empty when there is none).
+pub fn key_parts(key: &str) -> (String, String) {
+    let parts: Vec<&str> = key.split(':').collect();
+    let name = parts.last().copied().unwrap_or(key).to_string();
+    let env = if parts.len() >= 3 {
+        parts[parts.len() - 2].to_string()
+    } else {
+        String::new()
+    };
+    (if name.is_empty() { key.into() } else { name }, env)
+}
+
+/// The provider's Valkey hash, as the server answered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hash {
+    pub key: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl Hash {
+    /// A field's value.
+    pub fn field(&self, f: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == f)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// `metadata` parsed.
+    pub fn metadata(&self) -> Option<Value> {
+        serde_json::from_str(self.field("metadata")?).ok()
+    }
+
+    /// `metadata.provider_id`: what makes this an Adapt provider hash.
+    pub fn provider_id(&self) -> Option<String> {
+        text(&self.metadata()?, "provider_id").filter(|s| !s.is_empty())
+    }
+
+    /// `metadata.version`.
+    pub fn metadata_version(&self) -> Option<i64> {
+        num(&self.metadata()?, "version")
+    }
+}
+
+// ---------------------------------------------------------------- requests
 
 /// A `Query` whose key condition is `attr = lit` (on `index`, or the
 /// table), newest / largest sort key first unless `forward`, reading
@@ -290,59 +380,28 @@ pub fn key_query(
     }
 }
 
-/// Every provider's `$LATEST` record: `version = 2^53-1` on the version
-/// index (paginated), without `mappings`.
-pub fn latest_query(cfg: &AdaptConfig) -> QuerySpec {
-    key_query(
-        "version",
-        Lit::N(LATEST_VERSION.to_string()),
-        Some(&cfg.version_index),
-        true,
-        LIST_PAGE,
-        &LIST_FIELDS,
-    )
-}
+/// The runtime-registry attributes read (its `mappings` can be large).
+pub const RUNTIME_FIELDS: [&str; 7] = [
+    "provider_id",
+    "segment",
+    "name",
+    "install_id",
+    "createdAt",
+    "metadata",
+    "version",
+];
 
-/// Provider `id`'s records by primary key, newest version first (the
+/// Provider `pid`'s records by primary key, newest version first (the
 /// `$LATEST` record, then the numbered ones).
-pub fn versions_query(id: &str) -> QuerySpec {
-    key_query("id", Lit::S(id.into()), None, false, VERSIONS_LIMIT, &[])
+pub fn versions_query(pid: &str) -> QuerySpec {
+    key_query("id", Lit::S(pid.into()), None, false, VERSIONS_LIMIT, &[])
 }
 
-/// The RBAC record of provider `id` (`entityId`).
-pub fn rbac_query(id: &str) -> QuerySpec {
-    key_query("entityId", Lit::S(id.into()), None, true, 10, &[])
-}
-
-/// Provider `id`'s installs on the install index, newest first.
-pub fn installs_query(cfg: &AdaptConfig, id: &str, limit: u32) -> QuerySpec {
+/// Provider `pid`'s registry rows (`LIVE` / `STAGING`) by primary key.
+pub fn runtime_query(pid: &str) -> QuerySpec {
     key_query(
         "provider_id",
-        Lit::S(id.into()),
-        Some(&cfg.install_index),
-        false,
-        limit,
-        &[],
-    )
-}
-
-/// The registry rows of `segment` on the segment index (no mappings).
-pub fn segment_query(cfg: &AdaptConfig, segment: &str) -> QuerySpec {
-    key_query(
-        "segment",
-        Lit::S(segment.into()),
-        Some(&cfg.segment_index),
-        true,
-        LIST_PAGE,
-        &RUNTIME_FIELDS,
-    )
-}
-
-/// Provider `id`'s registry rows (`LIVE` / `STAGING`) by primary key.
-pub fn runtime_query(id: &str) -> QuerySpec {
-    key_query(
-        "provider_id",
-        Lit::S(id.into()),
+        Lit::S(pid.into()),
         None,
         true,
         10,
@@ -350,16 +409,36 @@ pub fn runtime_query(id: &str) -> QuerySpec {
     )
 }
 
-/// An `ADAPT_EXTRA_TABLES` table's rows for provider `id`.
-pub fn extra_query(x: &ExtraTable, id: &str) -> QuerySpec {
+/// Provider `pid`'s installs on the install index, newest first.
+pub fn installs_query(cfg: &AdaptConfig, pid: &str) -> QuerySpec {
     key_query(
-        &x.key_attr,
-        Lit::S(id.into()),
-        x.index.as_deref(),
+        "provider_id",
+        Lit::S(pid.into()),
+        Some(&cfg.install_index),
         false,
-        VERSIONS_LIMIT,
+        INSTALLS_LIMIT,
         &[],
     )
+}
+
+/// A `GetItem` key: `{attr: {"S": value}}`.
+pub fn string_key(attr: &str, value: &str) -> Value {
+    json!({ attr: {"S": value} })
+}
+
+/// The RBAC record's key (`entityId` = the provider id).
+pub fn rbac_key(pid: &str) -> Value {
+    string_key("entityId", pid)
+}
+
+/// An install record's key.
+pub fn install_key(id: &str) -> Value {
+    string_key("install_id", id)
+}
+
+/// A user record's key.
+pub fn user_key(id: &str) -> Value {
+    string_key("userId", id)
 }
 
 // ---------------------------------------------------------------- model
@@ -384,7 +463,8 @@ pub fn text(v: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn truthy(v: &Value, key: &str) -> bool {
+/// A truthy flag at `key` (`true`, `"true"`, `1`).
+pub fn truthy(v: &Value, key: &str) -> bool {
     match v.get(key) {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => matches!(s.to_ascii_lowercase().as_str(), "true" | "yes" | "1"),
@@ -402,33 +482,12 @@ pub fn is_latest(item: &Value) -> bool {
     }
 }
 
-/// A provider as its `$LATEST` record says.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Provider {
-    pub id: String,
-    pub name: String,
-    /// `latestVersion`: the newest numbered version.
-    pub latest: Option<i64>,
-    pub change_group: String,
-    pub disabled: bool,
-    pub updated_at: Option<i64>,
-    /// The record (plain JSON).
-    pub record: Value,
-}
-
-impl Provider {
-    /// From a `$LATEST` record (plain JSON); `None` without an `id`.
-    pub fn from_plain(v: &Value) -> Option<Provider> {
-        let id = text(v, "id")?;
-        Some(Provider {
-            name: text(v, "name").unwrap_or_else(|| id.clone()),
-            id,
-            latest: num(v, "latestVersion"),
-            change_group: text(v, "changeGroup").unwrap_or_default(),
-            disabled: truthy(v, "disabled"),
-            updated_at: num(v, "updatedAt"),
-            record: v.clone(),
-        })
+/// A version's label: `LATEST` or `v3`.
+pub fn version_label(item: &Value) -> String {
+    if is_latest(item) {
+        "LATEST".into()
+    } else {
+        num(item, "version").map_or("v?".into(), |n| format!("v{n}"))
     }
 }
 
@@ -463,62 +522,95 @@ impl Runtime {
     }
 }
 
-/// An install-history row.
+/// An install record.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Install {
     pub id: String,
     pub provider_id: String,
+    /// `metadata.version` (else a top-level `version`).
     pub version: Option<i64>,
-    /// `IN_PROGRESS` / `COMPLETED` / `FAILED` / `PENDING` / `ROLLED_BACK`.
+    /// `IN_PROGRESS` / `COMPLETED` / `FAILED` / `PENDING` / ...
     pub status: String,
     pub error: Option<String>,
+    pub installed_by: Option<String>,
     pub created_at: Option<i64>,
     pub record: Value,
 }
 
 impl Install {
-    /// From an install row (plain JSON).
+    /// From an install record (plain JSON).
     pub fn from_plain(v: &Value) -> Install {
         Install {
-            id: text(v, "id")
-                .or_else(|| text(v, "install_id"))
+            id: text(v, "install_id")
+                .or_else(|| text(v, "id"))
                 .unwrap_or_default(),
-            provider_id: text(v, "provider_id").unwrap_or_default(),
-            version: num(v, "version"),
+            provider_id: text(v, "provider_id")
+                .or_else(|| v.get("metadata").and_then(|m| text(m, "provider_id")))
+                .unwrap_or_default(),
+            version: v
+                .get("metadata")
+                .and_then(|m| num(m, "version"))
+                .or_else(|| num(v, "version")),
             status: text(v, "status").unwrap_or_else(|| "?".into()),
             error: text(v, "errorMessage").filter(|e| !e.is_empty()),
+            installed_by: text(v, "installedBy").filter(|s| !s.is_empty()),
             created_at: num(v, "createdAt"),
             record: v.clone(),
         }
     }
 }
 
-/// The Valkey hash of a provider.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Cache {
-    pub key: String,
-    /// `(field, value)` as the server answered.
-    pub fields: Vec<(String, String)>,
+/// One RBAC role: its name, user ids and directory groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleUsers {
+    pub role: String,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
 }
 
-impl Cache {
-    /// The hash's `metadata` field's `version`.
-    pub fn metadata_version(&self) -> Option<i64> {
-        self.fields
+fn strings(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(a)) => a
             .iter()
-            .find(|(f, _)| f == "metadata")
-            .and_then(|(_, v)| metadata_version(v))
+            .filter_map(|x| match x {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => Some(other.to_string()),
+            })
+            .collect(),
+        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        _ => Vec::new(),
     }
 }
 
-/// `version` in a hash's `metadata` JSON.
-pub fn metadata_version(metadata: &str) -> Option<i64> {
-    let v: Value = serde_json::from_str(metadata).ok()?;
-    num(&v, "version")
+/// The roles of an RBAC record (`rbac: [{role, users, activeDirectoryGroups}]`).
+pub fn roles(rbac: &Value) -> Vec<RoleUsers> {
+    rbac.get("rbac")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|r| RoleUsers {
+                    role: text(r, "role").unwrap_or_else(|| "?".into()),
+                    users: strings(r.get("users")),
+                    groups: strings(r.get("activeDirectoryGroups")),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// A store's answer for one section: not asked yet / in flight, failed
-/// (the AWS / RESP error), not applicable (why), or in.
+/// `installNotificationList`'s ids: each entry split on `,` (an entry
+/// may be `a, b`), trimmed.
+pub fn notify_ids(record: &Value) -> Vec<String> {
+    strings(record.get("installNotificationList"))
+        .iter()
+        .flat_map(|e| e.split(',').map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// A store's answer: not in yet, failed (the AWS / RESP error), not
+/// applicable (why), or in.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded<T> {
     Pending,
@@ -540,123 +632,285 @@ impl<T> Loaded<T> {
     pub fn pending(&self) -> bool {
         matches!(self, Loaded::Pending)
     }
-}
 
-/// One row of the provider list: the `$LATEST` record and / or the live
-/// hash, matched by name.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Row {
-    pub name: String,
-    pub provider: Option<Provider>,
-    /// The hash's key, when `SCAN` found one.
-    pub cache_key: Option<String>,
-}
-
-impl Row {
-    /// The provider id (none for a Valkey-only row).
-    pub fn id(&self) -> Option<&str> {
-        self.provider.as_ref().map(|p| p.id.as_str())
-    }
-}
-
-/// The provider list: every `$LATEST` record and every `<prefix>*` key,
-/// matched by name (exactly, else ignoring case), sorted by name. A
-/// Valkey-only provider has no record; a Dynamo-only one no cache key.
-pub fn join(providers: &[Provider], keys: &[String], prefix: &str) -> Vec<Row> {
-    let mut rows: Vec<Row> = providers
-        .iter()
-        .map(|p| Row {
-            name: p.name.clone(),
-            provider: Some(p.clone()),
-            cache_key: None,
-        })
-        .collect();
-    let exact: HashMap<String, usize> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.name.clone(), i))
-        .collect();
-    let lower: HashMap<String, usize> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.name.to_ascii_lowercase(), i))
-        .collect();
-    let mut extra = Vec::new();
-    for k in keys {
-        let Some(name) = k.strip_prefix(prefix) else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
-        }
-        let at = exact
-            .get(name)
-            .copied()
-            .or_else(|| lower.get(&name.to_ascii_lowercase()).copied());
-        match at {
-            Some(i) if rows[i].cache_key.is_none() => rows[i].cache_key = Some(k.clone()),
-            Some(_) => {}
-            None => extra.push(Row {
-                name: name.to_string(),
-                provider: None,
-                cache_key: Some(k.clone()),
-            }),
-        }
-    }
-    rows.extend(extra);
-    rows.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id().cmp(&b.id()))
-    });
-    rows
-}
-
-/// The list's cache column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CacheCol {
-    /// Not known yet (the keys or the metadata are in flight).
-    Unknown,
-    Missing,
-    Ok,
-    Stale,
-    /// The hash has no readable `metadata.version`, or the read failed.
-    NoMeta,
-}
-
-impl CacheCol {
-    /// The cell.
-    pub fn label(self) -> &'static str {
+    /// Why it is not in (empty when it is).
+    pub fn why(&self, store: &str) -> String {
         match self {
-            CacheCol::Unknown => "...",
-            CacheCol::Missing => "missing",
-            CacheCol::Ok => "ok",
-            CacheCol::Stale => "stale",
-            CacheCol::NoMeta => "?",
+            Loaded::Pending => format!("{store}: loading"),
+            Loaded::Failed(e) => format!("{store} failed: {e}"),
+            Loaded::Skip(s) => format!("{store}: {s}"),
+            Loaded::Ready(_) => String::new(),
         }
     }
 }
 
-/// The cache column from what is known: no key -> `missing`; the
-/// metadata version against LIVE's -> `ok` / `stale` (`ok` with no LIVE
-/// to compare with).
-pub fn cache_col(
-    has_key: Option<bool>,
-    meta: Option<&Loaded<Option<i64>>>,
-    live: Option<i64>,
-) -> CacheCol {
-    match has_key {
-        None => CacheCol::Unknown,
-        Some(false) => CacheCol::Missing,
-        Some(true) => match meta {
-            None | Some(Loaded::Pending) => CacheCol::Unknown,
-            Some(Loaded::Ready(Some(v))) => match live {
-                Some(l) if l != *v => CacheCol::Stale,
-                _ => CacheCol::Ok,
-            },
-            Some(_) => CacheCol::NoMeta,
+/// Where a user id was met (People's tags).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tags {
+    pub created: bool,
+    pub updated: bool,
+    pub disabled: bool,
+    pub installed: usize,
+    pub roles: BTreeSet<String>,
+    pub notify: bool,
+}
+
+impl Tags {
+    /// `created  updated  installed x3  ADMIN  notify`.
+    pub fn label(&self) -> String {
+        let mut t = Vec::new();
+        if self.created {
+            t.push("created".to_string());
+        }
+        if self.updated {
+            t.push("updated".into());
+        }
+        if self.disabled {
+            t.push("disabled".into());
+        }
+        match self.installed {
+            0 => {}
+            1 => t.push("installed".into()),
+            n => t.push(format!("installed x{n}")),
+        }
+        t.extend(self.roles.iter().cloned());
+        if self.notify {
+            t.push("notify".into());
+        }
+        t.join(" ")
+    }
+}
+
+/// Every user id met in what was read, with where: the `$LATEST`
+/// record's `createdBy` / `updatedBy` / `disabledBy` /
+/// `installNotificationList`, each install's `installedBy`, the RBAC
+/// roles' users. In first-met order.
+pub fn people(
+    latest: Option<&Value>,
+    installs: &[&Install],
+    rbac: Option<&Value>,
+) -> Vec<(String, Tags)> {
+    let mut out: Vec<(String, Tags)> = Vec::new();
+    let mut at = |id: &str, f: &mut dyn FnMut(&mut Tags)| {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let i = match out.iter().position(|(x, _)| x == id) {
+            Some(i) => i,
+            None => {
+                out.push((id.to_string(), Tags::default()));
+                out.len() - 1
+            }
+        };
+        f(&mut out[i].1);
+    };
+    if let Some(l) = latest {
+        if let Some(u) = text(l, "createdBy") {
+            at(&u, &mut |t| t.created = true);
+        }
+        if let Some(u) = text(l, "updatedBy") {
+            at(&u, &mut |t| t.updated = true);
+        }
+        if let Some(u) = text(l, "disabledBy") {
+            at(&u, &mut |t| t.disabled = true);
+        }
+    }
+    for i in installs {
+        if let Some(u) = &i.installed_by {
+            at(u, &mut |t| t.installed += 1);
+        }
+    }
+    if let Some(r) = rbac {
+        for role in roles(r) {
+            for u in &role.users {
+                at(u, &mut |t| {
+                    t.roles.insert(role.role.clone());
+                });
+            }
+        }
+    }
+    if let Some(l) = latest {
+        for u in notify_ids(l) {
+            at(&u, &mut |t| t.notify = true);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- users
+
+/// The claims of a session token: a JWT string's payload decoded
+/// (base64url, no signature check), or the object as stored.
+pub fn jwt_claims(jwt: &Value) -> Option<Value> {
+    match jwt {
+        Value::Object(_) => Some(jwt.clone()),
+        Value::String(s) => {
+            let payload = s.split('.').nth(1)?;
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload.trim_end_matches('='))
+                .ok()?;
+            serde_json::from_slice(&bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+/// An epoch value as milliseconds: seconds (JWT `exp`, < 1e11) scaled.
+pub fn epoch_ms(n: i64) -> i64 {
+    if n.abs() < 100_000_000_000 {
+        n * 1000
+    } else {
+        n
+    }
+}
+
+/// The claims shown for a session: `name email department employeeid
+/// exp expired groups_count groups` - the token itself never.
+pub fn shown_claims(claims: &Value, now: i64) -> Value {
+    let name = [text(claims, "given_name"), text(claims, "family_name")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = Map::new();
+    out.insert(
+        "name".into(),
+        if name.is_empty() {
+            text(claims, "name").map_or(Value::Null, Value::String)
+        } else {
+            Value::String(name)
         },
+    );
+    for k in ["email", "department", "employeeid"] {
+        out.insert(k.into(), text(claims, k).map_or(Value::Null, Value::String));
+    }
+    if let Some(exp) = num(claims, "exp").map(epoch_ms) {
+        out.insert("exp".into(), Value::String(stamp(exp)));
+        out.insert("expired".into(), Value::Bool(exp < now));
+    }
+    let groups = strings(claims.get("groups"));
+    out.insert("groups_count".into(), json!(groups.len()));
+    out.insert("groups".into(), json!(groups));
+    Value::Object(out)
+}
+
+fn secret_key(k: &str) -> bool {
+    let l = k.to_ascii_lowercase();
+    l == "apikey"
+        || l.contains("token")
+        || l.contains("secret")
+        || l.contains("password")
+        || l == "jwt"
+}
+
+fn mask_value(v: &Value, now: i64) -> Value {
+    match v {
+        Value::Object(o) => {
+            let mut out = Map::new();
+            for (k, x) in o {
+                let shown = if k.eq_ignore_ascii_case("jwt") {
+                    match jwt_claims(x) {
+                        Some(c) => shown_claims(&c, now),
+                        None => Value::String(MASKED.into()),
+                    }
+                } else if secret_key(k) {
+                    Value::String(MASKED.into())
+                } else {
+                    mask_value(x, now)
+                };
+                let key = if k.eq_ignore_ascii_case("jwt") {
+                    "jwt_claims".to_string()
+                } else {
+                    k.clone()
+                };
+                out.insert(key, shown);
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|x| mask_value(x, now)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A user record fit to show or export: `apiKey` (and anything named
+/// like a token / secret / password) masked, the session's `jwt`
+/// replaced by its shown claims ([`shown_claims`]) under `jwt_claims`.
+pub fn mask_user(v: &Value, now: i64) -> Value {
+    mask_value(v, now)
+}
+
+/// A user as the view shows them (from the masked record).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub department: String,
+    pub api_key_expires: Option<i64>,
+    pub session_expires: Option<i64>,
+    pub jwt_exp: Option<i64>,
+    pub groups: Vec<String>,
+    /// The masked record.
+    pub masked: Value,
+}
+
+impl Person {
+    /// From a raw user record (masked here first).
+    pub fn from_record(id: &str, v: &Value, now: i64) -> Person {
+        let masked = mask_user(v, now);
+        let session = v.get("session");
+        let claims = session
+            .and_then(|s| s.get("jwt"))
+            .and_then(jwt_claims)
+            .unwrap_or(Value::Null);
+        let name = [text(&claims, "given_name"), text(&claims, "family_name")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Person {
+            id: id.to_string(),
+            name: if name.is_empty() {
+                text(&claims, "name").unwrap_or_default()
+            } else {
+                name
+            },
+            email: text(&claims, "email").unwrap_or_default(),
+            department: text(&claims, "department").unwrap_or_default(),
+            api_key_expires: num(v, "apiKeyExpiresAt").map(epoch_ms),
+            session_expires: session.and_then(|s| num(s, "expiresAt")).map(epoch_ms),
+            jwt_exp: num(&claims, "exp").map(epoch_ms),
+            groups: strings(claims.get("groups")),
+            masked,
+        }
+    }
+
+    /// What has expired by `now`: `api key` / `session` (dates only).
+    pub fn expired(&self, now: i64) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.api_key_expires.is_some_and(|t| t < now) {
+            out.push("api key");
+        }
+        if self
+            .session_expires
+            .or(self.jwt_exp)
+            .is_some_and(|t| t < now)
+        {
+            out.push("session");
+        }
+        out
+    }
+
+    /// `a000001  Given Family  dept  email`.
+    pub fn line(&self) -> String {
+        let mut parts = vec![self.id.clone()];
+        for p in [&self.name, &self.department, &self.email] {
+            if !p.is_empty() {
+                parts.push(p.clone());
+            }
+        }
+        parts.join("  ")
     }
 }
 
@@ -734,6 +988,15 @@ impl Level {
             Level::Unknown => "[?]   ",
         }
     }
+
+    /// The export's word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Warn => "warn",
+            Level::Unknown => "unknown",
+        }
+    }
 }
 
 /// One derived flag.
@@ -752,142 +1015,218 @@ fn flag(level: Level, text: impl Into<String>) -> Flag {
 
 /// What the health flags look at, as far as it is in.
 pub struct Facts<'a> {
-    pub provider: Option<&'a Provider>,
+    /// The `$LATEST` record (from the provider store).
+    pub latest: &'a Loaded<Option<Value>>,
     pub runtime: &'a Loaded<Vec<Runtime>>,
+    /// Install records by id: the page, plus each the registry names
+    /// (`None` = GetItem found none; absent = not asked / in flight).
+    pub install: &'a dyn Fn(&str) -> Loaded<Option<Install>>,
     pub installs: &'a Loaded<Vec<Install>>,
-    pub cache: &'a Loaded<Option<Cache>>,
+    pub cache: Option<&'a Hash>,
     pub rbac: &'a Loaded<Option<Value>>,
+    /// A user's record (`None` = not in the user store).
+    pub user: &'a dyn Fn(&str) -> Loaded<Option<Person>>,
+    pub now: i64,
 }
 
-fn why<T>(l: &Loaded<T>, store: &str) -> String {
-    match l {
-        Loaded::Pending => format!("{store}: loading"),
-        Loaded::Failed(e) => format!("{store} failed: {e}"),
-        Loaded::Skip(s) => format!("{store}: {s}"),
-        Loaded::Ready(_) => String::new(),
-    }
-}
-
-/// The derived flags, in a fixed order: `$LATEST` newer than LIVE; LIVE
-/// != the last COMPLETED install; cache missing while LIVE exists; cache
-/// `metadata.version` != LIVE; RBAC record missing; a disabled provider
-/// with a LIVE runtime. A check whose store is not in says so (`?`).
+/// The derived flags, in a fixed order: `LATEST` newer than LIVE; the
+/// LIVE install not COMPLETED; LIVE != the cache's `metadata.version`;
+/// no RBAC record / no ADMIN user; disabled with a LIVE runtime; a
+/// runtime `install_id` with no install record; an installer or admin
+/// whose API key / session has expired. A check whose store is not in
+/// says so (`[?]`).
 pub fn health(f: &Facts) -> Vec<Flag> {
     let mut out = Vec::new();
-    let live = f
-        .runtime
-        .ready()
-        .map(|r| r.iter().find(|x| x.segment == "LIVE"));
-    let v = |n: Option<i64>| n.map_or("?".into(), |n| format!("v{n}"));
-    // 1. $LATEST newer than LIVE.
-    out.push(match (f.provider, &live) {
-        (None, _) => flag(Level::Unknown, "LATEST vs LIVE: no provider-store record"),
-        (_, None) => flag(
+    let live: Loaded<Option<&Runtime>> = match f.runtime {
+        Loaded::Ready(r) => Loaded::Ready(r.iter().find(|x| x.segment == "LIVE")),
+        Loaded::Pending => Loaded::Pending,
+        Loaded::Failed(e) => Loaded::Failed(e.clone()),
+        Loaded::Skip(s) => Loaded::Skip(s.clone()),
+    };
+    // 1. LATEST newer than LIVE.
+    out.push(match (f.latest, &live) {
+        (Loaded::Ready(None), _) => flag(Level::Warn, "no LATEST record in the provider store"),
+        (l @ (Loaded::Pending | Loaded::Failed(_) | Loaded::Skip(_)), _) => flag(
             Level::Unknown,
-            format!("LATEST vs LIVE: {}", why(f.runtime, "runtime")),
+            format!("LATEST vs LIVE: {}", l.why("provider store")),
         ),
-        (Some(_), Some(None)) => flag(Level::Warn, "no LIVE runtime row (never installed?)"),
-        (Some(p), Some(Some(l))) => match (p.latest, l.version) {
-            (Some(a), Some(b)) if a > b => flag(
-                Level::Warn,
-                format!("LATEST v{a} is newer than LIVE v{b} (not installed yet)"),
-            ),
-            (Some(a), Some(b)) => flag(Level::Ok, format!("LIVE v{b} is the latest (v{a})")),
-            _ => flag(Level::Unknown, "LATEST vs LIVE: a version is missing"),
-        },
-    });
-    // 2. LIVE vs the last COMPLETED install.
-    out.push(match (&live, f.installs.ready()) {
-        (None, _) => flag(
+        (_, Loaded::Ready(None)) => flag(Level::Warn, "no LIVE runtime row (never installed?)"),
+        (_, l @ (Loaded::Pending | Loaded::Failed(_) | Loaded::Skip(_))) => flag(
             Level::Unknown,
-            format!("LIVE vs installs: {}", why(f.runtime, "runtime")),
+            format!("LATEST vs LIVE: {}", l.why("runtime")),
         ),
-        (_, None) => flag(
-            Level::Unknown,
-            format!("LIVE vs installs: {}", why(f.installs, "installs")),
-        ),
-        (Some(None), Some(_)) => flag(Level::Unknown, "LIVE vs installs: no LIVE row"),
-        (Some(Some(l)), Some(i)) => match i.iter().find(|x| x.status == "COMPLETED") {
-            None => flag(
-                Level::Warn,
-                format!("no COMPLETED install, LIVE is {}", v(l.version)),
-            ),
-            Some(c) if c.version != l.version => flag(
-                Level::Warn,
-                format!(
-                    "LIVE {} != the last COMPLETED install {} ({})",
-                    v(l.version),
-                    v(c.version),
-                    c.id
-                ),
-            ),
-            Some(c) => flag(
-                Level::Ok,
-                format!(
-                    "LIVE {} = the last COMPLETED install ({})",
-                    v(l.version),
-                    c.id
-                ),
-            ),
-        },
-    });
-    // 3. / 4. The cache against LIVE.
-    match (&live, f.cache) {
-        (Some(Some(_)), Loaded::Ready(None)) => {
-            out.push(flag(Level::Warn, "cache missing while LIVE exists"));
-            out.push(flag(Level::Unknown, "cache metadata.version: no hash"));
-        }
-        (Some(Some(l)), Loaded::Ready(Some(c))) => {
-            out.push(flag(Level::Ok, format!("cache present ({})", c.key)));
-            out.push(match (c.metadata_version(), l.version) {
-                (Some(a), Some(b)) if a != b => flag(
+        (Loaded::Ready(Some(p)), Loaded::Ready(Some(l))) => {
+            match (num(p, "latestVersion"), l.version) {
+                (Some(a), Some(b)) if a > b => flag(
                     Level::Warn,
-                    format!("cache metadata.version v{a} != LIVE v{b} (stale)"),
+                    format!("LATEST v{a} is newer than LIVE v{b} (not installed yet)"),
                 ),
-                (Some(a), Some(_)) => {
-                    flag(Level::Ok, format!("cache metadata.version v{a} = LIVE"))
-                }
-                (None, _) => flag(Level::Unknown, "cache has no readable metadata.version"),
-                (_, None) => flag(Level::Unknown, "LIVE has no version"),
-            });
+                (Some(a), Some(b)) => flag(Level::Ok, format!("LIVE v{b} is the latest (v{a})")),
+                _ => flag(Level::Unknown, "LATEST vs LIVE: a version is missing"),
+            }
         }
-        (Some(None), Loaded::Ready(c)) => {
-            let what = if c.is_some() { "present" } else { "missing" };
-            out.push(flag(Level::Ok, format!("cache {what}, no LIVE runtime")));
-            out.push(flag(
-                Level::Unknown,
-                "cache metadata.version: no LIVE to compare",
-            ));
-        }
-        (_, c) => {
-            let w = if c.ready().is_some() {
-                why(f.runtime, "runtime")
-            } else {
-                why(c, "cache")
-            };
-            out.push(flag(Level::Unknown, format!("cache vs LIVE: {w}")));
-            out.push(flag(Level::Unknown, format!("cache metadata.version: {w}")));
-        }
-    }
-    // 5. RBAC.
-    out.push(match f.rbac {
-        Loaded::Ready(Some(_)) => flag(Level::Ok, "RBAC record present"),
-        Loaded::Ready(None) => flag(Level::Warn, "RBAC record missing"),
-        l => flag(Level::Unknown, format!("RBAC: {}", why(l, "rbac"))),
     });
-    // 6. Disabled with a LIVE runtime.
-    out.push(match (f.provider, &live) {
-        (Some(p), Some(Some(_))) if p.disabled => flag(
+    // 2. The LIVE install not COMPLETED.
+    out.push(match &live {
+        Loaded::Ready(Some(l)) if l.install_id.is_empty() => {
+            flag(Level::Warn, "the LIVE row names no install_id")
+        }
+        Loaded::Ready(Some(l)) => match (f.install)(&l.install_id) {
+            Loaded::Ready(Some(i)) if i.status == "COMPLETED" => flag(
+                Level::Ok,
+                format!("the LIVE install {} is COMPLETED", l.install_id),
+            ),
+            Loaded::Ready(Some(i)) => flag(
+                Level::Warn,
+                format!(
+                    "the LIVE install {} is {}, not COMPLETED",
+                    l.install_id, i.status
+                ),
+            ),
+            Loaded::Ready(None) => flag(
+                Level::Unknown,
+                format!("the LIVE install {}: no install record", l.install_id),
+            ),
+            x => flag(
+                Level::Unknown,
+                format!("the LIVE install: {}", x.why("install store")),
+            ),
+        },
+        Loaded::Ready(None) => flag(Level::Unknown, "the LIVE install: no LIVE row"),
+        x => flag(
+            Level::Unknown,
+            format!("the LIVE install: {}", x.why("runtime")),
+        ),
+    });
+    // 3. LIVE vs the cache's metadata.version.
+    out.push(match (&live, f.cache.and_then(Hash::metadata_version)) {
+        (Loaded::Ready(Some(l)), Some(c)) => match l.version {
+            Some(b) if b != c => flag(
+                Level::Warn,
+                format!("LIVE v{b} != the cache's metadata.version v{c} (stale)"),
+            ),
+            Some(_) => flag(
+                Level::Ok,
+                format!("the cache's metadata.version v{c} = LIVE"),
+            ),
+            None => flag(Level::Unknown, "LIVE has no version"),
+        },
+        (_, None) => flag(Level::Unknown, "the cache has no readable metadata.version"),
+        (Loaded::Ready(None), Some(_)) => {
+            flag(Level::Unknown, "the cache's metadata.version: no LIVE row")
+        }
+        (x, Some(_)) => flag(
+            Level::Unknown,
+            format!("the cache's metadata.version: {}", x.why("runtime")),
+        ),
+    });
+    // 4. RBAC: a record with an ADMIN user.
+    out.push(match f.rbac {
+        Loaded::Ready(Some(r)) => {
+            let admins = roles(r)
+                .into_iter()
+                .filter(|x| x.role.eq_ignore_ascii_case("ADMIN"))
+                .map(|x| x.users.len())
+                .sum::<usize>();
+            if admins == 0 {
+                flag(Level::Warn, "the RBAC record has no ADMIN user")
+            } else {
+                flag(Level::Ok, format!("RBAC: {admins} ADMIN user(s)"))
+            }
+        }
+        Loaded::Ready(None) => flag(Level::Warn, "no RBAC record"),
+        l => flag(Level::Unknown, format!("RBAC: {}", l.why("RBAC store"))),
+    });
+    // 5. Disabled with a LIVE runtime.
+    out.push(match (f.latest, &live) {
+        (Loaded::Ready(Some(p)), Loaded::Ready(Some(_))) if truthy(p, "disabled") => flag(
             Level::Warn,
             "the provider is disabled but has a LIVE runtime",
         ),
-        (Some(p), Some(_)) if p.disabled => flag(Level::Ok, "disabled, and no LIVE runtime"),
-        (Some(_), Some(_)) => flag(Level::Ok, "enabled"),
-        (None, _) => flag(Level::Unknown, "disabled?: no provider-store record"),
-        (_, None) => flag(
+        (Loaded::Ready(Some(p)), Loaded::Ready(_)) if truthy(p, "disabled") => {
+            flag(Level::Ok, "disabled, and no LIVE runtime")
+        }
+        (Loaded::Ready(_), Loaded::Ready(_)) => flag(Level::Ok, "enabled"),
+        (Loaded::Ready(_), x) => flag(
             Level::Unknown,
-            format!("disabled vs LIVE: {}", why(f.runtime, "runtime")),
+            format!("disabled vs LIVE: {}", x.why("runtime")),
         ),
+        (x, _) => flag(
+            Level::Unknown,
+            format!("disabled?: {}", x.why("provider store")),
+        ),
+    });
+    // 6. A runtime install_id with no install record.
+    out.push(match f.runtime {
+        Loaded::Ready(rows) => {
+            let mut missing = Vec::new();
+            let mut unknown = Vec::new();
+            for r in rows.iter().filter(|r| !r.install_id.is_empty()) {
+                match (f.install)(&r.install_id) {
+                    Loaded::Ready(Some(_)) => {}
+                    Loaded::Ready(None) => missing.push(format!("{} {}", r.segment, r.install_id)),
+                    x => unknown.push(x.why("install store")),
+                }
+            }
+            if !missing.is_empty() {
+                flag(
+                    Level::Warn,
+                    format!("no install record for {}", missing.join(", ")),
+                )
+            } else if let Some(u) = unknown.first() {
+                flag(Level::Unknown, format!("runtime installs: {u}"))
+            } else {
+                flag(Level::Ok, "every runtime install_id has its install record")
+            }
+        }
+        l => flag(
+            Level::Unknown,
+            format!("runtime installs: {}", l.why("runtime")),
+        ),
+    });
+    // 7. An installer or admin with an expired API key / session.
+    let mut ids: Vec<String> = Vec::new();
+    if let Loaded::Ready(list) = f.installs {
+        ids.extend(list.iter().filter_map(|i| i.installed_by.clone()));
+    }
+    if let Loaded::Ready(Some(r)) = f.rbac {
+        for x in roles(r)
+            .into_iter()
+            .filter(|x| x.role.eq_ignore_ascii_case("ADMIN"))
+        {
+            ids.extend(x.users);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    ids.retain(|i| seen.insert(i.clone()));
+    let mut expired = Vec::new();
+    let mut unknown = None;
+    for id in &ids {
+        match (f.user)(id) {
+            Loaded::Ready(Some(p)) => {
+                let e = p.expired(f.now);
+                if !e.is_empty() {
+                    expired.push(format!("{id} ({})", e.join(", ")));
+                }
+            }
+            Loaded::Ready(None) => {}
+            x => unknown = unknown.or_else(|| Some(x.why("user store"))),
+        }
+    }
+    out.push(if !expired.is_empty() {
+        flag(
+            Level::Warn,
+            format!("expired for an installer / admin: {}", expired.join(", ")),
+        )
+    } else if let Some(u) = unknown {
+        flag(Level::Unknown, format!("installers / admins: {u}"))
+    } else if ids.is_empty() {
+        flag(Level::Ok, "no installer or admin to check")
+    } else {
+        flag(
+            Level::Ok,
+            format!("{} installer(s) / admin(s): nothing expired", ids.len()),
+        )
     });
     out
 }
@@ -902,14 +1241,7 @@ pub fn warnings(flags: &[Flag]) -> usize {
 /// The mapping keys in display order: the known ones first, then the
 /// rest sorted.
 pub fn mapping_keys(m: &Map<String, Value>) -> Vec<String> {
-    const KNOWN: [&str; 6] = [
-        "schema",
-        "datasource",
-        "req.j2",
-        "res.j2",
-        "README",
-        "endpoints",
-    ];
+    const KNOWN: [&str; 5] = ["schema", "datasource", "req.j2", "res.j2", "README"];
     let mut out: Vec<String> = KNOWN
         .iter()
         .filter(|k| m.contains_key(**k))
@@ -964,49 +1296,6 @@ pub fn unified(old: &str, new: &str, old_label: &str, new_label: &str) -> String
     } else {
         body
     }
-}
-
-/// The combined provider JSON the export writes: `{provider, rbac,
-/// versions, installs, runtime, cache, health}` (the cache as field
-/// sizes and its metadata, never the values).
-pub fn combined(name: &str, f: &Facts, versions: &Loaded<Vec<Value>>) -> Value {
-    let flags = health(f);
-    let (provider, rbac, installs, runtime, cache) =
-        (f.provider, f.rbac, f.installs, f.runtime, f.cache);
-    fn state<T>(l: &Loaded<T>, f: impl Fn(&T) -> Value) -> Value {
-        match l {
-            Loaded::Ready(t) => f(t),
-            Loaded::Pending => json!({"pending": true}),
-            Loaded::Failed(e) => json!({"error": e}),
-            Loaded::Skip(s) => json!({"skipped": s}),
-        }
-    }
-    json!({
-        "name": name,
-        "provider": provider.map_or(Value::Null, |p| p.record.clone()),
-        "rbac": state(rbac, |r| r.clone().unwrap_or(Value::Null)),
-        "versions": state(versions, |v| Value::Array(v.clone())),
-        "installs": state(installs, |i| Value::Array(i.iter().map(|x| x.record.clone()).collect())),
-        "runtime": state(runtime, |r| Value::Array(r.iter().map(|x| x.record.clone()).collect())),
-        "cache": state(cache, |c| match c {
-            None => Value::Null,
-            Some(c) => {
-                let sizes: BTreeMap<&str, usize> =
-                    c.fields.iter().map(|(f, v)| (f.as_str(), v.len())).collect();
-                let meta = c
-                    .fields
-                    .iter()
-                    .find(|(f, _)| f == "metadata")
-                    .and_then(|(_, v)| serde_json::from_str::<Value>(v).ok())
-                    .unwrap_or(Value::Null);
-                json!({"key": c.key, "field_sizes": sizes, "metadata": meta})
-            }
-        }),
-        "health": flags.iter().map(|f| json!({
-            "level": match f.level { Level::Ok => "ok", Level::Warn => "warn", Level::Unknown => "unknown" },
-            "text": f.text,
-        })).collect::<Vec<_>>(),
-    })
 }
 
 #[cfg(test)]

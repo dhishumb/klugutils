@@ -6,6 +6,63 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Cloud: the Adapt view is about one provider (revision 2).** Select
+  a provider's Valkey hash (`<ns>:<env>:<ProviderName>`) and press `A`:
+  the view opens titled `Adapt: <ProviderName> (<env>)` and joins, by
+  the hash's `metadata.provider_id`, the provider store (every version,
+  `LATEST` first, `mappings` folded, `d` diffs a version against
+  `LATEST`), the RBAC store (roles with their users), the install store
+  (newest first, by whom, `errorMessage` first; the registry's install
+  ids by `GetItem` even when the index has no page), the runtime
+  registry (LIVE / STAGING with their install record) and the **user
+  store** (People: every user id met, with where; `apiKey` masked and the
+  session token shown only as its claims), plus the hash itself (Cache,
+  the README rendered) and seven Health flags. Three panes: sections |
+  items | detail. Any other key: `A: not an Adapt provider hash (no
+  metadata.provider_id)`. Every read is a Query or a GetItem; the
+  export masks what the screen masks. The provider list, its columns and
+  sort are gone.
+- **Cloud: Adapt's tables are discovered, not configured.** Each store
+  is the DynamoDB table ending `-adapt-provider-store`,
+  `-adapt-rbac-store`, `-adapt-provider-install-store`,
+  `-adapt-runtime-registry` or `-adapt-user-store` (from
+  `DYNAMODB_TABLES`, else `ListTables`); with two deployments the one
+  holding the most stores wins and the status line names it; a store
+  with no table says so in its section. `ADAPT_<ROLE>_TABLE` still
+  overrides when set. `ADAPT_LIVE_PREFIX`, `ADAPT_VALKEY` and
+  `ADAPT_EXTRA_TABLES` are gone.
+- **Cloud state is per server, not per terminal.** One `CloudHub` on
+  the server holds the credential cache, the Valkey connection pool, the
+  HTTP client and the bucket / table lists (a minute; `R` re-reads):
+  two terminals on one profile log in once, share one Valkey connection
+  and one listing. Each terminal keeps its own profile, connection
+  pick, cursors, filters and forms.
+
+### Fixed
+
+- **Cloud: Valkey namespaces cover every `:` segment.** The left pane
+  is a tree (`adaptv2:` > `dev:` > ...): `Enter` / `l` expands a node or
+  lists the keys under its whole prefix (`SCAN MATCH <prefix>*`), `h`
+  collapses, `/` searches every node, a one-child chain is one row. It
+  grouped by the first segment only.
+- **Cloud: a Valkey hash's detail no longer waits behind the key list.**
+  Commands are pipelined: a screenful's type / TTL badges are one round
+  trip (and remembered while the list lives - scrolling back reads
+  nothing), a detail two (`TYPE TTL OBJECT ENCODING MEMORY USAGE`, then
+  the length and the value) on its own connection; a refused `OBJECT
+  ENCODING` / `MEMORY USAGE` is not asked again. Moving the cursor shows
+  the key after 120 ms of rest, an older answer is dropped, and pending
+  badge batches are cancelled. Measured against a fake at 20 ms per
+  round trip: a 40-row screen plus a detail went from 1981 ms to 45 ms.
+
+### Upgrading
+
+The seven empty `ADAPT_*` keys v3.29 added to every profile are removed
+once at startup (`cloud_keys_v5`; a value you set is kept, and an
+`ADAPT_<ROLE>_TABLE` you set still overrides the discovery).
+
 ## [3.29.1] — 2026-10-09
 
 ### Changed

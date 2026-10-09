@@ -244,6 +244,12 @@ pub struct Services {
     /// `AgentManager` and the search modal's Ask mode share this `Arc`, so
     /// a kind that resolves in chat resolves in Ask too.
     pub agents_registry: Arc<kludge_agents::AgentRegistry>,
+    /// The Cloud tab's shared state: the credential cache, the Valkey
+    /// connection pool, the HTTP client, the bucket / table lists. Every
+    /// session's `CloudTab` holds this `Arc`; the active profile, cursors
+    /// and forms stay per session.
+    #[cfg(feature = "tab-cloud")]
+    pub cloud: Arc<kludge_tab_cloud::hub::CloudHub>,
 }
 
 /// Build the agent registry: every kind that ships in `kludge-agents`
@@ -461,8 +467,13 @@ impl Services {
             chat.push_startup_warning(format!("debug: {w}"));
         }
         let chat = Arc::new(Mutex::new(chat));
+        // No I/O and no thread: the pool connects on the first job.
+        #[cfg(feature = "tab-cloud")]
+        let cloud = kludge_tab_cloud::hub::CloudHub::new(kv.clone());
 
         Ok(Self {
+            #[cfg(feature = "tab-cloud")]
+            cloud,
             kv,
             vec,
             rt,
@@ -597,7 +608,7 @@ impl App {
         // `[cloud] allow_writes` arrives via `config_changed`.
         #[cfg(feature = "tab-cloud")]
         {
-            let mut cloud = CloudTab::new(kv.clone(), rt.clone(), &ctx);
+            let mut cloud = CloudTab::new(kv.clone(), rt.clone(), &ctx, services.cloud.clone());
             cloud.config_changed(&config);
             built.push(("cloud", Box::new(cloud)));
         }
@@ -3005,7 +3016,12 @@ mod cloud_login_tests {
         tab.install_for_tests(mocks.backends(), env);
         second.activate(idx2);
         let st = wait_status(&mut second, "creds:token ");
-        assert!(st.contains("creds:token 54m left (stored)"), "{st}");
+        // The server's `CloudHub` holds one credential cache: the second
+        // session finds the set in memory, not just in the store.
+        assert!(
+            st.contains("creds:token 54m left") && !st.contains("stored"),
+            "{st}"
+        );
         assert_eq!(script_runs(&n), 1, "the second session ran no login");
         let row = services
             .kv
@@ -4839,21 +4855,28 @@ mod glyph_guard_tests {
             type_str(&mut app, "/c2\n");
             out.push(("cloud:dynamo-filter-plain".into(), snapshot(&mut app, W, H)));
 
-            // Adapt (`A` in the Valkey keys - its only way in): not
-            // configured, the provider list, a prompt, every section, a
-            // version diff, an install opened, the export form, and the
-            // error states (a store missing, Valkey down). The view row
-            // with and without Adapt open.
-            {
-                let mocks = kludge_tab_cloud::mock::Mocks::sample();
+            // Adapt (`A` on a provider's Valkey hash - its only way in):
+            // the view row closed / open, `A` on a hash without a
+            // provider id, every section, a version diff, the full-size
+            // detail, the export form, a failing user store, Valkey down.
+            // And the Valkey namespace tree, collapsed and expanded.
+            let reinstall = |app: &mut App, b: kludge_tab_cloud::Backends, env: CloudEnv| {
                 let t = app.tabs[cloud].as_any_mut().unwrap();
                 let c = t.downcast_mut::<CloudTab>().unwrap();
-                c.install_for_tests(mocks.backends(), configured_env("adapt-bare"));
+                c.install_for_tests(b, env);
+            };
+            let to_keys = |app: &mut App| {
+                press(app, KeyCode::Char('['), NONE);
+                press(app, KeyCode::Char('['), NONE);
+                press(app, KeyCode::Char('1'), NONE);
+                press(app, KeyCode::Char(']'), NONE);
+            };
+            {
+                let mocks = kludge_tab_cloud::mock::Mocks::sample();
+                reinstall(&mut app, mocks.backends(), configured_env("adapt-bare"));
             }
-            press(&mut app, KeyCode::Char('['), NONE);
-            press(&mut app, KeyCode::Char('1'), NONE);
-            press(&mut app, KeyCode::Char(']'), NONE);
-            let buf = snapshot(&mut app, W, H);
+            to_keys(&mut app);
+            let buf = settle(&mut app, 3, |t| t.contains("keys  match *"));
             let text = screen_text(&buf);
             let row = text
                 .lines()
@@ -4864,20 +4887,30 @@ mod glyph_guard_tests {
                 "{text}"
             );
             out.push(("cloud:view-row-adapt-closed".into(), buf));
+            {
+                let mocks = kludge_tab_cloud::mock::adapt_mocks(6, 0);
+                reinstall(
+                    &mut app,
+                    mocks.backends(),
+                    kludge_tab_cloud::mock::adapt_env("adapt"),
+                );
+            }
+            to_keys(&mut app);
+            out.push((
+                "cloud:valkey-tree".into(),
+                settle(&mut app, 3, |t| t.contains("adaptv2:dev:  ")),
+            ));
             press(&mut app, KeyCode::Char('A'), NONE);
             assert_eq!(app.active, cloud);
             out.push((
-                "cloud:adapt-not-configured".into(),
-                settle(&mut app, 3, |t| t.contains("ADAPT_PROVIDER_TABLE")),
+                "cloud:adapt-not-a-provider".into(),
+                settle(&mut app, 3, |t| t.contains("not an Adapt provider hash")),
             ));
-            {
-                let mocks = kludge_tab_cloud::mock::adapt_mocks(5, 0);
-                let t = app.tabs[cloud].as_any_mut().unwrap();
-                let c = t.downcast_mut::<CloudTab>().unwrap();
-                c.install_for_tests(mocks.backends(), kludge_tab_cloud::mock::adapt_env("adapt"));
-            }
-            let _ = settle(&mut app, 3, |t| t.contains("providers 6"));
-            let buf = settle(&mut app, 3, |t| t.contains("COMPLETED 2h"));
+            type_str(&mut app, "jj");
+            press(&mut app, KeyCode::Char('A'), NONE);
+            let buf = settle(&mut app, 3, |t| {
+                t.contains("Adapt: provider-001 (dev)") && t.contains("Health   1!")
+            });
             let text = screen_text(&buf);
             let row = text
                 .lines()
@@ -4887,40 +4920,26 @@ mod glyph_guard_tests {
                 row.contains(" Adapt ") && !row.contains("4 Adapt"),
                 "{text}"
             );
-            out.push(("cloud:adapt-list".into(), buf.clone()));
+            out.push(("cloud:adapt-provider".into(), buf.clone()));
             out.push(("cloud:view-row-adapt-open".into(), buf));
-            type_str(&mut app, "/cg");
-            out.push(("cloud:adapt-filter-prompt".into(), snapshot(&mut app, W, H)));
-            press(&mut app, KeyCode::Esc, NONE);
-            type_str(&mut app, "gjj\n");
-            let buf = settle(&mut app, 3, |t| t.contains("Health 1!"));
-            assert!(
-                screen_text(&buf).contains("Overview: provider-001"),
-                "{}",
-                screen_text(&buf)
-            );
-            out.push(("cloud:adapt-overview".into(), buf));
-            for name in [
-                "access", "versions", "installs", "runtime", "cache", "mappings", "health",
-                "artifact",
-            ] {
+            for name in ["access", "installs", "runtime", "people", "cache", "health"] {
                 press(&mut app, KeyCode::Char('j'), NONE);
                 out.push((format!("cloud:adapt-{name}"), snapshot(&mut app, W, H)));
             }
-            type_str(&mut app, "kkkkkk\njjj\n");
+            type_str(&mut app, "/peo");
+            out.push(("cloud:adapt-filter-prompt".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('g'), NONE);
+            press(&mut app, KeyCode::Char(']'), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Char('d'), NONE);
             let buf = snapshot(&mut app, W, H);
             assert!(
-                screen_text(&buf).contains("diff v3 -> $LATEST"),
+                screen_text(&buf).contains("diff v3 -> LATEST"),
                 "{}",
                 screen_text(&buf)
             );
             out.push(("cloud:adapt-version-diff".into(), buf));
-            press(&mut app, KeyCode::Esc, NONE);
-            press(&mut app, KeyCode::Char('['), NONE);
-            press(&mut app, KeyCode::Char('j'), NONE);
-            press(&mut app, KeyCode::Enter, NONE);
-            type_str(&mut app, "jj\n");
-            out.push(("cloud:adapt-install".into(), snapshot(&mut app, W, H)));
             press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Char('f'), NONE);
             out.push(("cloud:adapt-full-detail".into(), snapshot(&mut app, W, H)));
@@ -4931,27 +4950,67 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Esc, NONE);
             {
                 let mocks = kludge_tab_cloud::mock::adapt_mocks(3, 0);
+                let mut env = kludge_tab_cloud::mock::adapt_env("adapt-errors")
+                    .env_part()
+                    .to_vec();
+                env.push(("ADAPT_USER_TABLE".into(), "missing-users".into()));
+                reinstall(
+                    &mut app,
+                    mocks.backends(),
+                    CloudEnv::new("adapt-errors", env, vec![]),
+                );
+            }
+            to_keys(&mut app);
+            let _ = settle(&mut app, 3, |t| t.contains("adaptv2:dev:  "));
+            type_str(&mut app, "j");
+            press(&mut app, KeyCode::Char('A'), NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("People   4 !"));
+            type_str(&mut app, "jjjj");
+            out.push((
+                "cloud:adapt-section-error".into(),
+                settle(&mut app, 3, |t| t.contains("user store failed")),
+            ));
+            {
+                let mocks = kludge_tab_cloud::mock::adapt_mocks(3, 0);
                 let b = kludge_tab_cloud::Backends {
                     kv: std::sync::Arc::new(kludge_tab_cloud::mock::Down::new(
                         "valkey: connection refused",
                     )),
                     ..mocks.backends()
                 };
-                let base = kludge_tab_cloud::mock::adapt_env("adapt-errors");
-                let mut env = base.env_part().to_vec();
-                env.push(("ADAPT_RBAC_TABLE".into(), "missing-rbac".into()));
-                let t = app.tabs[cloud].as_any_mut().unwrap();
-                let c = t.downcast_mut::<CloudTab>().unwrap();
-                c.install_for_tests(b, CloudEnv::new("adapt-errors", env, vec![]));
+                reinstall(&mut app, b, kludge_tab_cloud::mock::adapt_env("adapt-down"));
             }
+            to_keys(&mut app);
             out.push((
-                "cloud:adapt-list-errors".into(),
+                "cloud:valkey-down".into(),
                 settle(&mut app, 3, |t| t.contains("connection refused")),
             ));
-            press(&mut app, KeyCode::Enter, NONE);
-            let _ = settle(&mut app, 3, |t| t.contains("Access !"));
-            press(&mut app, KeyCode::Char('j'), NONE);
-            out.push(("cloud:adapt-section-error".into(), snapshot(&mut app, W, H)));
+            {
+                let mut kv = kludge_tab_cloud::mock::MockKv::default();
+                for k in ["a:b:x", "a:b:y", "a:c:z", "q:w", "x:y:z:1", "x:y:z:2"] {
+                    kv.keys.insert(
+                        k.into(),
+                        (kludge_tab_cloud::mock::MockValue::Str("v".into()), -1),
+                    );
+                }
+                let mocks = kludge_tab_cloud::mock::Mocks {
+                    kv: std::sync::Arc::new(kv),
+                    ..kludge_tab_cloud::mock::Mocks::sample()
+                };
+                reinstall(&mut app, mocks.backends(), configured_env("tree"));
+            }
+            to_keys(&mut app);
+            let _ = settle(&mut app, 3, |t| t.contains("+ a:  3"));
+            press(&mut app, KeyCode::Char('['), NONE);
+            type_str(&mut app, "G");
+            // The rows end `a:` `q:` `x:y:z:`: up two to `a:`, expand it.
+            type_str(&mut app, "kk\n");
+            out.push((
+                "cloud:valkey-tree-expanded".into(),
+                settle(&mut app, 3, |t| {
+                    t.contains("- a:  3") && t.contains("b:  2")
+                }),
+            ));
             for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
                 assert!(
                     !screen_text(buf).contains("mock-secret-do-not-show"),

@@ -255,6 +255,7 @@ logs to `~/.kludge/server.log`.
 | `SysMonitor`, `ConfigHub` (the config documents + parsed `Config`) | editor buffers/splits, explorer cwd, git cursors |
 | `ChatPane` — one transcript, one set of agents | `ChatView` — see below |
 | the profiles (`env/profiles` rows) | the **active** profile (`App::profile_active`, `profile:<name>` in the tab bar) and its `[env]` part as `SessionCtx::child_env` |
+| `CloudHub` (`Services::cloud`) - creds, Valkey pool, HTTP client, table lists | the Cloud tab's active profile, connection pick, cursors, forms |
 
 `DapManager` is deliberately **per session**: a debug session is
 single-controller, so two clients launching one would collide.

@@ -392,13 +392,11 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             let (profile, pick) = check_args(rest).unwrap_or_default();
             let lance =
                 LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
-            let (text, code) = check_text_with(
-                Arc::new(lance),
-                profile.as_deref(),
-                &Backends::real(),
-                &rt,
-                &pick,
-            )?;
+            let kv: Arc<dyn KvStore> = Arc::new(lance);
+            // The CLI's own hub (no server here): its clients and pool.
+            let hub = kludge_tab_cloud::hub::CloudHub::new(kv.clone());
+            let (text, code) =
+                check_text_with(kv, profile.as_deref(), &hub.backends(), &rt, &pick)?;
             let mut out = std::io::stdout().lock();
             out.write_all(text.as_bytes())?;
             out.flush()?;

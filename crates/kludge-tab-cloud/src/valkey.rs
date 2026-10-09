@@ -10,9 +10,22 @@
 //! IAM auth requires TLS, so host mode uses TLS unless `VALKEY_TLS=false`.
 //! Either way `VALKEY_TIMEOUT_MS` (default 5000) bounds the connect (TCP
 //! + TLS handshake) and every read.
+//!
+//! [`RealValkey`] is a pool: one entry per connection fingerprint (the
+//! target, its auth, the credentials' key id), each with two slots - the
+//! key list's (`SCAN`, the badges) and the detail's - so a detail read
+//! never waits behind a screenful of badges. Commands go out
+//! **pipelined** where the replies don't depend on each other
+//! ([`Conn::pipeline`]: one write, the replies read in order): the
+//! badges of a screenful (`TYPE` + `TTL` per key) are one round trip, the
+//! typed detail two (`TYPE TTL OBJECT ENCODING MEMORY USAGE`, then the
+//! length and the value). An entry idle for [`POOL_IDLE`] is dropped on
+//! the next use.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -472,6 +485,52 @@ pub trait KvBrowser: Send + Sync {
     ) -> BoxFut<'a, CloudResult<Vec<StreamEntry>>> {
         Box::pin(async { Err("valkey: XREVRANGE not supported".to_string()) })
     }
+    /// The typed detail in as few round trips as the client can
+    /// (`RealValkey`: two pipelines on the detail's own connection);
+    /// `None` = not supported here, [`inspect_typed`] asks call by call.
+    fn typed_fast<'a>(
+        &'a self,
+        _a: &'a Access,
+        _key: &'a str,
+    ) -> BoxFut<'a, Option<CloudResult<Typed>>> {
+        Box::pin(async { None })
+    }
+    /// `TYPE` + `TTL` of every key in one round trip (`RealValkey`: one
+    /// pipeline); `None` = not supported, [`meta_batch`] asks per key.
+    fn meta_fast<'a>(
+        &'a self,
+        _a: &'a Access,
+        _keys: &'a [String],
+    ) -> BoxFut<'a, Option<CloudResult<Badges>>> {
+        Box::pin(async { None })
+    }
+}
+
+/// `(type, ttl)` per key, in the order asked.
+pub type Badges = Vec<(String, i64)>;
+
+/// `TYPE` + `TTL` of `keys` (the key list's badges): one pipeline when
+/// the client can, else two calls per key.
+pub async fn meta_batch(
+    kv: &dyn KvBrowser,
+    a: &Access,
+    keys: &[String],
+) -> CloudResult<Vec<(String, String, i64)>> {
+    if let Some(r) = kv.meta_fast(a, keys).await {
+        return Ok(keys
+            .iter()
+            .cloned()
+            .zip(r?)
+            .map(|(k, (t, ttl))| (k, t, ttl))
+            .collect());
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        let t = kv.key_type(a, k).await?;
+        let ttl = kv.ttl(a, k).await?;
+        out.push((k.clone(), t, ttl));
+    }
+    Ok(out)
 }
 
 /// One stream entry: its id and `(field, value)` pairs.
@@ -589,6 +648,15 @@ pub async fn typed_page(
 /// fields (`HGETALL`), a list / zset from rank 0 and a set by `SSCAN`
 /// ([`TYPED_PAGE`] at a time), a stream's last [`STREAM_LAST`] entries.
 pub async fn inspect_typed(kv: &dyn KvBrowser, a: &Access, key: &str) -> CloudResult<Typed> {
+    if let Some(t) = kv.typed_fast(a, key).await {
+        return t;
+    }
+    inspect_typed_serial(kv, a, key).await
+}
+
+/// [`inspect_typed`] call by call (a client without pipelines; the
+/// probe's "before").
+pub async fn inspect_typed_serial(kv: &dyn KvBrowser, a: &Access, key: &str) -> CloudResult<Typed> {
     let kind = kv.key_type(a, key).await?;
     let ttl = kv.ttl(a, key).await?;
     let mut t = Typed {
@@ -725,6 +793,10 @@ struct Conn {
     stream: Box<dyn Stream>,
     buf: Vec<u8>,
     timeout: Duration,
+    /// The server answered `OBJECT ENCODING` / `MEMORY USAGE` with an
+    /// error once: not asked again on this connection.
+    no_encoding: bool,
+    no_memory: bool,
 }
 
 impl Conn {
@@ -732,10 +804,29 @@ impl Conn {
     /// protocol failure (the connection is spent); a server error reply
     /// is `Ok(Resp::Error)`.
     async fn call(&mut self, args: &[&[u8]]) -> CloudResult<Resp> {
+        let mut v = self.pipeline(&[args]).await?;
+        v.pop().ok_or_else(|| "valkey: no reply".to_string())
+    }
+
+    /// Send every command in one write and read their replies in order
+    /// (RESP replies come back in request order): one round trip.
+    async fn pipeline(&mut self, cmds: &[&[&[u8]]]) -> CloudResult<Vec<Resp>> {
+        let mut out = Vec::new();
+        for c in cmds {
+            out.extend_from_slice(&encode_command(c));
+        }
         self.stream
-            .write_all(&encode_command(args))
+            .write_all(&out)
             .await
             .map_err(|e| format!("valkey write: {e}"))?;
+        let mut replies = Vec::with_capacity(cmds.len());
+        while replies.len() < cmds.len() {
+            replies.push(self.read_one().await?);
+        }
+        Ok(replies)
+    }
+
+    async fn read_one(&mut self) -> CloudResult<Resp> {
         loop {
             if let Some((v, used)) = decode(&self.buf)? {
                 self.buf.drain(..used);
@@ -797,6 +888,8 @@ async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
         stream,
         buf: Vec::new(),
         timeout: t.timeout,
+        no_encoding: false,
+        no_memory: false,
     };
     let password = match &t.iam {
         Some((cache, serverless)) => {
@@ -829,19 +922,53 @@ async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
     Ok(c)
 }
 
-/// The real client: one connection per session, reopened when the
-/// target or credentials change, or after an error.
+/// A pool entry idle this long is dropped on the next use of the pool.
+pub const POOL_IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// Which of an entry's two connections a command runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// The key list: `SCAN`, the badges, value search, exports.
+    List,
+    /// The detail pane's typed read.
+    Detail,
+}
+
+/// One connection fingerprint's two connections.
+#[derive(Default)]
+struct Entry {
+    list: tokio::sync::Mutex<Option<Conn>>,
+    detail: tokio::sync::Mutex<Option<Conn>>,
+    used: std::sync::Mutex<Option<Instant>>,
+}
+
+/// The real client: a pool of connections keyed by what they were
+/// opened with (target, auth, credentials), two per key ([`Slot`]). One
+/// pool serves every session (the [`crate::hub::CloudHub`]'s): two
+/// sessions on the same connection share it. A connection is reopened
+/// after an I/O error (a server error reply keeps it); a fingerprint that
+/// changes (a new IAM token, an edited connection) opens a new entry, the
+/// old one dropped once idle for [`POOL_IDLE`].
 #[derive(Default)]
 pub struct RealValkey {
-    conn: tokio::sync::Mutex<Option<(String, Conn)>>,
+    pool: std::sync::Mutex<HashMap<String, Arc<Entry>>>,
+    connects: AtomicUsize,
 }
 
 impl RealValkey {
-    /// Run one command on `a`'s target.
-    pub async fn command(&self, a: &Access, args: &[&[u8]]) -> CloudResult<Resp> {
-        let t = target_from_env(&a.env)?;
-        // What the connection was opened with (in memory only).
-        let print = sigv4::sha256_hex(
+    /// How many connections this pool opened (tests, the probe).
+    pub fn connects(&self) -> usize {
+        self.connects.load(Ordering::Relaxed)
+    }
+
+    /// Entries in the pool (tests).
+    pub fn entries(&self) -> usize {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The fingerprint of `a`'s target (in memory only, never logged).
+    fn print(t: &Target, a: &Access) -> String {
+        sigv4::sha256_hex(
             format!(
                 "{}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
                 t.label(),
@@ -853,24 +980,311 @@ impl RealValkey {
                 t.timeout
             )
             .as_bytes(),
-        );
-        let mut slot = self.conn.lock().await;
-        if slot.as_ref().is_none_or(|(p, _)| *p != print) {
-            *slot = Some((print, connect(&t, a).await?));
+        )
+    }
+
+    /// The entry for `print` (made on first use); entries idle past
+    /// [`POOL_IDLE`] and not in use are swept first. The pool lock is
+    /// never held across an await.
+    fn entry(&self, print: &str) -> Arc<Entry> {
+        let now = Instant::now();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|k, e| {
+            k == print
+                || Arc::strong_count(e) > 1
+                || e.used
+                    .lock()
+                    .unwrap_or_else(|x| x.into_inner())
+                    .is_none_or(|t| now.duration_since(t) < POOL_IDLE)
+        });
+        let e = pool.entry(print.to_string()).or_default().clone();
+        *e.used.lock().unwrap_or_else(|x| x.into_inner()) = Some(now);
+        e
+    }
+
+    /// Run `cmds` as one pipeline on `slot` of `a`'s target: the replies
+    /// in order (server errors as `Resp::Error`).
+    async fn run(&self, slot: Slot, a: &Access, cmds: &[&[&[u8]]]) -> CloudResult<Vec<Resp>> {
+        let t = target_from_env(&a.env)?;
+        let e = self.entry(&Self::print(&t, a));
+        let m = match slot {
+            Slot::List => &e.list,
+            Slot::Detail => &e.detail,
+        };
+        let mut g = m.lock().await;
+        if g.is_none() {
+            *g = Some(connect(&t, a).await?);
+            self.connects.fetch_add(1, Ordering::Relaxed);
         }
-        let Some((_, conn)) = slot.as_mut() else {
+        let Some(conn) = g.as_mut() else {
             return Err("valkey: not connected".into());
         };
-        match conn.call(args).await {
-            Ok(Resp::Error(e)) => Err(format!("valkey: {e}")),
+        match conn.pipeline(cmds).await {
             Ok(v) => Ok(v),
-            Err(e) => {
+            Err(err) => {
                 // An I/O failure leaves the stream in an unknown state.
-                *slot = None;
-                Err(e)
+                *g = None;
+                Err(err)
             }
         }
     }
+
+    /// Run one command on `a`'s target (the list's connection).
+    pub async fn command(&self, a: &Access, args: &[&[u8]]) -> CloudResult<Resp> {
+        self.command_on(Slot::List, a, args).await
+    }
+
+    /// Run one command on `slot`.
+    pub async fn command_on(&self, slot: Slot, a: &Access, args: &[&[u8]]) -> CloudResult<Resp> {
+        match self.run(slot, a, &[args]).await?.pop() {
+            Some(Resp::Error(e)) => Err(format!("valkey: {e}")),
+            Some(v) => Ok(v),
+            None => Err("valkey: no reply".into()),
+        }
+    }
+
+    /// Run `cmds` as one pipeline on `slot` (tests, the probe).
+    pub async fn pipeline(
+        &self,
+        slot: Slot,
+        a: &Access,
+        cmds: &[&[&[u8]]],
+    ) -> CloudResult<Vec<Resp>> {
+        self.run(slot, a, cmds).await
+    }
+
+    /// The typed detail in two round trips on the detail's connection:
+    /// `TYPE TTL [OBJECT ENCODING] [MEMORY USAGE]`, then the length and
+    /// the value's first page (a set's `SSCAN` may take more to fill a
+    /// page). `OBJECT ENCODING` / `MEMORY USAGE` refused once are not
+    /// asked again on that connection.
+    async fn typed_pipelined(&self, a: &Access, key: &str) -> CloudResult<Typed> {
+        let t = target_from_env(&a.env)?;
+        let e = self.entry(&Self::print(&t, a));
+        let mut g = e.detail.lock().await;
+        if g.is_none() {
+            *g = Some(connect(&t, a).await?);
+            self.connects.fetch_add(1, Ordering::Relaxed);
+        }
+        let Some(conn) = g.as_mut() else {
+            return Err("valkey: not connected".into());
+        };
+        // A server error reply keeps the connection; an I/O one drops it.
+        match typed_on(conn, key).await {
+            Err(TypedErr::Io(err)) => {
+                *g = None;
+                Err(err)
+            }
+            Err(TypedErr::Server(err)) => Err(err),
+            Ok(t) => Ok(t),
+        }
+    }
+}
+
+enum TypedErr {
+    /// The connection is spent.
+    Io(String),
+    /// A server error reply (the connection is fine).
+    Server(String),
+}
+
+async fn typed_on(conn: &mut Conn, key: &str) -> Result<Typed, TypedErr> {
+    let k = key.as_bytes();
+    let type_cmd: [&[u8]; 2] = [b"TYPE", k];
+    let ttl_cmd: [&[u8]; 2] = [b"TTL", k];
+    let mut first: Vec<&[&[u8]]> = vec![&type_cmd, &ttl_cmd];
+    let enc_cmd: [&[u8]; 3] = [b"OBJECT", b"ENCODING", k];
+    let mem_cmd: [&[u8]; 3] = [b"MEMORY", b"USAGE", k];
+    let (ask_enc, ask_mem) = (!conn.no_encoding, !conn.no_memory);
+    if ask_enc {
+        first.push(&enc_cmd);
+    }
+    if ask_mem {
+        first.push(&mem_cmd);
+    }
+    let mut r = conn
+        .pipeline(&first)
+        .await
+        .map_err(TypedErr::Io)?
+        .into_iter();
+    let kind = match r.next() {
+        Some(Resp::Error(e)) => return Err(TypedErr::Server(format!("valkey: {e}"))),
+        Some(v) => v
+            .text()
+            .ok_or_else(|| TypedErr::Server("valkey: TYPE reply".into()))?,
+        None => return Err(TypedErr::Io("valkey: no reply".into())),
+    };
+    let ttl = match r.next() {
+        Some(Resp::Int(i)) => i,
+        Some(Resp::Error(e)) => return Err(TypedErr::Server(format!("valkey: {e}"))),
+        _ => return Err(TypedErr::Server("valkey: TTL reply".into())),
+    };
+    let mut t = Typed {
+        key: key.to_string(),
+        kind: kind.clone(),
+        ttl,
+        encoding: None,
+        memory: None,
+        len: None,
+        shape: Shape::Other(String::new()),
+        next: None,
+    };
+    if ask_enc {
+        match r.next() {
+            Some(Resp::Error(_)) => conn.no_encoding = true,
+            Some(v) => t.encoding = v.text(),
+            None => {}
+        }
+    }
+    if ask_mem {
+        match r.next() {
+            Some(Resp::Error(_)) => conn.no_memory = true,
+            Some(Resp::Int(i)) => t.memory = Some(i),
+            _ => {}
+        }
+    }
+    let page = TYPED_PAGE.to_string();
+    let last = (TYPED_PAGE - 1).to_string();
+    let stream_n = STREAM_LAST.to_string();
+    let (len_cmd, value): (&[u8], Vec<&[u8]>) = match kind.as_str() {
+        "none" => {
+            t.shape = Shape::Other("(the key is gone)".into());
+            return Ok(t);
+        }
+        "string" => (b"STRLEN", vec![b"GET", k]),
+        "hash" => (b"HLEN", vec![b"HGETALL", k]),
+        "list" => (b"LLEN", vec![b"LRANGE", k, b"0", last.as_bytes()]),
+        "zset" => (
+            b"ZCARD",
+            vec![b"ZRANGE", k, b"0", last.as_bytes(), b"WITHSCORES"],
+        ),
+        "set" => (b"SCARD", vec![b"SSCAN", k, b"0", b"COUNT", page.as_bytes()]),
+        "stream" => (
+            b"XLEN",
+            vec![b"XREVRANGE", k, b"+", b"-", b"COUNT", stream_n.as_bytes()],
+        ),
+        other => {
+            t.shape = Shape::Other(format!("({other}: not shown yet)"));
+            return Ok(t);
+        }
+    };
+    let second: [&[&[u8]]; 2] = [&[len_cmd, k], &value];
+    let mut r = conn
+        .pipeline(&second)
+        .await
+        .map_err(TypedErr::Io)?
+        .into_iter();
+    t.len = match r.next() {
+        Some(Resp::Int(i)) => Some(i),
+        _ => None,
+    };
+    let v = match r.next() {
+        Some(Resp::Error(e)) => return Err(TypedErr::Server(format!("valkey: {e}"))),
+        Some(v) => v,
+        None => return Err(TypedErr::Io("valkey: no reply".into())),
+    };
+    let server = |e: String| TypedErr::Server(e);
+    match kind.as_str() {
+        "string" => {
+            t.shape = Shape::Text(match v {
+                Resp::Null => String::new(),
+                v => v.bytes().map(show).unwrap_or_default(),
+            })
+        }
+        "hash" => {
+            t.shape = Shape::Hash(
+                pairs(v)
+                    .map_err(server)?
+                    .iter()
+                    .map(|(f, v)| (show(f), show(v)))
+                    .collect(),
+            )
+        }
+        "list" => {
+            let items: Vec<String> = bulk_list(v)
+                .map_err(server)?
+                .iter()
+                .map(|x| show(x))
+                .collect();
+            t.next = next_rank(0, items.len(), t.len).map(PageAt::List);
+            t.shape = Shape::List { start: 0, items };
+        }
+        "zset" => {
+            let items: Vec<(String, String)> = pairs(v)
+                .map_err(server)?
+                .into_iter()
+                .map(|(m, s)| (show(&m), show(&s)))
+                .collect();
+            t.next = next_rank(0, items.len(), t.len).map(PageAt::Zset);
+            t.shape = Shape::Zset { start: 0, items };
+        }
+        "set" => {
+            let mut parts = want_array(v).map_err(server)?.into_iter();
+            let mut cur: u64 = parts
+                .next()
+                .and_then(|c| c.text())
+                .and_then(|c| c.parse().ok())
+                .ok_or_else(|| server("valkey: SSCAN reply without a cursor".into()))?;
+            let mut members: Vec<String> = parts
+                .next()
+                .map(bulk_list)
+                .transpose()
+                .map_err(server)?
+                .unwrap_or_default()
+                .iter()
+                .map(|x| show(x))
+                .collect();
+            // `COUNT` is a hint: a few more calls fill a page.
+            for _ in 0..9 {
+                if cur == 0 || members.len() as i64 >= TYPED_PAGE {
+                    break;
+                }
+                let c = cur.to_string();
+                let more = conn
+                    .call(&[b"SSCAN", k, c.as_bytes(), b"COUNT", page.as_bytes()])
+                    .await
+                    .map_err(TypedErr::Io)?;
+                let mut parts = want_array(more).map_err(server)?.into_iter();
+                cur = parts
+                    .next()
+                    .and_then(|c| c.text())
+                    .and_then(|c| c.parse().ok())
+                    .ok_or_else(|| server("valkey: SSCAN reply without a cursor".into()))?;
+                members.extend(
+                    parts
+                        .next()
+                        .map(bulk_list)
+                        .transpose()
+                        .map_err(server)?
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|x| show(x)),
+                );
+            }
+            t.next = (cur != 0).then_some(PageAt::Set(cur));
+            t.shape = Shape::Set(members);
+        }
+        "stream" => {
+            let mut out = Vec::new();
+            for e in want_array(v).map_err(server)? {
+                let mut parts = want_array(e).map_err(server)?.into_iter();
+                let id = parts
+                    .next()
+                    .and_then(|i| i.text())
+                    .ok_or_else(|| server("valkey: XREVRANGE entry without an id".into()))?;
+                let fields = parts
+                    .next()
+                    .map(pairs)
+                    .transpose()
+                    .map_err(server)?
+                    .unwrap_or_default();
+                out.push((id, fields.iter().map(|(f, v)| (show(f), show(v))).collect()));
+            }
+            t.shape = Shape::Stream(out);
+        }
+        _ => {}
+    }
+    Ok(t)
 }
 
 fn want_array(v: Resp) -> CloudResult<Vec<Resp>> {
@@ -1161,6 +1575,45 @@ impl KvBrowser for RealValkey {
             Ok(out)
         })
     }
+
+    fn typed_fast<'a>(
+        &'a self,
+        a: &'a Access,
+        key: &'a str,
+    ) -> BoxFut<'a, Option<CloudResult<Typed>>> {
+        Box::pin(async move { Some(self.typed_pipelined(a, key).await) })
+    }
+
+    fn meta_fast<'a>(
+        &'a self,
+        a: &'a Access,
+        keys: &'a [String],
+    ) -> BoxFut<'a, Option<CloudResult<Badges>>> {
+        Box::pin(async move {
+            let cmds: Vec<[&[u8]; 2]> = keys
+                .iter()
+                .flat_map(|k| [[b"TYPE" as &[u8], k.as_bytes()], [b"TTL", k.as_bytes()]])
+                .collect();
+            let refs: Vec<&[&[u8]]> = cmds.iter().map(|c| c.as_slice()).collect();
+            let r = match self.run(Slot::List, a, &refs).await {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut out = Vec::with_capacity(keys.len());
+            for pair in r.chunks(2) {
+                let kind = match &pair[0] {
+                    Resp::Error(e) => return Some(Err(format!("valkey: {e}"))),
+                    v => v.text().unwrap_or_else(|| "?".into()),
+                };
+                let ttl = match pair.get(1) {
+                    Some(Resp::Int(i)) => *i,
+                    _ => -2,
+                };
+                out.push((kind, ttl));
+            }
+            Some(Ok(out))
+        })
+    }
 }
 
 /// `*` / `?` glob match (the mock's `SCAN MATCH`).
@@ -1342,27 +1795,68 @@ pub(crate) mod fake {
         }
     }
 
+    /// A running fake: its port, every command (`TYPE k`, ...), each
+    /// batch it answered in one go (one client write, read at once), the
+    /// connections it accepted.
+    pub struct Fake {
+        pub port: u16,
+        pub log: Arc<Mutex<Vec<String>>>,
+        pub batches: Arc<Mutex<Vec<Vec<String>>>>,
+        pub accepts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Fake {
+        /// The batches answered so far.
+        pub fn batches(&self) -> Vec<Vec<String>> {
+            self.batches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+        /// The commands answered so far.
+        pub fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+        /// Connections accepted so far.
+        pub fn accepts(&self) -> usize {
+            self.accepts.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
     /// Serve `keys` on a loopback port (call inside a runtime): the port
     /// and the command log.
     pub async fn serve(keys: Keys) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let f = serve_with(keys, std::time::Duration::ZERO).await;
+        (f.port, f.log)
+    }
+
+    /// [`serve`] answering each batch after `latency` (a far-away
+    /// server's round trip: the pipeline probe and tests).
+    pub async fn serve_with(keys: Keys, latency: std::time::Duration) -> Fake {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let log = Arc::new(Mutex::new(Vec::new()));
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let keys = Arc::new(keys);
-        let seen = log.clone();
+        let (seen, groups, accepted) = (log.clone(), batches.clone(), accepts.clone());
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
+                accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let keys = keys.clone();
                 let seen = seen.clone();
+                let groups = groups.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     loop {
-                        let mut chunk = [0u8; 4096];
+                        let mut chunk = vec![0u8; 256 * 1024];
                         let n = s.read(&mut chunk).await.unwrap_or(0);
                         if n == 0 {
                             return;
                         }
                         buf.extend_from_slice(&chunk[..n]);
+                        let mut batch = Vec::new();
+                        let mut out = Vec::new();
                         while let Ok(Some((cmd, used))) = decode(&buf) {
                             buf.drain(..used);
                             let Resp::Array(parts) = cmd else {
@@ -1372,16 +1866,29 @@ pub(crate) mod fake {
                             seen.lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push(args.join(" "));
-                            let r = reply(&keys, &args);
-                            if s.write_all(&encode(&r)).await.is_err() {
-                                return;
-                            }
+                            batch.push(args.join(" "));
+                            out.extend_from_slice(&encode(&reply(&keys, &args)));
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        groups.lock().unwrap_or_else(|e| e.into_inner()).push(batch);
+                        if !latency.is_zero() {
+                            tokio::time::sleep(latency).await;
+                        }
+                        if s.write_all(&out).await.is_err() {
+                            return;
                         }
                     }
                 });
             }
         });
-        (port, log)
+        Fake {
+            port,
+            log,
+            batches,
+            accepts,
+        }
     }
 
     /// One key of each type; `queue` / `tags` / `board` have 450
@@ -1738,6 +2245,169 @@ mod tests {
             assert_eq!(log[0], "AUTH app pw");
             assert_eq!(log.iter().filter(|c| c.starts_with("AUTH")).count(), 1);
             assert!(log.iter().any(|c| c == "HGETALL profile:1"));
+        });
+    }
+}
+
+/// Pipelining, the two slots and the pool against the loopback fake.
+#[cfg(test)]
+mod pipeline_tests {
+    use std::time::{Duration, Instant};
+
+    use super::fake::{self, Keys, Val};
+    use super::*;
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn access(port: u16) -> Access {
+        Access {
+            env: CloudEnv::new(
+                "dev",
+                vec![("VALKEY_URL".into(), format!("redis://127.0.0.1:{port}"))],
+                vec![],
+            ),
+            creds: None,
+        }
+    }
+
+    fn keys(n: usize) -> Keys {
+        let mut k = fake::sample();
+        for i in 0..n {
+            k.insert(format!("row:{i:03}"), (Val::Str(format!("v{i}")), 60));
+        }
+        k
+    }
+
+    /// One write, N replies in order: the fake answered one batch.
+    #[test]
+    fn a_pipeline_round_trips_in_one_write() {
+        rt().block_on(async {
+            let f = fake::serve_with(keys(5), Duration::ZERO).await;
+            let a = access(f.port);
+            let kv = RealValkey::default();
+            kv.command(&a, &[b"PING"]).await.unwrap();
+            let before = f.batches().len();
+            let cmds: Vec<Vec<Vec<u8>>> = (0..10)
+                .map(|i| vec![b"TTL".to_vec(), format!("row:{:03}", i % 5).into_bytes()])
+                .collect();
+            let c: Vec<Vec<&[u8]>> = cmds
+                .iter()
+                .map(|c| c.iter().map(|x| x.as_slice()).collect())
+                .collect();
+            let refs: Vec<&[&[u8]]> = c.iter().map(|x| x.as_slice()).collect();
+            let r = kv.pipeline(Slot::List, &a, &refs).await.unwrap();
+            assert_eq!(r.len(), 10);
+            assert!(r.iter().all(|x| *x == Resp::Int(60)), "{r:?}");
+            let b = f.batches();
+            assert_eq!(b.len(), before + 1, "one write: {b:?}");
+            assert_eq!(b.last().unwrap().len(), 10);
+            // The badges of a screenful: one batch of TYPE + TTL each.
+            let ks: Vec<String> = (0..5).map(|i| format!("row:{i:03}")).collect();
+            let m = meta_batch(&kv, &a, &ks).await.unwrap();
+            assert_eq!(m.len(), 5);
+            assert!(m.iter().all(|(_, t, ttl)| t == "string" && *ttl == 60));
+            let last = f.batches().last().unwrap().clone();
+            assert_eq!(last.len(), 10);
+            assert_eq!(last[0], "TYPE row:000");
+            assert_eq!(last[1], "TTL row:000");
+        });
+    }
+
+    /// The typed detail is two round trips on its own connection; a
+    /// refused `MEMORY USAGE` is not asked again on that connection.
+    #[test]
+    fn the_detail_has_its_own_connection_and_skips_what_was_refused() {
+        rt().block_on(async {
+            let f = fake::serve_with(keys(3), Duration::ZERO).await;
+            let a = access(f.port);
+            let kv = RealValkey::default();
+            kv.scan(&a, 0, "*", 10).await.unwrap();
+            assert_eq!((f.accepts(), kv.connects()), (1, 1));
+            let n = f.batches().len();
+            let t = inspect_typed(&kv, &a, "profile:1").await.unwrap();
+            assert_eq!(t.kind, "hash");
+            assert_eq!(t.encoding.as_deref(), Some("listpack"));
+            assert_eq!(t.memory, None, "the fake refuses MEMORY");
+            assert_eq!(t.len, Some(4));
+            assert!(matches!(&t.shape, Shape::Hash(h) if h.len() == 4));
+            assert_eq!(f.accepts(), 2, "the detail's own connection");
+            let b = f.batches();
+            assert_eq!(b.len(), n + 2, "two round trips: {:?}", &b[n..]);
+            assert_eq!(
+                b[n],
+                [
+                    "TYPE profile:1",
+                    "TTL profile:1",
+                    "OBJECT ENCODING profile:1",
+                    "MEMORY USAGE profile:1"
+                ]
+            );
+            assert_eq!(b[n + 1], ["HLEN profile:1", "HGETALL profile:1"]);
+            // Again: MEMORY is not asked any more on this connection.
+            let t = inspect_typed(&kv, &a, "queue").await.unwrap();
+            assert!(matches!(&t.shape, Shape::List { items, .. } if items.len() == 200));
+            assert!(matches!(t.next, Some(PageAt::List(200))));
+            let memory = f.log().iter().filter(|c| c.starts_with("MEMORY")).count();
+            assert_eq!(memory, 1, "{:?}", f.log());
+            // A set fills its page over more SSCANs; a gone key stops early.
+            let t = inspect_typed(&kv, &a, "tags").await.unwrap();
+            assert!(
+                matches!(&t.shape, Shape::Set(m) if m.len() == 200),
+                "{:?}",
+                t.shape
+            );
+            let gone = inspect_typed(&kv, &a, "nope").await.unwrap();
+            assert_eq!(gone.kind, "none");
+            // Two connections for this target, one pool entry.
+            assert_eq!((kv.connects(), kv.entries()), (2, 1));
+        });
+    }
+
+    /// The probe: a 40-row screen's badges and one detail over a fake
+    /// with 20 ms per round trip - call by call on one connection (the
+    /// v3.29 client), then pipelined on the two slots.
+    #[test]
+    #[ignore]
+    fn measure_pipelined_badges_and_detail() {
+        rt().block_on(async {
+            let f = fake::serve_with(keys(60), Duration::from_millis(20)).await;
+            let a = access(f.port);
+            let rows: Vec<String> = (0..40).map(|i| format!("row:{i:03}")).collect();
+            // Before: one connection, TYPE + TTL per row, then the
+            // detail's five calls (all serial).
+            let kv = RealValkey::default();
+            kv.command(&a, &[b"PING"]).await.unwrap();
+            let t0 = Instant::now();
+            for k in &rows {
+                kv.key_type(&a, k).await.unwrap();
+                kv.ttl(&a, k).await.unwrap();
+            }
+            inspect_typed_serial(&kv, &a, "profile:1").await.unwrap();
+            let before = t0.elapsed();
+            // After: one pipeline for the badges, the detail in two on its
+            // own connection, at the same time.
+            let kv = RealValkey::default();
+            kv.command(&a, &[b"PING"]).await.unwrap();
+            kv.command_on(Slot::Detail, &a, &[b"PING"]).await.unwrap();
+            let t0 = Instant::now();
+            let (m, d) = tokio::join!(
+                meta_batch(&kv, &a, &rows),
+                inspect_typed(&kv, &a, "profile:1")
+            );
+            let after = t0.elapsed();
+            assert_eq!(m.unwrap().len(), 40);
+            assert_eq!(d.unwrap().kind, "hash");
+            eprintln!(
+                "PIPELINE 40-row screen + detail at 20 ms per round trip: before {:.0} ms, after {:.0} ms",
+                before.as_secs_f64() * 1000.0,
+                after.as_secs_f64() * 1000.0
+            );
         });
     }
 }

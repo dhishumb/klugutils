@@ -280,6 +280,7 @@ mod tests {
             kv: Arc::new(MockKv::sample()),
             s3: s3.clone(),
             ddb: ddb.clone(),
+            lists: Default::default(),
         };
         let a = Access {
             env: env_with(&[
@@ -320,6 +321,7 @@ mod tests {
                     kv: Arc::new(MockKv::sample()),
                     s3: d.clone(),
                     ddb: d.clone(),
+                    lists: Default::default(),
                 },
                 d,
             )

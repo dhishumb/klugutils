@@ -785,6 +785,7 @@ mod tests {
             kv: m.kv.clone(),
             s3: down.clone(),
             ddb: down.clone(),
+            lists: Default::default(),
         };
         let r = rt().block_on(run(&env, &b, &CredCache::new(), SystemTime::now()));
         let t = untimed(&r.render());

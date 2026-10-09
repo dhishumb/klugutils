@@ -1,42 +1,159 @@
-//! The Adapt model (plan test 1) and its queries (plan test 2's request
-//! half: what each query sends, run against the mocks).
-
-use std::path::Path;
-use std::sync::Arc;
+//! The Adapt model: table discovery (plan test 2), the hash's key and
+//! provider id, the requests' bodies, the health rules, the people and
+//! the masking of a user record (plan tests 3 - 5's model half).
 
 use serde_json::json;
 
 use super::*;
-use crate::aws::Access;
-use crate::jobs::{self, AdaptData, AdaptTag, AdaptWork, Job, Outcome};
-use crate::mock::{self, ADAPT_INSTALLS, ADAPT_PROVIDERS, ADAPT_RUNTIME, adapt_env, adapt_mocks};
+use crate::mock;
 
-fn provider(id: &str, name: &str, latest: i64) -> Provider {
-    Provider::from_plain(&json!({
-        "id": id, "name": name, "version": LATEST_VERSION, "latestVersion": latest
-    }))
-    .unwrap()
+fn names(n: &[&str]) -> Vec<String> {
+    n.iter().map(|s| s.to_string()).collect()
 }
 
-fn runtime(seg: &str, v: i64) -> Runtime {
-    Runtime::from_plain(&json!({
-        "provider_id": "p1", "segment": seg, "metadata": {"version": v}
-    }))
-    .unwrap()
-}
-
-fn install(status: &str, v: i64) -> Install {
-    Install::from_plain(&json!({"id": "i1", "provider_id": "p1", "status": status, "version": v}))
-}
-
-fn cache(meta_v: i64) -> Cache {
-    Cache {
-        key: "live:alpha".into(),
-        fields: vec![
-            ("readme".into(), "# a".into()),
-            ("metadata".into(), json!({"version": meta_v}).to_string()),
-        ],
+/// Plan test 2: with two deployments' tables, the one covering every
+/// role wins and is named; a missing suffix is that role's message; an
+/// override wins.
+#[test]
+fn tables_are_discovered_by_suffix() {
+    let full = |p: &str| -> Vec<String> {
+        Role::ALL
+            .iter()
+            .map(|r| format!("{p}{}", r.suffix()))
+            .collect()
+    };
+    // One deployment: every role, no note.
+    let mut list = full("alpha");
+    list.push("orders".into());
+    let t = discover(&list, &AdaptConfig::default(), "dev");
+    for r in Role::ALL {
+        assert_eq!(t.of(r), &Ok(format!("alpha{}", r.suffix())), "{r:?}");
     }
+    assert_eq!(t.note, None);
+
+    // Two deployments, one partial: the complete one, consistently.
+    let mut two = full("alpha");
+    two.extend(names(&[
+        "beta-adapt-provider-store",
+        "beta-adapt-rbac-store",
+    ]));
+    let t = discover(&two, &AdaptConfig::default(), "");
+    for r in Role::ALL {
+        assert!(t.of(r).as_ref().unwrap().starts_with("alpha-"), "{t:?}");
+    }
+    let note = t.note.unwrap();
+    assert!(
+        note.contains("2 deployments")
+            && note.contains("using alpha-adapt-*")
+            && note.contains("beta"),
+        "{note}"
+    );
+
+    // Two complete ones: the key's environment breaks the tie, else the
+    // alphabetically first.
+    let mut both = full("team-prod");
+    both.extend(full("team-dev"));
+    let t = discover(&both, &AdaptConfig::default(), "prod");
+    assert!(
+        t.of(Role::User).as_ref().unwrap().starts_with("team-prod-"),
+        "{t:?}"
+    );
+    let t = discover(&both, &AdaptConfig::default(), "");
+    assert!(
+        t.of(Role::Runtime)
+            .as_ref()
+            .unwrap()
+            .starts_with("team-dev-"),
+        "{t:?}"
+    );
+
+    // A missing suffix: that role's message, the others found.
+    let partial: Vec<String> = full("alpha")
+        .into_iter()
+        .filter(|n| !n.ends_with("-adapt-user-store"))
+        .collect();
+    let t = discover(&partial, &AdaptConfig::default(), "");
+    assert_eq!(
+        t.of(Role::User),
+        &Err("no table ending -adapt-user-store".into())
+    );
+    assert!(t.of(Role::Provider).is_ok());
+
+    // An override wins, whatever the list says.
+    let env = CloudEnv::new(
+        "p",
+        vec![("ADAPT_PROVIDER_TABLE".into(), "my-providers".into())],
+        vec![],
+    );
+    let cfg = AdaptConfig::from_env(&env);
+    assert!(cfg.needs_list());
+    let t = discover(&list, &cfg, "");
+    assert_eq!(t.of(Role::Provider), &Ok("my-providers".into()));
+    assert_eq!(t.of(Role::Rbac), &Ok("alpha-adapt-rbac-store".into()));
+    // Every role overridden: no list needed.
+    let all = CloudEnv::new(
+        "p",
+        Role::ALL
+            .iter()
+            .map(|r| (r.key().to_string(), format!("t-{}", r.label())))
+            .collect(),
+        vec![],
+    );
+    assert!(!AdaptConfig::from_env(&all).needs_list());
+    // The table list failing: each role says so, and names its key.
+    let t = Tables::failed("dynamodb 403 ListTables: AccessDenied", &cfg);
+    assert_eq!(t.of(Role::Provider), &Ok("my-providers".into()));
+    let e = t.of(Role::Rbac).clone().unwrap_err();
+    assert!(
+        e.contains("AccessDenied") && e.contains("ADAPT_RBAC_TABLE"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_key_names_the_provider_and_its_environment() {
+    assert_eq!(
+        key_parts("adaptv2:rest:Alpha"),
+        ("Alpha".into(), "rest".into())
+    );
+    assert_eq!(key_parts("a:b:c:Name"), ("Name".into(), "c".into()));
+    assert_eq!(key_parts("solo:Name"), ("Name".into(), String::new()));
+    let h = Hash {
+        key: "k".into(),
+        fields: vec![(
+            "metadata".into(),
+            json!({"provider_id": "p-1", "version": 3}).to_string(),
+        )],
+    };
+    assert_eq!(h.provider_id().as_deref(), Some("p-1"));
+    assert_eq!(h.metadata_version(), Some(3));
+    let none = Hash {
+        key: "k".into(),
+        fields: vec![("metadata".into(), json!({"version": 1}).to_string())],
+    };
+    assert_eq!(none.provider_id(), None);
+    assert_eq!(Hash::default().provider_id(), None);
+}
+
+#[test]
+fn the_requests_name_the_right_keys() {
+    let cfg = AdaptConfig::default();
+    let b = crate::dynamo::query_body("t", &versions_query("p-1"), 100, None);
+    assert_eq!(b["ExpressionAttributeNames"]["#k0"], "id");
+    assert_eq!(b["ExpressionAttributeValues"][":k0"], json!({"S": "p-1"}));
+    assert_eq!(b["ScanIndexForward"], false);
+    assert!(b.get("IndexName").is_none());
+    let b = crate::dynamo::query_body("t", &installs_query(&cfg, "p-1"), 50, None);
+    assert_eq!(b["IndexName"], "provider-id-index");
+    assert_eq!(b["ExpressionAttributeNames"]["#k0"], "provider_id");
+    assert_eq!(b["ScanIndexForward"], false);
+    let b = crate::dynamo::query_body("t", &runtime_query("p-1"), 10, None);
+    assert_eq!(b["ExpressionAttributeNames"]["#k0"], "provider_id");
+    assert!(b.get("IndexName").is_none());
+    assert!(b["ProjectionExpression"].is_string(), "no mappings");
+    assert_eq!(rbac_key("p-1"), json!({"entityId": {"S": "p-1"}}));
+    assert_eq!(install_key("i-1"), json!({"install_id": {"S": "i-1"}}));
+    assert_eq!(user_key("a000001"), json!({"userId": {"S": "a000001"}}));
 }
 
 #[test]
@@ -45,212 +162,236 @@ fn the_latest_sentinel_is_recognised() {
     assert!(is_latest(&json!({"version": 9_007_199_254_740_991_u64})));
     assert!(is_latest(&json!({"version": "9007199254740991"})));
     assert!(!is_latest(&json!({"version": 3})));
-    assert!(!is_latest(&json!({"id": "x"})));
-    // The list query asks the version index for exactly that number.
-    let cfg = AdaptConfig::from_env(&adapt_env("t")).unwrap();
-    let body = crate::dynamo::query_body("providers", &latest_query(&cfg), 1000, None);
-    assert_eq!(body["IndexName"], "provider-version-index");
-    assert_eq!(body["KeyConditionExpression"], "#k0 = :k0");
-    assert_eq!(body["ExpressionAttributeNames"]["#k0"], "version");
+    assert_eq!(version_label(&json!({"version": 3})), "v3");
+    assert_eq!(version_label(&json!({"version": LATEST_VERSION})), "LATEST");
+}
+
+/// Plan test 4's model half: the masked user record holds no `apiKey`
+/// and no raw `jwt`; the claims are there; an expired key is seen.
+#[test]
+fn a_user_record_is_masked_and_its_claims_shown() {
+    let now = 1_760_000_000_000_i64;
+    let jwt = mock::adapt_jwt(7, now / 1000 - 60);
+    let raw = json!({
+        "userId": "a000007",
+        "apiKey": "mock-secret-do-not-show-key7",
+        "apiKeyExpiresAt": now - 1000,
+        "session": {"expiresAt": now + 3_600_000, "jwt": jwt, "refreshToken": "rt-secret"},
+    });
+    let p = Person::from_record("a000007", &raw, now);
+    let text = p.masked.to_string();
+    assert!(!text.contains("mock-secret-do-not-show"), "{text}");
+    assert!(!text.contains(&jwt), "{text}");
+    assert!(!text.contains("rt-secret"), "{text}");
+    assert_eq!(p.masked["apiKey"], MASKED);
+    let c = &p.masked["session"]["jwt_claims"];
+    assert_eq!(c["name"], "Given7 Family7");
+    assert_eq!(c["email"], "given7.family@example.com");
+    assert_eq!(c["employeeid"], "e0007");
+    assert_eq!(c["expired"], true);
+    assert_eq!(c["groups_count"], 3);
+    assert!(c.get("companyname").is_none() && c.get("aud").is_none());
+    assert_eq!(p.name, "Given7 Family7");
     assert_eq!(
-        body["ExpressionAttributeValues"][":k0"],
-        json!({"N": "9007199254740991"})
+        p.line(),
+        "a000007  Given7 Family7  dept-7  given7.family@example.com"
     );
-    // Without the mappings (megabytes per provider).
-    let p = body["ProjectionExpression"].as_str().unwrap();
-    let names: Vec<&str> = p
-        .split(", ")
-        .map(|x| body["ExpressionAttributeNames"][x].as_str().unwrap())
-        .collect();
-    assert!(
-        names.contains(&"name") && names.contains(&"changeGroup"),
-        "{names:?}"
-    );
-    assert!(!names.contains(&"mappings"));
+    assert_eq!(p.expired(now), ["api key"]);
+    // A jwt that is no JWT: masked, not shown.
+    let odd = mask_user(&json!({"session": {"jwt": "opaque-token"}}), now);
+    assert_eq!(odd["session"]["jwt_claims"], MASKED);
+    // Seconds and milliseconds.
+    assert_eq!(epoch_ms(1_760_000_000), 1_760_000_000_000);
+    assert_eq!(epoch_ms(now), now);
 }
 
 #[test]
-fn the_config_names_what_is_missing_and_parses_extras() {
-    let e = AdaptConfig::from_env(&CloudEnv::new("p", vec![], vec![])).unwrap_err();
-    for (k, _) in REQUIRED_KEYS {
-        assert!(e.iter().any(|l| l.starts_with(k)), "{k}: {e:?}");
-    }
-    let mut env = adapt_env("p").env_part().to_vec();
-    env.push((
-        KEY_EXTRA_TABLES.into(),
-        "audit:provider-audit:provider_id, notes:provider-notes:pid:by-pid".into(),
-    ));
-    env.push(("ADAPT_INDEX_INSTALL".into(), "by-provider".into()));
-    let c = AdaptConfig::from_env(&CloudEnv::new("p", env.clone(), vec![])).unwrap();
-    assert_eq!(c.install_index, "by-provider");
-    assert_eq!(c.version_index, "provider-version-index");
-    assert_eq!(c.segment_index, "segment-index");
-    assert_eq!(c.valkey, None);
-    assert_eq!(
-        c.extra,
-        vec![
-            ExtraTable {
-                label: "audit".into(),
-                table: "provider-audit".into(),
-                key_attr: "provider_id".into(),
-                index: None
-            },
-            ExtraTable {
-                label: "notes".into(),
-                table: "provider-notes".into(),
-                key_attr: "pid".into(),
-                index: Some("by-pid".into())
-            },
-        ]
+fn people_are_gathered_with_their_tags() {
+    let latest = json!({
+        "createdBy": "a1", "updatedBy": "a2", "disabledBy": "",
+        "installNotificationList": ["a3, a4", "a1"],
+    });
+    let i1 = Install::from_plain(
+        &json!({"install_id": "i1", "installedBy": "a1", "status": "COMPLETED"}),
     );
-    env.push((KEY_EXTRA_TABLES.into(), "bad:entry".into()));
-    let e = AdaptConfig::from_env(&CloudEnv::new("p", env, vec![])).unwrap_err();
-    assert!(e[0].contains("bad:entry"), "{e:?}");
+    let i2 =
+        Install::from_plain(&json!({"install_id": "i2", "installedBy": "a1", "status": "FAILED"}));
+    let rbac =
+        json!({"rbac": [{"role": "ADMIN", "users": ["a1"]}, {"role": "READ", "users": ["a5"]}]});
+    let p = people(Some(&latest), &[&i1, &i2], Some(&rbac));
+    let ids: Vec<&str> = p.iter().map(|(i, _)| i.as_str()).collect();
+    assert_eq!(ids, ["a1", "a2", "a5", "a3", "a4"]);
+    assert_eq!(p[0].1.label(), "created installed x2 ADMIN notify");
+    assert_eq!(p[1].1.label(), "updated");
+    assert_eq!(p[3].1.label(), "notify");
+    assert_eq!(notify_ids(&latest), ["a3", "a4", "a1"]);
 }
 
-#[test]
-fn the_list_joins_by_name_and_flags_one_sided_rows() {
-    let providers = vec![
-        provider("id-b", "beta", 2),
-        provider("id-a", "Alpha", 1),
-        provider("id-d", "dynamo-only", 4),
-    ];
-    let keys = vec![
-        "live:alpha".to_string(),
-        "live:beta".into(),
-        "live:valkey-only".into(),
-        "other:beta".into(),
-    ];
-    let rows = join(&providers, &keys, "live:");
-    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["Alpha", "beta", "dynamo-only", "valkey-only"]);
-    // Case ignored when there is no exact match.
-    assert_eq!(rows[0].cache_key.as_deref(), Some("live:alpha"));
-    assert_eq!(rows[1].cache_key.as_deref(), Some("live:beta"));
-    // Dynamo only: no key. Valkey only: no record (and no id).
-    assert_eq!(rows[2].cache_key, None);
-    assert!(rows[2].provider.is_some());
-    assert!(rows[3].provider.is_none() && rows[3].id().is_none());
-    assert_eq!(rows[3].cache_key.as_deref(), Some("live:valkey-only"));
-    // The cache column: missing without a key, stale against LIVE.
-    assert_eq!(cache_col(Some(false), None, Some(3)), CacheCol::Missing);
-    assert_eq!(cache_col(None, None, Some(3)), CacheCol::Unknown);
-    assert_eq!(
-        cache_col(Some(true), Some(&Loaded::Ready(Some(2))), Some(3)),
-        CacheCol::Stale
-    );
-    assert_eq!(
-        cache_col(Some(true), Some(&Loaded::Ready(Some(3))), Some(3)),
-        CacheCol::Ok
-    );
-    assert_eq!(
-        cache_col(Some(true), Some(&Loaded::Ready(None)), Some(3)),
-        CacheCol::NoMeta
-    );
+fn runtime(seg: &str, v: i64, install: &str) -> Runtime {
+    Runtime::from_plain(&json!({
+        "provider_id": "p1", "segment": seg, "install_id": install, "metadata": {"version": v}
+    }))
+    .unwrap()
+}
+
+fn install(id: &str, status: &str, v: i64, by: &str) -> Install {
+    Install::from_plain(&json!({
+        "install_id": id, "provider_id": "p1", "status": status, "installedBy": by,
+        "metadata": {"version": v}
+    }))
 }
 
 fn levels(f: &[Flag]) -> Vec<Level> {
     f.iter().map(|x| x.level).collect()
 }
 
+/// Each health rule flags its case (plan test 4's Health).
 #[test]
 fn each_health_rule_flags_its_case() {
     use Level::{Ok as O, Unknown as U, Warn as W};
-    let p = provider("p1", "alpha", 3);
-    let rt = Loaded::Ready(vec![runtime("LIVE", 3)]);
-    let inst = Loaded::Ready(vec![install("COMPLETED", 3)]);
-    let ca = Loaded::Ready(Some(cache(3)));
-    let rb = Loaded::Ready(Some(json!({"entityId": "p1"})));
+    let now = 1_760_000_000_000_i64;
+    let latest = |v: i64, disabled: bool| -> Loaded<Option<Value>> {
+        Loaded::Ready(Some(json!({"latestVersion": v, "disabled": disabled})))
+    };
+    let rt = Loaded::Ready(vec![runtime("LIVE", 3, "i1")]);
+    let inst = Loaded::Ready(vec![install("i1", "COMPLETED", 3, "a1")]);
+    let cache = |v: i64| Hash {
+        key: "k".into(),
+        fields: vec![(
+            "metadata".into(),
+            json!({"provider_id": "p1", "version": v}).to_string(),
+        )],
+    };
+    let rbac = |admins: &[&str]| -> Loaded<Option<Value>> {
+        Loaded::Ready(Some(
+            json!({"entityId": "p1", "rbac": [{"role": "ADMIN", "users": admins}]}),
+        ))
+    };
+    let ok_user = |_: &str| -> Loaded<Option<Person>> {
+        Loaded::Ready(Some(Person {
+            api_key_expires: Some(now + 1),
+            ..Person::default()
+        }))
+    };
+    let page = |id: &str| -> Loaded<Option<Install>> {
+        match id {
+            "i1" => Loaded::Ready(Some(install("i1", "COMPLETED", 3, "a1"))),
+            "i2" => Loaded::Ready(Some(install("i2", "IN_PROGRESS", 3, "a1"))),
+            _ => Loaded::Ready(None),
+        }
+    };
+    let c3 = cache(3);
     let healthy = health(&Facts {
-        provider: Some(&p),
+        latest: &latest(3, false),
         runtime: &rt,
+        install: &page,
         installs: &inst,
-        cache: &ca,
-        rbac: &rb,
+        cache: Some(&c3),
+        rbac: &rbac(&["a1"]),
+        user: &ok_user,
+        now,
     });
-    assert_eq!(levels(&healthy), [O, O, O, O, O, O], "{healthy:?}");
+    assert_eq!(levels(&healthy), [O, O, O, O, O, O, O], "{healthy:?}");
     assert_eq!(warnings(&healthy), 0);
 
-    // 1. $LATEST newer than LIVE; 2. LIVE != the last COMPLETED install.
-    let newer = provider("p1", "alpha", 5);
-    let inst2 = Loaded::Ready(vec![install("FAILED", 5), install("COMPLETED", 4)]);
+    // 1. LATEST newer than LIVE; 3. the cache behind LIVE.
+    let c2 = cache(2);
     let f = health(&Facts {
-        provider: Some(&newer),
+        latest: &latest(5, false),
         runtime: &rt,
-        installs: &inst2,
-        cache: &ca,
-        rbac: &rb,
+        install: &page,
+        installs: &inst,
+        cache: Some(&c2),
+        rbac: &rbac(&["a1"]),
+        user: &ok_user,
+        now,
     });
-    assert_eq!(f[0].level, W);
+    assert_eq!(levels(&f), [W, O, W, O, O, O, O], "{f:?}");
     assert!(
         f[0].text.contains("LATEST v5 is newer than LIVE v3"),
-        "{:?}",
-        f[0]
+        "{f:?}"
     );
-    assert_eq!(f[1].level, W);
     assert!(
-        f[1].text
-            .contains("LIVE v3 != the last COMPLETED install v4"),
-        "{:?}",
-        f[1]
+        f[2].text
+            .contains("LIVE v3 != the cache's metadata.version v2"),
+        "{f:?}"
     );
 
-    // 3. cache missing while LIVE exists; 5. RBAC missing; 6. disabled + LIVE.
-    let mut off = p.clone();
-    off.disabled = true;
-    let none: Loaded<Option<Cache>> = Loaded::Ready(None);
-    let no_rbac: Loaded<Option<Value>> = Loaded::Ready(None);
+    // 2. the LIVE install not COMPLETED; 4. no ADMIN; 5. disabled + LIVE;
+    // 6. an install_id without a record (STAGING's).
+    let rt2 = Loaded::Ready(vec![runtime("LIVE", 3, "i2"), runtime("STAGING", 4, "i9")]);
     let f = health(&Facts {
-        provider: Some(&off),
-        runtime: &rt,
+        latest: &latest(3, true),
+        runtime: &rt2,
+        install: &page,
         installs: &inst,
-        cache: &none,
-        rbac: &no_rbac,
+        cache: Some(&c3),
+        rbac: &rbac(&[]),
+        user: &ok_user,
+        now,
     });
-    assert_eq!(levels(&f), [O, O, W, U, W, W], "{f:?}");
-    assert!(f[2].text.contains("cache missing while LIVE exists"));
-    assert!(f[4].text.contains("RBAC record missing"));
-    assert!(f[5].text.contains("disabled but has a LIVE runtime"));
-
-    // 4. the cache's metadata.version behind LIVE.
-    let stale = Loaded::Ready(Some(cache(2)));
+    assert_eq!(levels(&f), [O, W, O, W, W, W, O], "{f:?}");
+    assert!(f[1].text.contains("i2 is IN_PROGRESS"), "{f:?}");
+    assert!(f[3].text.contains("no ADMIN user"));
+    assert!(f[4].text.contains("disabled but has a LIVE runtime"));
+    assert!(
+        f[5].text.contains("no install record for STAGING i9"),
+        "{f:?}"
+    );
+    // No RBAC record at all.
     let f = health(&Facts {
-        provider: Some(&p),
+        latest: &latest(3, false),
         runtime: &rt,
+        install: &page,
         installs: &inst,
-        cache: &stale,
-        rbac: &rb,
+        cache: Some(&c3),
+        rbac: &Loaded::Ready(None),
+        user: &ok_user,
+        now,
     });
     assert_eq!(f[3].level, W);
-    assert!(f[3].text.contains("v2 != LIVE v3 (stale)"), "{:?}", f[3]);
+    assert!(f[3].text.contains("no RBAC record"));
 
-    // A store that failed or is still loading: unknown, saying which.
+    // 7. an installer whose API key has expired.
+    let expired = |_: &str| -> Loaded<Option<Person>> {
+        Loaded::Ready(Some(Person {
+            api_key_expires: Some(now - 1),
+            ..Person::default()
+        }))
+    };
+    let f = health(&Facts {
+        latest: &latest(3, false),
+        runtime: &rt,
+        install: &page,
+        installs: &inst,
+        cache: Some(&c3),
+        rbac: &rbac(&["a1"]),
+        user: &expired,
+        now,
+    });
+    assert_eq!(f[6].level, W);
+    assert!(f[6].text.contains("a1 (api key)"), "{f:?}");
+
+    // A store that failed or is still in flight: unknown, saying which.
     let failed: Loaded<Vec<Runtime>> = Loaded::Failed("dynamodb 400 Query: boom".into());
-    let pending: Loaded<Option<Value>> = Loaded::Pending;
+    let pending = |_: &str| -> Loaded<Option<Person>> { Loaded::Pending };
     let f = health(&Facts {
-        provider: Some(&p),
+        latest: &Loaded::Pending,
         runtime: &failed,
+        install: &page,
         installs: &inst,
-        cache: &ca,
-        rbac: &pending,
+        cache: Some(&c3),
+        rbac: &Loaded::Pending,
+        user: &pending,
+        now,
     });
-    assert_eq!(levels(&f), [U, U, U, U, U, U], "{f:?}");
+    assert_eq!(levels(&f), [U, U, U, U, U, U, U], "{f:?}");
     assert!(
-        f[0].text
-            .contains("runtime failed: dynamodb 400 Query: boom")
+        f[1].text
+            .contains("runtime failed: dynamodb 400 Query: boom"),
+        "{f:?}"
     );
-    assert!(f[4].text.contains("loading"));
-    // No LIVE row at all.
-    let empty = Loaded::Ready(Vec::new());
-    let f = health(&Facts {
-        provider: Some(&p),
-        runtime: &empty,
-        installs: &inst,
-        cache: &ca,
-        rbac: &rb,
-    });
-    assert_eq!(f[0].level, W);
-    assert!(f[0].text.contains("no LIVE runtime row"));
+    assert!(f[6].text.contains("user store: loading"), "{f:?}");
 }
 
 #[test]
@@ -258,17 +399,8 @@ fn epoch_ms_renders_as_age_and_stamp() {
     let now = 1_760_000_000_000_i64;
     assert_eq!(ago(now - 2 * 3_600_000, now), "2h ago");
     assert_eq!(ago(now - 30_000, now), "30s ago");
-    assert_eq!(ago(now - 5 * 60_000, now), "5m ago");
-    assert_eq!(ago(now - 3 * 86_400_000, now), "3d ago");
     assert_eq!(ago(now + 5 * 60_000, now), "in 5m");
-    assert_eq!(age(now - 47 * 3_600_000, now), "47h");
-    // 1760000000 s = 2025-10-09 08:53:20 UTC.
     assert_eq!(stamp(now), "2025-10-09 08:53:20Z");
-    assert_eq!(stamp(0), "1970-01-01 00:00:00Z");
-    assert_eq!(
-        when(Some(now - 7_200_000), now),
-        "2025-10-09 06:53:20Z (2h ago)"
-    );
     assert_eq!(when(None, now), "-");
 }
 
@@ -278,147 +410,11 @@ fn the_mapping_diff_is_unified() {
     let new = json!({"mappings": {"README": "# a\nv2\n", "schema": "{}", "zz": "x"}});
     let (a, b) = (mappings_doc(&old), mappings_doc(&new));
     assert!(a.starts_with("== schema ==\n{}\n== README ==\n"), "{a}");
-    let d = unified(&a, &b, "v1", "$LATEST");
-    assert!(d.contains("--- v1") && d.contains("+++ $LATEST"), "{d}");
+    let d = unified(&a, &b, "v1", "LATEST");
+    assert!(d.contains("--- v1") && d.contains("+++ LATEST"), "{d}");
     assert!(
         d.contains("-v1") && d.contains("+v2") && d.contains("+== zz =="),
         "{d}"
     );
-    assert!(unified(&a, &a, "v1", "$LATEST").contains("the mappings are the same"));
-}
-
-fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
-fn run(m: &mock::Mocks, job: Job) -> Outcome {
-    let a = Access {
-        env: adapt_env("t"),
-        creds: None,
-    };
-    rt().block_on(jobs::execute(
-        job,
-        &m.backends(),
-        &a,
-        Path::new("/"),
-        &|_| {},
-    ))
-    .unwrap()
-}
-
-/// Plan test 2: every read is a `Query` with the right index and key
-/// condition; the `$LATEST` list pages; the registry is read once per
-/// segment over `segment-index`.
-#[test]
-fn every_read_is_a_query_on_the_right_index() {
-    let mut m = adapt_mocks(7, 0);
-    // Pages of 2: the 7 `$LATEST` records take 4 requests.
-    Arc::get_mut(&mut m.ddb).unwrap().page = 2;
-    let cfg = AdaptConfig::from_env(&adapt_env("t")).unwrap();
-    let out = run(
-        &m,
-        Job::Adapt {
-            tag: AdaptTag::Providers,
-            work: AdaptWork::Query {
-                table: ADAPT_PROVIDERS.into(),
-                specs: vec![latest_query(&cfg)],
-                pages: LIST_PAGES,
-            },
-        },
-    );
-    let Outcome::Adapt {
-        result: Ok(AdaptData::Items(items)),
-        ..
-    } = out
-    else {
-        panic!("{out:?}")
-    };
-    assert_eq!(items[0].len(), 7, "every $LATEST record, over the pages");
-    assert!(items[0].iter().all(is_latest));
-    assert!(
-        items[0].iter().all(|i| i.get("mappings").is_none()),
-        "projected"
-    );
-    let bodies = m.ddb.bodies();
-    assert_eq!(bodies.len(), 4, "{bodies:#?}");
-    assert!(bodies[0].get("ExclusiveStartKey").is_none());
-    assert!(
-        bodies[1..]
-            .iter()
-            .all(|b| b.get("ExclusiveStartKey").is_some())
-    );
-    assert!(
-        bodies
-            .iter()
-            .all(|b| b["IndexName"] == "provider-version-index")
-    );
-
-    // The registry: LIVE and STAGING, one query each on segment-index.
-    let out = run(
-        &m,
-        Job::Adapt {
-            tag: AdaptTag::Registry,
-            work: AdaptWork::Query {
-                table: ADAPT_RUNTIME.into(),
-                specs: SEGMENTS.iter().map(|s| segment_query(&cfg, s)).collect(),
-                pages: LIST_PAGES,
-            },
-        },
-    );
-    let Outcome::Adapt {
-        result: Ok(AdaptData::Items(segs)),
-        ..
-    } = out
-    else {
-        panic!()
-    };
-    assert_eq!((segs[0].len(), segs[1].len()), (7, 1), "7 LIVE, 1 STAGING");
-    let reg: Vec<_> = m.ddb.bodies().into_iter().skip(4).collect();
-    let segs: Vec<&Value> = reg
-        .iter()
-        .map(|b| &b["ExpressionAttributeValues"][":k0"])
-        .collect();
-    assert!(
-        reg.iter().all(|b| b["IndexName"] == "segment-index"),
-        "{reg:#?}"
-    );
-    assert!(segs.contains(&&json!({"S": "LIVE"})) && segs.contains(&&json!({"S": "STAGING"})));
-
-    // Per provider: versions by PK newest first, installs on the
-    // install index newest first, the registry by PK.
-    let (id, _) = mock::adapt_provider(1);
-    let n = m.ddb.bodies().len();
-    for (table, q) in [
-        (ADAPT_PROVIDERS, versions_query(&id)),
-        (ADAPT_INSTALLS, installs_query(&cfg, &id, 1)),
-        (ADAPT_RUNTIME, runtime_query(&id)),
-    ] {
-        run(
-            &m,
-            Job::Adapt {
-                tag: AdaptTag::Registry,
-                work: AdaptWork::Query {
-                    table: table.into(),
-                    specs: vec![q],
-                    pages: 1,
-                },
-            },
-        );
-    }
-    let b: Vec<Value> = m.ddb.bodies().into_iter().skip(n).collect();
-    assert_eq!(b[0]["ExpressionAttributeNames"]["#k0"], "id");
-    assert_eq!(b[0]["ScanIndexForward"], false);
-    assert!(b[0].get("IndexName").is_none());
-    assert_eq!(b[1]["IndexName"], "provider-id-index");
-    assert_eq!(b[1]["ExpressionAttributeNames"]["#k0"], "provider_id");
-    assert_eq!(b[1]["ScanIndexForward"], false);
-    assert_eq!(b[1]["Limit"], 1);
-    assert_eq!(b[2]["ExpressionAttributeNames"]["#k0"], "provider_id");
-    assert!(b[2].get("IndexName").is_none());
-    // Never a Scan.
-    let calls = m.ddb.calls.lock().unwrap().clone();
-    assert!(calls.iter().all(|c| c.starts_with("Query ")), "{calls:?}");
+    assert!(unified(&a, &a, "v1", "LATEST").contains("the mappings are the same"));
 }

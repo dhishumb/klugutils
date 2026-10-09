@@ -36,6 +36,7 @@ pub mod detail;
 pub mod dynamo;
 pub mod export;
 pub mod filter_expr;
+pub mod hub;
 pub mod jobs;
 pub mod mock;
 pub mod s3;
@@ -65,9 +66,7 @@ use ratatui::{
 use serde_json::Value;
 use tokio::runtime::Handle;
 
-use crate::auth::{
-    AuthError, CloudEnv, CredCache, CredInfo, CredStore, CredentialSource, source_in,
-};
+use crate::auth::{AuthError, CloudEnv, CredCache, CredInfo, CredentialSource, source_in};
 use crate::aws::Access;
 use crate::connections::{ConnAuth, ConnStore, PROFILE_CONN, ValkeyConn};
 use crate::detail::DetailAct;
@@ -76,28 +75,34 @@ use crate::export::{ExportForm, FormKey};
 use crate::jobs::{AdaptTag, Job, Outcome, ViewId};
 use crate::s3::ObjectStore;
 use crate::valkey::KvBrowser;
-use crate::views::adapt::{AdaptView, Pick};
+use crate::views::adapt::AdaptView;
 use crate::views::dynamo::DynamoView;
 use crate::views::s3::S3View;
 use crate::views::valkey::ValkeyView;
 use crate::views::{Act, Focus, FormKind, View};
 use crate::window::{Prompt, sanitize};
 
-/// The three clients the tab talks to (real ones, or mocks in tests).
+/// The three clients the tab talks to (real ones, or mocks in tests),
+/// and the bucket / table list cache. Shared through the
+/// [`hub::CloudHub`]: every session's tab holds clones of one set.
 #[derive(Clone)]
 pub struct Backends {
     pub kv: Arc<dyn KvBrowser>,
     pub s3: Arc<dyn ObjectStore>,
     pub ddb: Arc<dyn TableStore>,
+    pub lists: Arc<hub::ListCache>,
 }
 
 impl Backends {
-    /// The real clients (nothing connects until a job runs).
+    /// The real clients (nothing connects until a job runs), with a list
+    /// cache of their own (`kludge cloud check`; the server's are the
+    /// hub's).
     pub fn real() -> Self {
         Self {
             kv: Arc::new(valkey::RealValkey::default()),
             s3: Arc::new(s3::RealS3),
             ddb: Arc::new(dynamo::RealDynamo),
+            lists: Arc::new(hub::ListCache::default()),
         }
     }
 }
@@ -300,17 +305,39 @@ pub struct CloudTab {
 
 impl CloudTab {
     /// The tab over the shared store (profiles are read from it), the
-    /// shared runtime and this session's ctx. Does no I/O.
-    pub fn new(kv: Arc<dyn KvStore>, rt: Handle, ctx: &SessionCtx) -> Self {
+    /// shared runtime, this session's ctx and the server's [`hub::CloudHub`]
+    /// (credentials, the Valkey pool, the clients, the list cache: one
+    /// set for every session). Does no I/O.
+    pub fn new(
+        kv: Arc<dyn KvStore>,
+        rt: Handle,
+        ctx: &SessionCtx,
+        hub: Arc<hub::CloudHub>,
+    ) -> Self {
         let mut t = Self::with_parts(
             Some(EnvStore::new(kv.clone())),
             rt,
             ctx,
-            Backends::real(),
+            hub.backends(),
             Box::new(SystemClip),
         );
-        t.creds = Arc::new(CredCache::new().with_store(CredStore::new(kv.clone())));
+        t.creds = hub.creds();
         t.conn_store = Some(ConnStore::new(kv));
+        t
+    }
+
+    /// Tests: a tab over `hub` without a profile store (the env is
+    /// installed with [`CloudTab::install_for_tests`], keeping the hub's
+    /// clients).
+    #[doc(hidden)]
+    pub fn over_hub(
+        rt: Handle,
+        ctx: &SessionCtx,
+        hub: &hub::CloudHub,
+        clip: Box<dyn Clip>,
+    ) -> Self {
+        let mut t = Self::with_parts(None, rt, ctx, hub.backends(), clip);
+        t.creds = hub.creds();
         t
     }
 
@@ -791,75 +818,31 @@ impl CloudTab {
         &self.adapt
     }
 
-    /// The Adapt settings of the profile, or what is missing.
-    fn adapt_config(&self) -> Option<Result<adapt::AdaptConfig, Vec<String>>> {
-        self.env.as_ref().map(adapt::AdaptConfig::from_env)
-    }
-
-    /// The Valkey connection Adapt reads hashes with: `ADAPT_VALKEY`'s,
-    /// else the Valkey view's. Its name and env, or why not.
+    /// The Valkey connection Adapt reads hashes with: the Valkey view's.
+    /// Its name and env, or why not.
     fn adapt_valkey_target(&self) -> Result<(String, CloudEnv), String> {
-        let env = self.env.as_ref().ok_or("loading the profile...")?;
-        match self.adapt.cfg.as_ref().and_then(|c| c.valkey.clone()) {
-            Some(alias) => match connections::resolve(env, &self.conns, &alias) {
-                Some(Ok(e)) => Ok((alias, e)),
-                Some(Err(e)) => Err(format!("{}: {e}", adapt::KEY_VALKEY)),
-                None => Err(format!(
-                    "{} names `{alias}`, which is no Valkey connection",
-                    adapt::KEY_VALKEY
-                )),
-            },
-            None => match self.valkey_target() {
-                Some((n, Ok(e))) => Ok((n, e)),
-                Some((_, Err(e))) => Err(e),
-                None => Err(format!(
-                    "no Valkey connection: set {} or connect one in the Valkey view",
-                    adapt::KEY_VALKEY
-                )),
-            },
+        match self.valkey_target() {
+            Some((n, Ok(e))) => Ok((n, e)),
+            Some((_, Err(e))) => Err(e),
+            None => Err("no Valkey connection: connect one in the Valkey view".into()),
         }
     }
 
-    /// `A` in the Valkey keys: the Adapt view (reached only this way).
-    /// A key under `ADAPT_LIVE_PREFIX` opens that provider; any other
-    /// key (or none) opens on the provider list.
+    /// `A` in the Valkey keys: read the key's hash; when it is an Adapt
+    /// provider's (`metadata.provider_id`), the Adapt view opens on it
+    /// (`Act::Show` from the view's merge). Any other key: a note.
     fn open_in_adapt(&mut self) {
-        let v = self.view;
-        if v != ViewId::Valkey {
+        if self.view != ViewId::Valkey {
             return;
         }
-        let cfg = match self.adapt_config() {
-            Some(Ok(c)) => c,
-            _ => {
-                self.enter_adapt(v);
-                self.note =
-                    Some("A: the Adapt view is not configured (its keys are listed)".into());
-                return;
-            }
+        let Some(key) = self.valkey.copy_row(Focus::Middle) else {
+            self.note = Some("A: no key under the cursor".into());
+            return;
         };
-        let key = self.valkey.copy_row(Focus::Middle);
-        let name = key
-            .as_deref()
-            .and_then(|k| k.strip_prefix(cfg.live_prefix.as_str()))
-            .filter(|n| !n.is_empty())
-            .map(str::to_string);
-        self.enter_adapt(v);
-        match name {
-            Some(name) => {
-                let a = self.adapt.pick(Pick::Name(name));
-                self.act(a);
-            }
-            None => {
-                self.adapt.base.focus = Focus::Left;
-                if let Some(k) = key {
-                    self.note = Some(format!(
-                        "Adapt: {k} is not under {} ({}): the provider list",
-                        adapt::KEY_LIVE_PREFIX,
-                        cfg.live_prefix
-                    ));
-                }
-            }
-        }
+        self.error = None;
+        self.note = Some(format!("A: reading {key}..."));
+        let a = self.adapt.request_open(&key);
+        self.act(a);
     }
 
     // ------------------------------------------------------------ profile
@@ -945,8 +928,9 @@ impl CloudTab {
             self.login_error = None;
             self.login_hold = false;
             self.auto_after = None;
-            let cfg = self.adapt_config().and_then(Result::ok);
-            self.adapt.set_config(cfg);
+            if let Some(env) = &self.env {
+                self.adapt.set_config(adapt::AdaptConfig::from_env(env));
+            }
         }
         self.sync_valkey_rows();
     }
@@ -1063,8 +1047,8 @@ impl CloudTab {
         };
         // Valkey runs against the picked connection: its env is the
         // profile with the connection's `VALKEY_*` keys (credentials are
-        // still fetched for the profile itself). Adapt reads its hashes
-        // over `ADAPT_VALKEY`'s connection, else the same one.
+        // still fetched for the profile itself). Adapt reads its hash
+        // over the same one.
         let access_env = if job.adapt_valkey() {
             match self.adapt_valkey_target() {
                 Ok((_, e)) => e,
@@ -1350,6 +1334,15 @@ impl CloudTab {
                 }
             }
             Act::Connect(name) => self.connect(name),
+            Act::Show(v) => {
+                if v == ViewId::Adapt {
+                    if self.view != ViewId::Adapt {
+                        self.enter_adapt(self.view);
+                    }
+                } else {
+                    self.switch(v);
+                }
+            }
         }
     }
 
@@ -1605,13 +1598,13 @@ impl CloudTab {
             }
             KeyCode::Char(']') => return self.move_focus(true),
             KeyCode::Char('[') => return self.move_focus(false),
-            // Adapt's list: `s` cycles the order (export is the sections').
-            KeyCode::Char('s') if v == ViewId::Adapt && focus == Focus::Left => {
-                let a = self.adapt.cycle_sort();
+            // Adapt: `d` on a numbered version diffs it against LATEST.
+            KeyCode::Char('d') if v == ViewId::Adapt && focus != Focus::Left => {
+                let a = self.adapt.diff();
                 return self.act(a);
             }
-            // A Valkey key: Adapt (on that provider when the key is under
-            // the live prefix) - the view's only way in.
+            // A Valkey key: Adapt on its provider (when the hash has a
+            // `metadata.provider_id`) - the view's only way in.
             KeyCode::Char('A') if focus == Focus::Middle && v == ViewId::Valkey => {
                 return self.open_in_adapt();
             }
@@ -1634,6 +1627,14 @@ impl CloudTab {
                 if v == ViewId::Valkey && focus == Focus::Left {
                     // Another process (the CLI) may have added one.
                     self.conns_wanted = true;
+                }
+                // The bucket / table lists are shared (the hub's cache):
+                // `R` on them, or in Adapt, reads them again.
+                if ((focus == Focus::Left && matches!(v, ViewId::S3 | ViewId::Dynamo))
+                    || v == ViewId::Adapt)
+                    && let Some(env) = &self.env
+                {
+                    self.backends.lists.invalidate(env);
                 }
                 let a = self.view_mut(v).refresh(focus);
                 return self.act(a);
@@ -1722,7 +1723,9 @@ impl CloudTab {
                 self.act(a);
             }
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
-                if f == Focus::Middle {
+                if f == Focus::Left {
+                    self.view_mut(v).left_back();
+                } else if f == Focus::Middle {
                     match self.view_mut(v).up_mid() {
                         Some(a) => self.act(a),
                         None => self.view_mut(v).base_mut().focus = Focus::Left,
@@ -1731,7 +1734,7 @@ impl CloudTab {
             }
             KeyCode::Esc => {
                 let a = self.view_mut(v).clear(f);
-                // Adapt's list with nothing to close: back to the view
+                // Adapt's sections with nothing to close: back to the view
                 // `A` came from.
                 if v == ViewId::Adapt && f == Focus::Left && matches!(a, Act::None) {
                     return self.leave_adapt();
@@ -1800,6 +1803,7 @@ impl CloudTab {
             KeyCode::Esc => {
                 if kind == Prompt::Filter {
                     p.set_filter("");
+                    self.view_mut(v).filter_changed(f);
                     let a = self.view_mut(v).filter_done(f);
                     self.act(a);
                 }
@@ -1821,6 +1825,9 @@ impl CloudTab {
                     p.set_filter(&q);
                 }
                 p.prompt = Some((kind, q));
+                if kind == Prompt::Filter {
+                    self.view_mut(v).filter_changed(f);
+                }
             }
             KeyCode::Char(c) if !c.is_control() => {
                 q.push(c);
@@ -1828,6 +1835,9 @@ impl CloudTab {
                     p.set_filter(&q);
                 }
                 p.prompt = Some((kind, q));
+                if kind == Prompt::Filter {
+                    self.view_mut(v).filter_changed(f);
+                }
             }
             _ => p.prompt = Some((kind, q)),
         }
@@ -1849,20 +1859,6 @@ impl CloudTab {
 
     fn detail_key(&mut self, key: KeyEvent) {
         let v = self.view;
-        // Adapt: `Enter` on a section's row opens it over the section.
-        if v == ViewId::Adapt
-            && key.code == KeyCode::Enter
-            && let Some(line) = self
-                .adapt
-                .base
-                .detail
-                .as_ref()
-                .filter(|d| !d.typing() && !d.view.keys.is_pending() && !self.adapt.drilled())
-                .map(|d| d.view.cursor)
-            && let Some(a) = self.adapt.enter(line)
-        {
-            return self.act(a);
-        }
         let drilled = v == ViewId::Adapt && self.adapt.drilled();
         let Some(d) = self.view_mut(v).base_mut().detail.as_mut() else {
             self.view_mut(v).base_mut().focus = Focus::Middle;
@@ -1962,7 +1958,6 @@ impl CloudTab {
                 Some(Ok(t)) => t.iam.is_none() || aws,
                 _ => false,
             },
-            ViewId::Adapt => aws && self.adapt.cfg.is_some(),
             _ => aws,
         }
     }
@@ -2049,44 +2044,11 @@ impl CloudTab {
                 "  DYNAMODB_ENDPOINT       (optional: DynamoDB Local)",
             )
             .map(with_edit),
-            ViewId::Adapt => {
-                let missing = adapt::AdaptConfig::from_env(env).err();
-                let creds = creds_lines(
-                    "Adapt (DynamoDB)",
-                    "  DYNAMODB_ENDPOINT       (optional: DynamoDB Local)",
-                );
-                if missing.is_none() && creds.is_none() {
-                    return None;
-                }
-                let mut l = Vec::new();
-                if let Some(m) = missing {
-                    l.push(format!(
-                        "Adapt needs these keys in profile `{p}` (env section; http is the fallback):"
-                    ));
-                    l.push(String::new());
-                    l.extend(m.iter().map(|x| format!("  {x}")));
-                    l.push(String::new());
-                    l.push("  optional:".into());
-                    l.push(format!(
-                        "  {:<22} a Valkey connection alias (default: the Valkey view's)",
-                        adapt::KEY_VALKEY
-                    ));
-                    l.push(format!(
-                        "  {:<22} label:table:keyattr[:gsi],... (more tables by provider id)",
-                        adapt::KEY_EXTRA_TABLES
-                    ));
-                    for (k, d) in adapt::INDEX_KEYS {
-                        l.push(format!("  {k:<22} index name (default {d})"));
-                    }
-                }
-                if let Some(c) = creds {
-                    if !l.is_empty() {
-                        l.push(String::new());
-                    }
-                    l.extend(c);
-                }
-                Some(with_edit(l))
-            }
+            ViewId::Adapt => creds_lines(
+                "Adapt (DynamoDB)",
+                "  DYNAMODB_ENDPOINT       (optional: DynamoDB Local)",
+            )
+            .map(with_edit),
         }
     }
 
@@ -2153,10 +2115,15 @@ impl CloudTab {
         let loading = self.view_ref(v).base().loading > 0;
         let busy = if loading { "  ..." } else { "" };
         let widths = self.view_ref(v).widths();
-        // Adapt: a row above the panes for the provider list's column
-        // names (drawn over the list's width once it is laid out).
+        // Adapt: a row above the panes naming the open provider.
         let whole = area;
-        let header = (v == ViewId::Adapt && area.height > 3).then_some(Rect { height: 1, ..area });
+        let adapt_header = if v == ViewId::Adapt {
+            self.adapt.header()
+        } else {
+            None
+        };
+        let header =
+            (adapt_header.is_some() && area.height > 3).then_some(Rect { height: 1, ..area });
         let area = match header {
             Some(_) => Rect {
                 y: area.y + 1,
@@ -2181,12 +2148,12 @@ impl CloudTab {
             .direction(Direction::Horizontal)
             .constraints(widths.map(Constraint::Percentage))
             .split(area);
-        if let Some(row) = header {
-            let w = cols[0].width.saturating_sub(2);
+        if let (Some(row), Some(h)) = (header, adapt_header) {
+            let w = row.width.saturating_sub(2);
             frame.render_widget(
                 Paragraph::new(Line::styled(
-                    sanitize(&views::adapt::header(), 0, w as usize),
-                    Style::default().fg(Color::DarkGray),
+                    sanitize(&h, 0, w as usize),
+                    Style::default().add_modifier(Modifier::BOLD),
                 )),
                 Rect {
                     x: row.x + 1,
@@ -2305,6 +2272,7 @@ impl Tab for CloudTab {
                         if *kind == Prompt::Filter {
                             let q = q.clone();
                             p.set_filter(&q);
+                            self.view_mut(self.view).filter_changed(f);
                         }
                     } else if let Some(d) = base.detail.as_mut() {
                         d.paste(text);
@@ -2380,16 +2348,17 @@ impl Tab for CloudTab {
                 changed = true;
             }
         }
-        // Adapt: the visible rows' lazy columns (newest install, cache
-        // metadata), each asked once.
-        if v == ViewId::Adapt && self.configured(v) && !waiting {
-            for job in self.adapt.wanted() {
+        // What the front view wants now: the Valkey badges of the rows on
+        // screen (one batch per screenful), a settled cursor's detail.
+        if self.configured(v) && !waiting && self.view_ref(v).base().loaded {
+            for job in self.view_mut(v).wanted() {
                 self.run(job);
                 changed = true;
             }
         }
         changed
             || self.in_flight() > 0
+            || self.view_ref(v).busy()
             || self.env_rx.is_some()
             || self.login_rx.is_some()
             || self.conn_rx.is_some()
@@ -2471,7 +2440,7 @@ impl Tab for CloudTab {
                     ),
                     (
                         "A",
-                        "Valkey key: the Adapt view (its only way in), on that provider when the key is under ADAPT_LIVE_PREFIX",
+                        "Valkey key: the Adapt view on that provider (a hash with metadata.provider_id; its only way in)",
                     ),
                     ("] / [", "Next / previous pane: left, middle, detail"),
                     ("j/k  g/G  PgDn/PgUp", "Move in the list"),
@@ -2560,27 +2529,25 @@ impl Tab for CloudTab {
                 bindings: vec![
                     (
                         "A (Valkey keys)",
-                        "Providers across the provider store, RBAC, installs, runtime registry and Valkey (read-only)",
+                        "One provider from its hash: provider store, RBAC, installs, runtime registry, users, cache (read-only)",
                     ),
                     (
-                        "Esc / [ (list)",
+                        "Esc / [ (sections)",
                         "Back to the view Adapt was opened from (Esc clears a filter first)",
                     ),
-                    ("Enter (list)", "Open the provider: its sections"),
-                    ("/ (list)", "Filter by name / id / change group"),
-                    ("s (list)", "Sort: name, updated, last install"),
                     (
-                        "R",
-                        "List: read every store again; sections: the provider again",
+                        "j / k (sections)",
+                        "Provider, Access, Installs, Runtime, People, Cache, Health: the items in the middle",
                     ),
-                    ("j / k (sections)", "Show a section in the detail"),
+                    ("j / k (items)", "Show the item in the detail"),
                     (
-                        "Enter (detail)",
-                        "Versions: diff the mappings against $LATEST; an install / runtime row / cache field / mapping / row: open it (Esc back)",
+                        "d (items / detail)",
+                        "A numbered version: diff its mappings against LATEST (Esc back)",
                     ),
+                    ("R", "Read the hash and every store again"),
                     (
-                        "s (sections / detail)",
-                        "Export the combined provider JSON or the section",
+                        "s",
+                        "Export the joined JSON (secrets masked) or what the detail shows",
                     ),
                 ],
             },
@@ -2636,8 +2603,8 @@ impl CloudTab {
                 return ("Here: prompt", CLOUD_PROMPT_HERE);
             }
             return match base.focus {
-                Focus::Left => ("Here: Adapt providers", CLOUD_ADAPT_LIST_HERE),
-                Focus::Middle => ("Here: Adapt sections", CLOUD_ADAPT_SECTIONS_HERE),
+                Focus::Left => ("Here: Adapt sections", CLOUD_ADAPT_SECTIONS_HERE),
+                Focus::Middle => ("Here: Adapt items", CLOUD_ADAPT_ITEMS_HERE),
                 Focus::Detail => ("Here: Adapt detail", CLOUD_ADAPT_DETAIL_HERE),
             };
         }
@@ -2653,7 +2620,7 @@ impl CloudTab {
             (ViewId::S3, _) => ("Here: S3 objects", CLOUD_S3_MID_HERE),
             (ViewId::Dynamo, Focus::Left) => ("Here: DynamoDB tables", CLOUD_LEFT_HERE),
             (ViewId::Dynamo, _) => ("Here: DynamoDB items", CLOUD_DDB_MID_HERE),
-            (ViewId::Adapt, _) => ("Here: Adapt", CLOUD_ADAPT_LIST_HERE),
+            (ViewId::Adapt, _) => ("Here: Adapt", CLOUD_ADAPT_SECTIONS_HERE),
         }
     }
 }
@@ -2754,7 +2721,7 @@ const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "A",
         "adapt",
-        "The Adapt view: on this provider for a key under ADAPT_LIVE_PREFIX, else the list (Esc / [ back)",
+        "The Adapt view on this provider (a hash with metadata.provider_id; Esc / [ back)",
     ),
     ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
@@ -2842,30 +2809,21 @@ const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
     ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
-const CLOUD_ADAPT_LIST_HERE: &[kludge_tab_api::HereKey] = &[
+const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "j / k",
-        "move",
-        "Providers: $LATEST records joined by name with the live Valkey keys",
+        "section",
+        "Provider, Access, Installs, Runtime, People, Cache, Health (the items in the middle)",
     ),
+    ("Enter / l / ]", "items", "Into the section's items"),
     (
-        "Enter / l",
-        "open",
-        "The provider's sections (each store read on its own)",
+        "s",
+        "export",
+        "The joined provider JSON (secrets masked), or what the detail shows",
     ),
-    ("/", "filter", "Filter by name / id / change group"),
-    ("s", "sort", "Sort by name / updated / last install"),
-    (
-        "y",
-        "copy",
-        "Copy the provider id (the name for a Valkey-only one)",
-    ),
-    (
-        "R",
-        "re-read",
-        "Read the provider list, Valkey keys and registry again",
-    ),
-    ("]", "sections", "Next pane: the provider's sections"),
+    ("y", "copy", "Copy the provider id"),
+    ("R", "re-read", "Read the hash and every store again"),
+    ("/", "filter", "Filter the sections"),
     (
         "Esc / [",
         "back",
@@ -2874,30 +2832,39 @@ const CLOUD_ADAPT_LIST_HERE: &[kludge_tab_api::HereKey] = &[
     ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];
 
-const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
+const CLOUD_ADAPT_ITEMS_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "j / k",
-        "section",
-        "Overview, Access, Versions, Installs, Runtime, Cache, Mappings, Health, Artifact, extras",
+        "item",
+        "Versions, roles, installs, segments, people, hash fields, flags: shown in the detail",
     ),
-    ("Enter / l / ]", "detail", "Into the section's text"),
-    ("s", "export", "The combined provider JSON, or this section"),
-    ("y", "copy", "Copy the section's text"),
-    ("R", "re-read", "Read the provider's stores again"),
-    ("h / [", "providers", "Back to the list"),
-    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("Enter / l / ]", "detail", "Into the item's detail"),
+    (
+        "d",
+        "diff",
+        "A numbered version: its mappings against LATEST (Esc back)",
+    ),
+    ("/", "filter", "Filter the items"),
+    ("y", "copy", "Copy the row (a user / install: its id)"),
+    (
+        "s",
+        "export",
+        "The joined provider JSON (secrets masked), or what the detail shows",
+    ),
+    ("R", "re-read", "Read the hash and every store again"),
+    ("h / [", "sections", "Back to the sections"),
 ];
 
 const CLOUD_ADAPT_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
     (
-        "Enter",
-        "open row",
-        "Versions: diff the mappings against $LATEST; install / runtime row / cache field / mapping / extra row: the whole of it",
-    ),
-    (
         "h j k l w b e 0 $",
         "move",
-        "vim motions over the section (read-only; counts: 3j)",
+        "vim motions over the item (read-only; counts: 3j)",
+    ),
+    (
+        "z a",
+        "fold",
+        "A version's mappings start folded: z a opens them",
     ),
     (
         "/ ? n N",
@@ -2910,6 +2877,11 @@ const CLOUD_ADAPT_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
         "Select chars / lines and copy; the line; the whole text",
     ),
     (
+        "d",
+        "diff",
+        "A numbered version: its mappings against LATEST (Esc back)",
+    ),
+    (
         "f",
         "full size",
         "The detail over the whole tab (f / q / Esc back)",
@@ -2917,12 +2889,12 @@ const CLOUD_ADAPT_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "s",
         "export",
-        "The combined provider JSON, or what is shown",
+        "The joined provider JSON (secrets masked), or what is shown",
     ),
     (
         "h at col 0 / Esc",
         "back",
-        "Back from an opened row, then to the sections",
+        "Back from a diff, then to the items",
     ),
 ];
 
@@ -2985,7 +2957,7 @@ const CLOUD_ADAPT_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "e",
         "edit profile",
-        "Open the profile in the Settings tab to set the Adapt keys",
+        "Open the profile in the Settings tab (its cloud credentials)",
     ),
     ("Esc / [", "back", "Back to the view Adapt was opened from"),
     ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
