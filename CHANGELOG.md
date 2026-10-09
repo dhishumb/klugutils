@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.29.1] — 2026-10-09
+
 ### Changed
 
 - **`mdx` is the default markdown viewer.** `[ui] markdown_viewer`
