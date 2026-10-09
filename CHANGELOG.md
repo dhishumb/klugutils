@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.28.1] — 2026-10-08
+
 ### Fixed
 
 - **Inline terminal froze during long-running commands.** Output from
