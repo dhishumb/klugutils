@@ -6,6 +6,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.34.1] — 2026-10-10
+
+### Fixed
+
+- v3.34.0 did not build in release mode (a test-only import used by
+  the which-key sheet). Use this tag instead.
+
 ## [3.34.0] — 2026-10-10
 
 ### Upgrading
