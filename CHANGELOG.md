@@ -4,6 +4,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The rename cursor sits where you are typing.** In the sessions
+  picker and the tab/pane editor the cursor bar was drawn one letter
+  short: on `Signals` it sat on the final `s`, so the name looked
+  stuck with one character that Backspace would not take. The field
+  was fine; the bar was placed by counting cells, and the `→` in the
+  prompt is a cell and a half wide in Iosevka, pushing the whole name
+  half a cell right of the bar. The bar is now placed from the shaped
+  glyphs, so it lands after the last letter in any font.
+
 ## [2.0.0] — 2026-10-07
 
 ### Added

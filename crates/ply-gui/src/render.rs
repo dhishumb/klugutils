@@ -1972,6 +1972,14 @@ impl Renderer {
                 None => format!(":{} ", fv.kind_label),
             };
             push_span(&prompt_prefix, 5, &mut content, &mut ranges);
+            // The cursor's byte offset within the input line, for placing
+            // the bar once the line is shaped.
+            let cursor_byte = prompt_prefix.len()
+                + fv.input
+                    .char_indices()
+                    .nth(fv.cursor_col)
+                    .map(|(i, _)| i)
+                    .unwrap_or(fv.input.len());
             push_span(fv.input, 0, &mut content, &mut ranges);
             if fv.rename_kind.is_none() {
                 let count_str = format!("   [{}/{}]", fv.total_matches, fv.total_items);
@@ -2031,23 +2039,6 @@ impl Renderer {
             if let Some(f) = fv.footer {
                 push_span("\n\n  ", 1, &mut content, &mut ranges);
                 push_span(f, 1, &mut content, &mut ranges);
-            }
-
-            // Cursor bar in the input line — shifted down when a location
-            // line is shown.
-            let prefix_chars = prompt_prefix.chars().count();
-            let cursor_x = inner_left + (prefix_chars + fv.cursor_col) as f32 * self.cell_width;
-            let cursor_y = inner_top + location_lines as f32 * self.line_height;
-            let cursor_w = accent * 2.0;
-            if blink_on && window_focused {
-                self.rects.push(Rect {
-                    x: cursor_x,
-                    y: cursor_y,
-                    w: cursor_w,
-                    h: self.line_height,
-                    color: self.theme.cursor,
-                    ..Default::default()
-                });
             }
 
             let base = Attrs::new().family(fam(&self.family));
@@ -2120,6 +2111,30 @@ impl Renderer {
             );
             self.finder_buffer
                 .shape_until_scroll(&mut self.font_system, false);
+
+            // Cursor bar in the input line — shifted down when a location
+            // line is shown. Placed from the shaped glyphs, not a cell
+            // count: the prompt's `→` is a cell and a half wide in some
+            // monospace fonts (Iosevka), which pushed the typed name half
+            // a cell right of where the grid math put the bar, so the
+            // bar sat on the last letter and the name looked uneditable.
+            let fallback_x = inner_left
+                + (prompt_prefix.chars().count() + fv.cursor_col) as f32 * self.cell_width;
+            let cursor_x = caret_x(&self.finder_buffer, location_lines, cursor_byte)
+                .map(|x| inner_left + x)
+                .unwrap_or(fallback_x);
+            let cursor_y = inner_top + location_lines as f32 * self.line_height;
+            let cursor_w = accent * 2.0;
+            if blink_on && window_focused {
+                self.rects.push(Rect {
+                    x: cursor_x,
+                    y: cursor_y,
+                    w: cursor_w,
+                    h: self.line_height,
+                    color: self.theme.cursor,
+                    ..Default::default()
+                });
+            }
 
             text_areas.push(TextArea {
                 buffer: &self.finder_buffer,
@@ -3904,6 +3919,21 @@ fn push_pill(rects: &mut Vec<Rect>, x: f32, y: f32, w: f32, h: f32, r: f32, colo
             });
         }
     }
+}
+
+/// Where a caret at byte offset `byte` of buffer line `line` sits: the
+/// left edge of the glyph that starts there, or the end of the line when
+/// nothing does. Shaped positions, not cell counts, because a glyph
+/// from the main font can still be wider than a cell (`→` in Iosevka).
+fn caret_x(buffer: &Buffer, line: usize, byte: usize) -> Option<f32> {
+    let mut end = None;
+    for run in buffer.layout_runs().filter(|r| r.line_i == line) {
+        if let Some(g) = run.glyphs.iter().find(|g| g.start <= byte && byte < g.end) {
+            return Some(g.x);
+        }
+        end = Some(run.line_w);
+    }
+    end
 }
 
 fn push_span(
