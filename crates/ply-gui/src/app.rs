@@ -4011,36 +4011,11 @@ impl State {
                         Ok(()) => done = true,
                         Err(e) => error = Some(e),
                     },
-                    WKey::Named(NamedKey::Backspace) => {
-                        if cursor > 0 {
-                            let prev = input[..cursor]
-                                .char_indices()
-                                .last()
-                                .map(|(i, _)| i)
-                                .unwrap_or(0);
-                            input.replace_range(prev..cursor, "");
-                            cursor = prev;
+                    key => {
+                        if edit_line(&mut input, &mut cursor, key, self.mods) != LineEdit::Ignored {
+                            error = None;
                         }
-                        error = None;
                     }
-                    WKey::Named(NamedKey::Space) => {
-                        input.insert(cursor, ' ');
-                        cursor += 1;
-                        error = None;
-                    }
-                    WKey::Character(s) => {
-                        let mut buf = [0u8; 4];
-                        for c in s.chars() {
-                            if c.is_control() {
-                                continue;
-                            }
-                            let s = c.encode_utf8(&mut buf);
-                            input.insert_str(cursor, s);
-                            cursor += s.len();
-                        }
-                        error = None;
-                    }
-                    _ => {}
                 }
                 self.mode = if done {
                     Mode::Terminal
@@ -4414,46 +4389,15 @@ impl State {
                         }
                         self.mode = Mode::Finder(fs);
                     }
-                    WKey::Named(NamedKey::Backspace) => {
-                        if fs.cursor > 0 {
-                            let prev = fs.input[..fs.cursor]
-                                .char_indices()
-                                .last()
-                                .map(|(i, _)| i)
-                                .unwrap_or(0);
-                            fs.input.replace_range(prev..fs.cursor, "");
-                            fs.cursor = prev;
-                            if fs.rename_target.is_none() {
-                                fs.rerank(&mut self.finder_matcher);
-                            }
-                        }
-                        self.mode = Mode::Finder(fs);
-                        self.schedule_rg_search();
-                    }
-                    WKey::Character(s) => {
-                        let mut buf = [0u8; 4];
-                        for c in s.chars() {
-                            let s = c.encode_utf8(&mut buf);
-                            fs.input.insert_str(fs.cursor, s);
-                            fs.cursor += s.len();
-                        }
-                        if fs.rename_target.is_none() {
+                    key => {
+                        let edit = edit_line(&mut fs.input, &mut fs.cursor, key, self.mods);
+                        if edit == LineEdit::Changed && fs.rename_target.is_none() {
                             fs.rerank(&mut self.finder_matcher);
                         }
                         self.mode = Mode::Finder(fs);
-                        self.schedule_rg_search();
-                    }
-                    WKey::Named(NamedKey::Space) => {
-                        fs.input.insert(fs.cursor, ' ');
-                        fs.cursor += 1;
-                        if fs.rename_target.is_none() {
-                            fs.rerank(&mut self.finder_matcher);
+                        if edit == LineEdit::Changed {
+                            self.schedule_rg_search();
                         }
-                        self.mode = Mode::Finder(fs);
-                        self.schedule_rg_search();
-                    }
-                    _ => {
-                        self.mode = Mode::Finder(fs);
                     }
                 }
                 self.preview_highlighted_theme();
@@ -5751,6 +5695,138 @@ fn format_session_row(info: &ply_protocol::SessionInfo, current_session: Option<
     format!("{}   ({counts}){attached}", info.name)
 }
 
+/// What a key did to a one-line editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEdit {
+    Ignored,
+    Moved,
+    Changed,
+}
+
+/// One-line editing shared by the rename editor and the finder's input:
+/// `text` with a byte `cursor`. ←/→ move a character, ⌥←/⌥→ a word,
+/// ⌘←/⌘→ and Home/End to the ends; Backspace and forward Delete take
+/// the character on their side. A character typed with ⌘ or Ctrl held
+/// is a chord, not text, and control characters never go in.
+fn edit_line(
+    text: &mut String,
+    cursor: &mut usize,
+    key: &winit::keyboard::Key,
+    mods: ModifiersState,
+) -> LineEdit {
+    use winit::keyboard::{Key as WKey, NamedKey};
+    let chord = mods.super_key() || mods.control_key();
+    let at = (*cursor).min(text.len());
+    match key {
+        WKey::Named(NamedKey::ArrowLeft) => {
+            *cursor = if mods.super_key() {
+                0
+            } else if mods.alt_key() {
+                prev_word(text, at)
+            } else {
+                prev_char(text, at)
+            };
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::ArrowRight) => {
+            *cursor = if mods.super_key() {
+                text.len()
+            } else if mods.alt_key() {
+                next_word(text, at)
+            } else {
+                next_char(text, at)
+            };
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::Home) => {
+            *cursor = 0;
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::End) => {
+            *cursor = text.len();
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::Backspace) => {
+            if at == 0 {
+                return LineEdit::Moved;
+            }
+            let from = if mods.alt_key() {
+                prev_word(text, at)
+            } else {
+                prev_char(text, at)
+            };
+            text.replace_range(from..at, "");
+            *cursor = from;
+            LineEdit::Changed
+        }
+        WKey::Named(NamedKey::Delete) => {
+            if at >= text.len() {
+                return LineEdit::Moved;
+            }
+            let to = if mods.alt_key() {
+                next_word(text, at)
+            } else {
+                next_char(text, at)
+            };
+            text.replace_range(at..to, "");
+            *cursor = at;
+            LineEdit::Changed
+        }
+        WKey::Named(NamedKey::Space) if !chord => {
+            text.insert(at, ' ');
+            *cursor = at + 1;
+            LineEdit::Changed
+        }
+        WKey::Character(s) if !chord => {
+            let mut buf = [0u8; 4];
+            let mut c_at = at;
+            for c in s.chars().filter(|c| !c.is_control()) {
+                let enc = c.encode_utf8(&mut buf);
+                text.insert_str(c_at, enc);
+                c_at += enc.len();
+            }
+            *cursor = c_at;
+            if c_at == at {
+                LineEdit::Ignored
+            } else {
+                LineEdit::Changed
+            }
+        }
+        _ => LineEdit::Ignored,
+    }
+}
+
+fn prev_char(text: &str, at: usize) -> usize {
+    text[..at]
+        .char_indices()
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_char(text: &str, at: usize) -> usize {
+    text[at..]
+        .chars()
+        .next()
+        .map(|c| at + c.len_utf8())
+        .unwrap_or(text.len())
+}
+
+/// Back over any spaces, then over the word before them.
+fn prev_word(text: &str, at: usize) -> usize {
+    let head = &text[..at];
+    let trimmed = head.trim_end_matches(' ');
+    trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0)
+}
+
+/// Forward over any spaces, then to the end of the word after them.
+fn next_word(text: &str, at: usize) -> usize {
+    let tail = &text[at..];
+    let skipped = tail.len() - tail.trim_start_matches(' ').len();
+    let rest = &tail[skipped..];
+    at + skipped + rest.find(' ').unwrap_or(rest.len())
+}
+
 /// What the tab rename editor starts with: the tab's name, or nothing for
 /// an unnamed tab — its name is the daemon's index placeholder, and
 /// seeding "3" would only make the user delete it first.
@@ -6167,5 +6243,117 @@ mod tests {
         assert_eq!(editable_tab_name(0, "Build Logs"), "Build Logs");
         // "2" is a real name on tab 1, not its placeholder.
         assert_eq!(editable_tab_name(0, "2"), "2");
+    }
+
+    fn named(k: winit::keyboard::NamedKey) -> winit::keyboard::Key {
+        winit::keyboard::Key::Named(k)
+    }
+
+    fn chr(s: &str) -> winit::keyboard::Key {
+        winit::keyboard::Key::Character(s.into())
+    }
+
+    #[test]
+    fn line_editor_moves_the_cursor_into_the_text() {
+        use winit::keyboard::NamedKey::*;
+        let none = ModifiersState::empty();
+        let mut t = String::from("Signals");
+        let mut c = t.len();
+        // Before the fix the editors had no ← at all: the only way to
+        // change a letter in the middle was to delete back to it.
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(ArrowLeft), none),
+            LineEdit::Moved
+        );
+        assert_eq!(c, 6);
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Backspace), none),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "Signas");
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("l"), none),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "Signals");
+        assert_eq!(c, 6);
+        // Forward delete takes the character after the cursor.
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Delete), none),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "Signal");
+        assert_eq!(c, 6);
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Delete), none),
+            LineEdit::Moved
+        );
+        // Home / End and the ⌘-arrow spellings go to the ends.
+        edit_line(&mut t, &mut c, &named(Home), none);
+        assert_eq!(c, 0);
+        edit_line(&mut t, &mut c, &named(ArrowRight), ModifiersState::SUPER);
+        assert_eq!(c, t.len());
+        edit_line(&mut t, &mut c, &named(ArrowLeft), ModifiersState::SUPER);
+        assert_eq!(c, 0);
+        edit_line(&mut t, &mut c, &named(End), none);
+        assert_eq!(c, t.len());
+        // Backspace at the start and → at the end are no-ops, not errors.
+        edit_line(&mut t, &mut c, &named(ArrowRight), none);
+        assert_eq!(c, t.len());
+        c = 0;
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Backspace), none),
+            LineEdit::Moved
+        );
+        assert_eq!(t, "Signal");
+    }
+
+    #[test]
+    fn line_editor_steps_by_word_and_by_char_in_utf8() {
+        use winit::keyboard::NamedKey::*;
+        let alt = ModifiersState::ALT;
+        let none = ModifiersState::empty();
+        let mut t = String::from("build  logs → här");
+        let mut c = t.len();
+        edit_line(&mut t, &mut c, &named(ArrowLeft), none);
+        assert_eq!(&t[c..], "r");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), none);
+        assert_eq!(&t[c..], "är");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), alt);
+        assert_eq!(&t[c..], "här");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), alt);
+        assert_eq!(&t[c..], "→ här");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), alt);
+        assert_eq!(&t[c..], "logs → här");
+        edit_line(&mut t, &mut c, &named(ArrowRight), alt);
+        assert_eq!(&t[c..], " → här");
+        // ⌥⌫ takes the word before the cursor, spaces included.
+        edit_line(&mut t, &mut c, &named(Backspace), alt);
+        assert_eq!(t, "build   → här");
+        edit_line(&mut t, &mut c, &named(Backspace), alt);
+        assert_eq!(t, " → här");
+        assert_eq!(c, 0);
+    }
+
+    #[test]
+    fn line_editor_ignores_chords_and_control_characters() {
+        let mut t = String::from("ab");
+        let mut c = 1;
+        // ⌘n in the picker makes a session; it must not also type an n.
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("n"), ModifiersState::SUPER),
+            LineEdit::Ignored
+        );
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("\u{8}"), ModifiersState::empty()),
+            LineEdit::Ignored
+        );
+        assert_eq!(t, "ab");
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("é"), ModifiersState::empty()),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "aéb");
+        assert_eq!(c, 3);
     }
 }

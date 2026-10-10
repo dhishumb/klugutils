@@ -15,7 +15,15 @@ All notable changes to plyterm will be documented here. Format adapted from
   was fine; the bar was placed by counting cells, and the `→` in the
   prompt is a cell and a half wide in Iosevka, pushing the whole name
   half a cell right of the bar. The bar is now placed from the shaped
-  glyphs, so it lands after the last letter in any font.
+  glyphs, so it lands after the last letter in any font. The command
+  palette's bar is placed the same way.
+- **The rename editors take arrow keys.** Renaming a session, tab or
+  pane, and typing in any picker, only ever edited at the end of the
+  line: to fix one letter in the middle you deleted back to it and
+  retyped the rest. ←/→ now move a character, ⌥←/⌥→ a word, ⌘←/⌘→ and
+  Home/End go to the ends, forward Delete removes the character after
+  the cursor and ⌥⌫ the word before it. A letter typed with ⌘ or Ctrl
+  held is a chord and no longer also lands in the text.
 
 ## [2.0.0] — 2026-10-07
 

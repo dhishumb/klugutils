@@ -1782,21 +1782,6 @@ impl Renderer {
                 ..Default::default()
             });
 
-            // Cursor bar within the palette text.
-            // Prompt is ":" (1 char) + 1 space, so text starts at col 2.
-            let cursor_x = self.padding + (2 + ov.cursor_col) as f32 * self.cell_width;
-            let cursor_w = self.scale_factor.max(1.0).round() * 2.0;
-            if blink_on && window_focused {
-                self.rects.push(Rect {
-                    x: cursor_x,
-                    y: strip_y + self.padding,
-                    w: cursor_w,
-                    h: self.line_height,
-                    color: self.theme.cursor,
-                    ..Default::default()
-                });
-            }
-
             // Update palette buffer text.
             let mut prompt = String::with_capacity(2 + ov.text.len());
             prompt.push(':');
@@ -1821,6 +1806,30 @@ impl Renderer {
                 .set_text(&mut self.font_system, &prompt, attrs, Shaping::Basic);
             self.palette_buffer
                 .shape_until_scroll(&mut self.font_system, false);
+
+            // Cursor bar within the palette text, from the shaped glyphs
+            // (a wide glyph typed into the line would shift everything
+            // after it off the cell grid). Prompt is ": " — 2 bytes.
+            let cursor_byte = 2 + ov
+                .text
+                .char_indices()
+                .nth(ov.cursor_col)
+                .map(|(i, _)| i)
+                .unwrap_or(ov.text.len());
+            let cursor_x = caret_x(&self.palette_buffer, 0, cursor_byte)
+                .map(|x| self.padding + x)
+                .unwrap_or(self.padding + (2 + ov.cursor_col) as f32 * self.cell_width);
+            let cursor_w = self.scale_factor.max(1.0).round() * 2.0;
+            if blink_on && window_focused {
+                self.rects.push(Rect {
+                    x: cursor_x,
+                    y: strip_y + self.padding,
+                    w: cursor_w,
+                    h: self.line_height,
+                    color: self.theme.cursor,
+                    ..Default::default()
+                });
+            }
 
             text_areas.push(TextArea {
                 buffer: &self.palette_buffer,
