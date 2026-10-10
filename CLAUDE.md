@@ -425,7 +425,7 @@ input or inline terminal, and a zellij user deletes them.
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused) - asks first over the tab's bottom row: `y` / `q` ends this session (quits with `--standalone`), `Esc` or any other key stays and is dropped; `[ui] confirm_quit = false` quits at once. `Q` stays the tab's |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
-| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`4` (its Adapt view opens with `A` in Valkey) and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
+| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`5` (its Adapt view opens with `A` in Valkey) and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (built on first visit) — every tab, an editor buffer included; the second leader shows the letters (`TAB_LEADER_TREE`). Keymap actions `tab.<name>`; the default `keymaps` document binds `ctrl+e g h l n t y` to them as *user* bindings |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
