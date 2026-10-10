@@ -29,7 +29,7 @@ mod server;
 pub use lang::{ServerSpec, server_for_ext, workspace_root};
 
 use server::{ServerCmd, ServerHandle, spawn_server};
-pub use server::{Cap, advertises};
+pub use server::{Cap, advertises, syncs_incrementally};
 
 /// An answer to one of the optional requests (rename, references,
 /// formatting, symbols): the value, "the server has no such capability"
@@ -296,6 +296,7 @@ impl LspManager {
             formatting_rx: None,
             doc_symbols_rx: None,
             ws_symbols_rx: None,
+            inlay_rx: None,
         })
     }
 }
@@ -326,6 +327,7 @@ pub struct LspDoc {
     formatting_rx: Option<std_mpsc::Receiver<LspReply<Vec<TextEdit>>>>,
     doc_symbols_rx: Option<std_mpsc::Receiver<LspReply<Vec<SymbolEntry>>>>,
     ws_symbols_rx: Option<std_mpsc::Receiver<LspReply<Vec<SymbolEntry>>>>,
+    inlay_rx: Option<std_mpsc::Receiver<LspReply<Vec<lsp_types::InlayHint>>>>,
 }
 
 /// Take a reply off `rx` if one arrived; a dead actor reads as a failure.
@@ -461,8 +463,108 @@ impl LspDoc {
     }
 }
 
+/// The single changed range between `old` and `new` (common prefix and
+/// suffix trimmed) as an LSP range into `old` (UTF-16 columns) and the
+/// text that replaces it. `None` when nothing changed.
+pub fn text_edit_between(old: &str, new: &str) -> Option<(Range, String)> {
+    if old == new {
+        return None;
+    }
+    let (ob, nb) = (old.as_bytes(), new.as_bytes());
+    let mut p = ob.iter().zip(nb).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(p) || !new.is_char_boundary(p) {
+        p -= 1;
+    }
+    let max_s = (ob.len() - p).min(nb.len() - p);
+    let mut s = ob
+        .iter()
+        .rev()
+        .zip(nb.iter().rev())
+        .take(max_s)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(ob.len() - s) || !new.is_char_boundary(nb.len() - s) {
+        s -= 1;
+    }
+    let pos = |upto: usize| -> Position {
+        let head = &old[..upto];
+        let line = head.matches('\n').count() as u32;
+        let tail = head.rsplit('\n').next().unwrap_or("");
+        let character = tail.chars().map(|c| c.len_utf16() as u32).sum();
+        Position { line, character }
+    };
+    let range = Range {
+        start: pos(p),
+        end: pos(ob.len() - s),
+    };
+    Some((range, new[p..nb.len() - s].to_string()))
+}
+
 impl LspDoc {
+    /// The server answers `inlayHint` (`None` while it is starting).
+    pub fn supports_inlay_hints(&self) -> Option<bool> {
+        self.handle.supports_inlay_hints()
+    }
+
+    /// The server syncs incrementally (`None` while it is starting).
+    pub fn syncs_incrementally(&self) -> Option<bool> {
+        self.handle.syncs_incrementally()
+    }
+
+    /// `textDocument/inlayHint` for lines `start..end` (end exclusive).
+    /// Sends nothing - and returns false - unless the server advertised
+    /// `inlayHintProvider` (also while it is still starting).
+    pub fn request_inlay_hints(&mut self, start: u32, end: u32) -> bool {
+        if self.handle.supports_inlay_hints() != Some(true) {
+            return false;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        let range = Range {
+            start: Position {
+                line: start,
+                character: 0,
+            },
+            end: Position {
+                line: end,
+                character: 0,
+            },
+        };
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::InlayHints {
+                uri: self.uri.clone(),
+                range,
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.inlay_rx = Some(rx);
+            return true;
+        }
+        false
+    }
+
+    /// The inlay-hint answer, once it arrived.
+    pub fn poll_inlay_hints(&mut self) -> Option<LspReply<Vec<lsp_types::InlayHint>>> {
+        poll_reply(&mut self.inlay_rx)
+    }
+
+    /// `didChange` for an edit from `old` to `new`: the changed range to
+    /// a server that syncs incrementally, the whole text otherwise.
+    pub fn did_change_edit(&mut self, old: &str, new: &str) {
+        let edit = text_edit_between(old, new);
+        if edit.is_none() {
+            return;
+        }
+        self.send_change(new.to_string(), edit);
+    }
+
     pub fn did_change(&mut self, text: String) {
+        self.send_change(text, None);
+    }
+
+    fn send_change(&mut self, text: String, edit: Option<(Range, String)>) {
         // The version sequence belongs to the URI, not to this view —
         // two views editing one document must not each run their own
         // counter or the server sees versions go backwards.
@@ -479,6 +581,7 @@ impl LspDoc {
             uri: self.uri.clone(),
             text,
             version,
+            edit,
         });
     }
 
@@ -959,6 +1062,224 @@ while True:
         assert_eq!(m.running_servers(), 1);
         drop(db);
         assert_eq!(m.reap_idle(Instant::now() + Duration::from_secs(3600)), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    //! Incremental sync and inlay hints against fake servers (Python
+    //! scripts that log every message they get to `lsp-log.jsonl` in
+    //! their root). Skipped without `python3`.
+    use super::*;
+
+    /// `SYNC` and `INLAY` are filled per test.
+    const SERVER: &str = r#"
+import sys, json
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+log = open('lsp-log.jsonl', 'a')
+def send(msg):
+    b = json.dumps(msg).encode()
+    out.write(b'Content-Length: %d\r\n\r\n' % len(b) + b)
+    out.flush()
+while True:
+    headers = {}
+    while True:
+        line = inp.readline()
+        if not line:
+            sys.exit(0)
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.split(b':', 1)
+        headers[k.strip().lower()] = v.strip()
+    body = json.loads(inp.read(int(headers[b'content-length'])))
+    m = body.get('method')
+    log.write(json.dumps({'method': m, 'params': body.get('params')}) + '\n')
+    log.flush()
+    if m == 'initialize':
+        caps = {'textDocumentSync': SYNC}
+        if INLAY:
+            caps['inlayHintProvider'] = True
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'capabilities': caps}})
+    elif m == 'textDocument/inlayHint':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': [
+            {'position': {'line': 0, 'character': 5}, 'label': ': i32', 'kind': 1}]})
+    elif m == 'exit':
+        sys.exit(0)
+    elif 'id' in body:
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
+"#;
+
+    fn have_python() -> bool {
+        std::process::Command::new("python3")
+            .arg("-c")
+            .arg("pass")
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn manager(rt: &tokio::runtime::Runtime, sync: u8, inlay: bool) -> LspManager {
+        let script = SERVER
+            .replace("SYNC", &sync.to_string())
+            .replace("INLAY", if inlay { "True" } else { "False" });
+        let script: &'static str = Box::leak(script.into_boxed_str());
+        let args: &'static [&'static str] = Box::leak(Box::new(["-c", script]));
+        let mut m = LspManager::new(rt.handle().clone());
+        m.spec_override = Some(ServerSpec {
+            language_id: "fake",
+            program: "python3",
+            args,
+            root_markers: &[],
+        });
+        m
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kludge-lsp-sync-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    /// The messages the server logged, as `(method, params JSON)`.
+    fn log(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("lsp-log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    fn method_lines(dir: &Path, method: &str) -> Vec<String> {
+        let tag = format!("\"method\": \"{method}\"");
+        log(dir).into_iter().filter(|l| l.contains(&tag)).collect()
+    }
+
+    /// Wait (on the log the server writes; 60 s hang-catcher) until it
+    /// holds `n` messages called `method`.
+    fn wait_for(dir: &Path, method: &str, n: usize) -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let got = method_lines(dir, method);
+            if got.len() >= n || Instant::now() >= until {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_started(doc: &LspDoc) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while doc.syncs_incrementally().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_edit_between_two_texts_is_one_range() {
+        let (r, t) =
+            text_edit_between("let a = 1;\nlet b = 2;\n", "let a = 1;\nlet bb = 2;\n").unwrap();
+        assert_eq!((r.start.line, r.start.character), (1, 5));
+        assert_eq!((r.end.line, r.end.character), (1, 5));
+        assert_eq!(t, "b");
+        // The minimal range: `two\nthree` -> `three` shares the `t`.
+        let (r, t) = text_edit_between("one\ntwo\nthree", "one\nthree").unwrap();
+        assert_eq!(
+            (r.start.line, r.start.character, r.end.line, r.end.character),
+            (1, 1, 2, 1)
+        );
+        assert_eq!(t, "");
+        let (r, t) = text_edit_between("a\nb\n", "a\nX\nb\n").unwrap();
+        assert_eq!((r.start.line, r.start.character), (1, 0));
+        assert_eq!((r.end.line, r.end.character), (1, 0));
+        assert_eq!(t, "X\n");
+        // UTF-16 columns: the crab is two units.
+        let (r, _) = text_edit_between("\u{1f980}x", "\u{1f980}y").unwrap();
+        assert_eq!(r.start.character, 2);
+        assert!(text_edit_between("same", "same").is_none());
+    }
+
+    #[test]
+    fn incremental_servers_get_ranges_and_full_ones_the_text() {
+        if !have_python() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (sync, ranged) in [(2u8, true), (1u8, false)] {
+            let dir = scratch(&format!("kind{sync}"));
+            let file = dir.join("a.fake");
+            std::fs::write(&file, "fn a() {}\n").unwrap();
+            let m = manager(&rt, sync, false);
+            let mut doc = m.open_doc(&file, "fn a() {}\n").unwrap();
+            wait_started(&doc);
+            assert_eq!(doc.syncs_incrementally(), Some(ranged));
+            doc.did_change_edit("fn a() {}\n", "fn ab() {}\n");
+            let got = wait_for(&dir, "textDocument/didChange", 1);
+            assert_eq!(got.len(), 1, "sync {sync}: {got:?}");
+            if ranged {
+                assert!(got[0].contains("\"text\": \"b\""), "{}", got[0]);
+                assert!(got[0].contains("\"range\""), "{}", got[0]);
+                assert!(got[0].contains("\"character\": 4"), "{}", got[0]);
+            } else {
+                assert!(got[0].contains("\"text\": \"fn ab() {}\\n\""), "{}", got[0]);
+                assert!(!got[0].contains("\"range\""), "{}", got[0]);
+            }
+            drop(doc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn inlay_hints_only_go_to_a_server_that_has_them() {
+        if !have_python() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // With the capability: asked, answered.
+        let dir = scratch("inlay-yes");
+        let file = dir.join("a.fake");
+        std::fs::write(&file, "let x = 1;\n").unwrap();
+        let m = manager(&rt, 1, true);
+        let mut doc = m.open_doc(&file, "let x = 1;\n").unwrap();
+        wait_started(&doc);
+        assert_eq!(doc.supports_inlay_hints(), Some(true));
+        assert!(doc.request_inlay_hints(0, 1));
+        let until = Instant::now() + Duration::from_secs(60);
+        let reply = loop {
+            if let Some(r) = doc.poll_inlay_hints() {
+                break r;
+            }
+            assert!(Instant::now() < until, "no inlay answer");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        match reply {
+            LspReply::Ok(h) => assert_eq!(h.len(), 1),
+            other => panic!("{other:?}"),
+        }
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Without it: nothing is sent at all.
+        let dir = scratch("inlay-no");
+        let file = dir.join("a.fake");
+        std::fs::write(&file, "let x = 1;\n").unwrap();
+        let m = manager(&rt, 1, false);
+        let mut doc = m.open_doc(&file, "let x = 1;\n").unwrap();
+        wait_started(&doc);
+        assert_eq!(doc.supports_inlay_hints(), Some(false));
+        assert!(!doc.request_inlay_hints(0, 1));
+        // A later message proves the server has read everything before it.
+        doc.did_change("let y = 1;\n".into());
+        let _ = wait_for(&dir, "textDocument/didChange", 1);
+        assert!(
+            method_lines(&dir, "textDocument/inlayHint").is_empty(),
+            "no inlayHint request reached the server"
+        );
+        drop(doc);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

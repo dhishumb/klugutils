@@ -30,7 +30,7 @@ use unicode_width::UnicodeWidthChar;
 
 /// Background tints. 256-colour indexes so nothing paints a full-pane
 /// background; they assume a dark terminal (see `[editor]` in the config).
-const CURSOR_LINE_BG: Color = Color::Indexed(236);
+pub(crate) const CURSOR_LINE_BG: Color = Color::Indexed(236);
 const TRAILING_BG: Color = Color::Indexed(52);
 const RULER_BG: Color = Color::Indexed(235);
 const GLYPH_FG: Color = Color::DarkGray;
@@ -137,6 +137,19 @@ pub struct RenderOpts {
     /// Off by default: those two are ambiguous-width (see the glyph
     /// constants above).
     pub unicode_glyphs: bool,
+    /// Wrapped continuation rows start at the line's indent (vim's
+    /// `breakindent`; edtui's `break_indent`).
+    pub break_indent: bool,
+    /// Keep this many rows between the cursor and the top / bottom edge
+    /// when the cursor moves (vim's `scrolloff`).
+    pub scrolloff: usize,
+    /// Band the cursor's column (`:set cuc`).
+    pub cursor_column: bool,
+    /// The line's first diagnostic as dim text after its end.
+    pub diagnostic_eol: bool,
+    /// Inlay hints (the buffer's, from the language server) as dim text
+    /// after the line's end - never inside it, so columns never shift.
+    pub inlay_hints: bool,
 }
 
 impl Default for RenderOpts {
@@ -152,6 +165,11 @@ impl Default for RenderOpts {
             tab_width: 2,
             wrap: true,
             unicode_glyphs: false,
+            break_indent: false,
+            scrolloff: 0,
+            cursor_column: false,
+            diagnostic_eol: false,
+            inlay_hints: false,
         }
     }
 }
@@ -238,6 +256,22 @@ impl ScreenMap {
         tab_width: usize,
         hidden: &HiddenRows,
     ) -> Self {
+        Self::build_full(lines, offset, area, wrap, tab_width, hidden, false)
+    }
+
+    /// [`ScreenMap::build_with_hidden`], with edtui's `break_indent`: the
+    /// continuation rows of a wrapped line start at the line's indent
+    /// (`edtui::break_indent_width`).
+    #[must_use]
+    pub fn build_full(
+        lines: &Lines,
+        offset: (usize, usize),
+        area: Rect,
+        wrap: bool,
+        tab_width: usize,
+        hidden: &HiddenRows,
+        break_indent: bool,
+    ) -> Self {
         let width = area.width as usize;
         let height = area.height as usize;
         let mut map = Self {
@@ -257,14 +291,23 @@ impl ScreenMap {
                 continue;
             }
             if wrap {
+                let indent = if break_indent {
+                    edtui::break_indent_width(line, width, tab_width)
+                } else {
+                    0
+                };
+                let mut limit = width;
+                let mut x0 = 0usize;
                 let mut seg_width = 0usize;
                 segment.clear();
                 for (col, &ch) in line.iter().enumerate() {
                     let cw = char_width(ch, tab_width);
-                    if seg_width + cw > width {
-                        map.push_row(src_row, &segment, tab_width);
+                    if seg_width + cw > limit {
+                        map.push_row(src_row, &segment, tab_width, x0);
                         segment.clear();
                         seg_width = 0;
+                        limit = width.saturating_sub(indent).max(1);
+                        x0 = indent;
                         if map.rows.len() >= height {
                             break;
                         }
@@ -279,7 +322,7 @@ impl ScreenMap {
                 // `RenderLine::num_lines` still reserves one row for an
                 // empty line, so an empty line occupies a row.
                 if !segment.is_empty() || line.is_empty() {
-                    map.push_row(src_row, &segment, tab_width);
+                    map.push_row(src_row, &segment, tab_width, x0);
                 }
             } else {
                 segment.clear();
@@ -289,15 +332,15 @@ impl ScreenMap {
                         .skip(offset.0)
                         .map(|(col, &ch)| (col, ch)),
                 );
-                map.push_row(src_row, &segment, tab_width);
+                map.push_row(src_row, &segment, tab_width, 0);
             }
         }
         map
     }
 
-    fn push_row(&mut self, src_row: usize, segment: &[(usize, char)], tab_width: usize) {
+    fn push_row(&mut self, src_row: usize, segment: &[(usize, char)], tab_width: usize, x0: usize) {
         let mut cells: Vec<Option<(usize, bool)>> = vec![None; self.width];
-        let mut x = 0usize;
+        let mut x = x0;
         for &(col, ch) in segment {
             if x >= self.width {
                 break;

@@ -48,6 +48,92 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - `[coder.ship] draft_agent`: the agent that drafts the pipeline's
   commit message and PR text.
 
+### Added
+
+- **Editor pass 2** (`docs/plans/editor-pass-2.md`):
+  - **Git in the editor.** Gutter signs `+` added / `~` changed / `_`
+    deleted below - the buffer (unsaved edits included) against the
+    index, on a `kludge-editor-git` worker, 300 ms after typing settles,
+    on save and when the index changes. `]c` / `[c` walk hunks;
+    `<leader> g s` stages the hunk, `g r` resets it (asks), `g p`
+    previews it in a popup, `g b` blames the line (`author  date
+    summary  sha`), `g B` toggles the cursor line's blame as text after
+    it. `[editor] git_signs`.
+  - **Snippets**: a completion with `insertTextFormat = 2` (`$1`,
+    `${1:placeholder}`, `${1|a,b|}`, `$0`, nested, mirrors, `\$`) puts
+    you on the first placeholder; typing replaces it, `Tab` / `S-Tab`
+    walk the stops, `$0` / `Esc` end.
+  - **Inlay hints** (`textDocument/inlayHint`, the visible lines, after
+    edits settle and on scroll) drawn dim after the line - never inside
+    it, so columns never shift. `<leader> r h`; `[editor] inlay_hints`.
+    A server without them is never asked.
+  - **Diagnostics you can read**: the line's first diagnostic dim after
+    it (`<leader> r v`, `[editor] diagnostic_text = "eol" | "off"`);
+    `gl` / `<leader> r e` show every diagnostic of the line in full in a
+    read-only popup.
+  - **Buffer picker** `<leader> ,` (last used first) and the project's
+    **recent files** `<leader> r m` (last 50, kept with the workspace).
+  - **File tree edits** in the `<leader> e` sidebar: `a` new file (a
+    trailing `/`: a directory), `r` rename (open buffers follow), `d`
+    delete (asks; `trash` when on `PATH`; its buffers close), `y` copy
+    the path.
+  - **Vim staples**: `gv`, `gi`, `g;` / `g,` (changelist, 100 entries),
+    `:g/pat/cmd` / `:g!` / `:v` with `d`, `s`, `norm`, `:norm[al]
+    {keys}` over a range, `:sort[!] [u] [n] [i]`, `<leader> =` /
+    `<leader> -` increment / decrement with counts (`5 <leader> =`;
+    decimal, `-n`, `0x`, `0b`, leading zeros kept), `%` on quotes,
+    `:set so=N` (`[editor] scrolloff = 4`), `:set cuc`, trim trailing
+    whitespace on save (`[editor] trim_trailing`, `:set tt`), and
+    breakindent for wrapped lines (`[editor] breakindent`, `:set bri`).
+  - **Large-file guard**: a file over `[editor] large_file_kb` (2048)
+    opens plain - no syntax, LSP, inlay hints, git signs, folds or
+    bracket colours; the modeline says `large file (N MB): plain mode`;
+    `:set lsp` turns them back on.
+  - **Colour schemes**: `[editor] theme` = `dracula` / `github-dark` /
+    `github-light` / `solarized-dark` / `solarized-light` /
+    `gruvbox-dark` / any bat theme name / a `.tmTheme` path, for syntax
+    only (the UI keeps the terminal palette); `:colorscheme <name>` for
+    the session.
+  - **`.editorconfig`** (a small in-crate parser): `indent_style`,
+    `indent_size`, `tab_width`, `end_of_line`, `insert_final_newline`,
+    `trim_trailing_whitespace`, from the file's directory up to
+    `root = true`. `[editor] editorconfig`.
+  - **Auto comments**: `<leader> t c` asks the agent (Ask's: `[search]
+    ask_agent`) for doc comments on the function / type at the cursor
+    or the selection, `<leader> t C` for every undocumented public item
+    of the file; the reply is a diff popup - `y` applies (one undo), `n`
+    discards. Never the chat lock.
+  - **Send selection**: visual `<leader> t a` queues the selection for
+    the next chat turn, `<leader> t t` pastes it into the inline
+    terminal. The leader now arms in visual mode too.
+- **Every editable box is a full vim box**: `%` on brackets and quotes,
+  auto-pairs by the box's syntax, auto-indent, surround, the text
+  objects, `>` `<` `=` (reindent: `==`, `=ip`, `gg=G`, visual `=`) `gq`
+  (reflow to `[editor] textwidth = 80`: `gqq`, `gqip`, visual `gq`) `J`
+  `gJ`, `.`, `u` / `U` - in the Editor, the Files inline edit, the Git
+  commit / PR editors, Notes, the HTTP body / script / settings editors,
+  the Settings raw modes and the DB row editor (`BufferOpts::vim_full`,
+  what every `Buffer` constructor starts with; a table test runs every
+  key in every host's buffer).
+- `TabAction::AttachToChat` / `TabAction::SendToTerminal`, and
+  `kludge_tab_api::OneShotAgent` (a one-shot agent answer for a tab;
+  kludge-core's `RegistryAgent` over the shared registry).
+
+### Changed
+
+- LSP text sync is incremental for servers that advertise it (the
+  changed range per keystroke); full text otherwise, as before. The
+  client advertises inlay hints.
+- Auto-pairs and auto-indent are on in every editable box (they were
+  Editor-only); the Editor still follows `[editor] auto_pairs` /
+  `auto_indent`.
+- In visual mode `Space` is the leader in the Editor (it moved the
+  cursor right).
+- The gutter gains a git column when `[editor] git_signs` is on.
+- `vendor/edtui`: `KLUDGE-PATCH: breakindent` (wrapped continuation
+  rows start at the line's indent; the screen map, the cursor and mouse
+  follow).
+
 ## [3.32.0] — 2026-10-10
 
 ### Upgrading

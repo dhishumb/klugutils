@@ -4,11 +4,15 @@
 //! highlighting, and an LSP bridge for diagnostics.
 
 pub mod block;
+pub mod changelist;
 mod buffer;
 pub mod comment;
 pub mod decorations;
 pub mod edits;
+pub mod editorconfig;
+pub mod exg;
 pub mod folds;
+pub mod format;
 pub mod indent;
 pub mod jumps;
 pub mod json;
@@ -16,9 +20,11 @@ pub mod json_view;
 pub mod macros;
 pub mod markdown;
 pub mod marks;
+pub mod number;
 pub mod pairs;
 pub mod registers;
 pub mod shared;
+pub mod snippet;
 pub mod substitute;
 pub mod surround;
 pub mod syntax;
@@ -26,11 +32,15 @@ mod syntax_overlay;
 pub mod textobj;
 pub mod viewer;
 #[cfg(test)]
+mod host_vim_table;
+#[cfg(test)]
 mod viewer_vocabulary;
 pub mod vim;
 
 pub use buffer::{
-    Buffer, ESC_DIRTY_MSG, EditOutcome, EscOutcome, LspAnswer, PendingJump, StatusKind, editor_command,
+    Buffer, BufferOpts, ESC_DIRTY_MSG, EditOutcome, EscOutcome, InlayRow, LspAnswer, OpenOpts,
+    PendingJump,
+    StatusKind, editor_command,
     esc_closes,
 };
 pub use decorations::{

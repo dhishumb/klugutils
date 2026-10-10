@@ -111,7 +111,8 @@ The gutter is drawn **after** the buffer, from `Buffer::screen_rows()`
 the render just drew, at `Buffer::text_area()`'s y. It used to number
 rows `1..height` from the top of the pane regardless of scroll, which
 was wrong once edtui scrolled and would be wrong under every fold.
-Columns: DAP glyph (`*` breakpoint / `>` exec line), fold marker (`+` closed / `-` open,
+Columns: git sign (`+` / `~` / `_`, when `[editor] git_signs`), DAP glyph
+(`*` breakpoint / `>` exec line), fold marker (`+` closed / `-` open,
 when `[editor] fold_gutter`), number.
 
 ## Folding
@@ -179,7 +180,14 @@ them, not just this tab.
 | Registers    | `"a` `"A` `"0` `"_` `"+` `"*`; `:reg`. One store for every buffer in the tab (`EditorTab::registers`, handed out by `prep`) |
 | Macros       | `q{a-z}` ... `q`, `@{a-z}` (`3@a`), `@@` |
 | Marks        | `m{a-z}` buffer-local; `m{A-Z}` global, kept in `global_marks` and the workspace blob (`WorkspaceData::marks`); `'x` / `` `x ``; `''` |
-| Diagnostics  | `]d` / `[d` (wrapping) |
+| Diagnostics  | `]d` / `[d` (wrapping), `gl` the line's float |
+| Hunks        | `]c` / `[c` (wrapping; the host sets the rows) |
+| Reselect, last insert, changelist | `gv`, `gi`, `g;` / `g,` (`3g;`) |
+| Matching     | `%` bracket (from before one: the first on the line), quote, `{n}%` |
+| Reindent, reflow | `={motion}` `==` visual `=`; `gq{motion}` `gqq` `gqgq` visual `gq` (`textwidth`) |
+| Line ex      | `:g` / `:g!` / `:v` with `d` / `s` / `norm`, `:norm`, `:sort[!] [u] [n] [i]` |
+| Increment    | `<leader> =` / `<leader> -` (the tab's chord over `Buffer::increment`) |
+| Snippets     | insert: `Tab` / `S-Tab` between placeholders while a snippet session is live |
 
 `K` (hover), `:`, `Z` (`ZZ` / `ZQ`) and the leader chords are
 unchanged. While a count / operator / find is pending the tab doesn't
@@ -229,6 +237,76 @@ leader.
   Python server (skipped without `python3`), a server without the
   capability, jump list + global marks across `:wsave` / `:wload`,
   shared registers, and `help_lists_every_new_key`.
+
+## Editor pass 2 (`src/pass2.rs`, `src/gutter_git.rs`)
+
+| Key | Action |
+| --- | --- |
+| `]c` / `[c` | Next / previous git hunk, wrapping (`Buffer::set_hunk_rows`, the grammar's `Command::HunkJump`) |
+| `<leader> g s` / `g r` / `g p` | Stage the hunk under the cursor / reset it to the index (asks `y` / `n`: `Confirm::ResetHunk`, one undo step through `edit_path`) / preview it in the popup |
+| `<leader> g b` / `g B` | Blame the line on the status line (`author  date  summary  sha`) / toggle the cursor line's blame as end-of-line text (`Buffer::set_eol_note`) |
+| `<leader> r h` / `r v` / `r e` / `r m` | Toggle inlay hints / the diagnostic text, the line's diagnostics float, this project's recent files |
+| `gl` | The diagnostics float (`Buffer::take_diag_float_request` after the key) |
+| `<leader> ,` | Buffer picker, last used first (`mru`, kept by `track_mru` in `poll`) |
+| `<leader> =` / `<leader> -` | `Buffer::increment(+/-n)`; a count typed before the leader is stashed (`pending_count`, `Buffer::take_count`) |
+| `<leader> t c` / `t C` | Auto comments (the function / type at the cursor or the selection / the whole file) through the tab's `OneShotAgent`; the reply's diff in the popup, `y` applies (one undo, refused when the buffer moved since), `n` discards |
+| `<leader> t a` / `t t` (visual) | `TabAction::AttachToChat` / `TabAction::SendToTerminal` with `Buffer::selection_text`; the leader arms in visual mode (`is_visual_settled`) |
+| `a` / `r` / `d` / `y` (file tree) | New file or directory / rename (`Buffer::retarget` for open buffers, the shared doc moves, LSP close + open) / delete (`trash` on `PATH`, else remove; its buffers close: `close_buffer_at`) / copy the path (`tree_prompt`, drawn on the status line) |
+| `:colorscheme <name>` | `kludge_buffer::syntax::theme_named`, every buffer `set_theme` |
+| `:set tt` / `nott`, `:set lsp`, `:set so=N` / `cuc` / `bri` | Trim on save; leave plain mode (`leave_plain_active`); scrolloff / cursor column / breakindent (the last three in `apply_decoration_set`) |
+
+- **Git** shells out like the Git tab (never libgit2), on one worker
+  thread per tab, `kludge-editor-git` (`GitWorker`: started on the first
+  job, gone with the tab). A diff is the buffer's text against `git show
+  :<path>`, in-process (`similar`), so signs follow unsaved edits: asked
+  on open (`open_buffer` -> `git_refresh`), 300 ms after the text
+  revision moves (`GitFile::due`), and when a repo's `.git/index` mtime
+  changes (checked once a second). Results drain in `poll_git`; a stale
+  revision's is skipped. Stage = `git apply --cached --unidiff-zero -`
+  with a one-hunk patch (`gutter_git::patch_for`); blame = `git blame
+  --porcelain -L n,n --contents -` (the buffer's text). Every call gets
+  `ctx.child_env()`. No `git` / no repo / untracked: no signs, no error.
+  `last_git_thread()` is the test's proof the diff never ran on the
+  session thread.
+- **The gutter** (`render_gutter(.., git)`): the git column first (when
+  `[editor] git_signs`), then the DAP glyph, the fold marker, the
+  number. Signs are ASCII, coloured green / yellow / red.
+- **The popup** (`Popup { buf: Buffer::readonly, kind }`): hunk preview
+  (`diff` grammar), the diagnostics float, the auto-comment diff
+  (`PopupKind::CommentPreview`). It owns every key (checked first in
+  `handle_event`): `q` / `Esc` close, in the comment preview `y` / `n`
+  (only with nothing selected - visual `y` still yanks), everything else
+  is the viewer's. Drawn last, `overlay::clear`ed. Here:
+  `EDITOR_POPUP_HERE`; glyph screen `editor:popup`.
+- **Per buffer** in `render_leaf`: plain mode drops bracket colours and
+  hints; an `.editorconfig` `tab_width` / `indent_size` sets the render
+  tab width (and so `>>`). `prep_buffer` hands every buffer the theme,
+  trim-on-save, inlay hints and `textwidth`; `config_changed` re-preps.
+- **Large files**: `Buffer::open_with(.., OpenOpts { large_file_kb,
+  editorconfig })`; a plain buffer gets no folding and no git job.
+- **Recent files** live in `WorkspaceData::recent` (per project),
+  recorded by `open_or_focus` (`note_recent`), cleared on a project
+  switch.
+- **The agent** is `Option<Arc<dyn OneShotAgent>>`, set by kludge-core
+  (`set_agent`, `agent_oneshot::RegistryAgent`); none -> one status line.
+  The prompt names the language and its doc convention, the code and 10
+  lines either side; `strip_fences` takes the code block out of the
+  reply; the job drains in `poll_comment`.
+- Here tables: `EDITOR_POPUP_HERE`, `EDITOR_TREE_PROMPT_HERE`, new rows
+  in `EDITOR_NORMAL_HERE` / `EDITOR_VISUAL_HERE` / `EDITOR_INSERT_HERE`
+  (snippet `Tab`) / `EDITOR_EXPLORER_HERE`; `LEADER_TREE` has `,` `=`
+  `-` `g s/r/p/b/B` `r h/v/e/m` `t c/C/a/t`, `LEADER_GROUPS` `g` (the
+  level is `leader_g_pending`). `t S` is left free (the ship pipeline).
+- Tests: `pass2_tests` (git signs / `]c` / stage / reset / blame /
+  `g B` against a fixture repo, the worker thread's name; no repo -> no
+  signs; inlay hints + diagnostic text + the float against a fake
+  Python server; the buffer picker and recent files across `:wsave` /
+  `:wload`; file tree create / rename / delete with buffers following;
+  the 3 MB plain open (`PROBE large-file open`) and `:set lsp`; auto
+  comments with a fake agent; the selection to chat / terminal;
+  `5 <leader> =`; `.editorconfig` + trim + `:colorscheme`;
+  `help_lists_every_pass_two_key`), `gutter_git::tests`,
+  `pass2::tests`.
 
 ## Decorations
 
@@ -295,6 +373,10 @@ tree elsewhere.
 | `g` / `G`           | Top / bottom of tree                    |
 | `R`                 | Refresh tree from disk                  |
 | `.`                 | Toggle hidden files                     |
+| `a`                 | New file in the selected directory (trailing `/`: a directory); a file opens |
+| `r`                 | Rename; open buffers of the file (or under a renamed directory) follow |
+| `d`                 | Delete after `y` (`trash` when on `PATH`, else removed); its buffers close |
+| `y`                 | Copy the path                            |
 | `Shift + ←/→`       | Resize sidebar (12..80 columns)         |
 
 The tree expands inline (`+` closed, `-` open). Multiple directories
@@ -407,7 +489,10 @@ breakpoint toggle, etc.) live in this tab's source; check
 ## The `?` Here section (`EditorTab::here`)
 
 `hint_row` / `help_here` from one `HereKey` table per state, first match
-wins: a debug picker (`EDITOR_PICKER_HERE`), the explorer sidebar
+wins: a debug picker (`EDITOR_PICKER_HERE`), the popup
+(`EDITOR_POPUP_HERE`), the file tree's prompt
+(`EDITOR_TREE_PROMPT_HERE`), the location picker, the rename prompt,
+visual block, the explorer sidebar
 (`EDITOR_EXPLORER_HERE`), the tab-level `:` line (`EDITOR_COMMAND_HERE`),
 no buffer open (`EDITOR_EMPTY_HERE`), else the active buffer's mode -
 insert (`EDITOR_INSERT_HERE`), visual (`EDITOR_VISUAL_HERE`), `/` search

@@ -209,14 +209,22 @@ fn mouse_position_to_cursor_position(
             row_index += 1;
             continue;
         }
-        let wrapped_line = LineWrapper::wrap_line(
-            line,
-            state.view.screen_area.width.into(),
-            state.view.tab_width,
-        );
+        // KLUDGE-PATCH: breakindent — wrap as drawn; continuation rows
+        // start `indent` cells in.
+        let width: usize = state.view.screen_area.width.into();
+        let indent = if state.view.break_indent {
+            crate::view::line_wrapper::break_indent_width(line, width, state.view.tab_width)
+        } else {
+            0
+        };
+        let wrapped_line =
+            LineWrapper::wrap_line_indent(line, width, state.view.tab_width, indent);
         let wrapped_line_len = wrapped_line.len().max(1);
         if row_screen_index + wrapped_line_len > mouse.row {
             mouse.row = mouse.row.saturating_sub(row_screen_index);
+            if mouse.row > 0 {
+                mouse.col = mouse.col.saturating_sub(indent);
+            }
             col_index = find_cursor_column_in_wrapped_line(&wrapped_line, &mouse, tab_width);
             break;
         }

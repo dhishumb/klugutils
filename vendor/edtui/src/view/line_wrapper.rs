@@ -5,7 +5,44 @@ use std::borrow::Cow;
 #[derive(Default)]
 pub(crate) struct LineWrapper;
 
+// KLUDGE-PATCH: breakindent — the narrowest a continuation row may get;
+// a deeper indent wraps without one (vim's `breakindentopt=min:20`).
+pub const BREAK_INDENT_MIN_WIDTH: usize = 20;
+
+// KLUDGE-PATCH: breakindent — the cells a wrapped row's continuation rows
+// are shifted by: the line's leading whitespace, or 0 when that would
+// leave less than `BREAK_INDENT_MIN_WIDTH` cells.
+pub fn break_indent_width(line: &[char], max_width: usize, tab_width: usize) -> usize {
+    let w: usize = line
+        .iter()
+        .take_while(|c| **c == ' ' || **c == '\t')
+        .map(|c| char_width(*c, tab_width))
+        .sum();
+    if w == 0 || w + BREAK_INDENT_MIN_WIDTH > max_width {
+        0
+    } else {
+        w
+    }
+}
+
 impl LineWrapper {
+    // KLUDGE-PATCH: breakindent — visual rows a line takes when wrapped.
+    pub(crate) fn row_count(
+        line: &[char],
+        max_width: usize,
+        tab_width: usize,
+        break_indent: bool,
+    ) -> usize {
+        if !break_indent {
+            let width = crate::helper::chars_width(line, tab_width);
+            return Self::determine_split(width, max_width).len();
+        }
+        let indent = break_indent_width(line, max_width, tab_width);
+        Self::wrap_line_indent(line, max_width, tab_width, indent)
+            .len()
+            .max(1)
+    }
+
     /// Splits a given line width into multiple smaller widths, ensuring each width
     /// is no larger than the specified maximum width.
     pub(crate) fn determine_split(line_width: usize, max_width: usize) -> Vec<usize> {
@@ -26,17 +63,30 @@ impl LineWrapper {
     }
 
     pub(crate) fn wrap_line(line: &[char], max_width: usize, tab_width: usize) -> Vec<Vec<char>> {
+        // KLUDGE-PATCH: breakindent — the indent-aware version with none.
+        Self::wrap_line_indent(line, max_width, tab_width, 0)
+    }
+
+    // KLUDGE-PATCH: breakindent — rows after the first are `indent` narrower.
+    pub(crate) fn wrap_line_indent(
+        line: &[char],
+        max_width: usize,
+        tab_width: usize,
+        indent: usize,
+    ) -> Vec<Vec<char>> {
         let mut lines = Vec::new();
         let mut line_width = 0;
         let mut current_line = Vec::new();
+        let mut limit = max_width;
 
         for &ch in line {
             let char_width = char_width(ch, tab_width);
 
-            if line_width + char_width > max_width {
+            if line_width + char_width > limit {
                 lines.push(current_line.clone());
                 current_line.clear();
                 line_width = 0;
+                limit = max_width.saturating_sub(indent).max(1);
             }
 
             current_line.push(ch);
@@ -55,15 +105,29 @@ impl LineWrapper {
         max_width: usize,
         tab_width: usize,
     ) -> Vec<Vec<Span<'_>>> {
+        // KLUDGE-PATCH: breakindent — the indent-aware version with none.
+        Self::wrap_spans_indent(spans, max_width, tab_width, 0)
+    }
+
+    // KLUDGE-PATCH: breakindent — `wrap_spans` where every row after the
+    // first is `indent` cells narrower (it is drawn shifted right by that).
+    pub(crate) fn wrap_spans_indent(
+        spans: Vec<Span<'_>>,
+        max_width: usize,
+        tab_width: usize,
+        indent: usize,
+    ) -> Vec<Vec<Span<'_>>> {
         let mut wrapped_lines = Vec::new();
         let mut current_line = Vec::new();
         let mut current_line_width = 0;
+        let mut limit = max_width;
+        let rest_width = max_width.saturating_sub(indent).max(1);
 
         for span in spans {
             // If adding this span exceeds the max width, handle wrapping
-            if current_line_width + span_width(&span, tab_width) > max_width {
+            if current_line_width + span_width(&span, tab_width) > limit {
                 let mut remaining_span = span.clone();
-                let mut split_at = max_width - current_line_width;
+                let mut split_at = limit - current_line_width;
 
                 while span_width(&remaining_span, tab_width) > split_at {
                     let (fitting_part, rest) =
@@ -74,7 +138,8 @@ impl LineWrapper {
                     // Prepare for the next line
                     current_line.clear();
                     remaining_span = rest;
-                    split_at = max_width;
+                    limit = rest_width; // KLUDGE-PATCH: breakindent
+                    split_at = limit;
                 }
 
                 // Add remaining part to the current line

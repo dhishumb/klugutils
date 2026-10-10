@@ -327,6 +327,7 @@ mod view;
 pub use events::EditorEventHandler;
 pub use state::hidden::HiddenRows; // KLUDGE-PATCH: folding
 pub use state::selection::Selection; // KLUDGE-PATCH: daily-driver (visual ip / it / ia)
+pub use view::line_wrapper::{break_indent_width, BREAK_INDENT_MIN_WIDTH}; // KLUDGE-PATCH: breakindent
 pub use state::{highlight::Highlight, mode::EditorMode, EditorState};
 pub use view::{theme::EditorTheme, EditorStatusLine, EditorView, LineNumbers};
 

@@ -70,7 +70,13 @@ no-op.
   insert-mode aids `auto_indent` / `auto_pairs` (both `true`) and
   `format_on_save` (`FormatOnSave`, untagged: `false` (default) / `true`
   / `["rs", "py"]`; `applies_to(ext)`; test
-  `editing_aids_and_format_on_save`). New keys
+  `editing_aids_and_format_on_save`), and editor pass 2's `inlay_hints`
+  (`true`), `diagnostic_text` (`"eol"` / `"off"`; `diagnostic_eol()`,
+  a warning otherwise), `git_signs` (`true`), `scrolloff` (4),
+  `trim_trailing` (`false`), `large_file_kb` (2048; 0 = never), `theme`
+  (`"dracula"`), `editorconfig` (`true`), `breakindent` (`true`),
+  `cursor_column` (`false`), `textwidth` (80) - test
+  `editor_pass_two_defaults`. New keys
   go in `EditorConfig`, its `Default`, `DEFAULT_TOML`'s `[editor]`
   block, and `editor_decoration_defaults` — that test keeps the three
   in agreement.

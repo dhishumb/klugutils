@@ -458,6 +458,22 @@ The which-key sheet's title gets `[<tab> | profile:<name>]`
 `status_row_text_names_the_profile_and_the_tab`, the glyph guard's
 `shell:tab-bar` and `shell:which-key-tabs` screens.
 
+## Editor pass 2 hooks
+
+- `agent_oneshot::RegistryAgent` implements `kludge_tab_api::
+  OneShotAgent` over `Services::agents_registry` + `Services::hub` (the
+  agent Ask uses: `config.search_ask_agent()`, read per request), on a
+  `kludge-editor-agent` thread, 180 s cap - never the chat lock.
+  `tab_slots`' editor constructor hands it to `EditorTab::set_agent`.
+- `TabAction::AttachToChat(a)` -> `chat_view.queue_attachment(a)` +
+  `focus_chat` (as the Ask modal's `F2`); `TabAction::SendToTerminal(t)`
+  -> `App::send_to_terminal` (shows / spawns the inline terminal, then
+  `TerminalPane::handle_event(Event::Paste)`, bracketed when the program
+  asked). Test: `a_selection_reaches_the_chat_queue_and_the_pty`.
+- Glyph guard screens `editor:popup` (on the overlay background) and
+  `editor:tree-prompt` (`EditorTab::show_sample_popup` /
+  `show_sample_tree_prompt`).
+
 ## Tab keys a tab can claim
 
 `Tab::claims_tab_key()` (kludge-tab-api) lets a tab take a plain `Tab` /

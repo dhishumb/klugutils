@@ -28,6 +28,16 @@ tab crates don't have to learn the whole app shell to compile.
 - **`TabAction::ActivateTab(name)`** — bring the tab with that `[ui]
   tabs` name forward, building it on first use: what the editor posts
   for `<leader> <leader> <letter>` (`GlobalChord::GoTab`).
+- **`TabAction::AttachToChat(Attachment)`** — queue context on this
+  session's chat view and focus the chat (the Ask modal's `F2` path; the
+  editor's visual `<leader> t a`). **`TabAction::SendToTerminal(text)`**
+  — paste into this session's inline terminal (bracketed when the
+  program asked), opening it (`<leader> t t`).
+- **`OneShotAgent`** (`ask(prompt) -> Result<Receiver<OneShotMsg>,
+  String>`; `OneShotMsg::{Agent, Token, Done, Error}`) — a one-shot
+  agent answer for a tab, never through the chat lock. kludge-core
+  implements it over the shared registry (`agent_oneshot::RegistryAgent`)
+  and hands it to the editor (`EditorTab::set_agent`) for auto comments.
 - **`ChatContext` + `Attachment`** — snapshot the focused tab hands
   to the chat agent so prompts can reference what's on screen. No
   I/O during the call.

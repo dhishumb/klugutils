@@ -360,6 +360,19 @@ Auto-detected from project markers when `command` is empty:
 | `wrap`                | bool     | `true`       | Wrap long lines instead of scrolling horizontally                   |
 | `fold_gutter`         | bool     | `true`       | `+` closed / `-` open fold markers left of the line numbers (folding keys work either way) |
 | `detached_shed_minutes` | int    | `5`          | Minutes a session may sit with no terminal attached before its tabs drop their render caches (syntax spans, bracket tables, the Files preview, the search modal); they rebuild on the first frame after `kludge --attach`. `0` = never |
+| `auto_indent` / `auto_pairs` | bool | `true` | Indent on `Enter` / `o` / `O`; insert closers. The Editor reads these; every other editable box keeps both on |
+| `format_on_save`      | bool / ext list | `false` | LSP formatting after `:w`: `true`, `false` or `["rs", "py"]` |
+| `inlay_hints`         | bool     | `true`       | Ask the language server for inlay hints and draw them dim after the line (`<leader> r h` toggles) |
+| `diagnostic_text`     | string   | `"eol"`      | `"eol"`: the line's first diagnostic dim after it; `"off"` (`<leader> r v` toggles) |
+| `git_signs`           | bool     | `true`       | Git signs in the gutter (`+ ~ _`) and the `<leader> g` hunk keys |
+| `scrolloff`           | int      | `4`          | Rows kept between the cursor and the pane's top / bottom (`:set so=N`) |
+| `trim_trailing`       | bool     | `false`      | Trim trailing whitespace on `:w` (`:set tt`); an `.editorconfig` setting wins |
+| `large_file_kb`       | int      | `2048`       | Files over this open plain: no syntax, LSP, inlay hints, git signs, folds or bracket colours (`:set lsp` re-enables); `0` = never |
+| `theme`               | string   | `"dracula"`  | Syntax colours: `dracula`, `github-dark`, `github-light`, `solarized-dark`, `solarized-light`, `gruvbox-dark`, another bat theme name, or a `.tmTheme` path (`:colorscheme` for the session) |
+| `editorconfig`        | bool     | `true`       | Apply `.editorconfig` files (indent, tab width, line endings, final newline, trailing whitespace) |
+| `breakindent`         | bool     | `true`       | Wrapped lines continue at their indent (`:set nobri`) |
+| `cursor_column`       | bool     | `false`      | Band the cursor's column (`:set cuc`) |
+| `textwidth`           | int      | `80`         | `gq` reflows to this width |
 
 The background tints (cursor line `Indexed(236)`, trailing whitespace
 `Indexed(52)`, rulers `Indexed(235)`) are **picked for a dark

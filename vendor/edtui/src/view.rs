@@ -148,6 +148,16 @@ impl<'a, 'b> EditorView<'a, 'b> {
         self.state.view.wrap
     }
 
+    // KLUDGE-PATCH: breakindent — wrapped rows after a line's first start
+    // at its indent (vim's `breakindent`). Only with `wrap`.
+    /// Indent the continuation rows of a wrapped line to the line's own
+    /// leading whitespace.
+    #[must_use]
+    pub fn break_indent(self, on: bool) -> Self {
+        self.state.view.break_indent = on;
+        self
+    }
+
     /// Sets the number of spaces used for rendering tabs.
     #[must_use]
     pub fn tab_width(self, tab_width: usize) -> Self {
@@ -323,7 +333,16 @@ impl Widget for EditorView<'_, '_> {
             );
 
             let render_line = if wrap_lines {
-                RenderLine::Wrapped(LineWrapper::wrap_spans(spans, width, tab_width))
+                // KLUDGE-PATCH: breakindent
+                let indent = if self.state.view.break_indent {
+                    line_wrapper::break_indent_width(line, width, tab_width)
+                } else {
+                    0
+                };
+                RenderLine::Wrapped(
+                    LineWrapper::wrap_spans_indent(spans, width, tab_width, indent),
+                    indent,
+                )
             } else {
                 RenderLine::Single(spans)
             };

@@ -1,5 +1,5 @@
 use crate::{
-    helper::{char_width, chars_width},
+    helper::char_width, // KLUDGE-PATCH: breakindent (chars_width moved to row_count)
     state::hidden::HiddenRows, // KLUDGE-PATCH: folding
     view::line_wrapper::LineWrapper,
     view::LineNumbers,
@@ -31,6 +31,9 @@ pub(crate) struct ViewState {
     pub(crate) cursor_screen_position: Option<Position>,
     /// Whether the editor is in single-line mode (blocks newline insertion).
     pub(crate) single_line: bool,
+    /// KLUDGE-PATCH: breakindent — wrapped continuation rows start at the
+    /// line's indent.
+    pub(crate) break_indent: bool,
 }
 
 impl Default for ViewState {
@@ -44,6 +47,7 @@ impl Default for ViewState {
             line_numbers: LineNumbers::None,
             cursor_screen_position: None,
             single_line: false,
+            break_indent: false, // KLUDGE-PATCH: breakindent
         }
     }
 }
@@ -230,8 +234,9 @@ impl ViewState {
 
         let skip = lines.len().saturating_sub(cursor_row + 1);
         for (i, line) in lines.iter_row().rev().skip(skip).enumerate() {
-            let line_width = chars_width(line, self.tab_width);
-            let current_row_height = LineWrapper::determine_split(line_width, max_width).len();
+            // KLUDGE-PATCH: breakindent — rows counted the way they are drawn.
+            let current_row_height =
+                LineWrapper::row_count(line, max_width, self.tab_width, self.break_indent);
 
             // If we run out of height or exceed it, scroll the viewport.
             if remaining_height < current_row_height {
@@ -265,10 +270,12 @@ impl ViewState {
         let mut row = cursor_row;
         let mut last_fit = cursor_row;
         loop {
-            let width = lines
+            // KLUDGE-PATCH: breakindent — rows counted the way they are drawn.
+            let row_height = lines
                 .get(jagged::index::RowIndex::new(row))
-                .map_or(0, |l| chars_width(l, self.tab_width));
-            let row_height = LineWrapper::determine_split(width, max_width).len();
+                .map_or(1, |l| {
+                    LineWrapper::row_count(l, max_width, self.tab_width, self.break_indent)
+                });
             if remaining_height < row_height {
                 self.viewport.y = last_fit;
                 break;

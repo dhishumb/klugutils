@@ -660,9 +660,10 @@ fn help_lists_every_new_key() {
         assert!(leader.contains(&want), "`{want}` missing from LEADER_TREE");
     }
     let sheet = leader_sheet(' ', false, &["r"]);
+    // n r f s S d, and pass 2's h v e m.
     assert_eq!(
         sheet.entries.len(),
-        6,
+        10,
         "the which-key sheet lists the lsp group"
     );
 }

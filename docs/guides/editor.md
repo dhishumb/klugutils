@@ -9,8 +9,12 @@ Ctrl, kludge has a leader chord.
 
 ## Typing: auto-indent and auto-pairs
 
-Both are on in the Editor and off in the small host editors (commit
-message, PR body, Notes, Files inline edit).
+Both are on in every editable box - the Editor, the Files inline edit,
+the Git commit / PR editors, Notes, the HTTP body / script / settings
+editors, the Settings raw modes and the DB row editor. Pairs follow the
+box's syntax (JSON, JS, Python, Rust, TOML, YAML pair brackets and
+quotes; Rust leaves `'` alone; Markdown pairs only backticks). The
+Editor reads the switches below; the other boxes keep them on.
 
 - **`Enter`** copies the line's indent; after a line ending in `{ ( [`
   (or `:` in Python / YAML) it adds one level; between `{}` / `()` /
@@ -41,6 +45,112 @@ format_on_save = false   # or true, or ["rs", "py"]
 | `ip` `ap`, `it` `at`, `ia` `aa` | Paragraph, HTML / XML element (innermost first, `2it` goes out), function argument (around: with its comma). With `d c y v`, `gc` and surround. |
 | `:s/pat/rep/[gci]` | Substitute: `:%s` whole file, `:'<,'>s` the visual selection (`:` from visual mode fills it in), `:N,Ms`, `:.,$s`. Patterns are Rust regex (`\<` `\>` accepted); `&` and `\1` in the replacement, `\r` a line break. `c` asks per match: `y`es, `n`o, `a`ll the rest, `q`uit, `l`ast. One `u` undoes the lot. |
 | `<leader> v` | Visual block (Ctrl-V): `I` / `A` insert on every row when you press `Esc`, `d` / `c` / `y` act on the rectangle, `$` extends every row to its end, `o` swaps corners. |
+| `={motion}`, `==`, visual `=` | Reindent by the buffer's rules: each line gets the previous non-blank line's indent, one level more after `{ ( [` (`:` in Python / YAML), one less on a closer (`gg=G` the file). One undo step. |
+| `gq{motion}`, `gqq`, visual `gq` | Reflow to `[editor] textwidth` (80): paragraphs re-wrapped, the indent and a comment leader (`//`, `///`, `#`, `--`, `;`, `*`, `>`) kept on every line, list items hanging. |
+| `%` | The matching bracket; from before one, the first bracket on the line and its partner; on a quote, the string's other quote. `50%` goes half way down. |
+| `gv`, `gi`, `g;` / `g,` | Reselect the last selection; insert where you last left insert mode; walk the changelist (older / newer change, 100 entries). |
+| `<leader> =` / `<leader> -` | Increment / decrement the number at or after the cursor (vim's Ctrl-A / Ctrl-X): decimal with a `-` sign, `0x` hex (case and width kept), `0b` binary, leading zeros kept. A count typed first multiplies: `5 <leader> =`. |
+| `:g/pat/cmd`, `:v/pat/cmd` | On the lines that match (`:v`, `:g!`: that don't), run `d`, `s/a/b/[g]` or `norm keys`. Whole file unless a range comes first (`:'<,'>g/x/d`). One undo step. |
+| `:norm[al] keys` | Run normal-mode keys on each line of the range, from its start (`:%norm A;`, `:'<,'>norm I# `); an insert left open ends at the line's end. `<Esc>`, `<CR>`, `<Tab>`, `<BS>` are named keys. |
+| `:sort[!] [u] [n] [i]` | Sort the range (whole file by default): `!` reverse, `u` unique, `n` by the first number (lines without one first), `i` ignoring case. |
+
+## Every editable box is a full vim box
+
+Everything in the table above (and the vim table in
+[`keybindings.md`](keybindings.md#vim-motions)) works the same in every
+editable text box, not only the Editor: `%`, auto-pairs, auto-indent,
+surround, the text objects (`iw aw i" a" i( a( i{ a{ i[ a[ it at ip
+ap`), `>` / `<` / `=` / `gq` / `J` / `gJ` with motions and counts, `.`
+and `u` / `U`. The buffer type every box is built on starts with all of
+it (`BufferOpts::vim_full`); a test runs each key against each kind of
+box, so a box can't quietly lose one.
+
+## Snippets, inlay hints, diagnostics
+
+- **Snippets.** A completion the server marks as a snippet (`for`,
+  `match`, a call with arguments) inserts its text and puts you on the
+  first placeholder, highlighted: type to replace it, `Tab` / `S-Tab`
+  to move between placeholders (mirrored ones update together), `$0`
+  (the last `Tab`) or `Esc` ends it. The modeline says `snippet: Tab
+  next` meanwhile.
+- **Inlay hints** (`: Type`, `name:`) come from the language server for
+  the lines on screen, after edits settle and when you scroll, and are
+  drawn dim *after* the line - never inside it, so columns, the cursor
+  and copy never shift. `<leader> r h` toggles; `[editor] inlay_hints`.
+  A server without them is never asked.
+- **Diagnostic text.** The line's first (worst) diagnostic is drawn dim
+  after the line; `<leader> r v` toggles (`[editor] diagnostic_text =
+  "eol" | "off"`). `gl` or `<leader> r e` shows every diagnostic of the
+  line in full in a popup - a read-only viewer, so `V j y` copies a
+  message. `]d` / `[d` and the `<leader> r d` list are unchanged.
+
+## Git in the editor
+
+The gutter's first column shows git signs: `+` added, `~` changed, `_`
+lines deleted below. They compare the buffer - unsaved edits included -
+with the index, update 300 ms after you stop typing, on save and when
+the index changes (a stage here or in another tool), and run on a
+worker (`git`, as the Git tab does). No `git`, no repository, an
+untracked file: no signs, no error.
+
+| Keys | What |
+| --- | --- |
+| `]c` / `[c` | Next / previous hunk, wrapping (`hunk 2/5`). |
+| `<leader> g s` | Stage the hunk under the cursor (`git apply --cached`). |
+| `<leader> g r` | Reset the hunk to the index's lines - asks `y` / `n`; one undo step; `:w` writes it. |
+| `<leader> g p` | The hunk as unified diff text in a popup. |
+| `<leader> g b` | Blame the line: `author  date  summary  sha` on the status line. |
+| `<leader> g B` | Toggle the cursor line's blame as dim text after it. |
+
+## Buffers, recent files, the file tree
+
+`<leader> ,` opens a picker over the open buffers, last used first
+(type to filter, `Enter` switches). `<leader> r m` lists this project's
+recent files (the last 50 opened, saved with the workspace).
+
+In the file tree (`<leader> e`): `a` creates a file in the selected
+directory (a trailing `/` makes a directory; a new file opens), `r`
+renames (a buffer of the file - or of anything under a renamed
+directory - follows, unsaved text and all), `d` deletes after a `y` /
+`n` (to the trash when `trash` is on `PATH`; its buffers close), `y`
+copies the path.
+
+## The agent and your selection
+
+- `<leader> t c` asks the agent (the one the search modal's Ask uses:
+  `[search] ask_agent`, else the chat's default) to write doc comments
+  for the function or type at the cursor - or the visual selection - in
+  the language's convention (`///` Rust, docstrings Python, JSDoc, Go
+  comments), changing nothing else. The answer comes back as a diff in
+  a popup: `y` applies it as one undo step, `n` discards it. `<leader>
+  t C` does every undocumented public item of the file. It never goes
+  through the chat; no agent configured: the status line says so.
+- In visual mode, `<leader> t a` queues the selection as context for
+  your next chat turn, and `<leader> t t` pastes it into the inline
+  terminal (opening it). The leader works in visual mode for these.
+
+## Large files, colours, `.editorconfig`, view options
+
+- A file over `[editor] large_file_kb` (2048) opens **plain**: no
+  syntax highlighting, LSP, inlay hints, git signs, folds or bracket
+  colours; the modeline says `large file (3.0 MB): plain mode`.
+  `:set lsp` turns them back on for that buffer.
+- `[editor] theme` colours the syntax: `dracula` (default),
+  `github-dark`, `github-light`, `solarized-dark`, `solarized-light`,
+  `gruvbox-dark`, any other bat theme by name (`nord`), or a path to a
+  `.tmTheme`. The UI keeps your terminal's palette. `:colorscheme
+  <name>` switches for this session.
+- `.editorconfig` files from the file's directory up (to `root = true`)
+  set `indent_style` / `indent_size` (auto-indent, `>>`, `=`),
+  `tab_width`, and the save rules `trim_trailing_whitespace`,
+  `insert_final_newline`, `end_of_line`. `[editor] editorconfig = false`
+  ignores them.
+- `:set so=N` (`[editor] scrolloff`, 4) keeps rows around the cursor;
+  `:set cuc` bands the cursor's column; `:set tt` trims trailing
+  whitespace on `:w` (`[editor] trim_trailing`); `:set nobri` stops
+  wrapped lines continuing at their indent (`[editor] breakindent`).
+- Language servers that sync incrementally get only the changed range
+  per keystroke; the rest get the whole text, as before.
 
 ## Registers and macros
 

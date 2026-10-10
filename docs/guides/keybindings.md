@@ -336,8 +336,11 @@ line numbers.
 
 ### Vim motions
 
-Every vim-style text box (Editor, Files inline edit, Git commit / PR,
-Notes). Bare keys only.
+Every editable text box is a full vim buffer: the Editor, the Files
+inline edit, the Git commit / PR editors, Notes, the HTTP body /
+script / settings editors, the Settings raw modes and the DB row
+editor all get the whole table below - auto-pairs and auto-indent
+included. Bare keys only.
 
 | Group        | Keys |
 | ------------ | ---- |
@@ -359,7 +362,15 @@ Notes). Bare keys only.
 | Registers    | `"a` named, `"A` append, `"0` last yank, `"_` blackhole, `"+` / `"*` clipboard (the default); `:reg` |
 | Macros       | `q{a-z}` ... `q` record, `@{a-z}` replay (`3@a`), `@@` again |
 | Marks        | `m{a-z}` local, `m{A-Z}` global (Editor: file + position, kept in the workspace), `'x` line / `` `x `` exact, `''` back |
-| Insert aids  | Auto-pairs `( [ { " ' `` ` ``` and auto-indent on `Enter` / `o` / `O` (Editor only; `[editor] auto_pairs` / `auto_indent`) |
+| Insert aids  | Auto-pairs `( [ { " ' `` ` ``` (by the box's syntax: JSON / JS / Python / Rust / TOML / YAML pair brackets and quotes, Rust skips `'`, Markdown pairs backticks only) and auto-indent on `Enter` / `o` / `O` - every box (the Editor follows `[editor] auto_pairs` / `auto_indent`) |
+| Matching     | `%`: the matching bracket (from before one on the line: the first bracket, then its partner), or on a quote the string's other quote; `{n}%` goes to n percent of the file |
+| Reindent     | `={motion}` / `==` / `3==` / `gg=G` / visual `=`: the buffer's indent rules (after `{ ( [`, `:` in Python / YAML, closers back out) |
+| Reflow       | `gq{motion}` / `gqq` / `gqip` / visual `gq`: wrap to `[editor] textwidth` (80), keeping the indent and a comment leader (`//` `///` `#` `--` `;` `*` `>`); list items hang |
+| Reselect, last insert | `gv` the last visual selection, `gi` insert where insert mode was left |
+| Changelist   | `g;` / `g,` older / newer change (100 entries, `3g;`) |
+| Increment    | Editor: `<leader> =` / `<leader> -` (vim's Ctrl-A / Ctrl-X), `5 <leader> =` adds 5: decimal, `-n`, `0x` hex (case kept), `0b` binary, leading zeros kept |
+| Line ex      | `:g/pat/cmd`, `:g!` / `:v` (with `d`, `s/a/b/`, `norm keys`), `:norm[al] keys` over a range (`:%norm A;`), `:sort[!] [u] [n] [i]` - each one undo step |
+| Snippets     | After a snippet completion (insert): `Tab` / `S-Tab` next / previous placeholder, typing replaces it, mirrors follow, `$0` or `Esc` ends |
 
 ### Splits + leader chords
 
@@ -376,6 +387,35 @@ Notes). Bare keys only.
 | `<leader> <leader> e/g/h/c/n/s/f` | Bring a kludge tab forward by letter (the global tab group; the sheet lists them) |
 | `<leader> v`              | Visual block (vim's Ctrl-V): `I` / `A` on every row, `d` `c` `y` the rectangle, `$` to each end |
 | `<leader> [` / `<leader> ]` | Back / forward through the jump list (vim's Ctrl-O / Ctrl-I) |
+| `<leader> ,`              | Buffer picker: the open buffers, last used first |
+| `<leader> =` / `<leader> -` | Increment / decrement the number at or after the cursor; a count before the leader multiplies (`5 <leader> =`) |
+
+### Git in the editor
+
+Signs in the gutter compare the buffer - unsaved edits included - with
+the index: `+` added, `~` changed, `_` lines deleted below.
+`[editor] git_signs` (default on); a large file has none.
+
+| Key              | Action                                                  |
+| ---------------- | ------------------------------------------------------- |
+| `]c` / `[c`      | Next / previous hunk, wrapping                          |
+| `<leader> g s`   | Stage the hunk under the cursor                         |
+| `<leader> g r`   | Reset the hunk to the index (asks `y` / `n`; one undo step; `:w` writes it) |
+| `<leader> g p`   | Preview the hunk in a popup (a read-only viewer; `q` / `Esc` close) |
+| `<leader> g b`   | Blame the line on the status line: `author  date  summary  sha` |
+| `<leader> g B`   | Toggle the cursor line's blame as dim text after the line |
+
+### Selection, agent, files
+
+| Key                        | Action                                     |
+| -------------------------- | ------------------------------------------ |
+| `<leader> t a` (visual)    | Queue the selection as context for the next chat turn |
+| `<leader> t t` (visual)    | Paste the selection into the inline terminal (opens it) |
+| `<leader> t c`             | The agent writes doc comments for the function / type at the cursor (or the selection); a diff popup: `y` applies (one undo), `n` discards |
+| `<leader> t C`             | The same for every undocumented public item in the file |
+| `a` / `r` / `d` / `y` (file tree) | New file (trailing `/`: a directory) / rename (open buffers follow) / delete (asks; `trash` when on `PATH`; its buffers close) / copy the path |
+| `:colorscheme <name>`      | Syntax colours for the session (`dracula`, `github-dark`, `github-light`, `solarized-dark`, `solarized-light`, `gruvbox-dark`, a bat theme, a `.tmTheme`) |
+| `:set so=N` / `cuc` / `tt` / `bri` / `lsp` | Scrolloff / cursor column / trim on save / breakindent / a large file back to LSP + syntax (and `no...` forms) |
 
 ### Test + ship workflow
 
@@ -401,6 +441,10 @@ Notes). Bare keys only.
 | `<leader> r s` / `<leader> r S` | Document / workspace symbols picker      |
 | `<leader> r d`               | Diagnostics of every open buffer             |
 | `]d` / `[d`                  | Next / previous diagnostic, wrapping         |
+| `<leader> r e` / `gl`        | Every diagnostic on the line, in full, in a popup (a read-only viewer: `y` copies) |
+| `<leader> r v`               | Toggle the line's first diagnostic as dim text after it (`[editor] diagnostic_text`) |
+| `<leader> r h`               | Toggle inlay hints, drawn dim after the line (`[editor] inlay_hints`) |
+| `<leader> r m`               | This project's recent files (last 50, kept with the workspace) |
 
 
 Completion auto-triggers on identifier characters / `.` / `:` in insert mode.

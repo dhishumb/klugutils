@@ -363,6 +363,35 @@ pub enum TabAction {
         through: ShipThrough,
         run: bool,
     },
+    /// Queue `attachment` as context for this session's next chat turn
+    /// and focus the chat input (the search modal's Ask `F2` path): the
+    /// Editor's visual `<leader> t a`. Per session, no chat lock.
+    AttachToChat(Attachment),
+    /// Write `text` to this session's inline terminal as a (bracketed)
+    /// paste, opening the terminal when it is hidden: the Editor's visual
+    /// `<leader> t t`.
+    SendToTerminal(String),
+}
+
+/// What a [`OneShotAgent`] streams back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OneShotMsg {
+    /// Which agent answers (sent first).
+    Agent(String),
+    Token(String),
+    Done,
+    Error(String),
+}
+
+/// A one-shot agent answer for a tab - one prompt, streamed back, the
+/// session dropped after - without the shared chat (no chat lock, nothing
+/// in the transcript). kludge-core builds it from the shared agent
+/// registry, as the search modal's Ask does; the Editor's auto-comments
+/// (`<leader> t c`) use it.
+pub trait OneShotAgent: Send + Sync {
+    /// Start answering `prompt`. `Err` (a status line) when no agent is
+    /// configured.
+    fn ask(&self, prompt: String) -> Result<std::sync::mpsc::Receiver<OneShotMsg>, String>;
 }
 
 /// The last step a [`TabAction::ShipPipeline`] runs: through the commit

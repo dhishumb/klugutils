@@ -27,6 +27,9 @@ use crate::vim::{Command, KeyState, Outcome, normalize, plain_char};
 #[path = "daily.rs"]
 mod daily;
 pub use daily::LspAnswer;
+#[path = "pass2.rs"]
+mod pass2;
+pub use pass2::{BufferOpts, InlayRow, OpenOpts};
 use kludge_lsp::LspDoc;
 use kludge_tab_api::TabAction;
 
@@ -130,6 +133,8 @@ pub struct Buffer {
     /// only when folding is on; the Editor's gutter reads it.
     screen_rows: Vec<Option<(usize, bool)>>,
     text_area: Rect,
+    /// Editor pass 2: changelist, snippets, hints, plain mode, ...
+    p2: pass2::State,
 }
 
 /// Selection state for the completion popup.
@@ -221,6 +226,16 @@ impl Buffer {
         path: PathBuf,
         docs: Option<SharedDocs>,
     ) -> std::io::Result<Self> {
+        Self::open_inner(Some(lsp), path, docs)
+    }
+
+    /// [`Buffer::open`], with no language server when `lsp` is `None`
+    /// (the large-file plain mode).
+    fn open_inner(
+        lsp: Option<&kludge_lsp::LspManager>,
+        path: PathBuf,
+        docs: Option<SharedDocs>,
+    ) -> std::io::Result<Self> {
         let on_disk = match fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -241,7 +256,7 @@ impl Buffer {
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase());
-        let lsp_doc = lsp.open_doc(&path, &content);
+        let lsp_doc = lsp.and_then(|l| l.open_doc(&path, &content));
         let git_branch = detect_git_branch(&path);
         Ok(Self::installed(Self {
             editor: EditorState::new(Lines::from(content.as_str())),
@@ -285,6 +300,7 @@ impl Buffer {
             screen_rows: Vec::new(),
             text_area: Rect::default(),
             x: daily::Extras::default(),
+            p2: pass2::State::default(),
         }))
     }
 
@@ -338,6 +354,7 @@ impl Buffer {
             screen_rows: Vec::new(),
             text_area: Rect::default(),
             x: daily::Extras::default(),
+            p2: pass2::State::default(),
         }))
     }
 
@@ -462,12 +479,19 @@ impl Buffer {
         self.editor.lines = Lines::from(text);
         self.text_rev += 1;
         self.decor_dirty = true;
+        self.lsp_changed(text);
         self.last_sent_text = text.to_string();
         clamp_cursor_to(&mut self.editor, text);
-        if let Some(doc) = self.lsp.as_mut() {
-            doc.did_change(text.to_string());
-        }
         self.refresh_folds();
+    }
+
+    /// Tell the language server the text went from `last_sent_text` to
+    /// `new`: the changed range to an incremental server, the whole text
+    /// otherwise. Call before updating `last_sent_text`.
+    pub(super) fn lsp_changed(&mut self, new: &str) {
+        if let Some(doc) = self.lsp.as_mut() {
+            doc.did_change_edit(&self.last_sent_text, new);
+        }
     }
 
     /// Replace the whole text as an edit (a host's reformat: the HTTP
@@ -478,12 +502,10 @@ impl Buffer {
         self.editor.lines = Lines::from(text);
         self.text_rev += 1;
         self.decor_dirty = true;
+        self.lsp_changed(text);
         self.last_sent_text = text.to_string();
         self.dirty = text != self.original_text;
         clamp_cursor_to(&mut self.editor, text);
-        if let Some(doc) = self.lsp.as_mut() {
-            doc.did_change(text.to_string());
-        }
         self.refresh_folds();
     }
 
@@ -575,6 +597,7 @@ impl Buffer {
             screen_rows: Vec::new(),
             text_area: Rect::default(),
             x: daily::Extras::default(),
+            p2: pass2::State::default(),
         })
     }
 
@@ -1029,7 +1052,7 @@ impl Buffer {
         let new_text = String::from(self.editor.lines.clone());
         let text_changed = new_text != self.last_sent_text;
         if text_changed {
-            self.shift_marks(&new_text);
+            self.track_change(&new_text);
             self.text_rev += 1;
             // Only a text change: consuming `decor_dirty` rescans the
             // bracket table and re-hashes the syntax prefix, both
@@ -1040,9 +1063,7 @@ impl Buffer {
             self.dirty = new_text != self.original_text;
             if text_changed {
                 self.publish_shared(&new_text);
-                if let Some(doc) = self.lsp.as_mut() {
-                    doc.did_change(new_text.clone());
-                }
+                self.lsp_changed(&new_text);
                 self.last_sent_text = new_text;
             }
         }
@@ -1104,6 +1125,21 @@ impl Buffer {
     /// Run one key through the vim grammar and edtui. Shared by live keys
     /// and `.` replays; the caller does the text-change bookkeeping.
     fn dispatch_key(&mut self, key: &KeyEvent) {
+        let mode_before = self.editor.mode;
+        let sel_before = if mode_before == EditorMode::Visual && self.x.block.is_none() {
+            self.editor
+                .selection
+                .as_ref()
+                .map(|s| (s.start(), s.end(), s.line_mode))
+        } else {
+            None
+        };
+        let cursor_before = self.editor.cursor;
+        self.dispatch_key_inner(key);
+        self.note_mode_exit(mode_before, sel_before, cursor_before);
+    }
+
+    fn dispatch_key_inner(&mut self, key: &KeyEvent) {
         match self.editor.mode {
             EditorMode::Normal | EditorMode::Visual => {
                 let visual = self.editor.mode == EditorMode::Visual;
@@ -1156,7 +1192,7 @@ impl Buffer {
                         self.open_folds_touching(a, b);
                     }
                 }
-                if self.insert_hook(key) {
+                if self.snippet_key(key) || self.insert_hook(key) {
                     return;
                 }
                 self.handler.on_key_event(*key, &mut self.editor);
@@ -1263,6 +1299,12 @@ impl Buffer {
             Command::Z(c) => self.z_command(c),
             Command::FoldEdge { end } => self.fold_edge(end),
             Command::Dot { count } => self.repeat_last_change(count),
+            cmd @ (Command::Reselect
+            | Command::InsertLast
+            | Command::ChangeJump { .. }
+            | Command::DiagFloat
+            | Command::HunkJump { .. }
+            | Command::Percent { .. }) => self.run_pass2(cmd, key),
             other => self.run_daily(other),
         }
     }
@@ -1775,9 +1817,7 @@ impl Buffer {
             let new_text = String::from(self.editor.lines.clone());
             self.dirty = new_text != self.original_text;
             self.publish_shared(&new_text);
-            if let Some(doc) = self.lsp.as_mut() {
-                doc.did_change(new_text.clone());
-            }
+            self.lsp_changed(&new_text);
             self.last_sent_text = new_text;
         }
 
@@ -1837,7 +1877,13 @@ impl Buffer {
             }
         };
 
-        let new_cursor = replace_range_in_lines(&mut self.editor.lines, range, &new_text);
+        // `insertTextFormat = 2`: a snippet - its stops become a session
+        // (`Tab` / `S-Tab` walk them, typing fills a placeholder).
+        let new_cursor = if item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET) {
+            self.insert_snippet(range, &new_text)
+        } else {
+            replace_range_in_lines(&mut self.editor.lines, range, &new_text)
+        };
         self.decor_dirty = true;
         self.text_rev += 1;
         self.editor.cursor = new_cursor;
@@ -1846,9 +1892,7 @@ impl Buffer {
         let new_text_str = String::from(self.editor.lines.clone());
         self.dirty = new_text_str != self.original_text;
         self.publish_shared(&new_text_str);
-        if let Some(doc) = self.lsp.as_mut() {
-            doc.did_change(new_text_str.clone());
-        }
+        self.lsp_changed(&new_text_str);
         self.last_sent_text = new_text_str;
     }
 
@@ -2014,7 +2058,7 @@ impl Buffer {
             }
             other => {
                 if let Some(rest) = other.strip_prefix(':')
-                    && self.try_substitute(rest)
+                    && (self.try_line_ex(rest) || self.try_substitute(rest))
                 {
                     return EditOutcome::Continue;
                 }
@@ -2111,8 +2155,12 @@ impl Buffer {
             ));
             return false;
         }
+        // `[editor] trim_trailing` / `.editorconfig`: trimmed in the buffer
+        // (one undo step); the final newline and line endings only on disk.
+        self.trim_before_save();
         let text = String::from(self.editor.lines.clone());
-        match fs::write(&self.path, &text) {
+        let disk = self.disk_text(&text);
+        match fs::write(&self.path, &disk) {
             Ok(()) => {
                 self.original_text = text.clone();
                 self.dirty = false;
@@ -2189,11 +2237,15 @@ impl Buffer {
                 .get(edtui::RowIndex::new(0))
                 .map(|r| r.iter().collect())
                 .unwrap_or_default();
-            let syntax = self
-                .syntax_ext
-                .as_deref()
-                .and_then(crate::syntax::syntax_for_ext)
-                .or_else(|| crate::syntax::syntax_for(&self.path, &first_line));
+            // Plain mode (a large file): no grammar at all.
+            let syntax = if self.p2.plain.is_some() {
+                None
+            } else {
+                self.syntax_ext
+                    .as_deref()
+                    .and_then(crate::syntax::syntax_for_ext)
+                    .or_else(|| crate::syntax::syntax_for(&self.path, &first_line))
+            };
             self.syntax_cache.set_syntax(syntax);
             if !same_key {
                 self.syntax_resolved_for = Some((self.syntax_ext.clone(), self.path.clone()));
@@ -2295,6 +2347,11 @@ impl Buffer {
             self.refresh_folds();
         }
         self.text_area = layout[0];
+        // `scrolloff`: settle the viewport before edtui looks at it (edtui
+        // only scrolls when the cursor is off screen).
+        if opts.scrolloff > 0 {
+            self.apply_scrolloff(opts.scrolloff, layout[0].height as usize);
+        }
 
         // The viewport offset is last frame's; pad the window by a
         // screen so a scroll doesn't leave a row undecorated.
@@ -2323,6 +2380,8 @@ impl Buffer {
         // Block-mode rectangle and the `:s///c` match: style-only overlays,
         // only while those modes are up.
         extra.extend(self.daily_highlights());
+        // A snippet's current placeholder.
+        extra.extend(self.snippet_highlights());
 
         // Syntax spans + overlays flattened into one disjoint set for the
         // window, swapped in for the render and swapped back out after so
@@ -2353,23 +2412,28 @@ impl Buffer {
             .theme(theme)
             .syntax_highlighter(highlighter)
             .tab_width(opts.tab_width)
-            .wrap(opts.wrap);
+            .wrap(opts.wrap)
+            .break_indent(opts.break_indent && opts.wrap);
         frame.render_widget(view, layout[0]);
         if let Some(saved) = saved {
             self.editor.highlights = saved;
         }
+        // The rows inlay hints are asked for (`poll_inlay`).
+        self.p2.view = (self.editor.viewport_offset().1, height);
 
         // Glyph decorations: a post-pass over the cells edtui just drew.
         // `viewport_offset()` is read *after* the render because edtui
         // updates the viewport while rendering.
-        let map = (opts.glyph_pass_needed() || self.fold.enabled).then(|| {
-            ScreenMap::build_with_hidden(
+        let eol_text = self.eol_text_wanted(opts);
+        let map = (opts.glyph_pass_needed() || self.fold.enabled || eol_text).then(|| {
+            ScreenMap::build_full(
                 &self.editor.lines,
                 self.editor.viewport_offset(),
                 layout[0],
                 opts.wrap,
                 opts.tab_width,
                 &self.editor.hidden,
+                opts.break_indent && opts.wrap,
             )
         });
         if let Some(map) = map.as_ref()
@@ -2410,6 +2474,15 @@ impl Buffer {
                     Some((row.src_row, first))
                 })
                 .collect();
+        }
+        // Inlay hints, the line's diagnostic, a host note: after the text.
+        if let Some(map) = map.as_ref()
+            && eol_text
+        {
+            self.paint_eol_text(frame.buffer_mut(), layout[0], map, opts);
+        }
+        if opts.cursor_column && focused {
+            self.paint_cursor_column(frame.buffer_mut(), layout[0]);
         }
 
         let modeline = self.modeline(focused);
@@ -2511,6 +2584,23 @@ impl Buffer {
             spans.push(Span::styled(
                 format!("recording @{r}"),
                 Style::default().fg(Color::LightRed).bold(),
+            ));
+        }
+        if let Some(bytes) = self.p2.plain {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!(
+                    "large file ({:.1} MB): plain mode",
+                    bytes as f64 / (1024.0 * 1024.0)
+                ),
+                Style::default().fg(Color::LightYellow),
+            ));
+        }
+        if self.p2.snippet.is_some() {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                "snippet: Tab next",
+                Style::default().fg(Color::LightCyan),
             ));
         }
 
@@ -4457,9 +4547,11 @@ mod vim_fold_tests {
         // with Ctrl or Alt, every key it knows falls through untouched.
         // Includes the daily-driver keys: `"` registers, `m` `'` `` ` ``
         // marks, `q` `@` macros, `[` `]` (`]d`), and visual `i` `a` `S`.
+        // Editor pass 2 adds `%` and `=` (and `gv gi gl g; g, gq ]c` as
+        // second keys, below).
         for (keys, visual) in [
-            ("0123456789gzfFtT;,GrdcyJ.YSCsD<>\"mq@'`[]", false),
-            ("iaSg\"", true),
+            ("0123456789gzfFtT;,GrdcyJ.YSCsD<>\"mq@'`[]%=", false),
+            ("iaSg\"=", true),
         ] {
             for c in keys.chars() {
                 for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
@@ -4475,7 +4567,20 @@ mod vim_fold_tests {
             }
         }
         // Second keys too: `gc`, `ys`, `]d` with Ctrl don't complete.
-        for (first, second) in [('g', 'c'), ('y', 's'), (']', 'd'), ('"', 'a')] {
+        for (first, second) in [
+            ('g', 'c'),
+            ('y', 's'),
+            (']', 'd'),
+            ('"', 'a'),
+            ('g', 'v'),
+            ('g', 'i'),
+            ('g', 'l'),
+            ('g', ';'),
+            ('g', ','),
+            ('g', 'q'),
+            (']', 'c'),
+            ('=', '='),
+        ] {
             let mut v = crate::vim::VimKeys::default();
             v.feed(&KeyEvent::new(KeyCode::Char(first), KeyModifiers::NONE), false);
             let got = v.feed(&KeyEvent::new(KeyCode::Char(second), KeyModifiers::CONTROL), false);
@@ -4572,6 +4677,7 @@ mod fold_probes {
             tab_width: 2,
             wrap: true,
             unicode_glyphs: false,
+            ..RenderOpts::default()
         }
     }
 
@@ -4758,6 +4864,7 @@ mod window_tests {
             tab_width: 4,
             wrap: true,
             unicode_glyphs: false,
+            ..RenderOpts::default()
         }
     }
 
@@ -5135,3 +5242,7 @@ mod paste_tests {
 #[cfg(test)]
 #[path = "daily_tests.rs"]
 mod daily_tests;
+
+#[cfg(test)]
+#[path = "pass2_tests.rs"]
+mod pass2_tests;

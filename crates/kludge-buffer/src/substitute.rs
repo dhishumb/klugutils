@@ -104,12 +104,12 @@ pub fn parse(cmd: &str, ctx: &Ctx) -> Result<Option<Subst>, String> {
 
 /// vim spellings the `regex` crate lacks: `\<` / `\>` word edges, and the
 /// delimiter escape (`\/`) already removed by the splitter.
-fn translate(pat: &str) -> String {
+pub(crate) fn translate(pat: &str) -> String {
     pat.replace("\\<", "\\b").replace("\\>", "\\b")
 }
 
 /// Split `s` at unescaped `delim`s; `\<delim>` becomes the delimiter.
-fn split_unescaped(s: &str, delim: char) -> Vec<String> {
+pub(crate) fn split_unescaped(s: &str, delim: char) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -160,23 +160,34 @@ fn parse_addr(s: &str, ctx: &Ctx) -> Result<(Option<usize>, usize), String> {
 }
 
 fn parse_range<'a>(cmd: &'a str, ctx: &Ctx) -> Result<((usize, usize), &'a str), String> {
+    let (range, rest) = range_prefix(cmd, ctx)?;
+    Ok((range.unwrap_or((ctx.cursor_row, ctx.cursor_row)), rest))
+}
+
+/// The ex range at the start of `cmd` (`%`, `'<,'>`, `N,M`, `.`, `$`,
+/// `N`), clamped to the buffer, and what follows it. `None` when `cmd`
+/// starts with no address (each command picks its own default).
+pub fn range_prefix<'a>(
+    cmd: &'a str,
+    ctx: &Ctx,
+) -> Result<(Option<(usize, usize)>, &'a str), String> {
     let cmd = cmd.trim_start();
     if let Some(rest) = cmd.strip_prefix('%') {
-        return Ok(((0, ctx.last_row), rest));
+        return Ok((Some((0, ctx.last_row)), rest));
     }
     let (a, n) = parse_addr(cmd, ctx)?;
     let Some(a) = a else {
-        return Ok(((ctx.cursor_row, ctx.cursor_row), cmd));
+        return Ok((None, cmd));
     };
     let rest = &cmd[n..];
     if let Some(r2) = rest.strip_prefix(',') {
         let (z, m) = parse_addr(r2, ctx)?;
         let z = z.ok_or(":s - bad range")?;
         let (lo, hi) = if a <= z { (a, z) } else { (z, a) };
-        return Ok(((lo.min(ctx.last_row), hi.min(ctx.last_row)), &r2[m..]));
+        return Ok((Some((lo.min(ctx.last_row), hi.min(ctx.last_row))), &r2[m..]));
     }
     let a = a.min(ctx.last_row);
-    Ok(((a, a), rest))
+    Ok((Some((a, a)), rest))
 }
 
 /// Expand the replacement for one match.

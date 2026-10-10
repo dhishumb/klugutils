@@ -18,6 +18,7 @@ fn opts() -> RenderOpts {
         tab_width: 4,
         wrap: true,
         unicode_glyphs: false,
+        ..RenderOpts::default()
     }
 }
 
@@ -91,6 +92,58 @@ fn assert_map_matches_hidden(
             }
         }
     }
+}
+
+/// Plan test 5 (breakindent): a wrapped indented line's continuation rows
+/// start at its indent, in the patched `EditorView` and in the map; the
+/// cursor on a continuation row is drawn there too; a line too deep for
+/// `BREAK_INDENT_MIN_WIDTH` wraps without one.
+#[test]
+fn screen_map_matches_edtui_break_indent() {
+    let text = "top\n        abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ\nend\n";
+    let area = Rect::new(0, 0, 30, 6);
+    let mut st = state(text);
+    // On `z`, which wraps onto the second visual row of line 1.
+    st.cursor = Index2::new(1, 8 + 25);
+    let mut buf = CellBuffer::empty(area);
+    let view = EditorView::new(&mut st)
+        .theme(EditorTheme::default().base(Style::default()).hide_status_line())
+        .wrap(true)
+        .tab_width(4)
+        .break_indent(true);
+    Widget::render(view, area, &mut buf);
+    let map = ScreenMap::build_full(
+        &st.lines,
+        st.viewport_offset(),
+        area,
+        true,
+        4,
+        &st.hidden,
+        true,
+    );
+    // Row 2 (line 1's continuation) starts at column 8.
+    assert_eq!(map.at(7, 2), None, "the indent is blank");
+    assert_eq!(map.at(8, 2).map(|(r, _, _)| r), Some(1));
+    let row2: String = (0..30).map(|x| buf[(x, 2)].symbol().to_string()).collect();
+    // 30 cells, then 22 per continuation row.
+    assert_eq!(row2.trim_end(), format!("{}wxyz0123456789ABCDEFGH", " ".repeat(8)));
+    let row3: String = (0..30).map(|x| buf[(x, 3)].symbol().to_string()).collect();
+    assert_eq!(row3.trim_end(), format!("{}IJ", " ".repeat(8)));
+    for y in 0..area.height as usize {
+        for x in 0..area.width as usize {
+            if let Some((row, col, true)) = map.at(x, y) {
+                let ch = st.lines.get(RowIndex::new(row)).and_then(|l| l.get(col)).copied();
+                if let Some(ch) = ch.filter(|c| *c != ' ') {
+                    assert_eq!(buf[(x as u16, y as u16)].symbol(), ch.to_string(), "({x},{y})");
+                }
+            }
+        }
+    }
+    let p = st.cursor_screen_position().expect("cursor drawn");
+    assert_eq!((p.x, p.y), (8 + 3, 2), "the cursor sits after the indent");
+    // Too deep to indent: 30 - 20 < 12.
+    assert_eq!(edtui::break_indent_width(&['\t'; 3], 30, 4), 0);
+    assert_eq!(edtui::break_indent_width(&[' ', ' ', 'x'], 30, 4), 2);
 }
 
 #[test]

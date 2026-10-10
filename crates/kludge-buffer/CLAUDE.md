@@ -163,9 +163,11 @@ Wiring, in `buffer.rs`:
   `run_command`; records a jump origin when `daily::is_jump` and the
   cursor moved (`take_jumps()` for the host; `''` uses
   `last_jump_from`); remembers where a `/` search started.
-- **Insert mode** runs `insert_hook` before edtui (auto-indent,
-  auto-pairs, finishing a block insert on `Esc`). Off by default:
-  `set_auto_edit(indent, pairs)` - only the Editor turns it on.
+- **Insert mode** runs `snippet_key` then `insert_hook` before edtui
+  (a snippet session, auto-indent, auto-pairs, finishing a block insert
+  on `Esc`). On in every buffer (`BufferOpts::vim_full`, set by
+  `installed`); `set_auto_edit(indent, pairs)` / `set_opts` opt out -
+  the Editor follows `[editor] auto_indent` / `auto_pairs`.
 - **New commands** (`Command::Comment`, `Surround*`, `KOperate`,
   `SelectK`, `Mark`, `GotoMark`, `MacroStart` / `MacroPlay`,
   `DiagJump`, `References`) go to `run_daily`. Each edit takes one
@@ -193,6 +195,120 @@ Wiring, in `buffer.rs`:
 Tests: `daily_tests` (plan tests 1-6, 9; `percent_s_on_ten_thousand_lines_is_fast`
 prints `PROBE :%s`, `auto_edit_probe_typing_p99` is `#[ignore]`d) plus
 each module's own.
+
+## Every editable buffer is a full vim buffer
+
+The rule: whichever host builds a `Buffer`, it gets the whole vim basic
+set - `%` on brackets and quotes, auto-pairs (by the host's declared
+`syntax_ext`: JSON / JS / Python / Rust / TOML / YAML pair brackets and
+quotes, Rust skips `'`, Markdown pairs only backticks), auto-indent on
+`Enter` / `o` / `O`, surround (`ys` `yss` `cs` `ds`, visual `S`), the
+text objects (`iw aw i" a" i( a( i{ a{ i[ a[ it at ip ap`), `>` / `<`
+with motions and counts, `=` / `==` / visual `=` (reindent by the
+buffer's rules: `indent::reindent`), `gq` / `gqq` / visual `gq` (reflow
+to the text width: `format::reflow`), `J` / `gJ`, `.` and `u` / `U`.
+
+The mechanism is the constructors, so no host can forget it: every one
+goes through `Buffer::installed`, which sets `BufferOpts::vim_full()`
+(`auto_indent`, `auto_pairs`, `textwidth: 80`). A host opts out only
+where it must (`set_opts`; the Editor maps `[editor] auto_indent` /
+`auto_pairs` / `textwidth` onto it). The `:` line and edtui's
+single-line mode never split on `Enter` anyway.
+
+| Host | Constructor |
+| --- | --- |
+| Editor (files) | `Buffer::open_with` |
+| Editor (`:enew`, `OpenScratch`) | `Buffer::scratch`, `Buffer::scratch_with_text` |
+| Files inline edit | `Buffer::open` (shared docs) |
+| Git commit / PR body | `Buffer::open_plain` |
+| Notes editor | `Buffer::scratch_host_persisted` + `syntax_ext = "md"` |
+| HTTP body / script / settings / raw `.env` | `Buffer::scratch_host_persisted` + `syntax_ext` |
+| Settings raw TOML / raw `.env` | `Buffer::scratch_host_persisted` + `syntax_ext` |
+| DB row editor | `Buffer::scratch_host_persisted` + `syntax_ext` |
+
+The enforcement is `host_vim_table::every_editable_buffer_is_a_full_vim_buffer`:
+one row per host constructor, one case per basic, each run as that host
+builds its buffer; a constructor that loses a feature fails there.
+
+## Editor pass 2 (`src/pass2.rs` + the pure modules)
+
+`pass2.rs` is a child module of `buffer.rs` (`#[path]`, like
+`daily.rs`); its state is one field, `Buffer::p2: pass2::State`.
+
+| Module | What |
+| --- | --- |
+| `snippet.rs` | `parse(src) -> Snippet { text, stops }`: `$1`, `${1:ph}` (nested), `${1|a,b|}`, `$0` (implicit at the end), variables (default or nothing), `\$` `\}` `\\` escapes; mirrors are one stop with several ranges |
+| `changelist.rs` | `ChangeList` (100, one entry per line, `older` / `newer`, `shift` with edits) |
+| `exg.rs` | `parse` for `:g` / `:g!` / `:v` (`GCmd::{Delete, Subst, Normal, Count}`), `:norm[al]`, `:sort[!] [u] [n] [i]`; `matching_rows`, `delete_rows`, `sort_rows`, `parse_keys` (`<Esc>` `<CR>` `<Tab>` `<BS>` `<lt>`) |
+| `number.rs` | `increment(line, col, delta)`: the number at or after the cursor - decimal (a `-` right before it is the sign), `0x` (case and width kept, wraps), `0b`, leading zeros kept |
+| `editorconfig.rs` | `parse`, `Doc::apply`, `section_matches` / `glob_match` (`*` `**` `?` `[..]` `{a,b}` `{1..3}`), `resolve(file)` (walks up to `root = true`), `Props` (`indent_unit`, `render_tab_width`, `apply_save_rules`), `trim_trailing` |
+| `format.rs` | `reflow(lines, width)`: paragraphs re-wrapped, the indent + comment leader kept, list items hang |
+| `indent.rs` | `reindent(rows, a, b, unit, ext)` (vim's `=`) next to the Enter rules |
+| `syntax.rs` | `THEME_NAMES`, `theme_named` (two-face's bundled themes, the in-crate `themes/github-dark.tmTheme`, or a `.tmTheme` path; loaded once per name and leaked), `ThemeRef`; `SyntaxCache::set_theme` clears the cache |
+
+Wiring in `pass2.rs`:
+
+- **Keys** (`run_pass2`, routed from `run_command`): `gv` (`last_sel`,
+  recorded when visual mode is left - `dispatch_key` wraps
+  `dispatch_key_inner` and calls `note_mode_exit`), `gi` (`last_insert`,
+  the cursor when insert was left), `g;` / `g,`, `gl` (sets
+  `diag_float` for the host), `]c` / `[c` (over the host's
+  `set_hunk_rows`), `%` (`matching_quote`; else edtui's `%`, from the
+  first bracket on the line when the cursor is before one; `{n}%`).
+  `=` / `gq` are `Command::Reindent` / `Format` (+ visual) in `run_daily`
+  (`op_rows`, then `reindent_rows` / `format_rows`, one
+  `capture_undo` each).
+- **Text changes** call `track_change` (from `handle_event_inner` and
+  `commit_text_change`): marks, the changelist and inlay rows shift
+  (only when the line count moved or marks exist), the cursor goes on
+  the changelist, inlay hints are due 500 ms later. The LSP hears every
+  change through `lsp_changed(new)` -> `LspDoc::did_change_edit(old,
+  new)` (incremental servers get the range).
+- **Snippets**: `accept_completion` with `insertTextFormat = 2` calls
+  `insert_snippet` (absolute `(row, a, b)` per stop); `snippet_key` runs
+  before `insert_hook` in insert mode: `Tab` / `S-Tab` move, a typed
+  char replaces a fresh placeholder or grows it (`snippet_replace` with
+  the owning range; others on the row shift), mirrors copy it
+  (`snippet_mirror`), `Esc` / anything else ends it; the current
+  placeholder is highlighted (`snippet_highlights`). Undo: one insert
+  session.
+- **Inlay hints**: `set_inlay_hints(on)`, `poll_inlay` (the host's
+  `Tab::poll`: drains the answer, asks for the rows the last render
+  showed - `p2.view` - when due or scrolled; `LspDoc::request_inlay_hints`
+  sends nothing to a server without `inlayHintProvider`).
+  `set_inlay_rows` for tests.
+- **End-of-line virtual text** (`paint_eol_text`, a post-pass over the
+  `ScreenMap` after the glyph pass): hints (`opts.inlay_hints`), the
+  line's worst diagnostic (`opts.diagnostic_eol`), the host's note
+  (`set_eol_note`: the Editor's blame). Two cells after the row's last
+  drawn char, only blank cells, ASCII (`?` otherwise), cut to the pane,
+  skipped when the row's end is scrolled off. Never moves text or the
+  cursor (`inlay_hints_draw_after_the_line_and_never_move_the_cursor`).
+- **`scrolloff`** (`apply_scrolloff`, before the view renders, only when
+  the cursor moved - so `zt` / `zb` and a wheel scroll stand), counted in
+  visible rows; the file's end may sit at the bottom.
+- **`:set cuc`** (`paint_cursor_column`), **breakindent**
+  (`EditorView::break_indent`, `ScreenMap::build_full(.., true)`).
+- **Save rules**: `save()` runs `trim_before_save` (one undo step when
+  `trims_on_save`: `[editor] trim_trailing` unless an `.editorconfig`
+  says otherwise) and writes `disk_text` (final newline, line endings:
+  disk only, the buffer keeps `\n`). `indent_unit_now` takes the
+  `.editorconfig` unit first.
+- **Large files**: `Buffer::open_with(lsp, path, docs, &OpenOpts)` -
+  over `large_file_kb` no LSP doc and no grammar (`refresh_syntax`
+  resolves none while `p2.plain`); the modeline says `large file (N MB):
+  plain mode`; `leave_plain(lsp)` undoes it.
+- **Host helpers**: `retarget(new, lsp)` (a renamed file: the shared doc
+  moves, LSP close + open), `selection_text()` / `end_visual()`,
+  `diagnostics_on_row`, `count_pending` / `take_count`, `increment`.
+- Tests: `pass2_tests` (gv, gi, g;, `:g` / `:v` with d / s / norm,
+  `:norm`, `:sort`, increments, `%`, `]c`, trim + `.editorconfig` save
+  rules, `.editorconfig` indent, scrolloff, inlay hints never moving the
+  cursor, cursor column + breakindent, snippets accept -> type -> Tab ->
+  $0 and mirrors; `pass2_probe_typing_p99` is `#[ignore]`d),
+  `host_vim_table`, each pure module's own, `syntax::tests::
+  themes_switch_the_span_colours`, `decorations::tests::
+  screen_map_matches_edtui_break_indent`.
 
 ## Folds (`src/folds.rs`)
 
@@ -259,7 +375,8 @@ edtui 0.11.3, copied from crates.io with its LICENSE (MIT), wired in by
 its tests. Not vendored: `examples/`, `resources/`, `.github/`,
 `Cargo.lock` (the `[[example]]` entries are dropped from its
 `Cargo.toml`). Every change carries a `KLUDGE-PATCH: folding`,
-`KLUDGE-PATCH: motions` or `KLUDGE-PATCH: daily-driver` comment.
+`KLUDGE-PATCH: motions`, `KLUDGE-PATCH: daily-driver` or
+`KLUDGE-PATCH: breakindent` comment.
 
 **Folding** — hidden rows, nothing else:
 
@@ -280,6 +397,22 @@ its tests. Not vendored: `examples/`, `resources/`, `.github/`,
 | `state/undo.rs` | `pub fn capture_undo()`: kludge-side edits (comment, surround, `:s`, block mode, LSP edits) take a snapshot like edtui's own actions, honouring undo groups |
 | `actions/kludge.rs` | `Target::Span(Span)` and its `operator_span` arm: an operator over a span kludge resolved (`dip`, `cit`, `daa`) |
 | `lib.rs` | `pub use state::selection::Selection` (visual `ip` / `it` / `ia`) |
+
+**Breakindent** (`KLUDGE-PATCH: breakindent`) — wrapped continuation
+rows start at the line's indent (off unless `EditorView::break_indent(true)`):
+
+| Where | What |
+| ----- | ---- |
+| `view/line_wrapper.rs` | `break_indent_width` (the leading whitespace, 0 when fewer than `BREAK_INDENT_MIN_WIDTH` = 20 cells would remain), `wrap_spans_indent` / `wrap_line_indent` (rows after the first `indent` narrower; the old names call them with 0), `row_count` |
+| `view/render_line.rs` | `RenderLine::Wrapped(rows, indent)`: continuation rows drawn shifted |
+| `view/internal.rs` | `find_position_in_wrapped_spans_indent` (the cursor cell) |
+| `view.rs` | `EditorView::break_indent`; the indent per line in the render loop |
+| `state/view.rs` | `ViewState::break_indent`; `scroll_down` / `scroll_down_hidden` count rows with `row_count` |
+| `events/mouse.rs` | click-to-position wraps the same way |
+| `lib.rs` | `pub use view::line_wrapper::{break_indent_width, BREAK_INDENT_MIN_WIDTH}` |
+
+`ScreenMap::build_full(.., break_indent)` mirrors it
+(`screen_map_matches_edtui_break_indent`).
 
 **Motions** — additive:
 

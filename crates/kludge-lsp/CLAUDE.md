@@ -7,9 +7,23 @@ up by file extension (`src/lang.rs`), spawned lazily per
 Workspace root is detected by walking up from the file looking for
 language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
 
-- **Text sync**: full-document `textDocument/didChange` on every
-  keystroke that mutates text. Cheap for files under a few MB;
-  revisit if it bites.
+- **Text sync**: `LspDoc::did_change_edit(old, new)` (the buffer's
+  every change) computes the one changed range (`text_edit_between`:
+  common prefix / suffix, UTF-16 columns into `old`) and sends
+  `ServerCmd::DidChange { text, edit }`; the actor sends the range to a
+  server whose `textDocumentSync` is `Incremental` (`syncs_incrementally`,
+  kind or options `change`) and the whole text to the rest.
+  `did_change(text)` stays (full). `LspDoc::syncs_incrementally()` reads
+  the handle's flag (`None` while starting). Test: `sync_tests::
+  incremental_servers_get_ranges_and_full_ones_the_text` (a fake server
+  logging what it gets).
+- **Inlay hints**: `request_inlay_hints(start, end)` sends
+  `textDocument/inlayHint` only when the server advertised
+  `inlayHintProvider` (`ServerHandle::supports_inlay_hints`, set from
+  `initialize` like folding; returns false - and sends nothing - while
+  unknown or absent); `poll_inlay_hints()` -> `LspReply<Vec<InlayHint>>`.
+  The client advertises `inlayHint`. Test: `sync_tests::
+  inlay_hints_only_go_to_a_server_that_has_them`.
 - **Diagnostics**: arrive on the runtime thread, are forwarded to the
   editor via a `std::sync::mpsc` channel, and are converted to
   `edtui::Highlight` spans (red/yellow underline). Status line shows

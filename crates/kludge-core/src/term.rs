@@ -180,6 +180,12 @@ impl TerminalPane {
         self.cols = cols;
     }
 
+    /// The screen's text (tests).
+    #[cfg(test)]
+    pub(crate) fn screen_text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
     pub fn handle_event(&mut self, event: &Event) {
         if self.dead {
             return;

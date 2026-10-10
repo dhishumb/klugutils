@@ -123,6 +123,40 @@ pub enum Command {
     },
     /// `gr`: LSP references.
     References,
+    /// `gv`: reselect the last visual selection.
+    Reselect,
+    /// `gi`: insert where insert mode was last left.
+    InsertLast,
+    /// `g;` (`older`) / `g,`: walk the changelist.
+    ChangeJump {
+        older: bool,
+        count: usize,
+    },
+    /// `gl`: every diagnostic on the line in a float (the host's).
+    DiagFloat,
+    /// `]c` (`next`) / `[c`: the next / previous git hunk.
+    HunkJump {
+        next: bool,
+    },
+    /// `%`: the matching bracket, or the matching quote when the cursor
+    /// is on one; `{n}%` goes to n percent of the file.
+    Percent {
+        count: Option<usize>,
+    },
+    /// `={motion}` / `==`: reindent the lines it covers.
+    Reindent {
+        target: OpTarget,
+        count: usize,
+    },
+    /// Visual `=`.
+    ReindentVisual,
+    /// `gq{motion}` / `gqq`: reflow the lines to the text width.
+    Format {
+        target: OpTarget,
+        count: usize,
+    },
+    /// Visual `gq`.
+    FormatVisual,
 }
 
 /// The result of feeding one key.
@@ -141,6 +175,10 @@ enum AnyOp {
     E(Operator),
     Comment,
     Surround,
+    /// `=`.
+    Reindent,
+    /// `gq`.
+    Format,
 }
 
 impl AnyOp {
@@ -149,6 +187,8 @@ impl AnyOp {
             Self::E(op) => op.key(),
             Self::Comment => 'c',
             Self::Surround => 's',
+            Self::Reindent => '=',
+            Self::Format => 'q',
         }
     }
 }
@@ -308,6 +348,21 @@ impl VimKeys {
     }
 
     /// The register a `"x` prefix named for the command just completed.
+    /// A typed count with nothing else pending (`5` before a host chord:
+    /// `5 <leader> =`), taken out of the grammar.
+    pub fn take_count_only(&mut self) -> Option<usize> {
+        if self.pending != Pending::None || self.register.is_some() {
+            return None;
+        }
+        self.count.take()
+    }
+
+    /// True when only a count is pending.
+    #[must_use]
+    pub fn count_only_pending(&self) -> bool {
+        self.count.is_some() && self.pending == Pending::None && self.register.is_none()
+    }
+
     pub fn take_register(&mut self) -> Option<char> {
         self.register.take()
     }
@@ -340,6 +395,8 @@ impl VimKeys {
                 count,
             }),
             (AnyOp::Comment, target) => Outcome::Run(Command::Comment { target, count }),
+            (AnyOp::Reindent, target) => Outcome::Run(Command::Reindent { target, count }),
+            (AnyOp::Format, target) => Outcome::Run(Command::Format { target, count }),
             (AnyOp::Surround, target) => {
                 self.pending = Pending::SurroundWith(target, count);
                 Outcome::Pending
@@ -392,9 +449,38 @@ impl VimKeys {
                         self.pending = Pending::Op(AnyOp::Comment);
                         return Outcome::Pending;
                     }
+                    // `gq`: reflow (visual: the selection).
+                    Some('q') if visual => {
+                        self.reset();
+                        return Outcome::Run(Command::FormatVisual);
+                    }
+                    Some('q') => {
+                        self.pending = Pending::Op(AnyOp::Format);
+                        return Outcome::Pending;
+                    }
                     Some('r') if !visual => {
                         self.reset();
                         return Outcome::Run(Command::References);
+                    }
+                    Some('v') if !visual => {
+                        self.reset();
+                        return Outcome::Run(Command::Reselect);
+                    }
+                    Some('i') if !visual => {
+                        self.reset();
+                        return Outcome::Run(Command::InsertLast);
+                    }
+                    Some('l') if !visual => {
+                        self.reset();
+                        return Outcome::Run(Command::DiagFloat);
+                    }
+                    Some(ch @ (';' | ',')) if !visual => {
+                        let count = self.total();
+                        self.reset();
+                        return Outcome::Run(Command::ChangeJump {
+                            older: ch == ';',
+                            count,
+                        });
                     }
                     _ => {}
                 }
@@ -442,6 +528,7 @@ impl VimKeys {
                 match c {
                     Some('z') => Outcome::Run(Command::FoldEdge { end }),
                     Some('d') => Outcome::Run(Command::DiagJump { next: end }),
+                    Some('c') => Outcome::Run(Command::HunkJump { next: end }),
                     _ => Outcome::Cancelled,
                 }
             }
@@ -471,6 +558,11 @@ impl VimKeys {
             },
             Pending::Op(op) => self.feed_operator(op, key, c),
             Pending::OpG(op) => {
+                // `gqgq` is `gqq`.
+                if op == AnyOp::Format && c == Some('q') {
+                    let n = self.total();
+                    return self.finish(op, OpTarget::Edtui(Target::Lines), n);
+                }
                 let explicit = self.count.is_some() || self.op_count.is_some();
                 let n = self.total();
                 let motion = match c {
@@ -679,6 +771,20 @@ impl VimKeys {
             }
             Some('"') => {
                 self.pending = Pending::Register;
+                Outcome::Pending
+            }
+            Some('%') if !visual => {
+                let count = self.count.is_some().then(|| self.total());
+                self.reset();
+                Outcome::Run(Command::Percent { count })
+            }
+            // `=`: reindent (`==` the line, `=ip`, `3==`); visual `=`.
+            Some('=') if visual => {
+                self.reset();
+                Outcome::Run(Command::ReindentVisual)
+            }
+            Some('=') => {
+                self.pending = Pending::Op(AnyOp::Reindent);
                 Outcome::Pending
             }
             Some(ch @ ('i' | 'a')) if visual => {

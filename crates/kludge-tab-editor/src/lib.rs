@@ -38,7 +38,9 @@ use kludge_buffer::{
 };
 
 mod daily;
+mod gutter_git;
 mod lsp_ui;
+mod pass2;
 mod preview;
 use daily::{EDITOR_BLOCK_HERE, EDITOR_LSP_PICKER_HERE, EDITOR_RENAME_HERE, prep, same_line};
 use kludge_buffer::json_view::PaneKey;
@@ -283,6 +285,39 @@ pub struct EditorTab {
     markdown_viewer: String,
     /// A `:preview!` launch in flight; its report lands in `poll`.
     md_launch: Option<kludge_buffer::markdown::Launch>,
+    // ---- editor pass 2 (`pass2.rs`, `gutter_git.rs`) ----
+    /// `[editor] large_file_kb` / `editorconfig`, for every open.
+    open_opts: kludge_buffer::OpenOpts,
+    /// `[editor] trim_trailing` (`:set tt`).
+    trim_trailing: bool,
+    /// `[editor] theme` (`:colorscheme` for the session).
+    theme: kludge_buffer::syntax::ThemeRef,
+    /// `[editor] git_signs`.
+    git_signs: bool,
+    git: pass2::GitState,
+    /// Two-stage chord state: true after `<leader> g` (git).
+    leader_g_pending: bool,
+    /// The read-only viewer popup (hunk preview, diagnostics float, the
+    /// auto-comment diff).
+    popup: Option<pass2::Popup>,
+    /// A yes / no the status line asks (reset hunk).
+    confirm: Option<pass2::Confirm>,
+    /// Buffer paths, last used first (`<leader> ,`).
+    mru: Vec<PathBuf>,
+    /// This project's recent files, newest first, saved in the
+    /// workspace blob (`<leader> r m`).
+    recent: Vec<PathBuf>,
+    /// The file tree's prompt / confirm and what is typed.
+    tree_prompt: Option<(pass2::TreePrompt, String)>,
+    /// The one-shot agent behind `<leader> t c` (kludge-core's).
+    agent: Option<Arc<dyn kludge_tab_api::OneShotAgent>>,
+    comment_job: Option<pass2::CommentJob>,
+    /// A count typed before the leader (`5 <leader> =`).
+    pending_count: Option<usize>,
+    /// File tree `d` uses `trash` when it is on `PATH` (tests turn it off).
+    use_trash: bool,
+    /// `[editor] textwidth` for `gq`.
+    textwidth: usize,
 }
 
 /// What one `:set` argument did to the decoration options.
@@ -332,7 +367,23 @@ fn apply_decoration_set(
         "notws" | "notrailingwhitespace" => opts.trailing_whitespace = false,
         "bp" | "bracketpairs" => opts.bracket_pairs = true,
         "nobp" | "nobracketpairs" => opts.bracket_pairs = false,
+        "cuc" | "cursorcolumn" => opts.cursor_column = true,
+        "nocuc" | "nocursorcolumn" => opts.cursor_column = false,
+        "bri" | "breakindent" => opts.break_indent = true,
+        "nobri" | "nobreakindent" => opts.break_indent = false,
         _ => {
+            if let Some(v) = arg
+                .strip_prefix("so=")
+                .or_else(|| arg.strip_prefix("scrolloff="))
+            {
+                return match v.trim().parse::<usize>() {
+                    Ok(n) if n <= 999 => {
+                        opts.scrolloff = n;
+                        SetOutcome::Applied
+                    }
+                    _ => SetOutcome::Error(format!(":set {arg} - scrolloff is a row count")),
+                };
+            }
             if let Some(v) = arg
                 .strip_prefix("cc=")
                 .or_else(|| arg.strip_prefix("colorcolumn="))
@@ -399,6 +450,19 @@ fn render_opts_from_config(config: &Config) -> RenderOpts {
         rulers: e.rulers.clone(),
         tab_width: if e.tab_width == 0 { 2 } else { e.tab_width },
         wrap: e.wrap,
+        break_indent: e.breakindent,
+        scrolloff: e.scrolloff,
+        cursor_column: e.cursor_column,
+        diagnostic_eol: e.diagnostic_eol(),
+        inlay_hints: e.inlay_hints,
+    }
+}
+
+/// How the tab opens files, from `[editor]`.
+fn open_opts_from_config(config: &Config) -> kludge_buffer::OpenOpts {
+    kludge_buffer::OpenOpts {
+        large_file_kb: config.editor.large_file_kb,
+        editorconfig: config.editor.editorconfig,
     }
 }
 
@@ -658,6 +722,22 @@ impl EditorTab {
             preview_focused: false,
             markdown_viewer: config.ui.markdown_viewer.clone(),
             md_launch: None,
+            open_opts: open_opts_from_config(&config),
+            trim_trailing: config.editor.trim_trailing,
+            theme: kludge_buffer::syntax::theme_named(&config.editor.theme).unwrap_or_default(),
+            git_signs: config.editor.git_signs,
+            git: pass2::GitState::default(),
+            leader_g_pending: false,
+            popup: None,
+            confirm: None,
+            mru: Vec::new(),
+            recent: Vec::new(),
+            tree_prompt: None,
+            agent: None,
+            comment_job: None,
+            pending_count: None,
+            use_trash: true,
+            textwidth: config.editor.textwidth,
         };
         tab.refresh_breakpoint_markers();
         tab
@@ -674,14 +754,19 @@ impl EditorTab {
         if let Some(i) = self.buffers.iter().position(|b| b.path == path) {
             return Some(i);
         }
-        match Buffer::open(&self.lsp, path, Some(self.docs.clone())) {
+        match Buffer::open_with(&self.lsp, path, Some(self.docs.clone()), &self.open_opts) {
             Ok(mut buf) => {
                 // Folding is an Editor feature; host editors leave it off.
-                buf.set_folding(true);
+                // A large file opens plain: no folds either.
+                if buf.plain_mode().is_none() {
+                    buf.set_folding(true);
+                }
                 self.prep_buffer(&mut buf);
                 self.buffers.push(buf);
                 self.workspace_dirty = true;
-                Some(self.buffers.len() - 1)
+                let idx = self.buffers.len() - 1;
+                self.git_refresh(idx);
+                Some(idx)
             }
             Err(e) => {
                 self.set_status(format!("open failed: {e}"), StatusKind::Error);
@@ -698,6 +783,10 @@ impl EditorTab {
     /// `[editor]` editing aids.
     fn prep_buffer(&self, buf: &mut Buffer) {
         prep(buf, &self.registers, self.auto_indent, self.auto_pairs, &self.format_on_save);
+        buf.set_theme(self.theme);
+        buf.set_trim_on_save(self.trim_trailing);
+        buf.set_inlay_hints(self.render_opts.inlay_hints);
+        buf.set_textwidth(self.textwidth);
     }
 
     /// Apply one `:set <arg>` against the decoration options. Returns
@@ -821,6 +910,7 @@ impl EditorTab {
             self.current_project_root = Some(root);
             self.workspace_dirty = true;
         }
+        self.note_recent(&path);
         let Some(buf_idx) = self.open_buffer(path) else { return };
         match self.layout.take() {
             None => {
@@ -1415,11 +1505,52 @@ impl EditorTab {
                 "nu" | "number" => self.line_numbers = LineNumberMode::Absolute,
                 "nonu" | "nonumber" => self.line_numbers = LineNumberMode::Off,
                 "rnu" | "relativenumber" => self.line_numbers = LineNumberMode::Relative,
+                // Trim trailing whitespace on `:w`, for this session.
+                "tt" | "trimtrailing" | "nott" | "notrimtrailing" => {
+                    let on = !arg.starts_with("no");
+                    self.trim_trailing = on;
+                    for b in self.buffers.iter_mut() {
+                        b.set_trim_on_save(on);
+                    }
+                    let s = if on { "on" } else { "off" };
+                    self.set_status(format!("trim trailing whitespace on :w: {s}"), StatusKind::Info);
+                }
+                // A large file's plain mode off: LSP, syntax, hints, git
+                // signs, folds and bracket colours back for this buffer.
+                "lsp" => self.leave_plain_active(),
                 _ => {
                     if !self.set_decoration_option(arg) {
                         self.set_status(format!(":set {arg} unknown"), StatusKind::Error);
                     }
                 }
+            }
+            return;
+        }
+        // `:colorscheme <name>` — the syntax colours for this session.
+        if let Some(rest) =
+            strip_prefix_word(cmd, ":colorscheme").or_else(|| strip_prefix_word(cmd, ":colo"))
+        {
+            let name = rest.trim();
+            if name.is_empty() {
+                self.set_status(
+                    format!(
+                        "colorscheme: {} (one of {})",
+                        self.theme.name,
+                        kludge_buffer::syntax::THEME_NAMES.join(", ")
+                    ),
+                    StatusKind::Info,
+                );
+                return;
+            }
+            match kludge_buffer::syntax::theme_named(name) {
+                Ok(t) => {
+                    self.theme = t;
+                    for b in self.buffers.iter_mut() {
+                        b.set_theme(t);
+                    }
+                    self.set_status(format!("colorscheme {name}"), StatusKind::Info);
+                }
+                Err(e) => self.set_status(e, StatusKind::Error),
             }
             return;
         }
@@ -1565,6 +1696,11 @@ impl EditorTab {
                 .global_marks
                 .iter()
                 .map(|(c, (p, r, col))| (c.to_string(), (p.display().to_string(), *r, *col)))
+                .collect(),
+            recent: self
+                .recent
+                .iter()
+                .map(|p| p.display().to_string())
                 .collect(),
         };
         match serde_json::to_vec(&data) {
@@ -1735,6 +1871,7 @@ impl EditorTab {
             .iter()
             .filter_map(|(c, (p, r, col))| Some((c.chars().next()?, (PathBuf::from(p), *r, *col))))
             .collect();
+        self.recent = data.recent.iter().map(PathBuf::from).collect();
         self.current_workspace = Some(name.to_string());
         // Restore the auto-workspace's project root so future
         // `open_path` calls within this project don't trigger a
@@ -1785,6 +1922,8 @@ impl EditorTab {
         self.explorer = None;
         self.explorer_focused = false;
         self.current_workspace = None;
+        // Recent files are per project: the next workspace brings its own.
+        self.recent.clear();
     }
 
     /// Same as `workspace_save` but doesn't emit a status message —
@@ -1966,12 +2105,21 @@ impl Tab for EditorTab {
         }
         // The markdown preview follows its buffer (text + cursor).
         let preview = self.sync_preview();
+        // Pass 2: git signs / blame, inlay hints, the comment agent.
+        let pass2 = self.poll_pass2();
         // Redraw if a jump or a cross-session edit landed, or while
         // async work is live: a running debug session streams events
         // that need repainting, so keep drawing while it's active. An
         // idle editor (static file, no debugger) returns false → the
         // shell skips its render, which is the whole point.
-        jumped || lsp || synced || folds || preview || self.dap_session.is_some()
+        jumped
+            || lsp
+            || synced
+            || folds
+            || preview
+            || pass2
+            || self.dap_session.is_some()
+            || self.comment_job.is_some()
     }
 
     /// Detached long enough: every buffer drops its render caches
@@ -1994,9 +2142,16 @@ impl Tab for EditorTab {
         self.auto_pairs = config.editor.auto_pairs;
         self.format_on_save = config.editor.format_on_save.clone();
         self.markdown_viewer = config.ui.markdown_viewer.clone();
-        for b in self.buffers.iter_mut() {
-            prep(b, &self.registers, self.auto_indent, self.auto_pairs, &self.format_on_save);
+        self.open_opts = open_opts_from_config(config);
+        self.trim_trailing = config.editor.trim_trailing;
+        self.theme = kludge_buffer::syntax::theme_named(&config.editor.theme).unwrap_or_default();
+        self.git_signs = config.editor.git_signs;
+        self.textwidth = config.editor.textwidth;
+        let mut bufs = std::mem::take(&mut self.buffers);
+        for b in bufs.iter_mut() {
+            self.prep_buffer(b);
         }
+        self.buffers = bufs;
         self.set_status(
             "config reloaded: [editor] decorations applied".into(),
             StatusKind::Info,
@@ -2109,6 +2264,7 @@ impl Tab for EditorTab {
         if let Some(p) = self.picker.as_ref() {
             p.render(frame, area);
         }
+        self.render_popup(frame, area);
     }
 
     fn captures_input(&self) -> bool {
@@ -2134,6 +2290,20 @@ impl Tab for EditorTab {
             return;
         }
 
+        // The viewer popup (hunk preview, diagnostics float, comment
+        // diff), a yes / no, the file tree's prompt: each owns every key.
+        if self.popup.is_some() {
+            self.popup_key(key, event);
+            return;
+        }
+        if self.confirm.is_some() {
+            self.confirm_key(key);
+            return;
+        }
+        if self.tree_prompt.is_some() {
+            self.tree_prompt_key(key);
+            return;
+        }
         // The references / symbols / diagnostics picker owns every key.
         if let Some(p) = self.picker.as_mut() {
             match p.handle_key(key) {
@@ -2204,6 +2374,12 @@ impl Tab for EditorTab {
             self.handle_leader_m_key(key.code);
             return;
         }
+        // Two-stage git chord — `<leader> g` set this.
+        if self.leader_g_pending {
+            self.leader_g_pending = false;
+            self.handle_leader_g_key(key.code);
+            return;
+        }
 
         // Two-stage workspace cycle chord — `<leader> w` set this; now we
         // expect `n` or `p` (or anything else cancels).
@@ -2232,6 +2408,12 @@ impl Tab for EditorTab {
                         run: false,
                     })
                 }
+                // Pass 2: the agent documents the code; the selection goes
+                // to the chat / the inline terminal.
+                KeyCode::Char('c') => self.comment_request(false),
+                KeyCode::Char('C') => self.comment_request(true),
+                KeyCode::Char('a') => self.send_selection(false),
+                KeyCode::Char('t') => self.send_selection(true),
                 KeyCode::Esc => self.set_status("test/ship cancelled".into(), StatusKind::Info),
                 _ => self.set_status("test/ship cancelled".into(), StatusKind::Info),
             }
@@ -2433,14 +2615,24 @@ impl Tab for EditorTab {
         // be set by this very keystroke.
         if self.leader_pending {
             self.leader_pending = false;
-            if self.handle_leader_key(key.code) {
+            let handled = self.handle_leader_key(key.code);
+            self.pending_count = None;
+            if handled {
                 return;
             }
             // fall through to normal handling
-        } else if self.is_normal_mode() && key.modifiers == KeyModifiers::NONE {
-            if let KeyCode::Char(c) = key.code
-                && c == self.leader_char
-            {
+        } else if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char(self.leader_char)
+        {
+            // Normal mode; visual mode too (`<leader> t a` / `t t` / `t c`
+            // act on the selection); and after a bare count, which the
+            // chord takes (`5 <leader> =`).
+            let counted = self.active_buffer().is_some_and(Buffer::count_pending);
+            if counted {
+                self.pending_count = self.active_buffer_mut().and_then(Buffer::take_count);
+                self.leader_pending = true;
+                return;
+            }
+            if self.is_normal_mode() || self.is_visual_settled() {
                 self.leader_pending = true;
                 return;
             }
@@ -2481,6 +2673,10 @@ impl Tab for EditorTab {
         let path = buf.path.clone();
         let origins = buf.take_jumps();
         let marks = buf.take_mark_requests();
+        let float = buf.take_diag_float_request();
+        if float {
+            self.open_diag_float();
+        }
         for from in origins {
             self.jumps.push((path.clone(), from.row, from.col), same_line);
         }
@@ -2975,6 +3171,95 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
+                title: "Editor - git in the editor",
+                bindings: vec![
+                    (
+                        "gutter + ~ _",
+                        "Git signs: added, changed, deleted below (the buffer, unsaved edits included, against the index; `[editor] git_signs`)",
+                    ),
+                    ("]c / [c", "Next / previous hunk, wrapping"),
+                    ("<leader> g s", "Stage the hunk under the cursor"),
+                    ("<leader> g r", "Reset the hunk to the index (asks y / n; one undo step)"),
+                    ("<leader> g p", "Preview the hunk in a popup (a read-only viewer)"),
+                    ("<leader> g b", "Blame the line: author  date  summary  sha"),
+                    ("<leader> g B", "Toggle the cursor line's blame as text after the line"),
+                ],
+            },
+            HelpSection {
+                title: "Editor - LSP extras, snippets, diagnostics",
+                bindings: vec![
+                    (
+                        "<leader> r h",
+                        "Toggle inlay hints (`: Type`, `name:`), drawn dim after the line (`[editor] inlay_hints`)",
+                    ),
+                    (
+                        "<leader> r v",
+                        "Toggle the line's first diagnostic after it (`[editor] diagnostic_text`)",
+                    ),
+                    (
+                        "<leader> r e / gl",
+                        "Every diagnostic on the line, in full, in a popup",
+                    ),
+                    (
+                        "Tab / S-Tab (snippet)",
+                        "After a snippet completion: next / previous placeholder; typing replaces it, $0 or Esc ends",
+                    ),
+                    (":set lsp", "A large file (over `[editor] large_file_kb`): LSP, syntax and the rest back on"),
+                ],
+            },
+            HelpSection {
+                title: "Editor - buffers, recent files, file tree edits",
+                bindings: vec![
+                    ("<leader> ,", "Buffer picker: open buffers, last used first"),
+                    ("<leader> r m", "This project's recent files (last 50, kept with the workspace)"),
+                    ("a (file tree)", "New file in the selected directory; a trailing / makes a directory"),
+                    ("r (file tree)", "Rename; open buffers follow"),
+                    ("d (file tree)", "Delete (asks; `trash` when it is on PATH); its buffers close"),
+                    ("y (file tree)", "Copy the path"),
+                ],
+            },
+            HelpSection {
+                title: "Vim - pass 2 staples",
+                bindings: vec![
+                    ("gv", "Reselect the last visual selection"),
+                    ("gi", "Insert where insert mode was last left"),
+                    ("g; / g,", "Older / newer change (the changelist, 100 entries)"),
+                    ("%", "On a quote: the string's other quote; else the matching bracket; {n}% to n percent"),
+                    (
+                        "<leader> = / <leader> -",
+                        "Increment / decrement the number at or after the cursor (decimal, -n, 0x hex, 0b binary); 5 <leader> = adds 5",
+                    ),
+                    (
+                        "={motion} / == / visual =",
+                        "Reindent by the buffer's rules (`=ip`, `gg=G`, `3==`); one undo step",
+                    ),
+                    (
+                        "gq{motion} / gqq / visual gq",
+                        "Reflow to `[editor] textwidth` (80), keeping indent and comment leaders (`gqip`)",
+                    ),
+                    (":g/pat/cmd / :v", "On matching / other lines: d, s/a/b/, norm keys (one undo)"),
+                    (":norm[al] {keys}", "Run keys on each line of the range (:%norm A;)"),
+                    (":sort[!] [u] [n] [i]", "Sort the range (whole file by default): reverse, unique, numeric, ignore case"),
+                    (":set so=N", "Keep N rows around the cursor (`[editor] scrolloff`)"),
+                    (":set cuc / nocuc", "Band the cursor's column"),
+                    (":set tt / nott", "Trim trailing whitespace on :w (`[editor] trim_trailing`)"),
+                    (":set bri / nobri", "Wrapped lines continue at their indent (breakindent)"),
+                    (":colorscheme <name>", "Syntax colours for the session: dracula github-dark github-light solarized-dark solarized-light gruvbox-dark, or a .tmTheme"),
+                ],
+            },
+            HelpSection {
+                title: "Editor - agent and selection",
+                bindings: vec![
+                    (
+                        "<leader> t c",
+                        "The agent writes doc comments for the function / type at the cursor (or the selection); a diff popup: y applies, n discards",
+                    ),
+                    ("<leader> t C", "The same for every undocumented public item in the file"),
+                    ("<leader> t a (visual)", "Queue the selection as context for the next chat turn"),
+                    ("<leader> t t (visual)", "Paste the selection into the inline terminal"),
+                ],
+            },
+            HelpSection {
                 title: "Editor - insert-mode aids",
                 bindings: vec![
                     (
@@ -3091,6 +3376,9 @@ impl Tab for EditorTab {
         if self.leader_m_pending {
             return Some(leader_sheet(self.leader_char, false, &["m"]));
         }
+        if self.leader_g_pending {
+            return Some(leader_sheet(self.leader_char, false, &["g"]));
+        }
         let path = leader_level(
             self.leader_pending,
             self.leader_w_pending,
@@ -3112,6 +3400,7 @@ impl Tab for EditorTab {
             self.leader_t_pending = false;
             self.leader_r_pending = false;
             self.leader_m_pending = false;
+            self.leader_g_pending = false;
             self.leader_tab_pending = false;
             return owned;
         }
@@ -3159,6 +3448,12 @@ impl EditorTab {
     fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
         if self.dap_picker.is_some() || self.dap_exception_picker.is_some() {
             return ("Here: debug picker", EDITOR_PICKER_HERE);
+        }
+        if self.popup.is_some() {
+            return ("Here: popup", pass2::EDITOR_POPUP_HERE);
+        }
+        if self.tree_prompt.is_some() {
+            return ("Here: file tree prompt", pass2::EDITOR_TREE_PROMPT_HERE);
         }
         if self.picker.is_some() {
             return ("Here: location picker", EDITOR_LSP_PICKER_HERE);
@@ -3246,6 +3541,38 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Set a mark (m{A-Z}: global), jump to its line / exact spot; '' back",
     ),
     ("]d / [d", "diagnostic", "Next / previous diagnostic, wrapping"),
+    (
+        "gl / <leader> r e",
+        "diagnostics",
+        "Every diagnostic on the line, in full, in a popup (y copies)",
+    ),
+    ("]c / [c", "hunk", "Next / previous git hunk, wrapping"),
+    (
+        "<leader> g",
+        "git",
+        "s stage hunk, r reset hunk, p preview hunk, b blame, B line blame",
+    ),
+    (
+        "gv gi g; g,",
+        "vim",
+        "Reselect, insert where you left off, older / newer change",
+    ),
+    (
+        "== / gqq",
+        "reindent / reflow",
+        "Reindent the line (={motion}, gg=G) / reflow it to [editor] textwidth (gq{motion}, gqip)",
+    ),
+    (
+        "<leader> = / -",
+        "increment",
+        "Add / subtract 1 (5 <leader> = adds 5): decimal, hex, binary",
+    ),
+    ("<leader> ,", "buffers", "Buffer picker, last used first"),
+    (
+        "<leader> t c / t C",
+        "comment",
+        "The agent writes doc comments (the code at the cursor / the file); y applies",
+    ),
     ("gr", "references", "LSP references in a picker"),
     (
         "<leader> r",
@@ -3317,6 +3644,11 @@ const EDITOR_INSERT_HERE: &[kludge_tab_api::HereKey] = &[
         "indent",
         "Auto-indent: copy the indent, one more after { ( [; between {} three lines",
     ),
+    (
+        "Tab / S-Tab",
+        "snippet",
+        "In a snippet: the next / previous placeholder (typing replaces it; $0 ends)",
+    ),
     ("PgUp / PgDn", "page", "Page up / down"),
     (
         "F4",
@@ -3336,9 +3668,29 @@ const EDITOR_VISUAL_HERE: &[kludge_tab_api::HereKey] = &[
     ("d / x", "delete", "Delete the selection"),
     ("c", "change", "Delete the selection and insert"),
     ("> / <", "indent", "Indent / outdent the selected lines"),
+    (
+        "= / gq",
+        "reindent / reflow",
+        "Reindent the selected lines / reflow them to [editor] textwidth",
+    ),
     ("gc", "comment", "Toggle comments on the selected lines"),
     ("S{char}", "surround", "Surround the selection: S\" S) St<div>"),
     (":", "command", "An ex command over the selection (:'<,'>s/a/b/)"),
+    (
+        "<leader> t a",
+        "to chat",
+        "Queue the selection as context for the next chat turn",
+    ),
+    (
+        "<leader> t t",
+        "to terminal",
+        "Paste the selection into the inline terminal (bracketed)",
+    ),
+    (
+        "<leader> t c",
+        "comment",
+        "The agent writes doc comments for the selection (diff preview, y applies)",
+    ),
     (
         "i... / a...",
         "object",
@@ -3407,6 +3759,22 @@ const EDITOR_EXPLORER_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     (".", "hidden", "Show / hide hidden files"),
     ("R", "refresh", "Re-read the tree from disk"),
+    (
+        "a",
+        "new",
+        "New file in the selected directory (a trailing / makes a directory)",
+    ),
+    (
+        "r",
+        "rename",
+        "Rename the file / directory; open buffers follow it",
+    ),
+    (
+        "d",
+        "delete",
+        "Delete (asks; to the trash when `trash` is on PATH); its buffers close",
+    ),
+    ("y", "copy path", "Copy the path to the clipboard"),
     ("S-Left / S-Right", "resize", "Narrow / widen the sidebar"),
     ("<leader> l / Esc", "leave", "Back to the panes"),
     ("<leader> e", "close", "Hide the sidebar"),
@@ -3472,6 +3840,22 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("]", "jump forward"),
     ("m p", "markdown preview"),
     ("m o", "open in md viewer"),
+    (",", "buffer picker"),
+    ("=", "increment number"),
+    ("-", "decrement number"),
+    ("g s", "stage hunk"),
+    ("g r", "reset hunk"),
+    ("g p", "preview hunk"),
+    ("g b", "blame line"),
+    ("g B", "toggle line blame"),
+    ("r h", "toggle inlay hints"),
+    ("r v", "toggle diagnostic text"),
+    ("r e", "line diagnostics float"),
+    ("r m", "recent files"),
+    ("t c", "comment code (agent)"),
+    ("t C", "comment file (agent)"),
+    ("t a", "selection to chat"),
+    ("t t", "selection to terminal"),
 ];
 
 
@@ -3499,6 +3883,7 @@ const LEADER_GROUPS: &[(&str, &str)] = &[
     ("t", "test"),
     ("r", "lsp"),
     ("m", "markdown"),
+    ("g", "git"),
 ];
 
 impl EditorTab {
@@ -3662,6 +4047,32 @@ impl EditorTab {
                 self.jump_forward();
                 true
             }
+            // `<leader> ,` — the buffer picker, last used first.
+            KeyCode::Char(',') => {
+                self.open_buffer_picker();
+                true
+            }
+            // `<leader> =` / `<leader> -` — increment / decrement the
+            // number at or after the cursor (vim's Ctrl-A / Ctrl-X); a
+            // count typed before the leader multiplies (`5 <leader> =`).
+            KeyCode::Char(c @ ('=' | '-')) => {
+                let n = self.pending_count.take().unwrap_or(1) as i64;
+                let d = if c == '=' { n } else { -n };
+                if let Some(b) = self.active_buffer_mut() {
+                    b.increment(d);
+                }
+                true
+            }
+            // `<leader> g ...` — git: stage / reset / preview hunk, blame.
+            KeyCode::Char('g') => {
+                self.leader_g_pending = true;
+                self.set_status(
+                    "git: s stage hunk | r reset hunk | p preview hunk | b blame | B line blame | Esc"
+                        .into(),
+                    StatusKind::Info,
+                );
+                true
+            }
             _ => false,
         }
     }
@@ -3697,6 +4108,12 @@ impl EditorTab {
     }
 
     fn handle_explorer_key(&mut self, key: &KeyEvent) {
+        // Pass 2: `a` new, `r` rename, `d` delete, `y` copy path.
+        if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+            if self.explorer_edit_key(key) {
+                return;
+            }
+        }
         let Some(ex) = self.explorer.as_mut() else { return };
 
         // Shift+arrow resize when explorer is focused.
@@ -3782,6 +4199,16 @@ impl EditorTab {
             // `f<Space>` finds a space, it doesn't arm the leader.
             .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal) && !b.awaiting_key())
             .unwrap_or(true)
+    }
+
+    /// The active buffer is in visual mode with nothing pending: the
+    /// leader arms there too (the selection chords).
+    fn is_visual_settled(&self) -> bool {
+        self.active_buffer().is_some_and(|b| {
+            matches!(b.editor.mode, edtui::EditorMode::Visual)
+                && !b.awaiting_key()
+                && !b.in_block_mode()
+        })
     }
 
     fn render_empty(&self, frame: &mut Frame, area: Rect) {
@@ -3904,14 +4331,37 @@ impl EditorTab {
         line_mode: LineNumberMode,
         opts: &RenderOpts,
     ) {
+        let git_col = u16::from(self.git_signs);
+        let signs = self
+            .buffers
+            .get(buf_idx)
+            .and_then(|b| self.git_signs_for(&b.path))
+            .cloned();
         let Some(buf) = self.buffers.get_mut(buf_idx) else { return };
+        // Per buffer: plain mode drops the bracket colours, an
+        // `.editorconfig` sets the tab width.
+        let mut buf_opts;
+        let opts = if buf.plain_mode().is_some() || buf.editorconfig().render_tab_width().is_some()
+        {
+            buf_opts = opts.clone();
+            if buf.plain_mode().is_some() {
+                buf_opts.bracket_pairs = false;
+                buf_opts.inlay_hints = false;
+            }
+            if let Some(tw) = buf.editorconfig().render_tab_width() {
+                buf_opts.tab_width = tw.min(16);
+            }
+            &buf_opts
+        } else {
+            opts
+        };
 
         // No outer Block here. The Buffer's own `render_with_focus`
         // draws a thin pane border, and its modeline carries path /
         // dirty / branch / LSP / focus indication — wrapping it in a
         // second titled Block produced a double border + duplicate
         // path. Pane focus is shown by the modeline's mode badge color.
-        let fold_col = u16::from(self.fold_gutter);
+        let fold_col = u16::from(self.fold_gutter) + git_col;
         let (gutter, body) = if matches!(line_mode, LineNumberMode::Off) && fold_col == 0 {
             (None, area)
         } else {
@@ -3935,11 +4385,40 @@ impl EditorTab {
         // After the buffer: the gutter reads the rows it actually drew
         // (scroll, wrap and closed folds included).
         if let Some(g) = gutter {
-            render_gutter(frame, g, buf, line_mode, focused, self.fold_gutter);
+            let git = (git_col > 0).then_some(signs.as_ref());
+            render_gutter(frame, g, buf, line_mode, focused, self.fold_gutter, git);
         }
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
+        // The file tree's prompt / delete confirm.
+        if let Some((kind, input)) = &self.tree_prompt {
+            let (label, show) = match kind {
+                pass2::TreePrompt::New(dir) => (
+                    format!(" new in {} (trailing / = directory): ", short_path(dir, 40)),
+                    true,
+                ),
+                pass2::TreePrompt::Rename(p) => (format!(" rename {} to: ", short_path(p, 40)), true),
+                pass2::TreePrompt::Delete(p) => (
+                    format!(" delete {}? y / n", short_path(p, 60)),
+                    false,
+                ),
+            };
+            let mut spans = vec![Span::styled(label, Style::default().fg(Color::LightCyan))];
+            if show {
+                spans.push(Span::styled(
+                    input.clone(),
+                    Style::default().fg(Color::White).bold(),
+                ));
+            }
+            let line = Line::from(spans);
+            let w = line.width() as u16;
+            frame.render_widget(Paragraph::new(line), area);
+            if show {
+                kludge_tab_api::place_cursor(frame, area, area.x.saturating_add(w), area.y);
+            }
+            return;
+        }
         if let Some(name) = &self.rename_prompt {
             let line = Line::from(vec![
                 Span::styled(" rename to: ", Style::default().fg(Color::LightCyan)),
@@ -3984,6 +4463,8 @@ fn render_gutter(
     mode: LineNumberMode,
     focused: bool,
     fold_gutter: bool,
+    // `Some`: the git sign column is on (with this file's signs, if any).
+    git: Option<Option<&BTreeMap<usize, gutter_git::Sign>>>,
 ) {
     let cursor_row = buf.editor.cursor.row;
     let dim = Style::default().fg(Color::DarkGray);
@@ -3995,8 +4476,9 @@ fn render_gutter(
     let bp_style = Style::default().fg(Color::LightRed).bold();
     let exec_style = Style::default().fg(Color::LightYellow).bold();
     let text = buf.text_area();
-    // Columns: DAP glyph, fold marker (optional), number + one space.
-    let fixed = 1 + usize::from(fold_gutter);
+    // Columns: git sign (optional), DAP glyph, fold marker (optional),
+    // number + one space.
+    let fixed = 1 + usize::from(fold_gutter) + usize::from(git.is_some());
     let number_width = (area.width as usize).saturating_sub(fixed + 1);
     let folds = buf.folds();
     let hidden = &buf.editor.hidden;
@@ -4009,7 +4491,20 @@ fn render_gutter(
         if !first {
             continue;
         }
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(3);
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(4);
+        if let Some(signs) = git {
+            spans.push(match signs.and_then(|s| s.get(&row)) {
+                Some(s) => {
+                    let color = match s {
+                        gutter_git::Sign::Added => Color::Green,
+                        gutter_git::Sign::Changed => Color::Yellow,
+                        gutter_git::Sign::Deleted => Color::Red,
+                    };
+                    Span::styled(s.glyph(), Style::default().fg(color))
+                }
+                None => Span::raw(" "),
+            });
+        }
         let file_line = (row + 1) as u32;
         spans.push(if buf.dap_exec_line == Some(file_line) {
             Span::styled(">", exec_style)
@@ -4754,6 +5249,9 @@ struct WorkspaceData {
     /// `m{A-Z}` marks: letter -> (path, row, col).
     #[serde(default)]
     marks: BTreeMap<String, (String, usize, usize)>,
+    /// The project's recent files, newest first (`<leader> r m`).
+    #[serde(default)]
+    recent: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -6998,7 +7496,10 @@ mod which_key_tests {
         assert_eq!(keys(&sheet), vec!["n", "p"]);
         let sheet = leader_sheet(' ', false, leader_level(false, false, false, true).unwrap());
         assert_eq!(sheet.level, "leader/t");
-        assert_eq!(keys(&sheet), vec!["s"]);
+        let ks = keys(&sheet);
+        for want in ["s", "c", "C", "a", "t"] {
+            assert!(ks.contains(&want), "`t {want}` missing from {ks:?}");
+        }
     }
 
     #[test]
@@ -7082,6 +7583,7 @@ mod set_decoration_tests {
             tab_width: 4,
             wrap: true,
             unicode_glyphs: false,
+            ..RenderOpts::default()
         };
         let configured = opts.clone();
         (opts, configured)
@@ -7248,3 +7750,6 @@ mod short_path_tests {
 
 #[cfg(test)]
 mod daily_tests;
+
+#[cfg(test)]
+mod pass2_tests;

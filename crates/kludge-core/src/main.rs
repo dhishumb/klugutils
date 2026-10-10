@@ -1,3 +1,4 @@
+mod agent_oneshot;
 mod app;
 mod bundle;
 mod chat;

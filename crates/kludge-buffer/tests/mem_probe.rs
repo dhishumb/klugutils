@@ -58,6 +58,7 @@ fn opts() -> RenderOpts {
         tab_width: 2,
         wrap: true,
         unicode_glyphs: false,
+        ..RenderOpts::default()
     }
 }
 

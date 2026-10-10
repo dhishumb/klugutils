@@ -29,3 +29,9 @@ serde_json = "1.0.149"
 # `:s` substitute and the project replace's apply step. Already in the tree
 # (kludge-core, ignore, globset) - zero added bytes.
 regex = "1"
+
+[dev-dependencies]
+# The host table test opens buffers the way the Editor and the Files tab
+# do (`Buffer::open` needs an `LspManager`, which needs a runtime). Already
+# in the tree (kludge-lsp) - test-only.
+tokio = { version = "1.52.1", features = ["rt-multi-thread"] }

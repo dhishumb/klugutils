@@ -70,6 +70,51 @@ fn opens_block(before: &[char], ext: Option<&str>) -> bool {
     }
 }
 
+/// vim's `=` over rows `a..=b` of `rows`: each non-blank row gets the
+/// previous non-blank row's indent, one `unit` more after a line ending
+/// in `{ ( [` (`:` in Python / YAML), one less when it starts with a
+/// closer; blank rows become empty. Returns the new rows `a..=b`.
+#[must_use]
+pub fn reindent(rows: &[String], a: usize, b: usize, unit: &str, ext: Option<&str>) -> Vec<String> {
+    let b = b.min(rows.len().saturating_sub(1));
+    let mut out: Vec<String> = Vec::with_capacity(b + 1 - a.min(b + 1));
+    // The reference line above the range, as it stands.
+    let mut prev: Option<String> = rows[..a.min(rows.len())]
+        .iter()
+        .rev()
+        .find(|r| !r.trim().is_empty())
+        .cloned();
+    for row in rows.iter().take(b + 1).skip(a) {
+        let body = row.trim_start_matches([' ', '\t']);
+        if body.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut indent: String = match &prev {
+            Some(p) => {
+                let chars: Vec<char> = p.chars().collect();
+                let mut ind: String = leading_ws(&chars).iter().collect();
+                if opens_block(&chars, ext) {
+                    ind.push_str(unit);
+                }
+                ind
+            }
+            None => String::new(),
+        };
+        if body.starts_with(['}', ')', ']']) {
+            if let Some(s) = indent.strip_suffix(unit) {
+                indent = s.to_string();
+            } else {
+                indent.pop();
+            }
+        }
+        let line = format!("{indent}{body}");
+        prev = Some(line.clone());
+        out.push(line);
+    }
+    out
+}
+
 /// What `Enter` at `col` of `row` turns the row into, and where the
 /// cursor goes (`(row offset, col)` within the returned rows).
 ///

@@ -282,12 +282,27 @@ pub(crate) fn line_into_highlighted_spans_with_selections<'a>(
 /// let index = find_position_in_wrapped_spans(&wrapped_spans, 6, 5);
 /// assert_eq!(index, Index2::new(1, 1));
 /// ```
+#[cfg_attr(not(test), allow(dead_code))] // KLUDGE-PATCH: breakindent
 pub(super) fn find_position_in_wrapped_spans(
     wrapped_spans: &[Vec<Span>],
     col_index: usize,
     max_width: usize,
     tab_width: usize,
 ) -> Index2 {
+    // KLUDGE-PATCH: breakindent — the indent-aware lookup with none.
+    find_position_in_wrapped_spans_indent(wrapped_spans, col_index, max_width, tab_width, 0)
+}
+
+// KLUDGE-PATCH: breakindent — `find_position_in_wrapped_spans` where the
+// rows after the first are drawn `indent` cells to the right.
+pub(super) fn find_position_in_wrapped_spans_indent(
+    wrapped_spans: &[Vec<Span>],
+    col_index: usize,
+    max_width: usize,
+    tab_width: usize,
+    indent: usize,
+) -> Index2 {
+    let shift = |row: usize| if row > 0 { indent } else { 0 };
     if wrapped_spans.is_empty() {
         return Index2::new(0, col_index);
     }
@@ -300,7 +315,7 @@ pub(super) fn find_position_in_wrapped_spans(
 
         if char_pos <= max_char_pos {
             let col = unicode_width_position_in_spans(spans, char_pos, tab_width);
-            return Index2::new(row, col);
+            return Index2::new(row, col + shift(row)); // KLUDGE-PATCH: breakindent
         }
 
         if row + 1 < wrapped_spans.len() {
@@ -313,10 +328,11 @@ pub(super) fn find_position_in_wrapped_spans(
         None => 0,
     };
 
-    if last_span_width >= max_width {
-        Index2::new(wrapped_spans.len(), 0)
+    let last = wrapped_spans.len().saturating_sub(1); // KLUDGE-PATCH: breakindent
+    if last_span_width + shift(last) >= max_width {
+        Index2::new(wrapped_spans.len(), indent)
     } else {
-        Index2::new(wrapped_spans.len().saturating_sub(1), last_span_width)
+        Index2::new(last, last_span_width + shift(last))
     }
 }
 

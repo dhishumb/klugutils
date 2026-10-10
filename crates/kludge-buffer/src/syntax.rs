@@ -61,6 +61,118 @@ fn highlighter() -> &'static Highlighter<'static> {
     H.get_or_init(|| Highlighter::new(theme()))
 }
 
+/// The colour schemes `[editor] theme` / `:colorscheme` know by name
+/// (any other two-face / bat theme name works too, lowercased with `-`
+/// for spaces, as does a path to a `.tmTheme`).
+pub const THEME_NAMES: &[&str] = &[
+    "dracula",
+    "github-dark",
+    "github-light",
+    "solarized-dark",
+    "solarized-light",
+    "gruvbox-dark",
+];
+
+/// A loaded colour scheme: the theme and its highlighter, both living for
+/// the process (loaded once per name). Cheap to clone and compare.
+#[derive(Clone, Copy)]
+pub struct ThemeRef {
+    pub name: &'static str,
+    theme: &'static Theme,
+    hl: &'static Highlighter<'static>,
+}
+
+impl std::fmt::Debug for ThemeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ThemeRef({})", self.name)
+    }
+}
+
+impl PartialEq for ThemeRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.theme, other.theme)
+    }
+}
+
+impl Default for ThemeRef {
+    fn default() -> Self {
+        Self {
+            name: "dracula",
+            theme: theme(),
+            hl: highlighter(),
+        }
+    }
+}
+
+impl ThemeRef {
+    /// The theme itself.
+    #[must_use]
+    pub fn theme(&self) -> &'static Theme {
+        self.theme
+    }
+}
+
+const GITHUB_DARK: &str = include_str!("themes/github-dark.tmTheme");
+
+fn bundled_theme(name: &str) -> Option<Theme> {
+    use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
+    let want = match name {
+        "github-dark" => {
+            let mut r = std::io::Cursor::new(GITHUB_DARK.as_bytes());
+            return syntect::highlighting::ThemeSet::load_from_reader(&mut r).ok();
+        }
+        "dracula" => EmbeddedThemeName::Dracula,
+        "github-light" | "github" => EmbeddedThemeName::Github,
+        "solarized-dark" => EmbeddedThemeName::SolarizedDark,
+        "solarized-light" => EmbeddedThemeName::SolarizedLight,
+        "gruvbox-dark" => EmbeddedThemeName::GruvboxDark,
+        other => *EmbeddedLazyThemeSet::theme_names().iter().find(|n| {
+            let n = n.as_name().to_lowercase().replace([' ', '_', '.'], "-");
+            n == other
+        })?,
+    };
+    Some(two_face::theme::extra().get(want).clone())
+}
+
+/// Load the colour scheme `name` (a [`THEME_NAMES`] entry, another bat
+/// theme name, or a path to a `.tmTheme`), once per name.
+pub fn theme_named(name: &str) -> Result<ThemeRef, String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static LOADED: OnceLock<Mutex<HashMap<String, ThemeRef>>> = OnceLock::new();
+    let key = name.trim().to_string();
+    if key.is_empty() || key == "dracula" {
+        return Ok(ThemeRef::default());
+    }
+    let map = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(t) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(*t);
+    }
+    let theme = if key.ends_with(".tmTheme") || key.contains('/') {
+        let path = if let Some(rest) = key.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(rest))
+                .unwrap_or_else(|| std::path::PathBuf::from(&key))
+        } else {
+            std::path::PathBuf::from(&key)
+        };
+        syntect::highlighting::ThemeSet::get_theme(&path)
+            .map_err(|e| format!("theme {key}: {e}"))?
+    } else {
+        bundled_theme(&key.to_lowercase()).ok_or_else(|| {
+            format!("unknown theme `{key}` - one of {}", THEME_NAMES.join(", "))
+        })?
+    };
+    let theme: &'static Theme = Box::leak(Box::new(theme));
+    let hl: &'static Highlighter<'static> = Box::leak(Box::new(Highlighter::new(theme)));
+    let name: &'static str = Box::leak(key.clone().into_boxed_str());
+    let t = ThemeRef { name, theme, hl };
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, t);
+    Ok(t)
+}
+
 /// Grammar for a bare extension (`"rs"`, `"toml"`), `None` when unknown.
 pub fn syntax_for_ext(ext: &str) -> Option<&'static SyntaxReference> {
     let ss = syntax_set();
@@ -100,8 +212,14 @@ fn is_plain(s: &SyntaxReference) -> bool {
 /// terminal's palette.
 #[must_use]
 pub fn to_ratatui_style(style: SynStyle) -> Style {
+    to_ratatui_style_with(style, theme())
+}
+
+/// [`to_ratatui_style`] for spans highlighted with `theme`.
+#[must_use]
+pub fn to_ratatui_style_with(style: SynStyle, theme: &Theme) -> Style {
     let mut s = Style::default();
-    let default_fg = theme().settings.foreground;
+    let default_fg = theme.settings.foreground;
     let fg = style.foreground;
     if default_fg != Some(fg) {
         s = s.fg(Color::Rgb(fg.r, fg.g, fg.b));
@@ -178,6 +296,7 @@ pub struct SyntaxCache {
     spans: BTreeMap<usize, Vec<SynSpan>>,
     tail: Option<(usize, LineState)>,
     parses: usize,
+    theme: ThemeRef,
     /// Keep every materialised row (the pre-window behaviour). Test-only:
     /// it is the reference the windowed output is compared against.
     #[cfg(test)]
@@ -202,6 +321,7 @@ impl SyntaxCache {
             spans: BTreeMap::new(),
             tail: None,
             parses: 0,
+            theme: ThemeRef::default(),
             #[cfg(test)]
             unbounded: false,
         }
@@ -211,6 +331,21 @@ impl SyntaxCache {
     #[must_use]
     pub fn syntax(&self) -> Option<&'static SyntaxReference> {
         self.syntax
+    }
+
+    /// The colour scheme in use.
+    #[must_use]
+    pub fn theme(&self) -> ThemeRef {
+        self.theme
+    }
+
+    /// Switch colour scheme. A different one drops everything cached
+    /// (spans carry their colours, highlight state its scope stack).
+    pub fn set_theme(&mut self, theme: ThemeRef) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.clear();
+        }
     }
 
     /// Switch grammar. A different one drops everything cached.
@@ -326,7 +461,8 @@ impl SyntaxCache {
                 .any(|w| row + SPAN_SLACK >= w.start && row < w.end + SPAN_SLACK)
         };
         let ss = syntax_set();
-        let h = highlighter();
+        let h = self.theme.hl;
+        let th = self.theme.theme;
         let mut text = String::new();
 
         // 1. Extend the parsed prefix, materialising window rows on the way.
@@ -343,7 +479,7 @@ impl SyntaxCache {
                     self.checkpoints.push(st.clone());
                 }
                 let chars = row_slice(lines, row);
-                let spans = parse_chars(&mut st, chars, &mut text, ss, h);
+                let spans = parse_chars(&mut st, chars, &mut text, ss, h, th);
                 self.parses += 1;
                 self.hashes.push(hash_chars(chars));
                 if keep(row) && !self.spans.contains_key(&row) {
@@ -384,7 +520,8 @@ impl SyntaxCache {
         text: &mut String,
     ) {
         let ss = syntax_set();
-        let h = highlighter();
+        let h = self.theme.hl;
+        let th = self.theme.theme;
         let k = (a / CHECKPOINT_EVERY).min(self.checkpoints.len().saturating_sub(1));
         let cp_row = k * CHECKPOINT_EVERY;
         let (mut row, mut st) = match self.tail.take() {
@@ -396,7 +533,7 @@ impl SyntaxCache {
         };
         while row < b {
             let chars = row_slice(lines, row);
-            let spans = parse_chars(&mut st, chars, text, ss, h);
+            let spans = parse_chars(&mut st, chars, text, ss, h, th);
             self.parses += 1;
             if keep(row) && !self.spans.contains_key(&row) {
                 self.spans.insert(row, spans);
@@ -426,6 +563,7 @@ fn parse_chars(
     text: &mut String,
     ss: &SyntaxSet,
     h: &Highlighter<'_>,
+    th: &Theme,
 ) -> Vec<SynSpan> {
     if chars.len() > MAX_PARSE_CHARS {
         return Vec::new();
@@ -433,10 +571,16 @@ fn parse_chars(
     text.clear();
     text.extend(chars.iter());
     text.push('\n');
-    parse_row(st, text, ss, h)
+    parse_row(st, text, ss, h, th)
 }
 
-fn parse_row(st: &mut LineState, text: &str, ss: &SyntaxSet, h: &Highlighter<'_>) -> Vec<SynSpan> {
+fn parse_row(
+    st: &mut LineState,
+    text: &str,
+    ss: &SyntaxSet,
+    h: &Highlighter<'_>,
+    th: &Theme,
+) -> Vec<SynSpan> {
     let Ok(ops) = st.parse.parse_line(text, ss) else {
         return Vec::new();
     };
@@ -448,7 +592,7 @@ fn parse_row(st: &mut LineState, text: &str, ss: &SyntaxSet, h: &Highlighter<'_>
         if n == 0 {
             continue;
         }
-        let style = to_ratatui_style(style);
+        let style = to_ratatui_style_with(style, th);
         if style != Style::default() {
             match out.last_mut() {
                 Some(last) if last.cols.end == col && last.style == style => last.cols.end += n,
@@ -509,6 +653,41 @@ mod tests {
         );
         assert_ne!(name(syntax_for(Path::new("x.ts"), "")), "<plain>");
         assert!(syntax_for(Path::new("notes.txt"), "hello").is_none());
+    }
+
+    /// Plan test 7 (themes): a keyword's colour follows the scheme, every
+    /// named scheme loads, a bad name says which ones exist, and a
+    /// `.tmTheme` path loads.
+    #[test]
+    fn themes_switch_the_span_colours() {
+        let lines = Lines::from("fn main() { let x = \"s\"; }");
+        let style_with = |t: ThemeRef| {
+            let mut c = SyntaxCache::new();
+            c.set_syntax(syntax_for_ext("rs"));
+            c.set_theme(t);
+            c.ensure(&lines, &[0..1]);
+            c.spans(0).unwrap().first().unwrap().style
+        };
+        let dracula = style_with(ThemeRef::default());
+        let gruvbox = style_with(theme_named("gruvbox-dark").unwrap());
+        let github = style_with(theme_named("github-dark").unwrap());
+        assert_ne!(dracula, gruvbox, "`fn` is coloured by the theme");
+        assert_ne!(gruvbox, github);
+        for n in THEME_NAMES {
+            assert!(theme_named(n).is_ok(), "{n} loads");
+        }
+        assert!(theme_named("nord").is_ok(), "other bat themes by name");
+        let err = theme_named("no-such-theme").unwrap_err();
+        assert!(err.contains("gruvbox-dark"), "{err}");
+        // Same name, same theme: loaded once.
+        assert_eq!(theme_named("gruvbox-dark").unwrap(), theme_named("gruvbox-dark").unwrap());
+        let dir = std::env::temp_dir().join(format!("kludge-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mine.tmTheme");
+        std::fs::write(&path, GITHUB_DARK).unwrap();
+        let mine = theme_named(path.to_str().unwrap()).unwrap();
+        assert_eq!(style_with(mine), github, "a .tmTheme path loads");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -40,7 +40,8 @@ use super::{LspReply, SymbolEntry};
 use lsp_types::{
     DocumentFormattingParams, DocumentSymbol, DocumentSymbolClientCapabilities,
     DocumentSymbolParams, DocumentSymbolResponse, DynamicRegistrationClientCapabilities,
-    FormattingOptions, Location, OneOf, ReferenceContext, ReferenceParams,
+    FormattingOptions, InlayHint, InlayHintClientCapabilities, InlayHintParams, Location, OneOf,
+    ReferenceContext, ReferenceParams, TextDocumentSyncCapability, TextDocumentSyncKind,
     RenameClientCapabilities, RenameParams, SymbolInformation, SymbolKind, TextEdit,
     WorkspaceClientCapabilities, WorkspaceEdit, WorkspaceEditClientCapabilities,
     WorkspaceSymbolClientCapabilities, WorkspaceSymbolParams, WorkspaceSymbolResponse,
@@ -64,10 +65,23 @@ pub enum ServerCmd {
         uri: Url,
         diag_tx: std_mpsc::Sender<Vec<lsp_types::Diagnostic>>,
     },
+    /// `text` is the whole new document; `edit`, when the sender knows
+    /// it, the one changed range (in the old text) and what replaced it.
+    /// The actor sends the range to a server that syncs incrementally,
+    /// the full text otherwise.
     DidChange {
         uri: Url,
         text: String,
         version: i32,
+        edit: Option<(Range, String)>,
+    },
+    /// `textDocument/inlayHint` for `range`. Answered `Unsupported` at
+    /// once when the server has no `inlayHintProvider` (the doc side
+    /// normally doesn't even send it then).
+    InlayHints {
+        uri: Url,
+        range: Range,
+        response_tx: std_mpsc::Sender<LspReply<Vec<InlayHint>>>,
     },
     DidClose {
         uri: Url,
@@ -147,6 +161,7 @@ pub enum Cap {
     Formatting,
     DocumentSymbol,
     WorkspaceSymbol,
+    InlayHint,
 }
 
 impl Cap {
@@ -158,7 +173,20 @@ impl Cap {
             Self::Formatting => "formatting",
             Self::DocumentSymbol => "document symbols",
             Self::WorkspaceSymbol => "workspace symbols",
+            Self::InlayHint => "inlay hints",
         }
+    }
+}
+
+/// Whether the server syncs documents incrementally (`textDocumentSync`
+/// as a kind or as options with `change`).
+pub fn syncs_incrementally(caps: &ServerCapabilities) -> bool {
+    match &caps.text_document_sync {
+        Some(TextDocumentSyncCapability::Kind(k)) => *k == TextDocumentSyncKind::INCREMENTAL,
+        Some(TextDocumentSyncCapability::Options(o)) => {
+            o.change == Some(TextDocumentSyncKind::INCREMENTAL)
+        }
+        None => false,
     }
 }
 
@@ -177,6 +205,7 @@ pub fn advertises(caps: &ServerCapabilities, cap: Cap) -> bool {
         Cap::Formatting => one_of(&caps.document_formatting_provider),
         Cap::DocumentSymbol => one_of(&caps.document_symbol_provider),
         Cap::WorkspaceSymbol => one_of(&caps.workspace_symbol_provider),
+        Cap::InlayHint => one_of(&caps.inlay_hint_provider),
     }
 }
 
@@ -269,6 +298,18 @@ pub struct ServerHandle {
     pub cmd_tx: mpsc::UnboundedSender<ServerCmd>,
     /// `FOLD_*`: unknown until `initialize` answers.
     folding: Arc<AtomicU8>,
+    /// `FOLD_*` for `inlayHintProvider`.
+    inlay: Arc<AtomicU8>,
+    /// `FOLD_*` for incremental text sync (`FOLD_YES` = incremental).
+    sync: Arc<AtomicU8>,
+}
+
+fn tri(v: &AtomicU8) -> Option<bool> {
+    match v.load(Ordering::Relaxed) {
+        FOLD_YES => Some(true),
+        FOLD_NO => Some(false),
+        _ => None,
+    }
 }
 
 /// What the server answered to `initialize`, for the capability checks.
@@ -278,11 +319,18 @@ impl ServerHandle {
     /// `Some(false)` once the server said it can't fold; `None` while
     /// it's still starting.
     pub fn supports_folding(&self) -> Option<bool> {
-        match self.folding.load(Ordering::Relaxed) {
-            FOLD_YES => Some(true),
-            FOLD_NO => Some(false),
-            _ => None,
-        }
+        tri(&self.folding)
+    }
+
+    /// `Some(true)` once the server advertised `inlayHintProvider`;
+    /// `None` while it's still starting.
+    pub fn supports_inlay_hints(&self) -> Option<bool> {
+        tri(&self.inlay)
+    }
+
+    /// `Some(true)` when the server syncs incrementally.
+    pub fn syncs_incrementally(&self) -> Option<bool> {
+        tri(&self.sync)
     }
 }
 
@@ -292,6 +340,10 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
     let subs: DiagSubs = Arc::new(Mutex::new(HashMap::new()));
     let folding = Arc::new(AtomicU8::new(FOLD_UNKNOWN));
     let folding_for_actor = folding.clone();
+    let inlay = Arc::new(AtomicU8::new(FOLD_UNKNOWN));
+    let inlay_for_actor = inlay.clone();
+    let sync = Arc::new(AtomicU8::new(FOLD_UNKNOWN));
+    let sync_for_actor = sync.clone();
     let caps: Caps = Arc::new(Mutex::new(None));
     let caps_for_actor = caps.clone();
 
@@ -391,10 +443,15 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
                     FOLD_NO
                 };
                 folding_for_actor.store(v, Ordering::Relaxed);
+                let yes = |b: bool| if b { FOLD_YES } else { FOLD_NO };
+                inlay_for_actor.store(yes(advertises(&c, Cap::InlayHint)), Ordering::Relaxed);
+                sync_for_actor.store(yes(syncs_incrementally(&c)), Ordering::Relaxed);
                 *caps_for_actor.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
             }
             Err(_) => {
                 folding_for_actor.store(FOLD_NO, Ordering::Relaxed);
+                inlay_for_actor.store(FOLD_NO, Ordering::Relaxed);
+                sync_for_actor.store(FOLD_NO, Ordering::Relaxed);
                 return;
             }
         }
@@ -404,7 +461,12 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     });
 
-    ServerHandle { cmd_tx, folding }
+    ServerHandle {
+        cmd_tx,
+        folding,
+        inlay,
+        sync,
+    }
 }
 
 fn stdin_to_async_write(stdin: tokio::process::ChildStdin) -> impl futures::io::AsyncWrite {
@@ -460,6 +522,10 @@ async fn init_server(
                 dynamic_registration: Some(false),
                 hierarchical_document_symbol_support: Some(true),
                 ..DocumentSymbolClientCapabilities::default()
+            }),
+            inlay_hint: Some(InlayHintClientCapabilities {
+                dynamic_registration: Some(false),
+                resolve_support: None,
             }),
             ..Default::default()
         }),
@@ -681,14 +747,55 @@ async fn run_actor(
             ServerCmd::Subscribe { uri, diag_tx } => {
                 subs.lock().unwrap_or_else(|e| e.into_inner()).entry(uri).or_default().push(diag_tx);
             }
-            ServerCmd::DidChange { uri, text, version } => {
-                let _ = server.did_change(DidChangeTextDocumentParams {
-                    text_document: VersionedTextDocumentIdentifier { uri, version },
-                    content_changes: vec![TextDocumentContentChangeEvent {
+            ServerCmd::DidChange {
+                uri,
+                text,
+                version,
+                edit,
+            } => {
+                let incremental = caps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(syncs_incrementally);
+                let change = match edit {
+                    Some((range, new_text)) if incremental => TextDocumentContentChangeEvent {
+                        range: Some(range),
+                        range_length: None,
+                        text: new_text,
+                    },
+                    _ => TextDocumentContentChangeEvent {
                         range: None,
                         range_length: None,
                         text,
-                    }],
+                    },
+                };
+                let _ = server.did_change(DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier { uri, version },
+                    content_changes: vec![change],
+                });
+            }
+            ServerCmd::InlayHints {
+                uri,
+                range,
+                response_tx,
+            } => {
+                if !offers(Cap::InlayHint) {
+                    let _ = response_tx.send(LspReply::Unsupported(Cap::InlayHint.label()));
+                    continue;
+                }
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = InlayHintParams {
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        text_document: TextDocumentIdentifier { uri },
+                        range,
+                    };
+                    let r = match s.inlay_hint(params).await {
+                        Ok(v) => LspReply::Ok(v.unwrap_or_default()),
+                        Err(e) => LspReply::Failed(e.to_string()),
+                    };
+                    let _ = response_tx.send(r);
                 });
             }
             ServerCmd::DidClose { uri } => {

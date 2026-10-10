@@ -503,14 +503,23 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
     slots.push(TabSlot::lazy(
         spec("editor", "Editor", TabRole::Editor),
         Box::new(move |s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
-            Box::new(EditorTab::new(
+            let mut editor = EditorTab::new(
                 s.lsp.clone(),
                 config.clone(),
                 s.kv.clone(),
                 Some(dap),
                 ctx.clone(),
                 s.docs.clone(),
-            )) as Box<dyn Tab>
+            );
+            // `<leader> t c`: a one-shot agent over the shared registry
+            // (the Ask modal's path - never the chat lock).
+            editor.set_agent(Arc::new(crate::agent_oneshot::RegistryAgent {
+                registry: s.agents_registry.clone(),
+                hub: s.hub.clone(),
+                rt: s.rt.clone(),
+                ctx: ctx.clone(),
+            }));
+            Box::new(editor) as Box<dyn Tab>
         }),
     ));
     slots.push(TabSlot::lazy(
@@ -1467,6 +1476,15 @@ impl App {
             }
             TabAction::ActivateTab(name) => {
                 self.activate_named(&name);
+            }
+            TabAction::AttachToChat(a) => {
+                // Per-session queue on the view (as the Ask modal's F2):
+                // no chat lock, nothing in the shared transcript yet.
+                self.chat_view.queue_attachment(a);
+                self.focus_chat();
+            }
+            TabAction::SendToTerminal(text) => {
+                self.send_to_terminal(&text);
             }
             TabAction::OpenScratch { name, text, ext } => {
                 if let Some(&idx) = self.roles.get(&TabRole::Editor) {
@@ -2462,6 +2480,19 @@ impl App {
     /// Spawns the pty lazily on the first transition out of Hidden; never
     /// drops the [`TerminalPane`] while the pty is alive, so going back to
     /// Hidden preserves the inner shell's state (history, cwd, scrollback).
+    /// `TabAction::SendToTerminal`: show the inline terminal (spawning it
+    /// on first use) and paste `text` into it - bracketed when the
+    /// program in it asked for that, so a shell doesn't run it line by
+    /// line.
+    pub(crate) fn send_to_terminal(&mut self, text: &str) {
+        if self.terminal.is_none() || self.terminal_state == TerminalState::Hidden {
+            self.cycle_terminal_state();
+        }
+        if let Some(t) = self.terminal.as_mut() {
+            t.handle_event(&Event::Paste(text.to_string()));
+        }
+    }
+
     fn cycle_terminal_state(&mut self) {
         if self.terminal.is_none() {
             match TerminalPane::spawn(14, 80, &self.ctx) {
@@ -4791,6 +4822,21 @@ mod glyph_guard_tests {
         }
         out.push(("editor:block".into(), snapshot(&mut app, W, H)));
         press(&mut app, KeyCode::Esc, NONE);
+        // Editor pass 2: the viewer popup (hunk preview / diagnostics
+        // float / comment diff) with end-of-line virtual text under it,
+        // and the file tree's prompt.
+        if let Some(&ed) = app.roles.get(&TabRole::Editor) {
+            let tab = app.tab_mut(ed).as_any_mut().unwrap();
+            tab.downcast_mut::<EditorTab>().unwrap().show_sample_popup();
+        }
+        out.push(("editor:popup".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
+        if let Some(&ed) = app.roles.get(&TabRole::Editor) {
+            let tab = app.tab_mut(ed).as_any_mut().unwrap();
+            tab.downcast_mut::<EditorTab>().unwrap().show_sample_tree_prompt();
+        }
+        out.push(("editor:tree-prompt".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
         // `:preview` on the README: the rendered markdown split.
         app.open_at(OpenTarget {
             path: dir.join("README.md"),
@@ -5779,6 +5825,7 @@ mod glyph_guard_tests {
             "search:indexing",
             "search:replace",
             "editor:picker",
+            "editor:popup",
             "process",
 
         ];
@@ -6762,6 +6809,44 @@ mod config_reload_tests {
             t.contains("\"a\": 1") && t.contains("response 200 GET /x"),
             "{t}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Editor pass 2, plan test 7: the Editor's visual `<leader> t a`
+    /// (`TabAction::AttachToChat`) lands in this session's chat queue and
+    /// focuses the chat; `<leader> t t` (`SendToTerminal`) opens the
+    /// inline terminal and the text reaches the pty.
+    #[test]
+    fn a_selection_reaches_the_chat_queue_and_the_pty() {
+        let dir = crate::search::test_dir("send-sel");
+        let mut a = test_app(test_services(), dir.clone());
+        let action = TabAction::AttachToChat(Attachment::Text {
+            label: "selection | a.rs:1-2".into(),
+            body: "fn a() {}".into(),
+        });
+        a.perform_action(action, &mut NoTty).unwrap();
+        let q = a.chat_view.pending_attachments();
+        assert_eq!(q.len(), 1);
+        assert!(matches!(&q[0], Attachment::Text { body, .. } if body == "fn a() {}"));
+        assert!(a.chat_focused);
+
+        a.perform_action(
+            TabAction::SendToTerminal("echo kludge-sent-$((40+2))\n".into()),
+            &mut NoTty,
+        )
+        .unwrap();
+        assert!(a.terminal.is_some());
+        assert!(a.terminal_state != TerminalState::Hidden, "the terminal is shown");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let t = a.terminal.as_mut().unwrap();
+            t.pump();
+            if t.screen_text().contains("kludge-sent-42") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{}", t.screen_text());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

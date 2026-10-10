@@ -143,6 +143,9 @@ impl Buffer {
     /// `Self` with its register clipboard installed on edtui.
     pub(super) fn installed(mut b: Self) -> Self {
         b.reinstall_registers();
+        // Every editable buffer is a full vim buffer: auto-indent,
+        // auto-pairs, `gq` at 80 - whichever host built it.
+        b.set_opts(crate::buffer::BufferOpts::vim_full());
         b
     }
 
@@ -199,18 +202,6 @@ impl Buffer {
         self.x.block.is_some()
     }
 
-    /// Local marks follow a text change (`last_sent_text` is the old text).
-    pub(super) fn shift_marks(&mut self, new: &str) {
-        if self.x.marks.is_empty() {
-            return;
-        }
-        if let Some((first, last_old)) = changed_rows(&self.last_sent_text, new) {
-            let delta =
-                new.split('\n').count() as isize - self.last_sent_text.split('\n').count() as isize;
-            self.x.marks.shift(first, last_old, delta);
-        }
-    }
-
     pub(super) fn note_jump(&mut self, from: Index2) {
         self.x.last_jump_from = Some(from);
         self.x.jumps.push(from);
@@ -222,14 +213,12 @@ impl Buffer {
         self.text_rev += 1;
         self.decor_dirty = true;
         let new_text = String::from(self.editor.lines.clone());
-        self.shift_marks(&new_text);
+        self.track_change(&new_text);
         if !self.readonly {
             self.dirty = new_text != self.original_text;
         }
         self.publish_shared(&new_text);
-        if let Some(doc) = self.lsp.as_mut() {
-            doc.did_change(new_text.clone());
-        }
+        self.lsp_changed(&new_text);
         self.last_sent_text = new_text;
         self.refresh_folds();
     }
@@ -260,7 +249,11 @@ impl Buffer {
         }
     }
 
-    fn indent_unit_now(&self) -> String {
+    pub(super) fn indent_unit_now(&self) -> String {
+        // `.editorconfig` overrides the detected indent.
+        if let Some(unit) = self.p2.ec.indent_unit() {
+            return unit;
+        }
         let tab = if self.fold.tab_width == 0 {
             4
         } else {
@@ -488,6 +481,28 @@ impl Buffer {
                 self.editor.mode = EditorMode::Normal;
                 self.comment_rows(sel.start().row, sel.end().row);
             }
+            Command::Reindent { target, count } => {
+                if let Some((a, b)) = self.op_rows(target, count) {
+                    self.reindent_rows(a, b);
+                }
+            }
+            Command::Format { target, count } => {
+                if let Some((a, b)) = self.op_rows(target, count) {
+                    self.format_rows(a, b);
+                }
+            }
+            Command::ReindentVisual | Command::FormatVisual => {
+                let Some(sel) = self.editor.selection.take() else {
+                    return;
+                };
+                self.editor.mode = EditorMode::Normal;
+                let (a, b) = (sel.start().row, sel.end().row);
+                if matches!(cmd, Command::ReindentVisual) {
+                    self.reindent_rows(a, b);
+                } else {
+                    self.format_rows(a, b);
+                }
+            }
             Command::SurroundAdd {
                 target,
                 count,
@@ -579,6 +594,23 @@ impl Buffer {
             Command::DiagJump { next } => self.diag_jump(next),
             Command::References => self.request_references(),
             _ => {}
+        }
+    }
+
+    /// The rows an operator's target covers (a doubled operator: the
+    /// cursor's line and `count - 1` more).
+    fn op_rows(&mut self, target: OpTarget, count: usize) -> Option<(usize, usize)> {
+        match target {
+            OpTarget::Edtui(Target::Lines) => {
+                let r = self.editor.cursor.row;
+                Some((
+                    r,
+                    (r + count.max(1) - 1).min(self.editor.lines.len().saturating_sub(1)),
+                ))
+            }
+            t => self
+                .target_span(Operator::Delete, t, count)
+                .map(|s| (s.start.row, s.end.row)),
         }
     }
 
@@ -953,7 +985,7 @@ impl Buffer {
         true
     }
 
-    fn apply_subst(&mut self, rows: &[String], hits: &[Hit]) {
+    pub(super) fn apply_subst(&mut self, rows: &[String], hits: &[Hit]) {
         let new_rows = substitute::apply(rows, hits);
         let mut lines_hit: Vec<usize> = hits.iter().map(|h| h.row).collect();
         lines_hit.dedup();

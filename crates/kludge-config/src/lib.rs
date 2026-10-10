@@ -462,6 +462,37 @@ pub struct EditorConfig {
     /// LSP formatting after `:w`: `true`, `false`, or a list of
     /// extensions (`["rs", "py"]`).
     pub format_on_save: FormatOnSave,
+    /// Ask the language server for inlay hints (`: Type`, `name:`) and
+    /// draw them, dim, after the line (`<leader> r h` toggles).
+    pub inlay_hints: bool,
+    /// The line's first diagnostic as dim text after it: `"eol"` or
+    /// `"off"` (`<leader> r v` toggles).
+    pub diagnostic_text: String,
+    /// Git signs in the gutter (`+ ~ _`) and the `<leader> g` hunk keys.
+    pub git_signs: bool,
+    /// Rows kept between the cursor and the pane's top / bottom edge.
+    pub scrolloff: usize,
+    /// Trim trailing whitespace on `:w` (`:set tt`). An `.editorconfig`
+    /// `trim_trailing_whitespace` wins.
+    pub trim_trailing: bool,
+    /// Files bigger than this (KiB) open in plain mode: no syntax, LSP,
+    /// inlay hints, git signs or bracket colours (`:set lsp` re-enables).
+    /// `0` never.
+    pub large_file_kb: u64,
+    /// Syntax colour scheme: `dracula`, `github-dark`, `github-light`,
+    /// `solarized-dark`, `solarized-light`, `gruvbox-dark`, another bat
+    /// theme name, or a path to a `.tmTheme`. The UI keeps the terminal's
+    /// palette.
+    pub theme: String,
+    /// Apply `.editorconfig` files (indent, tab width, save rules).
+    pub editorconfig: bool,
+    /// Wrapped lines continue at their indent (vim's `breakindent`).
+    pub breakindent: bool,
+    /// Band the cursor's column (`:set cuc`).
+    pub cursor_column: bool,
+    /// `gq` reflows to this many columns (every editable buffer; the
+    /// Editor reads it from here, the other hosts use the default 80).
+    pub textwidth: usize,
 }
 
 /// `[editor] format_on_save`: off, on for every file, or on for the
@@ -524,6 +555,17 @@ impl Default for EditorConfig {
             auto_indent: true,
             auto_pairs: true,
             format_on_save: FormatOnSave::default(),
+            inlay_hints: true,
+            diagnostic_text: "eol".into(),
+            git_signs: true,
+            scrolloff: 4,
+            trim_trailing: false,
+            large_file_kb: 2048,
+            theme: "dracula".into(),
+            editorconfig: true,
+            breakindent: true,
+            cursor_column: false,
+            textwidth: 80,
         }
     }
 }
@@ -558,7 +600,19 @@ impl EditorConfig {
         if self.tab_width == 0 {
             out.push("[editor] tab_width = 0 is not usable - using 2".into());
         }
+        let dt = self.diagnostic_text.trim().to_ascii_lowercase();
+        if dt != "eol" && dt != "off" {
+            out.push(format!(
+                "[editor] diagnostic_text = \"{}\" is not \"eol\" or \"off\" - using eol",
+                self.diagnostic_text
+            ));
+        }
         out
+    }
+
+    /// `diagnostic_text = "eol"` (anything but `"off"`).
+    pub fn diagnostic_eol(&self) -> bool {
+        !self.diagnostic_text.trim().eq_ignore_ascii_case("off")
     }
 }
 
@@ -1457,6 +1511,36 @@ auto_indent        = true
 auto_pairs         = true
 # LSP formatting after :w - true, false, or extensions: ["rs", "py"].
 format_on_save     = false
+# Inlay hints from the language server (`: Type`, `name:`), dim, after
+# the line - never inside it. <leader> r h toggles.
+inlay_hints        = true
+# The line's first diagnostic, dim, after the line: "eol" | "off".
+# <leader> r v toggles; <leader> r e (or gl) shows them all in full.
+diagnostic_text    = "eol"
+# Git signs in the gutter (+ added, ~ changed, _ deleted below) and the
+# <leader> g keys: s stage / r reset / p preview hunk, b / B blame.
+git_signs          = true
+# Rows kept between the cursor and the pane's top / bottom edge.
+scrolloff          = 4
+# Trim trailing whitespace on :w (:set tt). .editorconfig wins.
+trim_trailing      = false
+# Files over this many KiB open plain: no syntax, LSP, hints, git signs
+# or bracket colours (:set lsp turns them back on). 0 = never.
+large_file_kb      = 2048
+# Syntax colours: "dracula" | "github-dark" | "github-light" |
+# "solarized-dark" | "solarized-light" | "gruvbox-dark" | a bat theme
+# name | a path to a .tmTheme. The UI keeps the terminal's palette;
+# :colorscheme <name> switches for the session.
+theme              = "dracula"
+# Apply .editorconfig files (indent style / size, tab width, line
+# endings, final newline, trailing whitespace).
+editorconfig       = true
+# Wrapped lines continue at their own indent (:set nobri turns it off).
+breakindent        = true
+# Band the cursor's column (:set cuc).
+cursor_column      = false
+# gq (gqq, gqip, visual gq) reflows text to this width.
+textwidth          = 80
 
 
 # Language servers (rust-analyzer, pyright, gopls, ...), one per
@@ -2159,6 +2243,35 @@ mod tests {
         assert_eq!(cfg.editor.tab_width, d.tab_width);
         assert_eq!(cfg.editor.fold_gutter, d.fold_gutter);
         assert!(cfg.editor.warnings().is_empty());
+    }
+
+    /// Editor pass 2's keys: the struct, its `Default` and DEFAULT_TOML
+    /// agree; `diagnostic_text` is `eol` / `off`.
+    #[test]
+    fn editor_pass_two_defaults() {
+        let d = EditorConfig::default();
+        assert!(d.inlay_hints && d.git_signs && d.editorconfig && d.breakindent);
+        assert!(!d.trim_trailing && !d.cursor_column);
+        assert_eq!(d.diagnostic_text, "eol");
+        assert!(d.diagnostic_eol());
+        assert_eq!(d.scrolloff, 4);
+        assert_eq!(d.large_file_kb, 2048);
+        assert_eq!(d.theme, "dracula");
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        let e = &cfg.editor;
+        assert_eq!(
+            (e.inlay_hints, e.git_signs, e.editorconfig, e.breakindent),
+            (d.inlay_hints, d.git_signs, d.editorconfig, d.breakindent)
+        );
+        assert_eq!((e.trim_trailing, e.cursor_column), (d.trim_trailing, d.cursor_column));
+        assert_eq!(e.diagnostic_text, d.diagnostic_text);
+        assert_eq!((e.scrolloff, e.large_file_kb), (d.scrolloff, d.large_file_kb));
+        assert_eq!(e.theme, d.theme);
+        assert_eq!((d.textwidth, e.textwidth), (80, 80));
+        let off: Config = toml::from_str("[editor]\ndiagnostic_text = \"off\"\n").unwrap();
+        assert!(!off.editor.diagnostic_eol());
+        let bad: Config = toml::from_str("[editor]\ndiagnostic_text = \"inline\"\n").unwrap();
+        assert_eq!(bad.editor.warnings().len(), 1);
     }
 
     /// `[profiles] active`: DEFAULT_TOML agrees with the struct (and uses

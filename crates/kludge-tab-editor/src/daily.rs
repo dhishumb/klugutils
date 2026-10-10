@@ -208,9 +208,28 @@ impl EditorTab {
                 }
             }
             KeyCode::Char('d') => self.open_diagnostics_picker(),
+            // Pass 2: inlay hints / diagnostic text toggles, the float,
+            // the project's recent files.
+            KeyCode::Char('h') => {
+                let on = !self.render_opts.inlay_hints;
+                self.render_opts.inlay_hints = on;
+                for b in self.buffers.iter_mut() {
+                    b.set_inlay_hints(on);
+                }
+                let s = if on { "on" } else { "off" };
+                self.set_status(format!("inlay hints: {s}"), StatusKind::Info);
+            }
+            KeyCode::Char('v') => {
+                let on = !self.render_opts.diagnostic_eol;
+                self.render_opts.diagnostic_eol = on;
+                let s = if on { "eol" } else { "off" };
+                self.set_status(format!("diagnostic text: {s}"), StatusKind::Info);
+            }
+            KeyCode::Char('e') => self.open_diag_float(),
+            KeyCode::Char('m') => self.open_recent_picker(),
             KeyCode::Esc => self.set_status("lsp chord cancelled".into(), StatusKind::Info),
             other => self.set_status(
-                format!("lsp chord: unknown key {other:?} - try n/r/f/s/S/d"),
+                format!("lsp chord: unknown key {other:?} - try n/r/f/s/S/d/h/v/e/m"),
                 StatusKind::Error,
             ),
         }
