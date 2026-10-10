@@ -16,7 +16,11 @@ underneath.
   `import::collections_generation()`; another session's tab re-reads the
   rows off-thread (`drain_tree` / `adopt_collections`, refs re-pointed by
   name, a load older than the tab's own last write dropped).
-- `http/history` — append-only request history (capped at 1024).
+- `http/history` — append-only request history (capped at 1024): each
+  `history::HistoryEntry` carries the request as sent from the tab and
+  the response's status line and headers; the body is in
+  `http/history_body` (same key, cut at `[http] history_body_kb`). See
+  [HTTP pass 2](#http-pass-2).
 - `http/oauth_tokens` — the OAuth token cache shared by every session:
   token presets' tokens (key `preset:<PREFIX>:<sha256>`) and manual
   configs' refreshed ones (`manual:<sha256>`). Masked in the DB view.
@@ -60,11 +64,12 @@ Collections view:
 | `d` | delete collection / folder / request (footer `y/n`) |
 | `J` / `K` | swap the request (or folder) with its next / previous sibling |
 | `y` / `p` | yank the request into an in-tab slot / paste it at the cursor |
-| `I` | import (form: path, link y/n) |
-| `X` | export the collection to a new Bruno folder |
+| `I` | import (form: path, link y/n) - Bruno, Postman, OpenAPI, Insomnia v4, HAR 1.2, curl |
+| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3), then the path |
+| `C` | the Cookies view (`cookies.rs`) |
 | `R` | re-read a linked collection |
 | `v` | the collection's vars grid (below) |
-| `H` / `L` | Collections / Profiles |
+| `H` / `L` | previous / next sidebar view: Collections, Profiles, Cookies (`cycle_side_view`) |
 | `zR` / `zM` / `za` | open / close every collection and folder; fold the row (`tree_z_key`, `z` pending -> the `http/z` which-key level, `Esc` cancels) |
 
 **How it starts** (`[http] tree_start`, `TreeStart`): `collapsed` (the
@@ -89,10 +94,11 @@ them by name first (`capture_refs` / `restore_refs`) and a clone, move,
 delete, re-sort or refresh never leaves a slot pointing at the wrong
 request.
 
-**Import** (`import/`: `bruno.rs`, `postman.rs`, `openapi.rs`, pure
-parsers into `Collection`): `import::read(path)` detects the format (a
-dir with `bruno.json`; JSON with `info.schema`; `openapi:` / an
-`"openapi"` key), `import_into_store(kv, path, link)` writes the row
+**Import** (`import/`: `bruno.rs`, `postman.rs`, `openapi.rs`,
+`insomnia.rs`, `har.rs`, pure parsers into `Collection`):
+`import::read(path)` detects the format (a dir with `bruno.json`; JSON
+with `info.schema`; `openapi:` / an `"openapi"` key; `_type: export` +
+`resources` = Insomnia; `log.entries` = HAR), `import_into_store(kv, path, link)` writes the row
 (name made unique: `name (2)`) and merges Bruno environments into the
 same-named profiles' `http` part (`merge_envs`: missing keys added,
 existing ones kept and counted - never overwritten). A **template**
@@ -691,7 +697,8 @@ Scripts run with the session's child env (`SessionCtx::child_env`).
 ## Auth
 
 `Auth` request tab supports `None` / `Inherit` / `Bearer` / `Basic` /
-`ApiKey` (header or query) / `OAuth2` (grants: client credentials,
+`ApiKey` (header or query) / `Digest` / `NTLM` / `AWS SigV4` ([HTTP
+pass 2](#http-pass-2)) / `OAuth2` (grants: client credentials,
 password, authorization code, refresh token - `OAuthGrant::RefreshToken`,
 whose Refresh token field is editable). OAuth tokens persist on the auth
 struct so later sends reuse them; `f` fetches by hand (`fetch_oauth_token`,
@@ -797,6 +804,163 @@ round trip; the `env::var` grep guard; the manual config cache shared
 by two tabs), kludge-core's glyph guard `http:auth-preset-row` /
 `http:headers-virtual-auth` (`show_preset_sample`).
 
+## HTTP pass 2
+
+Plan `docs/plans/http-pass-2.md`. Modules: `auth/` (`digest.rs`,
+`ntlm.rs`, `mod.rs`: SigV4), `cookies.rs`, `history.rs`, `popup.rs`,
+`codegen.rs`, `export/` (`postman.rs`, `openapi.rs`), `import/insomnia.rs`,
+`import/har.rs`; `resp_tools.rs` (the diff), `runner.rs` (options,
+report, headless), `conn.rs` (TLS keys). The SigV4 signer is the
+`kludge-sigv4` crate (moved from `kludge-tab-cloud`, which re-exports
+it: `pub use kludge_sigv4::*` in its `auth/sigv4.rs`).
+
+**Popups** (`popup.rs`): one `HttpTab::popup: Option<Popup>` -
+`Popup::Form { form, kind: FormKind::{Cookie(Option<usize>),
+RunOptions(TreeTarget), RunReport(run), Export { col, format }} }` and
+`Popup::Pick { title, items, cursor, kind: PickKind::{Diff(sources),
+Codegen, Export(col)} }`. It captures every key (checked right after the
+prompt in `handle_key_inner`), draws last over the whole tab
+(`render_popup_pass2`), takes pastes (`popup_paste`), counts for
+`captures_input` (and not `allows_leader`), and holds a tree reload
+(`drain_tree`'s `held`). A form's Enter dispatches to `submit_cookie` /
+`submit_run_options` / `submit_run_report` / `submit_export`; an `Err`
+keeps the form with the reason. A picker: `j k g G`, `Enter` / `l`, `1`..`9`,
+`Esc` / `q`. Here titles `Popup::here_title`, rows `popup_hints`.
+
+**Auth kinds** (`AuthKind::{Digest, Ntlm, AwsV4}`, serde `digest` /
+`ntlm` / `awsv4`; `AUTH_KINDS` is the `t` order): Digest and NTLM reuse
+`basic_username` / `basic_password`; `ntlm_domain` and the `aws_*` fields
+are new on `Auth` (skipped when empty), edited through
+`EditTarget::AuthExtra(AuthField)` (`AWS_FIELDS` order; `Auth::field` /
+`field_mut`). The send (`perform_send`) is now `build_request` (method,
+URL, query, auth headers - `auth_header` overrides -, cookies, headers,
+body; rebuilt for a second round since a multipart body can't be cloned)
++ `execute_by` (the deadline) + `read_response` (head, streaming, body).
+NTLM sends `NTLM <negotiate()>` first; SigV4 calls `auth::sign_aws` on
+the built request (`AwsKeys::of` resolves the fields, a missing one
+fails the send); a `401` runs `second_round_auth` (Digest:
+`digest::challenges` -> `authorization`; NTLM: `challenge_in` ->
+`parse_challenge` -> `authenticate`), drains the 401's body (the NTLM
+connection goes back to the pool) and sends once more. MD5 comes from
+`md-5` (in the tree via lance); MD4 is `ntlm::md4` (RFC 1320).
+`curl.rs` writes `--digest` / `--ntlm` / `--aws-sigv4`, Bruno's
+`auth:digest` / `auth:ntlm` / `auth:awsv4` import / export
+(`bruno::bru_mode`), Postman / Insomnia read and write them. The Auth
+selector windows the nine kinds to the pane (`auth_kind_selector_line`).
+
+**TLS** (`conn.rs`): `_client_cert` (PEM: cert chain + key unless
+`_client_key`), `_client_key`, `_ca_cert` (a PEM bundle,
+`Certificate::from_pem_bundle`, added to the built-in roots), and
+`_client_cert_password` / a `.p12` / `.pfx` -> an error naming the
+`openssl pkcs12` conversion (rustls only: no PKCS#12). Any TLS key
+selects rustls (`use_rustls_tls`): the full build also has reqwest's
+`default-tls` (fastembed -> hf-hub `native-tls`), which reqwest would
+pick and which takes no PEM identity - the in-crate tests don't see
+that, `cargo test --workspace pass2_tests` does. Paths
+`Conn::rooted(ctx.cwd())` (`~/` = home); the client cache key includes
+each file's mtime (`cert_stamp`). Settings shows them in
+`from_profile`; `yc` adds `--cert` / `--key` / `--cacert`. Test server:
+`test_support::serve_tls(require_client)` (tokio-rustls, ring) over
+`tests/fixtures/tls/` (a test CA, a server cert for `127.0.0.1` /
+`localhost`, a client cert; EC P-256, valid to 2125; the CA key is not
+kept - regenerate all three with `openssl req -x509 ...` to change one).
+
+**Cookies** (`cookies.rs`, `SideView::Cookies`): the active HTTP
+profile's jar (`jar()`), rows in `cookie_order()` (domain, path, name),
+`CookieView { cursor, reveal }`. Keys (`cookies_key`, before the
+globals in `route_key`): `j k g G`, `v`, `e` / `Enter`, `n` (the form),
+`d`, `D` (the domain), `X` (`Prompt::ClearJar`, `y`), `H` / `L`, `Esc`.
+Writes go through `edit_jar` -> `save_env_cookies` (no history, like a
+`Set-Cookie`). `parse_expiry` / `date_time` (UTC, via
+`kludge_sigv4::civil_from_days`). The title (`side_tabs_title`) adds
+`| Ck` only when it fits, and in the Cookies view shortens the others.
+
+**History** (`history.rs`): `append_history(&DoneResponse) ->
+Option<ts>` (the response's `history_ts`, so `D` leaves the shown one
+out) writes the entry and the capped body, trims both tables.
+`open_history` loads every entry (small rows) and builds `HistState {
+query, filter, coll, shown, hay, confirm_clear }`; `hay_of` is the
+lowercased search text, `filter_indices` the search (every word, the
+collection). `load_history_entry` fills the tab (`fill_from_request!`)
+and the response (`body_of`). `history_of_request(n, url)`: this
+request's entries with a response. Measured (`probe_history_search`,
+release): see the plan's Measurement.
+
+**Diff** (`resp_tools.rs`): `diff_sources()` = the request's last 20
+history responses (not the shown one) + its examples, newest first ->
+`PickKind::Diff`; `diff_against` / `run_diff(sources, idx, swapped)`
+reads a history body on choice and diffs on `kludge-http-diff`.
+`DiffView { source, sources, swapped, .. }`: `D` swaps, `<` / `>` walk,
+`q` / `Esc` close. `HTTP_DIFF_HERE`.
+
+**Runner** (`runner.rs`): `RunPlan { iterations, data, delay_ms, bail }`
+(`count()`: the data's rows, else iterations), `run_all(tx, jobs, plan)`
+(row `it * n + step`; the data row's vars over the job's, the script
+updates over those; the delay between requests; bail sends
+`RunMsg::Bailed(from)`), `row_state` (shared with the report),
+`RunReport::{apply, junit, json, report_for}` (the tab's `drain_run`
+and the headless runner merge through `apply`). `o` on `Prompt::Run` ->
+`ask_run_options` (the form) -> `submit_run_options` (`read_data_file`:
+`parse_data`, CSV or a JSON array, relative to `ctx.cwd()`, 16 MB max).
+`s` in the view -> `ask_run_report` -> `submit_run_report` (a
+`kludge-http-save` thread, `response::write_new`, into `resp_io`).
+**Headless**: `pub run_headless(kv, rt, &HeadlessRun) -> HeadlessOutcome
+{ tally, exit_code, report_for, text }` builds an `HttpTab`,
+`load_profiles_now`, `resolve_run_target` (`collection[/folder]`, exact
+then any case), `run_steps`, `rt.block_on(run_all)` - nothing written
+back. `kludge http run` (kludge-core `http_cmd.rs`) is its CLI.
+
+**Export** (`export/`): `start_export` (`X`) -> the format picker ->
+`ask_export_path` (Bruno: the tree's own form, `start_bruno_export`) ->
+`submit_export` -> `write_file` on a `kludge-http-tree` job
+(`TreeIo::Exported`). `postman::export` (v2.1, round-trips through
+`import/postman.rs`, which now also reads path variables, Digest / NTLM /
+AWS v4 / OAuth auth, folder / collection events and `response`
+examples), `openapi::export` (3.0.3; `split_base`, `templated`, security
+schemes; `effective_auth` resolves `Inherit`).
+
+**Codegen** (`codegen.rs`): `resolve(state, vars, cookies) -> Resolved {
+method, url, headers, body: Body, challenge }` from `live_job()` (SigV4
+signed at copy time), `fetch` / `python` / `httpie` / `go` / `rust`,
+`TARGETS`, `render(i, r)`. `yC` (the global `y` chord and the response
+view's) -> `start_codegen` -> `PickKind::Codegen` -> `copy_as_code`.
+
+Keys added (all in Here tables, `help_sections`, `hints`): tree `C`,
+`X` (picker), `H` / `L` (three views), run question `o`, run view `s`,
+Cookies view `j k g G v e Enter n d D X H L Esc`, history `/ f X Esc`,
+response `D` (picker) and the diff's `D < >`, `yC` (global and response),
+the Auth kinds in `t`. Here tables: `HTTP_COOKIES_HERE`,
+`HTTP_HISTORY_HERE`, `HTTP_DIFF_HERE`; rows added to `HTTP_TREE_HERE`,
+`HTTP_RESPONSE_HERE`, `HTTP_RUNNER_HERE`, `HTTP_GLOBAL_HINTS`. Help
+sections `HTTP - cookies`, `HTTP - history`, `HTTP - response diff`.
+The `y` chord got a which-key sheet (`Y_CHORDS`, level `http/y`: `yy
+yh yp yq yc yC`) from `Tab::which_key` while `yank_pending`.
+
+Tests: `pass2_tests` (plan tests 1-4, 6 through the tab:
+`cookie_crud_through_the_view_and_the_jar_on_the_next_send`,
+`client_cert_and_ca_reach_the_client`, `a_pkcs12_certificate_says_how_to_convert`,
+`digest_answers_the_challenge_with_md5_and_sha256`,
+`ntlm_handshake_on_the_wire`, `a_sigv4_send_has_the_right_headers`,
+`the_new_auth_kinds_draw_and_round_trip_through_bruno`,
+`history_search_filter_and_reload`, `diff_two_responses_and_an_example`,
+`folder_scripts_edit_export_reimport_and_order`,
+`runner_iterations_csv_delay_bail_and_junit`,
+`headless_run_exit_code_and_report`, `yc_capital_copies_the_request_as_code`,
+`help_lists_every_new_key`), `auth::digest::tests` (RFC 7616 vectors),
+`auth::ntlm::tests` (RFC 1320 MD4 suite, RFC 2104 HMAC-MD5, MS-NLMP
+4.2.4 NTLMv2 vectors, type 1/2/3 layouts), `auth::tests` (the SigV4
+suite through a reqwest request, S3), `export::tests` (plan test 5:
+the Insomnia / HAR fixtures, the Postman / OpenAPI shapes and re-import,
+`X` through the tab), `codegen::tests` (plan test 6: snapshots per
+target, forms / multipart / challenges, SigV4 at copy), `runner::plan_tests`,
+`cookies::tests`, `history::tests` (+ `#[ignore]` probe
+`probe_history_search`); kludge-core: `http_cmd::tests::run_args_parse`
+/ `run_exit_code_and_report`, the glyph guard's `http:cookies-view`,
+`http:cookie-form`, `http:history-search`, `http:diff-picker`,
+`http:codegen-picker`, `http:run-options-form`, `http:export-picker`,
+`http:auth-sigv4`, `http:auth-ntlm`, `http:settings-tls`
+(`show_pass2_sample`). The SigV4 vectors live in `kludge-sigv4`.
+
 ## The `?` Here section (`HttpTab::here`)
 
 `hint_row` / `help_here` (kludge-tab-api) per area / state. `here()`
@@ -808,9 +972,13 @@ popup's `hints` as they are. The permanent Profiles footer stays.
 
 | State | Title | Rows |
 | --- | --- | --- |
-| history / a prompt / a field being edited / response search | `Here: history` / `Here: prompt` / `Here: editing a field` / `Here: response search` | `hints` |
+| a pass-2 popup | `Popup::here_title` (`Here: cookie form`, `Here: copy as code`, ...) | `popup_hints` |
+| history | `Here: history` | `HTTP_HISTORY_HERE` |
+| a prompt / a field being edited / response search | `Here: prompt` / `Here: editing a field` / `Here: response search` | `hints` |
+| Cookies view | `Here: Cookies` | `HTTP_COOKIES_HERE` |
+| the response diff | `Here: response diff` | `HTTP_DIFF_HERE` |
 | profile raw `.env` | `Here: profile raw .env` | `HTTP_RAW_HERE` |
-| runner results | `Here: runner results` | `HTTP_RUNNER_HERE` (`j/k g/G`, `Enter`, `H/L` older / newer run, `Esc`, `q`) |
+| runner results | `Here: runner results` | `HTTP_RUNNER_HERE` (`j/k g/G`, `Enter`, `H/L` older / newer run, `Esc`, `s` save report, `q`) |
 | body / script editor | `Here: body editor` | `HTTP_BODY_EDIT_HERE` (`:w`, `:wq`, `=`, `q/Esc`, `:q!`) |
 | Profiles list | `Here: Profiles list` | `HTTP_PROFILES_LIST_HERE`: `Enter app  s http-only  = follow  n new  l edit` |
 | Profiles grid | `Here: Profiles grid` | `HTTP_PROFILES_GRID_HERE` (the grid's keys + `w/r`, `R`, `h/Esc`) |

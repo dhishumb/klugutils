@@ -707,6 +707,8 @@ impl HttpTab {
             KeyCode::Char('p') => self.paste_request(),
             KeyCode::Char('I') => self.start_import(),
             KeyCode::Char('X') => self.start_export(),
+            // The HTTP profile's cookie jar (the sidebar's third view).
+            KeyCode::Char('C') => self.focus_cookies(),
             KeyCode::Char('R') => self.refresh_cursor_collection(),
             // A collection / folder: `Enter` runs it (after y/n), `e`
             // edits what its requests inherit. A request keeps `Enter`.
@@ -837,15 +839,11 @@ impl HttpTab {
         self.open_form(FormKind::Import, form);
     }
 
-    fn start_export(&mut self) {
-        let Some(col) = self.cursor_collection() else {
-            self.set_status(
-                "X exports a collection: put the cursor in one".into(),
-                StatusKind::Info,
-            );
+    /// `X` then Bruno: the new folder's path.
+    pub(crate) fn start_bruno_export(&mut self, col: usize) {
+        let Some(name) = self.collections.get(col).map(|c| &c.name) else {
             return;
         };
-        let name = &self.collections[col].name;
         let form =
             Form::new(format!("export {name} to a new Bruno folder"), "export").field("path", name);
         self.open_form(FormKind::Export(col), form);
@@ -1356,7 +1354,7 @@ impl HttpTab {
 
     // -- jobs -----------------------------------------------------------------
 
-    fn spawn_tree_job(&mut self, job: impl FnOnce() -> TreeIo + Send + 'static) {
+    pub(crate) fn spawn_tree_job(&mut self, job: impl FnOnce() -> TreeIo + Send + 'static) {
         let tx = self.tree.tx.clone();
         let started = std::thread::Builder::new()
             .name("kludge-http-tree".into())
@@ -1463,7 +1461,9 @@ impl HttpTab {
         // A form, the picker and the delete question hold row indexes: a
         // reload or a refresh merge waits until they close.
         let held = self.tree.captures()
-            || matches!(self.prompt, Some(Prompt::TreeDelete(_) | Prompt::Run(_)));
+            || matches!(self.prompt, Some(Prompt::TreeDelete(_) | Prompt::Run(_)))
+            // The run options / export forms hold a collection index too.
+            || self.popup.is_some();
         let mut changed = false;
         while let Ok(msg) = self.tree.rx.try_recv() {
             changed = true;

@@ -444,8 +444,11 @@ fn filter_examples_and_diff() {
         json,
         r#"{"z":0,"items":[{"id":1,"b":5,"a":3},{"id":2},{"id":3}]}"#,
     );
+    // `D`: the picker (the example; no history here), Enter diffs.
     keys(t, "D");
     assert!(t.captures_input());
+    assert!(screen(t, 140, 40).contains("example  200 example 1  200"));
+    keys(t, "\n");
     assert!(settle(t, |t| t
         .resp_view
         .diff
@@ -460,7 +463,7 @@ fn filter_examples_and_diff() {
     );
     assert!(d.rows.iter().any(|r| r.1.contains("\"b\": 5")));
     let sc = screen(t, 140, 40);
-    assert!(sc.contains("diff: example 200 example 1 (1/1)"), "{sc}");
+    assert!(sc.contains("diff: example 200 example 1 200 (1/1)"), "{sc}");
     assert!(sc.contains("+      \"b\": 5,"), "{sc}");
     let built = t.resp_view.diff.as_ref().unwrap().built.get();
     assert!(built <= t.resp_view.diff.as_ref().unwrap().height);
@@ -531,7 +534,10 @@ fn sse_renders_incrementally_and_esc_stops() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!((1..=4).contains(&ticks), "{ticks} redraws in 600 ms");
+    // ~2 from the 250 ms counter, never every poll (30 here). Other tests
+    // in the binary bump the process-wide profile generation, and each
+    // bump is a reload (a redraw) here too: the bound leaves room for them.
+    assert!((1..=12).contains(&ticks), "{ticks} redraws in 600 ms");
     // Esc from the request pane stops it; what arrived stays.
     t.focused = Pane::Request;
     keys(t, "\x1b");

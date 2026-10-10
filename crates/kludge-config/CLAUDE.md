@@ -99,7 +99,10 @@ no-op.
   collections linked to Bruno folders and re-reads one when its files
   change (`R` re-reads either way); `tree_start` (`TreeStart`:
   `"collapsed"` - the default -, `"open"`, `"remember"`): how the
-  collections tree starts, applied once at the first `config_changed`.
+  collections tree starts, applied once at the first `config_changed`;
+  `history_body_kb` (default 256; `HttpConfig` has a hand-written
+  `Default` for it): each request-history entry keeps its response body
+  up to this many KB (`http/history_body`), 0 keeps none.
   Read through `Tab::config_changed` (kludge-core calls it once when it
   builds the tab).
 - `[notes]` (`NotesConfig`) — `vault` (default empty = off): a folder

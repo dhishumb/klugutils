@@ -467,10 +467,10 @@ mod tests {
         let (back, notes) = crate::import::bruno::parse_settings(&text);
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(back, set);
-        let (_, notes) = crate::import::bruno::parse_settings("auth {\n  mode: digest\n}\n");
+        let (_, notes) = crate::import::bruno::parse_settings("auth {\n  mode: wsse\n}\n");
         assert_eq!(
             notes,
-            vec!["[bru] auth mode `digest` not imported".to_string()]
+            vec!["[bru] auth mode `wsse` not imported".to_string()]
         );
     }
 }

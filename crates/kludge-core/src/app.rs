@@ -5029,6 +5029,36 @@ mod glyph_guard_tests {
                 );
                 out.push((name.into(), buf));
             }
+
+            // HTTP pass 2: the Cookies view and its form, the history
+            // search, the diff / codegen / export pickers, the run
+            // options, the new auth kinds, the TLS keys in force.
+            for (which, name, want) in [
+                ("cookies", "http:cookies-view", "jar of http:"),
+                ("cookie-form", "http:cookie-form", "edit cookie sid"),
+                ("history", "http:history-search", "collection: guard"),
+                ("diff-picker", "http:diff-picker", "diff the response against"),
+                ("codegen", "http:codegen-picker", "Python requests"),
+                ("run-options", "http:run-options-form", "data file (CSV / JSON"),
+                ("export-picker", "http:export-picker", "OpenAPI 3 document"),
+                ("auth-sigv4", "http:auth-sigv4", "AWS SigV4"),
+                ("auth-ntlm", "http:auth-ntlm", "NTLMv2"),
+                ("settings-tls", "http:settings-tls", "client cert certs/client.pem"),
+            ] {
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                let h = tab.downcast_mut::<HttpTab>().unwrap();
+                h.show_pass2_sample(which);
+                let buf = snapshot(&mut app, W, H);
+                let t = screen_text(&buf);
+                assert!(
+                    t.contains(want)
+                        && !t.contains("sample-secret")
+                        && !t.contains("sample-cookie-secret"),
+                    "{name}: {t}"
+                );
+                out.push((name.into(), buf));
+                press(&mut app, KeyCode::Esc, NONE);
+            }
         }
 
         app.open_at(OpenTarget {
@@ -6167,6 +6197,10 @@ mod glyph_guard_tests {
             "notes:graph",
             "notes:trash",
             "http:move-picker",
+            "http:history-search",
+            "http:diff-picker",
+            "http:codegen-picker",
+            "http:export-picker",
             "help",
             "profile-picker",
             "session-switch",

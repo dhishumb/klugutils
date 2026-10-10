@@ -415,7 +415,7 @@ fn bruno_import_export_import_is_the_same_collection() {
 #[test]
 fn a_sparse_bru_reads_with_notes() {
     let r = bruno::parse_bru(
-        "put {\n  url: https://x/a?b=1&c\n  auth: awsv4\n}\n\nauth:awsv4 {\n  accessKeyId: k\n}\n\nassert {\n  res.status: eq 200\n}\n",
+        "put {\n  url: https://x/a?b=1&c\n  auth: wsse\n}\n\nauth:wsse {\n  user: k\n}\n\nassert {\n  res.status: eq 200\n}\n",
         "fallback",
     )
     .request;
@@ -425,13 +425,12 @@ fn a_sparse_bru_reads_with_notes() {
     );
     assert_eq!(r.params.len(), 2);
     assert!(
-        r.notes.contains("auth mode `awsv4` not imported"),
+        r.notes.contains("auth mode `wsse` not imported"),
         "{}",
         r.notes
     );
     assert!(
-        r.notes
-            .contains("[bru auth:awsv4] not imported:\naccessKeyId: k"),
+        r.notes.contains("[bru auth:wsse] not imported:\nuser: k"),
         "{}",
         r.notes
     );

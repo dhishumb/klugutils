@@ -11,7 +11,17 @@
 //! (`ClientMsg::HttpImport`), so every session's HTTP tab re-reads its
 //! collections; otherwise it writes the store directly, after the
 //! server's first-start work (profile seeding and migration), exactly as
-//! `kludge profile import` does.
+//! `kludge profile import` does. Insomnia v4 exports and HAR 1.2 files
+//! import the same way.
+//!
+//! `kludge http run <collection[/folder]> [--data f] [--env p] [--report
+//! out.xml|out.json] [--iterations n] [--delay ms] [--bail]` runs a
+//! collection or folder headless - the HTTP tab's runner
+//! (`kludge_tab_http::run_headless`): scripts, checks, iterations, the
+//! data file's rows as `{{vars}}`, bail - prints a line per step, writes
+//! the report (JUnit XML, or JSON for `.json`) and exits 1 when a step
+//! failed. It reads the store directly (read-only: no cookie, profile or
+//! history write), so it works with or without a server.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,11 +55,86 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             }
             result
         }
+        Some("run") => {
+            let (opts, report) = parse_run(&args[1..])?;
+            let cli = crate::config_cmd::open_store(rt.clone())?;
+            let code = execute_run(cli.kv.clone(), rt, &opts, report.as_deref())?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Some(other) => {
             print_help();
             Err(eyre!("http: unknown subcommand `{other}` - see above"))
         }
     }
+}
+
+/// `<target> [--data f] [--env p] [--report out] [--iterations n]
+/// [--delay ms] [--bail]`; paths stay relative to this process's cwd.
+fn parse_run(
+    args: &[String],
+) -> color_eyre::Result<(kludge_tab_http::HeadlessRun, Option<PathBuf>)> {
+    let mut opts = kludge_tab_http::HeadlessRun {
+        cwd: std::env::current_dir()?,
+        iterations: 1,
+        ..kludge_tab_http::HeadlessRun::default()
+    };
+    let mut report = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |flag: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| eyre!("http run: {flag} needs a value"))
+        };
+        match a.as_str() {
+            "--data" => opts.data = Some(PathBuf::from(value("--data")?)),
+            "--env" | "--profile" => opts.profile = value("--env")?,
+            "--report" => report = Some(opts.cwd.join(value("--report")?)),
+            "--iterations" | "-n" => {
+                let v = value("--iterations")?;
+                opts.iterations = v
+                    .parse()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| eyre!("http run: --iterations `{v}`: a number >= 1"))?;
+            }
+            "--delay" => {
+                let v = value("--delay")?;
+                opts.delay_ms = v
+                    .parse()
+                    .map_err(|_| eyre!("http run: --delay `{v}`: milliseconds"))?;
+            }
+            "--bail" => opts.bail = true,
+            s if s.starts_with('-') => return Err(eyre!("http run: unknown flag `{s}`")),
+            s if opts.target.is_empty() => opts.target = s.to_string(),
+            s => return Err(eyre!("http run: one collection or folder (also got `{s}`)")),
+        }
+    }
+    if opts.target.is_empty() {
+        return Err(eyre!("http run: needs a collection (or collection/folder)"));
+    }
+    Ok((opts, report))
+}
+
+/// Run `opts` against `kv`, print the steps, write `report`; the exit
+/// code (0 = every step passed).
+fn execute_run(
+    kv: Arc<dyn KvStore>,
+    rt: tokio::runtime::Handle,
+    opts: &kludge_tab_http::HeadlessRun,
+    report: Option<&std::path::Path>,
+) -> color_eyre::Result<i32> {
+    let out = kludge_tab_http::run_headless(kv, rt, opts).map_err(|e| eyre!("http run: {e}"))?;
+    print!("{}", out.text());
+    if let Some(path) = report {
+        std::fs::write(path, out.report_for(path))
+            .map_err(|e| eyre!("http run: report {}: {e}", path.display()))?;
+        eprintln!("report: {}", path.display());
+    }
+    Ok(out.exit_code())
 }
 
 /// `--curl <command>` / `--curl -` (stdin): the command.
@@ -135,11 +220,19 @@ fn print_help() {
              kludge http import --curl '<curl command>' | --curl -\n      \
                  Import a collection: a Bruno folder (with bruno.json; its\n      \
                  environments/*.bru go into the same-named profiles' [http] part,\n      \
-                 existing keys kept), a Postman v2.1 export (.json) or an OpenAPI 3\n      \
-                 file (YAML or JSON). --link keeps a Bruno folder linked: R in the\n      \
-                 HTTP sidebar re-reads it ([http] watch_linked = true watches it).\n      \
+                 existing keys kept), a Postman v2.1 export (.json), an OpenAPI 3\n      \
+                 file (YAML or JSON), an Insomnia v4 export or a HAR 1.2 file.\n      \
+                 --link keeps a Bruno folder linked: R in the HTTP sidebar\n      \
+                 re-reads it ([http] watch_linked = true watches it).\n      \
                  --curl adds one request (the command, or - for stdin) to the\n      \
-                 `curl` collection; a file holding a curl command works too.\n\
+                 `curl` collection; a file holding a curl command works too.\n  \
+             kludge http run <collection[/folder]> [--data rows.csv|rows.json]\n      \
+                 [--env <profile>] [--report out.xml|out.json] [--iterations n]\n      \
+                 [--delay ms] [--bail]\n      \
+                 Run every request in it, in tree order, as the tab's runner does\n      \
+                 (scripts, checks; a data file's rows as {{column}} vars, one per\n      \
+                 iteration). Prints a line per step, writes the report (JUnit XML,\n      \
+                 or JSON for .json) and exits 1 when a step failed. Read-only.\n\
          \n\
          With a server running, the import saves through it and every session's\n\
          HTTP tab re-reads its collections."
@@ -169,5 +262,140 @@ mod tests {
         );
         assert!(curl_arg(&["--curl".into(), "wget x".into()]).is_err());
         assert!(curl_arg(&["--curl".into()]).is_err());
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn run_args_parse() {
+        let (o, report) = parse_run(&args(&[
+            "api/users",
+            "--data",
+            "rows.csv",
+            "--env",
+            "qa",
+            "--report",
+            "out.xml",
+            "--iterations",
+            "3",
+            "--delay",
+            "50",
+            "--bail",
+        ]))
+        .unwrap();
+        assert_eq!(o.target, "api/users");
+        assert_eq!(o.data.as_deref(), Some(std::path::Path::new("rows.csv")));
+        assert_eq!(
+            (o.profile.as_str(), o.iterations, o.delay_ms, o.bail),
+            ("qa", 3, 50, true)
+        );
+        assert!(report.unwrap().ends_with("out.xml"));
+        let (o, report) = parse_run(&args(&["api"])).unwrap();
+        assert_eq!((o.iterations, o.bail, report), (1, false, None));
+        assert!(parse_run(&args(&[])).is_err());
+        assert!(parse_run(&args(&["a", "b"])).is_err());
+        assert!(parse_run(&args(&["a", "--iterations", "0"])).is_err());
+        assert!(parse_run(&args(&["a", "--delay"])).is_err());
+        assert!(parse_run(&args(&["a", "--nope"])).is_err());
+    }
+
+    /// The exit code: 0 when every step passed, 1 when one failed; the
+    /// report file written. A loopback server, a Lance store in a temp dir.
+    #[test]
+    fn run_exit_code_and_report() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { break };
+                let mut line = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let code = if line.contains("/bad") { 500 } else { 200 };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {code} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                );
+            }
+        });
+        let rt = crate::app::test_support::runtime();
+        let dir = std::env::temp_dir().join(format!("kludge-http-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lance = kludge_storage::LanceStore::open(dir.join("lance"), rt.clone()).unwrap();
+        let kv: Arc<dyn KvStore> = Arc::new(lance);
+        EnvStore::new(kv.clone()).seed_defaults().unwrap();
+        let req = |name: &str, path: &str| kludge_tab_http::SavedRequest {
+            name: name.into(),
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port}{path}"),
+            timeout_ms: 10_000,
+            follow_redirects: true,
+            max_redirects: 10,
+            folder: if path == "/bad" {
+                "broken".into()
+            } else {
+                String::new()
+            },
+            ..kludge_tab_http::SavedRequest::default()
+        };
+        let mut c = kludge_tab_http::Collection {
+            name: "smoke".into(),
+            requests: vec![req("ok", "/ok"), req("bad", "/bad")],
+            ..kludge_tab_http::Collection::default()
+        };
+        c.normalize();
+        kv.put(
+            "http/collections",
+            b"smoke",
+            &serde_json::to_vec(&c).unwrap(),
+        )
+        .unwrap();
+        let mut opts = kludge_tab_http::HeadlessRun {
+            target: "smoke".into(),
+            iterations: 1,
+            cwd: dir.clone(),
+            ..kludge_tab_http::HeadlessRun::default()
+        };
+        let report = dir.join("out.xml");
+        assert_eq!(
+            execute_run(kv.clone(), rt.clone(), &opts, Some(&report)).unwrap(),
+            1
+        );
+        let xml = std::fs::read_to_string(&report).unwrap();
+        assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
+        opts.target = "smoke/broken".into();
+        assert_eq!(execute_run(kv.clone(), rt.clone(), &opts, None).unwrap(), 1);
+        // Only the passing request: 0.
+        let mut c2 = c.clone();
+        c2.name = "green".into();
+        c2.requests.retain(|r| r.name == "ok");
+        kv.put(
+            "http/collections",
+            b"green",
+            &serde_json::to_vec(&c2).unwrap(),
+        )
+        .unwrap();
+        opts.target = "green".into();
+        let json = dir.join("out.json");
+        assert_eq!(
+            execute_run(kv.clone(), rt.clone(), &opts, Some(&json)).unwrap(),
+            0
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert_eq!(v["passed"], 1);
+        opts.target = "nope".into();
+        assert!(execute_run(kv, rt, &opts, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

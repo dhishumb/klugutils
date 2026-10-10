@@ -192,6 +192,7 @@ impl HttpTab {
             doc: s.doc,
             checks: Vec::new(),
             stopped: true,
+            history_ts: None,
         });
         true
     }

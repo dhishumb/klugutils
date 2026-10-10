@@ -91,7 +91,7 @@ impl ProfilesConfig {
 }
 
 /// `[http]` - the HTTP tab.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HttpConfig {
     /// Re-read a linked Bruno folder when its files change (a watcher per
@@ -99,6 +99,19 @@ pub struct HttpConfig {
     pub watch_linked: bool,
     /// How the collections tree starts when the tab opens.
     pub tree_start: TreeStart,
+    /// Each history entry keeps the response body up to this many KB
+    /// (`http/history_body`); 0 keeps none.
+    pub history_body_kb: usize,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            watch_linked: false,
+            tree_start: TreeStart::default(),
+            history_body_kb: 256,
+        }
+    }
 }
 
 /// `[http] tree_start`: the collections tree when the HTTP tab opens.
@@ -1657,6 +1670,10 @@ watch_linked = false
 # and folder closed), "open", or "remember" (as you left it, per
 # collection). zR / zM in the tree open / close everything.
 tree_start = "collapsed"
+# Each history entry (' in the tab) keeps its response body up to this
+# many KB, so Enter there reloads the response and D diffs against it.
+# 0 keeps none.
+history_body_kb = 256
 
 # Cloud tab - Valkey / S3 / DynamoDB / Vault / Lambda, with the active profile's
 # credentials (AWS_REGION + AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or
@@ -2294,8 +2311,12 @@ mod tests {
     #[test]
     fn http_tree_start_defaults_to_collapsed_and_parses() {
         assert_eq!(Config::default().http.tree_start, TreeStart::Collapsed);
+        assert_eq!(Config::default().http.history_body_kb, 256);
         let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
         assert_eq!(shipped.http.tree_start, TreeStart::Collapsed);
+        assert_eq!(shipped.http.history_body_kb, 256);
+        let cfg: Config = toml::from_str("[http]\nhistory_body_kb = 8\n").unwrap();
+        assert_eq!(cfg.http.history_body_kb, 8);
         for (text, want) in [
             ("open", TreeStart::Open),
             ("remember", TreeStart::Remember),

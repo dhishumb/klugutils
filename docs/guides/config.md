@@ -452,6 +452,18 @@ tabs = ["files", "editor", "git"]   # Files first; HTTP, Cloud, Notes, Settings 
 | ------- | ------ | -------- | ------ |
 | `trash` | bool   | `true`   | `dd` / `D` move to the OS trash: `~/.Trash` on macOS (the `trash` command when on `PATH`), the XDG trash (`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`) elsewhere. `X` is the permanent delete (type `yes`). `false`: `dd` / `D` delete for good too |
 | `sort`  | string | `"name"` | The listing's starting sort: `name`, `modified` (newest first), `size` (largest first) or `extension`. Directories always come first; `s` cycles and `S` reverses in the tab. A reload re-applies it only when the value changed |
+## `[http]`
+
+| Key               | Type   | Default       | Effect |
+| ----------------- | ------ | ------------- | ------ |
+| `watch_linked`    | bool   | `false`       | Watch collections linked to a Bruno folder and re-read one when its files change (`R` re-reads either way) |
+| `tree_start`      | string | `"collapsed"` | How the collections tree starts: `"collapsed"`, `"open"`, or `"remember"` (as you left it, per collection) |
+| `history_body_kb` | int    | `256`         | Each request-history entry keeps its response body up to this many KB, so `Enter` in the history (`'`) reloads the response and `D` diffs against it; `0` keeps none |
+
+The connection settings (timeout, redirects, proxy, TLS verification,
+client certificate, CA) are not config: they are reserved keys of the
+profile's `[http]` part (`_timeout_ms`, `_client_cert`, `_ca_cert`,
+...). See [http.md](http.md#settings).
 
 ## `[cloud]`
 

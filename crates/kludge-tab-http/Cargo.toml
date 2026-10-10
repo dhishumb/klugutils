@@ -43,3 +43,15 @@ kludge-config = { path = "../kludge-config" }
 # OAuth token presets (the table, profile-key resolution, the cache key).
 # In-repo and pure: serde / serde_json / sha2, all already here.
 kludge-oauth = { path = "../kludge-oauth" }
+# The AWS SigV4 auth type (in-repo, shared with the Cloud tab).
+kludge-sigv4 = { path = "../kludge-sigv4" }
+# Digest auth's MD5 and NTLMv2's HMAC-MD5. Already in every build (lance ->
+# datafusion-functions uses the same 0.10), so it adds no crate. MD4 (the
+# NT hash) is not in the tree: `auth/ntlm.rs` implements it (RFC 1320).
+md-5 = "0.10"
+
+[dev-dependencies]
+# The client-certificate tests' loopback TLS server (same version and ring
+# provider as the Cloud tab's; in the tree via reqwest's hyper-rustls).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio = { version = "1.52.1", features = ["net"] }

@@ -25,6 +25,9 @@ serde_json = "1.0.149"
 # SigV4 hashes; HMAC-SHA256 is built over it in `auth/sigv4.rs` (the
 # `hmac` crate is not in the tree).
 sha2 = "0.10"
+# SigV4 itself (in-repo, shared with the HTTP tab; `auth/sigv4.rs`
+# re-exports it).
+kludge-sigv4 = { path = "../kludge-sigv4" }
 # S3 / DynamoDB (same features as the HTTP tab's, a subset).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # Valkey over TLS (`rediss://`, and IAM auth, which requires TLS).

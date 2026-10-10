@@ -3657,6 +3657,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-sigv4"
+version = "3.33.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "kludge-storage"
 version = "3.33.0"
 dependencies = [
@@ -3693,6 +3700,7 @@ dependencies = [
  "crossterm",
  "kludge-buffer",
  "kludge-config",
+ "kludge-sigv4",
  "kludge-storage",
  "kludge-tab-api",
  "ratatui",
@@ -3796,8 +3804,10 @@ dependencies = [
  "kludge-buffer",
  "kludge-config",
  "kludge-oauth",
+ "kludge-sigv4",
  "kludge-storage",
  "kludge-tab-api",
+ "md-5",
  "notify",
  "ratatui",
  "regex",
@@ -3809,6 +3819,7 @@ dependencies = [
  "shell-words",
  "similar",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "yaml-rust",
 ]

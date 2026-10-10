@@ -94,21 +94,29 @@ macro_rules! fill_from_request {
 }
 
 mod asserts;
+mod auth;
 mod body_edit;
+mod codegen;
 mod coll_vars;
 mod conn;
+mod cookies;
 mod curl;
 mod dynvars;
+pub mod export;
 #[cfg(test)]
 mod extras_tests;
 #[cfg(test)]
 mod scripting_tests;
 pub mod import;
+mod history;
 mod inherit;
 mod json;
 mod oauth;
 #[cfg(test)]
+mod pass2_tests;
+#[cfg(test)]
 mod preset_tests;
+mod popup;
 mod profiles;
 mod resp_tools;
 mod response;
@@ -119,6 +127,7 @@ mod tabs;
 #[cfg(test)]
 mod test_support;
 mod tree;
+pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
 use profiles::{ProfFocus, ProfIo, SideView};
 use tree::{TreeState, TreeTarget};
 
@@ -132,6 +141,16 @@ const G_CHORDS: &[(&str, &str)] = &[
     ("g T", "previous request tab"),
     ("g g", "top (the pane's g)"),
     ("g r", "the runner's results"),
+];
+/// The `y` chord's second keys (the which-key sheet; not in the
+/// Collections tree, where `y` yanks the request, nor the response body).
+const Y_CHORDS: &[(&str, &str)] = &[
+    ("y y", "the full URL"),
+    ("y h", "the host"),
+    ("y p", "the path"),
+    ("y q", "the query"),
+    ("y c", "the request as curl"),
+    ("y C", "the request as code (a picker)"),
 ];
 /// The Collections tree's `z` chord (vim's fold vocabulary).
 const Z_CHORDS: &[(&str, &str)] = &[
@@ -575,6 +594,85 @@ pub struct Auth {
         skip_serializing_if = "String::is_empty"
     )]
     pub preset: String,
+    /// NTLM: the domain (empty: `DOMAIN\user` in the username, else none).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ntlm_domain: String,
+    /// AWS SigV4: the access key id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aws_access_key_id: String,
+    /// AWS SigV4: the secret access key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aws_secret_access_key: String,
+    /// AWS SigV4: the session token (temporary credentials), optional.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aws_session_token: String,
+    /// AWS SigV4: the region (`us-east-1`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aws_region: String,
+    /// AWS SigV4: the service (`execute-api`, `s3`, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aws_service: String,
+}
+
+/// An auth field outside the original Bearer / Basic / API key set (the
+/// HTTP pass 2 kinds: NTLM's domain, SigV4's five).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AuthField {
+    NtlmDomain,
+    AwsAccessKey,
+    AwsSecretKey,
+    AwsSessionToken,
+    AwsRegion,
+    AwsService,
+}
+
+/// The SigV4 fields in the order the Auth sub-tab lists them.
+pub(crate) const AWS_FIELDS: [AuthField; 5] = [
+    AuthField::AwsAccessKey,
+    AuthField::AwsSecretKey,
+    AuthField::AwsSessionToken,
+    AuthField::AwsRegion,
+    AuthField::AwsService,
+];
+
+impl AuthField {
+    fn label(self) -> &'static str {
+        match self {
+            AuthField::NtlmDomain => "Domain",
+            AuthField::AwsAccessKey => "Access key",
+            AuthField::AwsSecretKey => "Secret key",
+            AuthField::AwsSessionToken => "Session tk",
+            AuthField::AwsRegion => "Region",
+            AuthField::AwsService => "Service",
+        }
+    }
+    /// Drawn as `*`s.
+    fn secret(self) -> bool {
+        matches!(self, AuthField::AwsSecretKey | AuthField::AwsSessionToken)
+    }
+}
+
+impl Auth {
+    fn field(&self, f: AuthField) -> &String {
+        match f {
+            AuthField::NtlmDomain => &self.ntlm_domain,
+            AuthField::AwsAccessKey => &self.aws_access_key_id,
+            AuthField::AwsSecretKey => &self.aws_secret_access_key,
+            AuthField::AwsSessionToken => &self.aws_session_token,
+            AuthField::AwsRegion => &self.aws_region,
+            AuthField::AwsService => &self.aws_service,
+        }
+    }
+    fn field_mut(&mut self, f: AuthField) -> &mut String {
+        match f {
+            AuthField::NtlmDomain => &mut self.ntlm_domain,
+            AuthField::AwsAccessKey => &mut self.aws_access_key_id,
+            AuthField::AwsSecretKey => &mut self.aws_secret_access_key,
+            AuthField::AwsSessionToken => &mut self.aws_session_token,
+            AuthField::AwsRegion => &mut self.aws_region,
+            AuthField::AwsService => &mut self.aws_service,
+        }
+    }
 }
 
 impl Auth {
@@ -664,7 +762,27 @@ pub enum AuthKind {
     Basic,
     ApiKey,
     OAuth2,
+    /// RFC 7616 Digest: a challenge round trip (`auth/digest.rs`).
+    Digest,
+    /// NTLM (NTLMv2): a three-message handshake (`auth/ntlm.rs`).
+    Ntlm,
+    /// AWS Signature Version 4 (`auth/mod.rs`, `kludge-sigv4`).
+    #[serde(rename = "awsv4")]
+    AwsV4,
 }
+
+/// Every auth kind in `t` order (the selector line).
+pub(crate) const AUTH_KINDS: [AuthKind; 9] = [
+    AuthKind::None,
+    AuthKind::Inherit,
+    AuthKind::Bearer,
+    AuthKind::Basic,
+    AuthKind::ApiKey,
+    AuthKind::OAuth2,
+    AuthKind::Digest,
+    AuthKind::Ntlm,
+    AuthKind::AwsV4,
+];
 
 impl AuthKind {
     fn label(self) -> &'static str {
@@ -675,27 +793,18 @@ impl AuthKind {
             Self::Basic => "Basic",
             Self::ApiKey => "API key",
             Self::OAuth2 => "OAuth 2.0",
+            Self::Digest => "Digest",
+            Self::Ntlm => "NTLM",
+            Self::AwsV4 => "AWS SigV4",
         }
     }
     fn next(self) -> Self {
-        match self {
-            Self::None => Self::Inherit,
-            Self::Inherit => Self::Bearer,
-            Self::Bearer => Self::Basic,
-            Self::Basic => Self::ApiKey,
-            Self::ApiKey => Self::OAuth2,
-            Self::OAuth2 => Self::None,
-        }
+        let i = AUTH_KINDS.iter().position(|k| *k == self).unwrap_or(0);
+        AUTH_KINDS[(i + 1) % AUTH_KINDS.len()]
     }
     fn prev(self) -> Self {
-        match self {
-            Self::None => Self::OAuth2,
-            Self::Inherit => Self::None,
-            Self::Bearer => Self::Inherit,
-            Self::Basic => Self::Bearer,
-            Self::ApiKey => Self::Basic,
-            Self::OAuth2 => Self::ApiKey,
-        }
+        let i = AUTH_KINDS.iter().position(|k| *k == self).unwrap_or(0);
+        AUTH_KINDS[(i + AUTH_KINDS.len() - 1) % AUTH_KINDS.len()]
     }
 }
 
@@ -860,8 +969,11 @@ enum Prompt {
     TreeDelete(TreeTarget),
     /// `x` on a request tab with unsaved edits (y / n).
     CloseTab,
-    /// `Enter` on a collection / folder: run its requests (y / n).
+    /// `Enter` on a collection / folder: run its requests (y / n; `o`
+    /// the options form).
     Run(TreeTarget),
+    /// `X` in the Cookies view: empty the jar (y / n).
+    ClearJar,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1001,6 +1113,8 @@ enum EditTarget {
     AuthBasicPassword,
     AuthApiKeyName,
     AuthApiKeyValue,
+    /// NTLM's domain or a SigV4 field.
+    AuthExtra(AuthField),
     OAuth(OAuthField),
     SettingsTimeout,
     SettingsMaxRedirects,
@@ -1056,6 +1170,9 @@ struct DoneResponse {
     checks: Vec<asserts::Outcome>,
     /// `Esc` stopped a streamed body: what arrived is all there is.
     stopped: bool,
+    /// The history entry this response is (`D` leaves it out of the
+    /// picker).
+    history_ts: Option<i64>,
 }
 
 enum ResponseState {
@@ -1202,7 +1319,16 @@ pub struct HttpTab {
     edit_cursor: usize,
     history_open: bool,
     history_cursor: usize,
-    history_cache: Vec<HistoryEntry>,
+    history_cache: Vec<history::HistoryEntry>,
+    /// The history overlay's search, collection filter and clear question.
+    hist: history::HistState,
+    /// `[http] history_body_kb`: response bodies kept per history entry.
+    history_body_kb: usize,
+    /// The sidebar's Cookies view.
+    cookie_view: cookies::CookieView,
+    /// A pass-2 popup (cookie / run / export form, a picker): over the
+    /// whole tab, with every key.
+    popup: Option<popup::Popup>,
 
     method_idx: usize,
     url: String,
@@ -1489,6 +1615,10 @@ impl HttpTab {
             history_open: false,
             history_cursor: 0,
             history_cache: Vec::new(),
+            hist: history::HistState::default(),
+            history_body_kb: 256,
+            cookie_view: cookies::CookieView::default(),
+            popup: None,
             method_idx: 0,
             url: String::new(),
             headers: Vec::new(),
@@ -1660,6 +1790,7 @@ impl HttpTab {
             doc,
             checks: Vec::new(),
             stopped: false,
+            history_ts: None,
         });
     }
 
@@ -1807,6 +1938,7 @@ impl HttpTab {
                 ),
             };
             rows.push(runner::RunRow {
+                iteration: 1,
                 name: r.name.clone(),
                 method: r.method.clone(),
                 key: (c.name.clone(), r.folder.clone(), r.name.clone()),
@@ -1818,6 +1950,132 @@ impl HttpTab {
             });
         }
         self.runner.show_sample(c.name.clone(), rows);
+    }
+
+    /// A pass-2 screen for kludge-core's glyph guard (nothing sent or
+    /// stored): `cookies`, `cookie-form`, `history`, `diff-picker`,
+    /// `codegen`, `run-options`, `export-picker`, `auth-sigv4`,
+    /// `auth-ntlm`, `settings-tls`.
+    #[doc(hidden)]
+    pub fn show_pass2_sample(&mut self, which: &str) {
+        self.popup = None;
+        self.history_open = false;
+        match which {
+            "cookies" | "cookie-form" => {
+                if let Some(env) = self.active_env.and_then(|i| self.envs.get_mut(i)) {
+                    env.cookies = vec![
+                        StoredCookie {
+                            name: "sid".into(),
+                            value: "sample-cookie-secret".into(),
+                            domain: "api.example.invalid".into(),
+                            path: "/".into(),
+                            secure: true,
+                            http_only: true,
+                            expires_at: Some(4_102_444_800),
+                        },
+                        StoredCookie {
+                            name: "theme".into(),
+                            value: "dark".into(),
+                            domain: ".example.invalid".into(),
+                            path: "/".into(),
+                            ..StoredCookie::default()
+                        },
+                    ];
+                }
+                self.focus_cookies();
+                self.cookie_view.cursor = 0;
+                if which == "cookie-form" {
+                    self.cookies_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+                }
+            }
+            "history" => {
+                let now = now_micros();
+                self.history_cache = (0..4)
+                    .map(|i| history::HistoryEntry {
+                        ts: now - i * 60_000_000,
+                        method: if i % 2 == 0 { "GET" } else { "POST" }.into(),
+                        url: format!("https://api.example.invalid/items/{i}"),
+                        status: if i == 3 { 500 } else { 200 },
+                        elapsed_ms: 40 + i as u128,
+                        size_bytes: 1200,
+                        request_name: Some("guard/ping".into()),
+                        collection: Some("guard".into()),
+                        ..history::HistoryEntry::default()
+                    })
+                    .collect();
+                self.hist = history::HistState {
+                    hay: self.history_cache.iter().map(history::hay_of).collect(),
+                    query: Some("get".into()),
+                    coll: Some("guard".into()),
+                    ..history::HistState::default()
+                };
+                self.history_open = true;
+                self.history_cursor = 0;
+                self.refilter_history();
+            }
+            "diff-picker" => {
+                let src = |label: &str| resp_tools::DiffSource {
+                    label: label.into(),
+                    headers: Vec::new(),
+                    body: Some("{}".into()),
+                    ts: None,
+                };
+                self.popup = Some(popup::Popup::pick(
+                    "diff the response against",
+                    vec![
+                        "history  2m ago  200  1.2 KB".into(),
+                        "example  ok  200".into(),
+                    ],
+                    popup::PickKind::Diff(vec![src("history"), src("example")]),
+                ));
+            }
+            "codegen" => {
+                self.popup = Some(popup::Popup::pick(
+                    "copy the request as code",
+                    codegen::TARGETS.iter().map(|s| s.to_string()).collect(),
+                    popup::PickKind::Codegen,
+                ));
+            }
+            "run-options" => self.ask_run_options(TreeTarget::Collection(0)),
+            "export-picker" => {
+                self.popup = Some(popup::Popup::pick(
+                    "export guard as",
+                    export::Format::ALL.iter().map(|f| f.label().to_string()).collect(),
+                    popup::PickKind::Export(0),
+                ));
+            }
+            "auth-sigv4" | "auth-ntlm" => {
+                self.focused = Pane::Request;
+                self.request_tab = REQUEST_TABS.iter().position(|x| *x == "Auth").unwrap_or(0);
+                self.auth = Auth {
+                    kind: if which == "auth-ntlm" {
+                        AuthKind::Ntlm
+                    } else {
+                        AuthKind::AwsV4
+                    },
+                    basic_username: "ada".into(),
+                    basic_password: "sample-secret".into(),
+                    ntlm_domain: "CORP".into(),
+                    aws_access_key_id: "AKIDEXAMPLE".into(),
+                    aws_secret_access_key: "sample-secret".into(),
+                    aws_region: "eu-west-1".into(),
+                    aws_service: "execute-api".into(),
+                    ..Auth::default()
+                };
+                self.auth_cursor = 0;
+            }
+            "settings-tls" => {
+                self.focused = Pane::Request;
+                self.request_tab = REQUEST_TABS.iter().position(|x| *x == "Settings").unwrap_or(0);
+                if let Some(env) = self.active_env.and_then(|i| self.envs.get_mut(i)) {
+                    for (k, v) in [("_client_cert", "certs/client.pem"), ("_ca_cert", "certs/ca.pem")] {
+                        env.http.retain(|x| x.key != k);
+                        env.http.push(EnvVar::new(k, v));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The response diffed against an example body `old` (laid out here,
@@ -1940,8 +2198,11 @@ impl HttpTab {
 
     /// This state's "Here" title and where its rows come from.
     fn here(&self) -> (&'static str, HttpHere) {
+        if let Some(p) = &self.popup {
+            return (p.here_title(), HttpHere::State);
+        }
         if self.history_open {
-            return ("Here: history", HttpHere::State);
+            return ("Here: history", HttpHere::Table(HTTP_HISTORY_HERE));
         }
         if self.prof_raw.is_some() {
             return ("Here: profile raw .env", HttpHere::Table(HTTP_RAW_HERE));
@@ -1962,6 +2223,12 @@ impl HttpTab {
             return ("Here: editing a field", HttpHere::State);
         }
         match self.focused {
+            Pane::Sidebar if self.side_view == profiles::SideView::Cookies => {
+                ("Here: Cookies", HttpHere::Table(HTTP_COOKIES_HERE))
+            }
+            Pane::Response if self.resp_view.diff.is_some() => {
+                ("Here: response diff", HttpHere::Table(HTTP_DIFF_HERE))
+            }
             Pane::Sidebar if self.side_view == profiles::SideView::Profiles => {
                 match self.prof_focus {
                     profiles::ProfFocus::List => (
@@ -2398,6 +2665,7 @@ impl HttpTab {
             Prompt::TreeDelete(t) => self.tree_delete(t),
             Prompt::CloseTab => self.close_tab_now(),
             Prompt::Run(t) => self.start_run(t),
+            Prompt::ClearJar => self.clear_jar(),
         }
     }
 
@@ -2421,6 +2689,11 @@ impl HttpTab {
 
         if self.prompt.is_some() {
             self.handle_prompt_key(key.code);
+            return;
+        }
+
+        if self.popup.is_some() {
+            self.popup_key(*key);
             return;
         }
 
@@ -2562,6 +2835,10 @@ impl HttpTab {
                     self.copy_as_curl();
                     return;
                 }
+                KeyCode::Char('C') => {
+                    self.start_codegen();
+                    return;
+                }
                 _ => {} // fall through; non-yank key cancels the chord
             }
         }
@@ -2571,6 +2848,13 @@ impl HttpTab {
         if self.focused == Pane::Sidebar
             && self.side_view == SideView::Profiles
             && self.profiles_key(key)
+        {
+            return;
+        }
+        // The Cookies view's keys (`d D X e n v`) shadow the globals.
+        if self.focused == Pane::Sidebar
+            && self.side_view == SideView::Cookies
+            && self.cookies_key(key)
         {
             return;
         }
@@ -2635,7 +2919,8 @@ impl HttpTab {
                 }
             }
             KeyCode::Char('a') => self.start_new_request(),
-            KeyCode::Char('H') | KeyCode::Char('L') => self.toggle_side_view(),
+            KeyCode::Char('H') => self.cycle_side_view(false),
+            KeyCode::Char('L') => self.cycle_side_view(true),
             // `Enter` / `l` / `Right` / `o`: fold a collection or folder;
             // open a request in its request tab (a new one unless it is
             // open or this one is blank). Only `]` / `[` leave the
@@ -3061,6 +3346,9 @@ impl HttpTab {
             AuthKind::Bearer => 1,
             AuthKind::Basic => 2,
             AuthKind::ApiKey => 3,
+            AuthKind::Digest => 2,
+            AuthKind::Ntlm => 3,
+            AuthKind::AwsV4 => AWS_FIELDS.len(),
             AuthKind::OAuth2 => unreachable!(),
         };
         if n_fields == 0 {
@@ -3088,6 +3376,12 @@ impl HttpTab {
                     (AuthKind::Basic, 1) => EditTarget::AuthBasicPassword,
                     (AuthKind::ApiKey, 0) => EditTarget::AuthApiKeyName,
                     (AuthKind::ApiKey, 1) => EditTarget::AuthApiKeyValue,
+                    (AuthKind::Digest | AuthKind::Ntlm, 0) => EditTarget::AuthBasicUsername,
+                    (AuthKind::Digest | AuthKind::Ntlm, 1) => EditTarget::AuthBasicPassword,
+                    (AuthKind::Ntlm, 2) => EditTarget::AuthExtra(AuthField::NtlmDomain),
+                    (AuthKind::AwsV4, i) if i < AWS_FIELDS.len() => {
+                        EditTarget::AuthExtra(AWS_FIELDS[i])
+                    }
                     _ => return,
                 };
                 self.start_edit(target);
@@ -3329,6 +3623,7 @@ impl HttpTab {
             EditTarget::AuthBasicPassword => self.auth.basic_password.as_str(),
             EditTarget::AuthApiKeyName => self.auth.api_key_name.as_str(),
             EditTarget::AuthApiKeyValue => self.auth.api_key_value.as_str(),
+            EditTarget::AuthExtra(f) => self.auth.field(f).as_str(),
             EditTarget::OAuth(f) => self.oauth_field_buf(f)?.as_str(),
             EditTarget::SettingsTimeout
             | EditTarget::SettingsMaxRedirects
@@ -3382,6 +3677,7 @@ impl HttpTab {
             EditTarget::AuthBasicPassword => self.auth.basic_password.len(),
             EditTarget::AuthApiKeyName => self.auth.api_key_name.len(),
             EditTarget::AuthApiKeyValue => self.auth.api_key_value.len(),
+            EditTarget::AuthExtra(f) => self.auth.field(f).len(),
             EditTarget::OAuth(f) => self.oauth_field_buf(f).map(|s| s.len()).unwrap_or(0),
             EditTarget::SettingsTimeout
             | EditTarget::SettingsMaxRedirects
@@ -3507,7 +3803,8 @@ impl HttpTab {
             | EditTarget::AuthBasicUsername
             | EditTarget::AuthBasicPassword
             | EditTarget::AuthApiKeyName
-            | EditTarget::AuthApiKeyValue => {
+            | EditTarget::AuthApiKeyValue
+            | EditTarget::AuthExtra(_) => {
                 self.edit_simple_string(code, false, false)
             }
             EditTarget::OAuth(_) => self.edit_oauth_field(code),
@@ -3594,7 +3891,8 @@ impl HttpTab {
             | EditTarget::AuthBasicUsername
             | EditTarget::AuthBasicPassword
             | EditTarget::AuthApiKeyName
-            | EditTarget::AuthApiKeyValue => {
+            | EditTarget::AuthApiKeyValue
+            | EditTarget::AuthExtra(_) => {
                 let buf: &mut String = match target {
                     EditTarget::Url => &mut self.url,
                     EditTarget::Body => &mut self.body,
@@ -3607,6 +3905,7 @@ impl HttpTab {
                     EditTarget::AuthBasicPassword => &mut self.auth.basic_password,
                     EditTarget::AuthApiKeyName => &mut self.auth.api_key_name,
                     EditTarget::AuthApiKeyValue => &mut self.auth.api_key_value,
+                    EditTarget::AuthExtra(f) => self.auth.field_mut(f),
                     _ => unreachable!(),
                 };
                 let cursor = self.edit_cursor.min(buf.len());
@@ -3667,6 +3966,7 @@ impl HttpTab {
             EditTarget::AuthBasicPassword => &mut self.auth.basic_password,
             EditTarget::AuthApiKeyName => &mut self.auth.api_key_name,
             EditTarget::AuthApiKeyValue => &mut self.auth.api_key_value,
+            EditTarget::AuthExtra(f) => self.auth.field_mut(f),
             _ => return,
         };
         let cursor = self.edit_cursor.min(buf.len());
@@ -3955,11 +4255,18 @@ impl HttpTab {
                 KeyCode::Enter => self.submit_prompt(),
                 _ => {}
             },
-            Prompt::TreeDelete(_) | Prompt::CloseTab | Prompt::Run(_) => match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.prompt = None,
-                _ => {}
-            },
+            Prompt::Run(t) if code == KeyCode::Char('o') => {
+                let t = t.clone();
+                self.prompt = None;
+                self.ask_run_options(t);
+            }
+            Prompt::TreeDelete(_) | Prompt::CloseTab | Prompt::Run(_) | Prompt::ClearJar => {
+                match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.prompt = None,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -4072,128 +4379,6 @@ impl HttpTab {
             env.cookies.retain(|c| !c.is_expired(now));
             let _ = self.save_env_cookies(idx);
         }
-    }
-
-    fn append_history(
-        &self,
-        method: &str,
-        url: &str,
-        status: u16,
-        elapsed_ms: u128,
-        size_bytes: usize,
-    ) {
-        let request_name = self.current.and_then(|r| match r {
-            SidebarRef::Request { col, req } => Some(format!(
-                "{}/{}",
-                self.collections.get(col)?.name,
-                self.collections[col].requests.get(req)?.name,
-            )),
-            _ => None,
-        });
-        let env_name = self
-            .active_env
-            .and_then(|i| self.envs.get(i))
-            .map(|e| e.name.clone());
-        let entry = HistoryEntry {
-            ts: now_micros(),
-            method: method.to_string(),
-            url: url.to_string(),
-            status,
-            elapsed_ms,
-            size_bytes,
-            request_name,
-            env_name,
-        };
-        let Ok(bytes) = serde_json::to_vec(&entry) else { return };
-        let key = entry.ts.to_be_bytes();
-        let _ = self.kv.put(TREE_HISTORY, &key, &bytes);
-        // Trim oldest entries past the cap.
-        let len = self.kv.len(TREE_HISTORY).unwrap_or(0);
-        if len > HISTORY_LIMIT {
-            let drop_count = len - HISTORY_LIMIT;
-            let stale = self
-                .kv
-                .iter_keys(TREE_HISTORY, 0, drop_count)
-                .unwrap_or_default();
-            for k in stale {
-                let _ = self.kv.delete(TREE_HISTORY, &k);
-            }
-        }
-        let _ = self.kv.flush();
-    }
-
-    fn load_history(&self) -> Vec<HistoryEntry> {
-        let mut out: Vec<HistoryEntry> = Vec::new();
-        for (_, v) in self.kv.iter(TREE_HISTORY, 0, usize::MAX).unwrap_or_default() {
-            if let Ok(entry) = serde_json::from_slice::<HistoryEntry>(&v) {
-                out.push(entry);
-            }
-        }
-        out.sort_by(|a, b| b.ts.cmp(&a.ts));
-        out
-    }
-
-    fn open_history(&mut self) {
-        self.history_cache = self.load_history();
-        self.history_cursor = 0;
-        self.history_open = true;
-    }
-
-    fn close_history(&mut self) {
-        self.history_open = false;
-        self.history_cache.clear();
-    }
-
-    fn handle_history_key(&mut self, code: KeyCode) {
-        let len = self.history_cache.len();
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('\'') => self.close_history(),
-            KeyCode::Char('j') | KeyCode::Down => {
-                if len > 0 {
-                    self.history_cursor = (self.history_cursor + 1).min(len - 1);
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.history_cursor = self.history_cursor.saturating_sub(1);
-            }
-            KeyCode::Char('g') | KeyCode::Home => self.history_cursor = 0,
-            KeyCode::Char('G') | KeyCode::End => {
-                if len > 0 {
-                    self.history_cursor = len - 1;
-                }
-            }
-            KeyCode::Enter | KeyCode::Char('l') => self.load_history_entry(),
-            KeyCode::Char('d') => {
-                if let Some(entry) = self.history_cache.get(self.history_cursor) {
-                    let key = entry.ts.to_be_bytes();
-                    let _ = self.kv.delete(TREE_HISTORY, &key);
-                    let _ = self.kv.flush();
-                    self.history_cache.remove(self.history_cursor);
-                    if self.history_cursor >= self.history_cache.len()
-                        && !self.history_cache.is_empty()
-                    {
-                        self.history_cursor = self.history_cache.len() - 1;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn load_history_entry(&mut self) {
-        let Some(entry) = self.history_cache.get(self.history_cursor).cloned() else {
-            return;
-        };
-        if let Some(idx) = METHODS.iter().position(|m| *m == entry.method) {
-            self.method_idx = idx;
-        }
-        self.url = entry.url.clone();
-        self.dirty = true;
-        self.set_status(
-            format!("loaded {} {} from history", entry.method, entry.url),
-            StatusKind::Info,
-        );
-        self.close_history();
     }
 
     /// Build the variable map used at send time, lowest first: the
@@ -4583,13 +4768,8 @@ impl HttpTab {
                         },
                     );
                     self.apply_set_cookies(&response.url, &response.headers);
-                    self.append_history(
-                        &response.method,
-                        &response.url,
-                        response.status,
-                        response.elapsed_ms,
-                        response.size_bytes,
-                    );
+                    let mut response = response;
+                    response.history_ts = self.append_history(&response);
                     // A stream that ended keeps its place when the text is
                     // what was shown (not re-laid out as JSON).
                     let keep =
@@ -4971,8 +5151,22 @@ impl HttpTab {
                         Style::default().fg(Color::LightYellow).bold(),
                     ),
                     Span::styled(
-                        " in order (sends them all)? (y/n) ",
+                        " in order (sends them all)? y run  o options  n cancel ",
                         Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Prompt::ClearJar => Line::from(vec![
+                    Span::styled(
+                        " clear jar ",
+                        Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                    ),
+                    Span::styled(
+                        format!(
+                            " delete all {} cookie(s) of http:{}? (y/n) ",
+                            self.jar().len(),
+                            self.env_active
+                        ),
+                        Style::default().fg(Color::LightRed),
                     ),
                 ]),
                 Prompt::CloseTab => Line::from(vec![
@@ -5054,6 +5248,7 @@ impl Tab for HttpTab {
             || self.prof_raw.is_some()
             || self.profiles_capture()
             || self.runner.view.is_some()
+            || self.popup.is_some()
             || self.ws_session.as_ref().map(|s| s.editing).unwrap_or(false)
     }
 
@@ -5077,7 +5272,8 @@ impl Tab for HttpTab {
             || self.ws_session.as_ref().is_some_and(|s| s.editing)
             || self.resp_view.input.is_some()
             || self.resp_view.filter_input.is_some()
-            || self.resp_form.is_some();
+            || self.resp_form.is_some()
+            || self.popup.is_some();
         let chord = self.g_pending || self.tree.z_pending || self.yank_pending || self.dd_pending;
         !typing && !chord
     }
@@ -5110,6 +5306,15 @@ impl Tab for HttpTab {
                 title: "z  tree folds".into(),
                 footer: "Esc  cancel".into(),
                 entries: kludge_tab_api::which_key_rows(Z_CHORDS, &[], &["z"]),
+                pin: false,
+            });
+        }
+        if self.yank_pending {
+            return Some(kludge_tab_api::WhichKeySheet {
+                level: "http/y".into(),
+                title: "y  copy".into(),
+                footer: "Esc  cancel".into(),
+                entries: kludge_tab_api::which_key_rows(Y_CHORDS, &[], &["y"]),
                 pin: false,
             });
         }
@@ -5172,6 +5377,7 @@ impl Tab for HttpTab {
     /// right after construction).
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
         self.tree.watch_linked = config.http.watch_linked;
+        self.history_body_kb = config.http.history_body_kb;
         self.apply_tree_start(config.http.tree_start);
     }
 
@@ -5288,6 +5494,7 @@ impl Tab for HttpTab {
         self.render_coll_vars_popup(frame, area);
         self.render_tree_popup(frame, area);
         self.render_resp_form(frame, area);
+        self.render_popup_pass2(frame, area);
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -5312,6 +5519,9 @@ impl Tab for HttpTab {
             }
             if let Some(f) = self.resp_form.as_mut() {
                 f.paste(text);
+                return;
+            }
+            if self.popup_paste(text) {
                 return;
             }
             if let Some(q) = self.resp_view.input.as_mut() {
@@ -5348,17 +5558,16 @@ impl Tab for HttpTab {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.popup.is_some() {
+            return self.popup_hints();
+        }
         if self.history_open {
-            return vec![
-                ("j/k", "nav"),
-                ("Enter", "load"),
-                ("d", "delete"),
-                ("'/Esc", "close"),
-            ];
+            return kludge_tab_api::here_hints(HTTP_HISTORY_HERE);
         }
         if self.prompt.is_some() {
             return match self.prompt.as_ref().unwrap() {
-                Prompt::TreeDelete(_) | Prompt::CloseTab | Prompt::Run(_) => {
+                Prompt::Run(_) => vec![("y", "run"), ("o", "options"), ("n/Esc", "cancel")],
+                Prompt::TreeDelete(_) | Prompt::CloseTab | Prompt::ClearJar => {
                     vec![("y/n", "confirm/cancel")]
                 }
                 _ => vec![("Enter", "submit"), ("Esc", "cancel")],
@@ -5384,7 +5593,8 @@ impl Tab for HttpTab {
                 | EditTarget::AuthBasicUsername
                 | EditTarget::AuthBasicPassword
                 | EditTarget::AuthApiKeyName
-                | EditTarget::AuthApiKeyValue => {
+                | EditTarget::AuthApiKeyValue
+                | EditTarget::AuthExtra(_) => {
                     vec![("Esc/Enter", "stop"), ("type", "input")]
                 }
                 EditTarget::Body
@@ -5418,8 +5628,11 @@ impl Tab for HttpTab {
         }
         let mut v = HTTP_GLOBAL_HINTS.to_vec();
         match self.focused {
+            Pane::Sidebar if self.side_view == SideView::Cookies => {
+                v.extend(kludge_tab_api::here_hints(HTTP_COOKIES_HERE));
+            }
             Pane::Sidebar if self.side_view == SideView::Profiles => {
-                v.push(("H/L", "collections/profiles"));
+                v.push(("H/L", "views: collections/profiles/cookies"));
                 v.push(("j/k", "nav"));
                 v.push(("Enter", "app profile"));
                 v.push(("s", "http only (pin)"));
@@ -5436,7 +5649,8 @@ impl Tab for HttpTab {
                 v.push(("h/Esc", "back to the tree"));
             }
             Pane::Sidebar => {
-                v.push(("H/L", "collections/profiles"));
+                v.push(("H/L", "views: collections/profiles/cookies"));
+                v.push(("C", "cookie jar"));
                 v.push(("j/k", "nav"));
                 v.push(("Enter/o/l", "open (l/o fold a folder)"));
                 v.push(("h", "fold / parent"));
@@ -5444,7 +5658,7 @@ impl Tab for HttpTab {
                 v.push(("c/r/m/d", "clone/rename/move/del"));
                 v.push(("J/K", "reorder"));
                 v.push(("y/p", "yank/paste req"));
-                v.push(("I/X", "import/export"));
+                v.push(("I/X", "import/export (format picker)"));
                 v.push(("R", "refresh linked"));
                 v.push(("v", "collection vars"));
                 v.push(("Enter", "run folder/collection"));
@@ -5515,6 +5729,12 @@ impl Tab for HttpTab {
                             if matches!(self.auth.kind, AuthKind::ApiKey) {
                                 v.push(("Enter", "header/query"));
                             }
+                            if matches!(
+                                self.auth.kind,
+                                AuthKind::Digest | AuthKind::Ntlm | AuthKind::AwsV4
+                            ) {
+                                v.push(("t", "Digest / NTLM / AWS SigV4 in the cycle"));
+                            }
                             if matches!(self.auth.kind, AuthKind::OAuth2) {
                                 v.push(("Enter", "grant/preset/pkce"));
                                 if self.on_auth_preset_row() {
@@ -5555,7 +5775,8 @@ impl Tab for HttpTab {
                 v.push(("s", "save body (after a response)"));
                 v.push((".", "JSON filter"));
                 v.push(("x", "extract to profile var"));
-                v.push(("+/D", "save example / diff"));
+                v.push(("+/D", "save example / diff against history or an example"));
+                v.push(("yC", "copy as code (fetch, Python, HTTPie, Go, Rust)"));
                 v.push(("Esc", "stop a stream"));
             }
         }
@@ -5688,6 +5909,10 @@ impl Tab for HttpTab {
                         "Copy the request as a curl command (vars and secrets resolved, inherited headers and auth, profile connection keys)",
                     ),
                     (
+                        "yC",
+                        "Copy the request as code: a picker of fetch (JS), Python requests, HTTPie, Go net/http, Rust reqwest",
+                    ),
+                    (
                         "paste curl",
                         "A `curl ...` pasted into the URL field fills the whole request",
                     ),
@@ -5695,7 +5920,10 @@ impl Tab for HttpTab {
                         "gr",
                         "The runner's results (the latest run; H / L older / newer)",
                     ),
-                    ("'", "Open request history overlay"),
+                    (
+                        "'",
+                        "Request history: / search, f collection, Enter loads request + response, d / X delete / clear",
+                    ),
                     ("Esc", "Stop editing / cancel prompt"),
                 ],
             },
@@ -5740,9 +5968,13 @@ impl Tab for HttpTab {
                     ),
                     (
                         "I",
-                        "Import a Bruno folder, Postman v2.1 or OpenAPI 3 file (path; link y/n)",
+                        "Import a Bruno folder, Postman v2.1, OpenAPI 3, Insomnia v4 or HAR 1.2 file (path; link y/n)",
                     ),
-                    ("X", "Export the collection to a new Bruno folder"),
+                    (
+                        "X",
+                        "Export the collection: a picker of Bruno folder / Postman v2.1 / OpenAPI 3, then the path",
+                    ),
+                    ("C", "The HTTP profile's cookie jar (the Cookies view)"),
                     (
                         "R",
                         "Re-read a linked collection's folder (refreshed: +added ~updated -removed)",
@@ -5751,10 +5983,17 @@ impl Tab for HttpTab {
                         "v",
                         "The collection's vars in the grid under the tree (w save, r revert, h back)",
                     ),
-                    ("H / L", "Switch the sidebar: Collections | Profiles"),
+                    (
+                        "H / L",
+                        "Previous / next sidebar view: Collections | Profiles | Cookies",
+                    ),
                     (
                         "Enter (collection / folder)",
-                        "Run every request in it, in order (y to confirm): pass/fail table, total time; Esc cancels",
+                        "Run every request in it, in order (y runs once, o the options): pass/fail table, total time; Esc cancels",
+                    ),
+                    (
+                        "o (run question)",
+                        "Run options: iterations, a CSV / JSON data file ({{column}} vars per row), delay, bail on the first failure",
                     ),
                     ("l / o (collection / folder)", "Fold (Enter runs it now)"),
                     (
@@ -5773,12 +6012,25 @@ impl Tab for HttpTab {
                         "Older / newer run (the last 20 are kept this session)",
                     ),
                     ("Esc", "Cancel the run while it goes; else close"),
+                    ("s", "Save the report: JUnit XML (.xml) or JSON (.json)"),
                     ("q", "Close (a run keeps going; gr reopens)"),
                     (
                         "pass",
                         "A response and every check passed; with no checks, a status below 400",
                     ),
                 ],
+            },
+            HelpSection {
+                title: "HTTP - cookies",
+                bindings: kludge_tab_api::here_section("", HTTP_COOKIES_HERE).bindings,
+            },
+            HelpSection {
+                title: "HTTP - history",
+                bindings: kludge_tab_api::here_section("", HTTP_HISTORY_HERE).bindings,
+            },
+            HelpSection {
+                title: "HTTP - response diff",
+                bindings: kludge_tab_api::here_section("", HTTP_DIFF_HERE).bindings,
             },
             HelpSection {
                 title: "HTTP - sidebar profiles",
@@ -5864,7 +6116,22 @@ impl Tab for HttpTab {
                     ("(Body Multipart) a / dd / m / e / Enter", "Part editor (m: enabled)"),
                     ("(Body Multipart) f", "Toggle file / text"),
                     ("(Body Multipart) c", "Edit Content-Type"),
-                    ("(Auth) t / T", "Cycle kind: None / Bearer / Basic / API key / OAuth 2.0"),
+                    (
+                        "(Auth) t / T",
+                        "Cycle kind: None / Inherit / Bearer / Basic / API key / OAuth 2.0 / Digest / NTLM / AWS SigV4",
+                    ),
+                    (
+                        "(Auth Digest)",
+                        "Username / password; a 401 Digest challenge (MD5 or SHA-256, qop=auth) is answered once",
+                    ),
+                    (
+                        "(Auth NTLM)",
+                        "Username / password / domain (or DOMAIN\\user): the NTLMv2 handshake on the send",
+                    ),
+                    (
+                        "(Auth AWS SigV4)",
+                        "Access key, secret key, session token, region, service: the request is signed after its headers and body",
+                    ),
                     ("(Auth) j / k", "Move between fields"),
                     ("(Auth) e / Enter", "Edit focused field"),
                     ("(Auth API key) Enter", "Toggle Header / Query placement (on its row)"),
@@ -5899,7 +6166,11 @@ impl Tab for HttpTab {
                     ),
                     (
                         "(Settings) profile keys",
-                        "_timeout_ms _redirects _proxy _tls_verify in the profile's http part override these",
+                        "_timeout_ms _redirects _proxy _tls_verify in the profile's http part override these; the sub-tab says what is in force",
+                    ),
+                    (
+                        "(Settings) TLS keys",
+                        "_client_cert (PEM, cert + key) / _client_key / _ca_cert (PEM roots) in the profile's http part: mutual TLS and a private CA",
                     ),
                 ],
             },
@@ -6006,6 +6277,10 @@ impl HttpTab {
         frame.render_widget(block, area);
         if self.side_view == SideView::Profiles {
             self.render_profiles(frame, inner);
+            return;
+        }
+        if self.side_view == SideView::Cookies {
+            self.render_cookies(frame, inner);
             return;
         }
 
@@ -6995,17 +7270,10 @@ impl HttpTab {
     }
 
     fn render_auth(&self, frame: &mut Frame, area: Rect) {
-        let kinds = [
-            AuthKind::None,
-            AuthKind::Inherit,
-            AuthKind::Bearer,
-            AuthKind::Basic,
-            AuthKind::ApiKey,
-            AuthKind::OAuth2,
-        ];
+        let kinds = AUTH_KINDS;
         let header =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
-        let header_line = auth_kind_selector_line(self.auth.kind, &kinds);
+        let header_line = auth_kind_selector_line(self.auth.kind, &kinds, area.width as usize);
         frame.render_widget(Paragraph::new(header_line), header[0]);
 
         let inner = header[1];
@@ -7013,7 +7281,7 @@ impl HttpTab {
         let editing = self.edit_target;
         let lines: Vec<Line<'static>> = match self.auth.kind {
             AuthKind::None => vec![Line::from(Span::styled(
-                "(no auth) | press `t` to cycle: None -> Inherit -> Bearer -> Basic -> API key",
+                "(no auth) | t cycles: Inherit, Bearer, Basic, API key, OAuth 2.0, Digest, NTLM, AWS SigV4",
                 Style::default().fg(Color::DarkGray).italic(),
             ))],
             AuthKind::Inherit => {
@@ -7050,6 +7318,19 @@ impl HttpTab {
                                     !a.api_key_value.contains("{{"),
                                 ));
                                 v.push(show("Send in", a.api_key_in.label(), false));
+                            }
+                            AuthKind::Digest | AuthKind::Ntlm => {
+                                v.push(show("Username", &a.basic_username, false));
+                                v.push(show("Password", &a.basic_password, true));
+                                if a.kind == AuthKind::Ntlm {
+                                    v.push(show("Domain", &a.ntlm_domain, false));
+                                }
+                            }
+                            AuthKind::AwsV4 => {
+                                for f in AWS_FIELDS {
+                                    let val = a.field(f);
+                                    v.push(show(f.label(), val, f.secret() && !val.contains("{{")));
+                                }
                             }
                             _ => {}
                         }
@@ -7121,6 +7402,66 @@ impl HttpTab {
                 ]),
             ],
             AuthKind::OAuth2 => self.render_oauth_lines(cursor, editing, inner.width as usize),
+            AuthKind::Digest | AuthKind::Ntlm => {
+                let mut v = vec![
+                    auth_field_line(
+                        "Username",
+                        &self.auth.basic_username,
+                        cursor == 0,
+                        editing == Some(EditTarget::AuthBasicUsername),
+                        false,
+                        self.edit_cursor,
+                    ),
+                    auth_field_line(
+                        "Password",
+                        &self.auth.basic_password,
+                        cursor == 1,
+                        editing == Some(EditTarget::AuthBasicPassword),
+                        true,
+                        self.edit_cursor,
+                    ),
+                ];
+                let note = if self.auth.kind == AuthKind::Ntlm {
+                    let f = AuthField::NtlmDomain;
+                    v.push(auth_field_line(
+                        f.label(),
+                        self.auth.field(f),
+                        cursor == 2,
+                        editing == Some(EditTarget::AuthExtra(f)),
+                        false,
+                        self.edit_cursor,
+                    ));
+                    "NTLMv2: type 1 sent, the server's type 2 answered with type 3 (DOMAIN\\user works too)"
+                } else {
+                    "sent without credentials; a 401 Digest challenge (MD5 / SHA-256, qop=auth) is answered once"
+                };
+                v.push(Line::styled(
+                    format!("  {note}"),
+                    Style::default().fg(Color::DarkGray).italic(),
+                ));
+                v
+            }
+            AuthKind::AwsV4 => {
+                let mut v: Vec<Line<'static>> = AWS_FIELDS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        auth_field_line(
+                            f.label(),
+                            self.auth.field(*f),
+                            cursor == i,
+                            editing == Some(EditTarget::AuthExtra(*f)),
+                            f.secret(),
+                            self.edit_cursor,
+                        )
+                    })
+                    .collect();
+                v.push(Line::styled(
+                    "  signed after the headers and body: x-amz-date, Authorization (s3: x-amz-content-sha256)",
+                    Style::default().fg(Color::DarkGray).italic(),
+                ));
+                v
+            }
         };
         let mut lines = lines;
         if !self.auth.preset.is_empty() && self.auth.kind != AuthKind::OAuth2 {
@@ -7440,101 +7781,6 @@ impl HttpTab {
             ]),
         };
         frame.render_widget(Paragraph::new(line), area);
-    }
-
-    fn render_history_overlay(&self, frame: &mut Frame, area: Rect) {
-        let w = area.width.saturating_mul(3) / 4;
-        let h = area.height.saturating_mul(3) / 4;
-        let x = area.x + (area.width.saturating_sub(w)) / 2;
-        let y = area.y + (area.height.saturating_sub(h)) / 2;
-        let popup = Rect::new(x, y, w, h);
-
-        kludge_tab_api::overlay::clear(frame, popup);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::LightMagenta))
-            .title(Line::from(vec![
-                Span::raw(" history "),
-                Span::styled(
-                    format!("({}) ", self.history_cache.len()),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    "j/k nav | Enter load | d delete | '/Esc close ",
-                    Style::default().fg(Color::DarkGray).italic(),
-                ),
-            ]));
-
-        if self.history_cache.is_empty() {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "(no requests in history yet - send one to populate)",
-                Style::default().fg(Color::DarkGray).italic(),
-            )))
-            .block(block);
-            frame.render_widget(p, popup);
-            return;
-        }
-
-        let inner = block.inner(popup);
-        frame.render_widget(block, popup);
-
-        let now = now_secs();
-        let visible = inner.height.saturating_sub(0) as usize;
-        let cur = self.history_cursor.min(self.history_cache.len() - 1);
-        let start = if cur >= visible {
-            cur + 1 - visible
-        } else {
-            0
-        };
-        let end = (start + visible).min(self.history_cache.len());
-
-        let lines: Vec<Line<'static>> = self.history_cache[start..end]
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let idx = start + i;
-                let selected = idx == cur;
-                let row_style = if selected {
-                    Style::default().fg(Color::Black).bg(Color::LightCyan)
-                } else {
-                    Style::default()
-                };
-                let method_color = method_color(&e.method);
-                let when = friendly_age(now, e.ts);
-                let status_style = if e.status >= 200 && e.status < 300 {
-                    Style::default().fg(Color::LightGreen)
-                } else if e.status >= 400 {
-                    Style::default().fg(Color::LightRed)
-                } else {
-                    Style::default().fg(Color::LightYellow)
-                };
-                let mut spans = vec![
-                    Span::styled(format!(" {:>5} ", e.method), Style::default().fg(method_color).bold()),
-                    Span::styled(format!("{:>3} ", e.status), status_style),
-                    Span::styled(
-                        format!("{:>5}ms ", e.elapsed_ms),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(
-                        format!("{:>6} ", format_size(e.size_bytes)),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(format!("{:<8} ", when), Style::default().fg(Color::DarkGray)),
-                    Span::styled(e.url.clone(), Style::default().fg(Color::LightYellow)),
-                ];
-                if let Some(name) = &e.request_name {
-                    spans.push(Span::styled(
-                        format!("  [{}]", name),
-                        Style::default().fg(Color::DarkGray).italic(),
-                    ));
-                }
-                Line::from(spans).style(row_style)
-            })
-            .collect();
-
-        let p = Paragraph::new(lines);
-        frame.render_widget(p, inner);
     }
 
     fn render_cookie_lines(&self) -> Vec<Line<'static>> {
@@ -7956,14 +8202,27 @@ fn body_kind_selector_line(active: BodyKind, kinds: &[BodyKind]) -> Line<'static
     Line::from(spans)
 }
 
-fn auth_kind_selector_line(active: AuthKind, kinds: &[AuthKind]) -> Line<'static> {
+fn auth_kind_selector_line(active: AuthKind, kinds: &[AuthKind], width: usize) -> Line<'static> {
+    // Nine kinds don't fit a narrow pane: start late enough that the
+    // active one shows (`< ` says some are hidden on the left).
+    let at = kinds.iter().position(|k| *k == active).unwrap_or(0);
+    let span_len = |from: usize, to: usize| -> usize {
+        7 + kinds[from..=to].iter().map(|k| k.label().len() + 3).sum::<usize>()
+    };
+    let mut from = 0;
+    while from < at && span_len(from, at) + if from > 0 { 2 } else { 0 } > width {
+        from += 1;
+    }
     let mut spans = vec![Span::styled(
         "type:  ",
         Style::default().fg(Color::DarkGray),
     )];
-    for (i, k) in kinds.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled("  ", Style::default()));
+    if from > 0 {
+        spans.push(Span::styled("< ", Style::default().fg(Color::DarkGray)));
+    }
+    for (i, k) in kinds.iter().enumerate().skip(from) {
+        if i > from {
+            spans.push(Span::styled(" ", Style::default()));
         }
         let style = if *k == active {
             Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
@@ -7972,10 +8231,12 @@ fn auth_kind_selector_line(active: AuthKind, kinds: &[AuthKind]) -> Line<'static
         };
         spans.push(Span::styled(format!(" {} ", k.label()), style));
     }
-    spans.push(Span::styled(
-        "    (`t` next | `T` prev)",
-        Style::default().fg(Color::DarkGray).italic(),
-    ));
+    if span_len(from, kinds.len() - 1) + 22 <= width {
+        spans.push(Span::styled(
+            "   (t next | T prev)",
+            Style::default().fg(Color::DarkGray).italic(),
+        ));
+    }
     Line::from(spans)
 }
 
@@ -8098,18 +8359,6 @@ fn format_size(bytes: usize) -> String {
     } else {
         format!("{} B", bytes)
     }
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct HistoryEntry {
-    ts: i64,
-    method: String,
-    url: String,
-    status: u16,
-    elapsed_ms: u128,
-    size_bytes: usize,
-    request_name: Option<String>,
-    env_name: Option<String>,
 }
 
 fn now_secs() -> i64 {
@@ -8911,6 +9160,7 @@ const HTTP_GLOBAL_HINTS: &[(&str, &str)] = &[
     ("E", "profiles"),
     ("Y/y...", "yank url/parts"),
     ("yc", "copy as curl"),
+    ("yC", "copy as code"),
     ("gr", "runner results"),
 ];
 
@@ -9002,10 +9252,86 @@ const HTTP_TREE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "I / X",
         "import / export",
-        "Import Bruno / Postman / OpenAPI / curl; export to a Bruno folder",
+        "Import Bruno / Postman / OpenAPI / Insomnia / HAR / curl; export as a Bruno folder, Postman v2.1 or OpenAPI 3 (a picker, then the path)",
     ),
     ("R", "re-read", "Re-read a linked collection"),
-    ("H / L", "views", "Collections / Profiles"),
+    (
+        "C",
+        "cookies",
+        "The HTTP profile's cookie jar (the sidebar's Cookies view)",
+    ),
+    (
+        "H / L",
+        "views",
+        "Previous / next sidebar view: Collections, Profiles, Cookies",
+    ),
+];
+
+/// The sidebar's Cookies view (the HTTP profile's jar).
+const HTTP_COOKIES_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k  g / G", "move", "The cookies, by domain, path and name"),
+    (
+        "v",
+        "reveal",
+        "Show / mask the values (masked again when you leave)",
+    ),
+    (
+        "e / Enter",
+        "edit",
+        "Edit the cookie: name, value, domain, path, expiry, secure, http only",
+    ),
+    ("n", "new", "Add a cookie to the jar"),
+    ("d", "delete", "Delete the cookie under the cursor"),
+    ("D", "clear domain", "Delete every cookie of its domain"),
+    ("X", "clear jar", "Delete every cookie of the profile (y confirms)"),
+    (
+        "H / L",
+        "views",
+        "Previous / next sidebar view: Collections, Profiles, Cookies",
+    ),
+    ("Esc", "collections", "Back to the Collections view"),
+];
+
+/// The history overlay (`'`).
+const HTTP_HISTORY_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k  g / G", "move", "The sends, newest first"),
+    (
+        "/",
+        "search",
+        "Search method, URL, status, date, request and collection (every word must match; filters as you type, Enter keeps it)",
+    ),
+    (
+        "f",
+        "collection",
+        "Show one collection's sends; again for the next, then all",
+    ),
+    (
+        "Enter / l",
+        "load",
+        "Load the request and its response into the request tab",
+    ),
+    ("d", "delete", "Delete the entry"),
+    ("X", "clear", "Clear the whole history (y confirms)"),
+    (
+        "Esc",
+        "clear / close",
+        "Clear the search and the filter, then close",
+    ),
+    ("q / '", "close", "Close the history"),
+];
+
+/// The response diff (`D` on the response).
+const HTTP_DIFF_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k  g / G  PgUp PgDn", "move", "The diff's rows"),
+    ("n / N", "hunk", "Next / previous hunk"),
+    (
+        "< / >",
+        "source",
+        "Diff against the previous / next response of the picker's list",
+    ),
+    ("D", "swap", "Swap the two sides"),
+    ("f", "full size", "The diff over the whole tab"),
+    ("q / Esc", "back", "Back to the response"),
 ];
 
 /// The response pane.
@@ -9056,7 +9382,12 @@ const HTTP_RESPONSE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "+ / D",
         "example / diff",
-        "Save as an example / diff against one",
+        "Save as an example / diff against a picker of this request's last 20 responses (history) and its examples",
+    ),
+    (
+        "yC",
+        "copy as code",
+        "Copy the request as fetch, Python requests, HTTPie, Go net/http or Rust reqwest",
     ),
     ("Esc", "stop", "Stop a streaming response"),
 ];
@@ -9108,6 +9439,11 @@ const HTTP_RUNNER_HERE: &[kludge_tab_api::HereKey] = &[
         "Esc",
         "stop / close",
         "Stop a running run, else close the view",
+    ),
+    (
+        "s",
+        "save report",
+        "Write the run as JUnit XML (.xml) or JSON (.json)",
     ),
     ("q", "close", "Close the view (gr reopens it)"),
 ];
@@ -9467,6 +9803,7 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
                 doc,
                 checks,
                 stopped: false,
+                history_ts: None,
             };
             SendMsg::Done {
                 response: final_resp,
@@ -9519,6 +9856,66 @@ struct DoneResponseRaw {
     doc: Arc<response::RespDoc>,
 }
 
+/// The `Authorization` answering a Digest / NTLM `401` (`resp`'s
+/// `WWW-Authenticate`), for the request `method uri`; `None` when the
+/// auth isn't one of those or the challenge can't be answered.
+fn second_round_auth(
+    auth: &Auth,
+    env_vars: &BTreeMap<String, String>,
+    headers: &reqwest::header::HeaderMap,
+    method: &str,
+    uri: &str,
+) -> Option<String> {
+    let values: Vec<&str> = headers
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    let user = apply_vars(&auth.basic_username, env_vars);
+    let pass = apply_vars(&auth.basic_password, env_vars);
+    match auth.kind {
+        AuthKind::Digest => {
+            let c = auth::digest::challenges(&values).into_iter().next()?;
+            let (_, header) =
+                auth::digest::authorization(&c, &user, &pass, method, uri, &auth::digest::cnonce());
+            Some(header)
+        }
+        AuthKind::Ntlm => {
+            use base64::{Engine, engine::general_purpose::STANDARD as B64};
+            let raw = auth::ntlm::challenge_in(&values)?;
+            let ch = auth::ntlm::parse_challenge(&raw).ok()?;
+            let domain = apply_vars(&auth.ntlm_domain, env_vars);
+            let t3 = auth::ntlm::authenticate(
+                &ch,
+                &user,
+                &pass,
+                &domain,
+                auth::random_bytes::<8>(),
+                auth::ntlm::filetime_now(),
+            );
+            Some(format!("NTLM {}", B64.encode(t3)))
+        }
+        _ => None,
+    }
+}
+
+/// Execute `req` on `client` within `deadline` (the send's timeout).
+async fn execute_by(
+    client: &reqwest::Client,
+    req: reqwest::Request,
+    deadline: Option<tokio::time::Instant>,
+    timeout_ms: u64,
+) -> Result<reqwest::Response, String> {
+    let exec = client.execute(req);
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, exec)
+            .await
+            .map_err(|_| format!("request: timed out after {timeout_ms} ms"))?,
+        None => exec.await,
+    }
+    .map_err(|e| format!("request: {e}"))
+}
+
 async fn perform_send(
     state: &WorkingState,
     env_vars: &BTreeMap<String, String>,
@@ -9526,6 +9923,66 @@ async fn perform_send(
     conn: &conn::Conn,
     stream: Option<&mpsc::Sender<SendMsg>>,
 ) -> Result<DoneResponseRaw, String> {
+    let client = conn.client()?;
+    // NTLM opens with its type 1; SigV4 signs what was built.
+    let first_auth = (state.auth.kind == AuthKind::Ntlm).then(|| {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        format!("NTLM {}", B64.encode(auth::ntlm::negotiate()))
+    });
+    let aws = match state.auth.kind {
+        AuthKind::AwsV4 => Some(auth::AwsKeys::of(&state.auth, env_vars)?),
+        _ => None,
+    };
+    let mut req = build_request(&client, state, env_vars, cookies_to_send, first_auth).await?;
+    if let Some(k) = &aws {
+        auth::sign_aws(
+            &mut req,
+            k,
+            &kludge_sigv4::AmzTime::at(std::time::SystemTime::now()),
+        )?;
+    }
+    let method = req.method().as_str().to_string();
+    let uri = match req.url().query() {
+        Some(q) => format!("{}?{q}", req.url().path()),
+        None => req.url().path().to_string(),
+    };
+    // The timeout bounds the headers and (unless it streams as SSE) the
+    // body; the client itself only bounds the connect.
+    // The clock starts here: a client build (TLS roots, once) is not the
+    // server's time.
+    let started = Instant::now();
+    let deadline = (conn.timeout_ms > 0)
+        .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(conn.timeout_ms));
+    let timed_out = || format!("request: timed out after {} ms", conn.timeout_ms);
+    let mut resp = execute_by(&client, req, deadline, conn.timeout_ms).await?;
+    // Digest / NTLM: one more round answering the challenge.
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(header) =
+            second_round_auth(&state.auth, env_vars, resp.headers(), &method, &uri)
+    {
+        // Read the 401's body so its connection (NTLM's) goes back to the
+        // pool for the next request.
+        let drain = resp.bytes();
+        let _ = match deadline {
+            Some(d) => tokio::time::timeout_at(d, drain).await.ok(),
+            None => Some(drain.await),
+        };
+        let req2 = build_request(&client, state, env_vars, cookies_to_send, Some(header)).await?;
+        resp = execute_by(&client, req2, deadline, conn.timeout_ms).await?;
+    }
+    read_response(resp, started, deadline, timed_out, stream).await
+}
+
+/// The request `state` describes with `env_vars` applied: the method,
+/// URL, query, auth headers (`auth_header` - a Digest / NTLM round's -
+/// replaces any), the cookie jar, the headers and the body.
+async fn build_request(
+    client: &reqwest::Client,
+    state: &WorkingState,
+    env_vars: &BTreeMap<String, String>,
+    cookies_to_send: &[(String, String)],
+    auth_header: Option<String>,
+) -> Result<reqwest::Request, String> {
     // GraphQL body kind always POSTs — the user's method picker is
     // ignored for the wire request. Keeps the picker non-modal:
     // they can flip back to JSON / Raw without first changing the
@@ -9539,7 +9996,6 @@ async fn perform_send(
         .parse::<reqwest::Method>()
         .map_err(|e| format!("bad method: {e}"))?;
     let final_url = apply_vars(&state.url, env_vars);
-    let client = conn.client()?;
     let mut req_b = client.request(parsed_method, &final_url);
 
     // params (query string)
@@ -9589,6 +10045,12 @@ async fn perform_send(
                 auth_headers.push(("Authorization".into(), format!("Bearer {token}")));
             }
         }
+        // Their headers come from the challenge round (`auth_header`) or
+        // the signer, after the build.
+        AuthKind::Digest | AuthKind::Ntlm | AuthKind::AwsV4 => {}
+    }
+    if let Some(h) = auth_header {
+        auth_headers.push(("Authorization".into(), h));
     }
 
     if !pairs.is_empty() {
@@ -9727,23 +10189,18 @@ async fn perform_send(
             // reqwest sets the multipart Content-Type with boundary itself.
         }
     }
-    let req = req_b.build().map_err(|e| format!("build: {e}"))?;
-    // The timeout bounds the headers and (unless it streams as SSE) the
-    // body; the client itself only bounds the connect.
-    // The clock starts here: a client build (TLS roots, once) is not the
-    // server's time.
-    let started = Instant::now();
-    let deadline = (conn.timeout_ms > 0)
-        .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(conn.timeout_ms));
-    let timed_out = || format!("request: timed out after {} ms", conn.timeout_ms);
-    let exec = client.execute(req);
-    let mut resp = match deadline {
-        Some(d) => tokio::time::timeout_at(d, exec)
-            .await
-            .map_err(|_| timed_out())?,
-        None => exec.await,
-    }
-    .map_err(|e| format!("request: {e}"))?;
+    req_b.build().map_err(|e| format!("build: {e}"))
+}
+
+/// Read `resp`'s head and body (streamed to `stream` when it is an event
+/// stream or still arriving unsized), laid out for the view.
+async fn read_response(
+    mut resp: reqwest::Response,
+    started: Instant,
+    deadline: Option<tokio::time::Instant>,
+    timed_out: impl Fn() -> String,
+    stream: Option<&mpsc::Sender<SendMsg>>,
+) -> Result<DoneResponseRaw, String> {
     let status = resp.status();
     let headers: Vec<(String, String)> = resp
         .headers()

@@ -94,11 +94,13 @@ pub(crate) fn footer_lines(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// The sidebar's two views.
+/// The sidebar's three views (`H` / `L` walk them).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SideView {
     Collections,
     Profiles,
+    /// The HTTP profile's cookie jar (`cookies.rs`).
+    Cookies,
 }
 
 /// Which half of the Profiles view has the keys.
@@ -151,16 +153,41 @@ impl HttpTab {
         self.clip = clip;
     }
 
-    /// The sidebar border's title: ` Collections | Profiles (http: X) `,
-    /// the open one highlighted; `X` is `follows app` or the HTTP
-    /// profile's name. Shortened (`Coll`, then no Collections) to fit
-    /// `width` columns.
+    /// The sidebar border's title: ` Collections | Profiles (http: X) |
+    /// Cookies `, the open one highlighted; `X` is `follows app` or the
+    /// HTTP profile's name. Shortened to fit `width` columns: in the
+    /// Collections and Profiles views `Coll`, then no Collections, and the
+    /// Cookies label (`| Ck`) only when it still fits; in the Cookies view
+    /// `Cookies` always shows, the others shortened before it.
     pub(crate) fn side_tabs_title(&self, width: u16) -> Line<'static> {
         let on = Style::default().fg(Color::LightMagenta).bold();
         let off = Style::default().fg(Color::DarkGray);
+        let room = width.saturating_sub(2) as usize;
+        if self.side_view == SideView::Cookies {
+            let tries: [&[&str]; 4] = [
+                &["Collections", "Profiles", "Cookies"],
+                &["Coll", "Profiles", "Cookies"],
+                &["Coll", "Prof", "Cookies"],
+                &["Cookies"],
+            ];
+            let pick = tries
+                .iter()
+                .find(|t| t.iter().map(|s| s.len()).sum::<usize>() + 3 * (t.len() - 1) + 2 <= room)
+                .unwrap_or(&tries[3]);
+            let mut spans = vec![Span::raw(" ")];
+            for (i, label) in pick.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled(" | ", off));
+                }
+                let style = if *label == "Cookies" { on } else { off };
+                spans.push(Span::styled(*label, style));
+            }
+            spans.push(Span::raw(" "));
+            return Line::from(spans);
+        }
         let (c, p) = match self.side_view {
             SideView::Collections => (on, off),
-            SideView::Profiles => (off, on),
+            _ => (off, on),
         };
         let http = match &self.http_override {
             Some(n) if *n != self.app_profile => n.clone(),
@@ -181,15 +208,16 @@ impl HttpTab {
         }
         tries.push((Some("Collections"), "Profiles".into(), true));
         tries.push((Some("Coll"), "Profiles".into(), true));
-        let room = width.saturating_sub(2) as usize;
-        let fits = |(coll, p, pad): &(Option<&str>, String, bool)| {
-            coll.map_or(0, |c| c.len() + 3) + p.len() + if *pad { 2 } else { 0 } <= room
+        let len = |(coll, p, pad): &(Option<&str>, String, bool)| {
+            coll.map_or(0, |c| c.len() + 3) + p.len() + if *pad { 2 } else { 0 }
         };
-        let (coll, p_text, pad) = tries.iter().find(|t| fits(t)).cloned().unwrap_or((
+        let chosen = tries.iter().find(|t| len(t) <= room).cloned().unwrap_or((
             Some("Coll"),
             "Profiles".into(),
             true,
         ));
+        let with_ck = len(&chosen) + " | Ck".len() <= room;
+        let (coll, p_text, pad) = chosen;
         let edge = if pad { " " } else { "" };
         let mut spans = vec![Span::raw(edge)];
         if let Some(coll) = coll {
@@ -197,6 +225,10 @@ impl HttpTab {
             spans.push(Span::styled(" | ", off));
         }
         spans.push(Span::styled(p_text, p));
+        if with_ck {
+            spans.push(Span::styled(" | ", off));
+            spans.push(Span::styled("Ck", off));
+        }
         spans.push(Span::raw(edge));
         Line::from(spans)
     }
@@ -209,16 +241,37 @@ impl HttpTab {
         self.resolve_active_env();
     }
 
-    /// `H` / `L` in the sidebar.
+    /// `Esc` in the Profiles list: back to Collections.
     pub(crate) fn toggle_side_view(&mut self) {
         match self.side_view {
             SideView::Collections => self.focus_profiles(),
-            SideView::Profiles => {
+            SideView::Profiles | SideView::Cookies => {
                 if let Some(g) = self.prof_grid.as_mut() {
                     g.clear_anchor();
                 }
+                self.cookie_view.reveal = false;
                 self.side_view = SideView::Collections;
             }
+        }
+    }
+
+    /// `L` / `H` in the sidebar: Collections -> Profiles -> Cookies,
+    /// wrapping.
+    pub(crate) fn cycle_side_view(&mut self, forward: bool) {
+        use SideView::*;
+        let next = match (self.side_view, forward) {
+            (Collections, true) | (Cookies, false) => Profiles,
+            (Profiles, true) | (Collections, false) => Cookies,
+            (Cookies, true) | (Profiles, false) => Collections,
+        };
+        if let Some(g) = self.prof_grid.as_mut() {
+            g.clear_anchor();
+        }
+        self.cookie_view.reveal = false;
+        match next {
+            Profiles => self.focus_profiles(),
+            Cookies => self.focus_cookies(),
+            Collections => self.side_view = Collections,
         }
     }
 
@@ -321,7 +374,8 @@ impl HttpTab {
             }
         }
         match key.code {
-            KeyCode::Char('H') | KeyCode::Char('L') => self.toggle_side_view(),
+            KeyCode::Char('H') => self.cycle_side_view(false),
+            KeyCode::Char('L') => self.cycle_side_view(true),
             KeyCode::Char('w') => self.prof_save(),
             KeyCode::Char('r') => self.prof_revert(),
             KeyCode::Char('R') => self.prof_open_raw(),

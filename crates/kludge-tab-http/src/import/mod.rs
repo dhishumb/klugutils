@@ -1,5 +1,5 @@
-//! Collection import (Bruno folders, Postman v2.1, OpenAPI 3) and the
-//! Bruno export: pure parsers into the tab's own model
+//! Collection import (Bruno folders, Postman v2.1, OpenAPI 3, Insomnia
+//! v4, HAR 1.2) and the Bruno export (Postman / OpenAPI are `export/`): pure parsers into the tab's own model
 //! ([`Collection`] / [`SavedRequest`]), plus the store step both the tab
 //! and `kludge http import` use.
 //!
@@ -22,6 +22,8 @@
 //! too, so they show up to be filled in) and never overwrites one.
 
 pub mod bruno;
+pub mod har;
+pub mod insomnia;
 pub mod openapi;
 pub mod postman;
 
@@ -56,6 +58,10 @@ pub enum Format {
     Bruno,
     Postman,
     OpenApi,
+    /// An Insomnia v4 export (`_type: export`).
+    Insomnia,
+    /// A HAR 1.2 file (`log.entries`).
+    Har,
     /// A file holding one `curl` command (`kludge http import --curl`
     /// writes one): a request added to the `curl` collection.
     Curl,
@@ -68,6 +74,8 @@ impl Format {
             Format::Bruno => "Bruno",
             Format::Postman => "Postman v2.1",
             Format::OpenApi => "OpenAPI 3",
+            Format::Insomnia => "Insomnia v4",
+            Format::Har => "HAR 1.2",
             Format::Curl => "curl",
         }
     }
@@ -143,7 +151,8 @@ impl ImportReport {
 
 /// What `path` holds: a directory with `bruno.json` is Bruno, a JSON
 /// file with `info.schema` is Postman, a file with `openapi:` (YAML) or
-/// an `"openapi"` key (JSON) is OpenAPI.
+/// an `"openapi"` key (JSON) is OpenAPI, `_type: export` with
+/// `resources` is Insomnia, `log.entries` is HAR.
 pub fn detect(path: &Path) -> Result<Format, String> {
     if path.is_dir() {
         return if path.join("bruno.json").is_file() {
@@ -158,7 +167,7 @@ pub fn detect(path: &Path) -> Result<Format, String> {
     let text = read_text(path)?;
     detect_text(&text).ok_or_else(|| {
         format!(
-            "{}: not a Postman v2.1 collection, an OpenAPI 3 document or a curl command",
+            "{}: not a Postman v2.1 collection, an OpenAPI 3 document, an Insomnia v4 export, a HAR file or a curl command",
             path.display()
         )
     })
@@ -177,6 +186,12 @@ fn detect_text(text: &str) -> Option<Format> {
         }
         if v.get("openapi").is_some() {
             return Some(Format::OpenApi);
+        }
+        if insomnia::detect(&v) {
+            return Some(Format::Insomnia);
+        }
+        if har::detect(&v) {
+            return Some(Format::Har);
         }
         return None;
     }
@@ -205,6 +220,17 @@ pub fn read(path: &Path) -> Result<(Format, Imported), String> {
         Format::Bruno => bruno::read_folder(path)?,
         Format::Postman => postman::parse(&read_text(path)?)?,
         Format::OpenApi => openapi::parse(&read_text(path)?)?,
+        Format::Insomnia => insomnia::parse(&read_text(path)?)?,
+        Format::Har => {
+            let mut imp = har::parse(&read_text(path)?)?;
+            // A HAR with no page title is named after its file.
+            if imp.collection.name == "har"
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                imp.collection.name = stem.to_string();
+            }
+            imp
+        }
         Format::Curl => {
             let text = read_text(path)?;
             let parsed = crate::parse_curl(text.trim())

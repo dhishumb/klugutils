@@ -113,7 +113,7 @@ one consistent interface:
 | Diff rendering       | `similar` 2                 | `!apply` step previews                  |
 | Clipboard            | `arboard` 3                 | Files-tab `Y` copy-path                  |
 | Repo walker          | `ignore` 0.4                | gitignore-aware walk for `!index`       |
-| Hashing              | `sha2` 0.10                 | Chunk-id derivation + note-id derivation |
+| Hashing              | `sha2` 0.10 (+ `md-5` 0.10) | Chunk-id derivation + note-id derivation; `md-5` (in the tree via lance) is the HTTP tab's Digest / NTLM MD5 - MD4 is in-crate |
 | Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
 | Client/server IPC    | `bincode` 1 + `std::os::unix::net` | Length-prefixed frames over a Unix socket. bincode already ships via the lance stack — zero added bytes. |
 | Fuzzy matching       | `nucleo-matcher` 0.3        | `?` help modal only — returns match indices for highlighting. The palette keeps its hand-rolled scorer. |
@@ -138,6 +138,7 @@ kludge-dap/              # DAP client — protocol, framing, manager actor, conf
 kludge-config/           # `config` document schema + parsing (text in, `Config` out)
 kludge-agents/           # ACP/ollama/echo/copilot/aider router + EmbeddingClient + coder Index
 kludge-oauth/            # OAuth token presets: the preset table (the overlay file), profile-key resolution, cache key. Pure: no HTTP, no storage
+kludge-sigv4/            # AWS Signature Version 4 over sha2 (the Cloud tab's S3 / DynamoDB / ElastiCache IAM, the HTTP tab's SigV4 auth); only built with one of those two addons
 kludge-tab-explorer/     # core (files / yazi-style)
 kludge-tab-editor/       # core (multi-buffer + splits + LSP + breakpoints)
 kludge-tab-git/          # core (lazygit-flavored + gh PRs)
@@ -263,6 +264,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values; `stored, 54m left` when a stored set is used) and probe S3 ListBuckets / DynamoDB ListTables / Valkey PING + INFO server; exit 1 on a failure. Opens LanceDB directly; a fresh login's set is stored in `cloud/creds`, nothing else written (feature `tab-cloud`) |
 | `kludge cloud logout [profile\|--all]` | Remove stored temporary cloud credentials (`cloud/creds`) of the profile (default: the active one) or every profile, then compact the table; through the server (`ClientMsg::DbOp`) when one runs, so sessions drop their in-memory copies |
 | `kludge notes import <dir> [--category-from-path] [--dry-run]` | A folder of markdown into the Notes tab (front matter, folder categories, relative images, `[[links]]` kept); a re-import updates, never duplicates; per-file report. Writes LanceDB directly (feature `tab-notes`) |
+| `kludge http import <path> [--link]` / `run <collection[/folder]> [--data f] [--env p] [--report out.xml\|.json] [--iterations n] [--delay ms] [--bail]` | Import a collection (Bruno / Postman / OpenAPI / Insomnia / HAR / curl; through the server when one runs) / run one headless like the HTTP tab's runner: a line per step, the JUnit or JSON report, exit 1 when a step failed; read-only (feature `tab-http`) |
 | `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the LanceDB store; destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to

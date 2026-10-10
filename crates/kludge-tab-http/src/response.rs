@@ -165,6 +165,12 @@ impl HttpTab {
                     self.copy_as_curl();
                     return true;
                 }
+                KeyCode::Char('C') => {
+                    self.resp_view.y_pending = false;
+                    self.resp_view.core.keys.clear_pending();
+                    self.start_codegen();
+                    return true;
+                }
                 _ if self.resp_view.y_pending => {
                     self.resp_view.y_pending = false;
                     return true;
@@ -464,7 +470,7 @@ impl HttpTab {
 }
 
 /// Write `text` to a new file at `path` (never over an existing one).
-fn write_new(path: &std::path::Path, text: &str) -> Result<String, String> {
+pub(crate) fn write_new(path: &std::path::Path, text: &str) -> Result<String, String> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new()
         .write(true)

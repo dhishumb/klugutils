@@ -419,6 +419,29 @@ fn auth_from(bs: &[Block], mode: &str) -> Result<Auth, String> {
                 };
             }
         }
+        "digest" | "ntlm" => {
+            let block = format!("auth:{mode}");
+            a.kind = if mode == "digest" {
+                AuthKind::Digest
+            } else {
+                AuthKind::Ntlm
+            };
+            if let Some(b) = find(&block) {
+                a.basic_username = dict_get(b, "username").unwrap_or_default();
+                a.basic_password = dict_get(b, "password").unwrap_or_default();
+                a.ntlm_domain = dict_get(b, "domain").unwrap_or_default();
+            }
+        }
+        "awsv4" => {
+            a.kind = AuthKind::AwsV4;
+            if let Some(b) = find("auth:awsv4") {
+                a.aws_access_key_id = dict_get(b, "accessKeyId").unwrap_or_default();
+                a.aws_secret_access_key = dict_get(b, "secretAccessKey").unwrap_or_default();
+                a.aws_session_token = dict_get(b, "sessionToken").unwrap_or_default();
+                a.aws_service = dict_get(b, "service").unwrap_or_default();
+                a.aws_region = dict_get(b, "region").unwrap_or_default();
+            }
+        }
         "inherit" => a.kind = AuthKind::Inherit,
         "none" | "" => {}
         other => return Err(format!("[bru] auth mode `{other}` not imported")),
@@ -464,12 +487,7 @@ pub(crate) fn parse_settings(text: &str) -> (FolderSettings, Vec<String>) {
 /// the caller's).
 pub(crate) fn settings_text(s: &FolderSettings) -> String {
     let mut out = String::new();
-    let mode = match s.auth.kind {
-        AuthKind::Bearer => "bearer",
-        AuthKind::Basic => "basic",
-        AuthKind::ApiKey => "apikey",
-        AuthKind::None | AuthKind::Inherit | AuthKind::OAuth2 => "none",
-    };
+    let mode = bru_mode(s.auth.kind);
     push_dict(&mut out, "auth", &[("mode".into(), mode.into(), true)]);
     push_auth(&mut out, &s.auth);
     push_dict(&mut out, "headers", &kv_rows(&s.headers));
@@ -483,8 +501,54 @@ pub(crate) fn settings_text(s: &FolderSettings) -> String {
     out
 }
 
+/// Bruno's `auth` mode word for `kind` (`Inherit` / OAuth 2.0: `none`).
+fn bru_mode(kind: AuthKind) -> &'static str {
+    match kind {
+        AuthKind::Bearer => "bearer",
+        AuthKind::Basic => "basic",
+        AuthKind::ApiKey => "apikey",
+        AuthKind::Digest => "digest",
+        AuthKind::Ntlm => "ntlm",
+        AuthKind::AwsV4 => "awsv4",
+        AuthKind::None | AuthKind::Inherit | AuthKind::OAuth2 => "none",
+    }
+}
+
 fn push_auth(out: &mut String, a: &Auth) {
     match a.kind {
+        AuthKind::Digest => push_dict(
+            out,
+            "auth:digest",
+            &[
+                ("username".into(), one_line(&a.basic_username), true),
+                ("password".into(), one_line(&a.basic_password), true),
+            ],
+        ),
+        AuthKind::Ntlm => push_dict(
+            out,
+            "auth:ntlm",
+            &[
+                ("username".into(), one_line(&a.basic_username), true),
+                ("password".into(), one_line(&a.basic_password), true),
+                ("domain".into(), one_line(&a.ntlm_domain), true),
+            ],
+        ),
+        AuthKind::AwsV4 => push_dict(
+            out,
+            "auth:awsv4",
+            &[
+                ("accessKeyId".into(), one_line(&a.aws_access_key_id), true),
+                (
+                    "secretAccessKey".into(),
+                    one_line(&a.aws_secret_access_key),
+                    true,
+                ),
+                ("sessionToken".into(), one_line(&a.aws_session_token), true),
+                ("service".into(), one_line(&a.aws_service), true),
+                ("region".into(), one_line(&a.aws_region), true),
+                ("profileName".into(), String::new(), true),
+            ],
+        ),
         AuthKind::Bearer => push_dict(
             out,
             "auth:bearer",
@@ -520,7 +584,14 @@ fn push_auth(out: &mut String, a: &Auth) {
 }
 
 /// Auth blocks that are read (or harmlessly ignored) when another mode is live.
-const AUTH_READ: &[&str] = &["auth:bearer", "auth:basic", "auth:apikey"];
+const AUTH_READ: &[&str] = &[
+    "auth:bearer",
+    "auth:basic",
+    "auth:apikey",
+    "auth:digest",
+    "auth:ntlm",
+    "auth:awsv4",
+];
 /// Body blocks kept by Bruno for a mode that isn't live: dropped quietly.
 const BODY_READ: &[&str] = &[
     "body:json",
@@ -837,11 +908,8 @@ pub fn to_bru(r: &SavedRequest, seq: usize) -> String {
         BodyKind::GraphQL => "graphql",
     };
     let auth = match r.auth.kind {
-        AuthKind::Bearer => "bearer",
-        AuthKind::Basic => "basic",
-        AuthKind::ApiKey => "apikey",
         AuthKind::Inherit => "inherit",
-        AuthKind::None | AuthKind::OAuth2 => "none",
+        k => bru_mode(k),
     };
     push_dict(
         &mut out,

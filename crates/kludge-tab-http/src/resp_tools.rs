@@ -1,6 +1,9 @@
 //! Response tools: the JSON path filter line (`.`), `x` extract a value
-//! into a profile var, `e` save the response as a named example on its
-//! request and `D` diff the response against an example.
+//! into a profile var, `+` save the response as a named example on its
+//! request and `D` diff the response against another one: a picker of
+//! the request's last 20 responses in the history and its saved
+//! examples; in the diff `D` swaps the sides and `<` / `>` walk the
+//! picker's list.
 //!
 //! The filter and the diff run on `kludge-http-filter` /
 //! `kludge-http-diff` threads and land in `poll` (`drain_resp_tools`);
@@ -68,9 +71,25 @@ pub(crate) struct DiffDoc {
     pub removed: usize,
 }
 
-/// `D`: the diff of the response against example `example`.
+/// A response the current one can be diffed against.
+#[derive(Clone, Debug)]
+pub(crate) struct DiffSource {
+    /// The picker's row and the diff's header (`history 2m ago 200` /
+    /// `example ok 200`).
+    pub label: String,
+    pub headers: Vec<(String, String)>,
+    /// An example's body; a history entry's is read on choice (`ts`).
+    pub body: Option<String>,
+    /// A history entry's key.
+    pub ts: Option<i64>,
+}
+
+/// `D`: the diff of the response against `sources[source]` (the source
+/// on the left, the current response on the right; `swapped` flips them).
 pub(crate) struct DiffView {
-    pub example: usize,
+    pub source: usize,
+    pub sources: Vec<DiffSource>,
+    pub swapped: bool,
     pub name: String,
     pub doc: Option<Arc<DiffDoc>>,
     rx: Option<mpsc::Receiver<DiffDoc>>,
@@ -85,7 +104,9 @@ impl DiffView {
     /// A diff already laid out (the glyph guard's).
     pub(crate) fn ready(name: &str, doc: DiffDoc) -> Self {
         DiffView {
-            example: 0,
+            source: 0,
+            sources: Vec::new(),
+            swapped: false,
             name: name.to_string(),
             cursor: doc.hunks.first().copied().unwrap_or(0),
             doc: Some(Arc::new(doc)),
@@ -403,41 +424,91 @@ impl HttpTab {
         }
     }
 
-    /// `D`: diff the response against the newest example (`<` / `>` then
-    /// walk the others).
+    /// What `D` offers: the request's last 20 responses in the history
+    /// (not the one shown) and its examples, newest first.
+    pub(crate) fn diff_sources(&self) -> Vec<DiffSource> {
+        let (url, shown) = match &self.response {
+            ResponseState::Done(d) => (d.url.clone(), d.history_ts),
+            _ => (String::new(), None),
+        };
+        let now = crate::now_secs();
+        let mut out: Vec<DiffSource> = self
+            .history_of_request(21, &url)
+            .into_iter()
+            .filter(|e| Some(e.ts) != shown)
+            .take(20)
+            .map(|e| DiffSource {
+                label: format!(
+                    "history  {}  {}  {}",
+                    crate::friendly_age(now, e.ts),
+                    e.status,
+                    crate::format_size(e.size_bytes)
+                ),
+                headers: e.response.map(|r| r.headers).unwrap_or_default(),
+                body: None,
+                ts: Some(e.ts),
+            })
+            .collect();
+        out.extend(self.examples().iter().rev().map(|ex| DiffSource {
+            label: format!("example  {}  {}", ex.name, ex.status),
+            headers: ex.headers.clone(),
+            body: Some(ex.body.clone()),
+            ts: None,
+        }));
+        out
+    }
+
+    /// `D`: the picker of what to diff against.
     pub(crate) fn start_diff(&mut self) {
-        let n = self.examples().len();
-        if n == 0 {
+        let sources = self.diff_sources();
+        if sources.is_empty() {
             self.set_status(
-                "no examples on this request: + saves the response as one".into(),
+                "nothing to diff against: send again (history keeps responses) or + saves an example".into(),
                 StatusKind::Info,
             );
             return;
         }
-        self.diff_example(n - 1);
+        let items = sources.iter().map(|s| s.label.clone()).collect();
+        self.popup = Some(crate::popup::Popup::pick(
+            "diff the response against",
+            items,
+            crate::popup::PickKind::Diff(sources),
+        ));
     }
 
-    fn diff_example(&mut self, idx: usize) {
-        let Some(ex) = self.examples().get(idx).cloned() else {
+    /// The picker's choice: diff `sources[idx]` against the response.
+    pub(crate) fn diff_against(&mut self, sources: Vec<DiffSource>, idx: usize) {
+        self.run_diff(sources, idx, false);
+    }
+
+    fn run_diff(&mut self, mut sources: Vec<DiffSource>, idx: usize, swapped: bool) {
+        let Some(src) = sources.get_mut(idx) else {
             return;
         };
+        if src.body.is_none()
+            && let Some(ts) = src.ts
+        {
+            src.body = Some(crate::history::body_of(&*self.kv, ts));
+        }
+        let src = src.clone();
         let Some(doc) = self.base_doc() else { return };
         let (tx, rx) = mpsc::channel();
-        let name = ex.name.clone();
         let status = match &self.response {
             ResponseState::Done(d) => d.status,
             _ => 0,
         };
+        let name = src.label.split_whitespace().collect::<Vec<_>>().join(" ");
+        let label = name.clone();
         let started = std::thread::Builder::new()
             .name("kludge-http-diff".into())
             .spawn(move || {
-                let old = RespDoc::build(&ex.body, &ex.headers);
-                let d = diff_docs(
-                    &old.text,
-                    &doc.text,
-                    &format!("example {} (status {})", ex.name, ex.status),
-                    &format!("current (status {status})"),
-                );
+                let old = RespDoc::build(src.body.as_deref().unwrap_or(""), &src.headers);
+                let cur_label = format!("current (status {status})");
+                let d = if swapped {
+                    diff_docs(&doc.text, &old.text, &cur_label, &label)
+                } else {
+                    diff_docs(&old.text, &doc.text, &label, &cur_label)
+                };
                 let _ = tx.send(d);
             });
         if let Err(e) = started {
@@ -445,7 +516,9 @@ impl HttpTab {
             return;
         }
         self.resp_view.diff = Some(DiffView {
-            example: idx,
+            source: idx,
+            sources,
+            swapped,
             name,
             doc: None,
             rx: Some(rx),
@@ -458,7 +531,6 @@ impl HttpTab {
 
     /// A key while the diff is up (it takes them all but `f`).
     pub(crate) fn diff_key(&mut self, code: KeyCode) -> bool {
-        let n_examples = self.examples().len();
         let Some(v) = self.resp_view.diff.as_mut() else {
             return false;
         };
@@ -466,8 +538,18 @@ impl HttpTab {
         let page = v.height.max(2) - 1;
         match code {
             KeyCode::Char('f') => return false,
-            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('D') => {
+            KeyCode::Char('q') | KeyCode::Esc => {
                 self.resp_view.diff = None;
+            }
+            KeyCode::Char('D') => {
+                let (sources, idx, swapped) =
+                    (std::mem::take(&mut v.sources), v.source, !v.swapped);
+                if sources.is_empty() {
+                    // A sample with nothing behind it: D closes.
+                    self.resp_view.diff = None;
+                } else {
+                    self.run_diff(sources, idx, swapped);
+                }
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 v.cursor = (v.cursor + 1).min(rows.saturating_sub(1))
@@ -494,18 +576,18 @@ impl HttpTab {
                 }
             }
             KeyCode::Char('<') | KeyCode::Char('>') => {
-                let cur = v.example;
+                let (cur, n, swapped) = (v.source, v.sources.len(), v.swapped);
                 let next = if code == KeyCode::Char('<') {
                     cur.checked_sub(1)
                 } else {
-                    (cur + 1 < n_examples).then_some(cur + 1)
+                    (cur + 1 < n).then_some(cur + 1)
                 };
                 match next {
-                    Some(i) => self.diff_example(i),
-                    None => self.set_status(
-                        format!("example {}/{n_examples}", cur + 1),
-                        StatusKind::Info,
-                    ),
+                    Some(i) => {
+                        let sources = std::mem::take(&mut v.sources);
+                        self.run_diff(sources, i, swapped);
+                    }
+                    None => self.set_status(format!("source {}/{n}", cur + 1), StatusKind::Info),
                 }
             }
             _ => {}
@@ -615,16 +697,13 @@ impl HttpTab {
     pub(crate) fn render_diff(&mut self, frame: &mut Frame, area: Rect) {
         let focused = self.focused == Pane::Response;
         let (border, _) = pane_colors(focused);
-        let n_examples = self.examples().len();
         let Some(v) = self.resp_view.diff.as_mut() else {
             return;
         };
-        let mut title = if n_examples > 0 {
-            format!(
-                " diff: example {} ({}/{n_examples}) ",
-                v.name,
-                v.example + 1
-            )
+        let n = v.sources.len();
+        let sides = if v.swapped { "current vs " } else { "" };
+        let mut title = if n > 0 {
+            format!(" diff: {sides}{} ({}/{n}) ", v.name, v.source + 1)
         } else {
             format!(" diff: example {} ", v.name)
         };
@@ -637,7 +716,7 @@ impl HttpTab {
                 d.hunks.len()
             ));
         }
-        title.push_str("| n/N hunk  </> example  D/q back ");
+        title.push_str("| n/N hunk  </> source  D swap  q back ");
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title)

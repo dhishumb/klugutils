@@ -196,11 +196,12 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `A`  | New collection (prompt)                                     |
 | `v`  | New profile (prompt), used in this terminal                 |
 | `E`  | Focus the sidebar's Profiles view (`Enter` there sets the app profile, `s` an HTTP-only one; its Here row: `Enter app  s http-only  = follow  n new  l edit`) |
-| `H` / `L` | (sidebar) Switch Collections / Profiles               |
+| `H` / `L` | (sidebar) Previous / next view: Collections / Profiles / Cookies |
 | `I`  | Import curl from clipboard                                  |
 | `Y`  | Yank the full URL to clipboard (`yy` chord works too)       |
 | `yh` / `yp` / `yq` | Yank host / path / query of the current URL    |
-| `'`  | Open request-history overlay                                |
+| `yc` / `yC` | Copy the request as curl / as code (a picker: fetch, Python requests, HTTPie, Go net/http, Rust reqwest) |
+| `'`  | Request history: `/` search, `f` collection, `Enter` loads request + response, `d` delete, `X` clear |
 
 ## HTTP tab — sidebar
 
@@ -211,12 +212,46 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `zR` / `zM` / `za` | Open every collection and folder / close them all / fold the row |
 | `h` / `Left`    | Fold the open collection / folder, else the parent row |
 | `a`             | New request in cursor's collection                    |
+| `Enter` (collection / folder) | Run it: `y` once, `o` the options (iterations, CSV / JSON data file, delay, bail) |
+| `I` / `X`       | Import (Bruno / Postman / OpenAPI / Insomnia / HAR / curl) / export (a picker: Bruno folder, Postman v2.1, OpenAPI 3) |
+| `C`             | The HTTP profile's cookie jar (the Cookies view)      |
 
 The tree starts collapsed - every collection and folder closed.
 `[http] tree_start = "open"` starts it open, `"remember"` as you left
 it (per collection).
 | `r`             | Rename                                                |
 | `dd`            | Delete (with confirm)                                 |
+
+### Cookies view (`C`)
+
+| Key             | Action                                                |
+| --------------- | ----------------------------------------------------- |
+| `j` / `k` / `g` / `G` | Move between the cookies                        |
+| `v`             | Show / mask the values                                |
+| `e` / `Enter`   | Edit the cookie (form: name, value, domain, path, expires, secure, http only) |
+| `n`             | Add a cookie                                          |
+| `d` / `D`       | Delete the cookie / every cookie of its domain        |
+| `X`             | Clear the jar (`y` confirms)                          |
+| `Esc`           | Back to Collections                                   |
+
+### Run view (`Enter` on a collection / folder, `gr`)
+
+| Key             | Action                                                |
+| --------------- | ----------------------------------------------------- |
+| `j` / `k`, `Enter` | Move / open the step's request                     |
+| `H` / `L`       | Older / newer run                                     |
+| `s`             | Save the report: JUnit XML (`.xml`) or JSON (`.json`) |
+| `Esc` / `q`     | Cancel a running run / close                          |
+
+### History overlay (`'`)
+
+| Key             | Action                                                |
+| --------------- | ----------------------------------------------------- |
+| `/`             | Search method, URL, status, date, request, collection |
+| `f`             | One collection's sends (again: the next, then all)    |
+| `Enter` / `l`   | Load the request and its response                     |
+| `d` / `X`       | Delete the entry / clear the history (`y`)            |
+| `Esc` / `q`     | Clear the search, then close / close                  |
 
 ## HTTP tab — URL bar
 
@@ -264,7 +299,7 @@ it (per collection).
 
 | Key             | Action                                                 |
 | --------------- | ------------------------------------------------------ |
-| `t` / `T`       | (Auth) cycle the auth kind                             |
+| `t` / `T`       | (Auth) cycle the auth kind: None, Inherit, Bearer, Basic, API key, OAuth 2.0, Digest, NTLM, AWS SigV4 |
 | `Enter` / `e`   | (Auth) on a choice row: API key Header / Query, OAuth grant, token preset, PKCE (was `Space`); on a text field: edit it |
 | `f`             | (Auth OAuth) fetch a token (bare `f`; `<leader> f` is search) |
 | `t` / `Enter`   | (Headers, the virtual `Authorization` row) token preset: off / next (was `Space`) |
@@ -284,8 +319,9 @@ it (per collection).
 | -------------------------- | --------------------------------------- |
 | `H` / `L`, `Tab` / `S-Tab` | Cycle sub-tab (Body / Headers / Cookies / Logs) |
 | (Body)                     | A read-only vim viewer (above): motions, `v` / `V` + `y`, `yy`, `Y`, `/` `?` `n` `N`, `za` / `zM` / `zR`, `zh` / `zl` sideways |
-| `yh` / `yc`                | Copy the headers / the request as curl  |
-| `+` / `D`                  | Save the response as an example (was `e`) / diff against one |
+| `yh` / `yc` / `yC`         | Copy the headers / the request as curl / as code |
+| `+` / `D`                  | Save the response as an example (was `e`) / diff against a picker of this request's last 20 responses (history) and its examples |
+| (diff) `D` / `<` `>` / `n` `N` / `q` | Swap the sides / previous, next source / hunk / back |
 
 ### WebSocket (when method = `WS`)
 

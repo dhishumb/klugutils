@@ -195,6 +195,66 @@ update check (`~/.kludge/install.json`), or set `[ui] update_remote`.
   shown. `kludge --check-update` asks now; `[ui] update_check = false`
   turns it off.
 
+- **HTTP tab: the Cookies view.** `C` in the Collections tree (or `H` /
+  `L`, which now walk Collections | Profiles | Cookies) shows the HTTP
+  profile's cookie jar: domain, name, the cookie under the cursor with
+  path, value (masked until `v`), expiry and flags. `e` / `Enter` edits
+  one in a form (name, value, domain, path, expires, secure, http only),
+  `n` adds one, `d` deletes it, `D` clears its domain, `X` the jar (`y`
+  confirms). The next send uses the jar as edited.
+- **HTTP tab: client certificates and a private CA.** Profile `[http]`
+  keys `_client_cert` (a PEM with the certificate and key), `_client_key`
+  (the key in its own file) and `_ca_cert` (PEM roots, added to the
+  built-in ones) give mutual TLS; paths are relative to the session's
+  directory. The Settings sub-tab says what is in force; `yc` adds
+  `--cert` / `--key` / `--cacert`. A PKCS#12 file (`.p12`, or
+  `_client_cert_password`) is refused with the `openssl pkcs12` line that
+  converts it.
+- **HTTP tab: Digest, NTLM and AWS SigV4 auth.** `t` on the Auth sub-tab
+  now cycles through Digest (RFC 7616: MD5 / SHA-256, `qop=auth`, the
+  401 challenge answered once), NTLM (NTLMv2: type 1 -> the server's
+  type 2 -> type 3) and AWS SigV4 (access key, secret, session token,
+  region, service; the request signed after its headers and body). Bruno
+  `auth:digest` / `auth:ntlm` / `auth:awsv4`, Postman and Insomnia read
+  and write them; `yc` uses curl's `--digest` / `--ntlm` / `--aws-sigv4`.
+- **HTTP tab: a searchable history that keeps the response.** In `'`:
+  `/` searches method, URL, status, date, request and collection (live),
+  `f` shows one collection's sends, `Enter` loads the request and its
+  response, `d` deletes, `X` clears (`y`). Each entry keeps the request
+  as sent and the response body up to `[http] history_body_kb` (256 KB).
+- **HTTP tab: diff two responses.** `D` on the response opens a picker
+  of the request's last 20 responses (the history) and its examples; the
+  diff's `D` swaps the sides, `<` / `>` walk the list.
+- **HTTP tab: runner options and reports.** `o` on the run question opens
+  iterations, a data file (CSV with a header, or a JSON array of objects:
+  each row's columns become `{{vars}}` for one iteration), a delay
+  between requests and bail-on-failure. `s` in the run view saves the
+  report as JUnit XML (`.xml`) or JSON (`.json`). `kludge http run
+  <collection[/folder]> [--data f] [--env p] [--report out.xml]
+  [--iterations n] [--delay ms] [--bail]` runs it headless and exits 1
+  when a step failed.
+- **HTTP tab: more formats.** `I` / `kludge http import` read Insomnia v4
+  exports and HAR 1.2 files (the recorded response as an example); `X`
+  exports a collection as a Bruno folder, a Postman v2.1 collection or
+  an OpenAPI 3 document (a picker, then the path).
+- **HTTP tab: copy as code.** `yC` opens a picker - fetch, Python
+  requests, HTTPie, Go net/http, Rust reqwest - and copies the request
+  rendered as a send would put it on the wire (`yc` stays curl).
+
+### Changed
+
+- `kludge-sigv4`: AWS SigV4 moved out of the Cloud tab into its own
+  crate (the Cloud tab re-exports it), shared with the HTTP tab.
+- HTTP `D` on the response opens the picker instead of diffing the
+  newest example at once; the diff's `D` swaps the sides (`q` / `Esc`
+  close it).
+
+### Upgrading
+
+- Nothing to do. History entries written before this version have only
+  a method and URL, which is what `Enter` loads; new sends keep the
+  request and the response (`[http] history_body_kb = 0` keeps no body).
+
 ## [3.33.0] — 2026-10-10
 
 ### Added

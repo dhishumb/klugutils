@@ -3,10 +3,12 @@
 //! or the string form; the query moves to params, `disabled` kept),
 //! headers, body (`raw` - JSON when `options.raw.language` says so or it
 //! parses -, `urlencoded`, `formdata` with file parts, `graphql`), auth
-//! (`bearer`, `basic`, `apikey`; request-level, else the collection's),
-//! `prerequest` / `test` scripts (JavaScript, as the pre / post script),
-//! the description as the request's notes, and the collection's
-//! `variable` list as its vars.
+//! (`bearer`, `basic`, `apikey`, `digest`, `ntlm`, `awsv4`, an `oauth2`
+//! access token; request-level, else the folder's / collection's),
+//! `prerequest` / `test` scripts (JavaScript, as the pre / post script;
+//! a folder's and the collection's as theirs), path `variable`s as `:name`
+//! params, `response`s as examples, the description as the request's
+//! notes, and the collection's `variable` list as its vars.
 
 use serde_json::Value;
 
@@ -65,6 +67,9 @@ pub fn parse(text: &str) -> Result<Imported, String> {
         ..Imported::default()
     };
     let top_auth = v.get("auth").map(auth_of).unwrap_or_default();
+    let (pre, post) = scripts_of(&v);
+    imp.collection.pre_script = pre;
+    imp.collection.post_script = post;
     if let Some(items) = v.get("item").and_then(Value::as_array) {
         items_into(items, "", &top_auth, 0, &mut imp);
     }
@@ -87,6 +92,16 @@ fn items_into(items: &[Value], folder: &str, inherited: &Auth, depth: usize, imp
                 .get("auth")
                 .map(auth_of)
                 .unwrap_or_else(|| inherited.clone());
+            let (pre, post) = scripts_of(it);
+            if !pre.is_empty() || !post.is_empty() {
+                let f = imp
+                    .collection
+                    .folder_settings
+                    .entry(path.clone())
+                    .or_default();
+                f.pre_script = pre;
+                f.post_script = post;
+            }
             items_into(children, &path, &auth, depth + 1, imp);
             continue;
         }
@@ -120,6 +135,13 @@ fn items_into(items: &[Value], folder: &str, inherited: &Auth, depth: usize, imp
                         .collect(),
                     None => q.iter().map(|(k, v)| kv(k, v, true)).collect(),
                 };
+                if let Some(vars) = u.get("variable").and_then(Value::as_array) {
+                    r.params.extend(
+                        vars.iter().filter(|x| !s(x, "key").is_empty()).map(|x| {
+                            kv(&format!(":{}", s(x, "key")), &value_str(&x["value"]), true)
+                        }),
+                    );
+                }
             }
             _ => {}
         }
@@ -139,23 +161,28 @@ fn items_into(items: &[Value], folder: &str, inherited: &Auth, depth: usize, imp
             .get("auth")
             .map(auth_of)
             .unwrap_or_else(|| inherited.clone());
-        if let Some(events) = it.get("event").and_then(Value::as_array) {
-            for e in events {
-                let code = match e.pointer("/script/exec") {
-                    Some(Value::Array(lines)) => lines
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Some(Value::String(t)) => t.clone(),
-                    _ => String::new(),
-                };
-                match s(e, "listen") {
-                    "prerequest" => r.pre_script = code,
-                    "test" => r.post_script = code,
-                    _ => {}
-                }
-            }
+        let (pre, post) = scripts_of(it);
+        r.pre_script = pre;
+        r.post_script = post;
+        if let Some(resps) = it.get("response").and_then(Value::as_array) {
+            r.examples = resps
+                .iter()
+                .map(|x| crate::Example {
+                    name: s(x, "name").to_string(),
+                    status: x.get("code").and_then(Value::as_u64).unwrap_or(0) as u16,
+                    headers: x
+                        .get("header")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .map(|h| (s(h, "key").to_string(), value_str(&h["value"])))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    body: s(x, "body").to_string(),
+                    saved_at: 0,
+                })
+                .collect();
         }
         r.notes = match req.get("description") {
             Some(Value::String(d)) => d.clone(),
@@ -164,6 +191,30 @@ fn items_into(items: &[Value], folder: &str, inherited: &Auth, depth: usize, imp
         };
         imp.collection.requests.push(r);
     }
+}
+
+/// An item's (or the collection's) `prerequest` and `test` scripts.
+fn scripts_of(it: &Value) -> (String, String) {
+    let (mut pre, mut post) = (String::new(), String::new());
+    if let Some(events) = it.get("event").and_then(Value::as_array) {
+        for e in events {
+            let code = match e.pointer("/script/exec") {
+                Some(Value::Array(lines)) => lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Some(Value::String(t)) => t.clone(),
+                _ => String::new(),
+            };
+            match s(e, "listen") {
+                "prerequest" => pre = code,
+                "test" => post = code,
+                _ => {}
+            }
+        }
+    }
+    (pre, post)
 }
 
 fn body_into(b: &Value, r: &mut crate::SavedRequest, notes: &mut Vec<String>) {
@@ -281,6 +332,31 @@ fn auth_of(a: &Value) -> Auth {
             } else {
                 ApiKeyLocation::Header
             };
+        }
+        "digest" | "ntlm" => {
+            out.kind = if kind == "digest" {
+                AuthKind::Digest
+            } else {
+                AuthKind::Ntlm
+            };
+            out.basic_username = field("username");
+            out.basic_password = field("password");
+            out.ntlm_domain = field("domain");
+        }
+        "awsv4" => {
+            out.kind = AuthKind::AwsV4;
+            out.aws_access_key_id = field("accessKey");
+            out.aws_secret_access_key = field("secretKey");
+            out.aws_session_token = field("sessionToken");
+            out.aws_region = field("region");
+            out.aws_service = field("service");
+        }
+        "oauth2" => {
+            out.kind = AuthKind::OAuth2;
+            out.oauth.access_token = field("accessToken");
+            out.oauth.token_url = field("accessTokenUrl");
+            out.oauth.client_id = field("clientId");
+            out.oauth.scope = field("scope");
         }
         _ => {}
     }

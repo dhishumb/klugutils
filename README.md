@@ -76,8 +76,11 @@ reorders them):
   yank chord (`Y` full URL, `yh`/`yp`/`yq` for host/path/query),
   collections + envs in the sidebar, tabbed
   params / headers / body / auth / scripts pane, response pane
-  underneath. Multi-slot via `}`/`{`. Curl import (`I`), request
-  history overlay (`'`).
+  underneath. Multi-slot via `}`/`{`. Curl import (`I`), a searchable
+  request history (`'`), an editable cookie jar (`C`), Digest / NTLM /
+  AWS SigV4 auth and client certificates, a runner with data files and
+  JUnit reports (`kludge http run` for CI), Insomnia / HAR import,
+  Postman / OpenAPI export, copy as code (`yC`).
 - **Editor tab** — multi-buffer modal editor with arbitrary recursive
   splits, a file-explorer sidebar, named workspaces. LSP (completion,
   hover, go-to-def, code actions, signature help, diagnostics) and
@@ -1052,12 +1055,13 @@ delete, `J` / `K` reorder, `y` / `p` copy a request into any
 collection, `v` the collection's vars (a grid under the tree).
 **Import** with `I` (or `kludge http import <path> [--link]`): a Bruno
 collection folder (its `environments/*.bru` into the same-named
-profiles' `[http]` part, existing keys kept), a Postman v2.1 export or
-an OpenAPI 3 file, detected by content. A Bruno folder can stay
-**linked**: `R` re-reads it (`refreshed <name>: +added ~updated
--removed`, your history kept), `[http] watch_linked = true` re-reads it
-when its files change, and kludge never writes into it - `X` exports a
-collection to a new Bruno folder.
+profiles' `[http]` part, existing keys kept), a Postman v2.1 export, an
+OpenAPI 3 file, an Insomnia v4 export or a HAR 1.2 file, detected by
+content. A Bruno folder can stay **linked**: `R` re-reads it
+(`refreshed <name>: +added ~updated -removed`, your history kept),
+`[http] watch_linked = true` re-reads it when its files change, and
+kludge never writes into it. `X` exports a collection as a new Bruno
+folder, a Postman v2.1 collection or an OpenAPI 3 document.
 
 **Inheritance.** A collection and each folder carry auth, headers and
 vars their requests inherit: `e` on one in the tree edits them as
@@ -1074,16 +1078,32 @@ line - `status == 200`, `time < 500ms`, `body.items[0].id exists`,
 says `checks 3/4`). `Enter` on a folder or collection (then `y`) runs its
 requests in order and shows a pass / fail table with the total time;
 `Esc` cancels, `gr` reopens the results (the last 20 runs are kept).
+`o` instead of `y` sets iterations, a CSV / JSON data file (a row's
+columns become `{{vars}}` for one iteration), a delay and bail; `s` in
+the table saves a JUnit XML or JSON report. `kludge http run
+<collection[/folder]> [--data rows.csv] [--report out.xml]` does the
+same from a shell and exits 1 when a step failed.
+
+**Auth, TLS, cookies, history.** Auth kinds: Bearer, Basic, API key,
+OAuth 2.0, Digest (MD5 / SHA-256), NTLM (v2) and AWS SigV4. A profile's
+`_client_cert` / `_client_key` / `_ca_cert` give mutual TLS and a
+private CA. `C` in the tree opens the profile's cookie jar (edit, add,
+delete, clear; values masked until `v`). The history (`'`) keeps each
+send's request and response: `/` searches it, `f` filters by
+collection, `Enter` loads both back, and `D` on a response diffs it
+against an earlier one or a saved example.
 
 **cURL and response tools.** `yc` copies the request as a `curl` command
 (vars and secrets resolved); a `curl` pasted into the URL field fills
 the request, and `kludge http import --curl '<cmd>'` adds one to a
 `curl` collection. In the response: `.` narrows JSON to a path
 (`.data.items[0]`), `x` puts the value on the line into a profile var,
-`e` saves the response as a named example and `D` diffs the current one
-against it. Chunked and SSE bodies render as they arrive (an elapsed
+`+` saves the response as a named example and `D` diffs the current one
+against an earlier response or an example; `yC` copies the request as
+fetch / Python requests / HTTPie / Go / Rust code. Chunked and SSE bodies render as they arrive (an elapsed
 counter; `Esc` stops). A profile's `[http]` part can set `_timeout_ms`,
-`_redirects`, `_proxy` and `_tls_verify` for every request. Scripts stay
+`_redirects`, `_proxy`, `_tls_verify`, `_client_cert`, `_client_key` and
+`_ca_cert` for every request. Scripts stay
 external: `node` / `python3` from `$PATH`.
 
 Collections, history, and OAuth tokens persist into LanceDB under

@@ -26,9 +26,11 @@ view and in the Settings tab) — see [profiles.md](profiles.md).
    sidebar (25%)        request + response (Fill)
 ```
 
-The sidebar has two views across its top, **Collections | Profiles**:
-`H` / `L` in the sidebar switch them, and `E` from any pane jumps to
-Profiles (see [Profiles](#profiles) below).
+The sidebar has three views across its top, **Collections | Profiles |
+Cookies**: `H` / `L` in the sidebar walk them (previous / next,
+wrapping), `E` from any pane jumps to Profiles (see
+[Profiles](#profiles) below) and `C` in the Collections tree to the
+cookie jar ([Cookies](#cookies)).
 
 Three areas: the **sidebar**, the **request** (the URL bar on top of
 the request pane) and the **response**. The focused pane gets a magenta
@@ -131,7 +133,9 @@ kept in the `http/ui` table).
 | `J` / `K`       | Move the request (or folder) down / up among its siblings |
 | `y` / `p`       | Yank the request / paste it at the cursor - into any collection (an in-tab slot, not the clipboard) |
 | `I`             | Import a collection (below)                   |
-| `X`             | Export the collection to a new Bruno folder   |
+| `X`             | Export the collection: a picker of Bruno folder / Postman v2.1 / OpenAPI 3, then the path ([Export](#export)) |
+| `C`             | The HTTP profile's cookie jar ([Cookies](#cookies)) |
+| `H` / `L`       | Previous / next sidebar view: Collections, Profiles, Cookies |
 | `R`             | Re-read a linked collection's folder          |
 | `v`             | Edit the collection's vars (the grid under the tree) |
 | `A` (any pane)  | New collection                               |
@@ -163,6 +167,8 @@ from a shell) imports a collection; the format is detected:
 | A curl command | a file whose text starts with `curl` (what `kludge http import --curl` writes) | one request in the `curl` collection (made when missing), named `METHOD /path` |
 | Postman v2.1 export | a `.json` with `info.schema` | folders, requests (query in params, disabled rows kept), raw / urlencoded / formdata / GraphQL bodies, bearer / basic / API-key auth (inherited from a folder), pre-request / test scripts, the collection's `variable` list |
 | OpenAPI 3 (YAML or JSON) | `openapi:` | one request per operation, the first tag as folder, `{{baseUrl}}` (the first server, a collection var) + the path with `{id}` as `{{id}}`, query / header parameters with their example, the JSON example as body, bearer / basic / API-key security as `{{token}}` / `{{username}}` / `{{apiKey}}` |
+| Insomnia v4 export | a `.json` with `"_type": "export"` and `resources` | the workspace as the collection, request groups as folders (nested), requests with params (disabled kept), headers, JSON / text / form / multipart (file parts) / GraphQL bodies, bearer / basic / API key / Digest / NTLM / AWS IAM (as SigV4) / OAuth 2.0 auth, the description as docs, `preRequestScript` / `afterResponseScript`; the base environment as the collection's vars, each sub-environment into the same-named profile's `[http]` part. `{{ _.name }}` becomes `{{name}}`; a template tag (`{% ... %}`) is kept as written and noted |
+| HAR 1.2 | a `.har` / `.json` with `log.entries` | one request per entry, named `METHOD /path` (made unique): the query as params, the headers without HTTP/2 pseudo headers / `Host` / `Content-Length` / `Connection` / `Accept-Encoding`, JSON / text / form / multipart bodies, and the recorded response as the request's example (`recorded 200`; base64 bodies left out). The collection takes the first page's title, else the file name |
 
 The collection gets the source's name (`name (2)` if taken). An
 environment's keys that the profile already has are **kept** (the
@@ -213,6 +219,20 @@ its files change, without a key (while the tab is open). A refresh takes
 the collection's and folders' inherited auth and headers from the
 folder's `collection.bru` / `folder.bru` (the files are the source);
 the collection's vars stay kludge's.
+
+### Export
+
+`X` on a collection (any row of it) asks for the format, then the path
+(relative to the session's directory; never over an existing file or a
+non-empty folder):
+
+| Format | Writes |
+| --- | --- |
+| Bruno folder | a new directory: `bruno.json`, `collection.bru` / `folder.bru` (auth, headers, vars, scripts, tests), a `.bru` per request ([Linked folders](#linked-folders)) |
+| Postman v2.1 | one `.json` (`<name>.postman_collection.json`): folders as nested items; each request's method, URL (raw, host / path, query, path variables), headers, body (raw with its language, urlencoded, formdata with file parts, GraphQL), auth (bearer, basic, API key, Digest, NTLM, AWS SigV4, an OAuth token; `Inherit` writes none, so Postman inherits), the pre-request script and the post script + tests as `test`, the docs, the examples as saved responses; the collection's / folders' auth and scripts and its vars. `I` reads it back |
+| OpenAPI 3 | one `.json` (`<name>.openapi.json`, 3.0.3): the base most requests share as the server (`{{baseUrl}}` -> `{baseUrl}` with the collection var as its default; another base stays on its path item), a path item per URL path (`:id` / `{{id}}` -> `{id}`, declared as path parameters), an operation per request (summary = name, a unique operationId, the top folder as tag, the docs as description, query / header params with their value as example, the body as the request body example, the examples as responses, else `200 OK`), security schemes for bearer / basic / digest / API key / OAuth 2.0 (NTLM and SigV4 as an `x-kludge-auth` note). WebSocket requests are left out |
+
+The picker takes `j` / `k` and `Enter`, or `1`..`3`; `Esc` cancels.
 
 ### Inheritance
 
@@ -447,6 +467,9 @@ forward (`T` cycles back) through:
 | Basic    | Adds `Authorization: Basic <base64(user:pass)>`.                                   |
 | API key  | Adds `<name>: <value>` either as a header or query param (toggle in-place).        |
 | OAuth 2.0 | Fetches an `access_token` via Client Credentials / Password / Authorization Code / Refresh token, then attaches `Authorization: Bearer <token>`; refreshes it on send when it is about to expire. |
+| Digest   | Username / password. The request goes out without credentials; a `401` with `WWW-Authenticate: Digest` (RFC 7616: `MD5`, `MD5-sess`, `SHA-256`, `SHA-256-sess`; `qop=auth`, or none) is answered once with `Authorization: Digest username, realm, nonce, uri, algorithm, response, qop, nc, cnonce, opaque` and sent again. A server offering both algorithms gets SHA-256. |
+| NTLM     | Username / password / domain (or `DOMAIN\user` in the username). The request goes out with `Authorization: NTLM <type 1>`; the server's `401` with `WWW-Authenticate: NTLM <type 2>` is answered with the type 3 (NTLMv2) and the request sent again on the same connection. |
+| AWS SigV4 | Access key, secret key, session token (optional), region, service. The request is signed after its headers and body are set: `x-amz-date`, `x-amz-security-token` (with a session token), `x-amz-content-sha256` (service `s3`) and `Authorization: AWS4-HMAC-SHA256 Credential=<key>/<date>/<region>/<service>/aws4_request, SignedHeaders=..., Signature=...`. A multipart body is signed as `UNSIGNED-PAYLOAD`. A missing field fails the send naming it. |
 
 Every value runs through env-var substitution — `{{api_token}}` works
 in the bearer field just like it does in the URL.
@@ -458,6 +481,11 @@ in the bearer field just like it does in the URL.
 | `e` / `Enter`            | Edit the focused field                              |
 | `Esc` / `Enter` (in edit) | Stop editing                                       |
 | (API key) `Enter`        | Toggle Header ↔ Query for the API key placement     |
+
+The selector line shows as many kinds as fit, starting late enough that
+the active one shows (`< ` says some are hidden). `yc` copies Digest /
+NTLM / SigV4 as curl's `--digest` / `--ntlm` / `--aws-sigv4`; Bruno's
+`auth:digest` / `auth:ntlm` / `auth:awsv4` blocks import and export.
 
 User-set `Authorization` headers under the Headers sub-tab override
 auth-generated ones (auth runs first, then user headers, last-wins).
@@ -878,11 +906,18 @@ for every request sent with it:
 | `_redirects` | `true` / `false` / N | follow redirects (up to N) or not |
 | `_proxy` | a URL, `http://proxy:3128` | send through that proxy |
 | `_tls_verify` | `false` / `no` / `off` / `0` | accept any certificate |
+| `_client_cert` | a PEM file: the certificate (chain) and, unless `_client_key`, its key | the client certificate (mutual TLS) |
+| `_client_key` | a PEM file (PKCS#8 / RSA / EC key) | the client certificate's key, when it is a file of its own |
+| `_ca_cert` | a PEM file of one or more certificates | trusted on top of the built-in roots (a private CA) |
+| `_client_cert_password` | a PKCS#12 password | refused: a `.p12` / `.pfx` needs a native TLS stack kludge doesn't ship; the error says how to convert it (`openssl pkcs12 -in cert.p12 -nodes -out client.pem`) |
 
-The Settings sub-tab says what the profile sets (`profile dev sets:
-timeout 5000 ms, proxy http://proxy:3128`); a value that doesn't parse
-is ignored and named there. They are ordinary vars otherwise. `yc`
-copies them as `--max-time`, `-x` and `-k`.
+Certificate paths are relative to the session's directory (`~/` is the
+home); a replaced file is read again on the next send. The Settings
+sub-tab says what the profile sets (`profile dev sets: timeout 5000 ms,
+proxy http://proxy:3128, client cert /home/me/certs/client.pem, CA
+/home/me/certs/ca.pem`); a value that doesn't parse is ignored and named
+there. They are ordinary vars otherwise. `yc` copies them as
+`--max-time`, `-x`, `-k`, `--cert`, `--key` and `--cacert`.
 
 ### Script mutation contract
 
@@ -970,7 +1005,8 @@ frame in release, however long the stream has run.
 ### Runner
 
 `Enter` on a collection or folder in the tree asks `run N request(s) in
-api/users in order (sends them all)? (y/n)`; `y` runs them in tree order
+api/users in order (sends them all)? y run  o options  n cancel`; `y`
+runs them once, in tree order
 (each folder's subfolders, then its requests) on one worker. Each step
 is a full send - inheritance, the pre / post scripts and tests, the
 checks - and a script's `set_vars` reach the steps after it (and the
@@ -1002,9 +1038,40 @@ their `Set-Cookie`s reach the jar.
 | `j` / `k`, `g` / `G` | Move between the steps |
 | `Enter` | Open the step's request in its tab |
 | `H` / `L` | Older / newer run (the last 20 are kept, per session) |
+| `s` | Save the report: JUnit XML (`.xml`, the default `run-<collection>-<folder>.xml`) or JSON (`.json`), in the session's directory, never over a file |
 | `Esc` | Cancel the run while it goes (the rest are skipped); else close |
 | `q` | Close (a run keeps going) |
 | `gr` (anywhere) | Reopen the latest run |
+
+**Options** (`o` on the run question): a form with
+
+| Field | Does |
+| --- | --- |
+| iterations | run the whole list N times (1..10000) |
+| data file | a CSV with a header row (`"` quoting) or a JSON array of objects, relative to the session's directory: each row's columns become `{{column}}` vars (over the profile's) for one iteration - so a data file sets the count |
+| delay (ms) | wait this long between two requests |
+| bail (y/n) | stop at the first failing step; the rest are `skip` (`bail: the run stopped at a failure`) and the title says `bailed` |
+
+With iterations the table gets an `iter` column and the title says `2
+request(s) x 3 iterations`.
+
+**The report.** JUnit XML: one `<testsuite>` (the run: `tests`,
+`failures`, `errors`, `skipped`, `time`), a `<testcase classname="api/users"
+name="[iteration 2] list users" time="0.120">` per step, with a
+`<failure message="status == 200 (got 500)">` listing the failed checks,
+`<error>` for a send that failed, `<skipped>` for a step not run. JSON:
+`{title, iterations, passed, failed, total_ms, cancelled, bailed, steps:
+[{iteration, collection, folder, name, method, result, status, ms, error,
+checks: [{check, pass, detail}]}]}`.
+
+**Headless:** `kludge http run <collection[/folder]> [--data rows.csv]
+[--env <profile>] [--report out.xml] [--iterations n] [--delay ms]
+[--bail]` runs the same thing from a shell (CI): a line per step,
+`run api/users: 3 passed, 1 failed | 412 ms`, the report written when
+asked, exit code 0 when every step passed, 1 otherwise (and for a bad
+target / profile / data file). It reads the store directly and writes
+nothing back (no cookie, profile, token or history update), so it works
+with or without a server.
 
 ## WebSocket
 
@@ -1087,9 +1154,10 @@ folds, search and full size.
 | --- | --- |
 | `.` | A JSON path filter line (`.data.items[0]`, `.items[3]["a b"]`): `Enter` narrows the view to that value, laid out like a response (source key order kept; found on a worker without parsing the body into a tree); `.` alone or `Esc` goes back to the whole body; the title says `filter .data.items[0]` |
 | `x` | Extract the JSON value on the cursor line into a profile var: a form with the key (the line's own), the value (a string unquoted, an object / array compact) and the part (`http` / `env`); `Enter` saves it to the HTTP profile - a secret-looking key is kept secret |
-| `e` | Save the response as a named example on its (saved) request - status, headers, body, up to 2 MB; a name already used is replaced |
-| `D` | Diff the response against the request's newest example: a unified diff (3 lines of context, `@@` hunks) in the body's place, computed on a worker. `n` / `N` next / previous hunk, `<` / `>` another example, `j` / `k` / `PgDn` / `gg` / `G`, `D` / `q` / `Esc` back |
+| `+` | Save the response as a named example on its (saved) request - status, headers, body, up to 2 MB; a name already used is replaced |
+| `D` | Diff the response against another: a picker of this request's last 20 responses in the [history](#request-history) (the one shown left out) and its saved examples, newest first (`j` / `k` `Enter`, or `1`..`9`). The unified diff (3 lines of context, `@@` hunks) replaces the body, computed on a worker: `n` / `N` next / previous hunk, `D` swaps the sides (`current vs history ...`), `<` / `>` the previous / next source of the picker's list, `j` / `k` / `PgDn` / `gg` / `G`, `q` / `Esc` back |
 | `yc` | Copy the request as a curl command ([cURL](#curl-import)) |
+| `yC` | Copy the request as code ([Copy as code](#copy-as-code)) |
 
 `x` and `.` are the view's only on a JSON body (elsewhere `x` closes the
 request tab). The diff is kludge's own (the Git review view's renderer
@@ -1103,7 +1171,33 @@ profile. On every send, kludge picks the matching cookies (exact-or-suffix
 domain match, expiry-aware) and injects them as a single `Cookie:`
 header — unless you set one explicitly under Headers, in which case
 yours wins. The jar lives in the profile's row alongside its vars, so
-it survives restarts.
+it survives restarts. The sidebar's [Cookies](#cookies) view edits it.
+
+### Cookies
+
+`C` in the Collections tree (or `H` / `L` onto it) shows the HTTP
+profile's jar in the sidebar: a row per cookie (domain, name; sorted by
+domain, path and name; `(expired)` dimmed), the cookie under the cursor
+below it - domain, path, value (masked as `********` until `v`),
+expiry (UTC, or `session`), flags (`secure`, `httponly`) - and `jar of
+http:<profile>  N cookie(s)` at the bottom.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `g` / `G` | Move between the cookies |
+| `v` | Show / mask the values (masked again when you leave the view) |
+| `e` / `Enter` | Edit the cookie in a form: name, value (masked), domain, path, expires (`YYYY-MM-DD [HH:MM]` UTC, Unix seconds, or empty for a session cookie), secure (y/n), http only (y/n) |
+| `n` | Add a cookie (same form; path `/`) |
+| `d` | Delete the cookie |
+| `D` | Delete every cookie of its domain |
+| `X` | Clear the whole jar (`y` confirms) |
+| `H` / `L` | Previous / next sidebar view |
+| `Esc` | Back to the Collections view |
+
+An edit is stored like a `Set-Cookie` (the profile row, no history
+entry), so the next send uses the jar as edited; a bad value (a name
+with `=` or `;`, no domain, an expiry that doesn't parse) keeps the form
+open with the reason.
 
 ## Profiles
 
@@ -1251,8 +1345,12 @@ multi-line copy-pastes work as-is.
 ## Request history
 
 Every completed send appends an entry to the `http/history` LanceDB
-table (method, url, status, elapsed, size, optional request + env
-names). The table caps at 1024 entries; oldest are trimmed on
+table: method, URL, status, elapsed, size, the request and profile
+names, the collection, **the request as sent from the tab** (headers,
+params, body, auth, scripts...) and the response's status line and
+headers; the response body goes to `http/history_body` under the same
+key, cut at `[http] history_body_kb` (256 KB; 0 keeps none). The table
+caps at 1024 entries; the oldest (and their bodies) are trimmed on
 insert.
 
 Press `'` from any pane to open the history overlay:
@@ -1261,12 +1359,17 @@ Press `'` from any pane to open the history overlay:
 | -------------- | --------------------------------------------------- |
 | `j` / `k`      | Cursor up / down                                    |
 | `g` / `G`      | Top / bottom                                        |
-| `Enter` / `l`  | Load the entry's method + URL into the URL bar     |
-| `d`            | Delete the entry from the tree                      |
-| `'` / `Esc` / `q` | Close the overlay                                |
+| `/`            | Search: every word must appear in the method, URL, status, date (`2026-10-09 14:30`), request name or collection, any case; it filters as you type, `Enter` keeps it, `Esc` drops what was typed |
+| `f`            | Show one collection's sends; again for the next collection, then all |
+| `Enter` / `l`  | Load the entry: its request into the request tab (marked `+`) and its response into the response pane (`D` then diffs against the history) |
+| `d`            | Delete the entry                                    |
+| `X`            | Clear the history (`y` confirms)                    |
+| `Esc`          | Clear the search and the collection filter, then close |
+| `'` / `q`      | Close the overlay                                   |
 
-Loading an entry only restores method + URL — headers, body, and auth
-are not snapshotted (yet); use saved requests for that.
+The title counts what shows (`(3 of 120)`). An entry from before this
+version has only its method and URL, which is what `Enter` loads; a
+body cut at the cap says so in the status line.
 
 ## Saving / persistence
 
@@ -1279,7 +1382,8 @@ LanceDB KV tables used:
 | Table              | Holds                                              |
 | ------------------ | -------------------------------------------------- |
 | `http/collections` | Per collection: `{ name, vars, auth, headers, folder_settings: { <folder>: { auth, headers, vars } }, folders, linked_path, requests: [{ folder, source_path, source_hash, asserts, examples, ... }] }` |
-| `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, … }` (cap 1024) |
+| `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, request_name, collection, request, response: { status_text, headers, body_cut } }` (cap 1024) |
+| `http/history_body` | Per send (same key): the response body, cut at `[http] history_body_kb` |
 | `env/profiles`     | The profiles (shared; see [profiles.md](profiles.md)) |
 
 The pre-profile `http/envs` rows were merged into the profiles' `[http]`
@@ -1302,10 +1406,26 @@ Anywhere in the HTTP tab except the response pane (where `y` / `Y` /
 | `yp`  | Path (with leading slash)                   |
 | `yq`  | Query string (no leading `?`)               |
 | `yc`  | The request as a `curl` command ([Curl import](#curl-import)) |
+| `yC`  | The request as code: a picker ([Copy as code](#copy-as-code)) |
 
 The status line confirms each yank (`yanked host · api.example.com…`)
 and reports empty pieces (`yank query: nothing to copy (URL has no
 query)`).
+
+## Copy as code
+
+`yC` (anywhere but the Collections tree, the response pane's `y` chord
+too) opens a picker - `fetch (JavaScript)`, `Python requests`,
+`HTTPie`, `Go net/http`, `Rust reqwest (blocking)` (`j` / `k` `Enter`,
+or `1`..`5`) - and copies the request as that code, rendered from what a
+send would put on the wire: `{{KEY}}` resolved (secrets included - it is
+code to run), path params filled, the inherited headers, the auth as
+headers (Bearer, Basic, API key, an OAuth token; AWS SigV4 signed at the
+copy, so its `x-amz-date` is now), the jar's cookies, the body by kind
+(text, form pairs, multipart parts with files by path). Digest and NTLM
+need a round trip: Python gets `HTTPDigestAuth` / `HttpNtlmAuth`
+(requests-ntlm), HTTPie `--auth-type=digest` / `ntlm`, the others a
+comment.
 
 ## Request tabs
 

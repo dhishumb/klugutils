@@ -38,6 +38,47 @@ pub(crate) fn to_curl(
         .collect();
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut user: Option<String> = None;
+    // curl's own flags for the challenge / signing kinds.
+    let mut auth_flag: Option<String> = None;
+    match state.auth.kind {
+        AuthKind::Digest | AuthKind::Ntlm => {
+            let name = v(&state.auth.basic_username);
+            let domain = v(&state.auth.ntlm_domain);
+            let name = if state.auth.kind == AuthKind::Ntlm && !domain.is_empty() {
+                format!("{domain}\\{name}")
+            } else {
+                name
+            };
+            user = Some(format!("{name}:{}", v(&state.auth.basic_password)));
+            auth_flag = Some(if state.auth.kind == AuthKind::Digest {
+                "--digest".into()
+            } else {
+                "--ntlm".into()
+            });
+        }
+        AuthKind::AwsV4 => {
+            user = Some(format!(
+                "{}:{}",
+                v(&state.auth.aws_access_key_id),
+                v(&state.auth.aws_secret_access_key)
+            ));
+            auth_flag = Some(format!(
+                "--aws-sigv4 {}",
+                q(&format!(
+                    "aws:amz:{}:{}",
+                    v(&state.auth.aws_region),
+                    v(&state.auth.aws_service)
+                ))
+            ));
+            if !state.auth.aws_session_token.is_empty() {
+                headers.push((
+                    "x-amz-security-token".into(),
+                    v(&state.auth.aws_session_token),
+                ));
+            }
+        }
+        _ => {}
+    }
     match state.auth.kind {
         AuthKind::Bearer if !state.auth.bearer_token.is_empty() => headers.push((
             "Authorization".into(),
@@ -154,6 +195,9 @@ pub(crate) fn to_curl(
         parts.push(format!("-X {method}"));
     }
     parts.push(q(&url));
+    if let Some(f) = auth_flag {
+        parts.push(f);
+    }
     if let Some(u) = user {
         parts.push(format!("-u {}", q(&u)));
     }
@@ -176,6 +220,15 @@ pub(crate) fn to_curl(
     }
     if let Some(p) = &conn.proxy {
         parts.push(format!("-x {}", q(&v(p))));
+    }
+    if let Some(c) = &conn.client_cert {
+        parts.push(format!("--cert {}", q(c)));
+    }
+    if let Some(k) = &conn.client_key {
+        parts.push(format!("--key {}", q(k)));
+    }
+    if let Some(c) = &conn.ca_cert {
+        parts.push(format!("--cacert {}", q(c)));
     }
     let mut out = String::from("curl");
     for (i, p) in parts.iter().enumerate() {
