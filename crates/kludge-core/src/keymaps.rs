@@ -49,6 +49,11 @@ pub enum Action {
     TabNext,
     TabPrev,
     Tab(u8),
+    /// Bring the tab with this `[ui] tabs` name forward (building it on
+    /// first use), as `<leader> <leader> <letter>` does. Bound as
+    /// `"tab.<name>"`: `tab.editor`, `tab.git`, `tab.http`, `tab.cloud`,
+    /// `tab.notes`, `tab.settings`, `tab.files` (any `DEFAULT_TABS` name).
+    GoTab(&'static str),
     /// Open the cross-app command palette (F4 built-in). User
     /// keymaps can bind this with `"palette"` so a remap to another
     /// F-key works without losing the default.
@@ -147,6 +152,9 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 #   tab.next          - next kludge tab
 #   tab.prev          - previous kludge tab
 #   tab.1 .. tab.9    - jump to tab N
+#   tab.editor, tab.git, tab.http, tab.cloud, tab.notes, tab.settings,
+#   tab.files         - bring that tab forward (built on first use), like
+#                       <leader> <leader> e / g / h / c / n / s / f
 #   palette           - open the cross-app command palette (F4 built-in)
 #   which_key.pin     - pin the which-key chord sheet (palette word `keys`)
 #   search            - workspace search modal, Files mode (F3 built-in)
@@ -181,6 +189,7 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 # "F4"        = "palette"
 #
 # Not remappable here, but built in: `<leader> 1..9` jumps to tab N,
+# `<leader> <leader> e/g/h/c/n/s/f` brings a tab forward by letter,
 # `<leader> c` / `<leader> s` cycle chat / terminal, `<leader> ?` help,
 # `<leader> P` the profile picker.
 
@@ -196,7 +205,37 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 # F12 for the system / process popup:
 # "F12"    = "process"
 
+# ── Ctrl tab jumps (active - YOUR bindings, not kludge built-ins) ──
+#
+# kludge's own keys stay Ctrl-free, but a terminal where Ctrl is free
+# (no zellij) can jump between tabs with one chord. These are ordinary
+# user bindings: they fire from every tab, an editor buffer or a text
+# field included (a Ctrl user binding runs before the tab sees the key),
+# but NOT while the chat input or the inline terminal has focus - those
+# get every key first, so the shell's Ctrl+L (clear) / Ctrl+E (end of
+# line) and the chat's own keys still work there. Under zellij, which
+# owns Ctrl, delete this block.
+#
+# The letters avoid the Ctrl keys that matter elsewhere: c (interrupt),
+# s / q (flow control), d / u / r (vim scroll and redo in the editor),
+# w / v / o / a / k / f / b (vim and readline editing), i / m / j (Tab,
+# Enter and newline in a terminal). What they still shadow inside a tab:
+# ctrl+e / ctrl+y vim's line scroll, ctrl+n vim's completion, ctrl+t
+# vim's indent, ctrl+g vim's file info. ctrl+h: a terminal set to send
+# ^H for Backspace makes Backspace jump to HTTP - rebind it (say
+# "ctrl+x") if yours does. Change or delete any line you like.
+#
+# An existing `keymaps` document is never rewritten: to get these in a
+# store that already has one, paste the [global] lines below into it.
+
 [global]
+"ctrl+e" = "tab.editor"
+"ctrl+g" = "tab.git"
+"ctrl+h" = "tab.http"
+"ctrl+l" = "tab.cloud"
+"ctrl+n" = "tab.notes"
+"ctrl+t" = "tab.settings"
+"ctrl+y" = "tab.files"
 "#;
 
 
@@ -293,8 +332,19 @@ fn parse_action(s: &str) -> Result<Action, String> {
             if (1..=9).contains(&n) {
                 return Ok(Action::Tab(n));
             }
+            return Err(format!("`tab.<n>` needs n in 1..=9 (got `{rest}`)"));
         }
-        return Err(format!("`tab.<n>` needs n in 1..=9 (got `{rest}`)"));
+        let name = rest.trim().to_ascii_lowercase();
+        let name = if name == "explorer" { "files".to_string() } else { name };
+        if let Some(t) = kludge_config::DEFAULT_TABS.iter().find(|t| **t == name) {
+            return Ok(Action::GoTab(t));
+        }
+        if !matches!(rest, "next" | "prev") {
+            return Err(format!(
+                "`tab.{rest}`: no such tab (tab.<1..9>, tab.next, tab.prev or tab.<name>: {})",
+                kludge_config::DEFAULT_TABS.join(", ")
+            ));
+        }
     }
     Ok(match s {
         "help" => Action::Help,
@@ -313,7 +363,7 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "profile.pick" => Action::ProfilePick,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin / search / session.end / profile.pick)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / tab.<name> / palette / which_key.pin / search / session.end / profile.pick)"
             ));
         }
     })
@@ -385,6 +435,17 @@ mod tests {
     }
 
     #[test]
+    fn action_tab_by_name() {
+        for name in kludge_config::DEFAULT_TABS {
+            assert_eq!(parse_action(&format!("tab.{name}")).unwrap(), Action::GoTab(name));
+        }
+        assert_eq!(parse_action("tab.Explorer").unwrap(), Action::GoTab("files"));
+        assert_eq!(parse_action("tab.next").unwrap(), Action::TabNext);
+        assert_eq!(parse_action("tab.prev").unwrap(), Action::TabPrev);
+        assert!(parse_action("tab.db").is_err());
+    }
+
+    #[test]
     fn session_end_is_a_bindable_action() {
         assert_eq!(parse_action("session.end").unwrap(), Action::EndSession);
     }
@@ -397,10 +458,26 @@ mod tests {
         let mut w = Vec::new();
         let map = parse(super::DEFAULT_KEYMAPS_TOML, &mut w);
         assert!(w.is_empty(), "default template emitted warnings: {w:?}");
-        // The stub's `[global]` table is intentionally empty (everything
-        // is commented out); if someone uncomments lines here they
-        // should still parse, but the shipped state should be 0.
-        assert_eq!(map.global.len(), 0);
+        // The shipped `[global]` table holds exactly the Ctrl tab jumps;
+        // everything else is commented out for reference.
+        let ctrl = |c: char| (KeyCode::Char(c), KeyModifiers::CONTROL);
+        let want = [
+            ('e', "editor"),
+            ('g', "git"),
+            ('h', "http"),
+            ('l', "cloud"),
+            ('n', "notes"),
+            ('t', "settings"),
+            ('y', "files"),
+        ];
+        assert_eq!(map.global.len(), want.len());
+        for (c, name) in want {
+            assert_eq!(map.global.get(&ctrl(c)), Some(&Action::GoTab(name)), "ctrl+{c}");
+        }
+        // None of them is a key the shell or the editor's vim mode lives on.
+        for c in ['c', 's', 'q', 'd', 'u', 'r', 'w', 'v', 'i', 'm', 'j'] {
+            assert!(!map.global.contains_key(&ctrl(c)), "ctrl+{c} is taken elsewhere");
+        }
     }
 
     #[test]

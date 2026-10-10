@@ -111,7 +111,7 @@ no-op.
   `kludge_tab_api::overlay::set_background`. `DEFAULT_TOML` is an
   `r##"..."##` literal because this value contains `"#`.
   `tabs` (default `DEFAULT_TABS`: `editor git http cloud notes settings
-  files`) is the tab bar's order. `UiConfig::tab_order()` resolves it:
+  files`) is the tab order (digits, `Tab`, the optional tab bar). `UiConfig::tab_order()` resolves it:
   names case-insensitive (`explorer` = `files`), each once, the listed
   ones first, every unlisted one appended in default order;
   `UiConfig::warnings()` (in `from_value`'s warnings) names unknown
@@ -123,6 +123,10 @@ no-op.
   confirm instead of quitting; kludge-core caches it per session and
   follows `!reload` (`sync_config`). Test:
   `ui_confirm_quit_defaults_on_and_opts_out`.
+  `tab_bar` (default `false`): the old top tab bar; off, the shell draws
+  a status row at the bottom instead (profile + the tab in front).
+  Cached per session, follows `!reload`. Test:
+  `ui_tab_bar_defaults_off_and_opts_in`.
   `markdown_viewer` (default `"mdx"`, `DEFAULT_MARKDOWN_VIEWER`): the external markdown viewer the
   Files / Notes `O` and the Editor's `:preview!` run
   (`kludge_buffer::markdown::launch_external`); a viewer not on `PATH`

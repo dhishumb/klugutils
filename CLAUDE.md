@@ -1,7 +1,8 @@
 # kludge — agent instructions
 
-A terminal UI workbench built with [Ratatui]. Tabs across the top each host an
-independent tool; a persistent chat agent at the bottom can drive any tab.
+A terminal UI workbench built with [Ratatui]. Each tab hosts an independent
+tool (reached by `<leader> <leader> <letter>` or a digit, built on first
+visit); a persistent chat agent at the bottom can drive any tab.
 
 kludge runs Emacs-style: a long-lived **server** owns the state, and each
 terminal runs a thin **client** attached over a Unix socket. Ten terminals
@@ -72,6 +73,11 @@ one consistent interface:
   cloud notes settings files`); a config can reorder it, unlisted tabs
   follow. Nothing may route by position: role-y routes go through the
   `TabRole` map, the rest by name (`App::activate_named`).
+- **Lazy tabs.** A session builds only the tab it starts on; every other
+  tab is built the first time anything reaches it (a chord, a digit, the
+  palette, a role route like Files opening a file in the Editor) -
+  `App::ensure_built`. `kludge server status` lists each session's built
+  tabs.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -213,16 +219,23 @@ See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 
 ```
 +-------------------------------------------------------------------------------+
-| [1 Editor] [2 Git] [3 HTTP] [4 Cloud] [5 Notes] [6 Settings] [7 Files]        |  tab bar
-+-------------------------------------------------------------------------------+
 |                                                                               |
-|             active tab body                                                   |
+|             active tab body (from the first row: no tab bar)                  |
 |                                                                               |
 +-------------------------------------------------------------------------------+
 | > chat input                                                                  |  chat agent
 | assistant: ...                                                                |  (collapsible)
 +-------------------------------------------------------------------------------+
+| Space Space c e f g h n s  tabs | Space ? keys       profile:local  1 Editor  |  status row
++-------------------------------------------------------------------------------+
 ```
+
+The status row is the shell's (the tab's own status line stays inside
+the tab): the tab-group hint left, `profile:<name>` (plus a tab's note,
+`http:<name>`) and the tab in front as `N name` right. The which-key
+sheet and the `?` modal titles carry the tab and the profile too.
+`[ui] tab_bar = true` restores the old top bar (`[1 Editor] [2 Git]
+...`, profile, wordmark) and drops the status row.
 
 ## Client / server
 
@@ -259,7 +272,8 @@ logs to `~/.kludge/server.log`.
 | `Index` + `EmbeddingClient` (the ONNX model) | chat input line, scroll, `@`-picker |
 | `SysMonitor`, `ConfigHub` (the config documents + parsed `Config`) | editor buffers/splits, explorer cwd, git cursors |
 | `ChatPane` — one transcript, one set of agents | `ChatView` — see below |
-| the profiles (`env/profiles` rows) | the **active** profile (`App::profile_active`, `profile:<name>` in the tab bar) and its `[env]` part as `SessionCtx::child_env` |
+| the profiles (`env/profiles` rows) | the **active** profile (`App::profile_active`, `profile:<name>` in the status row) and its `[env]` part as `SessionCtx::child_env` |
+| the chat's key reference (`Services::tab_help`, grows as sessions build tabs) | which tabs are built (`App::tabs`, lazy slots) |
 | `CloudHub` (`Services::cloud`) - creds, Valkey pool, HTTP client, table lists | the Cloud tab's active profile, connection pick, cursors, forms |
 
 `DapManager` is deliberately **per session**: a debug session is
@@ -388,7 +402,12 @@ only; `no_ctrl_or_alt_in_added_keys` enforces it.
 What stays Alt-aware on purpose: the inline terminal encodes Alt+key
 as an ESC prefix for the user's shell (`term.rs`), the `kludge-ipc`
 codec carries every modifier, and the `keymaps` document accepts `alt+` /
-`ctrl+` for the *user's* own bindings.
+`ctrl+` for the *user's* own bindings. The built-in `keymaps` document
+(what a store with no saved one runs) ships seven such user bindings
+active - `ctrl+e g h l n t y` -> `tab.editor git http cloud notes
+settings files` - for terminals where Ctrl is free; they are not
+built-ins (`GLOBAL_KEYS` stays Ctrl-free), never reach a focused chat
+input or inline terminal, and a zellij user deletes them.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
@@ -399,6 +418,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
 | `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`4` (its Adapt view opens with `A` in Valkey) and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
+| `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (built on first visit) — every tab, an editor buffer included; the second leader shows the letters (`TAB_LEADER_TREE`). Keymap actions `tab.<name>`; the default `keymaps` document binds `ctrl+e g h l n t y` to them as *user* bindings |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |
 | `<leader> /`   | Workspace search modal, Text (grep) mode |
@@ -414,15 +434,18 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 `<leader>` is the global chord prefix (`[editor] leader`, space by
 default), and **its chords mean the same thing in every tab**: `f` /
 `/` search, `c` / `s` cycle chat / terminal, `i` focus chat, `p` / `P`
-the profile picker, `?` help, `1`..`9` tab N. One table and one state
-machine, `kludge_tab_api::leader` (`GLOBAL_LEADER_TREE`, `Leader`,
-`GlobalChord`). The shell runs it for every tab that doesn't capture
+the profile picker, `?` help, `1`..`9` tab N, and the leader again opens
+the tab group (`<leader> <leader> e g h c n s f`). One table and one
+state machine, `kludge_tab_api::leader` (`GLOBAL_LEADER_TREE`,
+`TAB_LEADER_TREE`, `Leader`, `GlobalChord`). The shell runs it for every tab that doesn't capture
 input **and** for every tab that captures without typing
 (`Tab::allows_leader`: the Git review, a full-size Cloud detail or HTTP
 response, the HTTP runner, the Settings history); the editor owns the
 leader in a buffer for its own tree (splits, `D` debug, `r` LSP...)
-and delegates these through `GlobalChord::of_code`, posting the same
-`TabAction`s. A tab's bare key stays the tab's: bare `f` fetches a
+and delegates these through `GlobalChord::of_code` (the tab group
+through `GlobalChord::of_tab_code` after its own `<leader> <leader>`),
+posting the same `TabAction`s (`TabAction::ActivateTab(name)` for a
+letter). A tab's bare key stays the tab's: bare `f` fetches a
 token in HTTP Auth, bare `p` pulls in Git; `<leader> f` / `<leader> p`
 are search / the picker there as everywhere.
 
@@ -437,10 +460,10 @@ checkboxes `m` (Files mark, HTTP key / value rows). The
 
 The prefix is **speculative**: pressing it arms a pending state and the
 shell waits for the second key. A chord key acts; `Esc` cancels; the
-leader again stays armed; anything else means the leader was not a
-chord, so the shell replays one leader keystroke to the tab and then
-handles the key - harmless, since no tab binds Space. No opt-out is
-needed.
+leader again opens the tab group (a third press keeps it); anything
+else means the leader was not a chord, so the shell replays one leader
+keystroke to the tab and then handles the key - harmless, since no tab
+binds Space. No opt-out is needed.
 
 Pause with a prefix pending and the **which-key sheet** opens over the
 bottom of the tab after `[editor] which_key_delay_ms` (300 ms; `0`
@@ -497,12 +520,22 @@ See `.claude/skills/add-tab/SKILL.md` for the step-by-step. Short form:
    `members = ["crates/*"]`), then as a dep on `kludge-core`. For
    core tabs, dep is mandatory; for addons, make it `optional = true`
    and add a `tab-<name>` feature flag.
-4. Register the tab in `crates/kludge-core/src/app.rs::App::new_session`
-   (`built.push(("<name>", ...))`), wrapped in
-   `#[cfg(feature = "tab-<name>")]` if it's an addon, and add `<name>` to
-   `kludge_config::DEFAULT_TABS` where it belongs in the default order
-   (`order_tabs` lays the tabs out by `[ui] tabs`). Never address a tab
-   by index - use its `TabRole` or its name.
+4. Register the tab in `crates/kludge-core/src/app.rs::tab_slots` as a
+   lazy slot: `TabSlot::lazy(TabSpec { key: "<name>", name: "<what
+   Tab::name returns>", role }, Box::new(|services, ctx, config| ...))`,
+   wrapped in `#[cfg(feature = "tab-<name>")]` if it's an addon. The
+   constructor runs on the tab's first visit with the config current
+   then; anything else per-session it needs (the `Picker`, the
+   `DapManager`) is captured. Settings its `config_changed` reads but
+   `new` doesn't take are applied in the constructor. The spec's `role`
+   must equal the tab's `Tab::role()` (the role map is built from specs,
+   before the tab exists). Add `<name>` to `kludge_config::DEFAULT_TABS`
+   where it belongs in the default order (`order_tabs` lays the slots
+   out by `[ui] tabs`) and, if it gets a letter, to
+   `kludge_tab_api::TAB_LEADER_TREE` (and the default keymaps' Ctrl
+   block). Never address a tab by index - use its `TabRole` or its
+   name; never deref an unbuilt slot - go through `App::tab_mut` /
+   `ensure_built`.
 
 ## Working agreements for AI contributors
 

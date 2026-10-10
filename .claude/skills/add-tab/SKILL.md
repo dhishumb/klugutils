@@ -45,13 +45,21 @@ or "switch to tab N" or "quit".
 
 ### 3. Register the tab
 
-In `src/app.rs` (or wherever the tab list is built), push your tab into the
-shell's tab vector. Order in the vector = number on the tab bar.
+In `crates/kludge-core/src/app.rs::tab_slots`, push a lazy slot:
+`TabSlot::lazy(TabSpec { key: "<name>", name: "<Tab::name>", role },
+Box::new(|services, ctx, config| Box::new(YourTab::new(..)) as Box<dyn Tab>))`.
+The constructor runs on the tab's first visit (tabs are built lazily);
+capture any other per-session piece it needs. Add `<name>` to
+`kludge_config::DEFAULT_TABS` - position in `[ui] tabs` = its digit.
+See root `CLAUDE.md` "Adding a new tab" step 4 for the rules.
 
 ### 4. Add a keybinding (optional)
 
 If the tab deserves a number key, the shell already handles `1`..`9` based
-on tab index — nothing extra to do. For tab-internal shortcuts, handle them
+on tab index — nothing extra to do. For a letter in the tab group
+(`<leader> <leader> <letter>`), add `(letter, "<name>")` to
+`kludge_tab_api::TAB_LEADER_TREE`; the keymap's `tab.<name>` works for
+any `DEFAULT_TABS` name. For tab-internal shortcuts, handle them
 in `input.rs` and document them in `CLAUDE.md`'s keybindings table.
 
 ### 5. Wire the chat agent (optional)

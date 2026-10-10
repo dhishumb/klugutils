@@ -2,7 +2,11 @@
 //!
 //! Every tab answers the same chords after the leader (`Space` by
 //! default): `f` / `/` search, `c` / `s` cycle chat / terminal, `i`
-//! focus chat, `p` / `P` the profile picker, `?` help, `1`..`9` a tab.
+//! focus chat, `p` / `P` the profile picker, `?` help, `1`..`9` a tab,
+//! and the leader again opens the tab group: `<leader> <leader> e`
+//! Editor, `g` Git, `h` HTTP, `c` Cloud, `n` Notes, `s` Settings, `f`
+//! Files ([`TAB_LEADER_TREE`]).
+//!
 //! The shell runs [`Leader`] for every tab that doesn't capture input and
 //! for every tab that does but has nothing being typed
 //! ([`crate::Tab::allows_leader`]); the editor, which owns the leader in a
@@ -16,7 +20,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::{SearchMode, TabAction, WhichKeySheet, which_key_rows};
+use crate::{SearchMode, TabAction, WhichKeyEntry, WhichKeySheet, sort_key, which_key_rows};
 
 /// The global chords as `(chord, desc)`, the canonical table behind the
 /// top-level which-key sheet. A tab with a leader tree of its own (the
@@ -32,6 +36,48 @@ pub const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
     ("P", "profile picker"),
     ("s", "cycle terminal"),
 ];
+
+/// The tab group, `<leader> <leader> <letter>`: `(letter, [ui] tabs
+/// name)`. The second leader press shows these on the which-key sheet;
+/// the shell brings the tab forward (building it on first use).
+pub const TAB_LEADER_TREE: &[(&str, &str)] = &[
+    ("c", "cloud"),
+    ("e", "editor"),
+    ("f", "files"),
+    ("g", "git"),
+    ("h", "http"),
+    ("n", "notes"),
+    ("s", "settings"),
+];
+
+/// The first-level sheet's row for the tab group: the leader key again,
+/// `+tab`.
+pub fn tab_group_entry(leader: char) -> WhichKeyEntry {
+    WhichKeyEntry {
+        key: leader_label(leader),
+        desc: "+tab".into(),
+        prefix: true,
+    }
+}
+
+/// `entries` with the tab group's row added and the order restored.
+pub fn with_tab_group(mut entries: Vec<WhichKeyEntry>, leader: char) -> Vec<WhichKeyEntry> {
+    entries.push(tab_group_entry(leader));
+    entries.sort_by_cached_key(|e| sort_key(&e.key));
+    entries
+}
+
+/// The tab group's which-key sheet (`<leader> <leader>` pending).
+pub fn tab_sheet(leader: char, footer: &str) -> WhichKeySheet {
+    let l = leader_label(leader);
+    WhichKeySheet {
+        level: "leader/leader".into(),
+        title: format!("{l} {l}  tab"),
+        footer: footer.into(),
+        entries: which_key_rows(TAB_LEADER_TREE, &[], &[]),
+        pin: false,
+    }
+}
 
 /// One global chord, resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +98,9 @@ pub enum GlobalChord {
     ProfilePicker,
     /// `1`..`9` - top-level tab N (0-based here).
     Tab(usize),
+    /// `<leader> <leader> <letter>` - the tab with this `[ui] tabs` name
+    /// (`"editor"`, `"git"`, ...; [`TAB_LEADER_TREE`]).
+    GoTab(&'static str),
 }
 
 impl GlobalChord {
@@ -80,6 +129,16 @@ impl GlobalChord {
         })
     }
 
+    /// The tab-group chord a key completes after `<leader> <leader>`
+    /// ([`TAB_LEADER_TREE`]), by key code.
+    pub fn of_tab_code(code: KeyCode) -> Option<Self> {
+        let KeyCode::Char(c) = code else { return None };
+        TAB_LEADER_TREE
+            .iter()
+            .find(|(k, _)| k.chars().eq(std::iter::once(c)))
+            .map(|(_, name)| Self::GoTab(name))
+    }
+
     /// The [`TabAction`] a tab posts for this chord.
     pub fn action(self) -> TabAction {
         match self {
@@ -99,6 +158,7 @@ impl GlobalChord {
             Self::FocusChat => TabAction::FocusChat,
             Self::ProfilePicker => TabAction::OpenProfilePicker,
             Self::Tab(n) => TabAction::SwitchTab(n),
+            Self::GoTab(name) => TabAction::ActivateTab(name.to_string()),
         }
     }
 }
@@ -124,6 +184,9 @@ pub enum LeaderOutcome {
 pub struct Leader {
     key: char,
     pending: bool,
+    /// The leader was pressed twice: the tab group
+    /// ([`TAB_LEADER_TREE`]) is pending.
+    tabs: bool,
     /// Armed by the `keys` action rather than a keystroke: a non-chord
     /// key then drops it instead of replaying a leader never typed.
     synthetic: bool,
@@ -135,6 +198,7 @@ impl Leader {
         Self {
             key,
             pending: false,
+            tabs: false,
             synthetic: false,
         }
     }
@@ -166,9 +230,15 @@ impl Leader {
         self.synthetic = true;
     }
 
+    /// The tab group (`<leader> <leader>`) is pending.
+    pub fn tabs_pending(&self) -> bool {
+        self.pending && self.tabs
+    }
+
     /// Drop a pending chord.
     pub fn cancel(&mut self) {
         self.pending = false;
+        self.tabs = false;
         self.synthetic = false;
     }
 
@@ -189,26 +259,35 @@ impl Leader {
     }
 
     /// Feed one key press. `Esc` cancels a pending chord; the leader
-    /// again keeps it armed.
+    /// again opens the tab group, and a third press keeps that armed.
     pub fn feed(&mut self, key: &KeyEvent) -> LeaderOutcome {
         if !self.pending {
             if self.is_leader(key) {
                 self.pending = true;
+                self.tabs = false;
                 self.synthetic = false;
                 return LeaderOutcome::Consumed;
             }
             return LeaderOutcome::Pass;
         }
-        let synthetic = self.synthetic;
+        let (synthetic, tabs) = (self.synthetic, self.tabs);
         self.cancel();
         if key.code == KeyCode::Esc {
             return LeaderOutcome::Consumed;
         }
-        if let Some(g) = GlobalChord::of(key) {
+        let chord = if tabs {
+            let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+            plain.then(|| GlobalChord::of_tab_code(key.code)).flatten()
+        } else {
+            GlobalChord::of(key)
+        };
+        if let Some(g) = chord {
             return LeaderOutcome::Global(g);
         }
         if self.is_leader(key) {
             self.pending = true;
+            self.tabs = true;
+            self.synthetic = synthetic;
             return LeaderOutcome::Consumed;
         }
         if synthetic {
@@ -218,7 +297,9 @@ impl Leader {
         }
     }
 
-    /// The which-key sheet of the pending chord: the global chords.
+    /// The which-key sheet of the pending chord: the global chords and
+    /// the tab group's row, or the tab group's letters after a second
+    /// leader.
     pub fn sheet(&self) -> Option<WhichKeySheet> {
         if !self.pending {
             return None;
@@ -228,11 +309,14 @@ impl Leader {
         } else {
             "Esc  cancel | other key  goes to the tab"
         };
+        if self.tabs {
+            return Some(tab_sheet(self.key, footer));
+        }
         Some(WhichKeySheet {
             level: "leader".into(),
             title: leader_label(self.key),
             footer: footer.into(),
-            entries: which_key_rows(GLOBAL_LEADER_TREE, &[], &[]),
+            entries: with_tab_group(which_key_rows(GLOBAL_LEADER_TREE, &[], &[]), self.key),
             pin: false,
         })
     }
@@ -327,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn esc_cancels_and_the_leader_twice_stays_armed() {
+    fn esc_cancels_and_the_leader_twice_opens_the_tab_group() {
         let mut l = armed();
         assert_eq!(
             l.feed(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
@@ -336,10 +420,79 @@ mod tests {
         assert!(!l.is_pending());
         let mut l = armed();
         assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
-        assert!(l.is_pending());
+        assert!(l.tabs_pending());
+        // `c` in the tab group is Cloud, not the chat cycle.
         assert_eq!(
             l.feed(&k('c')),
-            LeaderOutcome::Global(GlobalChord::CycleChat)
+            LeaderOutcome::Global(GlobalChord::GoTab("cloud"))
+        );
+        assert!(!l.is_pending());
+        // A third leader keeps the group; Esc cancels it.
+        let mut l = armed();
+        l.feed(&k(' '));
+        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
+        assert!(l.tabs_pending());
+        assert_eq!(
+            l.feed(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            LeaderOutcome::Consumed
+        );
+        assert!(!l.is_pending());
+    }
+
+    #[test]
+    fn the_tab_group_letters_go_to_their_tabs() {
+        let cases = [
+            ('e', "editor"),
+            ('g', "git"),
+            ('h', "http"),
+            ('c', "cloud"),
+            ('n', "notes"),
+            ('s', "settings"),
+            ('f', "files"),
+        ];
+        for (c, name) in cases {
+            let mut l = armed();
+            l.feed(&k(' '));
+            assert_eq!(
+                l.feed(&k(c)),
+                LeaderOutcome::Global(GlobalChord::GoTab(name)),
+                "{c}"
+            );
+            assert!(matches!(
+                GlobalChord::GoTab(name).action(),
+                TabAction::ActivateTab(n) if n == name
+            ));
+        }
+        // Another key in the group is the speculative replay, as at the
+        // first level; a digit is no tab-group chord.
+        let mut l = armed();
+        l.feed(&k(' '));
+        assert_eq!(l.feed(&k('j')), LeaderOutcome::Replay(k(' '), k('j')));
+        let mut l = armed();
+        l.feed(&k(' '));
+        assert!(matches!(l.feed(&k('1')), LeaderOutcome::Replay(..)));
+        assert_eq!(GlobalChord::of_tab_code(KeyCode::Char('x')), None);
+    }
+
+    #[test]
+    fn the_second_leader_shows_the_tab_sheet() {
+        let mut l = armed();
+        let top = l.sheet().unwrap();
+        let group = top
+            .entries
+            .iter()
+            .find(|e| e.key == "Space")
+            .expect("group row");
+        assert!(group.prefix && group.desc == "+tab", "{group:?}");
+        l.feed(&k(' '));
+        let sheet = l.sheet().unwrap();
+        assert_eq!(sheet.level, "leader/leader");
+        let keys: Vec<&str> = sheet.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["c", "e", "f", "g", "h", "n", "s"]);
+        let desc: Vec<&str> = sheet.entries.iter().map(|e| e.desc.as_str()).collect();
+        assert!(
+            desc.contains(&"editor") && desc.contains(&"files"),
+            "{desc:?}"
         );
     }
 
@@ -363,6 +516,13 @@ mod tests {
         assert_eq!(
             l.feed(&k('c')),
             LeaderOutcome::Global(GlobalChord::CycleChat)
+        );
+        l.arm_synthetic();
+        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
+        assert_eq!(
+            l.feed(&k('j')),
+            LeaderOutcome::Pass,
+            "still synthetic in the group"
         );
         l.arm_synthetic();
         assert_eq!(l.take(), None, "nothing typed, nothing to replay");
@@ -398,6 +558,13 @@ mod tests {
         for c in "?/cfispP123456789".chars() {
             assert!(GlobalChord::of_code(KeyCode::Char(c)).is_some(), "{c}");
         }
-        assert!(sheet.entries.iter().all(|e| !e.prefix));
+        // The one prefix row is the tab group.
+        let prefixes: Vec<&str> = sheet
+            .entries
+            .iter()
+            .filter(|e| e.prefix)
+            .map(|e| e.key.as_str())
+            .collect();
+        assert_eq!(prefixes, ["Space"]);
     }
 }

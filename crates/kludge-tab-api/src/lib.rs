@@ -29,7 +29,10 @@ pub use cursor::{
     without_cursor,
 };
 pub use form::{FieldKind, Form, FormOutcome};
-pub use leader::{GLOBAL_LEADER_TREE, GlobalChord, Leader, LeaderOutcome, leader_label};
+pub use leader::{
+    GLOBAL_LEADER_TREE, GlobalChord, Leader, LeaderOutcome, TAB_LEADER_TREE, leader_label,
+    tab_group_entry, tab_sheet, with_tab_group,
+};
 pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
 pub use whichkey::{
@@ -343,6 +346,30 @@ pub enum TabAction {
     /// Open the shell's profile picker (`<leader> p` / `<leader> P`), for
     /// the editor, which owns the leader while a buffer is open.
     OpenProfilePicker,
+    /// Bring the tab with this `[ui] tabs` name (`"editor"`, `"git"`,
+    /// `"files"`, ...) forward, building it on first use: the
+    /// `<leader> <leader> <letter>` chords ([`GlobalChord::GoTab`]) posted
+    /// by the editor, which owns the leader in a buffer. A build without
+    /// that tab ignores it.
+    ActivateTab(String),
+}
+
+/// What the shell knows about a tab before it is built: its `[ui] tabs`
+/// name, the title the tab reports as [`Tab::name`] and its
+/// [`TabRole`]. The shell registers a constructor per spec and builds a
+/// tab the first time it is visited (or routed to by role), so the
+/// role map, the palette, the digits and the tab chords work for a tab
+/// that does not exist yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabSpec {
+    /// The `[ui] tabs` name: `editor`, `git`, `http`, `cloud`, `notes`,
+    /// `settings`, `files`.
+    pub key: &'static str,
+    /// What the built tab's [`Tab::name`] returns (`"Explorer"` for
+    /// `files`).
+    pub name: &'static str,
+    /// The tab's [`Tab::role`].
+    pub role: TabRole,
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name

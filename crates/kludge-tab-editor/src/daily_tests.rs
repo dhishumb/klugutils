@@ -709,3 +709,53 @@ fn leader_p_is_the_picker_and_capital_n_the_previous_pane() {
         assert!(ok, "<leader> {c}");
     }
 }
+
+/// `<leader> <leader>` in a buffer and in the explorer sidebar is the
+/// global tab group: each letter posts `ActivateTab`, the sheet follows
+/// (`+tab` on the first level, the letters on the second), a third leader
+/// keeps the group, anything else cancels it without touching the text.
+#[test]
+fn the_double_leader_is_the_tab_group() {
+    let mut f = fixture("tab-group", None);
+    let a = f.dir.join("a.txt");
+    fs::write(&a, "one two\n").unwrap();
+    f.tab.open_path(&a);
+    for (c, name) in [
+        ('e', "editor"),
+        ('g', "git"),
+        ('h', "http"),
+        ('c', "cloud"),
+        ('n', "notes"),
+        ('s', "settings"),
+        ('f', "files"),
+    ] {
+        keys(&mut f.tab, " ");
+        let top = f.tab.which_key().expect("leader pending");
+        assert!(top.entries.iter().any(|e| e.key == "Space" && e.desc == "+tab"));
+        keys(&mut f.tab, " ");
+        let sheet = f.tab.which_key().expect("the tab group");
+        assert_eq!(sheet.level, "leader/leader");
+        assert_eq!(sheet.entries.len(), 7);
+        key(&mut f.tab, KeyCode::Char(c));
+        assert!(
+            matches!(f.tab.take_pending_action(), Some(TabAction::ActivateTab(n)) if n == name),
+            "<leader> <leader> {c}"
+        );
+        assert!(f.tab.which_key().is_none());
+    }
+    // Three leaders keep the group; `x` then cancels and edits nothing.
+    keys(&mut f.tab, "   ");
+    assert_eq!(f.tab.which_key().map(|s| s.level), Some("leader/leader".into()));
+    key(&mut f.tab, KeyCode::Char('x'));
+    // (Opening the file may have queued an `IndexProject`; no tab jump.)
+    while let Some(a) = f.tab.take_pending_action() {
+        assert!(matches!(a, TabAction::IndexProject(_)), "x posted an action");
+    }
+    assert!(f.tab.which_key().is_none());
+    assert!(f.tab.active_buffer().unwrap().text().starts_with("one two"), "x was not a delete");
+    // The explorer sidebar answers it too.
+    keys(&mut f.tab, " e");
+    f.tab.explorer_focused = true;
+    keys(&mut f.tab, "  g");
+    assert!(matches!(f.tab.take_pending_action(), Some(TabAction::ActivateTab(n)) if n == "git"));
+}

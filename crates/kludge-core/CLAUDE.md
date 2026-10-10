@@ -202,12 +202,15 @@ by the "for whom?" rule: switching in one terminal must not move
 another's `{{KEY}}` substitution or child environment.
 `App::new_session` starts it at `[profiles] active`
 (`ProfilesConfig::starting_profile`, lowercased: profile names are
-case-insensitive) and calls `Tab::profile_changed` on every tab;
+case-insensitive) and calls `Tab::profile_changed` on the first tab
+(each later tab gets it at its build, `ensure_built`);
 `App::set_profile` lowercases too; `TabAction::SetProfile(name)` (`Enter` in the HTTP sidebar's
 Profiles view, the Settings tab's `s`) goes through `App::set_profile`,
-which sets it, calls `profile_changed` on this session's tabs only and
-re-reads the child env. `render_tab_bar` draws `profile:<name>` (a
-name, never a value) left of the wordmark.
+which sets it, calls `profile_changed` on this session's built tabs only
+and re-reads the child env. `profile_label` (`profile:<name>` plus every
+built tab's `Tab::profile_note`; a name, never a value) is drawn by the
+status row (`render_status_row`), the old bar (`render_tab_bar`, `[ui]
+tab_bar = true`) and the which-key / `?` titles (`where_label`).
 
 **Child env.** The active profile's `[env]` part is the session's
 `SessionCtx::child_env` (shared by every clone of the session's ctx:
@@ -251,7 +254,7 @@ bad line, by number, and saves nothing.
 
 Tests: `env_tests::http_substitutes_from_this_sessions_profile` (plan
 11: two sessions, `SetProfile` in A, `{{DB_URL}}` / `shared` fallback
-in each, the tab bar, a store write reaching B; runs in the slim
+in each, the status row, a store write reaching B; runs in the slim
 `--no-default-features --features tab-http` build too),
 `the_http_sidebar_sets_the_session_profile`,
 `settings_s_in_session_a_leaves_b_alone`,
@@ -365,16 +368,49 @@ that pre-v2 lost.
 
 ## Tab registration and order
 
-`App::new_session` builds every tab this build has as `(name, tab)` -
-`files` (Explorer), `http`, `editor`, `git`, `notes` (with the DB
-browser embedded as its second view when `tab-db` is on:
-`NotesTab::new(..).with_db_view(Box::new(DbTab::new(..)))`, so no DB tab
-is registered on its own), `settings`, `cloud` - and `order_tabs` lays
-them out by `config.ui.tab_order()` (`[ui] tabs`, default `editor git
-http cloud notes settings files`; a name the build lacks is skipped, a
-built tab the order misses goes last). Then the `roles` map
-(`TabRole` -> first index) is built from the ordered list, and the
-session starts on index 0.
+`tab_slots(picker, dap)` registers every tab this build has as a lazy
+`TabSlot` - a `kludge_tab_api::TabSpec { key, name, role }` plus a
+constructor `Box<dyn FnOnce(&Services, &SessionCtx, &Arc<Config>) ->
+Box<dyn Tab>>` - for `files` (Explorer), `http`, `editor`, `git`,
+`notes` (with the DB browser embedded as its second view when `tab-db`
+is on: `NotesTab::new(..).with_db_view(Box::new(DbTab::new(..)))`, so
+no DB tab is registered on its own), `settings`, `cloud`. `order_tabs`
+lays them out by `config.ui.tab_order()` (`[ui] tabs`, default `editor
+git http cloud notes settings files`; a name the build lacks is skipped,
+a registered tab the order misses goes last). The `roles` map (`TabRole`
+-> first index) is built from the **specs**, so role routes work before
+the tab exists; the session starts on index 0 and `new_session` builds
+that one tab.
+
+**Lazy build rule.** A tab is built the first time something hands it
+work: `activate` (digits, `Tab`, the palette, `<leader> <leader>
+<letter>` / `TabAction::ActivateTab`, `activate_named` for
+`ClientMsg::OpenTab`, the keymap's `tab.<name>`) and the role routes
+(`OpenInEditorTab`, `OpenAt`, `OpenScratch`, the search modal's replace)
+all go through `App::ensure_built` / `App::tab_mut`. The constructor
+gets the config current at that moment (so a reload before the first
+visit is in it) and `ensure_built` then calls `Tab::profile_changed`
+with this session's profile. `Tab::config_changed` is **not** called at
+build: the constructors that need it for settings `new` doesn't take
+(Files / Notes `[ui] markdown_viewer`, HTTP `[http] watch_linked`, Cloud
+`[cloud] allow_writes`) call it themselves, and the editor / Git take
+the config in `new` - their `config_changed` sets a "config reloaded"
+status and Git's re-walks `[git] repos`, which a fresh tab must not do.
+`poll` runs for the active (always built) tab; `checkpoint`,
+`config_changed`, `profile_changed`, `shed_caches`, `open_buffers` and
+the profile notes run over built tabs only (`built_mut`). A slot
+`Deref`s to its tab and panics if unbuilt - only the active slot or one
+just passed through `ensure_built` may be dereferenced; `name()` /
+`role()` / `key()` answer from the spec. `App::built_tabs` feeds
+`SessionInfo.built_tabs` (`kludge server status`: `session N tabs
+built: editor git`). The chat agent's key reference
+(`build_help_text`) is server-wide: each tab's help goes into
+`Services::tab_help` (by title) when any session builds it, and only
+grows. Tests: `lazy_tab_tests` (only the first tab at start, the tab
+group builds Git, `OpenInEditorTab` from Files, `OpenTab`, a probe slot
+built after a reload / profile switch that got neither hook while
+unbuilt, the status row, the keymap's `tab.git`), measurement
+`diet_tests::measure_fresh_session` (`#[ignore]`).
 
 Positions are the configured order's, and only digits / `<leader> N` /
 `:tab N` (`TabAction::SwitchTab`) / `Tab` cycling use them. Every other
@@ -386,12 +422,32 @@ route goes by role or name: `OpenInEditorTab`, `OpenAt`, `OpenScratch`
 `Tab::open_target(target)`: Settings opens `profile:<name>`); `F3`'s root -> the active tab's
 `search_root()`. The v3.15 index audit fixed the tests that assumed
 `tabs[0]` / `active = 0` was Files and `active = 1` was HTTP (they now
-use `roles[&TabRole::Explorer]`); the non-test code had none. The tab
-bar draws `N name` in that order. Tests: `tab_order_tests` (the
-default order, a custom `[ui] tabs` with OpenInEditorTab / OpenScratch /
-Git follow by role, `OpenTab` by name, the DB view's `d` / `C` through
-the store, `?` / `F1` from it) and the glyph guard's tab-bar order
-check.
+use `roles[&TabRole::Explorer]`); the non-test code had none. Tests put
+a tab in front with `App::set_active` (builds it) and reach one with
+`App::tab_mut`. The status row draws `N name` of the tab in front; the
+old bar (`[ui] tab_bar = true`) draws every tab in that order. Tests:
+`tab_order_tests` (the default order, a custom `[ui] tabs` with
+OpenInEditorTab / OpenScratch / Git follow by role, `OpenTab` by name,
+the DB view's `d` / `C` through the store, `?` / `F1` from it) and the
+glyph guard's `shell:tab-bar` order check.
+
+## The status row (`[ui] tab_bar`)
+
+No top bar by default: `shell_rows(area, tab_bar)` (pure) gives the
+window's last row to `render_status_row` - left, `status_row_text`'s
+tab-group hint (`Space Space c e f g h n s  tabs | Space ? keys`, only
+the letters this build has); right, `profile_label` in yellow and the
+tab in front as ` N name ` in the old selected-tab colours. It is drawn
+under every layout (normal, maximized chat / terminal), below the chat
+/ terminal. The tab's own status line stays inside the tab. With `[ui]
+tab_bar = true` (cached in `App::tab_bar`, followed by `sync_config`)
+the old `render_tab_bar` takes the top row and there is no status row.
+The which-key sheet's title gets `[<tab> | profile:<name>]`
+(`render_which_key`) and the `?` modal's border title ` keybindings -
+<tab> | profile:<name> - ...` (`HelpState::context`). Tests:
+`lazy_tab_tests::the_status_row_replaces_the_tab_bar`,
+`status_row_text_names_the_profile_and_the_tab`, the glyph guard's
+`shell:tab-bar` and `shell:which-key-tabs` screens.
 
 ## Tab keys a tab can claim
 
@@ -483,6 +539,12 @@ Lists every globally addressable thing:
   process popup, focus chat, cycle chat/terminal, suspend to shell,
   tab next/prev, quit, palette (self), **Set app profile...**
   (`Action::ProfilePick`, keymap `profile.pick`: the profile picker).
+  `Action::GoTab(name)` (keymap `tab.<name>`, any `DEFAULT_TABS` name,
+  `explorer` = `files`) is bindable but no palette row - the Tabs rows
+  cover it. The built-in `keymaps` document binds `ctrl+e g h l n t y`
+  to the seven as active user bindings (`DEFAULT_KEYMAPS_TOML`; test
+  `keymaps::tests::default_template_parses_clean`,
+  `lazy_tab_tests::the_default_keymaps_jump_tabs_and_an_existing_document_is_untouched`).
 - **Set HTTP profile...** (`PaletteKind::PinProfile`) — only while the
   active tab's `Tab::profile_pin_label()` is `Some` (the HTTP tab's
   `"HTTP"`), inserted after the app one: the picker in pin mode, whose
@@ -812,7 +874,11 @@ and Text with both `rg` and in-process) and exclusions. `measure_idle_redraws_wi
 ## The uniform leader (`App::leader`)
 
 `App::leader: kludge_tab_api::Leader` (per session) runs the global
-chords (`GLOBAL_LEADER_TREE`: `f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`)
+chords (`GLOBAL_LEADER_TREE`: `f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`,
+and the leader again for the tab group, `TAB_LEADER_TREE`: `e` `g` `h`
+`c` `n` `s` `f` -> `GlobalChord::GoTab(name)` -> `activate_named`; the
+group's sheet, level `leader/leader`, lists only the tabs this build
+has)
 in `handle_event_inner`, after the F-key globals and the user keymap's
 safe globals: for a tab that doesn't capture input, and for one that
 does but `allows_leader()` (then every other key - `q`, digits, `Tab`,

@@ -116,7 +116,8 @@ and the control messages (`EndSession`, `EndDetached`, `Status` →
 `ConfigPutOk` bumped it to 5; `OpenTab` to 6; `EnvPut` / `EnvPutOk` to 7;
 `EnvPut.section` and the session child env on `ClientOp::ShellSuspend` /
 `SuspendAndRun` (`env`, applied by whichever process runs the op) to 8;
-`HttpImport` / `HttpImportOk` to 9.
+`HttpImport` / `HttpImportOk` to 9; `DbOp` / `BundleImport` to 10;
+`SessionInfo.built_tabs` (lazily built tabs, `kludge server status`) to 11.
 
 ## Why the cell types are mirrored
 

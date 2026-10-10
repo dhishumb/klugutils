@@ -49,6 +49,14 @@ enum SessionInput {
     End,
 }
 
+/// The tab in front and the tabs built, for `kludge --list` / `kludge
+/// server status`. Updated on each draw.
+#[derive(Default)]
+struct TabSummary {
+    active: String,
+    built: Vec<String>,
+}
+
 /// Handle the accept loop keeps for a live session.
 pub struct SessionHandle {
     pub id: SessionId,
@@ -60,7 +68,7 @@ pub struct SessionHandle {
     out: Arc<Mutex<Option<UnixStream>>>,
     attached: Arc<AtomicBool>,
     /// Name of the tab currently in front, for `kludge --list`.
-    active_tab: Arc<Mutex<String>>,
+    active_tab: Arc<Mutex<TabSummary>>,
     /// Editor buffers open, for `kludge --list`. Updated on each draw.
     buffers: Arc<AtomicU32>,
 }
@@ -77,10 +85,17 @@ impl SessionHandle {
     }
 
     pub fn info(&self) -> SessionInfo {
+        // One lock: two in one struct literal would hold the first guard
+        // to the end of the statement and deadlock on the second.
+        let (active_tab, built_tabs) = {
+            let t = self.active_tab.lock().unwrap_or_else(|e| e.into_inner());
+            (t.active.clone(), t.built.clone())
+        };
         SessionInfo {
             id: self.id,
             cwd: self.cwd.clone(),
-            active_tab: self.active_tab.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            active_tab,
+            built_tabs,
             attached: self.attached(),
             age_secs: self.started.elapsed().as_secs(),
             buffers: self.buffers.load(Ordering::Relaxed),
@@ -142,7 +157,7 @@ pub fn spawn_session(
     let (frame_tx, frame_rx) = channel::<ServerMsg>();
     let out: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
     let attached = Arc::new(AtomicBool::new(false));
-    let active_tab = Arc::new(Mutex::new(String::new()));
+    let active_tab = Arc::new(Mutex::new(TabSummary::default()));
     let buffers = Arc::new(AtomicU32::new(0));
 
     let handle = Arc::new(SessionHandle {
@@ -223,7 +238,7 @@ fn run_session(
     input_rx: Receiver<SessionInput>,
     frame_tx: Sender<ServerMsg>,
     attached: Arc<AtomicBool>,
-    active_tab: Arc<Mutex<String>>,
+    active_tab: Arc<Mutex<TabSummary>>,
     buffers: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -291,7 +306,7 @@ struct WireFrontend {
     terminal: Terminal<NormalizingBackend<WireBackend>>,
     input_rx: Receiver<SessionInput>,
     attached: Arc<AtomicBool>,
-    active_tab: Arc<Mutex<String>>,
+    active_tab: Arc<Mutex<TabSummary>>,
     buffers: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
     /// Input events pulled off the channel while waiting for something
@@ -387,8 +402,10 @@ impl WireFrontend {
 
 impl Frontend for WireFrontend {
     fn draw(&mut self, app: &mut App) -> io::Result<()> {
-        *self.active_tab.lock().unwrap_or_else(|e| e.into_inner()) =
-            app.active_tab_name().to_string();
+        *self.active_tab.lock().unwrap_or_else(|e| e.into_inner()) = TabSummary {
+            active: app.active_tab_name().to_string(),
+            built: app.built_tabs(),
+        };
         self.buffers
             .store(app.open_buffers() as u32, Ordering::Relaxed);
         // Collect skip cells *inside* the draw closure. ratatui's diff

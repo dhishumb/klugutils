@@ -167,7 +167,8 @@ pub struct UiConfig {
     /// `"none"` (or empty) keeps overlays on the terminal's default
     /// background — see-through in a transparent terminal.
     pub overlay_background: String,
-    /// The tab bar's order, by tab name (case-insensitive): `editor`,
+    /// The tab order (the digit keys, `Tab` cycling, the optional tab
+    /// bar), by tab name (case-insensitive): `editor`,
     /// `git`, `http`, `cloud`, `notes`, `settings`, `files` (alias
     /// `explorer`). Unknown names are ignored with a load warning; tabs
     /// not listed follow in `DEFAULT_TABS` order. Read when a session
@@ -177,6 +178,11 @@ pub struct UiConfig {
     /// the daemon): `y` / a second `q` confirms, any other key stays.
     /// `false` quits at once.
     pub confirm_quit: bool,
+    /// Draw the old tab bar across the top (`N name` per tab, the profile,
+    /// the wordmark). `false` (the default): no top bar - tabs are reached
+    /// with `<leader> <leader> <letter>` / digits, and a one-line status
+    /// row at the very bottom shows the profile and the tab in front.
+    pub tab_bar: bool,
     /// External markdown viewer (`mdx`, the default; `glow -p`, ...): `O`
     /// in Files / Notes and `:preview!` in the Editor run `<viewer>
     /// <path>` detached. Not on `PATH`: the OS opener (`open` /
@@ -198,6 +204,7 @@ impl Default for UiConfig {
             overlay_background: DEFAULT_OVERLAY_BACKGROUND.into(),
             tabs: DEFAULT_TABS.iter().map(|s| s.to_string()).collect(),
             confirm_quit: true,
+            tab_bar: false,
             markdown_viewer: DEFAULT_MARKDOWN_VIEWER.into(),
         }
     }
@@ -1511,7 +1518,8 @@ ask_agent = ""
 # whatever is behind the window bleed through its text. Hex colour
 # "#rrggbb", or "none" to keep overlays transparent.
 overlay_background = "#141620"
-# The tab bar's order (and so the digit keys). Names are case-insensitive:
+# The tab order (the digit keys, Tab cycling, the tab bar when shown).
+# Names are case-insensitive:
 # editor, git, http, cloud, notes, settings, files. Tabs left out follow
 # in this default order; a tab missing from the build is skipped. The DB
 # browser is a view inside Notes (H / L there). Applies to new sessions.
@@ -1520,6 +1528,11 @@ tabs = ["editor", "git", "http", "cloud", "notes", "settings", "files"]
 # (or a second `q`) ends this session - quits in --standalone - and any
 # other key stays without doing anything. false: `q` quits at once.
 confirm_quit = true
+# The old tab bar across the top. false (the default): no top bar - reach a
+# tab with <leader> <leader> e / g / h / c / n / s / f (editor, git, http,
+# cloud, notes, settings, files) or a digit; a status row at the very bottom
+# shows profile:<name> and the tab in front. Applies on reload.
+tab_bar = false
 # External markdown viewer: `O` on a markdown file in Files, `O` on a note
 # and `:preview!` in the Editor run `<viewer> <path>` (words split on
 # spaces, e.g. "mdx" or "glow -p"). A viewer not on PATH falls back to the
@@ -1973,6 +1986,17 @@ mod tests {
         // Explicitly empty: the OS opener only.
         let cfg: Config = toml::from_str("[ui]\nmarkdown_viewer = \"\"").unwrap();
         assert_eq!(cfg.ui.markdown_viewer, "");
+    }
+
+    #[test]
+    fn ui_tab_bar_defaults_off_and_opts_in() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert!(!cfg.ui.tab_bar);
+        assert!(!Config::default().ui.tab_bar);
+        let cfg: Config = toml::from_str("[ui]\nconfirm_quit = true").unwrap();
+        assert!(!cfg.ui.tab_bar, "[ui] without the key: off");
+        let cfg: Config = toml::from_str("[ui]\ntab_bar = true").unwrap();
+        assert!(cfg.ui.tab_bar);
     }
 
     #[test]

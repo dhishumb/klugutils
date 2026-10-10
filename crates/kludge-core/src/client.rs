@@ -760,7 +760,26 @@ pub fn server_status() -> color_eyre::Result<()> {
         outln!("{line}");
     }
     print_sessions(&st.sessions);
+    for line in built_tab_lines(&st.sessions) {
+        outln!("{line}");
+    }
     Ok(())
+}
+
+/// One line per session naming the tabs it has built (tabs are built on
+/// first visit), under the `kludge server status` table.
+fn built_tab_lines(sessions: &[SessionInfo]) -> Vec<String> {
+    sessions
+        .iter()
+        .map(|s| {
+            let tabs = if s.built_tabs.is_empty() {
+                "none".to_string()
+            } else {
+                s.built_tabs.join(" ")
+            };
+            format!("  session {} tabs built: {tabs}", s.id)
+        })
+        .collect()
 }
 
 /// The summary lines `kludge server status` prints above the table.
@@ -811,6 +830,7 @@ mod tests {
             attached,
             age_secs,
             buffers,
+            built_tabs: vec!["editor".into()],
         }
     }
 
@@ -878,6 +898,11 @@ mod tests {
             },
             threads: 14,
         };
+        let built = built_tab_lines(&st.sessions);
+        assert_eq!(built[0], "  session 1 tabs built: editor");
+        let mut lazy = info(4, true, 0, 1);
+        lazy.built_tabs = vec!["editor".into(), "git".into()];
+        assert!(built_tab_lines(&[lazy])[0].ends_with("editor git"));
         let lines = status_lines(&st);
         assert!(lines[0].contains("1 attached, 2 detached"));
         assert!(lines[1].contains("bundled model resident, last used 1m ago"));

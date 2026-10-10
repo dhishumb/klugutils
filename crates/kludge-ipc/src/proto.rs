@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -90,6 +90,10 @@ pub struct SessionInfo {
     pub age_secs: u64,
     /// Editor buffers open in the session.
     pub buffers: u32,
+    /// The `[ui] tabs` names of the tabs the session has built, in tab
+    /// order: tabs are built on first visit, so this is what the session
+    /// has actually paid for.
+    pub built_tabs: Vec<String>,
 }
 
 /// The server's in-process embedding model, for `kludge server status`.

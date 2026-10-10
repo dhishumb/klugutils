@@ -6,6 +6,63 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading
+
+Protocol v11 (`SessionInfo.built_tabs`): `kludge server restart` after
+the upgrade. No chord moved - every `<leader>` chord, digit and alias
+does what it did. What changed under your fingers:
+
+| Was | Now |
+| --- | --- |
+| tab bar across the top | gone; a status row at the very bottom (`profile:<name>`, `N name`). `[ui] tab_bar = true` brings the bar back |
+| `<leader> <leader>` (stayed armed) | opens the tab group: `<leader> <leader> e` Editor, `g` Git, `h` HTTP, `c` Cloud, `n` Notes, `s` Settings, `f` Files |
+| (none) | `ctrl+e` / `ctrl+g` / `ctrl+h` / `ctrl+l` / `ctrl+n` / `ctrl+t` / `ctrl+y` jump to Editor / Git / HTTP / Cloud / Notes / Settings / Files - user bindings in the built-in `keymaps` document, active only where no `keymaps` document is saved |
+
+A store that already has a `keymaps` document keeps it untouched; to
+get the Ctrl jumps, add to its `[global]` table (`kludge config edit
+keymaps`):
+
+```toml
+"ctrl+e" = "tab.editor"
+"ctrl+g" = "tab.git"
+"ctrl+h" = "tab.http"
+"ctrl+l" = "tab.cloud"
+"ctrl+n" = "tab.notes"
+"ctrl+t" = "tab.settings"
+"ctrl+y" = "tab.files"
+```
+
+Under zellij (which owns Ctrl) delete that block from a fresh store's
+document instead. A terminal that sends `^H` for Backspace turns
+Backspace into `ctrl+h`: bind HTTP to another key there.
+
+### Changed
+
+- **Tabs are built on first visit.** A session builds only the tab it
+  starts on; every other tab is constructed the first time a chord, a
+  digit, `Tab`, the palette, `kludge config edit` or another tab's
+  request (Files opening a file in the Editor) reaches it, with the
+  config current then and the session's profile. Reloads, profile
+  switches, polls, cache sheds and the end-of-session checkpoint touch
+  only built tabs. `kludge server status` lists each session's built
+  tabs. A fresh session costs +4.8 MiB resident instead of +12.7 MiB
+  (-62%) and builds in ~1.5 ms instead of ~140 ms (unoptimized test
+  build, `diet_tests::measure_fresh_session`, A/B in one binary); it
+  started no threads before or after.
+- **No top bar.** The row goes to the tab body; a one-line status row
+  at the bottom (below chat / terminal) shows the tab-group hint, the
+  profile and the tab in front. The which-key sheet and the `?` modal
+  name the tab and the profile in their titles. `[ui] tab_bar = true`
+  restores the old bar.
+- **`<leader> <leader>` is the tab group**, in every tab and inside an
+  editor buffer: `e g h c n s f`; the second press shows the letters on
+  the which-key sheet (a `+tab` row on the first level).
+- **Keymap actions `tab.<name>`** (`tab.editor`, `tab.git`, `tab.http`,
+  `tab.cloud`, `tab.notes`, `tab.settings`, `tab.files`), and the
+  built-in `keymaps` document binds `ctrl+e g h l n t y` to them. They
+  are user bindings: kludge's own keys stay Ctrl-free, and a focused
+  chat input or inline terminal still gets every Ctrl key.
+
 ## [3.31.0] — 2026-10-09
 
 ### Upgrading

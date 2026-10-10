@@ -19,6 +19,15 @@ tab crates don't have to learn the whole app shell to compile.
   once at registration so role-keyed routes (e.g.
   `OpenInEditorTab`) survive addon-tab feature flips and tab
   reordering.
+- **`TabSpec { key, name, role }`** — what the shell knows about a tab
+  before it is built: the `[ui] tabs` name, what `Tab::name` will
+  return, the `TabRole` (must match `Tab::role`). Tabs are built on
+  first visit; the shell registers a spec + constructor per tab and
+  builds the role map, the palette rows, the digits and the tab chords
+  from specs.
+- **`TabAction::ActivateTab(name)`** — bring the tab with that `[ui]
+  tabs` name forward, building it on first use: what the editor posts
+  for `<leader> <leader> <letter>` (`GlobalChord::GoTab`).
 - **`ChatContext` + `Attachment`** — snapshot the focused tab hands
   to the chat agent so prompts can reference what's on screen. No
   I/O during the call.
@@ -45,16 +54,22 @@ tab crates don't have to learn the whole app shell to compile.
   buffer).
 - **`leader`** — the global `<leader>` chords, one table and one state
   machine for every tab. `GLOBAL_LEADER_TREE` (`?` `/` `1-9` `c` `f`
-  `i` `p` `P` `s`: the which-key rows), `GlobalChord` (`of(&KeyEvent)`,
-  `of_code(KeyCode)`, `action() -> TabAction`), `Leader { key, pending,
-  synthetic }` with `feed(&KeyEvent) -> LeaderOutcome { Consumed |
+  `i` `p` `P` `s`: the which-key rows), `TAB_LEADER_TREE` (the tab
+  group after a second leader: `c` cloud, `e` editor, `f` files, `g`
+  git, `h` http, `n` notes, `s` settings), `GlobalChord` (`of(&KeyEvent)`,
+  `of_code(KeyCode)`, `of_tab_code(KeyCode)` -> `GoTab(name)`,
+  `action() -> TabAction`), `Leader { key, pending, tabs, synthetic }`
+  with `feed(&KeyEvent) -> LeaderOutcome { Consumed |
   Global(GlobalChord) | Replay(leader, key) | Pass }` (`Esc` cancels,
-  the leader twice stays armed, a non-chord key replays the typed
-  leader - a `keys`-armed synthetic one is dropped instead), `sheet()`,
+  the leader twice opens the tab group and a third keeps it, a
+  non-chord key replays the typed leader - a `keys`-armed synthetic one
+  is dropped instead), `tabs_pending()`, `sheet()` (the first level
+  carries a `+tab` row spelled with the leader, `with_tab_group` /
+  `tab_group_entry`; the group is `tab_sheet`, level `leader/leader`),
   `take()` (a paste mid-chord), `arm_synthetic` / `cancel` / `set_key`;
   `leader_label`. Pure, unit-tested here. The shell's `App` holds one
   per session; the editor calls `GlobalChord::of_code` from its own
-  leader handler.
+  leader handler, and `of_tab_code` after its own `<leader> <leader>`.
 - **`Tab::allows_leader()`** — while `captures_input()` is true, whether
   the shell still runs the global leader ahead of the tab (every other
   key still goes to the tab): true where the tab captures for its own

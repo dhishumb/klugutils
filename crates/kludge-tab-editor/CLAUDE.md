@@ -80,10 +80,11 @@ search-backward motion.
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
 | `<leader> z`              | Toggle maximize the active pane         |
 | `<leader> 1..9`           | Jump to top-level kludge tab N. Editor state (open buffers, splits, explorer, workspace) is kept — switching back returns you exactly where you were. |
+| `<leader> <leader> e/g/h/c/n/s/f` | The global tab group: bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (`leader_tab_pending`, then `GlobalChord::of_tab_code` -> `TabAction::ActivateTab`; the leader again keeps the group, anything else cancels). Also from the explorer sidebar. The top-level sheet shows it as a `+tab` row; the group's sheet is `kludge_tab_api::tab_sheet` |
 
 `<leader>` only intercepts in NORMAL mode and only when followed by
-a leader-aware key (`h/j/k/l/z`); single-pane usage of `<space>`
-motion is preserved. Configure via:
+a leader-aware key (`h/j/k/l/z`, the leader itself for the tab group);
+single-pane usage of `<space>` motion is preserved. Configure via:
 
 ```toml
 [editor]

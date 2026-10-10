@@ -234,6 +234,7 @@ mod tests {
                 attached: false,
                 age_secs: 90,
                 buffers: 2,
+                built_tabs: vec!["editor".into(), "git".into()],
             }],
             model: ModelStatus {
                 backend: "bundled".into(),

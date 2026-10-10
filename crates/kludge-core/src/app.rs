@@ -20,7 +20,7 @@ use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{
-    Attachment, GlobalChord, HelpSection, Leader, LeaderOutcome, SearchMode, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp,
+    Attachment, GlobalChord, HelpSection, Leader, LeaderOutcome, SearchMode, SessionCtx, Tab, TabAction, TabRole, TabSpec, WhichKeySheet, WkLayout, WkOp,
     WK_COL_GAP, which_key_layout, wk_transition,
 };
 #[cfg(test)]
@@ -67,14 +67,19 @@ const GOAL: &str =
 pub(crate) const WORDMARK: &str = ":(){:k|:l|:u|:d|:g|:e&};:";
 
 pub struct App {
-    tabs: Vec<Box<dyn Tab>>,
+    /// Every tab this build has, in the configured order. A slot holds
+    /// its [`TabSpec`] from the start and the tab itself only once it is
+    /// built - on the first visit or role route ([`App::ensure_built`]),
+    /// so a session pays only for the tabs it uses. The active slot is
+    /// always built.
+    tabs: Vec<TabSlot>,
     active: usize,
-    /// Cached `TabRole → tabs[]` index. Built once at construction by
-    /// walking `Tab::role()` for every registered tab. `TabAction`s like
-    /// `OpenInEditorTab` look up the destination here instead of pinning
-    /// a hardcoded slot — so disabling an addon tab via cargo features
-    /// just drops the key, and reordering the registration block stays
-    /// safe.
+    /// Cached `TabRole → tabs[]` index, built once at construction from
+    /// the slots' specs (so it covers tabs not built yet). `TabAction`s
+    /// like `OpenInEditorTab` look up the destination here instead of
+    /// pinning a hardcoded slot — so disabling an addon tab via cargo
+    /// features just drops the key, and reordering the registration block
+    /// stays safe.
     roles: HashMap<TabRole, usize>,
     /// The shared conversation (see [`Services::chat`]).
     chat: Arc<Mutex<ChatPane>>,
@@ -93,6 +98,9 @@ pub struct App {
     quit_confirm: bool,
     /// `[ui] confirm_quit`, followed on reload (`sync_config`).
     confirm_quit: bool,
+    /// `[ui] tab_bar`: the old top bar instead of the bottom status row.
+    /// Followed on reload (`sync_config`).
+    tab_bar: bool,
     /// Single-process (`--standalone`): `q` quits the program. Under the
     /// daemon it ends this session. Only the confirm's wording differs.
     standalone: bool,
@@ -187,6 +195,103 @@ pub struct App {
 /// A finished read of `name`'s `env` part (`None`: no such profile).
 type ChildEnvRead = (String, Result<Option<Vec<(String, String)>>, String>);
 
+/// Builds one tab the first time it is needed, from the shared layers,
+/// the session's ctx and the config current at that moment. Whatever
+/// else a tab needs (the image `Picker`, the session's `DapManager`) is
+/// captured when the session registers it.
+type TabCtor = Box<dyn FnOnce(&Services, &SessionCtx, &Arc<Config>) -> Box<dyn Tab>>;
+
+/// One tab of a session: what the shell knows before it exists (its
+/// [`TabSpec`]) and, once built, the tab. Derefs to the built tab -
+/// only for a slot known to be built (the active one, or one just
+/// passed through [`App::ensure_built`]); `name` / `role` / `key` answer
+/// for an unbuilt slot from its spec.
+pub(crate) struct TabSlot {
+    spec: TabSpec,
+    tab: Option<Box<dyn Tab>>,
+    ctor: Option<TabCtor>,
+}
+
+impl TabSlot {
+    fn lazy(spec: TabSpec, ctor: TabCtor) -> Self {
+        Self {
+            spec,
+            tab: None,
+            ctor: Some(ctor),
+        }
+    }
+
+    /// A slot around an already built tab (tests' probe tabs).
+    #[cfg(test)]
+    pub(crate) fn built(tab: Box<dyn Tab>) -> Self {
+        Self {
+            spec: TabSpec {
+                key: "",
+                name: "",
+                role: tab.role(),
+            },
+            tab: Some(tab),
+            ctor: None,
+        }
+    }
+
+    /// The tab's title: the built tab's `Tab::name`, else the spec's.
+    pub(crate) fn name(&self) -> &str {
+        match &self.tab {
+            Some(t) => t.name(),
+            None => self.spec.name,
+        }
+    }
+
+    /// The `[ui] tabs` name (`""` for a test probe).
+    pub(crate) fn key(&self) -> &'static str {
+        self.spec.key
+    }
+
+    pub(crate) fn role(&self) -> TabRole {
+        self.spec.role
+    }
+
+    pub(crate) fn is_built(&self) -> bool {
+        self.tab.is_some()
+    }
+
+    pub(crate) fn get(&self) -> Option<&dyn Tab> {
+        self.tab.as_deref()
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut (dyn Tab + 'static)> {
+        self.tab.as_deref_mut()
+    }
+
+    /// Whether `name` names this tab: its `[ui] tabs` key or its title,
+    /// either in any case (`"settings"`, `"Settings"`, `"explorer"`).
+    fn answers_to(&self, name: &str) -> bool {
+        let name = name.trim();
+        (!self.spec.key.is_empty() && self.spec.key.eq_ignore_ascii_case(name))
+            || (self.spec.key == "files" && name.eq_ignore_ascii_case("explorer"))
+            || self.name().eq_ignore_ascii_case(name)
+    }
+}
+
+impl std::ops::Deref for TabSlot {
+    type Target = dyn Tab;
+    fn deref(&self) -> &Self::Target {
+        self.tab
+            .as_deref()
+            .unwrap_or_else(|| panic!("tab `{}` used before it was built", self.spec.key))
+    }
+}
+
+impl std::ops::DerefMut for TabSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let key = self.spec.key;
+        self.tab
+            .as_deref_mut()
+            .unwrap_or_else(|| panic!("tab `{key}` used before it was built"))
+    }
+}
+
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,6 +349,10 @@ pub struct Services {
     /// `AgentManager` and the search modal's Ask mode share this `Arc`, so
     /// a kind that resolves in chat resolves in Ask too.
     pub agents_registry: Arc<kludge_agents::AgentRegistry>,
+    /// Each tab's help as markdown, by tab title, for the chat agent's
+    /// key reference (`build_help_text`). Filled as sessions build tabs
+    /// (tabs are lazy, so no one session holds them all); it only grows.
+    pub(crate) tab_help: Mutex<HashMap<String, String>>,
     /// The Cloud tab's shared state: the credential cache, the Valkey
     /// connection pool, the HTTP client, the bucket / table lists. Every
     /// session's `CloudTab` holds this `Arc`; the active profile, cursors
@@ -267,9 +376,6 @@ fn build_agent_registry() -> kludge_agents::AgentRegistry {
     registry
 }
 
-/// `built` (each tab under its `[ui] tabs` name) laid out in `order`
-/// (`UiConfig::tab_order`: every known name once). A name this build
-/// has no tab for is skipped; a built tab `order` misses goes last.
 /// The Notes tab's DB view, with the row editor's writers: `config/docs`
 /// checked by the config hub's real parsers, `cloud/valkey` (when the
 /// Cloud tab is built) parsed and saved by its `ConnStore`.
@@ -346,18 +452,125 @@ mod db_writer_tests {
     }
 }
 
-fn order_tabs(
-    mut built: Vec<(&'static str, Box<dyn Tab>)>,
-    order: &[&'static str],
-) -> Vec<Box<dyn Tab>> {
-    let mut tabs = Vec::with_capacity(built.len());
+/// `slots` (each under its `[ui] tabs` name) laid out in `order`
+/// (`UiConfig::tab_order`: every known name once). A name this build has
+/// no tab for is skipped; a registered tab `order` misses goes last.
+fn order_tabs(mut slots: Vec<TabSlot>, order: &[&'static str]) -> Vec<TabSlot> {
+    let mut tabs = Vec::with_capacity(slots.len());
     for name in order {
-        if let Some(i) = built.iter().position(|(n, _)| n == name) {
-            tabs.push(built.remove(i).1);
+        if let Some(i) = slots.iter().position(|s| s.key() == *name) {
+            tabs.push(slots.remove(i));
         }
     }
-    tabs.extend(built.into_iter().map(|(_, t)| t));
+    tabs.extend(slots);
     tabs
+}
+
+/// Every tab this build has, as lazy slots under their `[ui] tabs`
+/// names (unordered: `order_tabs` lays them out). Each constructor runs
+/// the first time its tab is needed, with the config current then; the
+/// per-session pieces it needs beyond `Services` and the ctx (the image
+/// `picker`, the session's `dap`) are captured here. A tab whose
+/// `config_changed` carries settings its constructor doesn't take
+/// (`[ui] markdown_viewer`, `[http] watch_linked`, `[cloud]
+/// allow_writes`) gets it from the constructor; the editor and Git take
+/// the config in `new` (their `config_changed` reports a reload and Git's
+/// re-walks `[git] repos`, which a fresh tab must not do).
+fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
+    let spec = |key, name, role| TabSpec { key, name, role };
+    let mut slots: Vec<TabSlot> = Vec::new();
+    // Notes also needs the picker for image attachments. Clone is cheap
+    // — Picker is a capability snapshot, not a live protocol stream.
+    #[cfg(feature = "tab-notes")]
+    let notes_picker = picker.clone();
+    slots.push(TabSlot::lazy(
+        spec("files", "Explorer", TabRole::Explorer),
+        Box::new(move |s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
+            let mut files = ExplorerTab::new(picker, s.lsp.clone(), ctx.clone(), s.docs.clone());
+            files.config_changed(config);
+            Box::new(files) as Box<dyn Tab>
+        }),
+    ));
+    #[cfg(feature = "tab-http")]
+    slots.push(TabSlot::lazy(
+        spec("http", "HTTP", TabRole::Other),
+        Box::new(|s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
+            let mut http = HttpTab::new(s.kv.clone(), s.rt.clone(), ctx);
+            http.config_changed(config);
+            Box::new(http) as Box<dyn Tab>
+        }),
+    ));
+    slots.push(TabSlot::lazy(
+        spec("editor", "Editor", TabRole::Editor),
+        Box::new(move |s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
+            Box::new(EditorTab::new(
+                s.lsp.clone(),
+                config.clone(),
+                s.kv.clone(),
+                Some(dap),
+                ctx.clone(),
+                s.docs.clone(),
+            )) as Box<dyn Tab>
+        }),
+    ));
+    slots.push(TabSlot::lazy(
+        spec("git", "Git", TabRole::Git),
+        Box::new(|s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
+            Box::new(GitTab::new(s.rt.clone(), config.clone(), ctx.clone(), s.kv.clone()))
+                as Box<dyn Tab>
+        }),
+    ));
+    // Notes, with the DB browser as its second view (`1 Notes | 2 DB`)
+    // when `tab-db` is on.
+    #[cfg(feature = "tab-notes")]
+    slots.push(TabSlot::lazy(
+        spec("notes", "Notes", TabRole::Other),
+        Box::new(move |s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
+            let mut notes = NotesTab::new(
+                s.kv.clone(),
+                s.vec.clone(),
+                s.embed.clone(),
+                s.rt.clone(),
+                notes_picker,
+            )
+            .with_session(ctx.clone());
+            notes.config_changed(config);
+            #[cfg(feature = "tab-db")]
+            let notes = notes.with_db_view(Box::new(db_view(
+                s.kv.clone(),
+                s.index.clone(),
+                s.rt.clone(),
+            )));
+            Box::new(notes) as Box<dyn Tab>
+        }),
+    ));
+    // The config documents. The keymap / rules parsers live here in
+    // core, so the tab gets the hub's validator and defaults.
+    #[cfg(feature = "tab-settings")]
+    slots.push(TabSlot::lazy(
+        spec("settings", "Settings", TabRole::Other),
+        Box::new(|s: &Services, ctx: &SessionCtx, _: &Arc<Config>| {
+            Box::new(SettingsTab::new(
+                s.kv.clone(),
+                DocSchema {
+                    validate: crate::config_hub::validate,
+                    default_text: crate::config_hub::default_text,
+                },
+                ctx,
+            )) as Box<dyn Tab>
+        }),
+    ));
+    // Valkey / S3 / DynamoDB / Vault. No I/O until it is in front.
+    #[cfg(feature = "tab-cloud")]
+    slots.push(TabSlot::lazy(
+        spec("cloud", "Cloud", TabRole::Other),
+        Box::new(|s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
+            let mut cloud = CloudTab::new(s.kv.clone(), s.rt.clone(), ctx, s.cloud.clone());
+            cloud.config_changed(config);
+            Box::new(cloud) as Box<dyn Tab>
+        }),
+    ));
+    slots
 }
 
 /// The shared handles a session's search modal needs, with the
@@ -485,6 +698,7 @@ impl Services {
             docs,
             chat,
             agents_registry,
+            tab_help: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -501,139 +715,46 @@ impl App {
         // are pushed onto the shared transcript once, by `Services::new`
         // — not here, or every attaching client would append another
         // copy of them to the same conversation.
-        let Services {
-            kv,
-            vec,
-            rt,
-            lsp,
-            hub,
-            index,
-            embed,
-            sysmon,
-            docs,
-            ..
-        } = &*services;
-        let (kv, vec, rt) = (kv.clone(), vec.clone(), rt.clone());
-        let (lsp, index, hub) = (lsp.clone(), index.clone(), hub.clone());
+        let hub = services.hub.clone();
         // Read the generation before the config so a reload landing in
         // between is caught by the first `sync_config`, not missed.
         let config_gen = hub.generation();
         let config = hub.config();
         let leader = Leader::new(config.editor.leader_char());
-        let rt_handle = rt.clone();
-        let (embed_client, sysmon) = (embed.clone(), sysmon.clone());
+        let rt_handle = services.rt.clone();
+        let (embed_client, sysmon) = (services.embed.clone(), services.sysmon.clone());
         let keymap = hub.keymap();
 
         // DAP manager — per session on purpose (see `Services`). The
-        // parsed config it's built from is shared.
-        let dap = Arc::new(DapManager::new(rt.clone(), hub.debug()));
+        // parsed config it's built from is shared. No thread until a
+        // launch.
+        let dap = Arc::new(DapManager::new(services.rt.clone(), hub.debug()));
 
-        // Each tab under its `[ui] tabs` name; `order_tabs` lays them
-        // out in the configured order (a tab this build lacks is just
-        // absent). Every route to a tab goes by role or name, never by
-        // position, so any order works.
-        let mut built: Vec<(&'static str, Box<dyn Tab>)> = Vec::new();
-        // Notes tab also needs the picker for image attachments. Clone
-        // is cheap — Picker is just a capability snapshot, not a live
-        // protocol stream.
-        #[cfg(feature = "tab-notes")]
-        let notes_picker = picker.clone();
-        {
-            let mut files = ExplorerTab::new(picker, lsp.clone(), ctx.clone(), docs.clone());
-            // `[ui] markdown_viewer`; reloads arrive via `config_changed`.
-            files.config_changed(&config);
-            built.push(("files", Box::new(files)));
-        }
-        #[cfg(feature = "tab-http")]
-        {
-            let mut http = HttpTab::new(kv.clone(), rt.clone(), &ctx);
-            // `[http] watch_linked`; reloads arrive via `config_changed`.
-            http.config_changed(&config);
-            built.push(("http", Box::new(http)));
-        }
-        built.push((
-            "editor",
-            Box::new(EditorTab::new(
-                lsp,
-                config.clone(),
-                kv.clone(),
-                Some(dap.clone()),
-                ctx.clone(),
-                docs.clone(),
-            )),
-        ));
-        built.push((
-            "git",
-            Box::new(GitTab::new(
-                rt.clone(),
-                config.clone(),
-                ctx.clone(),
-                kv.clone(),
-            )),
-        ));
-        // Notes, with the DB browser as its second view (`Notes | DB`,
-        // `H` / `L`) when `tab-db` is on.
-        #[cfg(feature = "tab-notes")]
-        {
-            let mut notes = NotesTab::new(
-                kv.clone(),
-                vec.clone(),
-                embed_client.clone(),
-                rt.clone(),
-                notes_picker,
-            )
-            .with_session(ctx.clone());
-            // `[ui] markdown_viewer`; reloads arrive via `config_changed`.
-            notes.config_changed(&config);
-            #[cfg(feature = "tab-db")]
-            let notes =
-                notes.with_db_view(Box::new(db_view(kv.clone(), index.clone(), rt.clone())));
-            built.push(("notes", Box::new(notes)));
-        }
-        // The config documents. The keymap / rules parsers live here in
-        // core, so the tab gets the hub's validator and defaults.
-        #[cfg(feature = "tab-settings")]
-        built.push((
-            "settings",
-            Box::new(SettingsTab::new(
-                kv.clone(),
-                DocSchema {
-                    validate: crate::config_hub::validate,
-                    default_text: crate::config_hub::default_text,
-                },
-                &ctx,
-            )),
-        ));
-        // Valkey / S3 / DynamoDB. No I/O until it is in front;
-        // `[cloud] allow_writes` arrives via `config_changed`.
-        #[cfg(feature = "tab-cloud")]
-        {
-            let mut cloud = CloudTab::new(kv.clone(), rt.clone(), &ctx, services.cloud.clone());
-            cloud.config_changed(&config);
-            built.push(("cloud", Box::new(cloud)));
-        }
-        let mut tabs = order_tabs(built, &config.ui.tab_order());
-        // Every tab learns the session's starting profile before the
-        // first key (the HTTP tab loads its vars from it).
+        // One slot per tab: its spec now, the tab on first use. Every
+        // route to a tab goes by role or name, never by position, so any
+        // order works, and a tab is built only when it is visited
+        // (`ensure_built`).
+        let mut tabs = order_tabs(tab_slots(picker, dap.clone()), &config.ui.tab_order());
         let profile_active = config.profiles.starting_profile().to_string();
-        for tab in tabs.iter_mut() {
-            tab.profile_changed(&profile_active);
-        }
-        // Silence unused-when-feature-off lints for inputs that only
-        // some tabs consume.
-        let _ = (&kv, &vec, &embed_client, &index);
         let mut roles: HashMap<TabRole, usize> = HashMap::new();
-        for (i, tab) in tabs.iter().enumerate() {
-            let r = tab.role();
+        for (i, slot) in tabs.iter().enumerate() {
+            let r = slot.role();
             if r != TabRole::Other {
                 roles.entry(r).or_insert(i);
             }
         }
-        let help_text = Arc::new(build_help_text(&tabs));
+        // The session starts on the first tab, so that is the one tab
+        // built now. It learns the starting profile before the first key
+        // (the HTTP tab loads its vars from it), as every later one does
+        // at its build.
+        if let Some(slot) = tabs.first_mut()
+            && let Some(ctor) = slot.ctor.take()
+        {
+            let mut tab = ctor(&services, &ctx, &config);
+            tab.profile_changed(&profile_active);
+            slot.tab = Some(tab);
+        }
         let chat = services.chat.clone();
-        // Idempotent: every session computes the same help text from the
-        // same tab set, so the last writer wins harmlessly.
-        chat.lock().unwrap_or_else(|e| e.into_inner()).set_help_text(help_text);
         let chat_view = ChatView::new(ctx.clone(), hub.user_rules().as_ref());
         // A fresh session starts where its terminal was launched, not
         // where some other terminal last was.
@@ -655,7 +776,7 @@ impl App {
         let active = 0;
         let search_deps = search_deps(&services, ctx.clone());
 
-        Self {
+        let mut app = Self {
             tabs,
             active,
             roles,
@@ -672,6 +793,7 @@ impl App {
             quit: false,
             quit_confirm: false,
             confirm_quit: config.ui.confirm_quit,
+            tab_bar: config.ui.tab_bar,
             standalone: false,
             help: None,
             help_semantic: Arc::new(Mutex::new(crate::help::SemanticState::default())),
@@ -705,7 +827,90 @@ impl App {
             child_env_rx: None,
             // Never read: the first `poll_async` reads it.
             child_env_gen: u64::MAX,
+        };
+        app.note_tab_help(0);
+        app
+    }
+
+    /// Build tab `idx` if it isn't yet: run its constructor with the
+    /// config current now and tell it this session's profile
+    /// (`Tab::profile_changed`), as every tab learned at session start
+    /// before tabs were lazy. Its help joins the chat's key reference.
+    /// Every route that hands a tab work goes through here (`activate`,
+    /// the role routes, `tab_mut`); the per-loop hooks (`poll`,
+    /// `config_changed`, `profile_changed`, `shed_caches`, `checkpoint`)
+    /// only ever see built tabs.
+    pub(crate) fn ensure_built(&mut self, idx: usize) {
+        let Some(slot) = self.tabs.get_mut(idx) else { return };
+        let Some(ctor) = slot.ctor.take() else { return };
+        let config = self.services.config();
+        let mut tab = ctor(&self.services, &self.ctx, &config);
+        tab.profile_changed(&self.profile_active);
+        slot.tab = Some(tab);
+        self.note_tab_help(idx);
+    }
+
+    /// Put tab `idx` in front without the `activate` side effects (Git's
+    /// `follow_root`), building it first. Test hook.
+    #[cfg(test)]
+    pub(crate) fn set_active(&mut self, idx: usize) {
+        self.ensure_built(idx);
+        self.active = idx;
+    }
+
+    /// Tab `idx`, built first if need be.
+    pub(crate) fn tab_mut(&mut self, idx: usize) -> &mut dyn Tab {
+        self.ensure_built(idx);
+        &mut *self.tabs[idx]
+    }
+
+    /// The `[ui] tabs` names of the tabs this session has built, in tab
+    /// order (`kludge server status`).
+    pub fn built_tabs(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|s| s.is_built())
+            .map(|s| if s.key().is_empty() { s.name().to_string() } else { s.key().to_string() })
+            .collect()
+    }
+
+    fn built_mut(&mut self) -> impl Iterator<Item = &mut (dyn Tab + 'static)> {
+        self.tabs.iter_mut().filter_map(TabSlot::get_mut)
+    }
+
+    /// The first tab answering to `name` (its `[ui] tabs` name or its
+    /// title, any case).
+    fn tab_index(&self, name: &str) -> Option<usize> {
+        self.tabs.iter().position(|s| s.answers_to(name))
+    }
+
+    /// Add built tab `idx`'s help to the server-wide reference the chat
+    /// agent gets as its system prompt, and re-send the prompt when that
+    /// added anything. The reference only grows (a tab's help is the same
+    /// in every session), so sessions building different tabs never
+    /// fight over it.
+    fn note_tab_help(&mut self, idx: usize) {
+        let mut known = self.services.tab_help.lock().unwrap_or_else(|e| e.into_inner());
+        let mut added = false;
+        if let Some(tab) = self.tabs.get(idx).and_then(TabSlot::get) {
+            let name = tab.name().to_string();
+            if !known.contains_key(&name) {
+                let mut text = String::new();
+                write_help_sections(&mut text, &tab.help_sections());
+                known.insert(name, text);
+                added = true;
+            }
         }
+        if !added && idx != 0 {
+            return;
+        }
+        let names: Vec<&str> = self.tabs.iter().map(TabSlot::name).collect();
+        let text = Arc::new(build_help_text(&names, &known));
+        drop(known);
+        self.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_help_text(text);
     }
 
     /// Follow the shared config: when the hub's generation moved, re-read
@@ -727,13 +932,15 @@ impl App {
             .set_delay(Duration::from_millis(cfg.editor.which_key_delay_ms));
         self.shed_after = cfg.editor.detached_shed();
         self.confirm_quit = cfg.ui.confirm_quit;
+        self.tab_bar = cfg.ui.tab_bar;
         self.keymap = hub.keymap();
         self.search_deps.config = cfg.clone();
         // `[search] exclude` also shapes the shared index's walk.
         self.services.index.set_search_exclude(&cfg.search.exclude);
         self.dap.set_config(hub.debug());
         let rule_warnings = self.chat_view.reload_rules(hub.user_rules().as_ref());
-        for tab in self.tabs.iter_mut() {
+        // A tab not built yet gets the new config from its constructor.
+        for tab in self.built_mut() {
             tab.config_changed(&cfg);
         }
         Some(rule_warnings)
@@ -789,7 +996,7 @@ impl App {
     /// cache. The image `Picker` stays — it is a capability snapshot of a
     /// few bytes, and rebuilding it would need the client's tty.
     pub(crate) fn shed_caches(&mut self) {
-        for tab in self.tabs.iter_mut() {
+        for tab in self.built_mut() {
             tab.shed_caches();
         }
         self.search = None;
@@ -854,7 +1061,7 @@ impl App {
                 // summary and the changed buffers are in view.
                 self.search = None;
                 if let Some(&idx) = self.roles.get(&TabRole::Editor) {
-                    self.tabs[idx].apply_replace(&spec);
+                    self.tab_mut(idx).apply_replace(&spec);
                     self.activate(idx);
                 }
             }
@@ -871,13 +1078,15 @@ impl App {
         }
     }
 
-    /// Bring tab `idx` forward. Every tab switch goes through here, so a
-    /// Git tab reached from anywhere follows the repo of the tab the
-    /// user came from (`Tab::follow_root` with its `search_root()`).
+    /// Bring tab `idx` forward, building it on its first visit. Every tab
+    /// switch goes through here, so a Git tab reached from anywhere
+    /// follows the repo of the tab the user came from (`Tab::follow_root`
+    /// with its `search_root()`).
     fn activate(&mut self, idx: usize) {
         if idx >= self.tabs.len() || idx == self.active {
             return;
         }
+        self.ensure_built(idx);
         let prev = self.active;
         self.active = idx;
         if self.tabs[idx].role() == TabRole::Git
@@ -891,7 +1100,7 @@ impl App {
     /// builds stay safe) at the position, and bring it forward.
     fn open_at(&mut self, t: OpenTarget) {
         if let Some(&idx) = self.roles.get(&TabRole::Editor) {
-            self.tabs[idx].open_path_at(&t.path, t.line, t.col);
+            self.tab_mut(idx).open_path_at(&t.path, t.line, t.col);
             self.activate(idx);
         }
     }
@@ -902,8 +1111,9 @@ impl App {
     /// — a failed write shouldn't keep the user from quitting.
     fn checkpoint_session(&mut self) {
         // Per-session state a later session in the same place restores
-        // (the HTTP tab's request strip).
-        for tab in self.tabs.iter_mut() {
+        // (the HTTP tab's request strip). A tab never built has nothing
+        // to save.
+        for tab in self.built_mut() {
             tab.checkpoint();
         }
         // Flush the editor's current auto-workspace so `editor/workspaces`
@@ -914,7 +1124,8 @@ impl App {
         // fresh one (see `new_session`).
         if let Some(&idx) = self.roles.get(&TabRole::Editor) {
             if let Some(ed) = self.tabs[idx]
-                .as_any_mut()
+                .get_mut()
+                .and_then(|t| t.as_any_mut())
                 .and_then(|a| a.downcast_mut::<EditorTab>())
             {
                 ed.checkpoint();
@@ -1192,7 +1403,7 @@ impl App {
             }
             TabAction::OpenInEditorTab(path) => {
                 if let Some(&idx) = self.roles.get(&TabRole::Editor) {
-                    self.tabs[idx].open_path(&path);
+                    self.tab_mut(idx).open_path(&path);
                     self.activate(idx);
                 }
             }
@@ -1241,9 +1452,12 @@ impl App {
             TabAction::OpenProfilePicker => {
                 self.open_profile_picker(PickFor::App);
             }
+            TabAction::ActivateTab(name) => {
+                self.activate_named(&name);
+            }
             TabAction::OpenScratch { name, text, ext } => {
                 if let Some(&idx) = self.roles.get(&TabRole::Editor) {
-                    self.tabs[idx].open_scratch(&name, &text, &ext);
+                    self.tab_mut(idx).open_scratch(&name, &text, &ext);
                     self.activate(idx);
                 }
             }
@@ -1272,7 +1486,8 @@ impl App {
         // lowercase.
         let name = kludge_storage::normalize_profile_name(name);
         self.profile_active = name.clone();
-        for tab in self.tabs.iter_mut() {
+        // A tab not built yet learns it at its build.
+        for tab in self.built_mut() {
             tab.profile_changed(&name);
         }
         self.refresh_child_env();
@@ -1310,13 +1525,9 @@ impl App {
     /// `TabAction::OpenTabAt`: bring the tab called `name` forward (any
     /// case) and hand it `target`. A build without it does nothing.
     pub(crate) fn open_tab_at(&mut self, name: &str, target: &str) {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| t.name().eq_ignore_ascii_case(name))
-        {
+        if let Some(idx) = self.tab_index(name) {
             self.activate(idx);
-            self.tabs[idx].open_target(target);
+            self.tab_mut(idx).open_target(target);
         }
     }
 
@@ -1377,10 +1588,12 @@ impl App {
         changed
     }
 
-    /// Bring the tab called `name` forward (`ClientMsg::OpenTab`). An
-    /// unknown name (a slim build without that tab) does nothing.
+    /// Bring the tab called `name` forward - its `[ui] tabs` name or its
+    /// title, any case (`ClientMsg::OpenTab`, `<leader> <leader>
+    /// <letter>`, the keymap's `tab.<name>`), building it on first use.
+    /// An unknown name (a slim build without that tab) does nothing.
     pub(crate) fn activate_named(&mut self, name: &str) {
-        if let Some(idx) = self.tabs.iter().position(|t| t.name() == name) {
+        if let Some(idx) = self.tab_index(name) {
             self.activate(idx);
         }
     }
@@ -1390,9 +1603,9 @@ impl App {
         self.tabs[self.active].name()
     }
 
-    /// Document buffers open across every tab, for `kludge --list`.
+    /// Document buffers open across every built tab, for `kludge --list`.
     pub fn open_buffers(&self) -> usize {
-        self.tabs.iter().map(|t| t.open_buffers()).sum()
+        self.tabs.iter().filter_map(TabSlot::get).map(|t| t.open_buffers()).sum()
     }
 
     pub(crate) fn render(&mut self, frame: &mut Frame) {
@@ -1416,27 +1629,34 @@ impl App {
             && !self.which_key.visible()
             && !self.quit_confirm;
 
+        // The shell's own row: the old tab bar on top with `[ui] tab_bar`,
+        // else the status row at the very bottom.
+        let (bar, main, status) = shell_rows(frame.area(), self.tab_bar);
+        if let Some(bar) = bar {
+            self.render_tab_bar(frame, bar);
+        }
+        if let Some(status) = status {
+            self.render_status_row(frame, status);
+        }
+
         if term_max || chat_max {
-            let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
-                .split(frame.area());
-            self.render_tab_bar(frame, chunks[0]);
             if term_max {
                 if let Some(t) = self.terminal.as_mut() {
                     kludge_tab_api::without_cursor(!term_keys, || {
-                        t.render(frame, chunks[1], self.term_focused)
+                        t.render(frame, main, self.term_focused)
                     });
                 }
             } else {
                 kludge_tab_api::without_cursor(!chat_keys, || {
                     self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
                         frame,
-                        chunks[1],
+                        main,
                         self.chat_focused,
                         &mut self.chat_view,
                     )
                 });
             }
-            self.render_quit_confirm(frame, chunks[1]);
+            self.render_quit_confirm(frame, main);
             if let Some(m) = self.search.as_ref() {
                 crate::search::render::render(m, frame);
             }
@@ -1469,21 +1689,17 @@ impl App {
         // No hint bar: the key reference lives in the `?` modal, which
         // can hold far more than a row of chips ever could. The row is
         // given back to the tab.
-        let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(bottom_h),
-        ])
-        .split(frame.area());
+        let chunks = Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_h)])
+            .split(main);
+        let (body, bottom) = (chunks[0], chunks[1]);
 
-        self.render_tab_bar(frame, chunks[0]);
         kludge_tab_api::without_cursor(!tab_keys, || {
-            self.tabs[self.active].render(frame, chunks[1])
+            self.tabs[self.active].render(frame, body)
         });
         if term_visible {
             if let Some(t) = self.terminal.as_mut() {
                 kludge_tab_api::without_cursor(!term_keys, || {
-                    t.render(frame, chunks[2], self.term_focused)
+                    t.render(frame, bottom, self.term_focused)
                 });
             }
         } else if self.chat_state == ChatState::Collapsed {
@@ -1492,7 +1708,7 @@ impl App {
             kludge_tab_api::without_cursor(!chat_keys, || {
                 self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
                     frame,
-                    chunks[2],
+                    bottom,
                     self.chat_focused,
                     &mut self.chat_view,
                 )
@@ -1502,8 +1718,8 @@ impl App {
         // Over the tab body, under the modals. The tab was rendered at
         // full size above and nothing relayouts — the sheet is painted
         // on top of a cleared strip.
-        self.render_which_key(frame, chunks[1]);
-        self.render_quit_confirm(frame, chunks[1]);
+        self.render_which_key(frame, body);
+        self.render_quit_confirm(frame, body);
 
         if let Some(m) = self.search.as_ref() {
             crate::search::render::render(m, frame);
@@ -1528,7 +1744,9 @@ impl App {
         if !self.which_key.visible() || body.height == 0 || body.width == 0 {
             return;
         }
-        let Some(sheet) = self.which_key_sheet() else { return };
+        let Some(mut sheet) = self.which_key_sheet() else { return };
+        // The tab and the profile, which the top bar used to carry.
+        sheet.title = format!("{}  [{}]", sheet.title, self.where_label());
         let max_rows = (body.height / 2).max(1) as usize;
         let layout = which_key_layout(&sheet.entries, body.width, max_rows);
         let h = ((1 + layout.nrows) as u16).min(body.height);
@@ -1589,7 +1807,16 @@ impl App {
     /// resolution meant `keys` from the palette re-pinned instead of
     /// closing (the palette's own open had already dropped the pin).
     fn which_key_pending(&self) -> Option<WhichKeySheet> {
-        if let Some(sheet) = self.leader.sheet() {
+        if let Some(mut sheet) = self.leader.sheet() {
+            // The tab group lists only the tabs this build has.
+            if self.leader.tabs_pending() {
+                sheet.entries.retain(|e| {
+                    kludge_tab_api::TAB_LEADER_TREE
+                        .iter()
+                        .find(|(k, _)| *k == e.key)
+                        .is_some_and(|(_, name)| self.tab_index(name).is_some())
+                });
+            }
             return Some(sheet);
         }
         self.tabs[self.active].which_key()
@@ -1633,6 +1860,60 @@ impl App {
         global_help_sections()
     }
 
+    /// The bottom status row (`[ui] tab_bar = false`, the default): the
+    /// tab-group chord left, `profile:<name>` and the tab in front
+    /// (`N name`, its digit) right. The profile is a name, never a value;
+    /// a tab may add to it (the HTTP tab's `http:<name>` while its
+    /// `{{KEY}}` profile differs). The tab's own status line stays the
+    /// tab's - this row is the shell's.
+    fn render_status_row(&self, frame: &mut Frame, area: Rect) {
+        let (left, profile, tab) = status_row_text(
+            self.leader.key(),
+            &self.tab_letters(),
+            &self.profile_label(),
+            self.active + 1,
+            self.tabs[self.active].name(),
+        );
+        let right_w = (profile.chars().count() + tab.chars().count()) as u16;
+        let chunks =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w.min(area.width))])
+                .split(area);
+        if chunks[0].width > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    fit(&left, chunks[0].width as usize),
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                chunks[0],
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(profile, Style::default().fg(Color::LightYellow)),
+                Span::styled(
+                    tab,
+                    Style::default()
+                        .add_modifier(Modifier::BOLD)
+                        .fg(Color::Black)
+                        .bg(Color::LightMagenta),
+                ),
+            ])),
+            chunks[1],
+        );
+    }
+
+    /// The tab group's letters for the tabs this build has, in chord
+    /// order (`c e f g h n s` with every addon).
+    fn tab_letters(&self) -> String {
+        kludge_tab_api::TAB_LEADER_TREE
+            .iter()
+            .filter(|(_, name)| self.tab_index(name).is_some())
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The old top bar (`[ui] tab_bar = true`).
     fn render_tab_bar(&self, frame: &mut Frame, area: Rect) {
         let titles: Vec<Line> = self
             .tabs
@@ -1642,17 +1923,8 @@ impl App {
             .collect();
         // Reserve space on the right for the session's environment
         // profile and the wordmark sigil when the terminal is wide
-        // enough; otherwise let the tabs take it all. The profile is a
-        // name, never a value.
-        // A tab may add to it: the HTTP tab's `http:<name>` while its
-        // `{{KEY}}` profile differs from this one.
-        let notes: String = self
-            .tabs
-            .iter()
-            .filter_map(|t| t.profile_note())
-            .map(|n| format!(" {n}"))
-            .collect();
-        let env = format!(" profile:{}{notes} ", self.profile_active);
+        // enough; otherwise let the tabs take it all.
+        let env = format!(" {} ", self.profile_label());
         let env_w = env.chars().count() as u16;
         let mark_w = WORDMARK.chars().count() as u16 + 1;
         // The tabs' own width (`Tabs` pads each title by one a side and
@@ -1994,9 +2266,11 @@ impl App {
         }
     }
 
-    /// Open the `?` modal, built fresh so it reflects the active tab.
+    /// Open the `?` modal, built fresh so it reflects the active tab. Its
+    /// title names the tab and this session's profile (what the tab bar
+    /// used to show).
     fn open_help(&mut self) {
-        self.help = Some(HelpState::new(
+        let mut help = HelpState::new(
             self.tabs[self.active].help_here(),
             self.global_help(),
             self.tabs[self.active].help_sections(),
@@ -2005,7 +2279,28 @@ impl App {
             Some(self.embed.clone()),
             Some(self.rt.clone()),
             self.help_semantic.clone(),
-        ));
+        );
+        help.context = self.where_label();
+        self.help = Some(help);
+    }
+
+    /// `<tab> | profile:<name>` (plus a tab's own note, `http:<name>`):
+    /// the active tab and this session's profile, for the status row, the
+    /// which-key sheet and the `?` modal's titles.
+    fn where_label(&self) -> String {
+        format!("{} | {}", self.tabs[self.active].name(), self.profile_label())
+    }
+
+    /// `profile:<name>` and every built tab's `Tab::profile_note`.
+    fn profile_label(&self) -> String {
+        let notes: String = self
+            .tabs
+            .iter()
+            .filter_map(TabSlot::get)
+            .filter_map(|t| t.profile_note())
+            .map(|n| format!(" {n}"))
+            .collect();
+        format!("profile:{}{notes}", self.profile_active)
     }
 
     /// Keys while the `?` modal is open. The modal owns the whole state
@@ -2039,6 +2334,7 @@ impl App {
                     self.activate(idx);
                 }
             }
+            Action::GoTab(name) => self.activate_named(name),
             Action::Palette => self.open_palette(),
             Action::WhichKey => self.toggle_which_key(),
             Action::Search => self.open_search(SearchMode::Files, None, None),
@@ -2108,6 +2404,7 @@ impl App {
                     self.activate(idx);
                 }
             }
+            GlobalChord::GoTab(name) => self.activate_named(name),
         }
     }
 
@@ -2431,6 +2728,42 @@ const GLOBAL_KEYS: &[(KeyCode, KeyModifiers, GlobalKey)] = &[
     (KeyCode::F(4), KeyModifiers::NONE, GlobalKey::Palette),
 ];
 
+/// Split the window into the shell's row and the rest: `(top bar, main,
+/// status row)`. With `tab_bar` the old bar takes the top row; otherwise
+/// the status row takes the bottom one. A window under two rows gives
+/// everything to `main`.
+fn shell_rows(area: Rect, tab_bar: bool) -> (Option<Rect>, Rect, Option<Rect>) {
+    if area.height < 2 {
+        return (None, area, None);
+    }
+    if tab_bar {
+        let c = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        (Some(c[0]), c[1], None)
+    } else {
+        let c = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(area);
+        (None, c[0], Some(c[1]))
+    }
+}
+
+/// The status row's three parts: the chord hint (left), the profile and
+/// the tab in front (right). Pure, so the text is testable without a
+/// frame.
+fn status_row_text(
+    leader: char,
+    letters: &str,
+    profile: &str,
+    position: usize,
+    tab: &str,
+) -> (String, String, String) {
+    let l = kludge_tab_api::leader_label(leader);
+    let left = if letters.is_empty() {
+        format!(" {l} ? keys")
+    } else {
+        format!(" {l} {l} {letters}  tabs | {l} ? keys")
+    };
+    (left, format!(" {profile} "), format!(" {position} {tab} "))
+}
+
 /// Look `code` + `modifiers` up in [`GLOBAL_KEYS`] (exact match).
 fn global_key(code: KeyCode, modifiers: KeyModifiers) -> Option<GlobalKey> {
     GLOBAL_KEYS
@@ -2565,6 +2898,10 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("!", "Suspend to $SHELL (exit shell to return)"),
                 ("Tab / S-Tab", "Cycle tabs"),
                 ("1..9 / <leader> 1..9", "Jump to tab N (leave an input-capturing tab with Esc first)"),
+                (
+                    "<leader> <leader> e / g / h / c / n / s / f",
+                    "Bring a tab forward by letter: editor / git / http / cloud / notes / settings / files (built on first visit; the second leader shows the letters)",
+                ),
                 ("F4", "Open the cross-app command palette (works from anywhere)"),
                 ("<leader> f / F3", "Workspace search - Files mode (F3 works from anywhere)"),
                 ("<leader> /", "Workspace search - Text (grep) mode"),
@@ -2643,7 +2980,7 @@ fn global_help_sections() -> Vec<HelpSection> {
 /// answered with the actual current keybindings instead of stale training
 /// data. Cheap to call once at startup; the result is interned in an
 /// `Arc<String>` and reused for every prompt.
-fn build_help_text(tabs: &[Box<dyn Tab>]) -> String {
+fn build_help_text(tabs: &[&str], known: &HashMap<String, String>) -> String {
     let mut out = String::new();
     out.push_str("# kludge - terminal workbench\n\n");
     out.push_str(
@@ -2657,19 +2994,20 @@ fn build_help_text(tabs: &[Box<dyn Tab>]) -> String {
     );
     out.push_str("## Tabs\n");
     for t in tabs {
-        out.push_str(&format!("- {}\n", t.name()));
+        out.push_str(&format!("- {t}\n"));
     }
     out.push('\n');
     let global = global_help_sections();
     out.push_str("## Global keys\n");
     write_help_sections(&mut out, &global);
     for (i, t) in tabs.iter().enumerate() {
-        let sections = t.help_sections();
-        if sections.is_empty() {
+        // A tab no session has built yet has no help here: it appears
+        // once one does.
+        let Some(text) = known.get(*t).filter(|s| !s.is_empty()) else {
             continue;
-        }
-        out.push_str(&format!("\n## {} tab (#{})\n", t.name(), i + 1));
-        write_help_sections(&mut out, &sections);
+        };
+        out.push_str(&format!("\n## {t} tab (#{})\n", i + 1));
+        out.push_str(text);
     }
     out
 }
@@ -2957,7 +3295,7 @@ mod cloud_login_tests {
 
     fn cloud(app: &mut App) -> (usize, &mut CloudTab) {
         let i = app.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
-        let t = app.tabs[i].as_any_mut().unwrap();
+        let t = app.tab_mut(i).as_any_mut().unwrap();
         (i, t.downcast_mut::<CloudTab>().unwrap())
     }
 
@@ -2993,7 +3331,7 @@ mod cloud_login_tests {
         let (idx, tab) = cloud(&mut first);
         tab.install_for_tests(mocks.backends(), env.clone());
         // Another tab in front: polling the session runs nothing.
-        first.active = if idx == 0 { 1 } else { 0 };
+        first.set_active(if idx == 0 { 1 } else { 0 });
         for _ in 0..10 {
             first.poll_async();
             std::thread::sleep(Duration::from_millis(5));
@@ -3051,7 +3389,7 @@ mod search_tests {
         let services = test_services();
         let mut app = test_app(services.clone(), dir.clone());
         let base = kludge_agents::coder::find_repo_root(&dir);
-        app.active = 1;
+        app.set_active(1);
         app.open_search(
             SearchMode::Text,
             Some("needle".into()),
@@ -3083,7 +3421,7 @@ mod search_tests {
         assert_eq!(m.session.recent_roots[0], dir.join("other"));
         // Per session: a second terminal starts clean.
         let mut other = test_app(services, dir.clone());
-        other.active = 1;
+        other.set_active(1);
         press(&mut other, KeyCode::F(3), NONE);
         assert!(other.search.as_ref().unwrap().chips().is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -3095,7 +3433,7 @@ mod search_tests {
     fn the_open_modal_owns_every_key() {
         let dir = crate::search::test_dir("keys");
         let mut app = test_app(test_services(), dir.clone());
-        app.active = 1;
+        app.set_active(1);
         // F3 opens it from the shell.
         press(&mut app, KeyCode::F(3), NONE);
         let m = app.search.as_ref().expect("F3 opens the modal");
@@ -3154,7 +3492,7 @@ mod search_tests {
         std::fs::write(&file, body).unwrap();
         let mut app = test_app(test_services(), dir.clone());
         let ed = *app.roles.get(&TabRole::Editor).expect("editor tab");
-        app.active = app.roles[&TabRole::Explorer];
+        app.set_active(app.roles[&TabRole::Explorer]);
         assert_ne!(app.active, ed);
         app.open_at(OpenTarget {
             path: file.clone(),
@@ -3162,7 +3500,7 @@ mod search_tests {
             col: Some(5),
         });
         assert_eq!(app.active, ed, "OpenAt activates the editor");
-        let editor = app.tabs[ed]
+        let editor = app.tab_mut(ed)
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<EditorTab>())
             .unwrap();
@@ -3299,7 +3637,7 @@ mod search_tests {
             line: Some(1),
             col: None,
         });
-        assert!(app.tabs[app.active].captures_input(), "a buffer captures input");
+        assert!(app.tab_mut(app.active).captures_input(), "a buffer captures input");
         press(&mut app, KeyCode::F(4), NONE);
         assert!(app.palette.is_some(), "F4 opens the palette");
         // Alt+P no longer does anything at the shell level.
@@ -3315,8 +3653,8 @@ mod search_tests {
         let dir = crate::search::test_dir("ldigit");
         let mut app = test_app(test_services(), dir.clone());
         let files = app.roles[&TabRole::Explorer];
-        app.active = files;
-        assert!(!app.tabs[files].captures_input());
+        app.set_active(files);
+        assert!(!app.tab_mut(files).captures_input());
         press(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
         assert_eq!(app.active, files, "Alt+3 is not a kludge binding");
         press(&mut app, KeyCode::Char(' '), NONE);
@@ -3636,15 +3974,15 @@ mod glyph_guard_tests {
         let mut out = Vec::new();
 
         for i in 0..app.tabs.len() {
-            app.active = i;
-            let name = format!("tab{}:{}", i + 1, app.tabs[i].name());
+            app.set_active(i);
+            let name = format!("tab{}:{}", i + 1, app.tab_mut(i).name());
             out.push((name, snapshot(&mut app, W, H)));
         }
 
         // Files: the preview focused (`]`), a vim viewer with a selection.
         // Walk to the first text file (a directory's preview is a list).
         if let Some(&files) = app.roles.get(&TabRole::Explorer) {
-            app.active = files;
+            app.set_active(files);
             for _ in 0..12 {
                 press(&mut app, KeyCode::Char(']'), NONE);
                 let buf = snapshot(&mut app, W, H);
@@ -3692,7 +4030,7 @@ mod glyph_guard_tests {
 
         // The Git tab reached from the Files tab, the way a user does.
         if has_git && let Some(&git) = app.roles.get(&TabRole::Git) {
-            app.active = app.roles[&TabRole::Explorer];
+            app.set_active(app.roles[&TabRole::Explorer]);
             press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
             // Let the async refresh land so the panes show real
             // branches / status, not the loading placeholders.
@@ -3846,7 +4184,7 @@ mod glyph_guard_tests {
         // HTTP: a collection, a request with a URL (query params) and
         // a JSON body. Nothing is sent.
         if let Some(http) = tab_named(&app, "HTTP") {
-            app.active = http;
+            app.set_active(http);
             press(&mut app, KeyCode::Char('A'), NONE);
             type_str(&mut app, "guard\n");
             press(&mut app, KeyCode::Char('a'), NONE);
@@ -3882,7 +4220,7 @@ mod glyph_guard_tests {
         // Notes: the seeded notes in the list + detail panes, then the
         // selected one open in the inline editor.
         if let Some(notes) = tab_named(&app, "Notes") {
-            app.active = notes;
+            app.set_active(notes);
             press(&mut app, KeyCode::Char('R'), NONE);
             let buf = settle(&mut app, 3, |t| t.contains("Guard note"));
             #[cfg(feature = "tab-db")]
@@ -3910,7 +4248,7 @@ mod glyph_guard_tests {
         // table and its Detail pane.
         #[cfg(feature = "tab-db")]
         if let Some(notes) = tab_named(&app, "Notes") {
-            app.active = notes;
+            app.set_active(notes);
             // Out of the detail viewer first: digits are counts there.
             press(&mut app, KeyCode::Char('h'), NONE);
             press(&mut app, KeyCode::Char('2'), NONE);
@@ -4002,7 +4340,7 @@ mod glyph_guard_tests {
             let v1 = "# guard\n[editor]\ntab_width = 4 # spaces\nwrap = false\n\n[[agents]]\nname = \"guard\"\nkind = \"ollama\"\n";
             store.save("config", v1).unwrap();
             store.save("config", &v1.replace("= 4", "= 2")).unwrap();
-            app.active = settings;
+            app.set_active(settings);
             let buf = settle(&mut app, 3, |t| t.contains("tab_width") && t.contains("[[agents]]"));
             out.push(("settings:grid".into(), buf));
             press(&mut app, KeyCode::Char('R'), NONE);
@@ -4056,7 +4394,7 @@ mod glyph_guard_tests {
             env.save(&qa).unwrap();
         }
         if let Some(settings) = tab_named(&app, "Settings") {
-            app.active = settings;
+            app.set_active(settings);
             // Tree: config keymaps debug rules, then (no overlays) local, dev.
             type_str(&mut app, "hjjjjjl");
             let buf = settle(&mut app, 3, |t| {
@@ -4120,7 +4458,7 @@ mod glyph_guard_tests {
         }
         #[cfg(feature = "tab-http")]
         if let Some(http) = tab_named(&app, "HTTP") {
-            app.active = http;
+            app.set_active(http);
             app.set_profile("dev");
             press(&mut app, KeyCode::Char('E'), NONE);
             let buf = settle(&mut app, 3, |t| {
@@ -4219,7 +4557,7 @@ mod glyph_guard_tests {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let tab = app.tabs[http].as_any_mut().unwrap();
+            let tab = app.tab_mut(http).as_any_mut().unwrap();
             let h = tab.downcast_mut::<HttpTab>().unwrap();
             h.show_response(
                 200,
@@ -4276,7 +4614,7 @@ mod glyph_guard_tests {
             // HTTP-maturity pass 3: the example diff, a streaming body, the
             // Assert sub-tab and the runner's table.
             let changed = body.replace("\"item 4\"", "\"item four\"");
-            let tab = app.tabs[http].as_any_mut().unwrap();
+            let tab = app.tab_mut(http).as_any_mut().unwrap();
             let h = tab.downcast_mut::<HttpTab>().unwrap();
             h.show_diff_sample(&changed);
             let buf = snapshot(&mut app, W, H);
@@ -4287,7 +4625,7 @@ mod glyph_guard_tests {
             );
             out.push(("http:example-diff".into(), buf));
             press(&mut app, KeyCode::Char('q'), NONE);
-            let tab = app.tabs[http].as_any_mut().unwrap();
+            let tab = app.tab_mut(http).as_any_mut().unwrap();
             let h = tab.downcast_mut::<HttpTab>().unwrap();
             h.show_stream(
                 vec![("content-type".into(), "text/event-stream".into())],
@@ -4305,7 +4643,7 @@ mod glyph_guard_tests {
             out.push(("http:streaming-response".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Char('q'), NONE);
-            let tab = app.tabs[http].as_any_mut().unwrap();
+            let tab = app.tab_mut(http).as_any_mut().unwrap();
             let h = tab.downcast_mut::<HttpTab>().unwrap();
             h.show_response(
                 200,
@@ -4322,7 +4660,7 @@ mod glyph_guard_tests {
                 "{t}"
             );
             out.push(("http:assert-subtab".into(), buf));
-            let tab = app.tabs[http].as_any_mut().unwrap();
+            let tab = app.tab_mut(http).as_any_mut().unwrap();
             let h = tab.downcast_mut::<HttpTab>().unwrap();
             h.show_run_sample("pf");
             let buf = snapshot(&mut app, W, H);
@@ -4344,7 +4682,7 @@ mod glyph_guard_tests {
                 ("Scripts", "http:scripts-tests-block", "tests (test / expect)"),
                 ("Assert", "http:assert-script-tests", "script tests"),
             ] {
-                let tab = app.tabs[http].as_any_mut().unwrap();
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
                 let h = tab.downcast_mut::<HttpTab>().unwrap();
                 h.show_scripting_sample(sub);
                 let buf = snapshot(&mut app, W, H);
@@ -4367,7 +4705,7 @@ mod glyph_guard_tests {
                     "Bearer ********  (JWT preset)",
                 ),
             ] {
-                let tab = app.tabs[http].as_any_mut().unwrap();
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
                 let h = tab.downcast_mut::<HttpTab>().unwrap();
                 h.show_preset_sample(sub);
                 let buf = snapshot(&mut app, W, H);
@@ -4394,7 +4732,7 @@ mod glyph_guard_tests {
         // symbols / diagnostics, with a non-ASCII label), the rename
         // prompt and visual block mode.
         if let Some(&ed) = app.roles.get(&TabRole::Editor) {
-            let tab = app.tabs[ed].as_any_mut().unwrap();
+            let tab = app.tab_mut(ed).as_any_mut().unwrap();
             tab.downcast_mut::<EditorTab>().unwrap().show_sample_picker();
         }
         out.push(("editor:picker".into(), snapshot(&mut app, W, H)));
@@ -4439,27 +4777,19 @@ mod glyph_guard_tests {
             use kludge_tab_cloud::mock::{Mocks, configured_env};
             let install = |app: &mut App, env: CloudEnv, writes: bool| -> Mocks {
                 let mocks = Mocks::sample();
-                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let t = app.tab_mut(cloud).as_any_mut().unwrap();
                 let c = t.downcast_mut::<CloudTab>().unwrap();
                 c.install_for_tests(mocks.backends(), env);
                 c.set_allow_writes(writes);
                 mocks
             };
-            app.active = cloud;
-            // The default order fits the bar at 120 columns: Editor
-            // first, Files last, no DB tab (it is a view in Notes).
-            let bar = row_text(&snapshot(&mut app, W, H), 0);
-            let at = |s: &str| bar.find(s).unwrap_or_else(|| panic!("{s} in {bar}"));
+            app.set_active(cloud);
+            // No top bar: the status row (the last row) names the tab in
+            // front by its position in the default order, and the profile.
+            let status = row_text(&snapshot(&mut app, W, H), H - 1);
             assert!(
-                at(" 1 Editor ") < at(" 2 Git ")
-                    && at(" 2 Git ") < at(" 3 HTTP ")
-                    && at(" 3 HTTP ") < at(" 4 Cloud ")
-                    && at(" 4 Cloud ") < at(" 5 Notes ")
-                    && at(" 5 Notes ") < at(" 6 Settings ")
-                    && at(" 6 Settings ") < at(" 7 Explorer ")
-                    && !bar.contains(" DB ")
-                    && bar.contains("profile:"),
-                "{bar}"
+                status.contains(" 4 Cloud ") && status.contains("profile:"),
+                "{status}"
             );
             install(&mut app, CloudEnv::new("guard", vec![], vec![]), false);
             for (d, name) in [('1', "valkey"), ('2', "s3"), ('3', "dynamo"), ('4', "vault")] {
@@ -4520,7 +4850,7 @@ mod glyph_guard_tests {
             let buf = settle(&mut app, 10, |t| t.contains("creds:token 54m left"));
             out.push(("cloud:creds-token".into(), buf));
             {
-                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let t = app.tab_mut(cloud).as_any_mut().unwrap();
                 t.downcast_mut::<CloudTab>()
                     .unwrap()
                     .forget_resident_creds();
@@ -4767,7 +5097,7 @@ mod glyph_guard_tests {
             // profile name: the views start over).
             {
                 let mocks = kludge_tab_cloud::mock::Mocks::typed();
-                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let t = app.tab_mut(cloud).as_any_mut().unwrap();
                 let c = t.downcast_mut::<CloudTab>().unwrap();
                 c.install_for_tests(mocks.backends(), configured_env("typed"));
             }
@@ -4861,7 +5191,7 @@ mod glyph_guard_tests {
             // detail, the export form, a failing user store, Valkey down.
             // And the Valkey namespace tree, collapsed and expanded.
             let reinstall = |app: &mut App, b: kludge_tab_cloud::Backends, env: CloudEnv| {
-                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let t = app.tab_mut(cloud).as_any_mut().unwrap();
                 let c = t.downcast_mut::<CloudTab>().unwrap();
                 c.install_for_tests(b, env);
             };
@@ -5121,7 +5451,7 @@ mod glyph_guard_tests {
 
         // The shell keys below (F1, F4, F3, `~`) from the Files tab, by
         // role: the first tab is the Editor now.
-        app.active = app.roles[&TabRole::Explorer];
+        app.set_active(app.roles[&TabRole::Explorer]);
         press(&mut app, KeyCode::F(1), NONE);
         assert!(app.help.is_some(), "F1 opens help");
         let buf = snapshot(&mut app, W, H);
@@ -5162,7 +5492,7 @@ mod glyph_guard_tests {
         // `q` on a tab that doesn't capture input: the one-line confirm
         // over the bottom row of the tab. `Esc` stays.
         if let Some(&files) = app.roles.get(&TabRole::Explorer) {
-            app.active = files;
+            app.set_active(files);
         }
         press(&mut app, KeyCode::Char('q'), NONE);
         assert!(app.quit_confirm, "q arms the quit confirm");
@@ -5172,6 +5502,45 @@ mod glyph_guard_tests {
         out.push(("shell:quit-confirm".into(), buf));
         press(&mut app, KeyCode::Esc, NONE);
         assert!(!app.quit_confirm && !app.quit);
+
+        // `[ui] tab_bar = true`: the old bar across the top, every tab in
+        // the default order (it fits 120 columns), no status row; the body
+        // is one row shorter at the top instead of the bottom.
+        {
+            let mut config = guard_config();
+            config.ui.tab_bar = true;
+            let mut barred = test_app(test_services_with(config), dir.to_path_buf());
+            let buf = snapshot(&mut barred, W, H);
+            let bar = row_text(&buf, 0);
+            let at = |s: &str| bar.find(s).unwrap_or_else(|| panic!("{s} in {bar}"));
+            assert!(
+                at(" 1 Editor ") < at(" 2 Git ")
+                    && at(" 2 Git ") < at(" 3 HTTP ")
+                    && at(" 3 HTTP ") < at(" 4 Cloud ")
+                    && at(" 4 Cloud ") < at(" 5 Notes ")
+                    && at(" 5 Notes ") < at(" 6 Settings ")
+                    && at(" 6 Settings ") < at(" 7 Explorer ")
+                    && !bar.contains(" DB ")
+                    && bar.contains("profile:"),
+                "{bar}"
+            );
+            assert!(!row_text(&buf, H - 1).contains("tabs |"), "no status row with the bar");
+            out.push(("shell:tab-bar".into(), buf));
+        }
+        // The tab group's sheet (`<leader> <leader>`), the tab and the
+        // profile in its title.
+        {
+            press(&mut app, KeyCode::Char(' '), NONE);
+            press(&mut app, KeyCode::Char(' '), NONE);
+            app.which_key.pin();
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(text.contains("+tab") || text.contains("editor"), "{text}");
+            assert!(text.contains("profile:"), "{text}");
+            out.push(("shell:which-key-tabs".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            app.which_key.clear();
+        }
 
         press(&mut app, KeyCode::F(3), NONE);
         assert!(app.search.is_some(), "F3 opens search");
@@ -5301,7 +5670,7 @@ mod glyph_guard_tests {
 
     #[cfg(feature = "tab-settings")]
     fn guard_settings(app: &mut App, i: usize) -> &mut kludge_tab_settings::SettingsTab {
-        app.tabs[i]
+        app.tab_mut(i)
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<kludge_tab_settings::SettingsTab>())
             .expect("the Settings tab")
@@ -5380,7 +5749,10 @@ mod glyph_guard_tests {
             }
             if overlays.contains(&name.as_str()) {
                 assert_eq!(center, bg, "{name}: overlay centre not on the overlay bg");
-            } else if name.ends_with("-form") || name.ends_with("-confirm") {
+            } else if name.ends_with("-form")
+                || name.ends_with("-confirm")
+                || name.starts_with("shell:which-key")
+            {
                 // A compact form or a confirm, centred in a pane (not the
                 // screen): it is on the bg somewhere.
                 assert!(n > 0, "{name}: the form is not on the overlay bg");
@@ -5436,9 +5808,9 @@ mod follow_root_tests {
         std::fs::write(refs.join("main"), "abc1234\n").unwrap();
     }
 
-    fn git_root(app: &App) -> Option<std::path::PathBuf> {
+    fn git_root(app: &mut App) -> Option<std::path::PathBuf> {
         let git = *app.roles.get(&TabRole::Git).expect("git tab");
-        app.tabs[git].search_root()
+        app.tab_mut(git).search_root()
     }
 
     /// From the Editor (a buffer captures input, so via the palette):
@@ -5454,7 +5826,7 @@ mod follow_root_tests {
         std::fs::write(&file, "pub fn f() {}\n").unwrap();
 
         let mut app = test_app(test_services(), home);
-        assert_eq!(git_root(&app), None, "no repos configured");
+        assert_eq!(git_root(&mut app), None, "no repos configured");
         app.open_at(OpenTarget {
             path: file,
             line: Some(1),
@@ -5462,7 +5834,7 @@ mod follow_root_tests {
         });
         let ed = *app.roles.get(&TabRole::Editor).unwrap();
         assert_eq!(app.active, ed);
-        let root = app.tabs[ed]
+        let root = app.tab_mut(ed)
             .search_root()
             .expect("editor has a project root");
 
@@ -5473,7 +5845,7 @@ mod follow_root_tests {
         }
         press(&mut app, KeyCode::Enter, NONE);
         assert_eq!(app.active, git, "the palette switched to Git");
-        let followed = git_root(&app).expect("Git follows the editor");
+        let followed = git_root(&mut app).expect("Git follows the editor");
         assert!(same_dir(&followed, &root), "{followed:?} vs {root:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5486,10 +5858,10 @@ mod follow_root_tests {
         fake_repo(&dir);
         let mut app = test_app(test_services(), dir.clone());
         let git = *app.roles.get(&TabRole::Git).unwrap();
-        app.active = app.roles[&TabRole::Explorer];
+        app.set_active(app.roles[&TabRole::Explorer]);
         press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
         assert_eq!(app.active, git);
-        let followed = git_root(&app).expect("Git follows the Files cwd");
+        let followed = git_root(&mut app).expect("Git follows the Files cwd");
         assert!(same_dir(&followed, &dir), "{followed:?} vs {dir:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5531,7 +5903,7 @@ mod follow_root_tests {
 
         let mut app = test_app(test_services(), dir.clone());
         let git_tab = *app.roles.get(&TabRole::Git).unwrap();
-        app.active = app.roles[&TabRole::Explorer];
+        app.set_active(app.roles[&TabRole::Explorer]);
         // Quiet baseline, so a `true` below can only be the Git tab's.
         assert!(!app.poll_async(), "nothing else owes a redraw");
         press(
@@ -5899,7 +6271,7 @@ mod diet_tests {
 
     fn span_rows(app: &mut App) -> usize {
         let idx = editor_idx(app);
-        app.tabs[idx]
+        app.tab_mut(idx)
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<EditorTab>())
             .expect("editor downcasts")
@@ -5928,7 +6300,7 @@ mod diet_tests {
         std::fs::write(&file, text).unwrap();
         let mut app = test_app(services, dir);
         let idx = editor_idx(&app);
-        app.tabs[idx].open_path(&file);
+        app.tab_mut(idx).open_path(&file);
         app.activate(idx);
         draw(&mut app);
         app
@@ -6138,6 +6510,124 @@ mod diet_tests {
         }
         drop(app);
     }
+
+    const MEASURE_ENV: &str = "KLUDGE_SESSION_MEASURE_CHILD";
+
+    /// Resident set size of this process in bytes, or 0 when unknown.
+    fn rss_bytes() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+            // SAFETY: `info` is a correctly sized, writable `proc_taskinfo`.
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    std::process::id() as libc::c_int,
+                    libc::PROC_PIDTASKINFO,
+                    0,
+                    (&mut info as *mut libc::proc_taskinfo).cast(),
+                    size,
+                )
+            };
+            if n == size { info.pti_resident_size } else { 0 }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("VmRSS:"))
+                        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+                })
+                .map_or(0, |kb| kb * 1024)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
+    /// The cost of one fresh session (no file open) over already-built
+    /// `Services`: threads and resident memory gained, measured in a child
+    /// process so other tests don't count. A measurement, run by hand:
+    /// `cargo test -p kludge-core measure_fresh_session -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_fresh_session() {
+        for eager in [false, true] {
+            let exe = std::env::current_exe().unwrap();
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args([
+                "app::diet_tests::measure_fresh_session_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(MEASURE_ENV, "1");
+            if eager {
+                cmd.env("KLUDGE_SESSION_MEASURE_EAGER", "1");
+            }
+            let out = cmd.output().expect("run the measure child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "child failed:\n{stdout}");
+            for l in stdout.lines().filter_map(|l| l.find("MEASURE").map(|i| &l[i..])) {
+                eprintln!("{} {l}", if eager { "every tab:" } else { "lazy:     " });
+            }
+        }
+    }
+
+    /// The measurement's child half; a no-op unless the parent launched it.
+    #[test]
+    #[ignore]
+    fn measure_fresh_session_child() {
+        if std::env::var_os(MEASURE_ENV).is_none() {
+            return;
+        }
+        let services = test_services();
+        std::thread::sleep(Duration::from_millis(300));
+        let named = || {
+            crate::server::process_thread_names()
+                .iter()
+                .filter(|n| n.starts_with("kludge-") || n.starts_with("tokio-"))
+                .count()
+        };
+        let (t0, n0, m0) = (crate::server::process_thread_count(), named(), rss_bytes());
+        let start = Instant::now();
+        let mut app = test_app(services.clone(), crate::search::test_dir("measure"));
+        // `KLUDGE_SESSION_MEASURE_EAGER=1`: build every tab at once, as
+        // every session did before tabs were lazy (the A/B baseline in
+        // one binary).
+        if std::env::var_os("KLUDGE_SESSION_MEASURE_EAGER").is_some() {
+            for i in 0..app.tabs.len() {
+                app.ensure_built(i);
+            }
+        }
+        let built = start.elapsed();
+        let now = Instant::now();
+        for _ in 0..10 {
+            app.poll_async();
+            app.tick_attach(true, now);
+            snapshot(&mut app, 120, 40);
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+        for _ in 0..3 {
+            app.poll_async();
+            snapshot(&mut app, 120, 40);
+        }
+        let (t1, n1, m1) = (crate::server::process_thread_count(), named(), rss_bytes());
+        println!(
+            "MEASURE new_session {:.1} ms | threads {t0} -> {t1} (+{}) | kludge/tokio named +{} | rss {:.1} -> {:.1} MiB (+{:.1} MiB)",
+            built.as_secs_f64() * 1000.0,
+            t1.saturating_sub(t0),
+            n1.saturating_sub(n0),
+            m0 as f64 / 1048576.0,
+            m1 as f64 / 1048576.0,
+            m1.saturating_sub(m0) as f64 / 1048576.0,
+        );
+        drop(app);
+    }
 }
 
 /// A config save in one session reaches every session: the shared
@@ -6198,7 +6688,7 @@ mod config_reload_tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             app.poll_async();
-            if let Some(action) = app.tabs[app.active].take_pending_action() {
+            if let Some(action) = app.tab_mut(app.active).take_pending_action() {
                 app.perform_action(action, &mut NoTty).unwrap();
                 return;
             }
@@ -6221,7 +6711,7 @@ mod config_reload_tests {
         a.perform_action(action, &mut NoTty).unwrap();
         let ed = a.roles[&TabRole::Editor];
         assert_eq!(a.active, ed);
-        assert_eq!(a.tabs[ed].open_buffers(), 1);
+        assert_eq!(a.tab_mut(ed).open_buffers(), 1);
         let t = screen_text(&mut a);
         assert!(
             t.contains("\"a\": 1") && t.contains("response 200 GET /x"),
@@ -6290,7 +6780,7 @@ mod config_reload_tests {
         let mut a = test_app(s.clone(), dir.clone());
         let mut b = test_app(s.clone(), dir.clone());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        b.tabs.push(Box::new(Probe(seen.clone())));
+        b.tabs.push(TabSlot::built(Box::new(Probe(seen.clone()))));
 
         save_tab_width_from_settings(&mut a, '7');
         run_next_action(&mut a);
@@ -6305,7 +6795,7 @@ mod config_reload_tests {
         assert!(b.poll_async(), "B owes a redraw for the new config");
         assert_eq!(*seen.lock().unwrap(), vec![7], "B's tabs got config_changed");
         let editor = b.roles[&TabRole::Editor];
-        b.active = editor;
+        b.set_active(editor);
         let text = screen_text(&mut b);
         assert!(text.contains("config reloaded"), "B's editor heard it:\n{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6330,7 +6820,7 @@ mod config_reload_tests {
         let mut a = test_app(s.clone(), dir.clone());
         let mut b = test_app(s.clone(), dir.clone());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        b.tabs.push(Box::new(Probe(seen.clone())));
+        b.tabs.push(TabSlot::built(Box::new(Probe(seen.clone()))));
         let mut samples = Vec::new();
         for (i, w) in ['3', '5', '6', '8', '9', '3', '5', '6', '8', '9'].into_iter().enumerate() {
             // Only the `w` onward is timed; the edit keys are the user's.
@@ -6374,7 +6864,7 @@ mod config_reload_tests {
         let mut a = test_app(s.clone(), dir.clone());
         let mut b = test_app(s.clone(), dir.clone());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        b.tabs.push(Box::new(Probe(seen.clone())));
+        b.tabs.push(TabSlot::built(Box::new(Probe(seen.clone()))));
         let before = s.config();
         let transcript = s
             .chat
@@ -6473,9 +6963,11 @@ mod env_tests {
     }
 
     #[cfg(any(feature = "tab-http", feature = "tab-settings"))]
-    fn tab_bar(app: &mut App) -> String {
+    /// The shell's status row (the window's last row): `profile:<name>`
+    /// and the tab in front, where the tab bar used to show them.
+    fn status_row(app: &mut App) -> String {
         let buf = snapshot(app, 120, 40);
-        (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect()
+        (0..buf.area.width).map(|x| buf[(x, 39)].symbol()).collect()
     }
 
     fn seed(s: &Services) {
@@ -6528,7 +7020,7 @@ mod env_tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             app.poll_async();
-            let tab = app.tabs[idx].as_any_mut().unwrap();
+            let tab = app.tab_mut(idx).as_any_mut().unwrap();
             let http = tab.downcast_mut::<kludge_tab_http::HttpTab>().unwrap();
             if !http.env_loading() || Instant::now() > deadline {
                 return http.resolve_vars(text);
@@ -6572,7 +7064,7 @@ mod env_tests {
             http_resolve(&mut b, q),
             "postgres://local-db from-shared {{API_TOKEN}}"
         );
-        let (ta, tb) = (tab_bar(&mut a), tab_bar(&mut b));
+        let (ta, tb) = (status_row(&mut a), status_row(&mut b));
         assert!(ta.contains("profile:dev") && !ta.contains("t0k"), "{ta}");
         assert!(tb.contains("profile:local"), "{tb}");
 
@@ -6621,13 +7113,13 @@ mod env_tests {
         // local dev qa prod sandbox shared -> dev: the HTTP profile only.
         press(&mut a, KeyCode::Char('j'), KeyModifiers::NONE);
         press(&mut a, KeyCode::Char('s'), KeyModifiers::NONE);
-        assert!(a.tabs[a.active].take_pending_action().is_none());
+        assert!(a.tab_mut(a.active).take_pending_action().is_none());
         assert_eq!(a.profile_active, "local");
-        let ta = tab_bar(&mut a);
+        let ta = status_row(&mut a);
         assert!(ta.contains("profile:local http:dev"), "{ta}");
         assert_eq!(http_resolve(&mut a, "{{DB_URL}}"), "postgres://dev-db");
         let mut b = b;
-        let tb = tab_bar(&mut b);
+        let tb = status_row(&mut b);
         assert!(
             tb.contains("profile:local") && !tb.contains("http:"),
             "{tb}"
@@ -6635,13 +7127,13 @@ mod env_tests {
         assert_eq!(http_resolve(&mut b, "{{DB_URL}}"), "postgres://local-db");
         // `=` re-links, `Enter` sets the app profile; both move.
         press(&mut a, KeyCode::Char('='), KeyModifiers::NONE);
-        assert!(!tab_bar(&mut a).contains("http:"));
+        assert!(!status_row(&mut a).contains("http:"));
         press(&mut a, KeyCode::Enter, KeyModifiers::NONE);
-        let action = a.tabs[a.active].take_pending_action().expect("SetProfile");
+        let action = a.tab_mut(a.active).take_pending_action().expect("SetProfile");
         a.perform_action(action, &mut NoTty).unwrap();
         assert_eq!(a.profile_active, "dev");
         assert_eq!(http_resolve(&mut a, "{{DB_URL}}"), "postgres://dev-db");
-        assert!(!tab_bar(&mut a).contains("http:"));
+        assert!(!status_row(&mut a).contains("http:"));
         assert_eq!(b.profile_active, "local");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6682,12 +7174,12 @@ mod env_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         press(&mut a, KeyCode::Char('s'), KeyModifiers::NONE);
-        let action = a.tabs[a.active].take_pending_action().expect("SetProfile");
+        let action = a.tab_mut(a.active).take_pending_action().expect("SetProfile");
         a.perform_action(action, &mut NoTty).unwrap();
         assert_eq!(a.profile_active, "dev");
-        assert!(tab_bar(&mut a).contains("profile:dev"));
+        assert!(status_row(&mut a).contains("profile:dev"));
         assert_eq!(b.profile_active, "local");
-        assert!(tab_bar(&mut b).contains("profile:local"));
+        assert!(status_row(&mut b).contains("profile:local"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6843,7 +7335,15 @@ mod tab_order_tests {
             ]
         );
         assert_eq!(app.active, 0, "a session starts on the first tab");
-        let bar = text(&mut app);
+        // No top bar: the status row names the tab in front by position.
+        let screen = text(&mut app);
+        let status = screen.lines().last().unwrap();
+        assert!(status.contains("1 Editor") && status.contains("profile:"), "{screen}");
+        // `[ui] tab_bar = true` brings the bar back, in the same order.
+        let mut config = Config::default();
+        config.ui.tab_bar = true;
+        let mut barred = test_app(test_services_with(config), dir.clone());
+        let bar = text(&mut barred);
         assert!(
             bar.lines().next().unwrap().contains("1 Editor")
                 && bar.contains("4 Cloud")
@@ -6852,9 +7352,9 @@ mod tab_order_tests {
         );
         assert!(!names(&app).contains(&"DB"));
         // Digits jump by the configured position.
-        app.active = app.roles[&TabRole::Explorer];
+        app.set_active(app.roles[&TabRole::Explorer]);
         press(&mut app, KeyCode::Char('2'), NONE);
-        assert_eq!(app.tabs[app.active].name(), "Git");
+        assert_eq!(app.tab_mut(app.active).name(), "Git");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6879,21 +7379,21 @@ mod tab_order_tests {
         );
         let git = app.roles[&TabRole::Git];
         let ed = app.roles[&TabRole::Editor];
-        assert_eq!(app.tabs[git].name(), "Git");
-        assert_eq!(app.tabs[ed].name(), "Editor");
+        assert_eq!(app.tab_mut(git).name(), "Git");
+        assert_eq!(app.tab_mut(ed).name(), "Editor");
         assert!(ed > git, "editor is no longer first");
         assert_eq!(app.roles[&TabRole::Explorer], 0);
 
         // Files -> Editor: Enter on a file posts OpenInEditorTab.
-        app.active = 0;
+        app.set_active(0);
         let action = TabAction::OpenInEditorTab(file.clone());
         app.perform_action(action, &mut NoTty).unwrap();
         assert_eq!(app.active, ed);
-        assert_eq!(app.tabs[ed].open_buffers(), 1);
+        assert_eq!(app.tab_mut(ed).open_buffers(), 1);
         assert!(text(&mut app).contains("hello order"));
 
         // OpenScratch / OpenAt go by role too.
-        app.active = 0;
+        app.set_active(0);
         app.perform_action(
             TabAction::OpenScratch {
                 name: "s".into(),
@@ -6914,10 +7414,10 @@ mod tab_order_tests {
         let services = test_services_with(with_tabs(&["files", "notes"]));
         let mut app = test_app(services, repo.clone());
         let git = app.roles[&TabRole::Git];
-        app.active = app.roles[&TabRole::Explorer];
+        app.set_active(app.roles[&TabRole::Explorer]);
         press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
         assert_eq!(app.active, git);
-        let root = app.tabs[git]
+        let root = app.tab_mut(git)
             .search_root()
             .expect("Git follows the Files cwd");
         assert!(
@@ -6935,8 +7435,8 @@ mod tab_order_tests {
         let dir = crate::search::test_dir("order-named");
         let services = test_services_with(with_tabs(&["settings"]));
         let mut app = test_app(services, dir.clone());
-        assert_eq!(app.tabs[0].name(), "Settings");
-        app.active = app.roles[&TabRole::Editor];
+        assert_eq!(app.tab_mut(0).name(), "Settings");
+        app.set_active(app.roles[&TabRole::Editor]);
         app.activate_named("Settings");
         assert_eq!(app.active, 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6982,13 +7482,13 @@ mod tab_order_tests {
         assert!(app.help.is_some(), "? opens help from the DB view");
         app.help = None;
         assert!(
-            app.tabs[notes].help_sections()[0]
+            app.tab_mut(notes).help_sections()[0]
                 .title
                 .starts_with("DB tab")
         );
         // Its filter prompt takes `?`; F1 still opens help.
         press(&mut app, KeyCode::Char('/'), NONE);
-        assert!(app.tabs[notes].captures_input());
+        assert!(app.tab_mut(notes).captures_input());
         press(&mut app, KeyCode::Char('?'), NONE);
         assert!(app.help.is_none(), "? is filter text here");
         press(&mut app, KeyCode::F(1), NONE);
@@ -7032,7 +7532,7 @@ mod tab_order_tests {
         press(&mut app, KeyCode::Char('e'), NONE);
         let t = settle(&mut app, &|t| t.contains(" edit a0/guard / k2 "));
         assert!(t.contains(" edit a0/guard / k2 "), "{t}");
-        assert!(app.tabs[notes].captures_input());
+        assert!(app.tab_mut(notes).captures_input());
         press(&mut app, KeyCode::F(1), NONE);
         assert!(app.help.is_some(), "F1 opens help from the editor");
         app.help = None;
@@ -7054,7 +7554,7 @@ mod tab_order_tests {
         );
         let t = settle(&mut app, &|t| t.contains("saved a0/guard/k2"));
         assert!(t.contains("saved a0/guard/k2 (7 bytes)"), "{t}");
-        assert!(!app.tabs[notes].captures_input(), ":wq closed it");
+        assert!(!app.tab_mut(notes).captures_input(), ":wq closed it");
 
         // `1`: back to the notes; `]` / `[` cycle the two.
         press(&mut app, KeyCode::Char('1'), NONE);
@@ -7171,11 +7671,11 @@ mod picker_tests {
         app.activate(ed);
         let file = dir.join("a.txt");
         std::fs::write(&file, "x\n").unwrap();
-        app.tabs[ed].open_path(&file);
-        assert!(app.tabs[ed].captures_input());
+        app.tab_mut(ed).open_path(&file);
+        assert!(app.tab_mut(ed).captures_input());
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
-        let action = app.tabs[ed]
+        let action = app.tab_mut(ed)
             .take_pending_action()
             .expect("the editor posted it");
         assert!(matches!(action, TabAction::OpenProfilePicker));
@@ -7222,7 +7722,7 @@ mod picker_tests {
         press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.profile_active, "local", "the app profile stays");
-        assert_eq!(app.tabs[http].profile_note().as_deref(), Some("http:dev"));
+        assert_eq!(app.tab_mut(http).profile_note().as_deref(), Some("http:dev"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7235,7 +7735,7 @@ mod picker_tests {
         let http = app.tabs.iter().position(|t| t.name() == "HTTP").unwrap();
         app.activate(http);
         press(&mut app, KeyCode::Char('E'), KeyModifiers::SHIFT);
-        let row: Vec<String> = app.tabs[http]
+        let row: Vec<String> = app.tab_mut(http)
             .hint_row()
             .iter()
             .map(|(k, a)| format!("{k} {a}"))
@@ -7260,7 +7760,7 @@ mod picker_tests {
         let cloud = app.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
         app.activate(cloud);
         {
-            let c = app.tabs[cloud]
+            let c = app.tab_mut(cloud)
                 .as_any_mut()
                 .unwrap()
                 .downcast_mut::<CloudTab>()
@@ -7274,7 +7774,7 @@ mod picker_tests {
         app.poll_async();
         press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
-        let action = app.tabs[cloud]
+        let action = app.tab_mut(cloud)
             .take_pending_action()
             .expect("e posts OpenTabAt");
         app.perform_action(action, &mut NoTty).unwrap();
@@ -7282,7 +7782,7 @@ mod picker_tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             app.poll_async();
-            let s = app.tabs[app.active]
+            let s = app.tab_mut(app.active)
                 .chat_context()
                 .map(|c| c.summary)
                 .unwrap_or_default();
@@ -7332,11 +7832,11 @@ mod paste_tests {
         let dir = crate::search::test_dir("paste");
         let mut app = test_app(test_services(), dir);
         let seen = Arc::new(Mutex::new(Vec::new()));
-        app.tabs.push(Box::new(Probe {
+        app.tabs.push(TabSlot::built(Box::new(Probe {
             seen: seen.clone(),
             captures,
-        }));
-        app.active = app.tabs.len() - 1;
+        })));
+        app.set_active(app.tabs.len() - 1);
         (app, seen)
     }
 
@@ -7426,7 +7926,7 @@ mod cursor_tests {
         std::fs::write(&file, "hello\nworld\n").unwrap();
         let mut app = test_app(test_services(), dir.clone());
         let idx = *app.roles.get(&TabRole::Editor).expect("editor tab");
-        app.tabs[idx].open_path(&file);
+        app.tab_mut(idx).open_path(&file);
         app.activate(idx);
         assert_eq!(cursor(&mut app), None, "normal mode: no terminal cursor");
 
@@ -7474,7 +7974,7 @@ mod cursor_tests {
         std::fs::write(&file, "x\n").unwrap();
         let mut app = test_app(test_services(), dir.clone());
         let idx = *app.roles.get(&TabRole::Editor).expect("editor tab");
-        app.tabs[idx].open_path(&file);
+        app.tab_mut(idx).open_path(&file);
         app.activate(idx);
         typed(&mut app, "i");
         assert!(cursor(&mut app).is_some());
@@ -7531,12 +8031,12 @@ mod uniform_leader_tests {
         let dir = crate::search::test_dir("uniform-leader");
         let mut app = test_app(test_services(), dir);
         let seen = Arc::new(Mutex::new(Vec::new()));
-        app.tabs.push(Box::new(Probe {
+        app.tabs.push(TabSlot::built(Box::new(Probe {
             seen: seen.clone(),
             captures,
             allows,
-        }));
-        app.active = app.tabs.len() - 1;
+        })));
+        app.set_active(app.tabs.len() - 1);
         (app, seen)
     }
 
@@ -7642,21 +8142,21 @@ mod uniform_leader_tests {
         let mut app = test_app(test_services(), dir.clone());
         app.activate_named("HTTP");
         let http = app.active;
-        assert_eq!(app.tabs[http].name(), "HTTP");
-        assert!(!app.tabs[http].captures_input(), "the tree is focused");
+        assert_eq!(app.tab_mut(http).name(), "HTTP");
+        assert!(!app.tab_mut(http).captures_input(), "the tree is focused");
         every_chord_works(&mut app);
         // `]` the request pane, `k` the URL bar, `l` the URL, `e` edit it.
         for c in [']', 'k', 'l', 'e'] {
             press(&mut app, KeyCode::Char(c), NONE);
         }
-        assert!(app.tabs[http].captures_input(), "editing the URL");
+        assert!(app.tab_mut(http).captures_input(), "editing the URL");
         for c in [' ', 'f', ' ', 'P', ' ', '2', ' ', 'c'] {
             press(&mut app, KeyCode::Char(c), NONE);
         }
         assert!(app.search.is_none() && app.profile_picker.is_none());
         assert_eq!(app.active, http);
         assert!(!app.leader.is_pending());
-        let ctx = app.tabs[http].chat_context().map(|c| c.summary).unwrap_or_default();
+        let ctx = app.tab_mut(http).chat_context().map(|c| c.summary).unwrap_or_default();
         assert!(ctx.contains(" f P 2 c"), "typed into the URL: {ctx}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7667,7 +8167,7 @@ mod uniform_leader_tests {
     #[test]
     fn the_help_modal_lists_every_moved_key() {
         let dir = crate::search::test_dir("uniform-leader-help");
-        let app = test_app(test_services(), dir.clone());
+        let mut app = test_app(test_services(), dir.clone());
         let mut all: Vec<(String, String)> = Vec::new();
         let mut add = |s: &HelpSection| {
             for (k, d) in &s.bindings {
@@ -7677,7 +8177,8 @@ mod uniform_leader_tests {
         for s in global_help_sections() {
             add(&s);
         }
-        for t in &app.tabs {
+        for i in 0..app.tabs.len() {
+            let t = app.tab_mut(i);
             for s in t.help_sections() {
                 add(&s);
             }
@@ -7687,6 +8188,7 @@ mod uniform_leader_tests {
         let mut want = vec![
             "<leader> p / P",
             "i / <leader> i",
+            "<leader> <leader> e / g / h / c / n / s / f",
             "Space",
             "m",
             "M",
@@ -7720,10 +8222,10 @@ mod uniform_leader_tests {
         let dir = crate::search::test_dir("uniform-leader-git");
         let mut app = test_app(test_services(), dir.clone());
         app.activate(app.roles[&TabRole::Git]);
-        assert!(!app.tabs[app.active].captures_input());
+        assert!(!app.tab_mut(app.active).captures_input());
         chord(&mut app, 'p');
         assert!(app.profile_picker.is_some());
-        assert!(!app.tabs[app.active].captures_input(), "no pull form opened");
+        assert!(!app.tab_mut(app.active).captures_input(), "no pull form opened");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -7735,17 +8237,17 @@ mod uniform_leader_tests {
         let dir = crate::search::test_dir("uniform-leader-all");
         let mut app = test_app(test_services(), dir.clone());
         for i in 0..app.tabs.len() {
-            if app.tabs[i].role() == TabRole::Editor {
+            if app.tab_mut(i).role() == TabRole::Editor {
                 continue; // the editor's own leader: `daily_tests`
             }
             app.activate(i);
-            if app.tabs[i].captures_input() && !app.tabs[i].allows_leader() {
+            if app.tab_mut(i).captures_input() && !app.tab_mut(i).allows_leader() {
                 continue;
             }
             press(&mut app, KeyCode::Char(' '), NONE);
-            assert!(app.leader.is_pending(), "{}: Space arms the leader", app.tabs[i].name());
+            assert!(app.leader.is_pending(), "{}: Space arms the leader", app.tab_mut(i).name());
             press(&mut app, KeyCode::Char('f'), NONE);
-            assert!(app.search.is_some(), "{}: <leader> f", app.tabs[i].name());
+            assert!(app.search.is_some(), "{}: <leader> f", app.tab_mut(i).name());
             app.search = None;
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -7783,8 +8285,8 @@ mod quit_confirm_tests {
         let dir = crate::search::test_dir("quit-confirm");
         let mut app = test_app(test_services_with(config), dir);
         let seen = Arc::new(Mutex::new(Vec::new()));
-        app.tabs.push(Box::new(Probe { seen: seen.clone() }));
-        app.active = app.tabs.len() - 1;
+        app.tabs.push(TabSlot::built(Box::new(Probe { seen: seen.clone() })));
+        app.set_active(app.tabs.len() - 1);
         (app, seen)
     }
 
@@ -7887,7 +8389,8 @@ mod quit_confirm_tests {
         assert!(!text(&mut app).contains("end this session?"), "nothing until q");
         press(&mut app, KeyCode::Char('q'), NONE);
         let t = text(&mut app);
-        let bottom = t.lines().last().unwrap();
+        // The tab's bottom row: the window's last row is the status row.
+        let bottom = t.lines().rev().nth(1).unwrap();
         assert!(
             bottom.contains("end this session? y / q to end it, Esc or any other key to stay"),
             "the confirm is on the tab's bottom row:\n{t}"
@@ -7900,7 +8403,8 @@ mod quit_confirm_tests {
         let t = text(&mut app);
         assert!(
             t.lines()
-                .last()
+                .rev()
+                .nth(1)
                 .unwrap()
                 .contains("quit kludge? y / q to quit, Esc or any other key to stay"),
             "{t}"
@@ -7915,9 +8419,399 @@ mod quit_confirm_tests {
         let dir = crate::search::test_dir("quit-confirm-two");
         let mut a = test_app(services.clone(), dir.clone());
         let b = test_app(services, dir);
-        a.active = a.roles[&TabRole::Explorer];
+        a.set_active(a.roles[&TabRole::Explorer]);
         press(&mut a, KeyCode::Char('q'), NONE);
         assert!(a.quit_confirm);
         assert!(!b.quit_confirm);
+    }
+}
+
+/// Lazily built tabs and the tab group (`<leader> <leader> <letter>`):
+/// a session builds only the tab it starts on, every route builds on
+/// demand, the per-loop hooks see built tabs only, a tab built late
+/// learns the current config and profile; the bottom status row; the
+/// keymap's `tab.<name>`.
+#[cfg(test)]
+mod lazy_tab_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    struct NoTty;
+
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    /// What a probe tab was told, in order.
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// Records the hooks the shell calls on it.
+    struct Probe {
+        log: Log,
+        captures: bool,
+        allows: bool,
+    }
+
+    impl Tab for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, _: &Event) {}
+        fn captures_input(&self) -> bool {
+            self.captures
+        }
+        fn allows_leader(&self) -> bool {
+            self.allows
+        }
+        fn config_changed(&mut self, c: &Arc<Config>) {
+            self.log.lock().unwrap().push(format!("config:{}", c.editor.tab_width));
+        }
+        fn profile_changed(&mut self, name: &str) {
+            self.log.lock().unwrap().push(format!("profile:{name}"));
+        }
+        fn checkpoint(&mut self) {
+            self.log.lock().unwrap().push("checkpoint".into());
+        }
+        fn poll(&mut self) -> bool {
+            self.log.lock().unwrap().push("poll".into());
+            false
+        }
+    }
+
+    /// A lazy probe slot: its constructor logs `built` with the config
+    /// it was handed.
+    fn probe_slot(log: &Log) -> TabSlot {
+        let log = log.clone();
+        TabSlot::lazy(
+            TabSpec {
+                key: "probe",
+                name: "Probe",
+                role: TabRole::Other,
+            },
+            Box::new(move |_: &Services, _: &SessionCtx, c: &Arc<Config>| {
+                log.lock().unwrap().push(format!("built:{}", c.editor.tab_width));
+                Box::new(Probe {
+                    log,
+                    captures: false,
+                    allows: false,
+                }) as Box<dyn Tab>
+            }),
+        )
+    }
+
+    fn built(app: &App) -> Vec<String> {
+        app.built_tabs()
+    }
+
+    fn tabs2(app: &mut App) {
+        press(app, KeyCode::Char(' '), NONE);
+        press(app, KeyCode::Char(' '), NONE);
+    }
+
+    /// Run the action the active tab posted (the editor's chords).
+    fn run_action(app: &mut App) {
+        let action = app.tab_mut(app.active).take_pending_action().expect("an action");
+        app.perform_action(action, &mut NoTty).unwrap();
+    }
+
+    /// Plan test 2: only the first tab is built at start; the tab group
+    /// builds Git; `OpenInEditorTab` from Files builds the editor; a
+    /// reattach / `OpenTab` (session restore) builds what it brings
+    /// forward and nothing else.
+    #[test]
+    fn a_session_builds_only_what_it_visits() {
+        let dir = crate::search::test_dir("lazy-start");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "lazy\n").unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        assert_eq!(built(&app), ["editor"], "the starting tab only");
+        assert_eq!(app.roles.len(), 3, "roles come from the specs: {:?}", app.roles);
+
+        tabs2(&mut app);
+        press(&mut app, KeyCode::Char('g'), NONE);
+        assert_eq!(app.tabs[app.active].key(), "git");
+        assert_eq!(built(&app), ["editor", "git"]);
+
+        // From Files (built by the digit), `OpenInEditorTab` routes by role.
+        let files = app.roles[&TabRole::Explorer];
+        press(&mut app, KeyCode::Char(char::from(b'1' + files as u8)), NONE);
+        assert_eq!(app.active, files);
+        assert!(app.tabs[files].is_built());
+        app.perform_action(TabAction::OpenInEditorTab(file.clone()), &mut NoTty)
+            .unwrap();
+        assert_eq!(app.active, app.roles[&TabRole::Editor]);
+        assert_eq!(app.open_buffers(), 1);
+
+        // `kludge config edit` / a reattaching client's `OpenTab`.
+        #[cfg(feature = "tab-settings")]
+        {
+            app.activate_named("Settings");
+            assert_eq!(app.tabs[app.active].key(), "settings");
+            assert!(built(&app).contains(&"settings".to_string()));
+        }
+        // Nothing else was built along the way.
+        #[cfg(feature = "tab-http")]
+        assert!(!built(&app).contains(&"http".to_string()));
+        #[cfg(feature = "tab-notes")]
+        assert!(!built(&app).contains(&"notes".to_string()));
+
+        // A fresh session in another order starts on (and builds) its
+        // own first tab.
+        let mut config = Config::default();
+        config.ui.tabs = vec!["git".into()];
+        let other = test_app(test_services_with(config), dir.clone());
+        assert_eq!(built(&other), ["git"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Plan test 2: `config_changed` / `profile_changed` reach a tab
+    /// built after the change (at its build, with the current values);
+    /// `poll`, `checkpoint`, `config_changed` and `profile_changed` never
+    /// run on a tab that isn't built.
+    #[test]
+    fn a_late_tab_learns_the_current_config_and_profile() {
+        let services = test_services();
+        let mut app = test_app(services.clone(), crate::search::test_dir("lazy-late"));
+        let log: Log = Arc::default();
+        app.tabs.push(probe_slot(&log));
+        let probe = app.tabs.len() - 1;
+
+        // Not built: a reload, a profile switch, polls, a shed and the
+        // session's checkpoint leave it alone.
+        services
+            .hub
+            .store()
+            .save(
+                kludge_storage::doc::CONFIG,
+                "[editor]\ntab_width = 7\n",
+            )
+            .unwrap();
+        app.reload_config_now();
+        app.set_profile("dev");
+        app.poll_async();
+        app.shed_caches();
+        app.checkpoint_session();
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+
+        // Built now: the config of the reload and this session's profile.
+        app.activate(probe);
+        assert_eq!(*log.lock().unwrap(), ["built:7", "profile:dev"]);
+        log.lock().unwrap().clear();
+        app.poll_async();
+        app.set_profile("local");
+        app.checkpoint_session();
+        assert_eq!(*log.lock().unwrap(), ["poll", "profile:local", "checkpoint"]);
+    }
+
+    /// Plan test 1: each letter of the tab group brings its tab forward
+    /// from every tab at rest, from a capturing tab that allows the
+    /// leader, and from the editor with a buffer open (its own leader
+    /// tree posts the chord).
+    #[test]
+    fn each_letter_activates_its_tab_from_every_tab() {
+        let dir = crate::search::test_dir("lazy-letters");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "letters\n").unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        let letters: Vec<(char, &str)> = kludge_tab_api::TAB_LEADER_TREE
+            .iter()
+            .filter(|(_, name)| app.tab_index(name).is_some())
+            .map(|(k, name)| (k.chars().next().unwrap(), *name))
+            .collect();
+        assert!(letters.len() >= 3, "{letters:?}");
+        for from in 0..app.tabs.len() {
+            for &(c, name) in &letters {
+                app.activate(from);
+                let t = &app.tabs[from];
+                if t.captures_input() && !t.allows_leader() {
+                    continue;
+                }
+                tabs2(&mut app);
+                press(&mut app, KeyCode::Char(c), NONE);
+                assert_eq!(
+                    app.tabs[app.active].key(),
+                    name,
+                    "<leader> <leader> {c} from {}",
+                    app.tabs[from].key()
+                );
+            }
+        }
+
+        // The editor with a buffer open owns the leader: it posts the
+        // same chord.
+        let ed = app.roles[&TabRole::Editor];
+        app.tab_mut(ed).open_path(&file);
+        app.activate(ed);
+        assert!(app.tabs[ed].captures_input() && !app.tabs[ed].allows_leader());
+        for &(c, name) in &letters {
+            app.activate(ed);
+            tabs2(&mut app);
+            press(&mut app, KeyCode::Char(c), NONE);
+            if name == "editor" {
+                assert!(app.tab_mut(ed).take_pending_action().is_some());
+                continue;
+            }
+            run_action(&mut app);
+            assert_eq!(app.tabs[app.active].key(), name, "editor: <leader> <leader> {c}");
+        }
+
+        // A capturing tab that allows the leader (a full-size viewer).
+        app.tabs.push(TabSlot::built(Box::new(Probe {
+            log: Arc::default(),
+            captures: true,
+            allows: true,
+        })));
+        let viewer = app.tabs.len() - 1;
+        for &(c, name) in &letters {
+            app.activate(viewer);
+            tabs2(&mut app);
+            press(&mut app, KeyCode::Char(c), NONE);
+            assert_eq!(app.tabs[app.active].key(), name, "viewer: <leader> <leader> {c}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The tab group's sheet: the leader's first level has a `+tab` row,
+    /// the second press lists the letters of the tabs this build has.
+    #[test]
+    fn the_second_leader_shows_the_tab_letters() {
+        let mut app = test_app(test_services(), crate::search::test_dir("lazy-sheet"));
+        app.set_active(app.roles[&TabRole::Explorer]);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let top = app.which_key_pending().expect("pending");
+        assert!(top.entries.iter().any(|e| e.prefix && e.desc == "+tab"), "{top:?}");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let sheet = app.which_key_pending().expect("the tab group");
+        assert_eq!(sheet.level, "leader/leader");
+        let keys: Vec<&str> = sheet.entries.iter().map(|e| e.key.as_str()).collect();
+        for k in ["e", "f", "g"] {
+            assert!(keys.contains(&k), "{keys:?}");
+        }
+        #[cfg(not(feature = "tab-http"))]
+        assert!(!keys.contains(&"h"), "no HTTP tab, no `h`: {keys:?}");
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.which_key_pending().is_none());
+    }
+
+    /// Plan test 3: no top bar - the body starts on row 0 and is one row
+    /// taller than with `[ui] tab_bar = true`; the last row is the status
+    /// row with the tab-group hint, `profile:<name>` and `N name`.
+    #[test]
+    fn the_status_row_replaces_the_tab_bar() {
+        let (w, h) = (120u16, 40u16);
+        let mut app = test_app(test_services(), crate::search::test_dir("lazy-status"));
+        let buf = snapshot(&mut app, w, h);
+        let row = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
+            (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        let status = row(&buf, h - 1);
+        assert!(status.contains("profile:"), "{status}");
+        assert!(status.trim_end().ends_with("1 Editor"), "{status}");
+        assert!(status.contains("Space Space"), "the tab-group hint: {status}");
+        // The empty editor's box starts on the first row now.
+        assert!(row(&buf, 0).starts_with('\u{250c}'), "{}", row(&buf, 0));
+
+        let mut config = Config::default();
+        config.ui.tab_bar = true;
+        let mut barred = test_app(test_services_with(config), crate::search::test_dir("lazy-bar"));
+        let b = snapshot(&mut barred, w, h);
+        assert!(row(&b, 0).contains(" 1 Editor "), "{}", row(&b, 0));
+        assert!(row(&b, 1).starts_with('\u{250c}'), "{}", row(&b, 1));
+        assert!(!row(&b, h - 1).contains("profile:"), "no status row with the bar");
+
+        // The which-key sheet and the `?` modal carry the tab + profile.
+        app.open_help();
+        assert_eq!(app.help.as_ref().unwrap().context, "Editor | profile:local");
+    }
+
+    /// The pure status-row text.
+    #[test]
+    fn status_row_text_names_the_profile_and_the_tab() {
+        let (left, profile, tab) = status_row_text(' ', "e f g", "profile:dev", 2, "Git");
+        assert_eq!(left, " Space Space e f g  tabs | Space ? keys");
+        assert_eq!(profile, " profile:dev ");
+        assert_eq!(tab, " 2 Git ");
+        assert_eq!(shell_rows(Rect::new(0, 0, 10, 1), false), (None, Rect::new(0, 0, 10, 1), None));
+        let (bar, main, status) = shell_rows(Rect::new(0, 0, 10, 5), false);
+        assert_eq!((bar, main, status), (None, Rect::new(0, 0, 10, 4), Some(Rect::new(0, 4, 10, 1))));
+        let (bar, main, status) = shell_rows(Rect::new(0, 0, 10, 5), true);
+        assert_eq!((bar, main, status), (Some(Rect::new(0, 0, 10, 1)), Rect::new(0, 1, 10, 4), None));
+    }
+
+    /// The keymap's `tab.<name>`: a `ctrl+g = tab.git` user binding brings
+    /// Git forward from inside an editor buffer (a Ctrl user global fires
+    /// before the capturing tab), building it.
+    #[test]
+    fn a_ctrl_user_binding_activates_git_from_an_editor_buffer() {
+        let dir = crate::search::test_dir("lazy-keymap");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "keymap\n").unwrap();
+        let services = test_services();
+        services
+            .hub
+            .store()
+            .save(
+                kludge_storage::doc::KEYMAPS,
+                "[global]\n\"ctrl+g\" = \"tab.git\"\n",
+            )
+            .unwrap();
+        services.reload_config();
+        let mut app = test_app(services, dir.clone());
+        let ed = app.roles[&TabRole::Editor];
+        app.tab_mut(ed).open_path(&file);
+        app.activate(ed);
+        assert!(app.tabs[ed].captures_input());
+        assert!(!app.tabs[app.roles[&TabRole::Git]].is_built());
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert_eq!(app.tabs[app.active].key(), "git");
+        assert!(app.tabs[app.active].is_built());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A fresh store (no `keymaps` row) runs the built-in document, whose
+    /// Ctrl tab jumps are active; a store that already has a document
+    /// keeps it word for word, without them.
+    #[test]
+    fn the_default_keymaps_jump_tabs_and_an_existing_document_is_untouched() {
+        let fresh = test_services();
+        assert_eq!(
+            fresh.hub.store().load(kludge_storage::doc::KEYMAPS).unwrap(),
+            None,
+            "defaults are never written as rows"
+        );
+        let ctrl = |c: char| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let km = fresh.hub.keymap();
+        for (c, name) in [
+            ('e', "editor"),
+            ('g', "git"),
+            ('h', "http"),
+            ('l', "cloud"),
+            ('n', "notes"),
+            ('t', "settings"),
+            ('y', "files"),
+        ] {
+            assert_eq!(km.lookup_global(&ctrl(c)), Some(Action::GoTab(name)), "ctrl+{c}");
+        }
+        let mut app = test_app(fresh, crate::search::test_dir("lazy-default-km"));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.tabs[app.active].key(), "files");
+
+        let old = test_services();
+        let text = "# mine\n[global]\n\"F2\" = \"chat.focus\"\n";
+        old.hub.store().save(kludge_storage::doc::KEYMAPS, text).unwrap();
+        old.reload_config();
+        assert_eq!(old.hub.store().load(kludge_storage::doc::KEYMAPS).unwrap().as_deref(), Some(text));
+        assert_eq!(old.hub.keymap().lookup_global(&ctrl('g')), None);
     }
 }

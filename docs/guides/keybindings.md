@@ -6,9 +6,17 @@ popup or mode you are in (`Here: <state>`), selected - before
 the categories. There is no hint bar.
 
 > kludge runs inside zellij, so there are intentionally no `Ctrl-`
-> shortcuts at the kludge level — they would collide with zellij's
+> built-ins at the kludge level — they would collide with zellij's
 > keymap. vim's Ctrl keys have bare-key equivalents in the editors:
 > `U` redoes (`Ctrl+R`), `PgUp` / `PgDn` page (`Ctrl+U` / `Ctrl+D`).
+> The default `keymaps` document does ship seven Ctrl tab jumps as
+> ordinary *user* bindings (see [Tab jumps](#tab-jumps) below); delete
+> them under zellij.
+
+There is no tab bar: the window's last row is the shell's **status
+row** - the tab-group hint on the left, `profile:<name>` and the tab in
+front (`N name`, its digit) on the right. `[ui] tab_bar = true` brings
+the old bar back across the top (and drops the status row).
 
 ## Global (any tab, no widget capturing input)
 
@@ -21,6 +29,7 @@ the categories. There is no hint bar.
 | `Tab` / `S-Tab`| Cycle tabs (default order: Editor · Git · HTTP · Cloud · Notes · Settings · Files; `[ui] tabs` reorders) |
 | `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`3`, Notes `1`–`2`, for their views; a focused text viewer takes every digit as a count - see below) |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
+| `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring a tab forward by letter: Editor / Git / HTTP / Cloud / Notes / Settings / Files — every tab, an editor buffer included; the second leader press shows the letters on the which-key sheet |
 | `F3`           | Workspace search modal, from anywhere               |
 | `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
 | `i`            | Focus chat input                                    |
@@ -34,8 +43,8 @@ the categories. There is no hint bar.
 | `~`            | Toggle the system / process popup                   |
 
 `<leader>` is the global chord prefix — `[editor] leader`, space by
-default — and its chords (`f` `/` `c` `s` `i` `p` `P` `?` `1`–`9`) mean
-the same in **every tab**: on a list, in the Git review, over a
+default — and its chords (`f` `/` `c` `s` `i` `p` `P` `?` `1`–`9`, and
+the leader again for the tab group) mean the same in **every tab**: on a list, in the Git review, over a
 full-size Cloud detail or HTTP response, in the Settings history, and
 inside an editor buffer (normal mode). Only a text field, a form or a
 vim buffer in insert mode takes `Space` as text. A tab's bare key stays
@@ -48,6 +57,39 @@ Toggles and cycles are `t` (or `Enter` on a choice row), row marks and
 the chords; `Esc` cancels.
 
 Chat and the inline terminal both start hidden.
+
+### Tab jumps
+
+A tab is built the first time it is visited (by any route: a letter, a
+digit, `Tab`, the palette, or another tab handing it work, like Files
+opening a file in the Editor), so a session pays only for the tabs it
+uses. Three ways to reach one:
+
+| Key | Tab |
+| --- | --- |
+| `<leader> <leader> e` / `ctrl+e` | Editor |
+| `<leader> <leader> g` / `ctrl+g` | Git |
+| `<leader> <leader> h` / `ctrl+h` | HTTP |
+| `<leader> <leader> c` / `ctrl+l` | Cloud |
+| `<leader> <leader> n` / `ctrl+n` | Notes |
+| `<leader> <leader> s` / `ctrl+t` | Settings |
+| `<leader> <leader> f` / `ctrl+y` | Files |
+| `1`–`9` / `<leader> 1`–`9` | Tab N in the `[ui] tabs` order |
+
+The `ctrl+` column is **user bindings** in the default `keymaps`
+document (`"ctrl+g" = "tab.git"`, ...), active in a fresh store. Like
+every Ctrl user binding they fire from every tab, an editor buffer or a
+text field included, but not while the chat input or the inline
+terminal has focus (those get every key first, so the shell's `Ctrl+L`
+still clears). The letters dodge `c` (interrupt), `s` / `q` (flow
+control), `d` / `u` / `r` (vim scroll / redo) and `i` / `m` / `j` (Tab /
+Enter / newline); a terminal that sends `^H` for Backspace makes
+Backspace `ctrl+h` - rebind HTTP there. Every tab is a keymap action,
+`tab.<name>` (`tab.editor`, `tab.git`, `tab.http`, `tab.cloud`,
+`tab.notes`, `tab.settings`, `tab.files`), so any key can be one. A
+store that already has a `keymaps` document keeps it; paste the lines
+from `kludge config export keymaps` (the built-in text, when none is
+saved) to get them.
 
 ## Every text viewer (read-only)
 
@@ -331,6 +373,7 @@ Notes). Bare keys only.
 | `<leader> e`              | Toggle the explorer sidebar             |
 | `<leader> w n` / `<leader> w p` | Cycle workspaces                  |
 | `<leader> 1..9`           | Jump to top-level kludge tab N (state preserved) |
+| `<leader> <leader> e/g/h/c/n/s/f` | Bring a kludge tab forward by letter (the global tab group; the sheet lists them) |
 | `<leader> v`              | Visual block (vim's Ctrl-V): `I` / `A` on every row, `d` `c` `y` the rectangle, `$` to each end |
 | `<leader> [` / `<leader> ]` | Back / forward through the jump list (vim's Ctrl-O / Ctrl-I) |
 

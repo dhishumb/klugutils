@@ -146,6 +146,10 @@ pub enum HelpKeyOutcome {
 
 pub struct HelpState {
     pub query: String,
+    /// Where the modal was opened, for its title: `<tab> |
+    /// profile:<name>` (the shell sets it; the tab bar that used to show
+    /// both is gone). Empty: no context in the title.
+    pub context: String,
     /// Browse or Search — see [`HelpMode`].
     pub mode: HelpMode,
     /// Selected sidebar category, in browse mode.
@@ -240,6 +244,7 @@ impl HelpState {
             semantic,
             embed,
             rt,
+            context: String::new(),
         };
         state.spawn_corpus_embed();
         state
@@ -586,10 +591,15 @@ impl HelpState {
         let counts = self.counts_from(&rows);
         let hits = rows.len();
 
-        let title = if searching {
-            format!(" keybindings - {hits} of {total} match ")
+        let at = if self.context.is_empty() {
+            String::new()
         } else {
-            format!(" keybindings - {total} across {} categories ", counts.len())
+            format!(" - {}", self.context)
+        };
+        let title = if searching {
+            format!(" keybindings{at} - {hits} of {total} match ")
+        } else {
+            format!(" keybindings{at} - {total} across {} categories ", counts.len())
         };
         let outer = Block::default()
             .borders(Borders::ALL)

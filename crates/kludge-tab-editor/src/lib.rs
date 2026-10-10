@@ -271,6 +271,9 @@ pub struct EditorTab {
     leader_r_pending: bool,
     /// Two-stage chord state: true after `<leader> m` (markdown).
     leader_m_pending: bool,
+    /// Two-stage chord state: true after `<leader> <leader>` (the global
+    /// tab group, `kludge_tab_api::TAB_LEADER_TREE`).
+    leader_tab_pending: bool,
     /// `:preview`: a buffer's rendered markdown, a vertical split at the
     /// right of the panes (`preview.rs`).
     md_preview: Option<MdPreview>,
@@ -650,6 +653,7 @@ impl EditorTab {
             rename_prompt: None,
             leader_r_pending: false,
             leader_m_pending: false,
+            leader_tab_pending: false,
             md_preview: None,
             preview_focused: false,
             markdown_viewer: config.ui.markdown_viewer.clone(),
@@ -2174,6 +2178,20 @@ impl Tab for EditorTab {
             }
             return;
         }
+        // The global tab group — `<leader> <leader>` set this: a letter
+        // brings that tab forward (the shell's chord, posted back), the
+        // leader again keeps the group, anything else cancels.
+        if self.leader_tab_pending {
+            self.leader_tab_pending = false;
+            if let Some(chord) = kludge_tab_api::GlobalChord::of_tab_code(key.code)
+                .filter(|_| (key.modifiers - KeyModifiers::SHIFT).is_empty())
+            {
+                self.pending_action = Some(chord.action());
+            } else if key.code == KeyCode::Char(self.leader_char) && key.modifiers.is_empty() {
+                self.leader_tab_pending = true;
+            }
+            return;
+        }
         // Two-stage LSP chord — `<leader> r` set this.
         if self.leader_r_pending {
             self.leader_r_pending = false;
@@ -3057,6 +3075,9 @@ impl Tab for EditorTab {
         {
             return Some(z_sheet());
         }
+        if self.leader_tab_pending {
+            return Some(kludge_tab_api::tab_sheet(self.leader_char, "Esc  cancel"));
+        }
         if self.leader_r_pending {
             return Some(leader_sheet(self.leader_char, false, &["r"]));
         }
@@ -3084,6 +3105,7 @@ impl Tab for EditorTab {
             self.leader_t_pending = false;
             self.leader_r_pending = false;
             self.leader_m_pending = false;
+            self.leader_tab_pending = false;
             return owned;
         }
         let buf = self.active_buf_idx().and_then(|i| self.buffers.get(i));
@@ -3482,6 +3504,11 @@ impl EditorTab {
             self.pending_action = Some(chord.action());
             return true;
         }
+        // `<leader> <leader>` — the global tab group, as in every tab.
+        if code == KeyCode::Char(self.leader_char) {
+            self.leader_tab_pending = true;
+            return true;
+        }
         match code {
             // `<leader> o` — toggle the debug-output panel that
             // tails ~/.kludge/dap.log entries plus the program's
@@ -3637,6 +3664,10 @@ impl EditorTab {
         // change meaning depending on where focus sits.
         if let Some(chord) = kludge_tab_api::GlobalChord::of_code(code) {
             self.pending_action = Some(chord.action());
+            return true;
+        }
+        if code == KeyCode::Char(self.leader_char) {
+            self.leader_tab_pending = true;
             return true;
         }
         match code {
@@ -6857,11 +6888,19 @@ fn leader_sheet(leader_char: char, explorer_focused: bool, path: &[&str]) -> Whi
         title.push_str("  ");
         title.push_str(name);
     }
+    let entries = which_key_rows(tree, LEADER_GROUPS, path);
+    // The top level also offers the global tab group (`<leader>
+    // <leader>`), spelled with the leader key itself.
+    let entries = if path.is_empty() {
+        kludge_tab_api::with_tab_group(entries, leader_char)
+    } else {
+        entries
+    };
     WhichKeySheet {
         level,
         title,
         footer: "Esc  cancel".into(),
-        entries: which_key_rows(tree, LEADER_GROUPS, path),
+        entries,
         pin: false,
     }
 }
@@ -6966,7 +7005,8 @@ mod which_key_tests {
     #[test]
     fn the_explorer_sidebar_shows_only_the_chords_it_handles() {
         let sheet = leader_sheet(' ', true, &[]);
-        assert_eq!(keys(&sheet), vec!["/", "1-9", "?", "c", "e", "f", "i", "l", "p", "P", "s"]);
+        // Plus the global tab group (`<leader> <leader>`), spelled `Space`.
+        assert_eq!(keys(&sheet), vec!["/", "1-9", "?", "c", "e", "f", "i", "l", "p", "P", "s", "Space"]);
     }
 
     #[test]
