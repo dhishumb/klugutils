@@ -1867,6 +1867,12 @@ impl App {
                         .find(|(k, _)| *k == e.key)
                         .is_some_and(|(_, name)| self.tab_index(name).is_some())
                 });
+            } else {
+                // The tab's own `<leader>` chords (Notes: `d` daily note).
+                let rows = self.tabs[self.active].leader_rows();
+                if !rows.is_empty() {
+                    sheet.entries.extend(which_key_rows(&rows, &[], &[]));
+                }
             }
             return Some(sheet);
         }
@@ -4316,6 +4322,30 @@ mod glyph_guard_tests {
             out.push(("notes:editor".into(), settle(&mut app, 1, |_| true)));
             press(&mut app, KeyCode::Esc, NONE);
             type_str(&mut app, ":q!\n");
+            // The link graph, the trash, the Links section focused (from
+            // the list: `Esc` leaves the detail the `Enter` above focused).
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('G'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("graph | Enter jump"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("notes:graph".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('T'), NONE);
+            out.push(("notes:trash".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('b'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("links (focused)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("notes:links".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
         }
 
         // DB, the Notes tab's second view (`L`): re-discover (the HTTP /
@@ -5911,6 +5941,8 @@ mod glyph_guard_tests {
             "git:review-split-fallback@100x30",
             "git:ship-pipeline",
             "notes:editor",
+            "notes:graph",
+            "notes:trash",
             "http:move-picker",
             "help",
             "profile-picker",
@@ -8356,6 +8388,34 @@ mod uniform_leader_tests {
             press(&mut app, KeyCode::Esc, NONE);
             assert!(app.which_key_pending().is_none());
         }
+    }
+
+    /// A tab's own leader chords (`Tab::leader_rows`) join the sheet: the
+    /// Notes tab's `d` daily note; and `<leader> d` reaches the tab as the
+    /// replayed leader then `d` (it opens today's note in the editor).
+    #[cfg(feature = "tab-notes")]
+    #[test]
+    fn the_sheet_lists_a_tabs_own_leader_chords() {
+        let dir = crate::search::test_dir("uniform-leader-notes");
+        let mut app = test_app(test_services(), dir.clone());
+        app.activate_named("Notes");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let sheet = app.which_key_pending().expect("the leader is pending");
+        assert!(
+            sheet
+                .entries
+                .iter()
+                .any(|e| e.key == "d" && e.desc == "daily note"),
+            "{:?}",
+            sheet.entries
+        );
+        press(&mut app, KeyCode::Char('d'), NONE);
+        let notes = app.active;
+        assert!(
+            app.tab_mut(notes).captures_input(),
+            "today's note is open in the editor"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Plan test 2 for the HTTP tab: with the tree focused (no field) the

@@ -95,6 +95,14 @@ no-op.
   collections tree starts, applied once at the first `config_changed`.
   Read through `Tab::config_changed` (kludge-core calls it once when it
   builds the tab).
+- `[notes]` (`NotesConfig`) — `vault` (default empty = off): a folder
+  every note is also kept in as `<vault>/<category>/<slug>.md`, synced
+  both ways by one worker per folder (a relative path is against the
+  session's directory, `~` expands); `trash_days` (30, `0` = never):
+  trashed notes older than this are purged when the Notes tab starts;
+  `templates` (`"templates"`): the category whose notes `n` offers as
+  templates (its `daily` note seeds `<leader> d`). Read through
+  `Tab::config_changed` (the Notes constructor calls it).
 - `[cloud]` — `allow_writes` (default `false`): the Cloud tab's put /
   delete (`P` / `D`) run only when on, and confirm even then;
   `value_search_max_keys` (default 2000): how many listed keys the

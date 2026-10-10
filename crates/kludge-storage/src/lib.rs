@@ -22,7 +22,8 @@ mod traits;
 
 pub use cloud_creds::{
     CLOUD_CREDS_TABLE, CLOUD_VALKEY_AWS_TABLE, CLOUD_VALKEY_TABLE, HTTP_OAUTH_TOKENS_TABLE,
-    MASKED_TABLES, NOTES_TABLE, bump_cloud_creds_generation, cloud_creds_generation,
+    MASKED_TABLES, NOTES_TABLE, NOTES_TRASH_TABLE, NOTES_VAULT_TABLE, bump_cloud_creds_generation,
+    cloud_creds_generation,
 };
 pub use config_store::{
     ConfigStore, DOCS_TABLE, DocInfo, HISTORY_KEEP, HISTORY_TABLE, HistoryEntry, ImportReport,

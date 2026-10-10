@@ -9,10 +9,27 @@
 //! belongs in the polish phase after the text-only flow is in your
 //! hands.
 
+mod features;
+mod graph;
+pub mod import;
+mod links;
+mod related;
+mod store;
+#[cfg(test)]
+mod tab_tests;
+mod templates;
+#[cfg(test)]
+mod test_support;
+mod vault;
+
+pub use import::{ImportOptions, ImportReport, import_dir};
+pub use links::{CodeHit, CodeLookup, WorkspaceCode};
+pub use store::NoteStore;
+
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -69,6 +86,14 @@ struct NotePayload {
     category: Option<String>,
     created_at: i64,
     updated_at: i64,
+    /// The file an import read this note from (absolute): a re-import of
+    /// the same file updates the note instead of adding another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_path: Option<String>,
+    /// A vault conflict copy (`<title> (disk)`): flagged `!` in the list
+    /// until it is edited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    conflict: bool,
 }
 
 /// Metadata for one attached image. The bytes live in the sibling
@@ -105,12 +130,16 @@ struct NoteSummary {
     /// Empty string when the note has no category. Sorted in
     /// `reload()` so same-category notes cluster in the list.
     category: String,
+    /// A vault conflict copy.
+    conflict: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pane {
     List,
     Detail,
+    /// The Links section under the detail: backlinks and Related.
+    Links,
 }
 
 enum Mode {
@@ -118,7 +147,6 @@ enum Mode {
     Editing(EditState),
     Filter(String),
     Search(SearchState),
-    DeleteConfirm(String),
     /// `t` chord in browse mode opens an inline prompt. Each
     /// keystroke narrows the visible list to notes whose tags
     /// contain (substring, case-insensitive) the typed query.
@@ -141,6 +169,16 @@ enum Mode {
     /// `d` in detail focus followed by a digit (0–9) removes the
     /// Nth attachment from the focused note. Esc cancels.
     DetachPending,
+    /// `I`: a folder to import (category from the folder path).
+    ImportPrompt(String),
+    /// `T`: the trash (restore / purge).
+    Trash(features::TrashView),
+    /// `x` in the trash: purge this note for good? (`y`).
+    PurgeConfirm(String),
+    /// `G`: the note's link graph.
+    Graph(features::GraphView),
+    /// `n` with templates: pick one, `(blank)` first.
+    TemplatePick(features::TemplatePick),
 }
 
 struct EditState {
@@ -229,6 +267,38 @@ pub struct NotesTab {
     /// The DB view has been shown: from then on its channels are
     /// drained every loop, so a write finishing elsewhere still lands.
     db_seen: bool,
+
+    /// The same handles as one store (the importer, the vault, the trash).
+    store: NoteStore,
+    /// Files and symbols for code links, code chunks for Related: the
+    /// session's workspace (`with_session`), or a test double.
+    code: Option<Arc<dyn CodeLookup>>,
+    /// `[notes]`.
+    notes_cfg: kludge_config::NotesConfig,
+    /// The vault worker, while `[notes] vault` is set (shared per folder).
+    vault: Option<Arc<vault::VaultSync>>,
+    /// The vault generation this tab has reloaded for.
+    vault_gen: u64,
+    /// The vault status line this tab has shown.
+    vault_status_seq: u64,
+    /// The trash was purged by age (once per tab).
+    purged: bool,
+    /// `[editor] leader`: a replayed leader then `d` is the daily note.
+    leader: char,
+    /// The leader was replayed to the tab: the next key may be its chord.
+    leader_armed: bool,
+    /// Every linking line, by lowercased target title.
+    backlink_lines: HashMap<String, Vec<features::Backlink>>,
+    /// The Links section's cursor.
+    links_cursor: usize,
+    /// Related for the focused note.
+    related: related::Related,
+    /// The note Related was last scheduled for.
+    related_for: Option<String>,
+    /// A Related refresh waiting out the debounce.
+    related_due: Option<(String, Instant)>,
+    /// The `[[` autocomplete popup over the editor.
+    complete: Option<features::Autocomplete>,
 }
 
 /// The Notes tab's two views.
@@ -239,7 +309,10 @@ pub enum NotesView {
 }
 
 enum Msg {
-    SearchResults { query: String, hits: Vec<NoteSummary> },
+    SearchResults {
+        query: String,
+        hits: Vec<NoteSummary>,
+    },
     /// Sent by future async paths (image upload, big-body save) when
     /// the store has been mutated and the list pane needs to refresh.
     #[allow(dead_code)]
@@ -248,6 +321,13 @@ enum Msg {
     /// for v2 (image-attachment upload, etc.).
     #[allow(dead_code)]
     Status(String),
+    /// Related for note `id`: notes, code, how long it took (ms).
+    Related {
+        id: String,
+        result: Result<(Vec<related::NoteHit>, Vec<links::CodeHit>, u128), String>,
+    },
+    /// An `I` import finished.
+    Imported(Result<ImportReport, String>),
 }
 
 impl NotesTab {
@@ -259,7 +339,23 @@ impl NotesTab {
         picker: ratatui_image::picker::Picker,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let store = NoteStore::new(kv.clone(), vec.clone(), embedder.clone(), rt.clone());
         let mut tab = Self {
+            store,
+            code: None,
+            notes_cfg: kludge_config::NotesConfig::default(),
+            vault: None,
+            vault_gen: 0,
+            vault_status_seq: 0,
+            purged: false,
+            leader: ' ',
+            leader_armed: false,
+            backlink_lines: HashMap::new(),
+            links_cursor: 0,
+            related: related::Related::None,
+            related_for: None,
+            related_due: None,
+            complete: None,
             kv,
             vec,
             embedder,
@@ -318,10 +414,7 @@ impl NotesTab {
                     if !body.is_empty() && !body.ends_with('\n') {
                         body.push('\n');
                     }
-                    body.push_str(&format!(
-                        "![{}](kludge://image/{})\n",
-                        att.alt, att.id,
-                    ));
+                    body.push_str(&format!("![{}](kludge://image/{})\n", att.alt, att.id,));
                     changed = true;
                 }
             }
@@ -343,16 +436,16 @@ impl NotesTab {
         }
         let detail = match failed {
             0 => format!("migrated {n} note(s): injected inline image ref(s)"),
-            _ => format!(
-                "migrated {} note(s) | {failed} failed",
-                n - failed
-            ),
+            _ => format!("migrated {} note(s) | {failed} failed", n - failed),
         };
         self.last_status = Some(detail);
     }
 
     fn reload(&mut self) {
-        let raw = self.vec.list(NOTES_TABLE, 1024).unwrap_or_default();
+        let raw = self
+            .vec
+            .list(NOTES_TABLE, store::LIST_LIMIT)
+            .unwrap_or_default();
         let mut notes: Vec<NoteSummary> = Vec::with_capacity(raw.len());
         let mut details: HashMap<String, NotePayload> = HashMap::with_capacity(raw.len());
         for (id, payload) in raw {
@@ -367,6 +460,7 @@ impl NotesTab {
                 tags: p.tags.clone(),
                 pinned: p.pinned,
                 category: p.category.clone().unwrap_or_default(),
+                conflict: p.conflict,
             });
             details.insert(id, p);
         }
@@ -384,6 +478,7 @@ impl NotesTab {
         });
         self.notes = notes;
         self.backlinks = build_backlinks(details.values().map(|p| (&p.title, &p.body_md)));
+        self.backlink_lines = features::build_backlink_lines(details.iter());
         self.details = details;
         if self.list_cursor >= self.notes.len() {
             self.list_cursor = self.notes.len().saturating_sub(1);
@@ -394,12 +489,25 @@ impl NotesTab {
     fn refresh_detail(&mut self) {
         let Some(summary) = self.notes.get(self.list_cursor) else {
             self.detail = None;
+            self.schedule_related();
             return;
         };
         // Cache hit: `reload()` populated `details` from the same
         // `vec.list` call that built `notes`, so cursor moves are a
         // HashMap lookup instead of a per-keystroke 1024-row scan.
+        let same = self
+            .detail
+            .as_ref()
+            .zip(self.details.get(&summary.id))
+            .is_some_and(|(a, b)| a.title == b.title && a.body_md == b.body_md);
         self.detail = self.details.get(&summary.id).cloned();
+        if !same {
+            self.links_cursor = 0;
+            if self.related_for.as_deref() != Some(summary.id.as_str()) {
+                self.related = related::Related::None;
+            }
+        }
+        self.schedule_related();
     }
 
     /// Merge async search results / reload requests / status. Called from
@@ -421,6 +529,8 @@ impl NotesTab {
                 }
                 Msg::Reload => self.reload(),
                 Msg::Status(s) => self.last_status = Some(s),
+                Msg::Related { id, result } => self.merge_related(id, result),
+                Msg::Imported(r) => self.merge_import(r),
             }
         }
         changed
@@ -429,11 +539,16 @@ impl NotesTab {
     // -- actions -----------------------------------------------------
 
     fn start_new(&mut self) {
-        let template = "# Untitled\n\n".to_string();
-        let mut buffer = Buffer::scratch_host_persisted("[new note]".into(), template);
+        self.open_new_editor("# Untitled\n\n".to_string());
+    }
+
+    /// The editor on a new (unsaved) note holding `text`.
+    fn open_new_editor(&mut self, text: String) {
+        let mut buffer = Buffer::scratch_host_persisted("[new note]".into(), text);
         // Notes are markdown; the `[new note]` label has no extension to
         // resolve a grammar from.
         buffer.syntax_ext = Some("md".into());
+        self.complete = None;
         self.mode = Mode::Editing(EditState {
             note_id: None,
             buffer,
@@ -459,6 +574,7 @@ impl NotesTab {
             composed,
         );
         buffer.syntax_ext = Some("md".into());
+        self.complete = None;
         self.mode = Mode::Editing(EditState {
             note_id: Some(summary.id),
             buffer,
@@ -523,6 +639,7 @@ impl NotesTab {
             .get(&id)
             .map(|p| p.attachments.clone())
             .unwrap_or_default();
+        let source_path = self.details.get(&id).and_then(|p| p.source_path.clone());
         let payload = NotePayload {
             title: title.clone(),
             body_md: body.clone(),
@@ -532,6 +649,9 @@ impl NotesTab {
             category,
             created_at,
             updated_at: now,
+            source_path,
+            // Edited: the conflict copy is resolved.
+            conflict: false,
         };
         let embed_input = format!("{title}\n{body}");
         let embed = match self
@@ -567,15 +687,7 @@ impl NotesTab {
             self.list_cursor = pos;
             self.refresh_detail();
         }
-    }
-
-    fn confirm_delete(&mut self, id: String) {
-        if let Err(e) = self.vec.delete(NOTES_TABLE, &[id.clone()]) {
-            self.last_status = Some(format!("delete failed: {e}"));
-            return;
-        }
-        self.last_status = Some("note deleted".into());
-        self.reload();
+        self.after_write();
     }
 
     fn start_search(&mut self) {
@@ -589,7 +701,9 @@ impl NotesTab {
     }
 
     fn submit_search(&mut self) {
-        let Mode::Search(s) = &mut self.mode else { return };
+        let Mode::Search(s) = &mut self.mode else {
+            return;
+        };
         if s.query.trim().is_empty() {
             return;
         }
@@ -598,8 +712,11 @@ impl NotesTab {
         let tx = self.tx.clone();
         let embedder = self.embedder.clone();
         let vec = self.vec.clone();
-        self.rt.spawn(async move {
-            let q = match embedder.embed(&query).await {
+        // The blocking pool: the store's calls `block_on` the runtime,
+        // which panics from inside an async task.
+        let handle = self.rt.clone();
+        self.rt.spawn_blocking(move || {
+            let q = match handle.block_on(embedder.embed(&query)) {
                 Ok(v) => v,
                 Err(_) => {
                     let _ = tx.send(Msg::SearchResults {
@@ -622,6 +739,7 @@ impl NotesTab {
                         tags: p.tags,
                         pinned: p.pinned,
                         category: p.category.unwrap_or_default(),
+                        conflict: p.conflict,
                     })
                 })
                 .collect();
@@ -642,26 +760,36 @@ impl NotesTab {
                 self.list_cursor = 0;
                 self.refresh_detail();
             }
-            KeyCode::Char('G') | KeyCode::End => {
+            // `G` is the graph (from the list); `End` is the bottom.
+            KeyCode::End => {
                 self.list_cursor = self.notes.len().saturating_sub(1);
                 self.refresh_detail();
             }
+            KeyCode::Char('G') => self.open_graph(),
             KeyCode::Char('h') | KeyCode::Left => self.focus = Pane::List,
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.focus = Pane::Detail,
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     Pane::List => Pane::Detail,
-                    Pane::Detail => Pane::List,
+                    Pane::Detail => Pane::Links,
+                    Pane::Links => Pane::List,
                 };
             }
-            KeyCode::Char('n') => self.start_new(),
+            // `b`: the Links section (backlinks, Related).
+            KeyCode::Char('b') => self.focus = Pane::Links,
+            KeyCode::Char('n') => self.start_new_or_pick(),
             KeyCode::Char('e') => self.start_edit(),
-            KeyCode::Char('d') => {
-                if let Some(s) = self.notes.get(self.list_cursor) {
-                    self.mode = Mode::DeleteConfirm(s.id.clone());
+            // `d`: to the trash (`T` lists it; `r` there restores).
+            KeyCode::Char('d') => self.trash_at_cursor(),
+            KeyCode::Char('T') => self.open_trash(),
+            KeyCode::Char('I') => self.mode = Mode::ImportPrompt(String::new()),
+            KeyCode::Char('L') => self.load_embedder(),
+            KeyCode::Char('R') => {
+                self.reload();
+                if let Some(v) = &self.vault {
+                    v.sync();
                 }
             }
-            KeyCode::Char('R') => self.reload(),
             // `r`: the detail's raw markdown / rendered view.
             KeyCode::Char('r') => self.toggle_raw(),
             // `O`: the note in the external markdown viewer.
@@ -697,8 +825,7 @@ impl NotesTab {
                 if self.detail.is_some() {
                     self.mode = Mode::AttachPrompt(String::new());
                 } else {
-                    self.last_status =
-                        Some("no note selected to attach to".into());
+                    self.last_status = Some("no note selected to attach to".into());
                 }
             }
             // `a` then a digit removes the Nth attachment. From the list:
@@ -708,8 +835,7 @@ impl NotesTab {
                 if self.detail_has_attachments() {
                     self.mode = Mode::DetachPending;
                 } else {
-                    self.last_status =
-                        Some("no attachments on this note".into());
+                    self.last_status = Some("no attachments on this note".into());
                 }
             }
             _ => {}
@@ -778,7 +904,11 @@ impl NotesTab {
             return;
         };
         let slug = slugify_title(&d.title);
-        let slug = if slug.is_empty() { "note".to_string() } else { slug };
+        let slug = if slug.is_empty() {
+            "note".to_string()
+        } else {
+            slug
+        };
         let path = std::env::temp_dir()
             .join("kludge-notes")
             .join(format!("{slug}.md"));
@@ -804,6 +934,11 @@ impl NotesTab {
     /// The session this tab belongs to: its child env goes to what `O`
     /// launches.
     pub fn with_session(mut self, ctx: SessionCtx) -> Self {
+        // Code links and Related's code chunks: the session's workspace.
+        self.code = Some(Arc::new(WorkspaceCode::new(
+            ctx.cwd_buf(),
+            self.vec.clone(),
+        )));
         self.session = Some(ctx);
         self
     }
@@ -823,6 +958,12 @@ impl NotesTab {
         let Some(pane) = self.detail_front() else {
             return false;
         };
+        // `gf`: follow the link under the cursor (vim's "go to file").
+        if pane.view.keys.pending() == Some('g') && k.code == KeyCode::Char('f') {
+            pane.view.keys.clear_pending();
+            self.follow_link();
+            return true;
+        }
         if !pane.busy() {
             match k.code {
                 KeyCode::Char('h') | KeyCode::Left if pane.at_left_edge() => {
@@ -833,7 +974,8 @@ impl NotesTab {
                     self.start_edit();
                     return true;
                 }
-                KeyCode::Tab | KeyCode::Char('f' | 'P' | 't' | 'C' | 's' | 'R' | 'r' | 'O') => {
+                KeyCode::Tab
+                | KeyCode::Char('f' | 'P' | 't' | 'C' | 's' | 'R' | 'r' | 'O' | 'T' | 'L') => {
                     return false;
                 }
                 _ => {}
@@ -865,40 +1007,6 @@ impl NotesTab {
             .as_ref()
             .map(|d| !d.attachments.is_empty())
             .unwrap_or(false)
-    }
-
-    /// Jump to the note referenced by the first `[[link]]` in
-    /// the current note's body. If there are multiple links and
-    /// none are unique → just take the first; v2 can add a
-    /// proper picker. No links / no current note → status hint.
-    fn follow_link(&mut self) {
-        let Some(detail) = self.detail.as_ref() else {
-            return;
-        };
-        let links = extract_wiki_links(&detail.body_md);
-        if links.is_empty() {
-            self.last_status = Some("no [[wiki-links]] in this note".into());
-            return;
-        }
-        for link in &links {
-            let target = link.trim().to_lowercase();
-            if let Some(pos) = self
-                .notes
-                .iter()
-                .position(|n| n.title.to_lowercase() == target)
-            {
-                self.list_cursor = pos;
-                self.refresh_detail();
-                self.last_status = Some(format!("-> {}", self.notes[pos].title));
-                return;
-            }
-        }
-        // No resolvable link — surface which titles were tried.
-        let attempted: Vec<&str> = links.iter().map(String::as_str).take(3).collect();
-        self.last_status = Some(format!(
-            "no matching note for: {}",
-            attempted.join(", ")
-        ));
     }
 
     /// Flip the pinned state on the note under the cursor. Reloads
@@ -945,7 +1053,11 @@ impl NotesTab {
         }
         self.last_status = Some(format!(
             "{} {}",
-            if new_payload.pinned { "pinned" } else { "unpinned" },
+            if new_payload.pinned {
+                "pinned"
+            } else {
+                "unpinned"
+            },
             new_payload.title,
         ));
         self.reload();
@@ -956,10 +1068,13 @@ impl NotesTab {
             self.list_cursor = pos;
             self.refresh_detail();
         }
+        self.after_write();
     }
 
     fn handle_tag_filter_key(&mut self, code: KeyCode) {
-        let Mode::TagFilter(buf) = &mut self.mode else { return };
+        let Mode::TagFilter(buf) = &mut self.mode else {
+            return;
+        };
         match code {
             KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Browse,
             KeyCode::Backspace => {
@@ -971,7 +1086,9 @@ impl NotesTab {
     }
 
     fn handle_category_filter_key(&mut self, code: KeyCode) {
-        let Mode::CategoryFilter(buf) = &mut self.mode else { return };
+        let Mode::CategoryFilter(buf) = &mut self.mode else {
+            return;
+        };
         match code {
             KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Browse,
             KeyCode::Backspace => {
@@ -983,7 +1100,9 @@ impl NotesTab {
     }
 
     fn handle_export_prompt_key(&mut self, code: KeyCode) {
-        let Mode::ExportPrompt(buf) = &mut self.mode else { return };
+        let Mode::ExportPrompt(buf) = &mut self.mode else {
+            return;
+        };
         match code {
             KeyCode::Esc => self.mode = Mode::Browse,
             KeyCode::Enter => {
@@ -1000,7 +1119,9 @@ impl NotesTab {
     }
 
     fn handle_attach_prompt_key(&mut self, code: KeyCode) {
-        let Mode::AttachPrompt(buf) = &mut self.mode else { return };
+        let Mode::AttachPrompt(buf) = &mut self.mode else {
+            return;
+        };
         match code {
             KeyCode::Esc => self.mode = Mode::Browse,
             KeyCode::Enter => {
@@ -1041,8 +1162,7 @@ impl NotesTab {
         let bytes = match std::fs::read(&p) {
             Ok(b) => b,
             Err(e) => {
-                self.last_status =
-                    Some(format!("attach: read {}: {e}", p.display()));
+                self.last_status = Some(format!("attach: read {}: {e}", p.display()));
                 return;
             }
         };
@@ -1056,15 +1176,14 @@ impl NotesTab {
         }
         // Decode once to capture dimensions + mime hint. The bytes
         // are stored as-is — we never re-encode.
-        let reader = match image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                self.last_status = Some(format!("attach: format probe failed: {e}"));
-                return;
-            }
-        };
+        let reader =
+            match image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.last_status = Some(format!("attach: format probe failed: {e}"));
+                    return;
+                }
+            };
         let kind = reader
             .format()
             .map(|f| format!("image/{}", format!("{f:?}").to_lowercase()))
@@ -1080,11 +1199,7 @@ impl NotesTab {
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let digest = hasher.finalize();
-        let id: String = digest
-            .iter()
-            .take(8)
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let id: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
         if let Err(e) = self.kv.put(IMAGES_TABLE, id.as_bytes(), &bytes) {
             self.last_status = Some(format!("attach: kv put: {e}"));
             return;
@@ -1127,8 +1242,10 @@ impl NotesTab {
         payload.updated_at = now_secs();
         match self.reembed_and_upsert(&note_id, &payload) {
             Ok(()) => {
-                self.last_status =
-                    Some(format!("attached {alt} ({w}x{h} | {} KB)", bytes_len / 1024));
+                self.last_status = Some(format!(
+                    "attached {alt} ({w}x{h} | {} KB)",
+                    bytes_len / 1024
+                ));
             }
             Err(e) => {
                 self.last_status = Some(format!("attach: upsert failed: {e}"));
@@ -1172,8 +1289,7 @@ impl NotesTab {
         payload.updated_at = now_secs();
         match self.reembed_and_upsert(&note_id, &payload) {
             Ok(()) => {
-                self.last_status =
-                    Some(format!("detached {} ({})", removed.alt, removed.id));
+                self.last_status = Some(format!("detached {} ({})", removed.alt, removed.id));
             }
             Err(e) => {
                 self.last_status = Some(format!("detach: upsert failed: {e}"));
@@ -1196,8 +1312,7 @@ impl NotesTab {
             .rt
             .block_on(async { self.embedder.embed(&embed_input).await })
             .map_err(|e| format!("embed: {e}"))?;
-        let payload_json =
-            serde_json::to_value(payload).map_err(|e| format!("serialize: {e}"))?;
+        let payload_json = serde_json::to_value(payload).map_err(|e| format!("serialize: {e}"))?;
         let row = VectorRow {
             id: id.to_string(),
             embedding: embed,
@@ -1208,6 +1323,7 @@ impl NotesTab {
             .map_err(|e| format!("upsert: {e}"))?;
         self.details.insert(id.to_string(), payload.clone());
         self.detail = Some(payload.clone());
+        self.after_write();
         Ok(())
     }
 
@@ -1269,7 +1385,9 @@ impl NotesTab {
     }
 
     fn handle_filter_key(&mut self, code: KeyCode) {
-        let Mode::Filter(buf) = &mut self.mode else { return };
+        let Mode::Filter(buf) = &mut self.mode else {
+            return;
+        };
         match code {
             KeyCode::Esc => self.mode = Mode::Browse,
             KeyCode::Enter => self.mode = Mode::Browse,
@@ -1282,7 +1400,9 @@ impl NotesTab {
     }
 
     fn handle_search_key(&mut self, code: KeyCode) {
-        let Mode::Search(s) = &mut self.mode else { return };
+        let Mode::Search(s) = &mut self.mode else {
+            return;
+        };
         match code {
             KeyCode::Esc => self.mode = Mode::Browse,
             KeyCode::Enter => self.submit_search(),
@@ -1299,21 +1419,6 @@ impl NotesTab {
             }
             KeyCode::Char(c) => s.query.push(c),
             _ => {}
-        }
-    }
-
-    fn handle_confirm_key(&mut self, code: KeyCode) {
-        let id = if let Mode::DeleteConfirm(id) = &self.mode {
-            id.clone()
-        } else {
-            return;
-        };
-        match code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.confirm_delete(id);
-                self.mode = Mode::Browse;
-            }
-            _ => self.mode = Mode::Browse,
         }
     }
 
@@ -1351,10 +1456,7 @@ impl NotesTab {
                 // Empty tag query matches every note (so opening
                 // `t` doesn't immediately blank the list).
                 Some(f) if f.is_empty() => true,
-                Some(f) => n
-                    .tags
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(f)),
+                Some(f) => n.tags.iter().any(|t| t.to_lowercase().contains(f)),
                 None => true,
             })
             .filter(|n| match category_filter.as_deref() {
@@ -1414,6 +1516,10 @@ impl NotesTab {
                 if n.pinned {
                     spans.push(Span::styled("* ", Style::default().fg(Color::LightYellow)));
                 }
+                // A vault conflict copy, until it is edited.
+                if n.conflict {
+                    spans.push(Span::styled("! ", Style::default().fg(Color::LightRed)));
+                }
                 // Category prefix: dim magenta, slash-delimited
                 // hierarchy. Notes without a category show no prefix
                 // so uncategorized list rows stay clean.
@@ -1445,14 +1551,12 @@ impl NotesTab {
             _ => self.list_cursor,
         };
         state.select(Some(cursor.min(items.len().saturating_sub(1))));
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::LightCyan)
-                    .add_modifier(Modifier::BOLD),
-            );
+        let list = List::new(items).block(block).highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        );
         frame.render_stateful_widget(list, area, &mut state);
     }
 
@@ -1472,9 +1576,7 @@ impl NotesTab {
                         .unwrap_or_default();
                     (h.title.clone(), h.snippet.clone(), atts)
                 }
-                (_, Some(d)) => {
-                    (d.title.clone(), d.body_md.clone(), d.attachments.clone())
-                }
+                (_, Some(d)) => (d.title.clone(), d.body_md.clone(), d.attachments.clone()),
                 _ => return self.render_empty_detail(frame, area, focused),
             };
         let display_title = if title.is_empty() {
@@ -1515,20 +1617,15 @@ impl NotesTab {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // Pre-compute the backlinks footer for the focused note (if
-        // any). Splitting the inner rect here means the body gets a
-        // smaller area and naturally stops shy of the footer rather
-        // than overlapping it.
-        let footer_lines = self.backlinks_lines(&display_title);
-        let footer_height = footer_lines.len() as u16;
-        let (body_area, footer_area) = if footer_height > 0
-            && inner.height > footer_height + 2
-        {
-            let chunks = Layout::vertical([
-                Constraint::Fill(1),
-                Constraint::Length(footer_height),
-            ])
-            .split(inner);
+        // The Links section (backlinks with their lines, Related) under
+        // the body, when the pane has the room; the body takes the rest.
+        let searching = matches!(&self.mode, Mode::Search(s) if !s.hits.is_empty());
+        let want = if searching { 0 } else { self.links_height() };
+        let cap = inner.height.saturating_mul(2) / 5;
+        let links_h = want.min(cap);
+        let (body_area, footer_area) = if links_h >= 2 && inner.height >= 8 {
+            let chunks =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(links_h)]).split(inner);
             (chunks[0], Some(chunks[1]))
         } else {
             (inner, None)
@@ -1568,41 +1665,8 @@ impl NotesTab {
         }
 
         if let Some(rect) = footer_area {
-            frame.render_widget(Paragraph::new(footer_lines), rect);
+            self.render_links(frame, rect);
         }
-    }
-
-    /// Build the backlinks footer text for `title`. Empty when no
-    /// other note links to this one; otherwise one header line plus
-    /// one indented row per source. The list is intentionally flat
-    /// — the user can press `f` once they're in the source note to
-    /// follow the original `[[link]]` back if they want.
-    fn backlinks_lines(&self, title: &str) -> Vec<Line<'static>> {
-        if title.is_empty() {
-            return Vec::new();
-        }
-        let key = title.to_lowercase();
-        let Some(sources) = self.backlinks.get(&key) else {
-            return Vec::new();
-        };
-        if sources.is_empty() {
-            return Vec::new();
-        }
-        let mut out: Vec<Line<'static>> = Vec::with_capacity(sources.len() + 1);
-        out.push(Line::from(Span::styled(
-            format!("<- backlinks ({})", sources.len()),
-            Style::default().fg(Color::LightMagenta).bold(),
-        )));
-        for src in sources {
-            out.push(Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(
-                    src.clone(),
-                    Style::default().fg(Color::LightCyan).underlined(),
-                ),
-            ]));
-        }
-        out
     }
 
     /// Walk the parsed body segments, layouting them top-down inside
@@ -1619,11 +1683,8 @@ impl NotesTab {
     ) {
         use ratatui_image::StatefulImage;
         const IMG_ROWS: u16 = 10;
-        let known_titles: BTreeSet<String> = self
-            .notes
-            .iter()
-            .map(|n| n.title.to_lowercase())
-            .collect();
+        let known_titles: BTreeSet<String> =
+            self.notes.iter().map(|n| n.title.to_lowercase()).collect();
         let mut y = area.y;
         let bottom = area.y + area.height;
         for (i, seg) in segments.iter().enumerate() {
@@ -1667,8 +1728,8 @@ impl NotesTab {
                         width: area.width,
                         height,
                     };
-                    let p = Paragraph::new(ratatui::text::Text::from(lines))
-                        .wrap(Wrap { trim: false });
+                    let p =
+                        Paragraph::new(ratatui::text::Text::from(lines)).wrap(Wrap { trim: false });
                     frame.render_widget(p, rect);
                     y += height;
                 }
@@ -1682,7 +1743,12 @@ impl NotesTab {
                         ));
                         frame.render_widget(
                             p,
-                            Rect { x: area.x, y, width: area.width, height: 1 },
+                            Rect {
+                                x: area.x,
+                                y,
+                                width: area.width,
+                                height: 1,
+                            },
                         );
                         y += 1;
                         continue;
@@ -1706,11 +1772,7 @@ impl NotesTab {
                         }
                     }
                     if let Some(proto) = self.image_cache.get_mut(&id_key) {
-                        frame.render_stateful_widget(
-                            StatefulImage::default(),
-                            img_area,
-                            proto,
-                        );
+                        frame.render_stateful_widget(StatefulImage::default(), img_area, proto);
                     } else {
                         let p = Paragraph::new(Span::styled(
                             format!("  [missing image: {id}]"),
@@ -1721,7 +1783,11 @@ impl NotesTab {
                     let caption_text = match att {
                         Some(a) => format!(
                             "  {} | {}x{} | {} KB",
-                            if !alt.is_empty() { alt.as_str() } else { a.alt.as_str() },
+                            if !alt.is_empty() {
+                                alt.as_str()
+                            } else {
+                                a.alt.as_str()
+                            },
                             a.width,
                             a.height,
                             a.bytes_len / 1024,
@@ -1744,10 +1810,7 @@ impl NotesTab {
     /// Decode a stored image into a `StatefulProtocol` via the
     /// tab's `Picker`. Returns None when the row is missing from
     /// the KV table or the bytes don't decode.
-    fn decode_attachment(
-        &self,
-        id: &str,
-    ) -> Option<ratatui_image::protocol::StatefulProtocol> {
+    fn decode_attachment(&self, id: &str) -> Option<ratatui_image::protocol::StatefulProtocol> {
         let bytes = self.kv.get(IMAGES_TABLE, id.as_bytes()).ok().flatten()?;
         let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()
@@ -1781,6 +1844,7 @@ impl NotesTab {
     /// Merge async results here, every loop — never in `render`.
     fn notes_poll(&mut self) -> bool {
         let mut changed = self.drain_async();
+        changed |= self.poll_features();
         if let Some(r) = self.launch.as_ref().and_then(Launch::poll) {
             self.launch = None;
             self.last_status = Some(match r {
@@ -1802,6 +1866,7 @@ impl NotesTab {
             if let Mode::Editing(state) = &mut self.mode {
                 state.buffer.render_with_focus(frame, popup, true);
             }
+            self.render_autocomplete(frame, popup);
             return;
         }
         let cols = Layout::default()
@@ -1854,27 +1919,63 @@ impl NotesTab {
             let col = " vector> ".len() + Span::raw(s.query.as_str()).width();
             kludge_tab_api::place_cursor_at_col(frame, prompt_rect, col);
         }
-        if let Mode::DeleteConfirm(_) = &self.mode {
-            let popup = centered_rect(50, 12, area);
-            kludge_tab_api::overlay::clear(frame, popup);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title("delete note?")
-                .border_style(Style::default().fg(Color::LightRed));
-            let inner = block.inner(popup);
-            frame.render_widget(block, popup);
-            let p = Paragraph::new("press y to confirm, any other key to cancel")
-                .wrap(Wrap { trim: true });
-            frame.render_widget(p, inner);
+        if let Mode::ImportPrompt(s) = &self.mode {
+            let prompt_rect = Rect {
+                x: cols[0].x + 1,
+                y: cols[0].y + cols[0].height.saturating_sub(2),
+                width: cols[0].width.saturating_sub(2),
+                height: 1,
+            };
+            let p = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " import folder> ",
+                    Style::default().bg(Color::LightMagenta).fg(Color::Black),
+                ),
+                Span::raw(s.clone()),
+            ]));
+            kludge_tab_api::overlay::clear(frame, prompt_rect);
+            frame.render_widget(p, prompt_rect);
+            let col = " import folder> ".len() + Span::raw(s.as_str()).width();
+            kludge_tab_api::place_cursor_at_col(frame, prompt_rect, col);
+        }
+        match &self.mode {
+            Mode::Trash(_) => self.render_trash(frame, area),
+            Mode::Graph(_) => self.render_graph(frame, area),
+            Mode::TemplatePick(_) => self.render_template_pick(frame, area),
+            Mode::PurgeConfirm(_) => {
+                let popup = centered_rect(50, 12, area);
+                kludge_tab_api::overlay::clear(frame, popup);
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title("purge for good?")
+                    .border_style(Style::default().fg(Color::LightRed));
+                let inner = block.inner(popup);
+                frame.render_widget(block, popup);
+                let p =
+                    Paragraph::new("press y to delete the note for good, any other key to keep it")
+                        .wrap(Wrap { trim: true });
+                frame.render_widget(p, inner);
+            }
+            _ => {}
         }
     }
 
     fn notes_handle_event(&mut self, event: &Event) {
-        // Editing mode: the Buffer takes every key.
+        // Editing mode: the Buffer takes every key (the `[[` popup first).
+        if matches!(self.mode, Mode::Editing(_))
+            && let Event::Key(k) = event
+            && k.kind == KeyEventKind::Press
+            && self.autocomplete_key(k)
+        {
+            return;
+        }
         if let Mode::Editing(state) = &mut self.mode {
             let outcome = state.buffer.handle_event_closing_on_esc(event);
             match outcome {
-                EditOutcome::Continue => return,
+                EditOutcome::Continue => {
+                    self.update_autocomplete();
+                    return;
+                }
                 EditOutcome::Command(cmd) => {
                     // `:export <path>` writes the current buffer
                     // to `<path>.md`. Handled here (vs. inside
@@ -1885,19 +1986,16 @@ impl NotesTab {
                     if let Some(rest) = cmd.strip_prefix(":export") {
                         let arg = rest.trim();
                         if arg.is_empty() {
-                            state
-                                .buffer
-                                .set_status_info(":export needs a path");
+                            state.buffer.set_status_info(":export needs a path");
                         } else {
                             let body = state.buffer.text();
                             match export_buffer_to_path(arg, &body) {
-                                Ok(path) => state.buffer.set_status_info(&format!(
-                                    "wrote {}",
-                                    path.display()
-                                )),
-                                Err(e) => state
+                                Ok(path) => state
                                     .buffer
-                                    .set_status_info(&format!("export failed: {e}")),
+                                    .set_status_info(&format!("wrote {}", path.display())),
+                                Err(e) => {
+                                    state.buffer.set_status_info(&format!("export failed: {e}"))
+                                }
                             }
                         }
                         return;
@@ -1916,6 +2014,7 @@ impl NotesTab {
                         Mode::Editing(s) => s,
                         _ => return,
                     };
+                    self.complete = None;
                     self.finalize_edit(state, force);
                     return;
                 }
@@ -1928,8 +2027,10 @@ impl NotesTab {
                 | Mode::TagFilter(buf)
                 | Mode::CategoryFilter(buf)
                 | Mode::ExportPrompt(buf)
-                | Mode::AttachPrompt(buf) => buf.push_str(&line),
+                | Mode::AttachPrompt(buf)
+                | Mode::ImportPrompt(buf) => buf.push_str(&line),
                 Mode::Search(s) => s.query.push_str(&line),
+                Mode::Graph(g) if g.typing => g.filter.push_str(&line),
                 _ => {}
             }
             return;
@@ -1938,14 +2039,36 @@ impl NotesTab {
         if k.kind != KeyEventKind::Press {
             return;
         }
+        // `<leader> d`: the shell replays a non-chord leader to the tab,
+        // then the key - the leader arms, the next key decides.
+        if matches!(self.mode, Mode::Browse) {
+            let plain = !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if plain && k.code == KeyCode::Char(self.leader) {
+                self.leader_armed = true;
+                return;
+            }
+            if std::mem::take(&mut self.leader_armed) && plain && k.code == KeyCode::Char('d') {
+                self.open_daily();
+                return;
+            }
+        }
         if self.notes_viewer_focused() && self.detail_view_key(k) {
             return;
+        }
+        if matches!(self.mode, Mode::Browse) && self.focus == Pane::Links {
+            return self.handle_links_key(k.code);
         }
         match &self.mode {
             Mode::Browse => self.handle_browse_key(k.code),
             Mode::Filter(_) => self.handle_filter_key(k.code),
             Mode::Search(_) => self.handle_search_key(k.code),
-            Mode::DeleteConfirm(_) => self.handle_confirm_key(k.code),
+            Mode::ImportPrompt(_) => self.handle_import_prompt_key(k.code),
+            Mode::Trash(_) => self.handle_trash_key(k.code),
+            Mode::PurgeConfirm(_) => self.handle_purge_key(k.code),
+            Mode::Graph(_) => self.handle_graph_key(k.code),
+            Mode::TemplatePick(_) => self.handle_template_key(k.code),
             Mode::TagFilter(_) => self.handle_tag_filter_key(k.code),
             Mode::CategoryFilter(_) => self.handle_category_filter_key(k.code),
             Mode::ExportPrompt(_) => self.handle_export_prompt_key(k.code),
@@ -1983,15 +2106,23 @@ impl NotesTab {
             Mode::ExportPrompt(_) => vec![("Esc", "cancel"), ("Enter", "export here")],
             Mode::AttachPrompt(_) => vec![("Esc", "cancel"), ("Enter", "attach")],
             Mode::DetachPending => vec![("0-9", "remove Nth"), ("Esc", "cancel")],
-            Mode::Search(_) => vec![
-                ("Enter", "run search"),
-                ("Esc", "cancel"),
-            ],
+            Mode::Search(_) => vec![("Enter", "run search"), ("Esc", "cancel")],
+            Mode::ImportPrompt(_) => vec![("Esc", "cancel"), ("Enter", "import")],
+            Mode::Trash(_) => vec![("r", "restore"), ("x", "purge"), ("Esc", "back")],
+            Mode::PurgeConfirm(_) => vec![("y", "purge"), ("other", "keep")],
+            Mode::Graph(_) => vec![("Enter", "jump"), ("/", "filter"), ("Esc", "back")],
+            Mode::TemplatePick(_) => vec![("Enter", "pick"), ("Esc", "cancel")],
             _ => vec![
                 ("n", "new"),
                 ("e", "edit"),
-                ("d", "delete"),
+                ("d", "trash"),
                 ("f", "follow [[link]]"),
+                ("G", "graph"),
+                ("T", "trash list"),
+                ("b", "links"),
+                ("I", "import folder"),
+                ("L", "load embedder"),
+                ("<leader> d", "daily note"),
                 ("i", "attach image"),
                 ("a", "detach"),
                 ("P", "pin"),
@@ -2017,19 +2148,105 @@ impl NotesTab {
                         "detail: h j k l w b e 0 $ gg G { } % v V y yy Y / ? n N",
                         "The detail is a read-only vim viewer over the body (Enter edits; h at column 0 / Esc back; digits are counts there)",
                     ),
-                    ("g/G", "Top / bottom"),
-                    ("n", "New note (from the list)"),
+                    ("g / End", "Top / bottom of the list (G is the graph)"),
+                    (
+                        "n",
+                        "New note (from the list); with notes in the [notes] templates category, a template picker first",
+                    ),
                     ("e", "Edit selected (from the list; Enter in the detail)"),
-                    ("d", "Delete (y to confirm)"),
-                    ("R", "Reload from store"),
+                    ("d", "Move the note to the trash (T lists it)"),
+                    ("R", "Reload from store (and sync the vault)"),
                     ("/", "Substring filter on title"),
                     ("t", "Filter by tag substring"),
-                    ("C", "Filter by category substring (set `category:` in front-matter to assign)"),
+                    (
+                        "C",
+                        "Filter by category substring (set `category:` in front-matter to assign)",
+                    ),
                     ("s", "Vector search prompt"),
                     ("r", "The detail: raw markdown / rendered (the default)"),
                     (
                         "O",
                         "Open the note (exported to a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Notes tab - links",
+                bindings: vec![
+                    (
+                        "f",
+                        "Follow a link: from the list the first that resolves, from the detail the one under the cursor",
+                    ),
+                    (
+                        "gf",
+                        "In the detail: follow the link under the cursor (as f)",
+                    ),
+                    (
+                        "[[Title]] [[Title#Heading]] [[Title|alias]]",
+                        "Note links: the note, at a heading; the alias is the text shown",
+                    ),
+                    (
+                        "[[path/to/file.rs]] [[file.rs#symbol]]",
+                        "Code links: the file (from the workspace root, or the one indexed file ending so), at the symbol's declaration - opens the Editor",
+                    ),
+                    (
+                        "b",
+                        "The Links section: backlinks (the linking note and line), Related notes and code; j / k, Enter opens, h / Esc back",
+                    ),
+                    (
+                        "L",
+                        "Load the embedder: Related (8 nearest notes, 8 nearest code chunks) runs only while it is resident",
+                    ),
+                    (
+                        "G",
+                        "The link graph: the note's neighbourhood two levels deep; Enter jumps, / filters",
+                    ),
+                    (
+                        "[[ (editing)",
+                        "Autocomplete note titles and workspace files: Tab / Down, S-Tab / Up, Enter completes, Esc closes",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Notes tab - trash, templates, daily",
+                bindings: vec![
+                    ("d", "Move the note to the trash"),
+                    (
+                        "T",
+                        "The trash: r / Enter restore, x purge (y confirms), Esc back",
+                    ),
+                    (
+                        "[notes] trash_days",
+                        "Trashed notes older than this are purged when the tab starts (30; 0 = never)",
+                    ),
+                    (
+                        "n",
+                        "With templates ([notes] templates = category, default templates): pick one, (blank) first",
+                    ),
+                    (
+                        "{{date}} {{time}} {{title}}",
+                        "Expanded in a template (YYYY-MM-DD, HH:MM, the new title)",
+                    ),
+                    (
+                        "<leader> d",
+                        "Today's note Daily/YYYY-MM-DD in the editor (the template titled daily seeds a new one)",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Notes tab - import and vault",
+                bindings: vec![
+                    (
+                        "I",
+                        "Import a folder (.md / .markdown / .txt; category from the folder path; images attached; a re-import updates, never duplicates)",
+                    ),
+                    (
+                        "kludge notes import <dir> [--category-from-path] [--dry-run]",
+                        "The same from the command line, with a per-file report",
+                    ),
+                    (
+                        "[notes] vault",
+                        "Every note also a file <vault>/<category>/<slug>.md, synced both ways on a worker; a conflict keeps both (<title> (disk), flagged !)",
                     ),
                 ],
             },
@@ -2041,7 +2258,10 @@ impl NotesTab {
                         "edtui inside the popup - counts, operators, text objects, `.`, `U` redo (the Editor help lists them)",
                     ),
                     (":wq", "Save and close"),
-                    ("Esc", "Insert/visual -> normal; in normal mode, close if clean (as :q)"),
+                    (
+                        "Esc",
+                        "Insert/visual -> normal; in normal mode, close if clean (as :q)",
+                    ),
                     (":q!", "Discard"),
                 ],
             },
@@ -2081,11 +2301,15 @@ impl NotesTab {
                 ("Here: filter", NOTES_FILTER_HERE)
             }
             Mode::Search(_) => ("Here: vector search", NOTES_SEARCH_HERE),
-            Mode::DeleteConfirm(_) => ("Here: delete?", NOTES_CONFIRM_HERE),
-            Mode::ExportPrompt(_) | Mode::AttachPrompt(_) => {
+            Mode::PurgeConfirm(_) => ("Here: purge?", NOTES_PURGE_HERE),
+            Mode::ExportPrompt(_) | Mode::AttachPrompt(_) | Mode::ImportPrompt(_) => {
                 ("Here: path prompt", NOTES_PROMPT_HERE)
             }
             Mode::DetachPending => ("Here: detach an image", NOTES_DETACH_HERE),
+            Mode::Trash(_) => ("Here: trash", NOTES_TRASH_HERE),
+            Mode::Graph(_) => ("Here: link graph", NOTES_GRAPH_HERE),
+            Mode::TemplatePick(_) => ("Here: pick a template", NOTES_TEMPLATE_HERE),
+            Mode::Browse if self.focus == Pane::Links => ("Here: links", NOTES_LINKS_HERE),
             Mode::Browse if self.notes_viewer_focused() => ("Here: note detail", NOTES_DETAIL_HERE),
             Mode::Browse => ("Here: browse", NOTES_BROWSE_HERE),
         }
@@ -2119,9 +2343,27 @@ impl NotesTab {
 const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
     ("j / k", "move", "Cursor in the list"),
     ("h / l", "list / detail", "Focus the list / the detail pane"),
-    ("n", "new", "A new note (inline vim editor)"),
+    (
+        "b",
+        "links",
+        "Focus the Links section (backlinks with their lines, Related notes and code)",
+    ),
+    (
+        "n",
+        "new",
+        "A new note (inline vim editor); with notes in the [notes] templates category, pick a template first",
+    ),
     ("e", "edit", "Edit the selected note"),
-    ("d", "delete", "Delete the note (y to confirm)"),
+    (
+        "d",
+        "trash",
+        "Move the note to the trash (T lists it, r there restores)",
+    ),
+    (
+        "T",
+        "trash list",
+        "The trash: r / Enter restore, x purge for good; purged after [notes] trash_days",
+    ),
     ("/", "filter", "Substring filter on the title"),
     (
         "t / C",
@@ -2129,7 +2371,31 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "Filter by tag / by category path",
     ),
     ("s", "search", "Vector search over every note"),
-    ("f", "follow link", "Follow the [[link]] under the cursor"),
+    (
+        "f",
+        "follow link",
+        "Follow the first [[link]] that resolves: [[Title]], [[Title#Heading]], [[Title|alias]], or code - [[path/file.rs]], [[file.rs#symbol]] open the Editor at the line",
+    ),
+    (
+        "G",
+        "graph",
+        "The note's link graph, two levels deep (links out -> and in <-): Enter jumps, / filters",
+    ),
+    (
+        "L",
+        "load embedder",
+        "Load the embedder so the Related section runs (it only runs while the embedder is resident)",
+    ),
+    (
+        "<leader> d",
+        "daily note",
+        "Today's note, Daily/YYYY-MM-DD, in the editor - from the template titled daily when there is one",
+    ),
+    (
+        "I",
+        "import folder",
+        "Import a folder of .md / .markdown / .txt: category from the folder path, front matter, images, links; a re-import updates",
+    ),
     (
         "i / a",
         "attach / detach",
@@ -2141,7 +2407,11 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "export",
         "Write every note as <slug>.md into a directory",
     ),
-    ("R", "reload", "Re-read the notes from the store"),
+    (
+        "R",
+        "reload",
+        "Re-read the notes from the store (and sync the vault)",
+    ),
     (
         "r",
         "raw / rendered",
@@ -2152,6 +2422,7 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "md viewer",
         "Open the note (a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
     ),
+    ("g / End", "top / bottom", "The first / the last note"),
 ];
 
 /// The detail pane: a read-only vim viewer over the body.
@@ -2176,6 +2447,11 @@ const NOTES_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
         "search",
         "Search the note forward / back; next / previous",
     ),
+    (
+        "f / gf",
+        "follow link",
+        "Follow the [[link]] under the cursor (else the nearest on its line): a note, #heading, |alias, file.rs, file.rs#symbol (the Editor at the line)",
+    ),
     ("Enter", "edit", "Edit the note (inline vim editor)"),
     (
         "r",
@@ -2188,11 +2464,31 @@ const NOTES_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
         "Open the note (a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
     ),
     (
-        "f / P / t / C / s",
+        "P / t / C / s / T / L",
         "note keys",
-        "Follow a link, pin, tag / category filter, search",
+        "Pin, tag / category filter, search, the trash, load the embedder",
     ),
     ("h at col 0 / Esc", "back", "Back to the list"),
+];
+
+/// The Links section under the detail.
+const NOTES_LINKS_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Through the backlinks (the linking note and line), the related notes, the related code",
+    ),
+    (
+        "Enter",
+        "open",
+        "A backlink: its note at the linking line; a related note: select it; related code: the Editor at the chunk",
+    ),
+    (
+        "L",
+        "load embedder",
+        "Load the embedder: Related (the 8 nearest notes and code chunks) runs only while it is resident",
+    ),
+    ("h / Esc / b", "back", "Back to the list"),
 ];
 
 const NOTES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2200,6 +2496,11 @@ const NOTES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
         "i / a / o",
         "insert",
         "Insert mode (vim motions in normal mode)",
+    ),
+    (
+        "[[",
+        "link complete",
+        "Typing [[ lists note titles and workspace files: Tab / Down next, S-Tab / Up previous, Enter completes and closes the ]], Esc closes the list",
     ),
     (":wq", "save", "Save (re-embedded) and close"),
     (
@@ -2227,24 +2528,60 @@ const NOTES_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
     ("Esc", "cancel", "Back to the list"),
 ];
 
-const NOTES_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
-    ("y", "delete", "Delete the note"),
-    ("n / Esc", "cancel", "Keep it"),
+const NOTES_PURGE_HERE: &[kludge_tab_api::HereKey] = &[
+    ("y", "purge", "Delete the trashed note for good"),
+    ("any other key", "keep", "Keep it in the trash"),
 ];
 
 const NOTES_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "type",
         "path",
-        "A directory (export) or an image file (attach)",
+        "A directory (export), an image file (attach) or a folder to import (I; ~ and relative paths work)",
     ),
-    ("Enter", "go", "Export / attach"),
+    ("Enter", "go", "Export / attach / import"),
     ("Esc", "cancel", "Back to the list"),
 ];
 
 const NOTES_DETACH_HERE: &[kludge_tab_api::HereKey] = &[
     ("0-9", "remove Nth", "Remove the Nth attachment of the note"),
     ("Esc", "cancel", "Back"),
+];
+
+const NOTES_TRASH_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Through the trashed notes, newest first"),
+    (
+        "r / Enter",
+        "restore",
+        "Restore the note (re-embedded, back in the list)",
+    ),
+    ("x", "purge", "Delete it for good (y confirms)"),
+    ("Esc / T", "back", "Back to the list"),
+];
+
+const NOTES_GRAPH_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Through the tree: -> links out, <- links in",
+    ),
+    ("Enter", "jump", "Select that note in the list"),
+    (
+        "/",
+        "filter",
+        "Keep rows whose title holds the text (and their parents); Enter keeps, Esc clears",
+    ),
+    ("Esc / G", "back", "Back to the list"),
+];
+
+const NOTES_TEMPLATE_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "(blank), then each template"),
+    (
+        "Enter",
+        "pick",
+        "A new note from it ({{date}}, {{time}}, {{title}} expand); (blank) is an empty note",
+    ),
+    ("Esc", "cancel", "Back to the list"),
 ];
 
 /// `1` / `2` (and `]` / `[`) between the views, the Notes | DB keys the
@@ -2390,6 +2727,8 @@ impl Tab for NotesTab {
 
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
         self.markdown_viewer = config.ui.markdown_viewer.clone();
+        self.leader = config.editor.leader_char();
+        self.apply_notes_config(&config.notes);
         if let Some(db) = self.db.as_mut() {
             db.config_changed(config);
         }
@@ -2428,6 +2767,16 @@ impl Tab for NotesTab {
         match self.db_front() {
             Some(db) => db.claims_help_key(),
             None => self.notes_viewer_focused(),
+        }
+    }
+
+    /// `<leader> d` (the daily note) while the notes are in front and
+    /// browsing.
+    fn leader_rows(&self) -> Vec<(&'static str, &'static str)> {
+        if self.db_front().is_none() && matches!(self.mode, Mode::Browse) {
+            vec![("d", "daily note")]
+        } else {
+            Vec::new()
         }
     }
 
@@ -2537,6 +2886,8 @@ fn format_relative_ts(ts: i64) -> String {
 /// existing payload value is preserved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Frontmatter {
+    /// A vault file's note id.
+    id: Option<String>,
     title: Option<String>,
     tags: Option<Vec<String>>,
     pinned: Option<bool>,
@@ -2588,8 +2939,16 @@ fn parse_frontmatter(raw: &str) -> (Frontmatter, String) {
         let key = k.trim();
         let value = v.trim();
         match key {
+            "id" => {
+                let id = value.trim_matches(|c: char| c == '"' || c == '\'');
+                fm.id = (!id.is_empty()).then(|| id.to_string());
+            }
             "title" => {
-                fm.title = Some(value.trim_matches(|c: char| c == '"' || c == '\'').to_string());
+                fm.title = Some(
+                    value
+                        .trim_matches(|c: char| c == '"' || c == '\'')
+                        .to_string(),
+                );
             }
             "tags" => {
                 fm.tags = Some(parse_tags_value(value));
@@ -2631,13 +2990,14 @@ fn parse_frontmatter(raw: &str) -> (Frontmatter, String) {
 /// Parse a YAML-ish tags value — either `[a, b, c]` or `a, b, c`.
 /// Strips surrounding quotes from each entry; trims whitespace.
 fn parse_tags_value(raw: &str) -> Vec<String> {
-    let inner = raw
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
     inner
         .split(',')
-        .map(|s| s.trim().trim_matches(|c: char| c == '"' || c == '\'').to_string())
+        .map(|s| {
+            s.trim()
+                .trim_matches(|c: char| c == '"' || c == '\'')
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -2645,11 +3005,7 @@ fn parse_tags_value(raw: &str) -> Vec<String> {
 /// Compose a front-matter block from the payload metadata, ahead
 /// of the body text. Used by `compose_note_text` so tags / pinned /
 /// category state round-trip through the inline editor.
-fn render_frontmatter(
-    tags: &[String],
-    pinned: bool,
-    category: Option<&str>,
-) -> String {
+fn render_frontmatter(tags: &[String], pinned: bool, category: Option<&str>) -> String {
     let has_category = matches!(category, Some(c) if !c.is_empty());
     if tags.is_empty() && !pinned && !has_category {
         return String::new();
@@ -3106,6 +3462,8 @@ mod attachment_tests {
             category: None,
             created_at: 1,
             updated_at: 2,
+            source_path: None,
+            conflict: false,
         };
         let s = serde_json::to_string(&p).unwrap();
         let back: NotePayload = serde_json::from_str(&s).unwrap();
@@ -3321,7 +3679,10 @@ mod notes_v3_tests {
     fn backlinks_index_basic() {
         let alpha = ("Alpha".to_string(), "see [[Beta]]".to_string());
         let beta = ("Beta".to_string(), "no links here".to_string());
-        let gamma = ("Gamma".to_string(), "also [[Beta]] and [[Alpha]]".to_string());
+        let gamma = (
+            "Gamma".to_string(),
+            "also [[Beta]] and [[Alpha]]".to_string(),
+        );
         let notes = [&alpha, &beta, &gamma];
         let idx = build_backlinks(notes.iter().map(|(t, b)| (t, b)));
         assert_eq!(
@@ -3452,6 +3813,8 @@ mod editing_esc_tests {
             category: None,
             created_at: 1,
             updated_at: 1,
+            source_path: None,
+            conflict: false,
         };
         vec.rows
             .lock()

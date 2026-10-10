@@ -21,6 +21,8 @@ mod http_cmd;
 mod init;
 mod keymaps;
 mod models_cmd;
+#[cfg(feature = "tab-notes")]
+mod notes_cmd;
 mod palette;
 mod paths;
 mod process_view;
@@ -86,6 +88,17 @@ fn main() -> color_eyre::Result<()> {
         Some("http") => {
             return Err(color_eyre::eyre::eyre!(
                 "this kludge was built without the HTTP tab (feature tab-http)"
+            ));
+        }
+        #[cfg(feature = "tab-notes")]
+        Some("notes") => {
+            let runtime = Runtime::spawn();
+            return notes_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        #[cfg(not(feature = "tab-notes"))]
+        Some("notes") => {
+            return Err(color_eyre::eyre::eyre!(
+                "this kludge was built without the Notes tab (feature tab-notes)"
             ));
         }
         #[cfg(feature = "tab-cloud")]
@@ -240,6 +253,7 @@ fn print_help() {
              kludge db <cmd>               list | delete | drop | compact | clear-history | clear-index | vacuum.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
+             kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
              kludge cloud check [profile] [--valkey <name>|--all-valkey]  Resolve cloud credentials, probe S3 / DynamoDB / Valkey (read-only).\n  \
              kludge cloud valkey list|rm <name>  The Cloud tab's Valkey connections.\n  \
              kludge cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>]\n  \

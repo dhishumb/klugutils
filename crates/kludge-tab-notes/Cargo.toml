@@ -22,5 +22,14 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.10"
 dirs = "5"
+# The vault folder's watcher - already in the tree (kludge-core, the HTTP
+# tab's linked folders): zero added bytes.
+notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
+# Local dates for `{{date}}` / `{{time}}` and the daily note - already in
+# the tree via lance (with `clock`): zero added bytes.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# `EditorMode` for the `[[` autocomplete (insert mode only) - the
+# vendored crate kludge-buffer wraps: zero added bytes.
+edtui = "0.11.3"
 
 [dev-dependencies]

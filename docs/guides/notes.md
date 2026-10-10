@@ -29,17 +29,23 @@ build with `tab-notes` but not `tab-db` has no header and no DB view.
 | Key             | Action                                                  |
 | --------------- | ------------------------------------------------------- |
 | `j` / `k`       | Move cursor in the list                                 |
-| `n`             | New note (inline editor; first `# Heading` line becomes the title) |
+| `n`             | New note (inline editor; first `# Heading` line becomes the title); with templates, a picker first |
 | `e`             | Edit selected note                                       |
-| `d`             | Delete (`y/N` confirm)                                  |
-| `R`             | Reload from store                                       |
+| `d`             | Move the note to the trash (`T` restores)               |
+| `T`             | The trash                                               |
+| `R`             | Reload from store (and sync the vault)                  |
+| `b`             | Focus the Links section (from the list)                 |
+| `G`             | The link graph (`End` is the list's bottom)             |
+| `L`             | Load the embedder for Related                           |
+| `I`             | Import a folder of markdown                             |
+| `<leader> d`    | Today's daily note                                      |
 | `1` / `2`, `]` / `[` | The Notes / DB view; cycle them                     |
 | `/`             | Substring filter on title                               |
 | `t`             | Tag-filter prompt (substring on any tag)                |
 | `C`             | Category-filter prompt (slash-delimited path)           |
 | `s`             | Vector search prompt                                     |
 | `P`             | Toggle pin (`*` marker) — pinned notes sort to top              |
-| `f`             | Follow the first `[[wiki-link]]` in the focused body    |
+| `f`             | Follow a link: the first that resolves (list), the one under the cursor (detail; `gf` too) |
 | `r`             | The detail: raw markdown / rendered (the default)       |
 | `O`             | Open the note (written to a temp `.md`) in `[ui] markdown_viewer` (default `mdx`); missing or empty, the OS opener |
 | `E`             | Bulk-export every note as `<slug>.md` to a typed dir    |
@@ -54,22 +60,158 @@ copies rendered rows. `r` shows the raw text and back.
 Edit mode uses the standard `kludge_buffer::Buffer` (vim modes,
 `:wq` / `ZZ` to save, `:q!` / `ZQ` to discard).
 
-## Wiki links + backlinks
+## Links
 
-`[[Title]]` in the body renders cyan + underlined in the detail
-pane when the title resolves to an existing note; red when not.
-Resolution is case-insensitive (`[[alpha]]` reaches `Alpha`).
+`[[Title]]` in the body renders cyan + underlined in the detail pane
+when the title resolves to an existing note; red when not. Resolution
+is case-insensitive (`[[alpha]]` reaches `Alpha`). The forms:
 
-The detail pane shows an `<- backlinks (N)` footer listing every
-note that mentions the focused one. The index is built in the
-same `reload()` pass that populates the detail cache, so opening
-a note shows its backlinks instantly. Repeated `[[Same]]` mentions
-within the same source count once.
+| Link | Goes to |
+| --- | --- |
+| `[[Title]]` | the note |
+| `[[Title#Heading]]` | the note, the detail's cursor on the heading |
+| `[[Title\|alias]]` | the note (the alias is the text you meant to show; `[[Title#Heading\|alias]]` works too) |
+| `[[path/to/file.rs]]` | the file in the Editor - from the workspace root (the session's directory), or the one workspace file ending in that path |
+| `[[file.rs#fn_name]]` | the file at the line declaring `fn_name` (`fn` / `struct` / `enum` / `trait` / `type` / `const` / `class` / `def` / `function` / `interface` ...), else the first line naming it |
 
-The footer is visible only when the focused note has at least
-one inbound link. To jump to a source, switch focus to the list
-pane (`h` / `<leader>`-based pane nav) and select it; the
-underlined cyan rendering is a hint, not a clickable target.
+A note title always wins; a target that looks like a file name (an
+extension after the last dot, no spaces) and matches no note is a code
+link. `f` from the list follows the first link that resolves; `f` (or
+`gf`, vim's "go to file") in the detail follows the link under the
+cursor - or the nearest one on that line. A link that goes nowhere says
+why in the status (`no note titled X`, `no file x.rs`).
+
+**Autocomplete.** Typing `[[` in the note editor (insert mode) lists
+note titles and workspace files, narrowing as you type: `Tab` / `Down`
+next, `S-Tab` / `Up` previous, `Enter` puts the pick in and closes the
+link with `]]` (stepping over a `]]` already there), `Esc` closes the
+list and stays in insert mode. The completion replaces the typed text
+as one edit (it is not undone separately by `u`).
+
+## The Links section: backlinks and Related
+
+Under the detail, the **Links** section lists every line elsewhere that
+links to this note - `Alpha  L12: see [[Beta]] ...` - and then
+**Related**: the 8 notes and the 8 code chunks (from the coder index,
+`!index`) nearest this note by embedding, with their similarity.
+`b` (from the list) focuses it; `j` / `k`
+move, `Enter` opens (a backlink: the source note with the cursor on the
+linking line; a related note: selected in the list; a code chunk: the
+Editor at its first line), `h` / `Esc` go back.
+
+Related refreshes a quarter-second after the cursor settles on a note,
+on a worker, and only while the embedder is resident - moving through
+the list never loads a model. Otherwise the section reads `related:
+embedder idle - press L to load`; `L` loads it (the bundled model) and
+Related appears once it is in memory. A disabled embedder says so.
+
+## The graph
+
+`G` (from the list) shows the note's neighbourhood as an indented tree,
+two levels deep: the note in the centre, its links out (`->`) and in
+(`<-`), and theirs, each with `(out N, in M)`; a link to a note that
+doesn't exist reads `(missing)`. `j` / `k` move, `Enter` selects that
+note in the list, `/` filters (rows whose title holds the text, and the
+rows leading to them; `Enter` keeps it, `Esc` clears), `Esc` / `G` go
+back. A terminal can't draw a force graph; this is the part of one you
+navigate by.
+
+## Trash
+
+`d` moves a note to the trash (the `notes/trash` table; its vector row
+is deleted, so search and Related skip it). `T` lists the trash, newest
+first: `r` / `Enter` restores (re-embedded), `x` purges for good (`y`
+confirms), `Esc` back. `[notes] trash_days = 30` purges notes trashed
+longer ago than that when the tab starts (`0` = never).
+
+## Templates and the daily note
+
+`[notes] templates = "templates"` names a category whose notes are
+templates (sub-categories count). With any, `n` opens a picker:
+`(blank)` first, then each template; `Enter` opens a new note made from
+it. `{{date}}` (`YYYY-MM-DD`), `{{time}}` (`HH:MM`) and `{{title}}`
+expand, in local time. A template whose title holds a placeholder
+(`Meeting {{date}}`) names the new note; otherwise it starts
+`Untitled`. Its tags carry over; its category does not.
+
+`<leader> d` opens today's note - title `YYYY-MM-DD`, category `Daily`
+- in the editor: the existing one, or a new one from the template
+titled `daily` (empty when there is none). A new one is saved with
+`:wq` like any note (closing it untouched saves nothing).
+
+## Import a folder
+
+`kludge notes import <dir> [--category-from-path] [--dry-run]`, or `I`
+in the list (a path prompt; `~` and paths relative to the session's
+directory work; always with the category from the folder path). Every
+`.md` / `.markdown` / `.txt` under the folder (hidden entries such as
+`.obsidian/` skipped) becomes a note:
+
+- the title from front matter, else the first `# ` heading (dropped
+  from the body), else the file name; a `.txt` is all body;
+- the category from front matter, else - with `--category-from-path` -
+  the folder path relative to the root (`a/b/c`);
+- tags and pinned from front matter;
+- images referenced by a relative path (`![alt](res/x.png)`, `%20`
+  escapes decoded) are stored as attachments and the reference becomes
+  `kludge://image/<id>`; a missing one stays as written, with a warning;
+- `[[links]]` are kept as written;
+- created / updated from the file's times.
+
+The note remembers its file, so a re-import updates the notes from the
+same files instead of adding copies, and skips unchanged ones. The
+report, one line per file, then the summary:
+
+```
+  + Work/Projects/Plan.md -> The plan [Work/Projects]
+  ~ Ideas.md -> Ideas
+  - Work/empty.md: empty file
+  ! Work/Projects/Plan.md: image res/missing.png not found
+import /Users/me/export: 1 added, 1 updated, 1 skipped, 1 warning(s), 2 other file(s) ignored (54 ms; embedding 310 ms)
+```
+
+`--dry-run` plans and reports, writing nothing (no embedding either).
+The CLI writes LanceDB directly whether a server runs or not; a running
+session shows the notes after `R`. Measured: 1,000 notes in 167 ms
+without embedding (debug build).
+
+## The vault folder
+
+`[notes] vault = "~/notes"` (empty = off) keeps every note as a file
+too, `<vault>/<category>/<slug>.md`:
+
+```markdown
+---
+id: 3f2a9c1b0d4e5f60
+title: Groceries
+tags: [home]
+category: home/lists
+updated: 2026-10-09T12:00:00Z
+---
+
+milk
+```
+
+The sync goes both ways, on one worker thread per vault (shared by
+every session; none until a vault is set), after every save in kludge
+and on every change the file watcher sees (debounced). It compares each
+side with how it looked at the last sync:
+
+| note | file | the sync |
+| --- | --- | --- |
+| changed | unchanged | rewrites the file (moves it on a rename / category change) |
+| unchanged | changed | updates the note from the file |
+| changed | changed | a conflict: both kept - the file's text becomes a new note `<title> (disk)`, flagged `!` in the list and tagged `conflict`, and the note's text is written to the file |
+| unchanged | deleted | trashes the note |
+| edited since | deleted | writes the file again |
+| deleted / trashed | there | moves the file to `<vault>/.trash/` |
+| - | new file | a new note (category from its folder) |
+
+A file moved to another folder keeps its note (by the `id` in its front
+matter) and the note takes the folder as its category. A vault folder
+that has disappeared syncs nothing (it never trashes every note). The
+sync's status line (`vault: 2 written, 1 updated from disk`) shows in
+the tab.
 
 ## Front-matter
 
@@ -142,3 +284,10 @@ backend. Migration from sled (pre-1.0) lands via `kludge
 migrate-sled`. No notes-tab-specific schema versioning: the
 payload is serde-versioned with `#[serde(default)]` on each
 field so old rows load cleanly when the schema grows.
+
+Tables: `notes/items` (the notes: id + embedding + the note as JSON,
+including `source_path` for an imported note and `conflict` for a vault
+`(disk)` copy), `notes/images` (attachment bytes), `notes/trash`
+(trashed notes, with when) and `notes/vault` (the vault sync's record
+per note: path, file hash, `updated_at`, title, category - keyed by the
+vault folder, so pointing `[notes] vault` elsewhere starts fresh).

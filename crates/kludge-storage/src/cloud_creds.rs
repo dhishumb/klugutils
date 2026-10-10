@@ -39,6 +39,16 @@ pub const MASKED_TABLES: &[&str] = &[
 /// keeps the embedding in step with the text.
 pub const NOTES_TABLE: &str = "notes/items";
 
+/// Trashed notes (KV: note id -> `{ "note": <payload>, "trashed_at": secs }`).
+/// `d` in the Notes tab moves a note here (its vector row is deleted);
+/// a restore re-embeds it, `[notes] trash_days` purges by age.
+pub const NOTES_TRASH_TABLE: &str = "notes/trash";
+
+/// The Notes vault sync state (KV: `<vault root>\n<note id>` -> the file
+/// path, its hash and the note's `updated_at` at the last sync), so the
+/// sync can tell which side changed.
+pub const NOTES_VAULT_TABLE: &str = "notes/vault";
+
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Bumped whenever stored cloud credentials are removed in this process

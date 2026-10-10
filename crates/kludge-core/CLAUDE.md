@@ -173,6 +173,13 @@ compacted) after `EnvStore::prepare`.
 next read: `R` in the Valkey connections, or the next connection-list
 read); passwords print masked. Test:
 `cloud_cmd::tests::valkey_connections_from_the_cli`, `valkey_cache_flag_and_the_scoped_check` (`--cache`, and `check` on `S3_BUCKETS` / `DYNAMODB_TABLES`).
+`notes_cmd.rs` (feature `tab-notes`) is `kludge notes import <dir>
+[--category-from-path] [--dry-run]`: `kludge_tab_notes::import_dir` over
+a `NoteStore` on `LanceStore::open_default` with an `EmbeddingClient`
+from `cli_config`'s `[router.embeddings]`; prints the per-file report
+(`+` / `~` / `-` / `!`) then the summary. It writes LanceDB directly
+even with a server running (LanceDB takes concurrent writers; sessions
+see the notes on `R`). Test: `notes_cmd::tests::import_args_parse`.
 `db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
 | clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
 table - `Compact` none, `Drop` of `PROTECTED` without `force` refused,
@@ -1028,7 +1035,10 @@ blocking pool uses the same name), `kludge-shutdown-waker`,
 per session `kludge-session-N` (the `App` loop — `App` is `!Send`, it
 can't be a task), `kludge-session-N-writer` and, per attached client,
 `kludge-session-N-reader`; on demand `kludge-embed-load`,
-`kludge-chat-prepare`, `kludge-chat-retrieve`, `kludge-pty-reader` and
+`kludge-chat-prepare`, `kludge-chat-retrieve`, `kludge-pty-reader`, the
+Notes tab's `kludge-notes-vault` (one per `[notes] vault` folder, for
+the process; with its `notify` watcher), `kludge-notes-walk` (the
+workspace file list for code links, once) and `kludge-notes-import`, and
 the search modal's `kludge-search-{walk,grep,semantic,ask,preview}`
 (`search::spawn_named`). Foreign ones: `notify-rs fsevents loop` (the
 coder index's file watcher, once a project is indexed) and unnamed

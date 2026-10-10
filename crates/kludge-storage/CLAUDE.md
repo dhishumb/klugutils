@@ -202,6 +202,10 @@ Tables are owned by the tab that uses them:
 - `coder/index/chunks` (vector), `coder/index/meta`
 - `notes/items` (vector; the name is `NOTES_TABLE` here so the DB view
   can refuse to edit its rows without depending on the Notes crate)
+- `notes/trash` (`NOTES_TRASH_TABLE`; KV, note id -> `{note, trashed_at}`:
+  the Notes tab's trash) and `notes/vault` (`NOTES_VAULT_TABLE`; KV,
+  `<vault root>\n<note id>` -> the vault sync's record: path, file hash,
+  the note's `updated_at`, title, category)
 - `cloud/valkey` (the Cloud tab's Valkey connections,
   `kludge_tab_cloud::connections::ConnStore`): one JSON row per
   connection, key = the lowercase name, value `{v: 2, name, auth:

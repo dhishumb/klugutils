@@ -43,6 +43,8 @@ pub struct Config {
     pub http: HttpConfig,
     /// `[cloud]` - the Cloud tab (Valkey / S3 / DynamoDB).
     pub cloud: CloudConfig,
+    /// `[notes]` - the Notes tab (vault folder, trash, templates).
+    pub notes: NotesConfig,
     /// Profiles (the `env/profiles` store): which one a new session
     /// starts on. `[env]` is the deprecated spelling (accepted with a
     /// load warning, see `migrate_env_table`).
@@ -131,6 +133,32 @@ impl Default for CloudConfig {
             allow_writes: false,
             value_search_max_keys: 2000,
             lambda_log_lines: 200,
+        }
+    }
+}
+
+/// `[notes]` - the Notes tab.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NotesConfig {
+    /// A folder every note is also written to as
+    /// `<vault>/<category path>/<slug>.md`, synced both ways (a file
+    /// watcher on a worker). Empty = off.
+    pub vault: String,
+    /// Trashed notes older than this many days are purged when the tab
+    /// starts. `0` = never purge.
+    pub trash_days: u32,
+    /// The category whose notes are templates (`n` offers them; the
+    /// `daily` one seeds `<leader> d`).
+    pub templates: String,
+}
+
+impl Default for NotesConfig {
+    fn default() -> Self {
+        Self {
+            vault: String::new(),
+            trash_days: 30,
+            templates: "templates".into(),
         }
     }
 }
@@ -1177,6 +1205,7 @@ impl Default for Config {
             lsp: LspConfig::default(),
             http: HttpConfig::default(),
             cloud: CloudConfig::default(),
+            notes: NotesConfig::default(),
             profiles: ProfilesConfig::default(),
         }
     }
@@ -1605,6 +1634,22 @@ value_search_max_keys = 2000
 # The Lambda view's Logs section shows a function's last this many log
 # lines (CloudWatch Logs; R in the section reads them again).
 lambda_log_lines = 200
+
+# Notes tab.
+[notes]
+# A folder every note is also kept in as `<vault>/<category>/<slug>.md`
+# (front matter: id, title, tags, category, updated), synced both ways:
+# a save writes the file, an edit on disk updates the note (newer wins;
+# both changed keeps both, the disk copy as `<title> (disk)`). A file
+# deleted on disk trashes the note; a note deleted here moves the file
+# to `<vault>/.trash/`. Empty = off (no watcher thread).
+vault = ""
+# Trashed notes older than this many days are purged when the tab
+# starts. 0 = never.
+trash_days = 30
+# The category holding templates: `n` offers its notes ({{date}},
+# {{time}}, {{title}} expand); its `daily` note seeds `<leader> d`.
+templates = "templates"
 
 # Files tab - three-pane yazi-style explorer.
 [explorer]

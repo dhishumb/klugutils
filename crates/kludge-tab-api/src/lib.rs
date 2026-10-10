@@ -661,6 +661,14 @@ pub trait Tab {
         None
     }
 
+    /// The tab's own `<leader>` chords, `(key, desc)`: keys it acts on
+    /// when the shell replays a non-chord leader to it (the Notes tab's
+    /// `d` daily note). The shell adds them to its leader sheet, so the
+    /// sheet lists every key that means something after the leader.
+    fn leader_rows(&self) -> Vec<(&'static str, &'static str)> {
+        Vec::new()
+    }
+
     /// The `keys` action: `on = true` asks the tab to make its own top-level
     /// chord prefix pending so the shell can pin its sheet; `on = false`
     /// cancels that. Returns true when the tab owns the prefix and did it.

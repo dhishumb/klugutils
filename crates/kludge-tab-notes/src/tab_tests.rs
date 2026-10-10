@@ -1,0 +1,603 @@
+//! The Notes tab end to end over in-memory stores: links (the one under
+//! the cursor, code links), the `[[` autocomplete, the Links section
+//! (backlinks with lines, Related from a fake embedder), the graph, the
+//! trash, templates and the daily note, the vault hook-up, and the `?`
+//! help listing every new key.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use kludge_agents::embeddings::EmbeddingClient;
+use kludge_tab_api::{Tab, TabAction};
+
+use crate::links::{CodeHit, CodeLookup, find_symbol};
+use crate::related::Related;
+use crate::store::NoteStore;
+use crate::test_support::{MemKv, MemVec};
+use crate::{Mode, NotePayload, NotesTab, Pane};
+
+struct Fx {
+    tab: NotesTab,
+    store: NoteStore,
+    _rt: tokio::runtime::Runtime,
+}
+
+fn note(title: &str, body: &str, cat: Option<&str>) -> NotePayload {
+    NotePayload {
+        title: title.into(),
+        body_md: body.into(),
+        tags: Vec::new(),
+        pinned: false,
+        attachments: Vec::new(),
+        category: cat.map(str::to_string),
+        created_at: 1,
+        updated_at: 1,
+        source_path: None,
+        conflict: false,
+    }
+}
+
+fn fake_embedder() -> Arc<EmbeddingClient> {
+    Arc::new(EmbeddingClient::with_fake_model(
+        Duration::ZERO,
+        Duration::ZERO,
+    ))
+}
+
+/// A tab over `notes` (`(id, payload)`), seeded with a separate embedder
+/// so the tab's own starts unloaded.
+fn fx(notes: &[(&str, NotePayload)]) -> Fx {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let kv = Arc::new(MemKv::default());
+    let vec = Arc::new(MemVec::default());
+    let seed = NoteStore::new(
+        kv.clone(),
+        vec.clone(),
+        fake_embedder(),
+        rt.handle().clone(),
+    );
+    for (id, p) in notes {
+        seed.upsert(id, p).unwrap();
+    }
+    let embedder = fake_embedder();
+    let store = NoteStore::new(
+        kv.clone(),
+        vec.clone(),
+        embedder.clone(),
+        rt.handle().clone(),
+    );
+    let tab = NotesTab::new(
+        kv,
+        vec,
+        embedder,
+        rt.handle().clone(),
+        ratatui_image::picker::Picker::halfblocks(),
+    );
+    Fx {
+        tab,
+        store,
+        _rt: rt,
+    }
+}
+
+fn press(tab: &mut NotesTab, code: KeyCode) {
+    tab.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn keys(tab: &mut NotesTab, s: &str) {
+    for c in s.chars() {
+        let code = match c {
+            '\n' => KeyCode::Enter,
+            '\x1b' => KeyCode::Esc,
+            c => KeyCode::Char(c),
+        };
+        press(tab, code);
+    }
+}
+
+fn screen(tab: &mut NotesTab, w: u16, h: u16) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    term.draw(|fr| tab.render(fr, fr.area())).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+}
+
+fn select(tab: &mut NotesTab, title: &str) {
+    let id = tab
+        .notes
+        .iter()
+        .find(|n| n.title == title)
+        .map(|n| n.id.clone())
+        .unwrap_or_else(|| panic!("no note {title}"));
+    assert!(tab.select_note_id(&id));
+}
+
+fn focused_title(tab: &NotesTab) -> String {
+    tab.detail
+        .as_ref()
+        .map(|d| d.title.clone())
+        .unwrap_or_default()
+}
+
+/// Poll until `done`, a 60 s hang-catcher (the assertion is the state).
+fn poll_until(tab: &mut NotesTab, what: &str, done: impl Fn(&NotesTab) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done(tab) {
+        assert!(Instant::now() < deadline, "never: {what}");
+        tab.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct FakeCode {
+    root: PathBuf,
+}
+
+impl CodeLookup for FakeCode {
+    fn files(&self) -> Vec<String> {
+        vec!["src/render.rs".into(), "src/main.rs".into()]
+    }
+    fn resolve_file(&self, target: &str) -> Option<PathBuf> {
+        self.files()
+            .into_iter()
+            .find(|f| f == target || f.ends_with(&format!("/{target}")))
+            .map(|f| self.root.join(f))
+    }
+    fn symbol_line(&self, _: &Path, symbol: &str) -> Option<u32> {
+        find_symbol("// x\n\nfn draw_frame() {}\n", symbol)
+    }
+    fn related(&self, _: &[f32], _: usize) -> Vec<CodeHit> {
+        vec![CodeHit {
+            path: self.root.join("src/render.rs"),
+            label: "src/render.rs".into(),
+            start_line: 10,
+            end_line: 40,
+            score: 0.71,
+        }]
+    }
+}
+
+fn three() -> Vec<(&'static str, NotePayload)> {
+    vec![
+        (
+            "a",
+            note(
+                "Alpha",
+                "intro line\nsee [[Beta]] and [[Gamma#Top|g]] here\ncode: [[render.rs#draw_frame]]\n",
+                None,
+            ),
+        ),
+        (
+            "b",
+            note("Beta", "# Top\nbeta body links [[Alpha]]\n", None),
+        ),
+        ("c", note("Gamma", "# Top\ngamma body\n", None)),
+    ]
+}
+
+/// Plan test 4: `f` follows the link under the cursor (not the first);
+/// `gf` the same; a heading jumps; a code link opens the Editor at the
+/// symbol's line.
+#[test]
+fn f_follows_the_link_under_the_cursor() {
+    let mut f = fx(&three());
+    f.tab.set_code_lookup(Arc::new(FakeCode {
+        root: PathBuf::from("/ws"),
+    }));
+    f.tab.raw = true;
+    select(&mut f.tab, "Alpha");
+    // From the list: the first link that resolves.
+    press(&mut f.tab, KeyCode::Char('f'));
+    assert_eq!(focused_title(&f.tab), "Beta");
+    select(&mut f.tab, "Alpha");
+    press(&mut f.tab, KeyCode::Char('l'));
+    assert_eq!(f.tab.focus, Pane::Detail);
+    // Line 2, on `[[Gamma#Top|g]]`.
+    keys(&mut f.tab, "j");
+    for _ in 0..20 {
+        press(&mut f.tab, KeyCode::Char('l'));
+    }
+    press(&mut f.tab, KeyCode::Char('f'));
+    assert_eq!(focused_title(&f.tab), "Gamma", "{:?}", f.tab.last_status);
+    assert!(
+        f.tab.last_status.as_deref().unwrap_or("").contains("# Top"),
+        "{:?}",
+        f.tab.last_status
+    );
+    // `gf` on the code link: the Editor at the symbol's line.
+    select(&mut f.tab, "Alpha");
+    f.tab.focus = Pane::Detail;
+    keys(&mut f.tab, "jj");
+    keys(&mut f.tab, "gf");
+    match f.tab.take_pending_action() {
+        Some(TabAction::OpenAt { path, line, col }) => {
+            assert_eq!(path, PathBuf::from("/ws/src/render.rs"));
+            assert_eq!((line, col), (Some(3), None));
+        }
+        other => panic!("expected OpenAt, got {}", other.is_some()),
+    }
+    // An unknown link says so and goes nowhere.
+    let mut g = fx(&[("x", note("X", "[[Nope]]\n", None))]);
+    press(&mut g.tab, KeyCode::Char('f'));
+    assert_eq!(g.tab.last_status.as_deref(), Some("no note titled Nope"));
+}
+
+/// Plan test 4: `[[` in the editor offers note titles and files; Enter
+/// completes and closes the link.
+#[test]
+fn autocomplete_completes_titles_and_files() {
+    let mut f = fx(&three());
+    f.tab.set_code_lookup(Arc::new(FakeCode {
+        root: PathBuf::from("/ws"),
+    }));
+    press(&mut f.tab, KeyCode::Char('n'));
+    assert!(matches!(f.tab.mode, Mode::Editing(_)));
+    keys(&mut f.tab, "Go");
+    keys(&mut f.tab, "see [[Ga");
+    let c = f.tab.complete.as_ref().expect("the popup is up");
+    assert_eq!(c.items, vec!["Gamma"]);
+    let s = screen(&mut f.tab, 100, 30);
+    assert!(s.contains("[[Ga | Enter complete"), "{s}");
+    press(&mut f.tab, KeyCode::Enter);
+    assert!(f.tab.complete.is_none());
+    let text = match &f.tab.mode {
+        Mode::Editing(e) => e.buffer.text(),
+        _ => panic!("still editing"),
+    };
+    assert!(text.contains("see [[Gamma]]"), "{text}");
+    // Still in insert mode, after the link: typing goes on.
+    keys(&mut f.tab, " x [[mai");
+    assert_eq!(f.tab.complete.as_ref().unwrap().items, vec!["src/main.rs"]);
+    press(&mut f.tab, KeyCode::Esc);
+    assert!(f.tab.complete.is_none(), "Esc closes the list only");
+    assert!(matches!(f.tab.mode, Mode::Editing(_)));
+}
+
+/// Plan test 5: the Links section lists each backlink with its line, and
+/// Related (from a fake embedder, once `L` loaded it) with notes and code;
+/// `Enter` opens.
+#[test]
+fn links_section_backlinks_and_related() {
+    let mut f = fx(&three());
+    f.tab.set_code_lookup(Arc::new(FakeCode {
+        root: PathBuf::from("/ws"),
+    }));
+    select(&mut f.tab, "Beta");
+    // Nothing loaded: Related waits for `L`.
+    poll_until(&mut f.tab, "related idle", |t| t.related == Related::Idle);
+    let s = screen(&mut f.tab, 120, 40);
+    assert!(s.contains("<- backlinks (1)"), "{s}");
+    assert!(
+        s.contains("Alpha  L2: see [[Beta]] and [[Gamma#Top|g]] here"),
+        "{s}"
+    );
+    assert!(
+        s.contains("related: embedder idle - press L to load"),
+        "{s}"
+    );
+    press(&mut f.tab, KeyCode::Char('L'));
+    poll_until(&mut f.tab, "related ready", |t| {
+        matches!(t.related, Related::Ready { .. })
+    });
+    let Related::Ready {
+        notes, code, ms, ..
+    } = f.tab.related.clone()
+    else {
+        unreachable!()
+    };
+    println!("related refresh: {ms} ms (fake model, in-memory store)");
+    assert_eq!(notes.len(), 2, "the other two notes");
+    assert!(notes.iter().all(|n| n.id != "b"), "never itself");
+    assert_eq!(code.len(), 1);
+    let s = screen(&mut f.tab, 120, 40);
+    assert!(
+        s.contains("related notes") && s.contains("related code"),
+        "{s}"
+    );
+    assert!(s.contains("src/render.rs:10-40  71%"), "{s}");
+    // `b`, then Enter on the backlink: Alpha at the linking line.
+    press(&mut f.tab, KeyCode::Char('b'));
+    assert_eq!(f.tab.focus, Pane::Links);
+    press(&mut f.tab, KeyCode::Enter);
+    assert_eq!(focused_title(&f.tab), "Alpha");
+    assert_eq!(f.tab.focus, Pane::Detail);
+    // The code row opens the Editor.
+    select(&mut f.tab, "Beta");
+    f.tab.related_for = Some("b".into());
+    f.tab.related = Related::Ready {
+        id: "b".into(),
+        notes: Vec::new(),
+        code: FakeCode {
+            root: PathBuf::from("/ws"),
+        }
+        .related(&[], 1),
+        ms: 0,
+    };
+    f.tab.focus = Pane::List;
+    press(&mut f.tab, KeyCode::Char('b'));
+    keys(&mut f.tab, "j\n");
+    assert!(matches!(
+        f.tab.take_pending_action(),
+        Some(TabAction::OpenAt { line: Some(10), .. })
+    ));
+}
+
+/// Plan test 5: the graph of a 3-note fixture through the tab: `G`, `/`
+/// filters, `Enter` jumps.
+#[test]
+fn g_opens_the_graph_and_enter_jumps() {
+    let mut f = fx(&three());
+    select(&mut f.tab, "Alpha");
+    press(&mut f.tab, KeyCode::Char('G'));
+    let s = screen(&mut f.tab, 120, 40);
+    assert!(s.contains("* Alpha  (out 3, in 1)"), "{s}");
+    assert!(
+        s.contains("-> render.rs  (missing)"),
+        "a code link is no note: {s}"
+    );
+    keys(&mut f.tab, "/gam\n");
+    keys(&mut f.tab, "j\n");
+    assert!(matches!(f.tab.mode, Mode::Browse));
+    assert_eq!(focused_title(&f.tab), "Gamma");
+}
+
+/// Plan test 3: trash list / restore / purge, and the purge by age.
+#[test]
+fn trash_list_restore_and_purge() {
+    let mut f = fx(&three());
+    select(&mut f.tab, "Gamma");
+    press(&mut f.tab, KeyCode::Char('d'));
+    assert!(f.tab.notes.iter().all(|n| n.title != "Gamma"));
+    assert!(
+        f.tab
+            .last_status
+            .as_deref()
+            .unwrap()
+            .starts_with("trashed Gamma")
+    );
+    press(&mut f.tab, KeyCode::Char('T'));
+    let s = screen(&mut f.tab, 120, 40);
+    assert!(
+        s.contains("trash (1)") && s.contains("Gamma  | trashed just now"),
+        "{s}"
+    );
+    press(&mut f.tab, KeyCode::Char('r'));
+    assert!(matches!(f.tab.mode, Mode::Browse));
+    assert_eq!(focused_title(&f.tab), "Gamma", "restored and selected");
+    // Purge for good.
+    press(&mut f.tab, KeyCode::Char('d'));
+    keys(&mut f.tab, "Tx");
+    assert!(matches!(f.tab.mode, Mode::PurgeConfirm(_)));
+    press(&mut f.tab, KeyCode::Char('y'));
+    assert!(matches!(&f.tab.mode, Mode::Trash(v) if v.entries.is_empty()));
+    press(&mut f.tab, KeyCode::Esc);
+    // By age: 40 days old goes, 2 days old stays (trash_days = 30).
+    let now = crate::now_secs();
+    let beta = f.tab.details.get("b").cloned().unwrap();
+    let alpha = f.tab.details.get("a").cloned().unwrap();
+    f.store.trash("b", &beta, now - 40 * 86_400).unwrap();
+    f.store.trash("a", &alpha, now - 2 * 86_400).unwrap();
+    f.tab.purged = false;
+    f.tab
+        .apply_notes_config(&kludge_config::NotesConfig::default());
+    let left: Vec<String> = f.store.trash_list().into_iter().map(|e| e.id).collect();
+    assert_eq!(left, vec!["a"]);
+    assert!(
+        f.tab
+            .last_status
+            .as_deref()
+            .unwrap()
+            .starts_with("purged 1 note(s)")
+    );
+}
+
+/// Plan test 5: `n` offers the templates (expanded); `<leader> d` opens
+/// today's note from the `daily` template, and the saved one next time.
+#[test]
+fn templates_and_the_daily_note() {
+    let mut f = fx(&[
+        (
+            "t1",
+            note(
+                "Meeting {{date}}",
+                "# {{title}}\nat {{time}}\n",
+                Some("templates"),
+            ),
+        ),
+        (
+            "t2",
+            note("daily", "## Plan for {{date}}\n", Some("templates")),
+        ),
+    ]);
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    press(&mut f.tab, KeyCode::Char('n'));
+    let s = screen(&mut f.tab, 100, 30);
+    assert!(
+        s.contains("(blank)") && s.contains("Meeting {{date}}"),
+        "{s}"
+    );
+    // Sorted by category then recency; find the meeting template's row.
+    let idx = match &f.tab.mode {
+        Mode::TemplatePick(t) => t.ids.iter().position(|i| i == "t1").unwrap() + 1,
+        _ => panic!("the picker"),
+    };
+    for _ in 0..idx {
+        press(&mut f.tab, KeyCode::Char('j'));
+    }
+    press(&mut f.tab, KeyCode::Enter);
+    let text = match &f.tab.mode {
+        Mode::Editing(e) => e.buffer.text(),
+        _ => panic!("the editor"),
+    };
+    assert!(
+        text.starts_with(&format!("# Meeting {today}\nat ")),
+        "{text}"
+    );
+    press(&mut f.tab, KeyCode::Esc);
+    assert!(
+        matches!(f.tab.mode, Mode::Browse),
+        "untouched: closes, saves nothing"
+    );
+    // `n` then Enter on (blank): an empty note.
+    keys(&mut f.tab, "n\n");
+    assert!(matches!(&f.tab.mode, Mode::Editing(e) if e.buffer.text() == "# Untitled\n\n"));
+    press(&mut f.tab, KeyCode::Esc);
+
+    // `<leader> d` (the shell replays the leader, then `d`).
+    keys(&mut f.tab, " d");
+    let text = match &f.tab.mode {
+        Mode::Editing(e) => e.buffer.text(),
+        _ => panic!("the editor"),
+    };
+    assert_eq!(
+        text,
+        format!("---\ncategory: Daily\n---\n\n# {today}\n\n## Plan for {today}\n")
+    );
+    keys(&mut f.tab, "Gotoday\x1b");
+    press(&mut f.tab, KeyCode::Esc);
+    keys(&mut f.tab, ":wq\n");
+    assert!(
+        matches!(f.tab.mode, Mode::Browse),
+        "{:?}",
+        f.tab.last_status
+    );
+    let daily = f
+        .tab
+        .notes
+        .iter()
+        .find(|n| n.title == today)
+        .expect("saved");
+    assert_eq!(daily.category, "Daily");
+    let id = daily.id.clone();
+    select(&mut f.tab, "daily");
+    keys(&mut f.tab, " d");
+    assert!(
+        matches!(&f.tab.mode, Mode::Editing(e) if e.note_id.as_deref() == Some(id.as_str())),
+        "the existing one"
+    );
+    assert_eq!(f.tab.leader_rows(), vec![], "not while editing");
+    press(&mut f.tab, KeyCode::Esc);
+    assert_eq!(f.tab.leader_rows(), vec![("d", "daily note")]);
+}
+
+/// Plan test 2 / measurement: no vault, no worker; a vault set starts one
+/// and a save writes the file.
+#[test]
+fn the_vault_starts_only_when_set_and_a_save_writes_the_file() {
+    let mut f = fx(&three());
+    f.tab
+        .config_changed(&Arc::new(kludge_config::Config::default()));
+    assert!(f.tab.vault.is_none(), "no vault set: no worker thread");
+    let dir = std::env::temp_dir().join(format!("kludge-notes-tab-vault-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = kludge_config::Config::default();
+    cfg.notes.vault = dir.display().to_string();
+    f.tab.config_changed(&Arc::new(cfg));
+    assert_eq!(f.tab.vault_root(), Some(dir.clone()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !dir.join("alpha.md").is_file() {
+        assert!(Instant::now() < deadline, "the first pass never wrote");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    select(&mut f.tab, "Beta");
+    keys(&mut f.tab, "eGoappended\x1b");
+    press(&mut f.tab, KeyCode::Esc);
+    keys(&mut f.tab, ":wq\n");
+    while !std::fs::read_to_string(dir.join("beta.md"))
+        .unwrap_or_default()
+        .contains("appended")
+    {
+        assert!(Instant::now() < deadline, "the save never reached the file");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(f);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `?` modal lists every new key: the Here tables, the help sections
+/// and the leader sheet's row.
+#[test]
+fn help_lists_every_new_key() {
+    let f = fx(&three());
+    let mut all = String::new();
+    for s in f.tab.help_sections() {
+        for (k, d) in s.bindings {
+            all.push_str(&format!("{k} {d}\n"));
+        }
+    }
+    for rows in [
+        crate::NOTES_BROWSE_HERE,
+        crate::NOTES_DETAIL_HERE,
+        crate::NOTES_LINKS_HERE,
+        crate::NOTES_EDIT_HERE,
+        crate::NOTES_TRASH_HERE,
+        crate::NOTES_PURGE_HERE,
+        crate::NOTES_GRAPH_HERE,
+        crate::NOTES_TEMPLATE_HERE,
+        crate::NOTES_PROMPT_HERE,
+    ] {
+        for (k, _, d) in rows {
+            all.push_str(&format!("{k} {d}\n"));
+        }
+    }
+    for want in [
+        "d Move the note to the trash",
+        "T The trash",
+        "G The note's link graph",
+        "b Focus the Links section",
+        "L Load the embedder",
+        "<leader> d Today's note",
+        "I Import a folder",
+        "f / gf Follow the [[link]] under the cursor",
+        "gf In the detail",
+        "[[ Typing [[ lists note titles",
+        "r / Enter Restore",
+        "x Delete it for good",
+        "y Delete the trashed note for good",
+        "/ Keep rows whose title holds the text",
+        "Enter A new note from it",
+        "kludge notes import <dir> [--category-from-path] [--dry-run]",
+        "[notes] vault",
+        "[notes] trash_days",
+        "{{date}} {{time}} {{title}}",
+        "[[path/to/file.rs]] [[file.rs#symbol]]",
+        "[[Title]] [[Title#Heading]] [[Title|alias]]",
+    ] {
+        assert!(all.contains(want), "help lacks `{want}`:\n{all}");
+    }
+    assert_eq!(f.tab.leader_rows(), vec![("d", "daily note")]);
+}
+
+/// `?` opens on the right Here table in each new state.
+#[test]
+fn each_new_state_has_a_here_table() {
+    let mut f = fx(&three());
+    select(&mut f.tab, "Alpha");
+    let here = |t: &NotesTab| t.help_here().title;
+    press(&mut f.tab, KeyCode::Char('b'));
+    assert_eq!(here(&f.tab), "Here: links");
+    press(&mut f.tab, KeyCode::Esc);
+    press(&mut f.tab, KeyCode::Char('G'));
+    assert_eq!(here(&f.tab), "Here: link graph");
+    press(&mut f.tab, KeyCode::Esc);
+    press(&mut f.tab, KeyCode::Char('T'));
+    assert_eq!(here(&f.tab), "Here: trash");
+    press(&mut f.tab, KeyCode::Esc);
+    press(&mut f.tab, KeyCode::Char('I'));
+    assert_eq!(here(&f.tab), "Here: path prompt");
+    press(&mut f.tab, KeyCode::Esc);
+    assert_eq!(here(&f.tab), "Here: browse");
+}

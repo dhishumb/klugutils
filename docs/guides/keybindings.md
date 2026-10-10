@@ -537,23 +537,31 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 | Key             | Action                                          |
 | --------------- | ----------------------------------------------- |
 | `1` / `2`, `]` / `[` | The Notes / DB view (`1 Notes \| 2 DB` across the tab's top; `3`..`9` still jump tabs) |
-| `j` / `k` / `g` / `G` | Move list cursor                          |
-| `h` / `l` / `Tab` | Focus list / detail                          |
+| `j` / `k`, `g` / `End` | Move list cursor; top / bottom (`G` is the graph) |
+| `h` / `l` / `b` | Focus list / detail / the Links section (`b` from the list; `Tab` still cycles kludge tabs) |
 | (detail)        | A read-only vim viewer over the body (above); `Enter` edits, `h` at column 0 / `Esc` back |
-| `n` / `e` / `d` | New / edit (vim-modal popup) / delete (`y/N`) - from the list |
-| `R`             | Reload from store                              |
+| `n` / `e`       | New (a template picker first when `[notes] templates` has notes) / edit (vim-modal popup) - from the list |
+| `d`             | Move the note to the trash (no confirm: `T` restores) |
+| `T`             | The trash: `r` / `Enter` restore, `x` purge (`y` confirms), `Esc` back; purged after `[notes] trash_days` |
+| `R`             | Reload from store (and sync the vault)         |
 | `/`             | Substring filter on title                      |
 | `t`             | Tag-filter prompt (substring on tags)          |
 | `C`             | Category-filter prompt (substring on category) |
 | `s`             | Vector search prompt                           |
 | `P`             | Toggle pin (`*` marker)                                |
-| `f`             | Follow first `[[wiki-link]]` in the body       |
+| `f`             | Follow a link: from the list the first that resolves; in the detail the one under the cursor. `[[Title]]`, `[[Title#Heading]]`, `[[Title\|alias]]`, `[[path/file.rs]]`, `[[file.rs#symbol]]` (code opens the Editor at the line) |
+| `gf` (detail)   | Follow the link under the cursor (as `f`)      |
+| `G`             | The link graph: two levels around the note (`->` out, `<-` in, counts); `Enter` jumps, `/` filters, `Esc` back |
+| (Links section) | Backlinks with their linking line, Related notes and code (8 each); `j` / `k`, `Enter` opens, `h` / `Esc` back |
+| `L`             | Load the embedder so Related runs (only while it is resident) |
+| `<leader> d`    | Today's note, `Daily/YYYY-MM-DD`, in the editor (from the `daily` template) |
+| `I`             | Import a folder of `.md` / `.markdown` / `.txt` (category from the folder path; re-import updates) |
 | `r`             | Detail: raw markdown / rendered (the default)  |
 | `O`             | Open the note (a temp `.md`) in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
-| (auto)          | Detail pane shows `<- backlinks (N)` footer when the focused note is referenced elsewhere |
 | `E`             | Bulk-export to a target directory              |
 | `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) - from the list |
 | `a`             | Detach (from the list; was `da`) — `0`-`9` removes the Nth attachment + strips its body ref |
+| `[[` (in editor) | Autocomplete note titles and workspace files: `Tab` / `Down` next, `S-Tab` / `Up` previous, `Enter` completes, `Esc` closes the list |
 | `:wq` / `:q!` (in editor) | Save / discard                       |
 | `:export <path>` (in editor) | Write current buffer as `<path>.md` |
 

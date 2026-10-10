@@ -47,7 +47,11 @@ one consistent interface:
   SigV4 and RESP in-crate; clients behind traits with mocks. Read-only
   unless `[cloud] allow_writes`; writes confirm.
 - **Tab 5 — Notes (addon).** Markdown notes persisted as rows in the
-  `notes/items` vector table. Inline editor, vector search.
+  `notes/items` vector table. Inline editor, vector search; Obsidian-
+  style links (`[[Title#Heading|alias]]`, code links `[[file.rs#fn]]`),
+  backlinks with lines, Related (embeddings), a link graph, trash,
+  templates and a daily note; `kludge notes import` / `I` from a folder,
+  and `[notes] vault` keeps every note as a file too, synced both ways.
   Its second view is the **DB browser** (`1 Notes | 2 DB` across the
   top; `1` / `2` pick a view and `]` / `[` cycle, the Cloud tab's pattern,
   while nothing is typed - `3`..`9` still jump tabs): a read-only-by-default browser over the embedded
@@ -256,6 +260,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge config bundle export <file\|-> [--http]` / `import <file\|-> [--merge\|--replace] [--only config\|profiles\|http]` | Every config document, overlay and profile (secrets in plain text) and optionally the HTTP collections in one TOML file; import validates all first, goes through the server (`ClientMsg::BundleImport`) when one runs |
 | `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values; `stored, 54m left` when a stored set is used) and probe S3 ListBuckets / DynamoDB ListTables / Valkey PING + INFO server; exit 1 on a failure. Opens LanceDB directly; a fresh login's set is stored in `cloud/creds`, nothing else written (feature `tab-cloud`) |
 | `kludge cloud logout [profile\|--all]` | Remove stored temporary cloud credentials (`cloud/creds`) of the profile (default: the active one) or every profile, then compact the table; through the server (`ClientMsg::DbOp`) when one runs, so sessions drop their in-memory copies |
+| `kludge notes import <dir> [--category-from-path] [--dry-run]` | A folder of markdown into the Notes tab (front matter, folder categories, relative images, `[[links]]` kept); a re-import updates, never duplicates; per-file report. Writes LanceDB directly (feature `tab-notes`) |
 | `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the LanceDB store; destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to

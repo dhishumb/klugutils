@@ -3816,14 +3816,17 @@ dependencies = [
 name = "kludge-tab-notes"
 version = "3.33.0"
 dependencies = [
+ "chrono",
  "crossterm",
  "dirs 5.0.1",
+ "edtui",
  "image",
  "kludge-agents",
  "kludge-buffer",
  "kludge-config",
  "kludge-storage",
  "kludge-tab-api",
+ "notify",
  "ratatui",
  "ratatui-image",
  "serde",

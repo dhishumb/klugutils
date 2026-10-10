@@ -102,6 +102,14 @@ tab crates don't have to learn the whole app shell to compile.
   reports its pending level from `Tab::which_key`; the shell owns the
   clock and the drawing. Prose help strings are not parsed for this —
   the tree is the exact source of truth.
+- **`Tab::leader_rows()`** — a tab's own `<leader>` chords, `(key,
+  desc)`, for a tab that doesn't own the leader: the shell replays a
+  non-chord leader to the tab and then the key, so a tab can act on
+  "leader then `d`" (the Notes tab's daily note) by comparing against
+  its configured leader key (never a `Char(' ')` literal). The shell
+  appends these rows to its leader sheet (`which_key_pending`), so the
+  sheet lists every key that means something after the leader. Default
+  empty.
 - **`Tab::which_key_pin(on)`** — the other half of the same hook, for
   the explicit `keys` action (palette word / `which_key.pin`). The
   shell arms *its own* `<leader>` when nothing is pending — but on a

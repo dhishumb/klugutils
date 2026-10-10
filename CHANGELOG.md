@@ -86,6 +86,57 @@ optional profile keys: `LAMBDA_FUNCTIONS`, `AWS_LAMBDA_REGION`,
 `LAMBDA_ENDPOINT`, `LOGS_ENDPOINT`; new config key `[cloud]
 lambda_log_lines = 200`.
 
+- **Notes: import a folder.** `kludge notes import <dir>
+  [--category-from-path] [--dry-run]` and `I` in the Notes list (a path
+  prompt; category from the folder path): every `.md` / `.markdown` /
+  `.txt` becomes a note - title from front matter, else the first `# `
+  heading, else the file name; tags / category / pinned from front
+  matter; relative images attached (`kludge://image/<id>`); `[[links]]`
+  kept; created / updated from the file times. A re-import updates the
+  notes from the same files (`source_path`), never duplicates, skips
+  unchanged ones. A per-file report (`+` added, `~` updated, `-` skipped
+  with the reason, `!` a warning) and a summary line.
+- **Notes: the vault folder.** `[notes] vault = "~/notes"` keeps every
+  note as `<vault>/<category>/<slug>.md` with front matter (`id`,
+  `title`, `tags`, `category`, `updated`), synced both ways on one worker
+  thread per folder (none until a vault is set): a save writes the file,
+  an edit on disk updates the note, both changed keeps both (the disk
+  text as `<title> (disk)`, flagged `!`), a rename / category change
+  moves the file, a deleted file trashes the note, a note deleted in
+  kludge moves its file to `<vault>/.trash/`.
+- **Notes: links.** `[[Title#Heading]]`, `[[Title|alias]]` and code links
+  `[[path/to/file.rs]]` / `[[file.rs#fn_name]]` (the Editor at the
+  declaring line). `f` in the detail (and `gf`) follows the link under
+  the cursor, not the first. Typing `[[` in the note editor autocompletes
+  note titles and workspace files (`Tab` / `Down`, `Enter`, `Esc`).
+- **Notes: the Links section** under the detail (`b` from the list):
+  backlinks with the linking line (`Alpha  L12: ...`) and **Related** -
+  the 8 nearest notes and 8 nearest code chunks by embedding, refreshed
+  on a worker only while the embedder is resident (`L` loads it);
+  `Enter` opens.
+- **Notes: the graph** (`G`): the note's neighbourhood two levels deep,
+  links out `->` and in `<-` with counts; `Enter` jumps, `/` filters.
+- **Notes: trash** - `d` moves a note to the trash (no confirm), `T`
+  lists it (`r` restore, `x` purge); `[notes] trash_days = 30` purges
+  on start.
+- **Notes: templates and the daily note** - `[notes] templates =
+  "templates"`: `n` offers that category's notes (`{{date}}`,
+  `{{time}}`, `{{title}}` expand); `<leader> d` opens today's note
+  `Daily/YYYY-MM-DD` (from the `daily` template). `Tab::leader_rows`
+  puts a tab's own leader chords on the which-key sheet.
+
+### Changed
+
+- Notes: `d` trashes instead of deleting (with `y/N`); `G` in the list
+  is the graph (`End` goes to the bottom); the backlinks footer became
+  the Links section. The list
+  reads up to 100,000 notes (was 1,024). Vector search (`s`) runs on the
+  blocking pool (it panicked inside an async task over LanceDB).
+
+Upgrading: nothing to do; `[notes]` defaults apply (no vault, 30-day
+trash, `templates` category). Deleted notes now go to the trash: `T`
+restores them.
+
 ## [3.33.0] — 2026-10-10
 
 ### Added
