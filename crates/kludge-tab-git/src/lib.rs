@@ -38,7 +38,11 @@ mod ops;
 #[cfg(test)]
 mod parity_tests;
 mod review;
+mod ship;
+#[cfg(test)]
+mod ship_tests;
 
+use ops::pr::{Anchor, DraftComment, ReviewEvent};
 use ops::{
     log::LogQuery,
     remote::{PullMode, PushMode},
@@ -47,9 +51,8 @@ use ops::{
 use review::{Cmd as ReviewCmd, FileDiff, FileEntry, Listing, PrRef, ReviewTarget, ReviewUi};
 
 use git::{
-    Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind,
-    cmd as gitcmd, discover_repos,
-    repo::display_label,
+    Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind, cmd as gitcmd,
+    cmd::GhThen, discover_repos, repo::display_label,
 };
 
 /// The PR pane re-runs `gh pr list` at most this often (or on `R`).
@@ -216,6 +219,42 @@ pub struct GitTab {
     clipboard: fn(&str) -> Result<(), String>,
     /// The text `y` copied last (for the status line and tests).
     last_copied: Option<String>,
+    /// The ship pipeline (per session; kept when its view is left).
+    ship: Option<ship::Pipeline>,
+    /// The pipeline view is in front.
+    ship_open: bool,
+    /// Bumped per pipeline; results for older ones are dropped.
+    ship_token: u64,
+    /// Text kept after the LLM draft (the ship PR's `## Testing`).
+    body_draft_suffix: String,
+    /// Draft inline comments per PR number, for the session (the
+    /// review view shows and edits them; `A` / `R` / `C` sends them).
+    pr_drafts: HashMap<u64, Vec<DraftComment>>,
+}
+
+/// What a template file looked like when its editor opened, so a
+/// finalize can tell `:wq` (written) from `:q` (left untouched): both
+/// close the editor the same way.
+#[derive(Clone)]
+struct Opened {
+    template: String,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl Opened {
+    /// Write `template` to `path` and remember it.
+    fn write(path: &std::path::Path, template: String) -> Result<Opened, String> {
+        std::fs::write(path, &template).map_err(|e| format!("write {}: {e}", path.display()))?;
+        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        Ok(Opened { template, mtime })
+    }
+
+    /// Whether `path` was saved since (its text or its mtime moved).
+    fn written(&self, path: &std::path::Path) -> bool {
+        let now = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text != self.template || now != self.mtime
+    }
 }
 
 /// The system clipboard (`arboard`).
@@ -437,6 +476,31 @@ enum BodyKind {
     /// PR approve / comment / create. Saved file is processed the same way
     /// as the previous suspend-to-$EDITOR flow (strip comments, etc.).
     Pr(PendingPrAction),
+    /// The ship pipeline's commit stop: `:wq` commits, `:q` aborts.
+    ShipCommit { msg_path: PathBuf, opened: Opened },
+    /// The ship pipeline's PR stop: `:wq` runs `gh pr create`.
+    ShipPr {
+        body_file: PathBuf,
+        opened: Opened,
+        base: String,
+        head: String,
+    },
+    /// `c` / `s` in a PR review: a new inline comment on `anchor`.
+    Inline {
+        number: u64,
+        anchor: Anchor,
+        body_file: PathBuf,
+        commit_id: String,
+        opened: Opened,
+    },
+    /// `A` / `R` / `C` in a PR review: the review's body.
+    ReviewSubmit {
+        number: u64,
+        event: ReviewEvent,
+        body_file: PathBuf,
+        commit_id: String,
+        opened: Opened,
+    },
 }
 
 /// State for the PR popup (toggled by `H`).
@@ -497,6 +561,10 @@ struct PrThread {
     /// `chain[0]` is the top-level comment; the rest are replies in
     /// creation order.
     chain: Vec<crate::git::cmd::PrReviewComment>,
+    /// The GraphQL thread id (`x` resolves it), when known.
+    thread_id: Option<String>,
+    /// Resolved on GitHub (drawn dimmed).
+    resolved: bool,
 }
 
 struct PrThreadsState {
@@ -695,6 +763,11 @@ impl GitTab {
             refresh_got_log: false,
             clipboard: system_clipboard,
             last_copied: None,
+            ship: None,
+            ship_open: false,
+            ship_token: 0,
+            body_draft_suffix: String::new(),
+            pr_drafts: HashMap::new(),
         };
         // Open on the repo the session was launched in, not the first
         // configured one. Stats only (no child process).
@@ -720,10 +793,32 @@ impl GitTab {
                     changed = true;
                     // The PR pane's `gh` call isn't counted: a slow
                     // network shouldn't pin the header's `loading...`.
-                    if !matches!(outcome, GitOutcome::PrPane(_)) {
+                    if !matches!(
+                        outcome,
+                        GitOutcome::PrPane(_) | GitOutcome::ShipOutput { .. }
+                    ) {
                         self.in_flight = self.in_flight.saturating_sub(1);
                     }
                     match outcome {
+                        GitOutcome::ShipCommands { token, commands } => {
+                            self.merge_ship_commands(token, commands)
+                        }
+                        GitOutcome::ShipPrepared {
+                            token,
+                            step,
+                            result,
+                        } => self.merge_ship_prepared(token, step, result),
+                        GitOutcome::ShipOutput { token, step, line } => {
+                            if let Some(p) = self.ship.as_mut().filter(|p| p.token == token) {
+                                p.push_output(step, line);
+                            }
+                        }
+                        GitOutcome::ShipDone {
+                            token,
+                            step,
+                            result,
+                        } => self.merge_ship_done(token, step, result),
+                        GitOutcome::Gh { then, result } => self.merge_gh(then, result),
                         GitOutcome::PrPane(r) => {
                             self.pr_pane.fetching = false;
                             match r {
@@ -879,7 +974,11 @@ impl GitTab {
                                 }
                             }
                         }
-                        GitOutcome::PrReviewThreads { number, comments } => {
+                        GitOutcome::PrReviewThreads {
+                            number,
+                            comments,
+                            states,
+                        } => {
                             // Drop responses if the user already closed
                             // the popup or navigated to a different PR.
                             let still_pending = matches!(
@@ -887,7 +986,15 @@ impl GitTab {
                                 Some(PrMode::ThreadsLoading(n)) if *n == number
                             );
                             if still_pending {
-                                let threads = group_review_threads(comments);
+                                let mut threads = group_review_threads(comments);
+                                for t in &mut threads {
+                                    if let Some((id, resolved)) =
+                                        t.chain.first().and_then(|c| states.get(&c.id))
+                                    {
+                                        t.thread_id = Some(id.clone());
+                                        t.resolved = *resolved;
+                                    }
+                                }
                                 if let Some(ui) = self.prs.as_mut() {
                                     ui.mode = PrMode::Threads(PrThreadsState {
                                         number,
@@ -1301,13 +1408,73 @@ impl GitTab {
                 });
             }
             GitOp::PrReviewThreads(number) => {
+                let gh = self.gh_program;
                 self.spawn_git(async move {
                     let _ = tx.send(
                         match gitcmd::pr_review_threads(repo.path.clone(), number).await {
-                            Ok(comments) => GitOutcome::PrReviewThreads { number, comments },
+                            Ok(comments) => {
+                                // Resolve state lives in GraphQL only; without
+                                // it the threads still list (`x` can't act).
+                                let states =
+                                    ops::pr::run_gh(gh, &repo.path, &ops::pr::threads_argv(number))
+                                        .await
+                                        .and_then(|s| ops::pr::parse_thread_states(&s))
+                                        .unwrap_or_default();
+                                GitOutcome::PrReviewThreads {
+                                    number,
+                                    comments,
+                                    states,
+                                }
+                            }
                             Err(e) => GitOutcome::Error(e),
                         },
                     );
+                });
+            }
+            GitOp::ShipCommands { token } => {
+                let (config, kv) = (self.config.clone(), self.kv.clone());
+                self.spawn_git(async move {
+                    let commands = ship::load_commands(repo.path, config, kv).await;
+                    let _ = tx.send(GitOutcome::ShipCommands { token, commands });
+                });
+            }
+            GitOp::ShipPrepare { token, step, files } => {
+                self.spawn_git(async move {
+                    let result = ship::prepare(step, repo.path, files).await;
+                    let _ = tx.send(GitOutcome::ShipPrepared {
+                        token,
+                        step,
+                        result,
+                    });
+                });
+            }
+            GitOp::ShipRun {
+                token,
+                step,
+                program,
+                args,
+            } => {
+                self.spawn_git(async move {
+                    let out = tx.clone();
+                    let emit = move |line: String| {
+                        let _ = out.send(GitOutcome::ShipOutput { token, step, line });
+                    };
+                    let result = ship::run_streamed(&repo.path, &program, &args, emit).await;
+                    let _ = tx.send(GitOutcome::ShipDone {
+                        token,
+                        step,
+                        result,
+                    });
+                });
+            }
+            GitOp::Gh {
+                program,
+                args,
+                then,
+            } => {
+                self.spawn_git(async move {
+                    let result = ops::pr::run_gh(program, &repo.path, &args).await;
+                    let _ = tx.send(GitOutcome::Gh { then, result });
                 });
             }
             GitOp::PrReviewReply { number, in_reply_to_id, body_file } => {
@@ -2304,6 +2471,7 @@ impl GitTab {
         self.body_draft_rx = Some(rx);
         self.body_draft_accum.clear();
         self.body_draft_preamble.clear();
+        self.body_draft_suffix.clear();
 
         let ctx = self.ctx.clone();
         self.spawn_git(async move {
@@ -2362,6 +2530,7 @@ impl GitTab {
         self.body_draft_rx = Some(rx);
         self.body_draft_accum.clear();
         self.body_draft_preamble.clear();
+        self.body_draft_suffix.clear();
 
         let ctx = self.ctx.clone();
         self.spawn_git(async move {
@@ -2436,6 +2605,7 @@ impl GitTab {
         self.body_draft_rx = Some(rx);
         self.body_draft_accum.clear();
         self.body_draft_preamble = preamble;
+        self.body_draft_suffix.clear();
 
         let ctx = self.ctx.clone();
         self.spawn_git(async move {
@@ -2557,11 +2727,10 @@ impl GitTab {
             let cleaned = clean_draft(&self.body_draft_accum)
                 .trim_end()
                 .to_string();
-            let final_content = if self.body_draft_preamble.is_empty() {
-                cleaned
-            } else {
-                format!("{}{}", self.body_draft_preamble, cleaned)
-            };
+            let final_content = format!(
+                "{}{}{}",
+                self.body_draft_preamble, cleaned, self.body_draft_suffix
+            );
             let path = modal.buffer.path.clone();
             modal.buffer.replace(path, final_content, None);
         } else if had_text && modal.buffer.dirty {
@@ -2839,6 +3008,9 @@ impl GitTab {
         if let Some(v) = &cached {
             ui.viewed = v.clone();
         }
+        if let Some(n) = ui.pr().map(|p| p.number) {
+            ui.set_drafts(self.pr_drafts.get(&n).cloned().unwrap_or_default());
+        }
         self.review = Some(ui);
         self.pending_auto_diff = None;
         let tx = self.tx.clone();
@@ -2982,6 +3154,7 @@ impl GitTab {
         };
         let cmds = ui.handle_key(key);
         self.review_split = ui.split;
+        self.sync_review_drafts();
         for c in cmds {
             self.run_review_cmd(c);
         }
@@ -3035,6 +3208,10 @@ impl GitTab {
                     .map(|s| s.entry.path.clone());
                 self.open_review(target, select);
             }
+            ReviewCmd::Comment { anchor, suggestion } => {
+                self.start_inline_comment(&repo, anchor, suggestion)
+            }
+            ReviewCmd::Submit(event) => self.start_review_submit(&repo, event),
             ReviewCmd::Discard { file, patch, what } => {
                 let prompt = PendingConfirm::ReviewDiscard { file, patch, what };
                 if let Some(ui) = self.review.as_mut() {
@@ -3528,7 +3705,17 @@ impl GitTab {
             Pane::Branches => self.branches_key(code),
             Pane::Log => self.log_key(code),
             Pane::Stashes => self.stash_pane_key(code),
-            Pane::Prs | Pane::Diff => false,
+            Pane::Prs => match code {
+                KeyCode::Char('o') => {
+                    match self.pr_pane.list.get(self.pr_pane.cursor).map(|p| p.number) {
+                        Some(n) => self.open_pr_in_browser(n),
+                        None => self.last_status_msg = Some("no PR selected".into()),
+                    }
+                    true
+                }
+                _ => false,
+            },
+            Pane::Diff => false,
         }
     }
 
@@ -3874,6 +4061,10 @@ const STATUS_KEYS: &[(&str, &str)] = &[
     ),
     ("+/U", "stage all / unstage all"),
     ("c", "commit (inline editor, LLM draft)"),
+    (
+        "W",
+        "ship pipeline (wrap up): tests, format, pre-commit, stage, commit, push, PR - stops before each write",
+    ),
     (
         "a",
         "amend HEAD, editing its message (warns when HEAD is pushed)",
@@ -4235,6 +4426,20 @@ impl Tab for GitTab {
             render_error(frame, area, &err);
             return;
         }
+        if self.ship_open
+            && let Some(p) = self.ship.as_mut()
+        {
+            let name = self
+                .repo_idx
+                .and_then(|i| self.repos.get(i))
+                .map(|r| r.name.clone())
+                .unwrap_or_default();
+            ship::render(p, &name, frame, area);
+            if self.body_modal.is_some() {
+                self.render_body_modal(frame, frame.area());
+            }
+            return;
+        }
         if let Some(ui) = self.review.as_mut() {
             review::render::render(ui, frame, area);
             if let Some((form, _)) = &self.form {
@@ -4285,6 +4490,7 @@ impl Tab for GitTab {
 
     fn captures_input(&self) -> bool {
         self.form.is_some()
+            || self.ship_open
             || self.review.is_some()
             || self.dropdown_open
             || self.pending_confirm.is_some()
@@ -4302,6 +4508,19 @@ impl Tab for GitTab {
     /// stays the tab's). Not while its `/` search, a chord prefix or any
     /// popup over it has the keys.
     fn allows_leader(&self) -> bool {
+        if self.ship_open {
+            // The pipeline types nothing; not while a stop, a count / chord
+            // in its output viewer or an editor over it has the keys.
+            return self.body_modal.is_none()
+                && self.form.is_none()
+                && self.pending_confirm.is_none()
+                && self
+                    .ship
+                    .as_ref()
+                    .is_some_and(|p| {
+                        p.stop.is_none() && p.search.is_none() && !p.keys.is_pending()
+                    });
+        }
         let Some(r) = self.review.as_ref() else {
             return false;
         };
@@ -4362,6 +4581,12 @@ impl Tab for GitTab {
                     self.run_review_discard(file, patch)
                 }
             }
+            return;
+        }
+
+        // The ship pipeline's view takes every key while in front.
+        if self.ship_open {
+            self.handle_ship_key(key);
             return;
         }
 
@@ -4580,6 +4805,10 @@ impl Tab for GitTab {
             }
             KeyCode::Char('d') => self.discard_at_cursor(),
             KeyCode::Char('c') => self.start_commit(),
+            // The ship pipeline over the modified files (`S` is Status).
+            KeyCode::Char('W') => {
+                self.open_ship(Vec::new(), kludge_tab_api::ShipThrough::Pr, false)
+            }
             KeyCode::Char('P') => self.open_push(),
             KeyCode::Char('p') => self.open_pull(),
             KeyCode::Char('H') => self.open_prs(),
@@ -4625,6 +4854,9 @@ impl Tab for GitTab {
         }
         if self.pending_confirm.is_some() {
             return vec![("y", "confirm"), ("n/Esc", "cancel")];
+        }
+        if self.ship_open {
+            return ship::KEYS.to_vec();
         }
         if self.review.is_some() {
             return review::KEYS
@@ -4676,6 +4908,7 @@ impl Tab for GitTab {
                     ("j/k", "select"),
                     ("Enter", "view"),
                     ("n", "new (gh pr create)"),
+                    ("o", "open in browser"),
                     ("R", "refresh"),
                     ("q/Esc", "close"),
                 ],
@@ -4690,6 +4923,8 @@ impl Tab for GitTab {
                 PrMode::Threads(_) => vec![
                     ("j/k", "thread"),
                     ("r", "reply"),
+                    ("x", "resolve / unresolve"),
+                    ("o", "open in browser"),
                     ("h/Esc", "back"),
                 ],
             };
@@ -4702,6 +4937,7 @@ impl Tab for GitTab {
                 ("j/k Down/Up", "select PR; past the top -> pane above"),
                 ("Enter", "review the PR (base..head)"),
                 ("H", "PR popup (create / approve / comment)"),
+                ("o", "open the PR in the browser (gh pr view --web)"),
                 ("R", "refresh (gh pr list)"),
                 ("P/p", "push / pull popup"),
                 ("h/l Left/Right", "move between columns / Preview"),
@@ -4725,6 +4961,8 @@ impl Tab for GitTab {
             "Here: prompt"
         } else if self.pending_confirm.is_some() {
             "Here: confirm"
+        } else if self.ship_open {
+            "Here: ship pipeline"
         } else if self.review.is_some() {
             return HelpSection {
                 title: "Here: review view",
@@ -4805,6 +5043,10 @@ impl Tab for GitTab {
                 bindings: review::KEYS.to_vec(),
             },
             HelpSection {
+                title: "Git tab - ship pipeline (W, !ship --commit / --pr)",
+                bindings: ship::KEYS.to_vec(),
+            },
+            HelpSection {
                 title: "Git tab - Status pane",
                 bindings: STATUS_KEYS.to_vec(),
             },
@@ -4859,8 +5101,22 @@ impl Tab for GitTab {
                     ("c (in detail)", "Comment - inline kludge editor for the body"),
                     ("t (in detail)", "Review threads sub-view (`gh api ... /comments`)"),
                     ("j / k (in threads)", "Select thread"),
-                    ("r / Enter (in threads)", "Reply to the selected thread - inline editor; posts via `gh api`"),
-                    ("D (in detail)", "Show PR's full diff in the Diff pane (folds + scrolls)"),
+                    (
+                        "r / Enter (in threads)",
+                        "Reply to the selected thread - inline editor; posts via `gh api`",
+                    ),
+                    (
+                        "x (in threads)",
+                        "Resolve / unresolve the selected thread (GraphQL; resolved threads are dimmed)",
+                    ),
+                    (
+                        "o (list / threads, PRs pane)",
+                        "Open the PR in the browser (`gh pr view --web`)",
+                    ),
+                    (
+                        "D (in detail)",
+                        "Show PR's full diff in the Diff pane (folds + scrolls)",
+                    ),
                     ("o (in detail)", "Open in browser (`gh pr view --web`)"),
                     ("h / Backspace", "Back from detail to list"),
                     ("q / Esc", "Close the PR popup"),
@@ -4894,6 +5150,37 @@ impl Tab for GitTab {
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending_action.take()
+    }
+
+    fn ship_pipeline(
+        &mut self,
+        files: &[PathBuf],
+        through: kludge_tab_api::ShipThrough,
+        run: bool,
+    ) {
+        if let Some(first) = files.first() {
+            let dir = if first.is_dir() {
+                first.clone()
+            } else {
+                first.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+            };
+            self.follow_repo_of(&dir);
+        }
+        let root = self.current_repo().map(|r| r.path.clone());
+        let rel: Vec<String> = files
+            .iter()
+            .map(
+                |f| match root.as_ref().and_then(|r| f.strip_prefix(r).ok()) {
+                    Some(p) => p.display().to_string(),
+                    None => f.display().to_string(),
+                },
+            )
+            .collect();
+        self.open_ship(rel, through, run);
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     /// The review view's pending chord (`z`, `]`, `[`) for the shell's
@@ -5435,6 +5722,29 @@ impl GitTab {
                 }
             }
             BodyKind::Pr(action) => self.finalize_pr_action(action),
+            BodyKind::ShipCommit { msg_path, opened } => {
+                self.finalize_ship_commit(msg_path, opened)
+            }
+            BodyKind::ShipPr {
+                body_file,
+                opened,
+                base,
+                head,
+            } => self.finalize_ship_pr(body_file, opened, base, head),
+            BodyKind::Inline {
+                number,
+                anchor,
+                body_file,
+                commit_id,
+                opened,
+            } => self.finalize_inline(number, anchor, body_file, commit_id, opened),
+            BodyKind::ReviewSubmit {
+                number,
+                event,
+                body_file,
+                commit_id,
+                opened,
+            } => self.finalize_review_submit(number, event, body_file, commit_id, opened),
         }
     }
 
@@ -5457,6 +5767,18 @@ impl GitTab {
                     PrActionKind::Reply => format!("PR #{} reply", action.number),
                 };
                 self.last_status_msg = Some(format!("{label} aborted"));
+            }
+            BodyKind::ShipCommit { msg_path, .. } => {
+                let _ = std::fs::remove_file(&msg_path);
+                self.ship_aborted(ship::Step::Commit, "commit aborted - nothing committed");
+            }
+            BodyKind::ShipPr { body_file, .. } => {
+                let _ = std::fs::remove_file(&body_file);
+                self.ship_aborted(ship::Step::Pr, "PR aborted - nothing created");
+            }
+            BodyKind::Inline { body_file, .. } | BodyKind::ReviewSubmit { body_file, .. } => {
+                let _ = std::fs::remove_file(&body_file);
+                self.review_note("aborted".into());
             }
         }
     }
@@ -5573,6 +5895,11 @@ impl GitTab {
                 }
                 KeyCode::Char('n') => self.pr_start_create(),
                 KeyCode::Enter | KeyCode::Char('l') => self.pr_open_selected(),
+                KeyCode::Char('o') => {
+                    if let Some(n) = ui.list.get(ui.cursor).map(|p| p.number) {
+                        self.open_pr_in_browser(n);
+                    }
+                }
                 _ => {}
             },
             PrMode::Detail => match code {
@@ -5609,27 +5936,8 @@ impl GitTab {
                     }
                 }
                 KeyCode::Char('o') => {
-                    if let Some(detail) = ui.detail.as_ref() {
-                        let number = detail.number;
-                        let Some(repo) = self.current_repo().cloned() else { return };
-                        let env = self.ctx.child_env();
-                        let res = gitcmd::with_sync_child_env(env, || gitcmd::spawn_std("gh"))
-                            .args(["pr", "view", &number.to_string(), "--web"])
-                            .current_dir(&repo.path)
-                            .status();
-                        match res {
-                            Ok(s) if s.success() => {
-                                self.last_status_msg =
-                                    Some(format!("PR #{number}: opened in browser"));
-                            }
-                            Ok(_) => {
-                                self.last_status_msg =
-                                    Some(format!("PR #{number}: gh pr view --web failed"));
-                            }
-                            Err(e) => {
-                                self.last_status_msg = Some(format!("spawn gh: {e}"));
-                            }
-                        }
+                    if let Some(n) = ui.detail.as_ref().map(|d| d.number) {
+                        self.open_pr_in_browser(n);
                     }
                 }
                 _ => {}
@@ -5661,6 +5969,13 @@ impl GitTab {
                     }
                 }
                 KeyCode::Char('r') | KeyCode::Enter => self.pr_start_reply(),
+                KeyCode::Char('x') => self.toggle_thread_resolved(),
+                KeyCode::Char('o') => {
+                    if let PrMode::Threads(st) = &ui.mode {
+                        let n = st.number;
+                        self.open_pr_in_browser(n);
+                    }
+                }
                 _ => {}
             },
         }
@@ -6324,13 +6639,13 @@ impl GitTab {
                 "Esc closes"
             }
             PrMode::List => {
-                "j/k select | Enter open | n new (gh pr create) | R refresh | q/Esc close"
+                "j/k select | Enter open | n new (gh pr create) | o browser | R refresh | q/Esc close"
             }
             PrMode::Detail => {
                 "a approve | c comment | t threads | D view diff | o browser | h/Esc back"
             }
             PrMode::Threads(_) => {
-                "j/k thread | r reply | h/Esc back | q close"
+                "j/k thread | r reply | x resolve | o browser | h/Esc back | q close"
             }
         };
         let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
@@ -6462,13 +6777,20 @@ impl GitTab {
                             } else {
                                 String::new()
                             };
+                            let (path_st, tail) = if t.resolved {
+                                (
+                                    Style::default()
+                                        .fg(Color::DarkGray)
+                                        .add_modifier(Modifier::DIM),
+                                    " [resolved]",
+                                )
+                            } else {
+                                (Style::default().fg(Color::LightCyan), "")
+                            };
                             ListItem::new(Line::from(vec![
+                                Span::styled(format!("{}{pos}", t.path), path_st),
                                 Span::styled(
-                                    format!("{}{pos}", t.path),
-                                    Style::default().fg(Color::LightCyan),
-                                ),
-                                Span::styled(
-                                    format!(" @{author}{suffix}"),
+                                    format!(" @{author}{suffix}{tail}"),
                                     Style::default().fg(Color::DarkGray),
                                 ),
                             ]))
@@ -6518,6 +6840,671 @@ impl GitTab {
         }
         let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
         frame.render_widget(footer, v[1]);
+    }
+}
+
+/// The ship pipeline and the PR review writes.
+impl GitTab {
+    /// Open the pipeline over `files` (repo-relative; empty = modified),
+    /// reopening the current one unless it finished. `run` starts it
+    /// (`a`) at once.
+    fn open_ship(&mut self, files: Vec<String>, through: kludge_tab_api::ShipThrough, run: bool) {
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            self.last_status_msg = Some("ship: no repo selected".into());
+            return;
+        };
+        let reuse = self.ship.as_ref().is_some_and(|p| {
+            !p.finished() && p.repo == repo && p.files == files && p.through == through
+        });
+        if !reuse {
+            self.ship_token += 1;
+            let token = self.ship_token;
+            self.ship = Some(ship::Pipeline::new(token, repo, files, through));
+            self.dispatch(GitOp::ShipCommands { token });
+        }
+        self.ship_open = true;
+        if run && let Some(p) = self.ship.as_mut() {
+            p.auto = true;
+            self.ship_next();
+        }
+    }
+
+    /// The pipeline view's keys.
+    fn handle_ship_key(&mut self, key: &KeyEvent) {
+        let Some(p) = self.ship.as_mut() else {
+            self.ship_open = false;
+            return;
+        };
+        for cmd in p.handle_key(key) {
+            match cmd {
+                ship::Cmd::Close => {
+                    self.ship_open = false;
+                    if !self.ship.as_ref().is_some_and(|p| p.busy()) {
+                        self.dispatch(GitOp::Refresh);
+                    }
+                }
+                ship::Cmd::Next => self.ship_next(),
+                ship::Cmd::Answer(yes) => self.ship_answer(yes),
+                ship::Cmd::Fix(step) => {
+                    if let Some(p) = self.ship.as_ref() {
+                        self.pending_action =
+                            Some(TabAction::RunChatCommand(ship::fix_prompt(p, step)));
+                        self.ship_note(format!("{} output handed to the agent", step.label()));
+                    }
+                }
+                ship::Cmd::Copy(text) => {
+                    let msg = match (self.clipboard)(&text) {
+                        Ok(()) => format!("copied: {}", text.lines().next().unwrap_or("")),
+                        Err(e) => e,
+                    };
+                    self.last_copied = Some(text);
+                    self.ship_note(msg);
+                }
+            }
+        }
+    }
+
+    fn ship_note(&mut self, msg: String) {
+        match self.ship.as_mut() {
+            Some(p) => p.message = Some(msg),
+            None => self.last_status_msg = Some(msg),
+        }
+    }
+
+    /// Run the next step, unless one runs, a stop waits or the commands
+    /// are still resolving (then it starts when they land).
+    fn ship_next(&mut self) {
+        let Some(p) = self.ship.as_mut() else { return };
+        if p.busy() || p.stop.is_some() || self.body_modal.is_some() {
+            return;
+        }
+        if p.commands.is_none() {
+            p.start_when_ready = true;
+            p.message = Some("resolving the project's commands...".into());
+            return;
+        }
+        match p.next_step() {
+            Some(step) => self.ship_run(step),
+            None => {
+                p.auto = false;
+                p.message = Some(match p.failed() {
+                    Some(s) => format!(
+                        "{} failed - r re-runs it, f hands it to the agent",
+                        s.label()
+                    ),
+                    None if p.finished() => "pipeline done".into(),
+                    None => "a step is running".into(),
+                });
+            }
+        }
+    }
+
+    fn ship_run(&mut self, step: ship::Step) {
+        use ship::Step;
+        let Some(p) = self.ship.as_mut() else { return };
+        let token = p.token;
+        match step {
+            Step::Tests | Step::Format | Step::PreCommit => {
+                let argv = p
+                    .commands
+                    .as_ref()
+                    .map(|c| c.argv(step).to_vec())
+                    .unwrap_or_default();
+                let Some((program, args)) = argv.split_first() else {
+                    p.skip(step, "no command for this repo");
+                    return self.ship_continue();
+                };
+                let (program, args) = (program.clone(), args.to_vec());
+                p.start(step);
+                self.dispatch(GitOp::ShipRun {
+                    token,
+                    step,
+                    program,
+                    args,
+                });
+            }
+            Step::Stage | Step::Commit | Step::Push | Step::Pr => {
+                p.preparing = Some(step);
+                let files = p.files.clone();
+                self.dispatch(GitOp::ShipPrepare { token, step, files });
+            }
+        }
+    }
+
+    /// After a step went well: keep going under `a`.
+    fn ship_continue(&mut self) {
+        if self.ship.as_ref().is_some_and(|p| p.auto) {
+            self.ship_next();
+        }
+    }
+
+    fn merge_ship_commands(&mut self, token: u64, commands: ship::Commands) {
+        let Some(p) = self.ship.as_mut().filter(|p| p.token == token) else {
+            return;
+        };
+        p.commands = Some(commands);
+        if std::mem::take(&mut p.start_when_ready) {
+            p.message = None;
+            self.ship_next();
+        }
+    }
+
+    fn merge_ship_prepared(
+        &mut self,
+        token: u64,
+        step: ship::Step,
+        result: Result<ship::Prepared, String>,
+    ) {
+        let Some(p) = self.ship.as_mut().filter(|p| p.token == token) else {
+            return;
+        };
+        p.preparing = None;
+        match result {
+            Err(e) => {
+                p.fail_with(step, &e);
+                p.message = Some(e);
+            }
+            Ok(ship::Prepared::Stage { listing }) => {
+                p.set_output(step, &listing);
+                p.stop = Some(ship::Stop::Stage { listing });
+            }
+            Ok(ship::Prepared::Push {
+                remote,
+                branch,
+                set_upstream,
+            }) => {
+                let argv = ship::push_argv(&remote, &branch, set_upstream);
+                p.set_output(step, &format!("y runs: git {}", argv.join(" ")));
+                p.stop = Some(ship::Stop::Push {
+                    remote,
+                    branch,
+                    set_upstream,
+                });
+            }
+            Ok(ship::Prepared::Commit { branch, prompt }) => self.open_ship_commit(&branch, prompt),
+            Ok(ship::Prepared::Pr { base, head, prompt }) => self.open_ship_pr(base, head, prompt),
+        }
+    }
+
+    fn merge_ship_done(&mut self, token: u64, step: ship::Step, result: Result<String, String>) {
+        let Some(p) = self.ship.as_mut().filter(|p| p.token == token) else {
+            return;
+        };
+        let ok = result.is_ok();
+        p.finish(step, ok);
+        match (&result, step) {
+            (Ok(out), ship::Step::Pr) => {
+                let url = ops::pr::created_url(out);
+                p.message = Some(format!("PR created: {url} (y copies it)"));
+                p.pr_url = Some(url);
+            }
+            (Err(e), _) => {
+                p.push_output(step, e.clone());
+                p.message = Some(format!("{} failed: {e}", step.label()));
+            }
+            _ => {}
+        }
+        // Refresh the panes after the steps nothing writes the index right
+        // behind (a refresh's `git status` takes `index.lock`
+        // opportunistically; leaving the view refreshes too).
+        if ok && matches!(step, ship::Step::Commit | ship::Step::Push) {
+            self.dispatch(GitOp::Refresh);
+        }
+        if ok {
+            self.ship_continue();
+        }
+    }
+
+    /// A y/N stop answered.
+    fn ship_answer(&mut self, yes: bool) {
+        let Some(p) = self.ship.as_mut() else { return };
+        let Some(stop) = p.stop.take() else { return };
+        let token = p.token;
+        if !yes {
+            p.auto = false;
+            let step = match stop {
+                ship::Stop::Stage { .. } => "stage",
+                ship::Stop::Push { .. } => "push",
+            };
+            p.message = Some(format!("stopped at {step} - Enter asks again, s skips it"));
+            return;
+        }
+        let (step, args) = match stop {
+            ship::Stop::Stage { .. } => (ship::Step::Stage, ship::stage_argv(&p.files)),
+            ship::Stop::Push {
+                remote,
+                branch,
+                set_upstream,
+            } => (
+                ship::Step::Push,
+                ship::push_argv(&remote, &branch, set_upstream),
+            ),
+        };
+        p.start(step);
+        self.dispatch(GitOp::ShipRun {
+            token,
+            step,
+            program: "git".into(),
+            args,
+        });
+    }
+
+    /// A commit / PR stop was abandoned (`:q`, `:q!`, an empty text).
+    fn ship_aborted(&mut self, step: ship::Step, msg: &str) {
+        if let Some(p) = self.ship.as_mut() {
+            p.auto = false;
+            p.push_output(step, msg.to_string());
+            p.message = Some(format!("{msg} - Enter opens the editor again"));
+        } else {
+            self.last_status_msg = Some(msg.to_string());
+        }
+    }
+
+    /// The agent that drafts ship text: `[coder.ship] draft_agent`, else
+    /// the default agent; none configured, none.
+    fn ship_draft_agent(&self) -> Option<kludge_config::AgentConfig> {
+        let cfg = &self.config;
+        cfg.coder
+            .ship
+            .draft_agent
+            .as_deref()
+            .and_then(|n| cfg.agent(n))
+            .or_else(|| cfg.default_agent().and_then(|n| cfg.agent(&n)))
+            .cloned()
+    }
+
+    /// Stream the agent's draft into the open editor between `preamble`
+    /// and `suffix`. No agent: the editor stays as it is.
+    fn spawn_ship_draft(
+        &mut self,
+        system: &'static str,
+        prompt: String,
+        preamble: String,
+        suffix: String,
+    ) {
+        let Some(cfg) = self.ship_draft_agent() else {
+            if let Some(m) = self.body_modal.as_mut() {
+                m.buffer
+                    .set_status_info("no agent configured - write it yourself");
+            }
+            return;
+        };
+        if let Some(m) = self.body_modal.as_mut() {
+            m.buffer
+                .set_status_info(&format!("drafting via {}...", cfg.name));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.body_draft_rx = Some(rx);
+        self.body_draft_accum.clear();
+        self.body_draft_preamble = preamble;
+        self.body_draft_suffix = suffix;
+        let ctx = self.ctx.clone();
+        self.spawn_git(async move {
+            if let Err(e) = try_primary_agent(&cfg, system, &prompt, &tx, &ctx).await {
+                let _ = tx.send(DraftMsg::Error(e));
+            }
+        });
+    }
+
+    fn open_ship_commit(&mut self, branch: &str, prompt: String) {
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            return;
+        };
+        let msg_path = repo.join(".git").join("KLUDGE_SHIP_COMMIT_MSG");
+        match Opened::write(&msg_path, String::new()) {
+            Ok(opened) => {
+                self.open_body_modal(
+                    msg_path.clone(),
+                    format!("ship | commit | {branch}"),
+                    BodyKind::ShipCommit { msg_path, opened },
+                );
+                self.spawn_ship_draft(COMMIT_SYSTEM_PROMPT, prompt, String::new(), String::new());
+            }
+            Err(e) => {
+                if let Some(p) = self.ship.as_mut() {
+                    p.fail_with(ship::Step::Commit, &e);
+                }
+            }
+        }
+    }
+
+    fn open_ship_pr(&mut self, base: String, head: String, prompt: String) {
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            return;
+        };
+        let testing = self
+            .ship
+            .as_ref()
+            .map(|p| p.testing_section())
+            .unwrap_or_default();
+        let preamble = pr_create_template(&head, &base);
+        let suffix = format!(
+            "
+
+{testing}"
+        );
+        let body_file = repo.join(".git").join("KLUDGE_SHIP_PR.md");
+        match Opened::write(&body_file, format!("{preamble}{suffix}")) {
+            Ok(opened) => {
+                self.open_body_modal(
+                    body_file.clone(),
+                    format!("ship | PR | {head} -> {base}"),
+                    BodyKind::ShipPr {
+                        body_file,
+                        opened,
+                        base,
+                        head,
+                    },
+                );
+                self.spawn_ship_draft(PR_CREATE_SYSTEM_PROMPT, prompt, preamble, suffix);
+            }
+            Err(e) => {
+                if let Some(p) = self.ship.as_mut() {
+                    p.fail_with(ship::Step::Pr, &e);
+                }
+            }
+        }
+    }
+
+    fn finalize_ship_commit(&mut self, msg_path: PathBuf, opened: Opened) {
+        if !opened.written(&msg_path) {
+            let _ = std::fs::remove_file(&msg_path);
+            return self.ship_aborted(ship::Step::Commit, "commit aborted - nothing committed");
+        }
+        let raw = std::fs::read_to_string(&msg_path).unwrap_or_default();
+        let body: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        if body.trim().is_empty() {
+            let _ = std::fs::remove_file(&msg_path);
+            return self.ship_aborted(ship::Step::Commit, "commit aborted (empty message)");
+        }
+        if let Err(e) = std::fs::write(
+            &msg_path,
+            body.trim().to_string()
+                + "
+",
+        ) {
+            return self.ship_aborted(ship::Step::Commit, &format!("rewrite message: {e}"));
+        }
+        let Some(p) = self.ship.as_mut() else { return };
+        let token = p.token;
+        p.start(ship::Step::Commit);
+        self.dispatch(GitOp::ShipRun {
+            token,
+            step: ship::Step::Commit,
+            program: "git".into(),
+            args: vec!["commit".into(), "-F".into(), msg_path.display().to_string()],
+        });
+    }
+
+    fn finalize_ship_pr(&mut self, body_file: PathBuf, opened: Opened, base: String, head: String) {
+        if !opened.written(&body_file) {
+            let _ = std::fs::remove_file(&body_file);
+            return self.ship_aborted(ship::Step::Pr, "PR aborted - nothing created");
+        }
+        let raw = std::fs::read_to_string(&body_file).unwrap_or_default();
+        // The meta lines retarget it, as in the PR popup's create.
+        let (b, h) = parse_pr_create_meta(&raw);
+        let (base, head) = (b.unwrap_or(base), h.unwrap_or(head));
+        let (title, body) = match ship::parse_pr_text(&raw) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = std::fs::remove_file(&body_file);
+                return self.ship_aborted(ship::Step::Pr, &e);
+            }
+        };
+        if let Err(e) = std::fs::write(&body_file, &body) {
+            return self.ship_aborted(ship::Step::Pr, &format!("rewrite body: {e}"));
+        }
+        let gh = self.gh_program;
+        let Some(p) = self.ship.as_mut() else { return };
+        let token = p.token;
+        p.start(ship::Step::Pr);
+        self.dispatch(GitOp::ShipRun {
+            token,
+            step: ship::Step::Pr,
+            program: gh.into(),
+            args: ops::pr::create_argv(&title, &body_file, &head, &base),
+        });
+    }
+
+    /// A message for the review view's status line, else the tab's.
+    fn review_note(&mut self, msg: String) {
+        match self.review.as_mut() {
+            Some(ui) => ui.message = Some(msg),
+            None => self.last_status_msg = Some(msg),
+        }
+    }
+
+    /// Mirror the open PR review's drafts into the per-PR store.
+    fn sync_review_drafts(&mut self) {
+        if let Some(ui) = self.review.as_ref()
+            && let Some(n) = ui.pr().map(|p| p.number)
+        {
+            if ui.drafts.is_empty() {
+                self.pr_drafts.remove(&n);
+            } else {
+                self.pr_drafts.insert(n, ui.drafts.clone());
+            }
+        }
+    }
+
+    /// `c` / `s` in a PR review: the comment editor on `anchor`.
+    fn start_inline_comment(
+        &mut self,
+        repo: &std::path::Path,
+        anchor: Anchor,
+        suggestion: Option<Vec<String>>,
+    ) {
+        let Some(ui) = self.review.as_ref() else {
+            return;
+        };
+        let (Some(number), Some(commit_id)) = (ui.pr().map(|p| p.number), ui.head_sha()) else {
+            return;
+        };
+        let template = review::comments::comment_template(number, &anchor, suggestion.as_deref());
+        let body_file = repo
+            .join(".git")
+            .join(format!("KLUDGE_PR_{number}_INLINE.md"));
+        match Opened::write(&body_file, template) {
+            Ok(opened) => {
+                let what = if suggestion.is_some() {
+                    "suggestion"
+                } else {
+                    "comment"
+                };
+                self.open_body_modal(
+                    body_file.clone(),
+                    format!("PR #{number} | {what} | {}", anchor.label()),
+                    BodyKind::Inline {
+                        number,
+                        anchor,
+                        body_file,
+                        commit_id,
+                        opened,
+                    },
+                );
+            }
+            Err(e) => self.review_note(e),
+        }
+    }
+
+    fn finalize_inline(
+        &mut self,
+        number: u64,
+        anchor: Anchor,
+        body_file: PathBuf,
+        commit_id: String,
+        opened: Opened,
+    ) {
+        let written = opened.written(&body_file);
+        let raw = std::fs::read_to_string(&body_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&body_file);
+        let parsed = written
+            .then(|| review::comments::parse_comment(&raw))
+            .flatten();
+        let Some((body, now)) = parsed else {
+            return self.review_note("comment aborted (empty)".into());
+        };
+        if now {
+            let args = ops::pr::comment_argv(number, &anchor, &body, &commit_id);
+            self.dispatch(GitOp::Gh {
+                program: self.gh_program,
+                args,
+                then: GhThen::Posted(format!("PR #{number}: commented on {}", anchor.label())),
+            });
+            return self.review_note(format!("posting the comment on {}...", anchor.label()));
+        }
+        let label = anchor.label();
+        if let Some(ui) = self.review.as_mut() {
+            ui.add_draft(DraftComment { anchor, body });
+            let n = ui.drafts.len();
+            ui.message = Some(format!(
+                "draft on {label} ({n} pending) - A / R / C submits them as one review"
+            ));
+        }
+        self.sync_review_drafts();
+    }
+
+    /// `A` / `R` / `C` in a PR review: the review body editor.
+    fn start_review_submit(&mut self, repo: &std::path::Path, event: ReviewEvent) {
+        let Some(ui) = self.review.as_ref() else {
+            return;
+        };
+        let (Some(number), Some(commit_id)) = (ui.pr().map(|p| p.number), ui.head_sha()) else {
+            return;
+        };
+        let drafts = ui.drafts.len();
+        let template = review::comments::review_template(number, event, drafts);
+        let body_file = repo
+            .join(".git")
+            .join(format!("KLUDGE_PR_{number}_REVIEW.md"));
+        match Opened::write(&body_file, template) {
+            Ok(opened) => self.open_body_modal(
+                body_file.clone(),
+                format!("PR #{number} | {}", event.label()),
+                BodyKind::ReviewSubmit {
+                    number,
+                    event,
+                    body_file,
+                    commit_id,
+                    opened,
+                },
+            ),
+            Err(e) => self.review_note(e),
+        }
+    }
+
+    fn finalize_review_submit(
+        &mut self,
+        number: u64,
+        event: ReviewEvent,
+        body_file: PathBuf,
+        commit_id: String,
+        opened: Opened,
+    ) {
+        if !opened.written(&body_file) {
+            let _ = std::fs::remove_file(&body_file);
+            return self.review_note(format!("{} aborted - nothing sent", event.label()));
+        }
+        let raw = std::fs::read_to_string(&body_file).unwrap_or_default();
+        let body = review::comments::strip_html_comments(&raw);
+        let drafts = self.pr_drafts.get(&number).cloned().unwrap_or_default();
+        let msg = format!("PR #{number}: {} sent", event.label());
+        let args = if drafts.is_empty() {
+            if let Err(e) = std::fs::write(&body_file, &body) {
+                return self.review_note(format!("rewrite body: {e}"));
+            }
+            ops::pr::review_argv(number, event, &body_file)
+        } else {
+            let payload = ops::pr::review_payload(&commit_id, event, &body, &drafts);
+            let input = body_file.with_extension("json");
+            let _ = std::fs::remove_file(&body_file);
+            if let Err(e) = std::fs::write(&input, payload.to_string()) {
+                return self.review_note(format!("write {}: {e}", input.display()));
+            }
+            ops::pr::submit_argv(number, &input)
+        };
+        let n = drafts.len();
+        self.dispatch(GitOp::Gh {
+            program: self.gh_program,
+            args,
+            then: GhThen::ReviewSubmitted { number, msg },
+        });
+        self.review_note(format!(
+            "sending the review ({}{n} comment(s))...",
+            event.label().to_string() + ", "
+        ));
+    }
+
+    /// `o`: `gh pr view <n> --web` on the worker.
+    fn open_pr_in_browser(&mut self, number: u64) {
+        self.dispatch(GitOp::Gh {
+            program: self.gh_program,
+            args: ops::pr::browse_argv(number),
+            then: GhThen::Browser { number },
+        });
+        self.last_status_msg = Some(format!("PR #{number}: opening in the browser..."));
+    }
+
+    /// `x` in the PR popup's threads: resolve / unresolve the selection.
+    fn toggle_thread_resolved(&mut self) {
+        let Some(PrMode::Threads(st)) = self.prs.as_ref().map(|u| &u.mode) else {
+            return;
+        };
+        let number = st.number;
+        let Some(t) = st.threads.get(st.cursor) else {
+            return;
+        };
+        let Some(id) = t.thread_id.clone() else {
+            self.last_status_msg =
+                Some("thread id unknown (the GraphQL listing failed) - can't resolve".into());
+            return;
+        };
+        let resolve = !t.resolved;
+        self.dispatch(GitOp::Gh {
+            program: self.gh_program,
+            args: ops::pr::resolve_argv(&id, resolve),
+            then: GhThen::ThreadToggled { number },
+        });
+        self.last_status_msg = Some(if resolve {
+            "resolving the thread...".into()
+        } else {
+            "unresolving the thread...".into()
+        });
+    }
+
+    /// A `GitOp::Gh` answered.
+    fn merge_gh(&mut self, then: GhThen, result: Result<String, String>) {
+        match (then, result) {
+            (_, Err(e)) => self.review_note(e),
+            (GhThen::Posted(msg), Ok(_)) => self.review_note(msg),
+            (GhThen::ReviewSubmitted { number, msg }, Ok(_)) => {
+                self.pr_drafts.remove(&number);
+                if let Some(ui) = self.review.as_mut()
+                    && ui.pr().is_some_and(|p| p.number == number)
+                {
+                    ui.set_drafts(Vec::new());
+                }
+                self.review_note(msg);
+            }
+            (GhThen::ThreadToggled { number }, Ok(_)) => {
+                self.last_status_msg = Some("thread updated".into());
+                if let Some(ui) = self.prs.as_mut() {
+                    ui.mode = PrMode::ThreadsLoading(number);
+                }
+                self.dispatch(GitOp::PrReviewThreads(number));
+            }
+            (GhThen::Browser { number }, Ok(_)) => {
+                self.last_status_msg = Some(format!("PR #{number}: opened in the browser"));
+            }
+        }
     }
 }
 
@@ -6585,6 +7572,8 @@ fn group_review_threads(comments: Vec<crate::git::cmd::PrReviewComment>) -> Vec<
                 position: parent.position,
                 diff_hunk_excerpt: excerpt,
                 chain,
+                thread_id: None,
+                resolved: false,
             })
         })
         .collect();

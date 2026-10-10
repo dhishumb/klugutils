@@ -2225,6 +2225,13 @@ impl Tab for EditorTab {
             self.leader_t_pending = false;
             match key.code {
                 KeyCode::Char('s') => self.emit_test_ship(),
+                KeyCode::Char('S') => {
+                    self.pending_action = Some(TabAction::ShipPipeline {
+                        files: Vec::new(),
+                        through: kludge_tab_api::ShipThrough::Pr,
+                        run: false,
+                    })
+                }
                 KeyCode::Esc => self.set_status("test/ship cancelled".into(), StatusKind::Info),
                 _ => self.set_status("test/ship cancelled".into(), StatusKind::Info),
             }

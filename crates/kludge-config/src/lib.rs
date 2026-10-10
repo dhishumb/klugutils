@@ -649,6 +649,10 @@ pub struct CoderShipConfig {
     pub llm_derive_profile: bool,
     pub llm_derive_timeout_ms: u64,
     pub prompt_template: Option<String>,
+    /// The agent that drafts the Git tab ship pipeline's commit message
+    /// and PR text; unset, the default agent. No agent at all: the
+    /// editors open empty.
+    pub draft_agent: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

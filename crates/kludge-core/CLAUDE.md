@@ -86,6 +86,15 @@ Two consequences worth knowing:
 - `!reload` does no I/O under the chat lock: `cmd_reload` only sets
   `ChatView::reload_requested`; the session loop (`poll_async`) calls
   `Services::reload_config()` off the lock, then `report_reload`.
+- A command that needs one of the session's tabs posts a `TabAction`
+  on the view (`ChatView::posted_action`, taken by `take_tab_action`);
+  `poll_async` performs it off the lock. Today that is `!ship --commit`
+  / `!ship --pr` -> `TabAction::ShipPipeline { files, through, run }`,
+  which `App::ship_pipeline` routes by role to the Git tab (brought
+  forward, built if needed) - no `git` runs under the chat lock for
+  those (plain `!ship` still resolves its range there). The editor's
+  `<leader> t S` posts the same action with `run: false`. Test:
+  `app::ship_action_tests`.
 - `refresh_embeddings` builds its router with `EmbeddingsRouter::from_client`
   around the shared `EmbeddingClient`. Changing `[router.embeddings]` and
   running `!reload` therefore won't swap the backend until the server

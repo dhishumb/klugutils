@@ -1259,6 +1259,19 @@ impl App {
         if reloaded {
             self.reload_config_now();
         }
+        // `!ship --commit|--pr` typed here: the Git tab takes it.
+        // (The only action chat posts; it needs no tty.)
+        let shipped = match self.chat_view.take_tab_action() {
+            Some(TabAction::ShipPipeline {
+                files,
+                through,
+                run,
+            }) => {
+                self.ship_pipeline(&files, through, run);
+                true
+            }
+            _ => false,
+        };
         // Another session / the CLI reloaded: follow it. A new overlay
         // background is process-wide already; this repaints for it.
         let config_changed = self.sync_config().is_some() || reloaded;
@@ -1271,7 +1284,7 @@ impl App {
             .profile_picker
             .as_mut()
             .is_some_and(|p| p.poll() || p.loading());
-        chat_active || tab_active || search_active || config_changed || picker
+        chat_active || tab_active || search_active || config_changed || picker || shipped
     }
 
     /// The session loop.
@@ -1461,6 +1474,11 @@ impl App {
                     self.activate(idx);
                 }
             }
+            TabAction::ShipPipeline {
+                files,
+                through,
+                run,
+            } => self.ship_pipeline(&files, through, run),
             TabAction::RunChatCommand(cmd) => {
                 // Auto-expand chat so the user sees the
                 // resulting transcript without having to
@@ -1519,6 +1537,21 @@ impl App {
                     PickFor::Pin(_) => self.tabs[self.active].pin_profile(&name),
                 }
             }
+        }
+    }
+
+    /// `TabAction::ShipPipeline` (`!ship --commit|--pr`, the editor's
+    /// `<leader> t S`): the Git tab (by role) comes forward and starts or
+    /// reopens its pipeline.
+    pub(crate) fn ship_pipeline(
+        &mut self,
+        files: &[std::path::PathBuf],
+        through: kludge_tab_api::ShipThrough,
+        run: bool,
+    ) {
+        if let Some(&idx) = self.roles.get(&TabRole::Git) {
+            self.activate(idx);
+            self.tab_mut(idx).ship_pipeline(files, through, run);
         }
     }
 
@@ -4132,6 +4165,17 @@ mod glyph_guard_tests {
             ));
             press(&mut app, KeyCode::Esc, NONE);
 
+            // The ship pipeline (`W`), commands resolved; left with `Esc`
+            // before anything runs.
+            press(&mut app, KeyCode::Char('W'), NONE);
+            out.push((
+                "git:ship-pipeline".into(),
+                settle(&mut app, 5, |t| {
+                    t.contains(" ship: ") && !t.contains("resolving commands")
+                }),
+            ));
+            press(&mut app, KeyCode::Esc, NONE);
+
             // A merge in the history: the Log draws `git log --graph`'s
             // connector rows. Plumbing only, so the guard workspace's
             // index and work tree stay as they are.
@@ -5723,6 +5767,7 @@ mod glyph_guard_tests {
             "git:review-worktree-split@160x50",
             "git:review-commit-split@160x50",
             "git:review-split-fallback@100x30",
+            "git:ship-pipeline",
             "notes:editor",
             "http:move-picker",
             "help",
@@ -8813,5 +8858,82 @@ mod lazy_tab_tests {
         old.reload_config();
         assert_eq!(old.hub.store().load(kludge_storage::doc::KEYMAPS).unwrap().as_deref(), Some(text));
         assert_eq!(old.hub.keymap().lookup_global(&ctrl('g')), None);
+    }
+}
+
+/// Plan test 2: `!ship --commit` / `--pr` post `TabAction::ShipPipeline`
+/// on the view (no git under the chat lock); the session loop hands it
+/// to the Git tab, which comes forward with its pipeline view.
+#[cfg(test)]
+mod ship_action_tests {
+    use super::test_support::*;
+    use super::*;
+
+    fn run(app: &mut App, cmd: &str) {
+        app.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external(cmd, &mut app.chat_view);
+    }
+
+    #[test]
+    fn ship_commit_and_pr_post_the_pipeline_action() {
+        let dir = crate::search::test_dir("ship-action");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !init {
+            return;
+        }
+        let mut app = test_app(test_services(), dir.clone());
+        run(&mut app, "ship --commit");
+        match app.chat_view.take_tab_action() {
+            Some(TabAction::ShipPipeline {
+                files,
+                through,
+                run,
+            }) => {
+                assert!(files.is_empty(), "no paths: the modified files");
+                assert_eq!(through, kludge_tab_api::ShipThrough::Commit);
+                assert!(run);
+            }
+            _ => panic!("!ship --commit posts ShipPipeline"),
+        }
+        run(&mut app, "ship --pr src/a.rs");
+        match app.chat_view.take_tab_action() {
+            Some(TabAction::ShipPipeline { files, through, .. }) => {
+                assert_eq!(
+                    files,
+                    vec![dir.join("src/a.rs")],
+                    "paths resolve at the cwd"
+                );
+                assert_eq!(through, kludge_tab_api::ShipThrough::Pr);
+            }
+            _ => panic!("!ship --pr posts ShipPipeline"),
+        }
+        run(&mut app, "ship --commit --staged");
+        assert!(
+            app.chat_view.take_tab_action().is_none(),
+            "other ranges are refused"
+        );
+
+        // The session loop routes it: the Git tab, its pipeline in front.
+        run(&mut app, "ship --commit");
+        app.poll_async();
+        assert_eq!(app.tab_mut(app.active).name(), "Git");
+        let buf = snapshot(&mut app, 120, 40);
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(screen.contains(" ship: "), "{screen}");
+        assert!(app.tab_mut(app.active).captures_input());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

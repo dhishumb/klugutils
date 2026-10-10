@@ -135,6 +135,11 @@ pub struct ChatView {
     /// `!reload` typed in *this* terminal: the session loop reloads the
     /// shared config off the chat lock (store I/O) and reports back here.
     reload_requested: bool,
+
+    /// An action a command typed here asks of the session's tabs
+    /// (`!ship --commit|--pr` -> `TabAction::ShipPipeline`); the session
+    /// loop takes it off the lock.
+    posted_action: Option<kludge_tab_api::TabAction>,
 }
 
 impl ChatView {
@@ -165,6 +170,11 @@ impl ChatView {
     /// Whether this view asked for `!reload` since the last call.
     pub fn take_reload_request(&mut self) -> bool {
         std::mem::take(&mut self.reload_requested)
+    }
+
+    /// The tab action a command typed here posted, if any (taken once).
+    pub fn take_tab_action(&mut self) -> Option<kludge_tab_api::TabAction> {
+        self.posted_action.take()
     }
 
     /// Queue `a` as context for this session's next turn. Per view, so
@@ -1869,7 +1879,10 @@ impl ChatPane {
             ("run", "show details for one coder run"),
             ("resume", "resume an in-flight coder run"),
             ("plan-deps", "dump step-DAG analysis for the active plan"),
-            ("ship", "run the test+format+pre-commit pass over a path"),
+            (
+                "ship",
+                "run the test+format+pre-commit pass over a path (--commit / --pr: the Git tab pipeline)",
+            ),
         ]
     }
 
@@ -2633,6 +2646,35 @@ impl ChatPane {
             }
         };
         let cwd = view.ctx.cwd_buf();
+        if let Some(through) = parsed.through {
+            // The Git tab's pipeline takes it from here: no git under the
+            // chat lock (the tab resolves `--modified` on its worker).
+            let files: Vec<PathBuf> = match parsed.source {
+                ShipSource::Paths(list) => list
+                    .into_iter()
+                    .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+                    .collect(),
+                ShipSource::Git(_) => Vec::new(),
+            };
+            let what = if files.is_empty() {
+                "modified files".to_string()
+            } else {
+                format!("{} file(s)", files.len())
+            };
+            let to = match through {
+                kludge_tab_api::ShipThrough::Commit => "commit",
+                kludge_tab_api::ShipThrough::Pr => "PR",
+            };
+            self.transcript.push(Entry::System(format!(
+                "ship | pipeline over {what} through the {to} - see the Git tab"
+            )));
+            view.posted_action = Some(kludge_tab_api::TabAction::ShipPipeline {
+                files,
+                through,
+                run: true,
+            });
+            return;
+        }
         // Resolve paths — either the explicit list, or git output.
         let resolved: Vec<PathBuf> = match parsed.source {
             ShipSource::Paths(list) => list,
@@ -4412,7 +4454,7 @@ impl ChatPane {
             "!run <id>            dump one persisted run in full",
             "!resume [id]         resume an in-flight coder run (default: newest)",
             "!plan-deps           dump the current plan's step-dependency groups",
-            "!ship <path...>|--modified|--staged|--since <ref>|--last <N>",
+            "!ship <path...>|--modified|--staged|--since <ref>|--last <N> [--commit|--pr]",
             "                     test+format pass; explicit paths or git-range batch (cap 20)",
             "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
             "scroll: Up/Down line | PgUp/PgDn page | Home top | End follow",
@@ -5414,6 +5456,10 @@ fn total_wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
 #[derive(Debug, PartialEq, Eq)]
 struct ShipArgs {
     source: ShipSource,
+    /// `--commit` / `--pr`: hand the files to the Git tab's ship
+    /// pipeline (through the commit stop / the PR) instead of the
+    /// agent's test+format pass.
+    through: Option<kludge_tab_api::ShipThrough>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5433,10 +5479,23 @@ enum GitSpec {
 fn parse_ship_args(rest: &[&str]) -> Result<ShipArgs, String> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut git: Option<GitSpec> = None;
+    let mut through: Option<kludge_tab_api::ShipThrough> = None;
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i];
         match arg {
+            "--commit" | "--pr" => {
+                let t = if arg == "--pr" {
+                    kludge_tab_api::ShipThrough::Pr
+                } else {
+                    kludge_tab_api::ShipThrough::Commit
+                };
+                if through.is_some_and(|x| x != t) {
+                    return Err("ship: pass one of --commit / --pr".into());
+                }
+                through = Some(t);
+                i += 1;
+            }
             "--modified" => {
                 set_git(&mut git, GitSpec::Modified)?;
                 i += 1;
@@ -5475,6 +5534,23 @@ fn parse_ship_args(rest: &[&str]) -> Result<ShipArgs, String> {
             }
         }
     }
+    if through.is_some() {
+        // The pipeline stages explicit paths or every modified file;
+        // the other ranges name commits already made.
+        let source = match (git, paths.is_empty()) {
+            (None, false) => ShipSource::Paths(paths),
+            (None, true) | (Some(GitSpec::Modified), true) => ShipSource::Git(GitSpec::Modified),
+            (Some(GitSpec::Modified), false) => {
+                return Err(
+                    "ship: pass either explicit paths OR a git-range flag, not both".into(),
+                );
+            }
+            (Some(_), _) => {
+                return Err("ship: --commit / --pr take paths or --modified".into());
+            }
+        };
+        return Ok(ShipArgs { source, through });
+    }
     let source = match (git, paths.is_empty()) {
         (Some(_), false) => {
             return Err(
@@ -5485,11 +5561,14 @@ fn parse_ship_args(rest: &[&str]) -> Result<ShipArgs, String> {
         (None, false) => ShipSource::Paths(paths),
         (None, true) => {
             return Err(
-                "ship: usage - !ship <path...> | --modified | --staged | --since <ref> | --last <N>".into(),
+                "ship: usage - !ship <path...> | --modified | --staged | --since <ref> | --last <N> [--commit | --pr]".into(),
             );
         }
     };
-    Ok(ShipArgs { source })
+    Ok(ShipArgs {
+        source,
+        through: None,
+    })
 }
 
 fn set_git(slot: &mut Option<GitSpec>, spec: GitSpec) -> Result<(), String> {
@@ -6150,6 +6229,31 @@ mod ship_args_tests {
     fn unknown_flag_errors() {
         let err = parse_ship_args(&["--bogus"]).unwrap_err();
         assert!(err.contains("unknown flag"));
+    }
+
+    #[test]
+    fn commit_and_pr_hand_off_to_the_pipeline() {
+        use kludge_tab_api::ShipThrough;
+        let p = parse_ship_args(&["--commit"]).unwrap();
+        assert_eq!(p.through, Some(ShipThrough::Commit));
+        assert!(matches!(p.source, ShipSource::Git(GitSpec::Modified)));
+        let p = parse_ship_args(&["--pr", "src/a.rs"]).unwrap();
+        assert_eq!(p.through, Some(ShipThrough::Pr));
+        assert!(matches!(p.source, ShipSource::Paths(ref v) if v.len() == 1));
+        let p = parse_ship_args(&["--modified", "--pr"]).unwrap();
+        assert!(matches!(p.source, ShipSource::Git(GitSpec::Modified)));
+        assert!(
+            parse_ship_args(&["--commit", "--pr"])
+                .unwrap_err()
+                .contains("one of")
+        );
+        assert!(
+            parse_ship_args(&["--pr", "--since", "main"])
+                .unwrap_err()
+                .contains("paths or --modified")
+        );
+        // Without them, nothing changes.
+        assert_eq!(parse_ship_args(&["--modified"]).unwrap().through, None);
     }
 }
 

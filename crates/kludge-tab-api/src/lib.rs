@@ -352,6 +352,26 @@ pub enum TabAction {
     /// by the editor, which owns the leader in a buffer. A build without
     /// that tab ignores it.
     ActivateTab(String),
+    /// Start the Git tab's ship pipeline (tests -> format -> pre-commit ->
+    /// stage -> commit -> push -> PR) over `files` (empty: every modified
+    /// tracked file, `--modified`), stopping after `through`. `run` starts
+    /// the steps at once (`!ship --commit|--pr`); without it the pipeline
+    /// view just opens (`<leader> t S`). Routed by role to
+    /// [`TabRole::Git`], which comes forward; a build without it ignores it.
+    ShipPipeline {
+        files: Vec<PathBuf>,
+        through: ShipThrough,
+        run: bool,
+    },
+}
+
+/// The last step a [`TabAction::ShipPipeline`] runs: through the commit
+/// stop (`!ship --commit`) or all the way to the PR (`--pr`, the Git
+/// tab's `S`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShipThrough {
+    Commit,
+    Pr,
 }
 
 /// What the shell knows about a tab before it is built: its `[ui] tabs`
@@ -590,6 +610,10 @@ pub trait Tab {
     /// [`Tab::profile_pin_label`]); picked in the shell's profile picker.
     /// Default: ignore.
     fn pin_profile(&mut self, _name: &str) {}
+
+    /// Start (or reopen) the ship pipeline ([`TabAction::ShipPipeline`]).
+    /// Only the Git tab implements it; the default ignores the request.
+    fn ship_pipeline(&mut self, _files: &[PathBuf], _through: ShipThrough, _run: bool) {}
 
     /// Full keybind reference shown in the `?` help overlay.
     fn help_sections(&self) -> Vec<HelpSection> {

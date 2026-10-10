@@ -6,6 +6,46 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Git tab: the ship pipeline** (`W` in the Git tab, `!ship --commit` /
+  `!ship --pr` in chat, `<leader> t S` in the editor). One view runs
+  `tests` -> `format` -> `pre-commit` -> `stage` -> `commit` -> `push` ->
+  `PR` over the modified files (or the files `!ship` named), each step a
+  row (`pending` / `running` / `ok 1.2s` / `failed` / `skipped`) with
+  its output in a read-only vim viewer beside it. The commands come from
+  the repo's `ProjectProfile` (cache -> `[coder.ship]` -> Justfile /
+  Makefile / package.json -> markers) and run with the session's child
+  env, output streamed. `Enter` runs the next step, `a` runs all, `r`
+  re-runs the failed one, `f` hands its output to the agent, `s` skips,
+  `Esc` leaves (the pipeline keeps its state). Every write stops first:
+  `stage` shows `git status` and asks y/N (`git add -u`, or the named
+  files); `commit` opens the commit editor on the agent's draft (the
+  staged diff capped at 400 lines, the branch, the last 5 subjects;
+  `[coder.ship] draft_agent`, else the default agent) - `:wq` commits,
+  `:q` aborts; `push` shows the remote and branch (`-u` on a new
+  branch); `PR` opens the PR editor on a drafted title + body ending in
+  a `## Testing` section with the pipeline's results, `:wq` runs `gh pr
+  create` and `y` copies the URL. No agent configured: the editors open
+  empty. `--commit` stops after the commit. The Git tab's `S` still
+  focuses Status (the plan's `S` is `W`).
+- **Git review view: PR reviews are complete.** In a PR review `R`
+  requests changes, `C` comments, `A` approves (`gh pr review
+  --request-changes|--comment|--approve --body-file`); `c` writes an
+  inline comment on the line under the cursor or the `V` selection
+  (`start_line`), `s` a suggestion prefilled with the selected new-side
+  lines in a ```suggestion fence. Comments are drafts (`[draft]` on
+  their rows, kept per PR for the session, `d` drops one) until `A` /
+  `R` / `C` sends them as one review (`gh api .../pulls/<n>/reviews
+  --input`); `send: now` in the editor posts one alone (`gh api
+  .../pulls/<n>/comments -f path= -F line= -f side= -f commit_id=`).
+  In the PR popup's threads `x` resolves / unresolves the selected
+  thread (`gh api graphql`, resolved ones dimmed), and `o` opens the PR
+  in the browser from the PR list, the threads and the PRs pane. Every
+  `gh` call runs on the tab's worker; errors show verbatim.
+- `[coder.ship] draft_agent`: the agent that drafts the pipeline's
+  commit message and PR text.
+
 ## [3.32.0] — 2026-10-10
 
 ### Upgrading

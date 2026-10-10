@@ -246,3 +246,91 @@ Large reviews stay fast: one `git diff --numstat` call lists every
 file, and only the files on screen (plus the one you opened and its
 neighbours) are diffed. A diff that takes longer than 200 ms shows
 `... diffing` until it lands.
+
+### Reviewing a PR
+
+In a review opened from a PR (`Enter` in the PRs pane) a few keys
+write to GitHub through `gh` (on a worker; an error shows verbatim):
+
+| Key | Action |
+| --- | ------ |
+| `c` | New inline comment on the line under the cursor; after `V`, on the selected lines (`start_line` .. `line`). A removed line comments on the old side (`LEFT`) |
+| `s` | A suggestion: the editor opens with the selected new-side lines in a ```` ```suggestion ```` fence |
+| `d` | Drop the draft comment on this line |
+| `A` / `R` / `C` | Submit the review: approve / request changes / comment. The editor takes the review's summary |
+
+A comment is a **draft** until you submit: it shows as `[draft]` at the
+right edge of its row, the title counts them, and they stay with the PR
+for the session (close the review and come back, they are still there).
+`A` / `R` / `C` sends the summary and every draft as **one** review
+(`gh api repos/{owner}/{repo}/pulls/<n>/reviews --input`). Without
+drafts it is `gh pr review <n> --approve|--request-changes|--comment
+--body-file`. To post one comment on its own right away, change the
+editor's `<!-- send: draft` line to `<!-- send: now` before `:wq`
+(`gh api .../pulls/<n>/comments -f body= -f path= -F line= -f side=
+-f commit_id=<head>`). `:q` (nothing saved) or an empty text sends
+nothing. In a PR review `R` is request changes, not re-list.
+
+In the PR popup (`H`), the threads view (`t` in a PR's detail) gains
+`x`: resolve or unresolve the selected thread (`gh api graphql`
+`resolveReviewThread` / `unresolveReviewThread`); resolved threads are
+dimmed and tagged `[resolved]`. `o` opens the PR in the browser (`gh pr
+view --web`) from the list, the detail, the threads and the PRs pane.
+
+## Ship pipeline
+
+"I'm done coding" as one flow: `W` anywhere in the Git tab (but the
+Preview, where it is a motion), `!ship --commit` / `!ship --pr` in chat,
+or `<leader> t S` in the editor.
+
+```
+ ship: kludge   modified files through the PR   test: just test (heuristic:Justfile) | ...
++ steps ----------------------+ + tests (just test) -------------------------------------+
+|> tests       ok 12s         | | running 412 tests                                     |
+|  format      ok 0.8s        | | test result: ok. 412 passed                           |
+|  pre-commit  skipped        | |                                                       |
+|  stage       pending        | |                                                       |
+|  commit      pending        | |                                                       |
+|  push        pending        | |                                                       |
+|  PR          pending        | |                                                       |
++-----------------------------+ +-------------------------------------------------------+
+ Enter next step  a run all  r re-run failed  f fix  s skip  j/k step  l output  Esc leave
+```
+
+The commands are the repo's `ProjectProfile` (see the coder guide:
+`[coder.ship]` overrides, Justfile / Makefile / package.json recipes,
+markers); a step without one is skipped. They run with the session's
+profile env and stream into the right pane, a read-only vim viewer
+(`l` / `Tab` into it, `h` at column 0 back).
+
+| Key | Action |
+| --- | ------ |
+| `Enter` | Run the next step |
+| `a` | Run all, stopping at every write and on a failure |
+| `r` | Re-run the failed step |
+| `f` | Hand the failed step's output to the agent (`!agent`) |
+| `s` | Skip the next step |
+| `j` / `k` | Select a step (its output on the right) |
+| `y` | Copy the PR URL |
+| `Esc` / `q` | Leave; the pipeline keeps its state and `W` reopens it |
+
+A failed `tests` stops the pipeline. Every step that writes stops first:
+
+- **stage** shows `git status --short` and what `y` stages - every
+  modified tracked file (`git add -u`), or the files `!ship` named;
+  `n` / `Esc` stops there (Enter asks again, `s` skips it).
+- **commit** opens the commit editor on the agent's draft (prompt: the
+  staged diff capped at 400 lines, the branch, the last 5 subjects for
+  style; `[coder.ship] draft_agent`, else the default agent). `:wq`
+  commits, `:q` aborts and nothing is committed.
+- **push** shows the remote and branch, `-u` on a branch without an
+  upstream; `y` pushes.
+- **PR** opens the PR editor: `# Merging into:` / `# From branch:`
+  (edit them to retarget), the drafted title and body (prompt: the
+  branch's commits and `git diff --stat`), and a `## Testing` section
+  listing the pipeline's results. `:wq` runs `gh pr create`; the URL
+  shows and `y` copies it.
+
+No agent configured: the editors open empty and you write the text.
+`!ship --commit` runs through the commit (push and PR are skipped);
+`--pr` and `W` go all the way.

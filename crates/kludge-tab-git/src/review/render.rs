@@ -82,6 +82,14 @@ fn title_line(ui: &ReviewUi) -> Line<'static> {
             format!("  viewed {viewed}/{n}"),
             Style::default().fg(Color::DarkGray),
         ),
+        Span::styled(
+            if ui.drafts.is_empty() {
+                String::new()
+            } else {
+                format!("  drafts {} (A/R/C submits)", ui.drafts.len())
+            },
+            Style::default().fg(Color::LightYellow),
+        ),
     ])
 }
 
@@ -132,7 +140,13 @@ fn footer_hints(ui: &ReviewUi) -> &'static str {
         Some('z') => "z: c collapse  o expand  a toggle  M all collapsed  R all expanded",
         Some(']') => "]: f next file",
         Some('[') => "[: f previous file",
+        _ if ui.focus == Focus::List && ui.pr().is_some() => {
+            "j/k file  Enter/l open  v viewed  A/R/C submit review  q close"
+        }
         _ if ui.focus == Focus::List => "j/k file  Enter/l open  v viewed  c collapse  q close",
+        _ if ui.pr().is_some() => {
+            "j/k  J/K hunk  ]f/[f file  c comment  s suggest  V select  d drop draft  A/R/C approve / request changes / comment  o open  t split  q close"
+        }
         _ if ui.doc.split() => {
             "j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  m viewed  o open  s/u stage  v/V y copy  / search  h/l scroll  t unified  q close"
         }
@@ -468,12 +482,53 @@ fn render_diff(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
             }
             _ => row_line(ui, r, width, is_cursor, in_visual),
         };
+        let line = if ui.has_draft(r.sec, r.kind) {
+            with_draft_tag(line, width)
+        } else {
+            line
+        };
         lines.push(line);
     }
     if split && split_room != usize::MAX {
         ui.split_room = split_room as u16;
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The marker a row ending a draft comment carries at its right edge.
+pub const DRAFT_TAG: &str = " [draft]";
+
+/// `line` cut to leave room for [`DRAFT_TAG`] at the right edge of a
+/// `width`-wide row, then the tag.
+fn with_draft_tag(line: Line<'static>, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(DRAFT_TAG.len());
+    let mut used = 0usize;
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len() + 2);
+    for sp in line.spans {
+        if used >= room {
+            break;
+        }
+        let n = sp.content.chars().count();
+        if used + n <= room {
+            used += n;
+            spans.push(sp);
+        } else {
+            let cut: String = sp.content.chars().take(room - used).collect();
+            used = room;
+            spans.push(Span::styled(cut, sp.style));
+        }
+    }
+    if used < room {
+        spans.push(Span::raw(" ".repeat(room - used)));
+    }
+    spans.push(Span::styled(
+        DRAFT_TAG,
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::LightYellow)
+            .bold(),
+    ));
+    Line::from(spans)
 }
 
 fn digits(n: u32) -> usize {
@@ -1133,6 +1188,58 @@ mod tests {
             halves(&row(&buf, y), &geo(160)).0.trim().is_empty(),
             "added file: blank left"
         );
+    }
+
+    fn draft_at(line: u32) -> crate::ops::pr::DraftComment {
+        crate::ops::pr::DraftComment {
+            anchor: crate::ops::pr::Anchor {
+                path: "f.rs".into(),
+                side: crate::ops::pr::Side::Right,
+                line,
+                start: None,
+            },
+            body: "note".into(),
+        }
+    }
+
+    /// A draft comment's row carries `[draft]` at its right edge, in
+    /// unified and split, and only that row.
+    #[test]
+    fn draft_rows_carry_the_marker() {
+        let new: String = (1..=30).map(|i| format!("row {i}\n")).collect();
+        let mut ui = review("", &new);
+        ui.set_drafts(vec![draft_at(3)]);
+        for split in [false, true] {
+            ui.split = split;
+            let buf = draw(&mut ui, 160, 30);
+            let y = find(&buf, "row 3 ");
+            assert!(row(&buf, y).contains("[draft]"), "{}", row(&buf, y));
+            let marked = (0..buf.area.height)
+                .filter(|&y| row(&buf, y).contains("[draft]"))
+                .count();
+            assert_eq!(marked, 1, "split={split}");
+        }
+    }
+
+    /// Measurement: the frame time with 50 draft markers against none
+    /// (printed; the assertion only catches a blow-up).
+    #[test]
+    fn fifty_draft_markers_cost_nothing_measurable() {
+        let new: String = (1..=2000).map(|i| format!("row {i}\n")).collect();
+        let mut ui = review("", &new);
+        let time = |ui: &mut ReviewUi| {
+            let _ = draw(ui, 160, 50);
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                let _ = draw(ui, 160, 50);
+            }
+            t.elapsed() / 50
+        };
+        let none = time(&mut ui);
+        ui.set_drafts((1..=50).map(draft_at).collect());
+        let fifty = time(&mut ui);
+        eprintln!("review frame: {none:?} with no drafts, {fifty:?} with 50 drafts");
+        assert!(fifty < none * 3 + std::time::Duration::from_millis(5));
     }
 
     /// A ready commit review listing `paths` (`+3 -1` each), the first

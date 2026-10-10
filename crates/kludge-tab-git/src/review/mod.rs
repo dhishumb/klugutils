@@ -5,12 +5,15 @@
 //! pulled with [`ReviewUi::take_wanted`], and results are merged by the
 //! tab in `poll`.
 
+pub mod comments;
 pub mod diff;
 pub mod model;
 pub mod render;
 pub mod viewed;
 
 use std::{collections::HashSet, sync::Arc, time::Instant};
+
+use crate::ops::pr::{Anchor, DraftComment, ReviewEvent, Side as CSide};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kludge_buffer::viewer::{Pos, SelKind, ViewLines, ViewerAct, ViewerKeys};
@@ -132,6 +135,15 @@ pub enum Cmd {
     SaveViewed,
     /// Re-list and re-diff everything.
     Reload,
+    /// `c` / `s` in a PR review: write a new inline comment on `anchor`
+    /// (`suggestion`: the new-side lines to prefill a suggestion fence).
+    Comment {
+        anchor: Anchor,
+        suggestion: Option<Vec<String>>,
+    },
+    /// `A` / `R` / `C` in a PR review: submit a review with this verdict
+    /// (carrying the draft comments, if any).
+    Submit(ReviewEvent),
 }
 
 /// The review view's state.
@@ -181,6 +193,13 @@ pub struct ReviewUi {
     pub hscroll: u16,
     /// Text columns of one split half drawn last frame.
     pub split_room: u16,
+    /// PR reviews: comments waiting for `A` / `R` / `C` to go out as one
+    /// review (`[draft]` on their rows). The tab keeps them per PR for
+    /// the session.
+    pub drafts: Vec<DraftComment>,
+    /// `(section, side, 1-based line)` of every draft's last line, so a
+    /// row looks its marker up without walking the drafts.
+    draft_rows: HashSet<(usize, CSide, u32)>,
 }
 
 impl ReviewUi {
@@ -215,7 +234,170 @@ impl ReviewUi {
             diff_width: 0,
             hscroll: 0,
             split_room: 0,
+            drafts: Vec::new(),
+            draft_rows: HashSet::new(),
         }
+    }
+
+    /// The PR a review of one was opened on.
+    pub fn pr(&self) -> Option<&PrRef> {
+        match &self.target {
+            ReviewTarget::Range { pr: Some(p), .. } => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The PR head commit comments are made against: the resolved head,
+    /// else the PR's `headRefOid`.
+    pub fn head_sha(&self) -> Option<String> {
+        match &self.target {
+            ReviewTarget::Range {
+                head, pr: Some(p), ..
+            } => Some(if head.is_empty() {
+                p.head_oid.clone()
+            } else {
+                head.clone()
+            }),
+            _ => None,
+        }
+    }
+
+    /// Replace the draft comments (and their row index).
+    pub fn set_drafts(&mut self, drafts: Vec<DraftComment>) {
+        self.drafts = drafts;
+        self.index_drafts();
+    }
+
+    /// Add one draft comment.
+    pub fn add_draft(&mut self, d: DraftComment) {
+        self.drafts.push(d);
+        self.index_drafts();
+    }
+
+    fn index_drafts(&mut self) {
+        self.draft_rows.clear();
+        for d in &self.drafts {
+            if let Some(i) = self
+                .doc
+                .sections
+                .iter()
+                .position(|s| s.entry.path == d.anchor.path)
+            {
+                self.draft_rows.insert((i, d.anchor.side, d.anchor.line));
+            }
+        }
+    }
+
+    /// Whether row `kind` of section `sec` ends a draft comment.
+    pub fn has_draft(&self, sec: usize, kind: RowKind) -> bool {
+        if self.draft_rows.is_empty() {
+            return false;
+        }
+        let hit =
+            |side, n: Option<u32>| n.is_some_and(|n| self.draft_rows.contains(&(sec, side, n + 1)));
+        match kind {
+            RowKind::Line {
+                tag: Tag::Del, old, ..
+            } => hit(CSide::Left, old),
+            RowKind::Line { new, .. } => hit(CSide::Right, new),
+            RowKind::Pair { old, new, .. } => hit(CSide::Right, new) || hit(CSide::Left, old),
+            _ => false,
+        }
+    }
+
+    /// `c` / `s`: the comment for the cursor row or the `V` selection.
+    fn comment(&mut self, suggestion: bool) -> Option<Cmd> {
+        let (sec, local) = self.cursor;
+        let (a, b) = match self.visual {
+            Some((vs, vl)) if vs == sec => (vl.min(local), vl.max(local)),
+            Some(_) => {
+                self.message = Some("selection spans files - one file at a time".into());
+                return None;
+            }
+            None => (local, local),
+        };
+        let s = &self.doc.sections[sec];
+        let mut first: Option<(CSide, u32)> = None;
+        let mut last: Option<(CSide, u32)> = None;
+        let mut lines: Vec<String> = Vec::new();
+        for l in a..=b {
+            let kind = s.row(l);
+            if let Some(at) = row_anchor(kind) {
+                first.get_or_insert(at);
+                last = Some(at);
+            }
+            if suggestion {
+                let new = match kind {
+                    RowKind::Line { tag: Tag::Del, .. } => None,
+                    RowKind::Line { new, .. } | RowKind::Pair { new, .. } => new,
+                    _ => None,
+                };
+                if let (Some(n), Some(d)) = (new, s.diff.as_ref()) {
+                    lines.push(d.new.line(n).to_string());
+                }
+            }
+        }
+        let Some(last) = last else {
+            self.message = Some("move to a diff line to comment on it".into());
+            return None;
+        };
+        if suggestion && (last.0 == CSide::Left || lines.is_empty()) {
+            self.message =
+                Some("a suggestion replaces new-side lines - pick added or context lines".into());
+            return None;
+        }
+        let start = first.filter(|f| *f != last);
+        let anchor = Anchor {
+            path: s.entry.path.clone(),
+            side: last.0,
+            line: last.1,
+            start,
+        };
+        self.visual = None;
+        self.visual_col = None;
+        Some(Cmd::Comment {
+            anchor,
+            suggestion: suggestion.then_some(lines),
+        })
+    }
+
+    /// `d` in a PR review: drop the draft comment(s) ending on this row.
+    fn drop_draft(&mut self) {
+        let (sec, local) = self.cursor;
+        let Some(path) = self.doc.sections.get(sec).map(|s| s.entry.path.clone()) else {
+            return;
+        };
+        let kind = self.doc.sections[sec].row(local);
+        let at: Vec<(CSide, u32)> = match kind {
+            RowKind::Pair { old, new, .. } => new
+                .map(|n| (CSide::Right, n + 1))
+                .into_iter()
+                .chain(old.map(|o| (CSide::Left, o + 1)))
+                .collect(),
+            k => row_anchor(k).into_iter().collect(),
+        };
+        let before = self.drafts.len();
+        self.drafts
+            .retain(|d| !(d.anchor.path == path && at.contains(&(d.anchor.side, d.anchor.line))));
+        let gone = before - self.drafts.len();
+        self.index_drafts();
+        self.message = Some(if gone == 0 {
+            "no draft comment on this line".into()
+        } else {
+            format!("draft removed ({} pending)", self.drafts.len())
+        });
+    }
+
+    /// `A` / `R` / `C` in a PR review.
+    fn submit_key(&self, code: KeyCode) -> Option<Cmd> {
+        self.pr()?;
+        let ev = match code {
+            KeyCode::Char('A') => ReviewEvent::Approve,
+            KeyCode::Char('R') => ReviewEvent::RequestChanges,
+            KeyCode::Char('C') => ReviewEvent::Comment,
+            _ => return None,
+        };
+        Some(Cmd::Submit(ev))
     }
 
     /// Whether split layout is in effect: chosen, and the diff column is
@@ -327,6 +509,7 @@ impl ReviewUi {
             .collect();
         self.list_hints = render::name_hints(&paths);
         self.doc.set_split(self.split_active());
+        self.index_drafts();
         self.phase = Phase::Ready;
         let sel = self
             .select_path
@@ -964,6 +1147,9 @@ impl ReviewUi {
 
     fn list_key(&mut self, code: KeyCode) -> Vec<Cmd> {
         let n = self.doc.sections.len();
+        if let Some(cmd) = self.submit_key(code) {
+            return vec![cmd];
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return vec![Cmd::Close],
             KeyCode::Char('R') => return vec![Cmd::Reload],
@@ -1053,6 +1239,21 @@ impl ReviewUi {
             return Vec::new();
         }
         if !self.keys.is_pending() {
+            if let Some(cmd) = self.submit_key(code) {
+                return vec![cmd];
+            }
+            if self.pr().is_some() {
+                match code {
+                    KeyCode::Char(c @ ('c' | 's')) => {
+                        return self.comment(c == 's').into_iter().collect();
+                    }
+                    KeyCode::Char('d') => {
+                        self.drop_draft();
+                        return Vec::new();
+                    }
+                    _ => {}
+                }
+            }
             match code {
                 KeyCode::Char('q') => return vec![Cmd::Close],
                 KeyCode::Esc => {
@@ -1218,6 +1419,24 @@ impl ReviewUi {
     }
 }
 
+/// The comment position of a diff row: removals on the old side, the
+/// rest (a split pair: its new line when it has one) on the new side;
+/// 1-based. Headers, folds and notes have none.
+pub fn row_anchor(kind: RowKind) -> Option<(CSide, u32)> {
+    match kind {
+        RowKind::Line {
+            tag: Tag::Del,
+            old: Some(o),
+            ..
+        } => Some((CSide::Left, o + 1)),
+        RowKind::Line { new: Some(n), .. } | RowKind::Pair { new: Some(n), .. } => {
+            Some((CSide::Right, n + 1))
+        }
+        RowKind::Pair { old: Some(o), .. } => Some((CSide::Left, o + 1)),
+        _ => None,
+    }
+}
+
 /// The review's rows as the viewer walks them: one row per drawn row
 /// (headers, folds and notes are empty text), a row's text the code
 /// line it shows (a split pair: its new side).
@@ -1291,7 +1510,16 @@ pub const KEYS: &[(&str, &str)] = &[
         "h / l (split)",
         "Scroll both halves left / right; `h` at the left edge goes to the file list",
     ),
-    ("R", "Re-list and re-diff"),
+    ("R", "Re-list and re-diff (a PR review: request changes)"),
+    (
+        "c / s (PR)",
+        "New inline comment / suggestion on this line or the V selection (a draft until A / R / C; `send: now` posts it alone)",
+    ),
+    ("d (PR)", "Drop the draft comment on this line"),
+    (
+        "A / R / C (PR)",
+        "Submit the review: approve / request changes / comment (the drafts go with it)",
+    ),
     ("q / Esc", "Close the review"),
 ];
 
@@ -1671,5 +1899,140 @@ mod tests {
         });
         let w: Vec<usize> = ui.wanted.clone();
         assert_eq!(w, vec![9, 10, 11, 12]);
+    }
+
+    /// `ready()`, but a review of PR #7 (head `h`).
+    fn ready_pr() -> ReviewUi {
+        let mut ui = ready();
+        ui.target = ReviewTarget::Range {
+            base: "b".into(),
+            head: "h".into(),
+            pr: Some(PrRef {
+                number: 7,
+                base_ref: "main".into(),
+                head_oid: "h".into(),
+            }),
+        };
+        ui
+    }
+
+    fn to_changed_20(ui: &mut ReviewUi) {
+        for c in "/changed".chars() {
+            ui.handle_key(&key(c));
+        }
+        ui.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(ui.row_text(ui.cursor_g()).unwrap_or_default(), "changed 20");
+    }
+
+    fn keys(ui: &mut ReviewUi, s: &str) -> Vec<Cmd> {
+        s.chars().flat_map(|c| ui.handle_key(&key(c))).collect()
+    }
+
+    /// Plan test 3: `c` on a line and on a `V` selection names the path,
+    /// the side, the line and (a selection) the start line; on a removal
+    /// the old side.
+    #[test]
+    fn c_comments_on_the_cursor_line_or_the_selection() {
+        let mut ui = ready_pr();
+        to_changed_20(&mut ui);
+        let anchor = |path: &str, side, line, start| Anchor {
+            path: path.into(),
+            side,
+            line,
+            start,
+        };
+        assert_eq!(
+            keys(&mut ui, "c"),
+            vec![Cmd::Comment {
+                anchor: anchor("a.rs", CSide::Right, 20, None),
+                suggestion: None,
+            }]
+        );
+        assert_eq!(
+            keys(&mut ui, "kc"),
+            vec![Cmd::Comment {
+                anchor: anchor("a.rs", CSide::Left, 20, None),
+                suggestion: None,
+            }]
+        );
+        // From `changed 20`, `V j j` then `c`: lines 20..22 on the new side.
+        assert_eq!(
+            keys(&mut ui, "jVjjc"),
+            vec![Cmd::Comment {
+                anchor: anchor("a.rs", CSide::Right, 22, Some((CSide::Right, 20))),
+                suggestion: None,
+            }]
+        );
+        assert_eq!(ui.visual_range(), None, "the selection is spent");
+        assert_eq!(ui.head_sha().as_deref(), Some("h"));
+    }
+
+    /// `s` prefills the selected new-side lines; on a removal it refuses.
+    #[test]
+    fn s_suggests_with_the_new_side_lines() {
+        let mut ui = ready_pr();
+        to_changed_20(&mut ui);
+        assert_eq!(
+            keys(&mut ui, "Vjs"),
+            vec![Cmd::Comment {
+                anchor: Anchor {
+                    path: "a.rs".into(),
+                    side: CSide::Right,
+                    line: 21,
+                    start: Some((CSide::Right, 20)),
+                },
+                suggestion: Some(vec!["changed 20".into(), "line 21".into()]),
+            }]
+        );
+        assert!(keys(&mut ui, "kks").is_empty(), "a removal has no new side");
+        assert!(ui.message.as_deref().unwrap_or("").contains("new-side"));
+    }
+
+    /// `A` / `R` / `C` submit in a PR review (list or diff); `R` stays a
+    /// reload elsewhere; `d` drops the draft on the cursor row.
+    #[test]
+    fn submit_keys_and_dropping_a_draft() {
+        let mut ui = ready_pr();
+        assert_eq!(
+            keys(&mut ui, "R"),
+            vec![Cmd::Submit(ReviewEvent::RequestChanges)]
+        );
+        assert_eq!(keys(&mut ui, "C"), vec![Cmd::Submit(ReviewEvent::Comment)]);
+        assert_eq!(keys(&mut ui, "A"), vec![Cmd::Submit(ReviewEvent::Approve)]);
+        ui.focus = Focus::List;
+        assert_eq!(
+            keys(&mut ui, "R"),
+            vec![Cmd::Submit(ReviewEvent::RequestChanges)]
+        );
+        ui.focus = Focus::Diff;
+        assert_eq!(keys(&mut ready(), "R"), vec![Cmd::Reload]);
+
+        to_changed_20(&mut ui);
+        let d = DraftComment {
+            anchor: Anchor {
+                path: "a.rs".into(),
+                side: CSide::Right,
+                line: 20,
+                start: None,
+            },
+            body: "x".into(),
+        };
+        ui.add_draft(d);
+        let (sec, local) = ui.cursor;
+        let kind = ui.doc.sections[sec].row(local);
+        assert!(ui.has_draft(sec, kind));
+        keys(&mut ui, "k");
+        let (sec, local) = ui.cursor;
+        assert!(!ui.has_draft(sec, ui.doc.sections[sec].row(local)));
+        keys(&mut ui, "d");
+        assert_eq!(ui.drafts.len(), 1, "no draft on the removal row");
+        keys(&mut ui, "jd");
+        assert!(ui.drafts.is_empty());
+        assert!(
+            ui.message
+                .as_deref()
+                .unwrap_or("")
+                .contains("draft removed")
+        );
     }
 }

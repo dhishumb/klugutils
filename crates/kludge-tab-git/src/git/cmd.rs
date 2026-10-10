@@ -262,6 +262,43 @@ pub enum GitOp {
         in_reply_to_id: u64,
         body_file: PathBuf,
     },
+    /// The ship pipeline's commands (`ProjectProfile`).
+    ShipCommands {
+        token: u64,
+    },
+    /// Fetch what a writing step's stop shows.
+    ShipPrepare {
+        token: u64,
+        step: crate::ship::Step,
+        files: Vec<String>,
+    },
+    /// Run one pipeline step's process, its output streamed back.
+    ShipRun {
+        token: u64,
+        step: crate::ship::Step,
+        program: String,
+        args: Vec<String>,
+    },
+    /// A PR review write through `gh` (`ops::pr`): its answer comes back
+    /// as `GitOutcome::Gh` tagged with `then`.
+    Gh {
+        program: &'static str,
+        args: Vec<String>,
+        then: GhThen,
+    },
+}
+
+/// What a `GitOp::Gh` was for, so its answer lands in the right place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GhThen {
+    /// An inline comment posted on its own: say `msg`.
+    Posted(String),
+    /// A review on PR `number` went out: the drafts are spent.
+    ReviewSubmitted { number: u64, msg: String },
+    /// A thread of PR `number` was resolved / unresolved: re-list them.
+    ThreadToggled { number: u64 },
+    /// `gh pr view --web` for PR `number`.
+    Browser { number: u64 },
 }
 
 #[derive(Debug)]
@@ -294,7 +331,13 @@ pub enum GitOutcome {
     /// Flat list of review comments for a PR. Order is GitHub-default
     /// (creation time ascending). The UI groups by path + position
     /// and renders threads via `in_reply_to`.
-    PrReviewThreads { number: u64, comments: Vec<PrReviewComment> },
+    PrReviewThreads {
+        number: u64,
+        comments: Vec<PrReviewComment>,
+        /// First comment id -> (GraphQL thread id, resolved); empty when
+        /// the GraphQL listing failed (then `x` can't resolve).
+        states: std::collections::HashMap<u64, (String, bool)>,
+    },
     /// Open PRs for the default view's PR pane (`gh pr list --json`).
     PrPane(Result<Vec<Pr>, String>),
     /// `git stash list` for the always-visible Stashes pane.
@@ -349,6 +392,34 @@ pub enum GitOutcome {
         token: u64,
         file: usize,
         result: Result<(String, Option<crate::review::FileEntry>), String>,
+    },
+    /// The ship pipeline's commands resolved.
+    ShipCommands {
+        token: u64,
+        commands: crate::ship::Commands,
+    },
+    /// A writing step's stop content (or why it can't run).
+    ShipPrepared {
+        token: u64,
+        step: crate::ship::Step,
+        result: Result<crate::ship::Prepared, String>,
+    },
+    /// One line of a running step's output (not counted in `in_flight`).
+    ShipOutput {
+        token: u64,
+        step: crate::ship::Step,
+        line: String,
+    },
+    /// A step's process exited: its whole output, `Err` on failure.
+    ShipDone {
+        token: u64,
+        step: crate::ship::Step,
+        result: Result<String, String>,
+    },
+    /// A `GitOp::Gh`'s answer: stdout, or gh's error verbatim.
+    Gh {
+        then: GhThen,
+        result: Result<String, String>,
     },
 }
 

@@ -299,7 +299,10 @@ write it just queued.
 | `t` | Unified / side by side (remembered for the session; unified under a 120-col diff pane) |
 | `h` / `l` (split) | Scroll both halves sideways; `h` at column 0 goes to the file list |
 | `c` (list) | Collapse / expand that file |
-| `R` | Re-list and re-diff |
+| `R` | Re-list and re-diff (a PR review: request changes, below) |
+| `c` / `s` (PR review) | New inline comment / suggestion on the cursor row or the `V` selection |
+| `d` (PR review) | Drop the draft comment on this row |
+| `A` / `R` / `C` (PR review, list or diff) | Submit the review: approve / request changes / comment |
 | `q` / `Esc` | Close (`Esc` first clears a `V` selection) |
 
 No Ctrl / Alt (the handler ignores both); `z`, `]`, `[` report their
@@ -318,6 +321,136 @@ The viewer rule's tests (plan test 7): `review::tests::the_review_diff_is_a_vim_
 (a fixture repo: `V j y` two diff lines, `i` inert, `/` / `?`, `v e y`,
 `2j`, digits and `?` claimed, `h` at column 0 leaves); the glyph guard's
 `git:preview-visual` / `git:review-visual`.
+
+### PR review writes (`review/comments.rs`, `ops/pr.rs`)
+
+In a review whose target is `Range { pr: Some(_) }` (`ReviewUi::pr`)
+the review's own keys grow four (handled ahead of the viewer, so they
+shadow staging's `s`, discard's `d` and re-list's `R`, none of which
+applies to a PR):
+
+- `c` / `s` -> `Cmd::Comment { anchor, suggestion }`. `review::row_anchor`
+  maps a row to `(side, 1-based line)`: a removal is `LEFT` on its old
+  line, everything else (a split pair: its new line if any) `RIGHT`. A
+  `V` selection inside one file gives `start` (first anchored row) and
+  the last as `line`; `s` collects the new-side texts and refuses a
+  `LEFT` end. The tab writes `.git/KLUDGE_PR_<n>_INLINE.md`
+  (`comments::comment_template`: `<!--` header lines, a ```suggestion
+  fence for `s`) and opens `BodyKind::Inline`.
+- On save the comment is a **draft** (`ReviewUi::add_draft`) unless the
+  header line was changed to `<!-- send: now`, which posts it alone
+  (`ops::pr::comment_argv`: `gh api -X POST
+  repos/{owner}/{repo}/pulls/<n>/comments -f body= -f path= -F line= -f
+  side= -f commit_id=<head> [-F start_line= -f start_side=]`). Drafts
+  live on the review (`drafts`, indexed by `(section, side, line)` in
+  `draft_rows` so a row's `has_draft` is a set lookup) and mirror into
+  `GitTab::pr_drafts` (per PR number, for the session; never on disk):
+  a reopened review gets them back. `render` cuts a draft row to fit `
+  [draft]` at its right edge (`with_draft_tag`); the title counts them.
+- `A` / `R` / `C` -> `Cmd::Submit(ReviewEvent)`: `.git/KLUDGE_PR_<n>_
+  REVIEW.md` in the editor (`BodyKind::ReviewSubmit`). Without drafts:
+  `gh pr review <n> --approve|--request-changes|--comment --body-file`
+  (`review_argv`); with drafts, the JSON `review_payload` (`commit_id`,
+  `event`, `body`, `comments: [{path, line, side, start_line?,
+  start_side?, body}]`) goes to `gh api -X POST .../pulls/<n>/reviews
+  --input <file>` (`submit_argv`) and a success clears the drafts.
+- `:q` vs `:wq`: both close the editor with `Quit { force: false }`, so
+  these editors (and the ship ones) record the template and its mtime
+  when opened (`Opened`); finalize acts only when the file was written
+  (text or mtime moved). `:q` on the template sends nothing.
+
+Every `gh` write is a `GitOp::Gh { program, args, then }` on the
+worker (`ops::pr::run_gh`, `spawn_cmd`, 60 s timeout) answering
+`GitOutcome::Gh { then, result }`; `GhThen` says where the answer goes
+(`Posted`, `ReviewSubmitted`, `ThreadToggled`, `Browser`); an error is
+gh's stderr verbatim in the review's message (else the status line).
+
+Threads: `GitOp::PrReviewThreads` also runs `ops::pr::threads_argv`
+(`gh api graphql` over `reviewThreads { id isResolved comments(first:
+1) { databaseId } }`, `{owner}` / `{repo}` placeholders) and keys the
+answer by the first comment's REST id (`parse_thread_states`), so each
+`PrThread` gets `thread_id` / `resolved`; a failed GraphQL call leaves
+them unknown and `x` says so. `x` in the threads view posts
+`resolveReviewThread` / `unresolveReviewThread` (`resolve_argv`) and
+re-lists; resolved threads draw dimmed with `[resolved]`. `o` is `gh pr
+view <n> --web` on the worker from the PR list, detail, threads and
+the PRs pane (the old blocking `status()` call is gone). Tests:
+`ops::pr::tests`, `review::comments::tests`, `review::tests::
+c_comments_on_the_cursor_line_or_the_selection` /
+`s_suggests_with_the_new_side_lines` / `submit_keys_and_dropping_a_draft`,
+`review::render::tests::draft_rows_carry_the_marker`, and
+`ship_tests::review_writes_go_through_gh` (a fake `gh` on the session's
+`PATH` recording argv, the body file and the `--input` JSON).
+
+## Ship pipeline (`src/ship.rs`)
+
+`W` (tab-wide, not the Preview where `W` is a motion; `S` stays "focus
+Status"), `TabAction::ShipPipeline` (`!ship --commit|--pr`, the
+editor's `<leader> t S`, through `Tab::ship_pipeline`) open a
+full-tab view over the modified files or the given ones (made
+repo-relative; a file in another repo follows that repo first). Steps
+`ship::Step::ALL`: tests -> format -> pre-commit -> stage -> commit ->
+push -> PR, each a `Row { state, output }` (`State`: `pending` /
+`running` / `ok 1.2s` / `failed` / `skipped`); `ShipThrough::Commit`
+skips push and PR. The left pane lists the rows, the right shows the
+selected row's output - a read-only vim viewer (`ViewerKeys` over
+`Vec<String>`, `l` / `Tab` in, `h` at column 0 or `Esc` out); with the
+steps focused it follows the tail.
+
+- `Pipeline` is pure state + keys -> `ship::Cmd` (`Next`, `Answer`,
+  `Close`, `Fix`, `Copy`); the tab runs them. `GitTab::ship` (one per
+  session) survives `Esc` (`ship_open` false); `W` / the action reopen
+  it unless it finished or the repo / files / through differ. Results
+  carry the pipeline `token`.
+- Commands: `GitOp::ShipCommands` -> `ship::load_commands` on the
+  blocking pool: `load_cached_profile`, else `derive_profile` (with
+  `Coder::resolve_test_command` as the marker fallback) - not saved, so
+  opening the view writes nothing. An empty argv skips the step.
+- Running: `GitOp::ShipRun { step, program, args }` ->
+  `ship::run_streamed` (`spawn_cmd`, so the child env; stdout and
+  stderr line by line as `GitOutcome::ShipOutput`, not counted in
+  `in_flight`; `ShipDone` with the whole output or the exit status).
+  A failure clears `auto` and blocks `next_step` until `r`.
+- Stops: `GitOp::ShipPrepare` -> `ship::prepare` fetches what the stop
+  shows - `Stage` (`git status --short` + what `y` stages: `git add -u`
+  or `git add -- <files>`), `Push` (branch, `@{u}` or `-u <remote>
+  <branch>` with `origin` else the first remote), `Commit` / `Pr`
+  (prompts). Stage / push become `Pipeline::stop` (y/N in the status
+  row; `n` / `Esc` stops `auto`). Commit opens `BodyKind::ShipCommit`
+  on `.git/KLUDGE_SHIP_COMMIT_MSG` and streams the draft
+  (`spawn_ship_draft`: `[coder.ship] draft_agent`, else the default
+  agent, through `try_primary_agent` - no ollama fallback; none: no
+  draft); `:wq` -> `git commit -F` as a `ShipRun`. PR opens
+  `BodyKind::ShipPr` on `.git/KLUDGE_SHIP_PR.md`: `pr_create_template`
+  as the draft's preamble, `\n\n` + `Pipeline::testing_section` (`##
+  Testing`, the command steps' results) as its suffix
+  (`body_draft_suffix`); `:wq` -> `ship::parse_pr_text` (drops `#` meta
+  lines, keeps `##`) -> `gh pr create --title --body-file --head
+  --base` (`ops::pr::create_argv`) as a `ShipRun`, the URL
+  (`created_url`) kept for `y`.
+- Prompts: `ship::commit_prompt` (branch, last 5 subjects, staged diff
+  capped at `DIFF_PROMPT_LINES` = 400), `ship::pr_prompt` (the branch's
+  commits over `origin/<base>` or `<base>`, `git diff --stat`). `f`
+  posts `TabAction::RunChatCommand("agent Fix the failing ...")` with
+  the last 40 output lines (`fix_prompt`).
+- Refresh: after a commit or a push, and on leaving (when nothing
+  runs) - not between steps that write the index (a refresh's `git
+  status` takes `index.lock`).
+- Measured (debug build): a step's overhead beyond its process is
+  below the noise floor (`ship_tests::step_overhead_is_a_few_
+  milliseconds`: 7.8 ms per step vs 7.8 ms for the process alone); the
+  review frame with 50 draft markers 6.2 ms vs 6.0 ms without
+  (`review::render::tests::fifty_draft_markers_cost_nothing_measurable`).
+
+Tests: `ship::tests` (order, stops, the testing section, prompts, argv)
+and `ship_tests` over a fixture repo with a Justfile, a local bare
+`origin` and fake `just` / `gh` reached through the session's child env
+`PATH`, the default config's `echo` agent drafting:
+`the_pipeline_runs_stops_and_ships` (a failing test stops, `r` re-runs,
+`a` stops at stage / commit / push / PR, `:q` commits nothing, `:wq`
+commits the draft, `push -u`, `pr create` argv and `## Testing` in the
+body), `through_commit_and_reopening`, `the_pipeline_and_markers_are_
+ascii`; the glyph guard's `git:ship-pipeline`.
 
 ## Opening on the session's repo
 
@@ -488,6 +621,7 @@ via one `git rev-parse --git-path ...` per refresh; the header shows
 | `U`            | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`) |
 | `d`            | Discard (`y/N`). Tracked -> `git restore`; untracked -> delete (the prompt says `delete untracked`) |
 | `c`            | Commit - an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` with an LLM draft. `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts |
+| `W` (any pane but the Preview) | The ship pipeline (below) over the modified files |
 | `a`            | Amend HEAD: the editor opens on HEAD's message (a temp file); `:wq` runs `git commit --amend -F` (takes what is staged); `#` lines and an empty message abort |
 | `A`            | Amend HEAD keeping its message (`--amend --no-edit`) |
 | `y`            | Copy the file's path                    |
@@ -630,7 +764,9 @@ live in `lib.rs::handle_pr_key`, the data fetches in
 | `Enter` / `l` (list)  | Detail (`gh pr view`)                             |
 | `a` (detail)          | Approve — body via the inline kludge-editor modal, then `gh pr review --approve --body-file` |
 | `c` (detail)          | Comment — body via the inline kludge-editor modal, then `gh pr comment --body-file` |
-| `t` (detail)          | Threads — open the review-comment sub-view (`gh api … /comments`) |
+| `t` (detail)          | Threads — open the review-comment sub-view (`gh api … /comments`, plus a GraphQL listing for resolve state) |
+| `x` (threads)         | Resolve / unresolve the selected thread (`gh api graphql`); resolved ones are dimmed, `[resolved]` |
+| `o` (list / threads)  | `gh pr view --web` (on the worker) |
 | `j` / `k` (threads)   | Select thread (left list shows path:position; right pane shows the chain) |
 | `r` / `Enter` (threads) | Reply — inline editor; posts via `gh api -X POST … /replies` |
 | `o` (detail)          | `gh pr view --web`                                |
