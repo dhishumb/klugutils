@@ -14,10 +14,16 @@
 //! [--serverless]]
 //! [--tls|--no-tls] [--timeout <ms>] [--db <n>] | add <name> <url>
 //! [--aws|--manual] | rm
-//! <name>` manages the Valkey connections (`cloud/valkey`) straight in
-//! LanceDB -
-//! tables are opened per call, so a running server's sessions see the
-//! change on their next read (`R` in the Valkey view, the next entry).
+//! <name>` manages the Valkey connections: `[manual]` rows in
+//! `cloud/valkey` straight in LanceDB (tables are opened per call, so a
+//! running server's sessions see the change on their next read: `R` in
+//! the Valkey view, the next entry); `--aws --iam` is an
+//! `ELASTICACHE_CACHES` entry of the active profile instead (through the
+//! server's `EnvPut` when one runs), and `--aws` with a password a
+//! `[manual]` row with TLS on. With no server running, the first
+//! `valkey` command converts the old typed `[aws]` rows once
+//! (`connections::convert_aws_rows`; a server does it on a session's
+//! first Valkey view).
 
 use std::io::Write;
 use std::sync::Arc;
@@ -30,6 +36,7 @@ use kludge_tab_cloud::Backends;
 use kludge_tab_cloud::auth::{CloudEnv, CredCache, CredStore};
 use kludge_tab_cloud::check::{self, ValkeyPick};
 use kludge_tab_cloud::connections::{ConnAuth, ConnStore, ValkeyConn};
+use kludge_tab_cloud::elasticache::{self, CacheEntry};
 
 /// The check's report text and exit code for `profile` (default: the
 /// `[profiles] active` one) in `kv`, probing through `backends`.
@@ -57,7 +64,10 @@ pub(crate) fn check_text_with(
         .load(&name)
         .map_err(|e| eyre!(e))?
         .ok_or_else(|| eyre!("no profile `{name}` (see `kludge profile list`)"))?;
-    let env = CloudEnv::from_profile(&p);
+    let shared = EnvStore::new(kv.clone())
+        .load(kludge_storage::SHARED_PROFILE)
+        .map_err(|e| eyre!(e))?;
+    let env = CloudEnv::from_profile(&p).with_shared(shared.as_ref());
     let conns = ConnStore::new(kv.clone()).list().map_err(|e| eyre!(e))?;
     let cache = CredCache::new().with_store(CredStore::new(kv));
     let report = rt.block_on(check::run_with(
@@ -222,14 +232,101 @@ fn valkey_add(
     c.checked().map_err(|e| eyre!(e))
 }
 
+/// Where `kludge cloud valkey` writes a profile: straight to the store,
+/// or through the running server (`EnvPut`), so its sessions see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileWrites {
+    Direct,
+    Server,
+}
+
+/// Set `pairs` in the env part of `profile` (made when missing). Direct:
+/// an `ELASTICACHE_CACHES` copy in the http part is dropped, so the env
+/// one is what is read.
+fn put_profile(
+    kv: &Arc<dyn KvStore>,
+    how: ProfileWrites,
+    profile: &str,
+    pairs: &[(String, String)],
+) -> color_eyre::Result<()> {
+    match how {
+        ProfileWrites::Server => {
+            let text: String = pairs
+                .iter()
+                .map(|(k, v)| kludge_storage::dotenv_line(k, v) + "\n")
+                .collect();
+            crate::client::env_put(profile, kludge_storage::Section::Env, &text).map(|_| ())
+        }
+        ProfileWrites::Direct => {
+            let store = EnvStore::new(kv.clone());
+            let mut p = store
+                .load(profile)
+                .map_err(|e| eyre!(e))?
+                .unwrap_or_else(|| kludge_storage::EnvProfile::new(profile));
+            for (k, v) in pairs {
+                if k == elasticache::PROFILE_KEY {
+                    p.remove(kludge_storage::Section::Http, k);
+                }
+                p.set(kludge_storage::Section::Env, k, v);
+            }
+            store.save(&p).map_err(|e| eyre!(e))
+        }
+    }
+}
+
+/// `profile`'s `ELASTICACHE_CACHES` entries and its own `VALKEY_USER`.
+fn profile_entries(
+    kv: &Arc<dyn KvStore>,
+    profile: &str,
+) -> color_eyre::Result<(Vec<CacheEntry>, Option<String>)> {
+    let p = EnvStore::new(kv.clone())
+        .load(profile)
+        .map_err(|e| eyre!(e))?;
+    Ok(match p {
+        Some(p) => {
+            let env = CloudEnv::from_profile(&p);
+            (
+                elasticache::stored_entries(&p),
+                env.own("VALKEY_USER").map(str::to_string),
+            )
+        }
+        None => (Vec::new(), None),
+    })
+}
+
 /// `kludge cloud valkey <args>` over `kv`: the lines to print.
-/// `read_stdin` is read only for `add ... --password-stdin`.
+/// `read_stdin` is read only for `add ... --password-stdin`. Profiles are
+/// written straight to the store, and the typed `[aws]` rows converted
+/// first (the tests'; [`run`] passes how).
+#[cfg(test)]
 pub(crate) fn valkey_text(
     kv: Arc<dyn KvStore>,
     args: &[String],
     read_stdin: impl FnOnce() -> std::io::Result<String>,
 ) -> color_eyre::Result<String> {
-    let store = ConnStore::new(kv);
+    valkey_text_with(kv, args, read_stdin, ProfileWrites::Direct)
+}
+
+/// [`valkey_text`] writing profiles `how`; the conversion of the typed
+/// `[aws]` rows runs only for [`ProfileWrites::Direct`] (with a server up,
+/// its first session's Valkey view does it).
+pub(crate) fn valkey_text_with(
+    kv: Arc<dyn KvStore>,
+    args: &[String],
+    read_stdin: impl FnOnce() -> std::io::Result<String>,
+    how: ProfileWrites,
+) -> color_eyre::Result<String> {
+    let store = ConnStore::new(kv.clone());
+    let mut out = String::new();
+    if how == ProfileWrites::Direct
+        && let Some(c) =
+            kludge_tab_cloud::connections::convert_aws_rows(&store, &EnvStore::new(kv.clone()))
+                .map_err(|e| eyre!(e))?
+    {
+        out.push_str(&c.note());
+        out.push('\n');
+    }
+    let active = profile_name(&kv, None);
     match args
         .iter()
         .map(String::as_str)
@@ -238,19 +335,31 @@ pub(crate) fn valkey_text(
     {
         ["list"] | [] => {
             let list = store.list().map_err(|e| eyre!(e))?;
-            if list.is_empty() {
-                return Ok(
-                    "no Valkey connections (kludge cloud valkey add <name> --aws|--manual --host <h>)\n"
-                        .into(),
+            let (entries, user) = profile_entries(&kv, &active)?;
+            if list.is_empty() && entries.is_empty() {
+                out.push_str(
+                    "no Valkey connections (kludge cloud valkey add <name> --aws|--manual --host <h>)\n",
                 );
+                return Ok(out);
             }
             let addr = |c: &ValkeyConn| match c.db {
                 Some(d) => format!("{}:{}/{d}", c.host, c.port),
                 None => format!("{}:{}", c.host, c.port),
             };
-            let w = list.iter().map(|c| c.name.len()).max().unwrap_or(4).max(4);
-            let aw = list.iter().map(|c| addr(c).len()).max().unwrap_or(4);
-            let mut out = String::new();
+            let names = entries.iter().map(|e| e.cache_name().len());
+            let w = list
+                .iter()
+                .map(|c| c.name.len())
+                .chain(names)
+                .max()
+                .unwrap_or(4)
+                .max(4);
+            let aw = list
+                .iter()
+                .map(|c| addr(c).len())
+                .chain(entries.iter().map(|e| e.endpoint().len()))
+                .max()
+                .unwrap_or(4);
             // Never the password.
             for c in list {
                 let mut line = format!(
@@ -271,31 +380,130 @@ pub(crate) fn valkey_text(
                 out.push_str(line.trim_end());
                 out.push('\n');
             }
+            // The profile's ElastiCache entries (IAM auth, TLS).
+            for e in &entries {
+                let line = format!(
+                    "{:<w$}  {:<6}  {:<aw$}  tls  iam  {}  (profile {active})",
+                    e.cache_name(),
+                    "aws",
+                    e.endpoint(),
+                    user.as_deref().unwrap_or("-")
+                );
+                out.push_str(&line);
+                out.push('\n');
+            }
             Ok(out)
         }
         ["add", name, rest @ ..] => {
             let c = valkey_add(name, rest, read_stdin)?;
-            let had = store.get(&c.name).map_err(|e| eyre!(e))?.is_some();
-            store.save(&c).map_err(|e| eyre!(e))?;
-            Ok(format!(
-                "{} Valkey connection `{}` ([{}], {})\n",
-                if had { "replaced" } else { "added" },
-                c.name,
-                c.auth.section(),
-                c.display()
-            ))
+            match (c.auth, c.iam) {
+                // An ElastiCache cache with IAM auth: a profile entry.
+                (ConnAuth::Aws, true) => {
+                    let label = c.cache.clone().unwrap_or_else(|| c.name.clone());
+                    let derived = elasticache::derive_name(&c.host);
+                    let entry = CacheEntry {
+                        name: (label != derived).then_some(label),
+                        host: c.host.clone(),
+                        port: c.port,
+                    };
+                    let (mut entries, user) = profile_entries(&kv, &active)?;
+                    let had = match entries
+                        .iter()
+                        .position(|e| e.endpoint() == entry.endpoint())
+                    {
+                        Some(i) => {
+                            entries[i] = entry.clone();
+                            true
+                        }
+                        None => {
+                            entries.push(entry.clone());
+                            false
+                        }
+                    };
+                    let mut pairs = vec![(
+                        elasticache::PROFILE_KEY.to_string(),
+                        elasticache::entries_value(&entries),
+                    )];
+                    let mut tail = String::new();
+                    match (&c.user, &user) {
+                        (Some(u), None) => {
+                            pairs.push(("VALKEY_USER".into(), u.clone()));
+                            tail = format!(", VALKEY_USER {u}");
+                        }
+                        (Some(u), Some(have)) if u != have => {
+                            tail = format!(" (VALKEY_USER stays {have}; --user {u} not kept)");
+                        }
+                        _ => {}
+                    }
+                    put_profile(&kv, how, &active, &pairs)?;
+                    out.push_str(&format!(
+                        "{} `{}` in profile `{active}`'s ELASTICACHE_CACHES ([aws], {} IAM auth){tail}\n",
+                        if had { "replaced" } else { "added" },
+                        entry.text(),
+                        entry.cache_name(),
+                    ));
+                }
+                // A password ElastiCache connection is a manual one (TLS).
+                (ConnAuth::Aws, false) => {
+                    let m = ValkeyConn {
+                        auth: ConnAuth::Manual,
+                        tls: true,
+                        ..c
+                    };
+                    let had = store.get(&m.name).map_err(|e| eyre!(e))?.is_some();
+                    store.save(&m).map_err(|e| eyre!(e))?;
+                    out.push_str(&format!(
+                        "{} Valkey connection `{}` ([manual], {}) - an ElastiCache password connection is a [manual] row with TLS\n",
+                        if had { "replaced" } else { "added" },
+                        m.name,
+                        m.display()
+                    ));
+                }
+                (ConnAuth::Manual, _) => {
+                    let had = store.get(&c.name).map_err(|e| eyre!(e))?.is_some();
+                    store.save(&c).map_err(|e| eyre!(e))?;
+                    out.push_str(&format!(
+                        "{} Valkey connection `{}` ([{}], {})\n",
+                        if had { "replaced" } else { "added" },
+                        c.name,
+                        c.auth.section(),
+                        c.display()
+                    ));
+                }
+            }
+            Ok(out)
         }
         ["rm", name] => {
             if store.remove(name).map_err(|e| eyre!(e))? {
-                Ok(format!(
+                out.push_str(&format!(
                     "removed Valkey connection `{}`\n",
                     name.to_ascii_lowercase()
-                ))
-            } else {
-                Err(eyre!(
-                    "no Valkey connection `{name}` (kludge cloud valkey list)"
-                ))
+                ));
+                return Ok(out);
             }
+            // Else an `ELASTICACHE_CACHES` entry of the active profile.
+            let (mut entries, _) = profile_entries(&kv, &active)?;
+            let n = name.to_ascii_lowercase();
+            let before = entries.len();
+            entries.retain(|e| e.cache_name() != n);
+            if entries.len() == before {
+                return Err(eyre!(
+                    "no Valkey connection `{name}` (kludge cloud valkey list)"
+                ));
+            }
+            put_profile(
+                &kv,
+                how,
+                &active,
+                &[(
+                    elasticache::PROFILE_KEY.to_string(),
+                    elasticache::entries_value(&entries),
+                )],
+            )?;
+            out.push_str(&format!(
+                "removed `{n}` from profile `{active}`'s ELASTICACHE_CACHES\n"
+            ));
+            Ok(out)
         }
         _ => Err(eyre!(
             "cloud valkey: list | add <name> --aws|--manual --host <h> [...] | add <name> <url> [--aws|--manual] | rm <name>"
@@ -410,7 +618,12 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             let lance =
                 LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
             let stdin = || std::io::read_to_string(std::io::stdin());
-            match valkey_text(Arc::new(lance), rest, stdin) {
+            let how = if crate::server::server_running() {
+                ProfileWrites::Server
+            } else {
+                ProfileWrites::Direct
+            };
+            match valkey_text_with(Arc::new(lance), rest, stdin, how) {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())
@@ -474,14 +687,14 @@ fn print_help() {
                  of the KV top level (never a secret read) - address, role, lease.\n  \
              kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>\n      \
                  The Valkey connections the Cloud tab lists, in two sections.\n      \
-                 --manual (alias --url): the credentials are in the url\n      \
-                 (redis[s]://user:pass@host:port/db). --aws: an ElastiCache cluster,\n      \
-                 always TLS - url is host:port or rediss://[user[:pass]@]host:port,\n      \
-                 AUTH with the password (the auth token; user optional), or with\n      \
-                 --iam the token signed with the profile's cloud credentials\n      \
-                 (needs a user; --cache <name> names the ElastiCache cache the\n      \
-                 token is signed for, default the host's first label; --serverless\n      \
-                 for an ElastiCache Serverless cache). Field form:\n      \
+                 --manual (alias --url): a [manual] row, the credentials in the url\n      \
+                 (redis[s]://user:pass@host:port/db). --aws --iam: an ElastiCache\n      \
+                 cache, written to the active profile's ELASTICACHE_CACHES as\n      \
+                 <name>=host:port (--cache <name> names the cache the IAM token is\n      \
+                 signed for; --user sets VALKEY_USER when the profile has none;\n      \
+                 serverless is read from the host). --aws with a password (the\n      \
+                 cluster's auth token): a [manual] row with TLS. The Cloud tab also\n      \
+                 lists the caches the profile's credentials can describe. Field form:\n      \
                  add <name> --aws|--manual --host <h> [--port] [--user]\n      \
                  [--password-stdin] [--iam [--cache <name>] [--serverless]]. No flag: the url\n      \
                  decides (user:pass@ or no user = manual, a bare host or user@ = aws).\n      \
@@ -542,6 +755,7 @@ mod tests {
             "credentials  ok    static (no expiry)",
             "s3           ok    ListBuckets: 2 buckets",
             "dynamodb     ok    ListTables: 2 tables",
+            "elasticache  ok    DescribeServerlessCaches: 0, DescribeReplicationGroups: 0, DescribeUsers: 0 (0 iam)",
             "valkey       ok    PING: PONG, valkey 8.0.0",
             "result: ok",
         ] {
@@ -617,6 +831,8 @@ mod tests {
             t,
             "added Valkey connection `local` ([manual], 127.0.0.1:7000)\n"
         );
+        // `--aws --iam`: an ELASTICACHE_CACHES entry of the active profile
+        // (`local`), its user the profile's VALKEY_USER - no row.
         let t = run(&[
             "add",
             "prod",
@@ -627,12 +843,27 @@ mod tests {
         .unwrap();
         assert_eq!(
             t,
-            "added Valkey connection `prod` ([aws], cache-1.x:6380 tls iam)\n"
+            "added `prod=cache-1.x:6380` in profile `local`'s ELASTICACHE_CACHES ([aws], prod IAM auth), VALKEY_USER app\n"
+        );
+        let store = ConnStore::new(kv.clone());
+        assert!(store.get("prod").unwrap().is_none(), "no connection row");
+        let local = EnvStore::new(kv.clone()).load("local").unwrap().unwrap();
+        assert_eq!(
+            local
+                .get(Section::Env, "ELASTICACHE_CACHES")
+                .map(|v| v.value.as_str()),
+            Some("prod=cache-1.x:6380")
+        );
+        assert_eq!(
+            local
+                .get(Section::Env, "VALKEY_USER")
+                .map(|v| v.value.as_str()),
+            Some("app")
         );
         let t = run(&["list"]).unwrap();
         assert_eq!(
             t,
-            "local  manual  127.0.0.1:7000  -    -    u\nprod   aws     cache-1.x:6380  tls  iam  app\n"
+            "local  manual  127.0.0.1:7000  -    -    u\nprod   aws     cache-1.x:6380  tls  iam  app  (profile local)\n"
         );
         assert!(!t.contains("SECRET"));
         assert!(run(&["add", "x", "http://h"]).is_err());
@@ -647,14 +878,18 @@ mod tests {
             let t = run(&a).unwrap();
             assert!(t.contains(want), "{flags:?}: {t}");
         }
+        // A bare host is aws; with no --iam a password connection: manual,
+        // TLS on.
         let t = run(&["add", "tmp", "cache-9.x:6379"]).unwrap();
-        assert!(t.contains("[aws]"), "a bare host is aws: {t}");
+        assert!(
+            t.contains("([manual], cache-9.x:6379 tls) - an ElastiCache password connection"),
+            "{t}"
+        );
         run(&["rm", "tmp"]).unwrap();
         assert!(run(&["add", "profile", "redis://h"]).is_err());
         assert!(run(&["add", "x", "redis://h", "--nope"]).is_err());
 
         // The field flags and the URL form store the same row.
-        let store = ConnStore::new(kv.clone());
         let row = |n: &str| store.get(n).unwrap().unwrap().to_json();
         run(&[
             "add",
@@ -696,8 +931,8 @@ mod tests {
         b["name"] = "-".into();
         assert_eq!(a, b);
         assert_eq!(
-            (a["tls"].clone(), a["port"].clone(), a["iam"].clone()),
-            (true.into(), 6379.into(), false.into())
+            (a["auth"].clone(), a["tls"].clone(), a["port"].clone()),
+            ("manual".into(), true.into(), 6379.into())
         );
         // --aws with a password (the cluster's auth token), no user; and
         // --iam with a user.
@@ -714,11 +949,11 @@ mod tests {
             || Ok("AUTH-TOK\n".to_string()),
         )
         .unwrap();
-        assert!(t.contains("([aws], cache-3.x:6379 tls)"), "{t}");
+        assert!(t.contains("([manual], cache-3.x:6379 tls)"), "{t}");
         let a1 = store.get("a1").unwrap().unwrap();
         assert_eq!(
-            (a1.iam, a1.tls, a1.user.as_deref(), a1.password.as_deref()),
-            (false, true, None, Some("AUTH-TOK"))
+            (a1.auth, a1.tls, a1.user.as_deref(), a1.password.as_deref()),
+            (ConnAuth::Manual, true, None, Some("AUTH-TOK"))
         );
         run(&[
             "add",
@@ -731,20 +966,22 @@ mod tests {
             "--iam",
         ])
         .unwrap();
-        let a2 = store.get("a2").unwrap().unwrap();
-        assert!(a2.iam && a2.password.is_none() && a2.user.as_deref() == Some("app"));
+        assert!(store.get("a2").unwrap().is_none(), "a profile entry");
         let t = run(&["list"]).unwrap();
         assert!(
-            t.contains("a1     aws     cache-3.x:6379   tls  -    -\n"),
+            t.contains("a1     manual  cache-3.x:6379   tls  -    -\n"),
             "{t}"
         );
         assert!(
-            t.contains("a2     aws     cache-3.x:6379   tls  iam  app\n"),
+            t.contains("a2     aws     cache-3.x:6379   tls  iam  app  (profile local)\n"),
             "{t}"
         );
         assert!(!t.contains("AUTH-TOK"), "{t}");
         run(&["rm", "a1"]).unwrap();
-        run(&["rm", "a2"]).unwrap();
+        assert_eq!(
+            run(&["rm", "a2"]).unwrap(),
+            "removed `a2` from profile `local`'s ELASTICACHE_CACHES\n"
+        );
         // A timeout, and the refusals.
         run(&[
             "add",
@@ -795,7 +1032,8 @@ mod tests {
             run(&["rm", n]).unwrap();
         }
 
-        // The check: a profile without its own Valkey, the stored ones.
+        // The check: a profile without its own Valkey, the stored ones and
+        // its ELASTICACHE_CACHES.
         save(
             &kv,
             "dev",
@@ -803,6 +1041,8 @@ mod tests {
                 ("AWS_REGION", "us-east-1"),
                 ("AWS_ACCESS_KEY_ID", "AKIACHECK"),
                 ("AWS_SECRET_ACCESS_KEY", "check-secret-never-printed"),
+                ("ELASTICACHE_CACHES", "prod=cache-1.x:6380"),
+                ("VALKEY_USER", "app"),
             ],
         );
         let mocks = Mocks::sample();
@@ -841,7 +1081,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            text.contains("valkey:local ok") && text.contains("valkey:prod  ok"),
+            text.contains("valkey:local ok") && text.contains("valkey:aws:prod ok"),
             "{text}"
         );
         assert!(
@@ -854,7 +1094,7 @@ mod tests {
             "removed Valkey connection `local`\n"
         );
         assert!(run(&["rm", "local"]).is_err());
-        assert_eq!(ConnStore::new(kv.clone()).list().unwrap().len(), 1);
+        assert_eq!(ConnStore::new(kv.clone()).list().unwrap().len(), 0);
 
         assert_eq!(check_args(&args(&[])), Some((None, ValkeyPick::Default)));
         assert_eq!(
@@ -868,6 +1108,62 @@ mod tests {
         assert_eq!(check_args(&args(&["--valkey"])), None);
         assert_eq!(check_args(&args(&["a", "b"])), None);
         assert_eq!(check_args(&args(&["--all-valkey", "--valkey", "x"])), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Third addendum: with no server, the first `kludge cloud valkey`
+    /// command converts the typed `[aws]` rows once (IAM ones into the
+    /// `shared` profile's ELASTICACHE_CACHES, password ones into
+    /// `[manual]`) and says so; the next says nothing.
+    #[test]
+    fn valkey_cli_converts_typed_aws_rows_once() {
+        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-convert");
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let no_stdin =
+            || -> std::io::Result<String> { panic!("stdin read without --password-stdin") };
+        let run = |a: &[&str]| valkey_text(kv.clone(), &args(a), no_stdin);
+        let store = ConnStore::new(kv.clone());
+        store
+            .save(&ValkeyConn {
+                iam: true,
+                user: Some("app".into()),
+                ..ValkeyConn::new(
+                    "prod",
+                    ConnAuth::Aws,
+                    "master.prod.abc.use1.cache.amazonaws.com",
+                )
+            })
+            .unwrap();
+        store
+            .save(&ValkeyConn {
+                password: Some("TOK-SECRET".into()),
+                ..ValkeyConn::new("tok", ConnAuth::Aws, "cache-3.x")
+            })
+            .unwrap();
+        let t = run(&["list"]).unwrap();
+        assert!(
+            t.starts_with(
+                "valkey: converted 1 aws connection(s) into ELASTICACHE_CACHES (shared), 1 into [manual]; VALKEY_USER app set in shared\n"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains("tok   manual  cache-3.x:6379  tls  -    -\n"),
+            "{t}"
+        );
+        assert!(!t.contains("TOK-SECRET"), "{t}");
+        let shared = EnvStore::new(kv.clone())
+            .load(kludge_storage::SHARED_PROFILE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shared
+                .get(Section::Env, "ELASTICACHE_CACHES")
+                .map(|v| v.value.as_str()),
+            Some("master.prod.abc.use1.cache.amazonaws.com")
+        );
+        let t = run(&["list"]).unwrap();
+        assert!(!t.contains("converted"), "once: {t}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -967,13 +1263,19 @@ mod tests {
             "--serverless",
         ])
         .unwrap();
-        assert!(t.contains("tls iam serverless)"), "{t}");
+        // A profile entry; serverless is read from the host.
+        assert!(
+            t.contains("`sls=my-cache-x1.serverless.use1.cache.amazonaws.com` in profile `local`'s ELASTICACHE_CACHES"),
+            "{t}"
+        );
         let store = ConnStore::new(kv.clone());
-        let c = store.get("sls").unwrap().unwrap();
-        assert!(c.serverless && c.iam);
-        assert_eq!(c.to_json()["serverless"], true);
+        assert!(store.get("sls").unwrap().is_none());
+        let e = &kludge_tab_cloud::elasticache::stored_entries(
+            &EnvStore::new(kv.clone()).load("local").unwrap().unwrap(),
+        )[0];
+        assert!(e.serverless() && e.cache_name() == "sls");
         let t = run(&["list"]).unwrap();
-        assert!(t.contains("  iam  app  serverless\n"), "{t}");
+        assert!(t.contains("  tls  iam  app  (profile local)\n"), "{t}");
         for bad in [
             &["add", "z", "--aws", "--host", "h", "--serverless"][..],
             &["add", "z", "--manual", "--host", "h", "--serverless"][..],
@@ -1014,11 +1316,13 @@ mod tests {
             "prod-cache",
         ])
         .unwrap();
-        assert!(t.contains("tls iam cache prod-cache)"), "{t}");
+        // `--cache` names the entry (the cache the token is signed for).
+        assert!(
+            t.contains("`prod-cache=master.prod-cache-x.use1.cache.amazonaws.com` in profile `local`'s ELASTICACHE_CACHES ([aws], prod-cache IAM auth)"),
+            "{t}"
+        );
         let store = ConnStore::new(kv.clone());
-        let c = store.get("prod").unwrap().unwrap();
-        assert_eq!(c.cache.as_deref(), Some("prod-cache"));
-        assert_eq!(c.to_json()["cache"], "prod-cache");
+        assert!(store.get("prod").unwrap().is_none());
         let t = run(&[
             "add",
             "url",
@@ -1028,12 +1332,12 @@ mod tests {
             "c9",
         ])
         .unwrap();
-        assert!(t.contains("[aws]") && t.contains("cache c9"), "{t}");
+        assert!(t.contains("`c9=cache-9.x`") && t.contains("[aws]"), "{t}");
         let t = run(&["list"]).unwrap();
-        assert!(t.contains("  iam  app  cache prod-cache\n"), "{t}");
-        assert!(t.contains("  iam  app  cache c9\n"), "{t}");
-        // Without it: the host's first label, nothing in the row or list.
-        run(&[
+        assert!(t.contains("prod-cache  aws "), "{t}");
+        assert!(t.contains("c9          aws     cache-9.x:6379"), "{t}");
+        // Another --user than the profile's VALKEY_USER: not kept, said.
+        let t = run(&[
             "add",
             "old",
             "--aws",
@@ -1044,11 +1348,14 @@ mod tests {
             "--iam",
         ])
         .unwrap();
-        assert_eq!(store.get("old").unwrap().unwrap().cache, None);
+        assert!(
+            t.ends_with("(VALKEY_USER stays app; --user u not kept)\n"),
+            "{t}"
+        );
         assert!(
             run(&["list"])
                 .unwrap()
-                .contains("old   aws     cache-2.x:6379")
+                .contains("old         aws     cache-2.x:6379")
         );
         for bad in [
             &["add", "z", "--aws", "--host", "h", "--cache", "c"][..],

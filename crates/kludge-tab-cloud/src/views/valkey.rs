@@ -226,6 +226,9 @@ pub struct ValkeyView {
     ns_rows: Vec<LeftRow>,
     /// The connections listed first on the left (`set_conns`).
     conns: Vec<ConnEntry>,
+    /// The `[aws]` header's text when it says more than the count
+    /// (discovery running, denied, failed, the list's age).
+    aws_header: Option<String>,
     /// The connection this session uses (`@`), when one is.
     pub connected: Option<String>,
     /// The key the detail pane is for.
@@ -264,6 +267,7 @@ impl Default for ValkeyView {
             seen: HashSet::new(),
             ns_rows: Vec::new(),
             conns: Vec::new(),
+            aws_header: None,
             connected: None,
             open_key: None,
             meta: HashMap::new(),
@@ -322,9 +326,23 @@ impl ValkeyView {
     /// The connections to list (`entries`) and the one in use. With
     /// nothing connected the left pane takes the keys.
     pub fn set_conns(&mut self, entries: Vec<ConnEntry>, connected: Option<String>) {
-        let first = self.conns.is_empty() && self.ns_rows.is_empty();
+        self.set_conns_with(entries, connected, None);
+    }
+
+    /// [`ValkeyView::set_conns`] with the `[aws]` header's text (`None`:
+    /// `[aws]  N`).
+    pub fn set_conns_with(
+        &mut self,
+        entries: Vec<ConnEntry>,
+        connected: Option<String>,
+        aws_header: Option<String>,
+    ) {
+        // The first rows to pick from (also when discovery brings them
+        // after the namespaces of no connection were drawn).
+        let first = self.conns.is_empty() && (self.ns_rows.is_empty() || !self.base.loaded);
         self.conns = entries;
         self.connected = connected;
+        self.aws_header = aws_header;
         if self.connected.is_none() && !self.conns.is_empty() && first {
             self.base.focus = Focus::Left;
         }
@@ -373,12 +391,16 @@ impl ValkeyView {
             .or_else(|| self.connected.clone().map(LeftRow::Conn));
         let mut rows = Vec::new();
         let mut keys = Vec::new();
-        // Two sections, both always listed once there is anything: the
+        // Two sections, both always listed once there is anything (or the
+        // `[aws]` header has something to say: a refused discovery): the
         // legacy `profile` entry sits under the one its keys imply.
-        if !self.conns.is_empty() {
+        if !self.conns.is_empty() || self.aws_header.is_some() {
             for sec in ConnAuth::SECTIONS {
                 let here: Vec<&ConnEntry> = self.conns.iter().filter(|c| c.auth == sec).collect();
-                rows.push(format!("[{}]  {}", sec.section(), here.len()));
+                match (&self.aws_header, sec) {
+                    (Some(h), ConnAuth::Aws) => rows.push(h.clone()),
+                    _ => rows.push(format!("[{}]  {}", sec.section(), here.len())),
+                }
                 keys.push(LeftRow::Section(sec));
                 for c in here {
                     let mark = if self.connected.as_deref() == Some(c.name.as_str()) {
@@ -386,7 +408,12 @@ impl ValkeyView {
                     } else {
                         ' '
                     };
-                    rows.push(format!("  {mark} {}  {}", c.name, c.shown));
+                    // An `[aws]` row's id is `aws:<name>`: the name shows.
+                    let name = c
+                        .name
+                        .strip_prefix(crate::elasticache::AWS_ID)
+                        .unwrap_or(&c.name);
+                    rows.push(format!("  {mark} {name}  {}", c.shown));
                     keys.push(LeftRow::Conn(c.name.clone()));
                 }
             }

@@ -34,6 +34,7 @@ pub mod check;
 pub mod connections;
 pub mod detail;
 pub mod dynamo;
+pub mod elasticache;
 pub mod export;
 pub mod filter_expr;
 pub mod hub;
@@ -69,9 +70,10 @@ use tokio::runtime::Handle;
 
 use crate::auth::{AuthError, CloudEnv, CredCache, CredInfo, CredentialSource, source_in};
 use crate::aws::Access;
-use crate::connections::{ConnAuth, ConnStore, PROFILE_CONN, ValkeyConn};
+use crate::connections::{ConnAuth, ConnEntry, ConnStore, PROFILE_CONN, ValkeyConn};
 use crate::detail::DetailAct;
 use crate::dynamo::TableStore;
+use crate::elasticache::{AwsRow, CacheEntry, Discovery, Origin};
 use crate::export::{ExportForm, FormKey};
 use crate::jobs::{AdaptTag, Job, Outcome, VaultWork, ViewId};
 use crate::s3::ObjectStore;
@@ -97,6 +99,11 @@ pub struct Backends {
     /// Vault: the tokens (one login per profile, address and role) and
     /// the HTTP client. Real HTTP always; tests run a fake on loopback.
     pub vault: Arc<vault::VaultHub>,
+    /// ElastiCache: the `Describe*` calls the `[aws]` section lists with.
+    pub ec: Arc<dyn elasticache::ElastiCache>,
+    /// The discovered `[aws]` lists (shared; over `cloud/valkey_aws` in
+    /// the hub) and the prompt's IAM-user picks.
+    pub aws: Arc<hub::AwsLists>,
 }
 
 impl Backends {
@@ -110,6 +117,8 @@ impl Backends {
             ddb: Arc::new(dynamo::RealDynamo),
             lists: Arc::new(hub::ListCache::default()),
             vault: Arc::default(),
+            ec: Arc::new(elasticache::RealElastiCache),
+            aws: Arc::default(),
         }
     }
 }
@@ -216,8 +225,43 @@ fn failed_outcome(
     }
 }
 
-/// A profile load: the name asked for and what the store said.
-type EnvLoad = (String, Result<Option<EnvProfile>, String>);
+/// A profile load: the name asked for and what the store said (the
+/// profile, and the `shared` one backing its [`auth::SHARED_KEYS`]).
+type EnvLoad = (
+    String,
+    Result<(Option<EnvProfile>, Option<EnvProfile>), String>,
+);
+
+/// A discovered list read from the store: its key and the row.
+type AwsRead = (String, Result<Option<hub::AwsListed>, String>);
+
+/// This session's view of the `[aws]` section: the hub holds the list
+/// (`Backends::aws`), this is which one, whether it was read / asked for,
+/// and what the last discovery said.
+#[derive(Default)]
+struct AwsSection {
+    /// `AwsLists::key` of the profile + credentials + region in use.
+    key: String,
+    listed: Option<hub::AwsListed>,
+    /// `AwsLists::generation` when `listed` was taken.
+    seen_gen: u64,
+    /// The store was read for `key`.
+    read: bool,
+    read_rx: Option<mpsc::Receiver<AwsRead>>,
+    disc_rx: Option<mpsc::Receiver<(String, Result<Discovery, String>)>>,
+    /// A discovery was started for `key` in this session.
+    tried: bool,
+    /// `R`: discover again.
+    force: bool,
+    /// Both cache describes were refused: the code.
+    denied: Option<String>,
+    /// Refused describes when the rest answered.
+    problems: Vec<String>,
+    /// The last discovery's error (not a refusal).
+    failed: Option<String>,
+    /// The merged rows (discovered, the profile's, `shared`'s).
+    rows: Vec<AwsRow>,
+}
 
 /// A login's answer: the `env_epoch` it started in, and the result.
 type LoginDone = (u64, Result<CredInfo, AuthError>);
@@ -245,11 +289,25 @@ enum Mode {
     ConnDelete {
         name: String,
     },
+    /// `Enter` on an `[aws]` row with no user to sign for: pick one.
+    AwsUser {
+        id: String,
+        form: Form,
+    },
+    /// `d` on a profile `[aws]` row: `y` removes its `ELASTICACHE_CACHES`
+    /// entry.
+    EntryDelete {
+        id: String,
+    },
 }
 
-/// A connection-store answer: the list, or a write's note / error.
+/// A connection-store answer: the list (and, once, the conversion's
+/// note), or a write's note / error.
 enum ConnDone {
-    Listed(Result<Vec<ValkeyConn>, String>),
+    Listed(
+        Result<Vec<ValkeyConn>, String>,
+        Option<Result<String, String>>,
+    ),
     Wrote(Result<String, String>),
 }
 
@@ -330,6 +388,8 @@ pub struct CloudTab {
     valkey_epoch: u64,
     /// A `TabAction` for the shell (`e`: open the profile in Settings).
     pending: Option<TabAction>,
+    /// The `[aws]` section's discovery, for this session.
+    aws: AwsSection,
 }
 
 impl CloudTab {
@@ -424,6 +484,7 @@ impl CloudTab {
             valkey_conn: None,
             valkey_epoch: 0,
             pending: None,
+            aws: AwsSection::default(),
         }
     }
 
@@ -444,10 +505,15 @@ impl CloudTab {
     fn valkey_target(&self) -> Option<(String, Result<CloudEnv, String>)> {
         let env = self.env.as_ref()?;
         match &self.valkey_conn {
+            Some(n) if elasticache::is_aws_id(n) => {
+                Some((n.clone(), self.aws_conn(n).and_then(|c| c.apply(env))))
+            }
             Some(n) => connections::resolve(env, &self.conns, n).map(|r| (n.clone(), r)),
             // The profile's own (also when there is no list at all, so the
             // "not configured" screen says what to set).
-            None if connections::profile_names_one(env) || self.conns.is_empty() => {
+            None if connections::profile_names_one(env)
+                || (self.conns.is_empty() && self.aws.rows.is_empty()) =>
+            {
                 Some((PROFILE_CONN.to_string(), Ok(env.clone())))
             }
             None => None,
@@ -460,12 +526,289 @@ impl CloudTab {
     }
 
     /// Hand the view its connection rows (after a list read, a profile
-    /// load, a connect).
+    /// load, a connect, a discovery): `[aws]` = the profile's own
+    /// `VALKEY_HOST` (legacy), the discovered caches, the profile's and
+    /// `shared`'s `ELASTICACHE_CACHES` (one row per endpoint); `[manual]`
+    /// = the stored rows.
     fn sync_valkey_rows(&mut self) {
         let Some(env) = self.env.as_ref() else { return };
-        let entries = connections::entries(env, &self.conns);
+        let (own, shared) = elasticache::profile_caches(env);
+        let discovered = self
+            .aws
+            .listed
+            .as_ref()
+            .map(|l| l.caches.clone())
+            .unwrap_or_default();
+        self.aws.rows = elasticache::merge(&discovered, &own, &shared);
+        let mut entries = connections::entries(env, &self.conns);
+        let at = entries.iter().take_while(|e| e.implicit).count();
+        let rows: Vec<ConnEntry> = self
+            .aws
+            .rows
+            .iter()
+            .map(|r| ConnEntry {
+                name: r.id.clone(),
+                auth: ConnAuth::Aws,
+                shown: r.shown(),
+                implicit: false,
+            })
+            .collect();
+        entries.splice(at..at, rows);
+        let n = entries.iter().filter(|e| e.auth == ConnAuth::Aws).count();
+        let header = self.aws_header(n);
         let connected = self.valkey_target().map(|(n, _)| n);
-        self.valkey.set_conns(entries, connected);
+        self.valkey.set_conns_with(entries, connected, header);
+    }
+
+    /// The `[aws]` header when it says more than `[aws]  N`: refused
+    /// (`[aws] discovery denied: <code> - n adds one`), running, failed,
+    /// partly refused, or a list older than a minute (`(cached 3h)`).
+    fn aws_header(&self, n: usize) -> Option<String> {
+        let a = &self.aws;
+        let mut parts = Vec::new();
+        if a.disc_rx.is_some() {
+            parts.push("discovering...".to_string());
+        } else if a.failed.is_some() {
+            parts.push("discovery failed - R retries".to_string());
+        }
+        if a.denied.is_none() {
+            parts.extend(a.problems.iter().cloned());
+        }
+        if let Some(l) = &a.listed {
+            let age = l.age(self.creds.now());
+            if age >= std::time::Duration::from_secs(60) || a.failed.is_some() {
+                parts.push(format!(
+                    "(cached {})",
+                    adapt::age(0, age.as_millis().min(i64::MAX as u128) as i64)
+                ));
+            }
+        }
+        let head = match &a.denied {
+            Some(code) => format!("[aws] discovery denied: {code} - n adds one"),
+            None if parts.is_empty() => return None,
+            None => format!("[aws]  {n}"),
+        };
+        Some(if parts.is_empty() {
+            head
+        } else {
+            format!("{head}  {}", parts.join("  "))
+        })
+    }
+
+    /// The `[aws]` row `id`.
+    fn aws_row(&self, id: &str) -> Option<&AwsRow> {
+        self.aws.rows.iter().find(|r| r.id == id)
+    }
+
+    /// The IAM user `row` connects as ([`elasticache::pick_user`]).
+    fn aws_user(&self, row: &AwsRow) -> Option<String> {
+        let env = self.env.as_ref()?;
+        let users = self
+            .aws
+            .listed
+            .as_ref()
+            .map(|l| l.users.as_slice())
+            .unwrap_or(&[]);
+        let picked = self.backends.aws.pick(&env.profile, &row.cache.endpoint());
+        elasticache::pick_user(env.get("VALKEY_USER"), picked.as_deref(), &row.cache, users)
+    }
+
+    /// The connection the `[aws]` row `id` makes, or why not.
+    fn aws_conn(&self, id: &str) -> Result<ValkeyConn, String> {
+        let name = id.strip_prefix(elasticache::AWS_ID).unwrap_or(id);
+        let row = self
+            .aws_row(id)
+            .ok_or_else(|| format!("aws cache {name}: no longer listed (R re-reads)"))?;
+        let user = self.aws_user(row).ok_or_else(|| {
+            format!(
+                "aws cache {name}: no IAM user - Enter picks one, or set VALKEY_USER in the profile"
+            )
+        })?;
+        Ok(elasticache::to_conn(row, &user))
+    }
+
+    /// The list key for this profile, credentials and region.
+    fn aws_key(&self) -> Option<String> {
+        let env = self.env.as_ref()?;
+        Some(hub::AwsLists::key(
+            &env.profile,
+            &self.print,
+            env.get("ELASTICACHE_ENDPOINT").unwrap_or(""),
+            env.region().unwrap_or("-"),
+        ))
+    }
+
+    /// Can a discovery run now (credentials to sign with, not logging in)?
+    fn can_discover(&self) -> bool {
+        let Some(env) = self.env.as_ref() else {
+            return false;
+        };
+        (env.region().is_some() || env.get("ELASTICACHE_ENDPOINT").is_some())
+            && self.source.is_some()
+            && self.login_rx.is_none()
+            && !self.login_hold
+            && self.auth_note.is_none()
+    }
+
+    /// The `[aws]` section's I/O, from `poll` while the Valkey view is in
+    /// front: the list (the hub's memory, else the store on a thread),
+    /// then a discovery when there is none, it is older than
+    /// [`hub::AWS_LIST_TTL`], or `R` asked. Returns whether anything moved.
+    fn poll_aws(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.aws.read_rx {
+            match rx.try_recv() {
+                Ok((key, r)) => {
+                    self.aws.read_rx = None;
+                    if key == self.aws.key {
+                        self.aws.read = true;
+                        match r {
+                            Ok(Some(l)) => self.aws.listed = Some(l),
+                            Ok(None) => {}
+                            Err(e) => self.aws.failed = Some(format!("cached list: {e}")),
+                        }
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.aws.read_rx = None;
+                    self.aws.read = true;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(rx) = &self.aws.disc_rx {
+            match rx.try_recv() {
+                Ok((key, r)) => {
+                    self.aws.disc_rx = None;
+                    if key == self.aws.key {
+                        self.merge_discovery(key, r);
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.aws.disc_rx = None;
+                    self.aws.failed = Some("elasticache: the discovery stopped".into());
+                    changed = true;
+                }
+            }
+        }
+        if self.view == ViewId::Valkey
+            && let Some(key) = self.aws_key()
+        {
+            if key != self.aws.key {
+                self.aws = AwsSection {
+                    key: key.clone(),
+                    ..AwsSection::default()
+                };
+                changed = true;
+            }
+            // Another session's discovery (or a prompt's pick) landed.
+            let g = self.backends.aws.generation();
+            if g != self.aws.seen_gen {
+                self.aws.seen_gen = g;
+                if let Some(l) = self.backends.aws.peek(&key)
+                    && self.aws.listed.as_ref() != Some(&l)
+                {
+                    self.aws.listed = Some(l);
+                    self.aws.read = true;
+                }
+                changed = true;
+            }
+            if !self.aws.read && self.aws.read_rx.is_none() {
+                if let Some(l) = self.backends.aws.peek(&key) {
+                    self.aws.listed = Some(l);
+                    self.aws.read = true;
+                } else {
+                    let (tx, rx) = mpsc::channel();
+                    let lists = self.backends.aws.clone();
+                    let k = key.clone();
+                    let started = std::thread::Builder::new()
+                        .name("kludge-cloud-valkey".into())
+                        .spawn(move || {
+                            let r = lists.load(&k);
+                            let _ = tx.send((k, r));
+                        });
+                    match started {
+                        Ok(_) => self.aws.read_rx = Some(rx),
+                        Err(_) => self.aws.read = true,
+                    }
+                }
+                changed = true;
+            }
+            let now = self.creds.now();
+            let wanted = self.aws.force
+                || (!self.aws.tried && self.aws.listed.as_ref().is_none_or(|l| l.stale(now)));
+            if self.aws.read && self.aws.disc_rx.is_none() && wanted && self.can_discover() {
+                self.start_discovery(key);
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_valkey_rows();
+        }
+        changed
+    }
+
+    /// Run the three describes on the runtime (credentials through the
+    /// shared cache first).
+    fn start_discovery(&mut self, key: String) {
+        let (Some(env), Some(source)) = (self.env.clone(), self.source.clone()) else {
+            return;
+        };
+        self.aws.tried = true;
+        self.aws.force = false;
+        let (tx, rx) = mpsc::channel();
+        let cache = self.creds.clone();
+        let ec = self.backends.ec.clone();
+        self.rt.spawn(async move {
+            let r = match cache.get(&env, &*source).await {
+                Ok(c) => {
+                    let a = Access {
+                        env,
+                        creds: Some(c),
+                    };
+                    elasticache::discover(&*ec, &a).await
+                }
+                Err(e) => Err(format!("credentials: {e}")),
+            };
+            let _ = tx.send((key, r));
+        });
+        self.aws.disc_rx = Some(rx);
+    }
+
+    /// A discovery's answer: the list into the hub (and the store, on a
+    /// thread); all refused or failed: the cached list stays, said.
+    fn merge_discovery(&mut self, key: String, r: Result<Discovery, String>) {
+        match r {
+            Ok(d) => {
+                self.aws.failed = None;
+                self.aws.problems = d.problems();
+                self.aws.denied = d.all_denied().map(str::to_string);
+                if self.aws.denied.is_none() {
+                    let listed = hub::AwsListed {
+                        at: self.creds.now(),
+                        caches: d.caches,
+                        users: d.users,
+                    };
+                    self.backends.aws.put(&key, listed.clone());
+                    self.aws.seen_gen = self.backends.aws.generation();
+                    self.aws.listed = Some(listed.clone());
+                    let lists = self.backends.aws.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("kludge-cloud-valkey".into())
+                        .spawn(move || {
+                            let _ = lists.persist(&key, &listed);
+                        });
+                }
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.aws.failed = Some(e);
+            }
+        }
     }
 
     /// Read the connections on a std thread (the store `block_on`s).
@@ -475,11 +818,22 @@ impl CloudTab {
         };
         self.conns_wanted = false;
         self.conns_gen = connections::generation();
+        // Once per process (the hub's flag; the store's marker: once
+        // ever): the typed `[aws]` rows become profile entries.
+        let convert = self
+            .store
+            .clone()
+            .filter(|_| self.backends.aws.take_conversion());
         let (tx, rx) = mpsc::channel();
         let started = std::thread::Builder::new()
             .name("kludge-cloud-valkey".into())
             .spawn(move || {
-                let _ = tx.send(ConnDone::Listed(store.list()));
+                let note =
+                    convert.and_then(|envs| match connections::convert_aws_rows(&store, &envs) {
+                        Ok(c) => c.map(|c| Ok(c.note())),
+                        Err(e) => Some(Err(format!("valkey: converting the aws connections: {e}"))),
+                    });
+                let _ = tx.send(ConnDone::Listed(store.list(), note));
             });
         if started.is_ok() {
             self.conn_rx = Some(rx);
@@ -508,6 +862,173 @@ impl CloudTab {
         }
     }
 
+    /// Edit `profile`'s `ELASTICACHE_CACHES` on a std thread (`op` on its
+    /// entries; the profile is made when missing); `what` is the note.
+    /// The save moves the profile generation, so `poll` reloads it.
+    fn write_profile(
+        &mut self,
+        what: String,
+        profile: String,
+        op: impl FnOnce(&mut Vec<CacheEntry>) -> Result<(), String> + Send + 'static,
+    ) {
+        let Some(store) = self.store.clone() else {
+            self.error = Some("profiles: no store".into());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("kludge-cloud-valkey".into())
+            .spawn(move || {
+                let r = (|| {
+                    let mut p = store
+                        .load(&profile)?
+                        .unwrap_or_else(|| EnvProfile::new(&profile));
+                    let mut entries = elasticache::stored_entries(&p);
+                    op(&mut entries)?;
+                    elasticache::set_stored_entries(&mut p, &entries);
+                    store.save(&p)
+                })();
+                let _ = tx.send(ConnDone::Wrote(r.map(|()| what)));
+            });
+        match started {
+            Ok(_) => self.conn_rx = Some(rx),
+            Err(e) => self.error = Some(format!("profiles: {e}")),
+        }
+    }
+
+    /// The profile an `[aws]` row's entry lives in.
+    fn entry_profile(&self, origin: Origin) -> String {
+        match origin {
+            Origin::Shared => kludge_storage::SHARED_PROFILE.to_string(),
+            _ => self
+                .env
+                .as_ref()
+                .map(|e| e.profile.clone())
+                .unwrap_or_else(|| self.profile.clone()),
+        }
+    }
+
+    /// The stored entry behind a profile `[aws]` row (its own `name=`).
+    fn entry_of(&self, row: &AwsRow) -> Option<CacheEntry> {
+        let env = self.env.as_ref()?;
+        let (own, shared) = elasticache::profile_caches(env);
+        let list = if row.origin == Origin::Shared {
+            shared
+        } else {
+            own
+        };
+        let ep = row.cache.endpoint();
+        list.into_iter().find(|e| e.endpoint() == ep)
+    }
+
+    /// `n` / `e` in `[aws]`: the form's `[name=]host[:port]` into the
+    /// profile's `ELASTICACHE_CACHES` (`old`: the row edited).
+    fn submit_entry(&mut self, old: Option<String>, mut form: Form) {
+        use conn_field::*;
+        let name = form.value(ALIAS).trim().to_string();
+        let host = form.value(HOST).trim().to_string();
+        let port = form.value(PORT).trim().to_string();
+        let mut text = if name.is_empty() {
+            host.clone()
+        } else {
+            format!("{name}={host}")
+        };
+        if !port.is_empty() {
+            text.push(':');
+            text.push_str(&port);
+        }
+        let Some(entry) = CacheEntry::parse(&text).filter(|_| !host.is_empty()) else {
+            form.set_status(
+                "aws: a host (no scheme, user or path), a port 1..65535, an optional name (one word)",
+            );
+            self.mode = Mode::ConnForm { old, form };
+            return;
+        };
+        let edited = old
+            .as_deref()
+            .and_then(|id| self.aws_row(id))
+            .map(|r| (r.origin, r.cache.endpoint()));
+        let origin = edited.as_ref().map_or(Origin::Profile, |(o, _)| *o);
+        let profile = self.entry_profile(origin);
+        let old_ep = edited.map(|(_, ep)| ep);
+        let note = format!(
+            "{} {} in profile {profile}'s ELASTICACHE_CACHES",
+            if old_ep.is_some() { "saved" } else { "added" },
+            entry.text()
+        );
+        self.write_profile(note, profile, move |list| {
+            if let Some(o) = old_ep
+                && let Some(i) = list.iter().position(|e| e.endpoint() == o)
+            {
+                list[i] = entry;
+                return Ok(());
+            }
+            if list.iter().any(|e| e.endpoint() == entry.endpoint()) {
+                return Err(format!("{} is listed already", entry.endpoint()));
+            }
+            list.push(entry);
+            Ok(())
+        });
+    }
+
+    /// `e` on a profile `[aws]` row: the form on its entry (section fixed).
+    fn entry_form(&mut self, row: &AwsRow) {
+        let Some(e) = self.entry_of(row) else {
+            self.note = Some("that entry is gone: R re-reads".into());
+            return;
+        };
+        let c = ValkeyConn {
+            port: e.port,
+            ..ValkeyConn::new(e.name.as_deref().unwrap_or(""), ConnAuth::Aws, &e.host)
+        };
+        self.conn_form(None, Some(ConnAuth::Aws));
+        if let Mode::ConnForm { old, form } = &mut self.mode {
+            use conn_field::*;
+            *old = Some(row.id.clone());
+            form.set_value(ALIAS, e.name.as_deref().unwrap_or(""));
+            form.set_value(HOST, &c.host);
+            form.set_value(PORT, &c.port.to_string());
+            form.set_disabled(
+                SECTION,
+                Some(match row.origin {
+                    Origin::Shared => "aws: profile shared",
+                    _ => "aws: this profile",
+                }),
+            );
+        }
+    }
+
+    /// `Enter` on an `[aws]` row with no user: offer the IAM users.
+    fn aws_user_prompt(&mut self, id: &str) {
+        let Some(row) = self.aws_row(id) else { return };
+        let users = elasticache::iam_users(
+            self.aws
+                .listed
+                .as_ref()
+                .map(|l| l.users.as_slice())
+                .unwrap_or(&[]),
+        );
+        let title = format!("IAM user for {}", row.cache.name);
+        let form = if users.is_empty() {
+            Form::new(title, "connect").field("user", "")
+        } else {
+            let opts: Vec<&str> = users.iter().map(String::as_str).collect();
+            Form::new(title, "connect").choice("user", &opts, opts[0])
+        };
+        self.note = Some(if users.is_empty() {
+            "no IAM user known: type the one the token is signed for (or set VALKEY_USER)".into()
+        } else {
+            format!(
+                "pick the IAM user ({} listed) - or set VALKEY_USER",
+                users.len()
+            )
+        });
+        self.mode = Mode::AwsUser {
+            id: id.to_string(),
+            form,
+        };
+    }
+
     fn merge_conns(&mut self) -> bool {
         let Some(rx) = &self.conn_rx else {
             return false;
@@ -522,7 +1043,12 @@ impl CloudTab {
         };
         self.conn_rx = None;
         match done {
-            ConnDone::Listed(Ok(list)) => {
+            ConnDone::Listed(Ok(list), note) => {
+                match note {
+                    Some(Ok(n)) => self.note = Some(n),
+                    Some(Err(e)) => self.error = Some(e),
+                    None => {}
+                }
                 self.conns = list;
                 // The picked one went away: back to the profile's own.
                 if let Some(n) = &self.valkey_conn
@@ -534,7 +1060,7 @@ impl CloudTab {
                 }
                 self.sync_valkey_rows();
             }
-            ConnDone::Listed(Err(e)) => self.error = Some(format!("valkey connections: {e}")),
+            ConnDone::Listed(Err(e), _) => self.error = Some(format!("valkey connections: {e}")),
             ConnDone::Wrote(Ok(note)) => {
                 self.error = None;
                 self.note = Some(note);
@@ -554,8 +1080,15 @@ impl CloudTab {
         self.sync_valkey_rows();
     }
 
-    /// `Enter` on a connection: use it in this session.
+    /// `Enter` on a connection: use it in this session (an `[aws]` row
+    /// with no user to sign for asks first).
     fn connect(&mut self, name: String) {
+        if elasticache::is_aws_id(&name)
+            && let Some(row) = self.aws_row(&name)
+            && self.aws_user(row).is_none()
+        {
+            return self.aws_user_prompt(&name);
+        }
         self.valkey_conn = Some(name.clone());
         self.reset_valkey();
         self.valkey.base_mut().focus = views::Focus::Middle;
@@ -563,7 +1096,8 @@ impl CloudTab {
             Some((_, Err(e))) => self.error = Some(e),
             _ => {
                 self.error = None;
-                self.note = Some(format!("valkey: {name}"));
+                let shown = name.strip_prefix(elasticache::AWS_ID).unwrap_or(&name);
+                self.note = Some(format!("valkey: {shown}"));
             }
         }
     }
@@ -667,6 +1201,9 @@ impl CloudTab {
     }
 
     fn submit_conn(&mut self, old: Option<String>, mut form: Form) {
+        if ConnAuth::parse(form.value(conn_field::SECTION)) == Some(ConnAuth::Aws) {
+            return self.submit_entry(old, form);
+        }
         let c = match self.conn_from_form(old.as_deref(), &form) {
             Ok(c) => c,
             Err(e) => {
@@ -709,6 +1246,15 @@ impl CloudTab {
             }
             KeyCode::Char('e') => {
                 match self.valkey.selected_conn().cloned() {
+                    Some(c) if elasticache::is_aws_id(&c.name) => {
+                        match self.aws_row(&c.name).cloned() {
+                            Some(r) if r.origin == Origin::Discovered => {
+                                self.note = Some(DISCOVERED_READ_ONLY.into())
+                            }
+                            Some(r) => self.entry_form(&r),
+                            None => self.note = Some("that row is gone: R re-reads".into()),
+                        }
+                    }
                     Some(c) if c.implicit => self.edit_profile_in_settings(),
                     Some(c) => {
                         if let Some(stored) = self.conns.iter().find(|s| s.name == c.name).cloned()
@@ -728,6 +1274,13 @@ impl CloudTab {
                                 .into(),
                         )
                     }
+                    Some(c) if elasticache::is_aws_id(&c.name) => match self.aws_row(&c.name) {
+                        Some(r) if r.origin == Origin::Discovered => {
+                            self.note = Some(DISCOVERED_READ_ONLY.into())
+                        }
+                        Some(_) => self.mode = Mode::EntryDelete { id: c.name },
+                        None => self.note = Some("that row is gone: R re-reads".into()),
+                    },
                     Some(c) => self.mode = Mode::ConnDelete { name: c.name },
                     None => self.note = Some("d removes a connection: move to one".into()),
                 }
@@ -898,7 +1451,9 @@ impl CloudTab {
         let started = std::thread::Builder::new()
             .name("kludge-cloud-env".into())
             .spawn(move || {
-                let r = store.load(&name).map_err(|e| e.to_string());
+                let r = store
+                    .load(&name)
+                    .and_then(|p| Ok((p, store.load(kludge_storage::SHARED_PROFILE)?)));
                 let _ = tx.send((name, r));
             });
         match started {
@@ -926,10 +1481,11 @@ impl CloudTab {
             return false;
         }
         match r {
-            Ok(p) => {
+            Ok((p, shared)) => {
                 let env = p
                     .map(|p| CloudEnv::from_profile(&p))
-                    .unwrap_or_else(|| CloudEnv::new(name, Vec::new(), Vec::new()));
+                    .unwrap_or_else(|| CloudEnv::new(name, Vec::new(), Vec::new()))
+                    .with_shared(shared.as_ref());
                 self.adopt_env(env);
             }
             Err(e) => self.error = Some(format!("profile {name}: {e}")),
@@ -1548,6 +2104,40 @@ impl CloudTab {
                     self.note = Some("cancelled".into());
                 }
             }
+            Mode::AwsUser { id, mut form } => match form.handle_key(&key) {
+                FormOutcome::Submit => {
+                    let user = form.value(0).trim().to_string();
+                    if user.is_empty() || user.contains(char::is_whitespace) {
+                        form.set_status("user: the IAM user's name (one word)");
+                        self.mode = Mode::AwsUser { id, form };
+                    } else if let (Some(env), Some(row)) = (self.env.as_ref(), self.aws_row(&id)) {
+                        self.backends
+                            .aws
+                            .set_pick(&env.profile, &row.cache.endpoint(), &user);
+                        self.connect(id);
+                    }
+                }
+                FormOutcome::Cancel => self.note = Some("cancelled".into()),
+                FormOutcome::Continue => self.mode = Mode::AwsUser { id, form },
+            },
+            Mode::EntryDelete { id } => {
+                let row = self.aws_row(&id).cloned();
+                match (key.code, row) {
+                    (KeyCode::Char('y'), Some(r)) => {
+                        let profile = self.entry_profile(r.origin);
+                        let ep = r.cache.endpoint();
+                        let note = format!(
+                            "removed {} from profile {profile}'s ELASTICACHE_CACHES",
+                            r.cache.name
+                        );
+                        self.write_profile(note, profile, move |list| {
+                            list.retain(|e| e.endpoint() != ep);
+                            Ok(())
+                        });
+                    }
+                    _ => self.note = Some("cancelled".into()),
+                }
+            }
             Mode::Confirm { job, .. } => {
                 if key.code == KeyCode::Char('y') {
                     if let Job::Export { cancel, .. } = &job {
@@ -1687,8 +2277,11 @@ impl CloudTab {
                     }
                 }
                 if v == ViewId::Valkey && focus == Focus::Left {
-                    // Another process (the CLI) may have added one.
+                    // Another process (the CLI) may have added one; the
+                    // `[aws]` list is asked for again.
                     self.conns_wanted = true;
+                    self.aws.force = true;
+                    self.aws.failed = None;
                 }
                 // The bucket / table lists are shared (the hub's cache):
                 // `R` on them, or in Adapt, reads them again.
@@ -2104,18 +2697,25 @@ impl CloudTab {
         match v {
             // With stored connections the panes stay up: the left lists
             // them, and a connection's problem is the status line's.
-            ViewId::Valkey if !self.conns.is_empty() => None,
+            ViewId::Valkey
+                if !self.conns.is_empty()
+                    || !self.aws.rows.is_empty()
+                    || self.aws.denied.is_some() =>
+            {
+                None
+            }
             ViewId::Valkey => match valkey::target_from_env(env) {
                 Err(_) => Some(vec![
                     "No Valkey connection yet.".into(),
                     String::new(),
-                    "  n  add a connection: alias, host, port, user, password,".into(),
-                    "     timeout and TLS, into one of two sections:".into(),
-                    "     [aws]     ElastiCache: TLS always on; the password is the".into(),
-                    "               cluster's auth token, or IAM auth on: a token".into(),
-                    format!("               signed with profile `{p}`'s cloud credentials"),
-                    "     [manual]  user and password typed; TLS as you set it".into(),
+                    "  [aws]     ElastiCache caches list themselves here: the ones".into(),
+                    format!("            profile `{p}`'s cloud credentials can describe, and"),
+                    "            ELASTICACHE_CACHES in the profile ([name=]host[:port],".into(),
+                    "            comma separated). Enter connects with IAM auth.".into(),
+                    "  [manual]  user and password typed; TLS as you set it".into(),
                     String::new(),
+                    "  n  add one: [aws] into the profile's ELASTICACHE_CACHES,".into(),
+                    "     [manual] an alias, host, port, user, password, TLS".into(),
                     "  or: kludge cloud valkey add <name> --aws|--manual --host <h> ...".into(),
                     format!("  e  edit profile `{p}` in the Settings tab (its cloud credentials)"),
                 ]),
@@ -2382,6 +2982,18 @@ impl Tab for CloudTab {
                 rows[1],
                 &sanitize(&format!("remove Valkey connection {name}?"), 0, 400),
             ),
+            Mode::AwsUser { form, .. } => form.render(frame, rows[1]),
+            Mode::EntryDelete { id } => {
+                let what = match self.aws_row(id) {
+                    Some(r) => format!(
+                        "remove {} from profile {}'s ELASTICACHE_CACHES?",
+                        r.cache.name,
+                        self.entry_profile(r.origin)
+                    ),
+                    None => "that entry is gone (any key)".into(),
+                };
+                profile_grid::render_confirm(frame, rows[1], &sanitize(&what, 0, 400))
+            }
         }
     }
 
@@ -2389,7 +3001,9 @@ impl Tab for CloudTab {
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.handle_key(*k),
             Event::Paste(text) => match &mut self.mode {
-                Mode::Form { form, .. } | Mode::ConnForm { form, .. } => form.paste(text),
+                Mode::Form { form, .. }
+                | Mode::ConnForm { form, .. }
+                | Mode::AwsUser { form, .. } => form.paste(text),
                 Mode::Export(form) => form.paste(text),
                 _ => {
                     let f = self.focus();
@@ -2441,6 +3055,8 @@ impl Tab for CloudTab {
         // resident (first entry, a profile change, the refresh margin).
         changed |= self.merge_login();
         changed |= self.ensure_login();
+        // The `[aws]` section: the list, a discovery when it is due.
+        changed |= self.poll_aws();
         while let Ok(done) = self.rx.try_recv() {
             self.merge_done(done);
             changed = true;
@@ -2491,6 +3107,8 @@ impl Tab for CloudTab {
             || self.env_rx.is_some()
             || self.login_rx.is_some()
             || self.conn_rx.is_some()
+            || self.aws.read_rx.is_some()
+            || self.aws.disc_rx.is_some()
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
@@ -2744,10 +3362,10 @@ impl CloudTab {
                 kind: FormKind::DdbQuery { .. },
                 ..
             } => return ("Here: query form", CLOUD_QUERY_HERE),
-            Mode::Form { .. } | Mode::ConnForm { .. } | Mode::Export(_) => {
+            Mode::Form { .. } | Mode::ConnForm { .. } | Mode::AwsUser { .. } | Mode::Export(_) => {
                 return ("Here: form", CLOUD_FORM_HERE);
             }
-            Mode::Confirm { .. } | Mode::ConnDelete { .. } => {
+            Mode::Confirm { .. } | Mode::ConnDelete { .. } | Mode::EntryDelete { .. } => {
                 return ("Here: confirm", CLOUD_CONFIRM_HERE);
             }
             Mode::Normal => {}
@@ -2835,16 +3453,23 @@ mod conn_field {
 fn sync_conn_form(form: &mut Form) {
     use conn_field::*;
     if ConnAuth::parse(form.value(SECTION)) == Some(ConnAuth::Aws) {
+        // An `ELASTICACHE_CACHES` entry: `[alias=]host[:port]`, nothing
+        // else typed (IAM auth, TLS, the cache name = the alias or the
+        // host's, serverless from the host, the user from the profile or
+        // the cache's IAM users).
         form.set_on(TLS, true);
         form.set_disabled(TLS, Some("aws: always on"));
-        form.set_disabled(IAM, None);
-        let note = form.is_on(IAM).then_some("- IAM token -");
-        form.set_disabled(PASSWORD, note);
-        let cache = (!form.is_on(IAM)).then_some("IAM auth only");
-        form.set_disabled(CACHE, cache);
-        form.set_disabled(SERVERLESS, cache);
+        form.set_on(IAM, true);
+        form.set_disabled(IAM, Some("aws: IAM token"));
+        form.set_disabled(USER, Some("VALKEY_USER / the cache's IAM user"));
+        form.set_disabled(PASSWORD, Some("- IAM token -"));
+        form.set_disabled(TIMEOUT, Some("aws: default"));
+        form.set_disabled(CACHE, Some("= alias, else from the host"));
+        form.set_disabled(SERVERLESS, Some("from the host"));
     } else {
+        form.set_disabled(USER, None);
         form.set_disabled(PASSWORD, None);
+        form.set_disabled(TIMEOUT, None);
         form.set_disabled(TLS, None);
         form.set_on(IAM, false);
         form.set_disabled(IAM, Some("manual: n/a"));
@@ -2852,6 +3477,9 @@ fn sync_conn_form(form: &mut Form) {
         form.set_disabled(SERVERLESS, Some("manual: n/a"));
     }
 }
+
+/// What `e` / `d` on a discovered `[aws]` row say.
+const DISCOVERED_READ_ONLY: &str = "discovered from ElastiCache: read-only (R re-reads; ELASTICACHE_CACHES in the profile adds one)";
 
 /// The Cloud tab's "Here" keys per pane / popup: `(key, short, full)`.
 const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
@@ -2863,21 +3491,29 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "Enter",
         "connect / open",
-        "Connect to the connection; on a namespace, list its keys",
+        "Connect (an [aws] cache with IAM auth: VALKEY_USER, else its IAM user, else pick one); on a namespace, list its keys",
     ),
     (
         "n",
         "add",
-        "Add a Valkey connection (alias, section, host, port, user, password, timeout, TLS, IAM auth, cache name, serverless), section from the cursor",
+        "Add one, section from the cursor: [aws] = [alias=]host[:port] into the profile's ELASTICACHE_CACHES; [manual] = alias, host, port, user, password, timeout, TLS",
     ),
     (
         "e",
         "edit",
-        "Edit the connection (the profile's own: open it in Settings)",
+        "Edit the connection / the profile entry (discovered rows are read-only; the profile's own: open it in Settings)",
     ),
-    ("d", "remove", "Remove the stored connection (y confirms)"),
+    (
+        "d",
+        "remove",
+        "Remove the stored connection / the profile entry (y confirms)",
+    ),
     ("/", "filter", "Filter the list live"),
-    ("R", "re-read", "Re-read the connections and the keys"),
+    (
+        "R",
+        "re-read",
+        "Re-read the connections, discover the [aws] caches again, re-read the keys",
+    ),
     ("] / [", "panes", "Next / previous pane"),
     ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
 ];

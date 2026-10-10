@@ -67,6 +67,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "VALKEY_TLS",
     "S3_ENDPOINT",
     "DYNAMODB_ENDPOINT",
+    "ELASTICACHE_ENDPOINT",
     "S3_BUCKETS",
     "AWS_S3_BUCKET_PREFIXES",
     "AWS_S3_ACCOUNT",
@@ -92,13 +93,24 @@ pub const PROFILE_KEYS: &[&str] = &[
     "AWS_STS_REGION",
 ];
 
+/// The keys the `shared` profile backs for every other profile in this
+/// tab ([`CloudEnv::with_shared`]): `VALKEY_USER` is a fallback (the
+/// active profile's wins), `ELASTICACHE_CACHES` adds to the active one's
+/// (`elasticache::profile_caches`, tagged `(shared)`). Nothing else of
+/// `shared` is read - its credentials never leak into another profile.
+pub const SHARED_KEYS: &[&str] = &["VALKEY_USER", "ELASTICACHE_CACHES"];
+
 /// The profile's variables as this tab sees them: the `env` part, then
-/// the `http` part for keys the env part doesn't set.
+/// the `http` part for keys the env part doesn't set (then, for
+/// [`SHARED_KEYS`]' `VALKEY_USER`, the `shared` profile's).
 #[derive(Clone, Default)]
 pub struct CloudEnv {
     pub profile: String,
     env: Vec<(String, String)>,
     http: Vec<(String, String)>,
+    /// The `shared` profile's [`SHARED_KEYS`] (env part, then http),
+    /// when it is not the active one.
+    shared: Vec<(String, String)>,
 }
 
 impl fmt::Debug for CloudEnv {
@@ -128,7 +140,43 @@ impl CloudEnv {
             profile: profile.into(),
             env,
             http,
+            shared: Vec::new(),
         }
+    }
+
+    /// `self` backed by the `shared` profile `p` for [`SHARED_KEYS`]
+    /// (nothing when `p` is the active profile itself, or none).
+    pub fn with_shared(mut self, p: Option<&kludge_storage::EnvProfile>) -> Self {
+        self.shared = match p {
+            Some(p) if p.name != self.profile => p
+                .env
+                .iter()
+                .chain(&p.http)
+                .filter(|v| SHARED_KEYS.contains(&v.key.as_str()) && !v.value.trim().is_empty())
+                .map(|v| (v.key.clone(), v.value.trim().to_string()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        self
+    }
+
+    /// The `shared` profile's value of `key` (one of [`SHARED_KEYS`]).
+    pub fn shared_get(&self, key: &str) -> Option<&str> {
+        self.shared
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// `key`'s value in the active profile only (no `shared` fallback).
+    pub fn own(&self, key: &str) -> Option<&str> {
+        fn find<'a>(v: &'a [(String, String)], key: &str) -> Option<&'a str> {
+            v.iter()
+                .rev()
+                .find(|(k, val)| k == key && !val.trim().is_empty())
+                .map(|(_, val)| val.trim())
+        }
+        find(&self.env, key).or_else(|| find(&self.http, key))
     }
 
     /// From a stored profile.
@@ -147,15 +195,14 @@ impl CloudEnv {
         &self.env
     }
 
-    /// `key`'s value: the env part's, else the http part's. Empty = unset.
+    /// `key`'s value: the env part's, else the http part's (else, for
+    /// `VALKEY_USER`, the `shared` profile's). Empty = unset.
     pub fn get(&self, key: &str) -> Option<&str> {
-        fn find<'a>(v: &'a [(String, String)], key: &str) -> Option<&'a str> {
-            v.iter()
-                .rev()
-                .find(|(k, val)| k == key && !val.trim().is_empty())
-                .map(|(_, val)| val.trim())
-        }
-        find(&self.env, key).or_else(|| find(&self.http, key))
+        self.own(key).or_else(|| {
+            (key == "VALKEY_USER")
+                .then(|| self.shared_get(key))
+                .flatten()
+        })
     }
 
     /// A copy with every key in `drop` removed from both parts and `add`
@@ -174,6 +221,7 @@ impl CloudEnv {
             profile: self.profile.clone(),
             env,
             http: keep(&self.http),
+            shared: keep(&self.shared),
         }
     }
 

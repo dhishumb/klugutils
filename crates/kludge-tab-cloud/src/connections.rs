@@ -640,6 +640,127 @@ pub fn resolve(
     conns.iter().find(|c| c.name == name).map(|c| c.apply(env))
 }
 
+/// The `cloud/valkey` row that says the typed `[aws]` rows were
+/// converted ([`convert_aws_rows`]); not a connection (no `name`).
+pub const CONVERTED_MARKER: &str = "valkey_aws_converted_v1";
+
+/// What [`convert_aws_rows`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conversion {
+    /// IAM rows now `ELASTICACHE_CACHES` entries of the `shared` profile.
+    pub to_profile: usize,
+    /// Password rows now `[manual]` rows (TLS on, same alias).
+    pub to_manual: usize,
+    /// The user written as `shared`'s `VALKEY_USER`.
+    pub user_set: Option<String>,
+    /// Users of converted rows not kept (`VALKEY_USER` was taken).
+    pub users_dropped: Vec<String>,
+}
+
+impl Conversion {
+    /// The one-time status line (no secret: names and counts).
+    pub fn note(&self) -> String {
+        let mut s = format!(
+            "valkey: converted {} aws connection(s) into ELASTICACHE_CACHES (shared), {} into [manual]",
+            self.to_profile, self.to_manual
+        );
+        if let Some(u) = &self.user_set {
+            s.push_str(&format!("; VALKEY_USER {u} set in shared"));
+        }
+        if !self.users_dropped.is_empty() {
+            s.push_str(&format!(
+                "; user(s) {} dropped (VALKEY_USER is set)",
+                self.users_dropped.join(", ")
+            ));
+        }
+        s
+    }
+}
+
+/// Once ever (the [`CONVERTED_MARKER`] row): every stored `aws` row goes.
+/// An IAM one becomes an `ELASTICACHE_CACHES` entry `[name=]host:port`
+/// of the `shared` profile (made when missing; repeated endpoints once;
+/// `name=` its cache-name field when that differs from the name the
+/// host implies, [`crate::elasticache::derive_name`]), and its user
+/// `shared`'s `VALKEY_USER` when `shared` has none (else it is dropped,
+/// and said); a password one becomes a `[manual]` row with TLS on under
+/// the same alias. `None`: nothing to do (the marker was there, or no
+/// `aws` row - then nothing is written). Sync: a std thread.
+pub fn convert_aws_rows(
+    conns: &ConnStore,
+    envs: &kludge_storage::EnvStore,
+) -> Result<Option<Conversion>, String> {
+    use crate::elasticache::{CacheEntry, derive_name, set_stored_entries, stored_entries};
+    use kludge_storage::{EnvProfile, SHARED_PROFILE, Section};
+    if conns.kv.get(TABLE, CONVERTED_MARKER.as_bytes())?.is_some() {
+        return Ok(None);
+    }
+    let aws: Vec<ValkeyConn> = conns
+        .list()?
+        .into_iter()
+        .filter(|c| c.auth == ConnAuth::Aws)
+        .collect();
+    if aws.is_empty() {
+        // Nothing to do, and nothing written (the next start looks again).
+        return Ok(None);
+    }
+    let mut done = Conversion::default();
+    let (iam, password): (Vec<_>, Vec<_>) = aws.into_iter().partition(|c| c.iam);
+    if !iam.is_empty() {
+        let mut shared = envs
+            .load(SHARED_PROFILE)?
+            .unwrap_or_else(|| EnvProfile::new(SHARED_PROFILE));
+        let mut entries = stored_entries(&shared);
+        let has_user = [Section::Env, Section::Http]
+            .into_iter()
+            .filter_map(|s| shared.get(s, "VALKEY_USER"))
+            .any(|v| !v.value.trim().is_empty());
+        for c in &iam {
+            let derived = derive_name(&c.host);
+            let e = CacheEntry {
+                name: c.cache.clone().filter(|n| *n != derived),
+                host: c.host.clone(),
+                port: c.port,
+            };
+            if !entries.iter().any(|x| x.endpoint() == e.endpoint()) {
+                entries.push(e);
+            }
+            if let Some(u) = &c.user {
+                if !has_user && done.user_set.is_none() {
+                    done.user_set = Some(u.clone());
+                } else if done.user_set.as_ref() != Some(u) && !done.users_dropped.contains(u) {
+                    done.users_dropped.push(u.clone());
+                }
+            }
+            done.to_profile += 1;
+        }
+        set_stored_entries(&mut shared, &entries);
+        if let Some(u) = &done.user_set {
+            shared.set(Section::Env, "VALKEY_USER", u);
+        }
+        envs.save(&shared)?;
+    }
+    for c in password {
+        let m = ValkeyConn {
+            auth: ConnAuth::Manual,
+            tls: true,
+            iam: false,
+            cache: None,
+            serverless: false,
+            ..c
+        };
+        conns.save(&m)?;
+        done.to_manual += 1;
+    }
+    for c in &iam {
+        conns.remove(&c.name)?;
+    }
+    conns
+        .kv
+        .put(TABLE, CONVERTED_MARKER.as_bytes(), br#"{"marker":1}"#)?;
+    Ok((done.to_profile + done.to_manual > 0).then_some(done))
+}
+
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Bumped by every connection write in this process: sessions re-read
@@ -729,6 +850,139 @@ mod tests {
                 .collect(),
             vec![],
         )
+    }
+
+    /// Third addendum: the one-time conversion. Two IAM rows (one whose
+    /// cache name differs from the host's, one not), a password row and an
+    /// existing `ELASTICACHE_CACHES` in `shared`: the IAM rows become
+    /// entries after the existing one (`name=` only where needed), the
+    /// first user `shared`'s `VALKEY_USER` (the second dropped, said), the
+    /// password row a `[manual]` TLS row; then never again.
+    #[test]
+    fn typed_aws_rows_convert_once() {
+        use kludge_storage::{EnvProfile, EnvStore, SHARED_PROFILE, Section};
+        let kv: KvHandle = Arc::new(MemStore::default());
+        let conns = ConnStore::new(kv.clone());
+        let envs = EnvStore::new(kv.clone());
+        let mut shared = EnvProfile::new(SHARED_PROFILE);
+        shared.set(Section::Http, "ELASTICACHE_CACHES", "existing=h0.x");
+        envs.save(&shared).unwrap();
+        for c in [
+            ValkeyConn {
+                iam: true,
+                user: Some("app".into()),
+                cache: Some("prod".into()),
+                ..ValkeyConn::new(
+                    "prod",
+                    ConnAuth::Aws,
+                    "master.prod.abc.use1.cache.amazonaws.com",
+                )
+            },
+            ValkeyConn {
+                iam: true,
+                user: Some("svc".into()),
+                cache: Some("sessions".into()),
+                serverless: true,
+                port: 6380,
+                ..ValkeyConn::new(
+                    "sess",
+                    ConnAuth::Aws,
+                    "sess-x1.serverless.use1.cache.amazonaws.com",
+                )
+            },
+            ValkeyConn {
+                password: Some("AUTH-TOK".into()),
+                user: Some("ops".into()),
+                ..ValkeyConn::new("tok", ConnAuth::Aws, "cache-3.x")
+            },
+            ValkeyConn::from_url("local", "redis://127.0.0.1:7000", ConnAuth::Manual).unwrap(),
+        ] {
+            conns.save(&c).unwrap();
+        }
+        let done = convert_aws_rows(&conns, &envs).unwrap().expect("converted");
+        assert_eq!(
+            done.note(),
+            "valkey: converted 2 aws connection(s) into ELASTICACHE_CACHES (shared), 1 into [manual]; VALKEY_USER app set in shared; user(s) svc dropped (VALKEY_USER is set)"
+        );
+        let sh = envs.load(SHARED_PROFILE).unwrap().unwrap();
+        assert_eq!(
+            sh.get(Section::Env, "ELASTICACHE_CACHES")
+                .map(|v| v.value.as_str()),
+            Some(
+                "existing=h0.x,master.prod.abc.use1.cache.amazonaws.com,sessions=sess-x1.serverless.use1.cache.amazonaws.com:6380"
+            )
+        );
+        assert!(
+            sh.get(Section::Http, "ELASTICACHE_CACHES").is_none(),
+            "moved to env"
+        );
+        assert_eq!(
+            sh.get(Section::Env, "VALKEY_USER")
+                .map(|v| v.value.as_str()),
+            Some("app")
+        );
+        let list = conns.list().unwrap();
+        let names: Vec<(&str, ConnAuth)> = list.iter().map(|c| (c.name.as_str(), c.auth)).collect();
+        assert_eq!(
+            names,
+            [("local", ConnAuth::Manual), ("tok", ConnAuth::Manual)]
+        );
+        let tok = conns.get("tok").unwrap().unwrap();
+        assert_eq!(
+            (
+                tok.tls,
+                tok.user.as_deref(),
+                tok.password.as_deref(),
+                tok.iam
+            ),
+            (true, Some("ops"), Some("AUTH-TOK"), false)
+        );
+        // The entries read back as the caches the rows were.
+        let entries = crate::elasticache::parse_entries(
+            &sh.get(Section::Env, "ELASTICACHE_CACHES").unwrap().value,
+        );
+        let names: Vec<(String, bool)> = entries
+            .iter()
+            .map(|e| (e.cache_name(), e.serverless()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("existing".to_string(), false),
+                ("prod".to_string(), false),
+                ("sessions".to_string(), true)
+            ]
+        );
+        // Once: a new aws row after it is not converted; the marker stays.
+        conns
+            .save(&ValkeyConn {
+                iam: true,
+                ..ValkeyConn::new("late", ConnAuth::Aws, "late.x")
+            })
+            .unwrap();
+        assert_eq!(convert_aws_rows(&conns, &envs).unwrap(), None);
+        assert!(conns.get("late").unwrap().is_some());
+        assert!(
+            kv.get(TABLE, CONVERTED_MARKER.as_bytes())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            conns.list().unwrap().len(),
+            3,
+            "the marker is no connection"
+        );
+        // Nothing to convert: no marker written, nothing changed.
+        let kv2: KvHandle = Arc::new(MemStore::default());
+        assert_eq!(
+            convert_aws_rows(&ConnStore::new(kv2.clone()), &EnvStore::new(kv2.clone())).unwrap(),
+            None
+        );
+        assert!(
+            kv2.get(TABLE, CONVERTED_MARKER.as_bytes())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

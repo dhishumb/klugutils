@@ -22,6 +22,8 @@ it out).
 - The **strip** at the top: the four views (Adapt joins it while it is
   open), and whether writes are on.
 - Three **panes** per view. **Left**: the top-level list - the Valkey
+  connections (`[aws]`: the ElastiCache caches discovered or named in
+  `ELASTICACHE_CACHES`; `[manual]`: typed in the app), then the
   namespace tree (`adaptv2:` > `dev:` > ..., from the keys seen so far),
   S3 buckets,
   DynamoDB tables. **Middle**: what the left one holds - the keys
@@ -48,8 +50,10 @@ part, empty - `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD` (a
 `DYNAMODB_TABLES` by the `cloud_keys_v3` marker; a key you delete stays
 deleted). The [Adapt](#adapt) view needs no key: the seven empty
 `ADAPT_*` keys 3.29 added are removed once at startup (`cloud_keys_v5`;
-a value you set stays). Valkey is not a profile key: add its
-connections in the Valkey view (`n`, see below). The empty `VALKEY_URL`
+a value you set stays). Valkey is mostly not a profile key: ElastiCache
+caches are discovered (or named in `ELASTICACHE_CACHES`, not seeded),
+user / password connections are added in the Valkey view (`n`, see
+below). The empty `VALKEY_URL`
 that 3.18 seeded is removed once at startup; a `VALKEY_URL` you set is
 never touched. Empty means unset
 everywhere: here, in `{{KEY}}` (an empty seeded key doesn't substitute;
@@ -75,6 +79,8 @@ the profile in the Settings tab.
 | `S3_ENDPOINT` | Optional: `http://localhost:9000` for MinIO / LocalStack (path-style) |
 | `DYNAMODB_ENDPOINT` | Optional: `http://localhost:8000` for DynamoDB Local |
 | `S3_BUCKETS`, `DYNAMODB_TABLES` | Optional: the buckets / tables to browse, for a role that may not list them (see [Resource-scoped roles](#resource-scoped-roles)) |
+| `ELASTICACHE_CACHES` | Optional: the ElastiCache caches the Valkey view's `[aws]` section lists besides the ones it discovers (see [Resource-scoped roles](#resource-scoped-roles)); not seeded |
+| `ELASTICACHE_ENDPOINT` | Optional: the ElastiCache Query API endpoint (`http[s]://host[:port]`; LocalStack), default `https://elasticache.<region>.amazonaws.com` |
 | `AWS_S3_BUCKET_PREFIXES`, `AWS_S3_ACCOUNT`, `AWS_SAML_ACCOUNT`, `AWS_DYNAMODB_TABLES` | Optional fallbacks when the listing is refused (same section) |
 
 Which source is used: static keys when `AWS_ACCESS_KEY_ID` is set;
@@ -261,6 +267,13 @@ in the profile and the views list those instead:
 | `AWS_S3_REGION` | The `<region>` above (default `us-east-1`); also S3's region |
 | `DYNAMODB_TABLES` | Comma- or newline-separated table names. Set: the table list, and `ListTables` is never called |
 | `AWS_DYNAMODB_TABLES` | Without `DYNAMODB_TABLES`, only when `ListTables` answers `AccessDenied`: the table list (legacy name) |
+| `ELASTICACHE_CACHES` | Comma- or newline-separated ElastiCache caches for the Valkey view's `[aws]` section, read like `S3_BUCKETS` (trimmed, blanks skipped, a `rediss://` prefix dropped): `[name=]host[:port]` each, port 6379 by default. Listed with the discovered caches (tagged `(profile)`; a discovered one with the same endpoint wins) - and all there is when `elasticache:Describe*` is refused. Serverless when the host has `.serverless.`; the IAM token's cache name is `name`, else the host's: the label before `.serverless.` without its `-<id>` (`my-cache-x1y2z3.serverless.use1...` is `my-cache`), the label after `clustercfg.` / `master.` / `replica.` (`clustercfg.orders.abc123...` is `orders`), else the first label. The `shared` profile's entries are listed too (`(shared)`). `n` in `[aws]` appends to it |
+
+ElastiCache needs no key to start with: the Valkey view lists what the
+credentials can describe (`elasticache:DescribeServerlessCaches`,
+`DescribeReplicationGroups`, `DescribeUsers`); a role refused those
+lists what `ELASTICACHE_CACHES` names (the header reads `[aws]
+discovery denied: AccessDenied - n adds one`).
 
 A list from the profile says so in the pane's border: `buckets 2
 (configured)` / `tables 3 (configured)`. Any other listing failure is
@@ -286,7 +299,7 @@ connection; nothing else needs them.
 | Key | |
 | --- | --- |
 | `VALKEY_URL` | `redis://[user[:password]@]host[:port][/db]`; `rediss://` for TLS. Wins when set |
-| `VALKEY_HOST`, `VALKEY_PORT` (6379), `VALKEY_USER` | ElastiCache / MemoryDB IAM auth instead: the password is an IAM auth token signed with the AWS credentials above |
+| `VALKEY_HOST`, `VALKEY_PORT` (6379), `VALKEY_USER` | ElastiCache / MemoryDB IAM auth instead: the password is an IAM auth token signed with the AWS credentials above. `VALKEY_USER` is also the IAM user every `[aws]` row connects as (not legacy; the `shared` profile's when the active one has none) |
 | `VALKEY_CACHE` | The replication group / cache name the token is for (default: the host's first label) |
 | `VALKEY_SERVERLESS` | `true` for a serverless cache |
 | `VALKEY_TLS` | `false` to connect without TLS in host mode (IAM auth needs TLS; the default is on) |
@@ -318,25 +331,19 @@ For odd deployments only, these override:
 
 ### Valkey connections
 
-Valkey connections live in the app, not in a profile: the
-`cloud/valkey` table, one row per connection. You enter one field by
-field, the way the Redis VS Code extension asks: **alias, host, port,
-user, password, timeout, TLS, IAM auth, cache name, serverless** - no URL. The Valkey view's
-left pane lists them in two sections:
+The Valkey view's left pane lists two sections, one source each:
 
-| Section | user | password | TLS |
-| --- | --- | --- | --- |
-| `[aws]` | typed (optional) | **by default** typed (optional; masked): the cluster's `AUTH` password - an ElastiCache auth token. No AWS credentials are used (your session token is only for S3 / DynamoDB) | always on |
-| `[aws]` with **IAM auth `[x]`** | the IAM user: required in the form (a CLI row without `--user` takes the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials for the **cache name** (the replication group / serverless cache; empty = the host's first label); **serverless `[x]`** signs it with `ResourceType=ServerlessCache` (off: the profile's `VALKEY_SERVERLESS`, for older setups) | always on |
-| `[manual]` | typed (optional) | typed (optional; masked) | the toggle |
-
-An empty user with a password sends `AUTH <password>`; a user and a
-password `AUTH <user> <password>`; neither, no `AUTH` at all.
+| Section | Where the rows come from | Auth |
+| --- | --- | --- |
+| `[aws]` | **ElastiCache discovery** - the serverless caches and replication groups the active profile's cloud credentials can describe (`DescribeServerlessCaches`, `DescribeReplicationGroups`, `DescribeUsers`, read-only) - plus the profile's **`ELASTICACHE_CACHES`** (see [Resource-scoped roles](#resource-scoped-roles)) and the `shared` profile's | IAM: a token presigned with the profile's credentials, TLS always |
+| `[manual]` | the `cloud/valkey` table: alias, host, port, user, password, timeout, TLS, typed in the app | the typed user / password; TLS as set |
 
 ```
-[aws]  2
-    prod-cache  cache-1.abc.use1.cache.amazonaws.com:6379 tls
-    iam-cache  cache-2.abc.use1.cache.amazonaws.com:6379 tls iam
+[aws]  4
+    sess  sess-x1y2z3.serverless.use1.cache.amazonaws.com:6379  serverless  valkey  available
+    orders  clustercfg.orders.abc123.use1.cache.amazonaws.com:6379  cluster  valkey  available
+    legacy  master.legacy.abc123.use1.cache.amazonaws.com:6379  cluster  valkey  available
+    jobs  master.jobs.def.use1.cache.amazonaws.com:6379  cluster  (profile)
 [manual]  2
   @ profile  VALKEY_URL redis://...
     local  127.0.0.1:6379/0
@@ -344,95 +351,129 @@ password `AUTH <user> <password>`; neither, no `AUTH` at all.
 user:*  12
 ```
 
-A row shows `alias  host:port[/db][ tls][ iam][ cache <name>][ serverless]`
-- never the password.
+An `[aws]` row is `name  host:port  serverless|cluster  engine  status`;
+a profile entry has no engine or status and is tagged `(profile)` (or
+`(shared)`: from the `shared` profile). Discovered rows win over a
+profile entry with the same endpoint (one row each). The discovered
+list is cached per profile, credentials and region - in memory for
+every terminal and in the `cloud/valkey_aws` table - for 24 hours, so
+the view shows it at once (and offline); older, it is asked for again
+on entry. `R` in the left pane asks now. The header says what the last
+discovery did:
 
-A profile that still sets `VALKEY_URL` or `VALKEY_HOST` (legacy) adds
-the `profile` entry under the section its keys imply (`VALKEY_URL`:
-`[manual]`; `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_USER`: `[aws]`); a
-profile without them has no `profile` entry. Once connected the
-namespace tree follows (see [The namespace tree](#the-namespace-tree)). `@` marks the connection this terminal uses; the
-status row says `valkey:<name>`. With no connection at all the view says
-so and points at `n`.
+| Header | |
+| --- | --- |
+| `[aws]  4` | listed |
+| `[aws]  4  discovering...` | asking |
+| `[aws]  4  (cached 3h)` | a list older than a minute, from the cache |
+| `[aws]  4  discovery failed - R retries  (cached 3h)` | the call failed (offline, throttled); the error is in the status row; the cached list stays |
+| `[aws]  4  elasticache:DescribeUsers denied: AccessDenied` | one describe refused; the rest listed |
+| `[aws] discovery denied: AccessDenied - n adds one` | both cache describes refused (a resource-scoped role): the profile's `ELASTICACHE_CACHES` rows are the list |
+
+`Enter` on an `[aws]` row connects with IAM auth: the token is signed
+for the **cache name** (the serverless cache name / the replication
+group id; a profile entry's `name=`, else the one its host implies),
+with `ResourceType=ServerlessCache` for a serverless cache, TLS on. The
+user is the profile's **`VALKEY_USER`** (the `shared` profile's when the
+active one has none), else the user you picked for that cache earlier,
+else the **first IAM user** of the cache's user groups (`DescribeUsers`;
+a profile entry has no groups), else a prompt: a choice of the IAM users
+`DescribeUsers` listed, or a field to type one when it listed none. The
+pick lasts until the server restarts.
+
+`@` marks the connection this terminal uses; the status row says
+`valkey:<name>` (`valkey:aws:<name>` for an `[aws]` row). A profile
+that still sets `VALKEY_URL` or `VALKEY_HOST` (legacy) adds the
+`profile` entry under the section its keys imply (`VALKEY_URL`:
+`[manual]`; `VALKEY_HOST`: `[aws]`). Once connected the namespace tree
+follows (see [The namespace tree](#the-namespace-tree)). With nothing
+to list at all the view says so and points at `n`.
 
 | Key (left pane) | |
 | --- | --- |
 | `Enter` | Connect this terminal to it (another terminal keeps its own) |
-| `n` | Add one: the form below, its section prefilled from the cursor (`manual` when the cursor is on neither) |
-| `e` | Edit it in the same form, prefilled; the password shows as `********` and is kept unless you change it. On `profile`, open the profile in the Settings tab |
-| `d` | Remove it (`y` confirms) |
-| `R` | Re-read the list (a CLI change from another terminal) |
+| `n` | Add one, its section prefilled from the cursor (`manual` when it is on neither): in `[aws]` an `ELASTICACHE_CACHES` entry `[alias=]host[:port]` appended to the active profile (no row stored); in `[manual]` a stored connection |
+| `e` | `[manual]`: edit it in the same form, prefilled; the password shows as `********` and is kept unless you change it. A profile `[aws]` entry: edit it (alias, host, port). A discovered row: read-only. On `profile`, open the profile in the Settings tab |
+| `d` | Remove the stored connection / the profile entry (`y` confirms). A discovered row: read-only |
+| `R` | Re-read the stored list (a CLI change from another terminal) and discover the `[aws]` caches again |
 
 The form:
 
 ```
 + add a Valkey connection ------------------------------------------+
-| alias      [cache-prod                                           ]|
-| section    [aws] manual                                           |
-| host       [cache-1.abc.use1.cache.amazonaws.com                 ]|
+| alias      [local                                                ]|
+| section     aws [manual]                                          |
+| host       [127.0.0.1                                            ]|
 | port       [6379                                                 ]|
-| user       [                                                     ]|
+| user       [me                                                   ]|
 | password   [**********                                           ]|
 | timeout ms [5000                                                 ]|
-| TLS        [x] aws: always on                                     |
-| IAM auth   [ ]                                                    |
-| cache name [IAM auth only                                         |
-| serverless [ ] IAM auth only                                      |
+| TLS        [ ]                                                    |
+| IAM auth   [ ] manual: n/a                                        |
+| cache name manual: n/a                                            |
+| serverless [ ] manual: n/a                                        |
 |  Enter save   Tab next field   Esc cancel                         |
 +-------------------------------------------------------------------+
 ```
 
 `Tab` / `S-Tab` move between fields (a disabled one is skipped);
-`t`, `Left` / `Right` flip the section and the TLS / IAM boxes (`y`
-/ `n` set them); `Enter` saves. In `[aws]` TLS can't be turned off;
-turning **IAM auth** on disables the password (`- IAM token -`) and
-makes the user required (`user: IAM auth signs the token for a user`
-when it is empty) and opens **cache name** - the ElastiCache cache the
-token is signed for, which is often not the endpoint's first label
-(`master.prod-cache-x...` is cache `prod-cache`); empty keeps the first
-label (what connections saved before the field do) - and **serverless**,
-for an ElastiCache Serverless cache (the token then carries
-`ResourceType=ServerlessCache`; a new form starts it on when the
-profile says `VALKEY_SERVERLESS=true`). Off again, the password
-is back and the cache name and serverless read `IAM auth only`. In `[manual]` the
-IAM, cache name and serverless rows read `manual: n/a`. Saving checks the alias (non-empty, unique,
+`t`, `Left` / `Right` flip the section and the TLS box (`y` / `n` set
+it); `Enter` saves. With the section on `aws` only **alias** (the cache
+name, optional: empty = the one the host implies), **host** and
+**port** are typed - the rest reads what the entry gets (IAM token,
+TLS on, the user from `VALKEY_USER` or the cache's IAM users,
+serverless from the host) - and saving appends `alias=host:port` to the
+profile's `ELASTICACHE_CACHES` (a repeated endpoint is refused).
+Editing an entry keeps its section (and its profile: `shared` for a
+`(shared)` row). A `[manual]` save checks the alias (non-empty, unique,
 `letters digits - _ .`, not `profile`; stored lowercase), the host
 (non-empty, no scheme or path), the port (1..65535) and the timeout
 (100..120000 ms); a problem shows in the form's bottom line and the
 form stays open. The timeout bounds the connect (TCP + TLS) and each
-read.
+read. An empty user with a password sends `AUTH <password>`; a user
+and a password `AUTH <user> <password>`; neither, no `AUTH` at all.
 
 From a shell:
 
 ```
 kludge cloud valkey list
-printf '%s\n' "$TOKEN" | kludge cloud valkey add prod-cache --aws \
-    --host cache-1.abc.cache.amazonaws.com --password-stdin [--user app]
-kludge cloud valkey add iam-cache --aws --host cache-2.abc.cache.amazonaws.com --user app --iam
-kludge cloud valkey add prod --aws --host master.prod-cache-x.use1.cache.amazonaws.com \
-    --user app --iam --cache prod-cache
-kludge cloud valkey add sls --aws --host my-cache-x1.serverless.use1.cache.amazonaws.com \
-    --user app --iam --serverless
+kludge cloud valkey add orders --aws --iam --host clustercfg.orders.abc.use1.cache.amazonaws.com [--user app]
+kludge cloud valkey add prod --aws --iam --host master.prod-cache-x.use1.cache.amazonaws.com --cache prod-cache
+printf '%s\n' "$TOKEN" | kludge cloud valkey add tok --aws \
+    --host cache-1.abc.cache.amazonaws.com --password-stdin
 printf '%s\n' "$PW" | kludge cloud valkey add local --manual --host 127.0.0.1 \
     --user me --password-stdin [--tls|--no-tls] [--port 6379] [--timeout 5000] [--db 0]
 kludge cloud valkey add local redis://:secret@127.0.0.1:6379/0 --manual   # a url still works
 kludge cloud valkey rm local
 ```
 
-A url is parsed into the same fields (with no `--aws` / `--manual` the
-url decides: `user:password@`, or a `redis[s]://` url with no user, is
-`manual`; a bare `host[:port]` or `rediss://user@host` is `aws`; `--iam`
-only with `--aws`, never with `--password-stdin`; `--cache <name>` and
-`--serverless` only with `--aws --iam`). `list` prints alias, section,
-`host:port`, `tls` / `-`, `iam` / `-`, the user, `cache <name>` and
-`serverless` when set - never the password. The row's JSON has
-`"serverless": true` on such a connection; a row without it reads off.
+`--aws --iam` writes `<name>=host:port` (`--cache <name>` for the
+name) to the active profile's `ELASTICACHE_CACHES` - through the
+server when one runs - and `--user` becomes `VALKEY_USER` when the
+profile has none (else it is not kept, and said); `--serverless` is
+accepted and read from the host. `--aws` with a password (the
+cluster's auth token) stores a `[manual]` row with TLS on. A url is
+parsed into the same fields (with no `--aws` / `--manual` the url
+decides: `user:password@`, or a `redis[s]://` url with no user, is
+`manual`; a bare `host[:port]` or `rediss://user@host` is `aws`).
+`list` prints the stored rows (alias, section, `host:port`, `tls` /
+`-`, `iam` / `-`, the user) and then the profile's entries (`aws`,
+`tls  iam`, `VALKEY_USER`, `(profile <name>)`) - never a password.
+`rm <name>` removes a stored row, else the active profile's entry of
+that cache name.
 
-Connections saved by an earlier version (a stored `url`) keep working: they are
-read by parsing the url into the fields and written in the new shape on
-the next save. An `[aws]` one from before v3.22 that had a user and no
-password - what used to mint an IAM token - reads as IAM auth on; any
-other `[aws]` row reads as a password connection.
+**Upgrading from typed `[aws]` rows (v3.31 and before).** Once (a
+`valkey_aws_converted_v1` marker row in `cloud/valkey`), on the first
+read of the connections - a session's Valkey view, or a `kludge cloud
+valkey` command with no server running - every stored `[aws]` row
+goes: one with IAM auth becomes an `ELASTICACHE_CACHES` entry
+`[name=]host:port` of the **`shared`** profile (made when missing; an
+endpoint already listed once; `name=` is its cache name when that
+differs from the one the host implies), and its user `shared`'s
+`VALKEY_USER` when `shared` has none (else it is dropped and the
+message names it); one with a password becomes a `[manual]` row with
+TLS on, same alias. The status row says once `valkey: converted N aws
+connection(s) into ELASTICACHE_CACHES (shared), M into [manual]`.
 
 ### Checking a profile: `kludge cloud check`
 
@@ -440,9 +481,12 @@ other `[aws]` row reads as a password connection.
 kludge cloud check [profile] [--valkey <name> | --all-valkey]
 ```
 
-Valkey is the profile's own connection, else the first stored one;
-`--valkey <name>` probes that one (`profile` = the profile's own) and
-`--all-valkey` probes each, one `valkey:<name>` line apiece.
+Valkey is the profile's own connection, else the first stored one,
+else the first `ELASTICACHE_CACHES` entry; `--valkey <name>` probes
+that one (`profile` = the profile's own; a cache name = the profile's
+entry, signed as `VALKEY_USER` or the cache's first IAM user) and
+`--all-valkey` probes each, one `valkey:<name>` line apiece
+(`valkey:aws:<name>` for an entry).
 
 Resolves the profile's credentials (default: the `[profiles] active`
 profile) and runs one read-only probe per configured service with the
@@ -465,9 +509,17 @@ kludge cloud check - profile `work`
 credentials  ok    login command, expires 2026-09-30T14:00:00Z (54m left)  (812 ms)
 s3           ok    ListBuckets: 3 buckets  (412 ms)
 dynamodb     ok    ListTables: 12 tables  (230 ms)
+elasticache  ok    DescribeServerlessCaches: 2, DescribeReplicationGroups: 3, DescribeUsers: 4 (2 iam)  (310 ms)
 valkey       skip: not configured (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey add <name> --aws|--manual --host <h>)
 result: ok
 ```
+
+The `elasticache` line runs the three describes the Valkey view's
+`[aws]` section lists with and counts what came back. Both cache
+describes refused is a skip, not a failure (a resource-scoped role):
+`elasticache  skip: elasticache:Describe* denied: AccessDenied
+(ELASTICACHE_CACHES lists 2 caches)`; one refused says `denied (<code>)`
+in its place; any other error fails the check.
 
 With `VAULT_ADDRESS` set there is a `vault` line: the login and a
 `LIST` of the KV top level - never a secret read:

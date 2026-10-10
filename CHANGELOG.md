@@ -63,6 +63,50 @@ Backspace into `ctrl+h`: bind HTTP to another key there.
   are user bindings: kludge's own keys stay Ctrl-free, and a focused
   chat input or inline terminal still gets every Ctrl key.
 
+### Changed
+
+- **Cloud: Valkey's `[aws]` section lists ElastiCache itself.** No more
+  typing an AWS endpoint into a form: the section is what the active
+  profile's credentials can describe - `DescribeServerlessCaches`,
+  `DescribeReplicationGroups` (configuration endpoint in cluster mode,
+  else the primary) and `DescribeUsers`, read-only, SigV4 for
+  `elasticache`, every page - as `name  host:port  serverless|cluster
+  engine  status`, plus the caches the profile names in the new key
+  **`ELASTICACHE_CACHES`** (`[name=]host[:port]`, comma / newline
+  separated like `S3_BUCKETS`, not seeded; tagged `(profile)`, or
+  `(shared)` from the `shared` profile; one row per endpoint, a
+  discovered one first). `Enter` connects with IAM auth: the token is
+  signed for the serverless cache name / replication group id (an
+  entry's `name=`, else the name its host implies: `my-cache-x1y2z3.
+  serverless...` is `my-cache`, `clustercfg.orders...` is `orders`),
+  serverless from the API / the host, TLS on, as `VALKEY_USER` (the
+  `shared` profile's when the active one has none), else the cache's
+  first IAM user, else a prompt listing the IAM users. The list is
+  cached per profile, credentials and region for 24 h (memory for every
+  terminal, and the new `cloud/valkey_aws` table - nothing else from
+  the cloud is stored), so it shows at once and offline with `(cached
+  3h)`; `R` asks again. A role refused `elasticache:Describe*` reads
+  `[aws] discovery denied: AccessDenied - n adds one` and lists its
+  `ELASTICACHE_CACHES`. `n` in `[aws]` appends `alias=host:port` to the
+  profile's `ELASTICACHE_CACHES` (`e` / `d` edit / remove an entry;
+  discovered rows are read-only); `[manual]` (user / password, stored)
+  is unchanged. `kludge cloud check` adds an `elasticache` line (the
+  three describes' counts; all refused is a skip) and probes the
+  profile's entries as Valkey connections (`--valkey <cache>`); `kludge
+  cloud valkey add --aws --iam` writes the profile key, `--aws` with a
+  password stores a `[manual]` TLS row. `ELASTICACHE_ENDPOINT`
+  overrides the Query API endpoint (LocalStack).
+- **Typed `[aws]` connections convert once.** On the first read of the
+  Valkey connections (or the first `kludge cloud valkey` command with
+  no server running), each stored IAM `[aws]` row becomes an
+  `ELASTICACHE_CACHES` entry of the `shared` profile (its cache name
+  kept as `name=` when the host implies another; its user `shared`'s
+  `VALKEY_USER` when unset, else dropped and named), each password
+  `[aws]` row a `[manual]` row with TLS on; the status row says
+  `valkey: converted N aws connection(s) into ELASTICACHE_CACHES
+  (shared), M into [manual]`. A `valkey_aws_converted_v1` row in
+  `cloud/valkey` keeps it to once.
+
 ## [3.31.0] — 2026-10-09
 
 ### Upgrading

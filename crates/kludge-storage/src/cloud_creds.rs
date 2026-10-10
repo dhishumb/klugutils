@@ -15,6 +15,12 @@ pub const CLOUD_CREDS_TABLE: &str = "cloud/creds";
 /// password, so the table is masked too.
 pub const CLOUD_VALKEY_TABLE: &str = "cloud/valkey";
 
+/// The Cloud tab's ElastiCache discovery cache: one row per (profile,
+/// credential-inputs fingerprint, region) - the serverless caches,
+/// replication groups and users the `Describe*` calls listed, with the
+/// time they were listed (24 h). No secret: names, endpoints, flags.
+pub const CLOUD_VALKEY_AWS_TABLE: &str = "cloud/valkey_aws";
+
 /// The HTTP tab's OAuth token cache (token presets and manual OAuth
 /// configs), one row per configuration hash: access / refresh tokens.
 pub const HTTP_OAUTH_TOKENS_TABLE: &str = "http/oauth_tokens";

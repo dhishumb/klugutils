@@ -8,6 +8,13 @@
 //! probed on its first configured bucket (`ListObjectsV2`, one key) /
 //! table (`DescribeTable`) instead of the account-wide listing, and the
 //! line says so.
+//! An `elasticache` line: the three `Describe*` calls the Valkey view's
+//! `[aws]` section lists with (`DescribeServerlessCaches`,
+//! `DescribeReplicationGroups`, `DescribeUsers`), counts only; all refused
+//! is a skip that says so (the role may be resource-scoped), any other
+//! error a failure. The profile's `ELASTICACHE_CACHES` entries are Valkey
+//! connections too (`aws:<name>`, IAM auth as `VALKEY_USER` or the
+//! cache's first IAM user).
 //! With `VAULT_ADDRESS` set, a `vault` line: the AWS IAM login and a
 //! `LIST` of the KV top level (never a secret read) - the address, the
 //! role, the lease, or Vault's error.
@@ -23,6 +30,7 @@ use crate::auth::{
 };
 use crate::aws::Access;
 use crate::connections::{self, PROFILE_CONN, ValkeyConn};
+use crate::elasticache::{self, AwsRow, Discovery};
 use crate::scoped;
 use crate::valkey;
 use crate::vault::{self, VaultConfig};
@@ -363,17 +371,50 @@ pub async fn run_with(
         });
     }
 
+    // ElastiCache: the describes the `[aws]` section lists with.
+    let discovery = if creds_ok.is_some() {
+        let t = Instant::now();
+        let r = elasticache::discover(&*b.ec, &access).await;
+        let status = elasticache_status(env, &r);
+        lines.push(Line {
+            what: "elasticache".into(),
+            status,
+            took: Some(t.elapsed()),
+        });
+        r.ok()
+    } else {
+        lines.push(Line {
+            what: "elasticache".into(),
+            status: no_creds(),
+            took: None,
+        });
+        None
+    };
+
     // Valkey: the picked connection(s); with none named, the profile's
-    // own (skipped when it names none).
+    // own (skipped when it names none), else the first stored one, else
+    // the first `ELASTICACHE_CACHES` entry.
     let entries = connections::entries(env, conns);
-    let targets: Vec<String> = match pick {
-        ValkeyPick::All => entries.iter().map(|e| e.name.clone()).collect(),
-        ValkeyPick::Named(n) => vec![n.trim().to_ascii_lowercase()],
-        ValkeyPick::Default => entries
-            .first()
+    let (own, shared) = elasticache::profile_caches(env);
+    let aws = elasticache::merge(&[], &own, &shared);
+    let names = || {
+        entries
+            .iter()
             .map(|e| e.name.clone())
-            .into_iter()
-            .collect(),
+            .chain(aws.iter().map(|r| r.id.clone()))
+    };
+    let targets: Vec<String> = match pick {
+        ValkeyPick::All => names().collect(),
+        ValkeyPick::Named(n) => {
+            let n = n.trim().to_ascii_lowercase();
+            let id = format!("{}{n}", elasticache::AWS_ID);
+            if !conns.iter().any(|c| c.name == n) && aws.iter().any(|r| r.id == id) {
+                vec![id]
+            } else {
+                vec![n]
+            }
+        }
+        ValkeyPick::Default => names().next().into_iter().collect(),
     };
     let all = *pick == ValkeyPick::All;
     // No connection at all: say how to add one (the profile's VALKEY_*
@@ -394,7 +435,10 @@ pub async fn run_with(
         } else {
             "valkey".into()
         };
-        let resolved = connections::resolve(env, conns, &name);
+        let resolved = match aws.iter().find(|r| r.id == name) {
+            Some(row) => Some(aws_env(env, row, discovery.as_ref())),
+            None => connections::resolve(env, conns, &name),
+        };
         let line = match resolved {
             None => Line {
                 what,
@@ -425,6 +469,42 @@ pub async fn run_with(
         profile: env.profile.clone(),
         lines,
     }
+}
+
+/// The `elasticache` line for a discovery's answer.
+fn elasticache_status(env: &CloudEnv, r: &Result<Discovery, String>) -> Status {
+    let (own, shared) = elasticache::profile_caches(env);
+    let named = own.len() + shared.len();
+    match r {
+        Ok(d) => match d.all_denied() {
+            Some(code) => Status::Skip(if named > 0 {
+                format!(
+                    "elasticache:Describe* denied: {code} (ELASTICACHE_CACHES lists {})",
+                    plural(named, "cache")
+                )
+            } else {
+                format!("elasticache:Describe* denied: {code} (list them in ELASTICACHE_CACHES)")
+            }),
+            None => Status::Ok(d.summary()),
+        },
+        Err(e) => Status::Fail(e.clone()),
+    }
+}
+
+/// The env an `ELASTICACHE_CACHES` row connects with: IAM auth as
+/// `VALKEY_USER`, else the cache's first IAM user (none known for a
+/// profile entry without the discovery's users and groups: said).
+fn aws_env(env: &CloudEnv, row: &AwsRow, d: Option<&Discovery>) -> Result<CloudEnv, String> {
+    let users = d.map(|d| d.users.as_slice()).unwrap_or(&[]);
+    let user = elasticache::pick_user(env.get("VALKEY_USER"), None, &row.cache, users).ok_or_else(
+        || {
+            format!(
+                "aws cache {}: no IAM user - set VALKEY_USER in the profile",
+                row.cache.name
+            )
+        },
+    )?;
+    elasticache::to_conn(row, &user).apply(env)
 }
 
 /// The Vault login (`auth/<mount>/login`) and `LIST <kv>/metadata/`:
@@ -595,6 +675,7 @@ mod tests {
              credentials  ok    static (no expiry)\n\
              s3           ok    ListBuckets: 2 buckets\n\
              dynamodb     ok    ListTables: 2 tables\n\
+             elasticache  ok    DescribeServerlessCaches: 0, DescribeReplicationGroups: 0, DescribeUsers: 0 (0 iam)\n\
              valkey       ok    PING: PONG, valkey 8.0.0\n\
              result: ok"
         );
@@ -604,6 +685,107 @@ mod tests {
             "{text}"
         );
         assert!(m.kv.calls.lock().unwrap().iter().any(|c| c == "PING"));
+    }
+
+    /// Plan test 4: the `elasticache` line - the three describes, counts
+    /// only; all refused is a skip naming the code (and the profile's
+    /// entries); another error fails. An `ELASTICACHE_CACHES` entry is a
+    /// Valkey connection (`--valkey <name>`), signed as `VALKEY_USER`.
+    #[test]
+    fn the_elasticache_line_counts_and_says_a_refusal() {
+        use crate::mock::MockElastiCache;
+        let m = Mocks {
+            ec: Arc::new(MockElastiCache::sample()),
+            ..Mocks::sample()
+        };
+        let go = |m: &Mocks, env: &CloudEnv, pick: ValkeyPick| {
+            untimed(
+                &rt()
+                    .block_on(run_with(
+                        env,
+                        &m.backends(),
+                        &CredCache::new(),
+                        SystemTime::now(),
+                        &[],
+                        &pick,
+                    ))
+                    .render(),
+            )
+        };
+        let t = go(&m, &configured_env("dev"), ValkeyPick::Default);
+        assert!(
+            t.contains("elasticache  ok    DescribeServerlessCaches: 1, DescribeReplicationGroups: 2, DescribeUsers: 3 (2 iam)\n"),
+            "{t}"
+        );
+        assert_eq!(m.ec.calls().len(), 3);
+        // Refused: a skip, and the check still passes.
+        let denied = Mocks {
+            ec: Arc::new(MockElastiCache {
+                deny: vec![elasticache::SERVERLESS, elasticache::GROUPS],
+                ..MockElastiCache::sample()
+            }),
+            ..Mocks::sample()
+        };
+        let env = configured_env("dev").with_overrides(
+            &["VALKEY_URL"],
+            vec![
+                (
+                    "ELASTICACHE_CACHES".into(),
+                    "orders=clustercfg.orders.abc.use1.cache.amazonaws.com".into(),
+                ),
+                ("VALKEY_USER".into(), "app".into()),
+            ],
+        );
+        let r = rt().block_on(run_with(
+            &env,
+            &denied.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+            &[],
+            &ValkeyPick::Named("orders".into()),
+        ));
+        let t = untimed(&r.render());
+        assert!(
+            t.contains("elasticache  skip: elasticache:Describe* denied: AccessDenied (ELASTICACHE_CACHES lists 1 cache)\n"),
+            "{t}"
+        );
+        assert!(t.contains("valkey       ok    PING: PONG"), "{t}");
+        assert_eq!(
+            denied.kv.targets.lock().unwrap().last().unwrap(),
+            "rediss://clustercfg.orders.abc.use1.cache.amazonaws.com:6379 (iam) creds"
+        );
+        assert_eq!(r.exit_code(), 0, "{t}");
+        // The default pick with no stored connection: the first entry.
+        let t = go(&denied, &env, ValkeyPick::Default);
+        assert!(t.contains("valkey       ok"), "{t}");
+        // No user anywhere: said.
+        let nouser = env.with_overrides(&["VALKEY_USER"], vec![]);
+        let t = go(&denied, &nouser, ValkeyPick::Named("orders".into()));
+        assert!(
+            t.contains(
+                "valkey       fail: aws cache orders: no IAM user - set VALKEY_USER in the profile"
+            ),
+            "{t}"
+        );
+        // Another error fails the check.
+        let down = Mocks {
+            ec: Arc::new(MockElastiCache::sample()),
+            ..Mocks::sample()
+        };
+        down.ec.set_down(Some("elasticache: error sending request"));
+        let r = rt().block_on(run(
+            &configured_env("dev"),
+            &down.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        assert!(
+            untimed(&r.render())
+                .contains("elasticache  fail: elasticache: error sending request\n")
+        );
+        assert_eq!(r.exit_code(), 1);
+        // Nothing secret printed.
+        assert!(!t.contains("mock-secret") && !t.contains("AKIAMOCK"), "{t}");
     }
 
     #[test]
@@ -922,6 +1104,8 @@ mod tests {
             ddb: down.clone(),
             lists: Default::default(),
             vault: Default::default(),
+            ec: Arc::new(crate::mock::MockElastiCache::default()),
+            aws: Default::default(),
         };
         let r = rt().block_on(run(&env, &b, &CredCache::new(), SystemTime::now()));
         let t = untimed(&r.render());

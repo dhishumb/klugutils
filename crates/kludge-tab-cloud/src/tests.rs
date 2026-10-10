@@ -332,8 +332,8 @@ fn not_configured_names_the_keys() {
     // Valkey points at `n` and its two sections, not at profile keys.
     assert!(
         s.contains("Valkey: not configured")
-            && s.contains("n  add a connection")
-            && s.contains("[aws]")
+            && s.contains("n  add one: [aws] into the profile's ELASTICACHE_CACHES")
+            && s.contains("[aws]     ElastiCache caches list themselves here")
             && s.contains("[manual]  user and password typed")
             && s.contains("alias, host, port, user, password")
             && !s.contains("redis://")
@@ -1910,7 +1910,7 @@ fn valkey_connections_list_connect_add_edit_remove() {
     assert!(t.status_text().contains("valkey:prod"));
 
     // `n` on an [aws] row: the field form, section `aws` from the
-    // cursor (a password - the auth token -, TLS on for good, IAM off).
+    // cursor - a profile entry: alias, host, port; the rest is IAM auth.
     press(&mut t, KeyCode::Char('['));
     press(&mut t, KeyCode::Char('n'));
     assert!(t.captures_input(), "the form is up");
@@ -1921,15 +1921,14 @@ fn valkey_connections_list_connect_add_edit_remove() {
         "section    [aws] manual",
         "host       [",
         "port       [6379",
-        "user       [",
-        "password   [ ",
-        "timeout ms [5000",
+        "user       [VALKEY_USER / the cache's IAM",
+        "password   [- IAM token -",
+        "timeout ms [aws: default",
         "TLS        [x] aws: always on",
-        "IAM auth   [ ]",
+        "IAM auth   [x] aws: IAM token",
     ] {
         assert!(s.contains(want), "{want}: {s}");
     }
-    assert!(!s.contains("IAM token") && !s.contains("n/a"), "{s}");
     // alias, then `t` on the section: manual - password and TLS open.
     typ(&mut t, "Stage");
     press(&mut t, KeyCode::Tab);
@@ -2013,25 +2012,11 @@ fn valkey_connections_list_connect_add_edit_remove() {
     );
     let s = screen(&mut t);
     assert!(s.contains("    stage  stage.local:6"), "{s}");
-    // `n` on the [aws] header: aws; a host alone is enough (the user is
-    // the profile's); TLS stays on.
+    // (`n` in [aws] writes the profile's ELASTICACHE_CACHES: see
+    // `tests::aws::n_e_d_in_aws_edit_the_profile_key`.)
+    // A taken alias is refused in the form (`n` on the [manual] header).
     press(&mut t, KeyCode::Char('g'));
-    press(&mut t, KeyCode::Char('n'));
-    typ(&mut t, "cache2");
-    press(&mut t, KeyCode::Tab);
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "cache-2.x.cache.amazonaws.com\n");
-    settle(&mut t);
-    let c2 = store.get("cache2").unwrap().expect("saved");
-    assert_eq!(
-        (c2.auth, c2.tls, c2.password, c2.port, c2.iam),
-        (ConnAuth::Aws, true, None, 6379, false)
-    );
-    store.remove("cache2").unwrap();
-    t.set_conn_store(store.clone());
-    settle(&mut t);
-    // A taken alias is refused in the form.
-    press(&mut t, KeyCode::Char('g'));
+    typ(&mut t, "jj");
     press(&mut t, KeyCode::Char('n'));
     typ(&mut t, "prod");
     press(&mut t, KeyCode::Tab);
@@ -2105,136 +2090,6 @@ fn valkey_connections_list_connect_add_edit_remove() {
     assert_eq!(store.list().unwrap().len(), 2, "the store has it gone");
 }
 
-/// The `[aws]` form: `IAM auth` off (the default) takes a password - the
-/// cluster's auth token - and connects with it over TLS, no AWS
-/// credentials; flipping it on disables the password (`- IAM token -`)
-/// and makes the user required on submit; off again re-enables it. The
-/// list row says ` iam`.
-#[test]
-fn the_aws_form_iam_toggle_locks_the_password_and_needs_a_user() {
-    use crate::connections::{ConnAuth, ConnStore};
-    let mocks = Mocks::sample();
-    let (mut t, _) = tab(
-        &mocks,
-        CloudEnv::new(
-            "dev",
-            vec![("AWS_REGION".into(), "us-east-1".into())],
-            vec![],
-        ),
-    );
-    let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
-    t.set_conn_store(store.clone());
-    settle(&mut t);
-    // alias, section -> aws, host, port, user (empty), password.
-    press(&mut t, KeyCode::Char('n'));
-    typ(&mut t, "tok");
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "t");
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "cache-3.x.cache.amazonaws.com");
-    for _ in 0..3 {
-        press(&mut t, KeyCode::Tab);
-    }
-    typ(&mut t, "AUTH-TOKEN");
-    let s = screen(&mut t);
-    assert!(
-        s.contains("section     aws [manual]") || s.contains("section    [aws] manual"),
-        "{s}"
-    );
-    assert!(
-        s.contains("IAM auth   [ ]") && !s.contains("AUTH-TOKEN"),
-        "{s}"
-    );
-    // To IAM (timeout, TLS - disabled, skipped - , IAM): on.
-    press(&mut t, KeyCode::Tab);
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "t");
-    let s = screen(&mut t);
-    assert!(
-        s.contains("password   [- IAM token -") && s.contains("IAM auth   [x]"),
-        "{s}"
-    );
-    // No user: refused, the form stays.
-    press(&mut t, KeyCode::Enter);
-    assert!(t.captures_input(), "the form stays");
-    assert!(
-        screen(&mut t).contains("user: IAM auth signs the token for a user"),
-        "{}",
-        screen(&mut t)
-    );
-    assert!(store.list().unwrap().is_empty());
-    // Off again: the password is back (the typed one kept); save.
-    typ(&mut t, "t");
-    let s = screen(&mut t);
-    assert!(
-        !s.contains("IAM token") && s.contains("IAM auth   [ ]"),
-        "{s}"
-    );
-    press(&mut t, KeyCode::Enter);
-    settle(&mut t);
-    let c = store.get("tok").unwrap().expect("saved");
-    assert_eq!(
-        (
-            c.auth,
-            c.iam,
-            c.tls,
-            c.user.as_deref(),
-            c.password.as_deref()
-        ),
-        (ConnAuth::Aws, false, true, None, Some("AUTH-TOKEN"))
-    );
-    // Connect: TLS + the password, no credentials asked for.
-    let s = screen(&mut t);
-    assert!(s.contains("tok  cache-3.x"), "{s}");
-    let row = s.lines().position(|l| l.contains("tok  cache-3")).unwrap();
-    let first = s.lines().position(|l| l.contains("[aws]")).unwrap();
-    press(&mut t, KeyCode::Char('['));
-    press(&mut t, KeyCode::Char('g'));
-    for _ in 0..(row - first) {
-        press(&mut t, KeyCode::Char('j'));
-    }
-    press(&mut t, KeyCode::Enter);
-    settle(&mut t);
-    let s = screen(&mut t);
-    assert_eq!(
-        mocks
-            .kv
-            .targets
-            .lock()
-            .unwrap()
-            .last()
-            .cloned()
-            .unwrap_or_default(),
-        "rediss://cache-3.x.cache.amazonaws.com:6379 (password) nocreds",
-        "{s}"
-    );
-    // `e`, IAM on, a user: saved as IAM, the password dropped, ` iam` shown.
-    press(&mut t, KeyCode::Char('['));
-    press(&mut t, KeyCode::Char('e'));
-    for _ in 0..4 {
-        press(&mut t, KeyCode::Tab);
-    }
-    typ(&mut t, "app");
-    for _ in 0..3 {
-        press(&mut t, KeyCode::Tab);
-    }
-    typ(&mut t, "t");
-    press(&mut t, KeyCode::Enter);
-    settle(&mut t);
-    let c = store.get("tok").unwrap().unwrap();
-    assert!(c.iam && c.password.is_none() && c.user.as_deref() == Some("app"));
-    assert_eq!(c.display(), "cache-3.x.cache.amazonaws.com:6379 tls iam");
-    // The row is `display()` (cut to the pane's width).
-    let rows = crate::connections::entries(
-        &CloudEnv::new("dev", vec![], vec![]),
-        t.valkey_connections(),
-    );
-    assert!(
-        rows.iter()
-            .any(|r| r.name == "tok" && r.shown.ends_with(" tls iam"))
-    );
-}
-
 /// The legacy `profile` entry is listed only when the profile sets
 /// `VALKEY_URL` / `VALKEY_HOST` (an empty one is unset), under the
 /// section its keys imply.
@@ -2284,7 +2139,7 @@ fn not_configured_e_opens_settings_and_n_adds_a_connection() {
         s.contains("not configured") && s.contains("e  edit profile `qa` in the Settings tab"),
         "{s}"
     );
-    assert!(s.contains("n  add a connection"), "{s}");
+    assert!(s.contains("n  add one"), "{s}");
     press(&mut t, KeyCode::Char('e'));
     assert!(matches!(
         t.take_pending_action(),
@@ -2420,6 +2275,8 @@ fn a_refused_configured_resource_names_the_permission() {
         ddb: ddb_down.clone(),
         lists: Default::default(),
         vault: Default::default(),
+        ec: Arc::new(crate::mock::MockElastiCache::default()),
+        aws: Default::default(),
     };
     let env = configured_env("dev").with_overrides(
         &[],
@@ -2458,125 +2315,6 @@ fn a_refused_configured_resource_names_the_permission() {
     );
     let s = screen(&mut t);
     assert!(!s.contains("mock-secret"), "{s}");
-}
-
-/// The connection form's `cache name`: disabled with a note unless the
-/// section is aws with IAM auth on; then typed, saved and applied as
-/// `VALKEY_CACHE`.
-#[test]
-fn the_connection_form_takes_a_cache_name_for_aws_iam() {
-    use crate::connections::ConnStore;
-    let mocks = Mocks::sample();
-    let (mut t, _) = tab(
-        &mocks,
-        CloudEnv::new(
-            "dev",
-            vec![("AWS_REGION".into(), "us-east-1".into())],
-            vec![],
-        ),
-    );
-    let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
-    t.set_conn_store(store.clone());
-    settle(&mut t);
-    press(&mut t, KeyCode::Char('n'));
-    let s = screen(&mut t);
-    assert!(s.contains("cache name [manual: n/a"), "{s}");
-    typ(&mut t, "prod");
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "t");
-    let s = screen(&mut t);
-    assert!(s.contains("cache name [IAM auth only"), "aws, IAM off: {s}");
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "master.prod-cache-x.use1.cache.amazonaws.com");
-    press(&mut t, KeyCode::Tab);
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "app");
-    // password, timeout, (TLS skipped) IAM: on.
-    for _ in 0..3 {
-        press(&mut t, KeyCode::Tab);
-    }
-    typ(&mut t, "t");
-    let s = screen(&mut t);
-    assert!(
-        s.contains("IAM auth   [x]") && !s.contains("IAM auth only"),
-        "{s}"
-    );
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "prod-cache");
-    press(&mut t, KeyCode::Enter);
-    settle(&mut t);
-    let c = store.get("prod").unwrap().expect("saved");
-    assert!(c.iam);
-    assert_eq!(c.cache.as_deref(), Some("prod-cache"));
-    let e = c.apply(&configured_env("dev")).unwrap();
-    assert_eq!(e.get("VALKEY_CACHE"), Some("prod-cache"));
-    // The edit form (`e`) shows it again.
-    t.conn_form(Some(&c), None);
-    let s = screen(&mut t);
-    assert!(s.contains("cache name [prod-cache"), "{s}");
-}
-
-/// Plan test 4 (the form half): `serverless` is an `aws` + IAM toggle,
-/// prefilled from the profile's `VALKEY_SERVERLESS`, stored on the row
-/// and applied as `VALKEY_SERVERLESS=true`.
-#[test]
-fn the_connection_form_takes_serverless_for_aws_iam() {
-    use crate::connections::ConnStore;
-    let mocks = Mocks::sample();
-    let (mut t, _) = tab(
-        &mocks,
-        CloudEnv::new(
-            "dev",
-            vec![
-                ("AWS_REGION".into(), "us-east-1".into()),
-                ("VALKEY_SERVERLESS".into(), "true".into()),
-            ],
-            vec![],
-        ),
-    );
-    let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
-    t.set_conn_store(store.clone());
-    settle(&mut t);
-    press(&mut t, KeyCode::Char('n'));
-    let s = screen(&mut t);
-    assert!(s.contains("serverless [x] manual: n/a"), "prefilled: {s}");
-    typ(&mut t, "sls");
-    press(&mut t, KeyCode::Tab);
-    press(&mut t, KeyCode::Right);
-    let s = screen(&mut t);
-    assert!(
-        s.contains("serverless [x] IAM auth only"),
-        "aws, IAM off: {s}"
-    );
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "my-cache-x1.serverless.use1.cache.amazonaws.com");
-    press(&mut t, KeyCode::Tab);
-    press(&mut t, KeyCode::Tab);
-    typ(&mut t, "app");
-    // password, timeout, (TLS skipped) IAM: on; cache name; serverless.
-    for _ in 0..3 {
-        press(&mut t, KeyCode::Tab);
-    }
-    press(&mut t, KeyCode::Char('y'));
-    press(&mut t, KeyCode::Tab);
-    press(&mut t, KeyCode::Tab);
-    let s = screen(&mut t);
-    assert!(
-        s.contains("serverless [x]") && !s.contains("serverless [x] IAM"),
-        "{s}"
-    );
-    press(&mut t, KeyCode::Char('n'));
-    assert!(screen(&mut t).contains("serverless [ ]"));
-    press(&mut t, KeyCode::Char('y'));
-    press(&mut t, KeyCode::Enter);
-    settle(&mut t);
-    let c = store.get("sls").unwrap().expect("saved");
-    assert!(c.iam && c.serverless, "{c:?}");
-    assert!(c.display().ends_with(" serverless"));
-    let e = c.apply(&configured_env("dev")).unwrap();
-    assert_eq!(e.get("VALKEY_SERVERLESS"), Some("true"));
-    t.conn_form(Some(&c), None);
-    assert!(screen(&mut t).contains("serverless [x]"));
 }
 
 /// Plan test 2 (the tab half): `Q` on a table with indexes opens the
@@ -2986,3 +2724,7 @@ mod hub;
 
 /// The Vault view against the fake Vault on loopback.
 mod vault;
+
+/// The Valkey view's `[aws]` section: ElastiCache discovery and the
+/// profile's `ELASTICACHE_CACHES`.
+mod aws;
