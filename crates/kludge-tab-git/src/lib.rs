@@ -41,6 +41,9 @@ mod review;
 mod ship;
 #[cfg(test)]
 mod ship_tests;
+mod views;
+#[cfg(test)]
+mod views_tests;
 
 use ops::pr::{Anchor, DraftComment, ReviewEvent};
 use ops::{
@@ -230,6 +233,21 @@ pub struct GitTab {
     /// Draft inline comments per PR number, for the session (the
     /// review view shows and edits them; `A` / `R` / `C` sends them).
     pr_drafts: HashMap<u64, Vec<DraftComment>>,
+    /// The `V` anchor in the Log pane: `C` cherry-picks anchor..cursor.
+    log_anchor: Option<usize>,
+    /// The reflog shown in the Log pane's place (`Z`).
+    reflog: Option<views::ReflogView>,
+    /// The tag / worktree / submodule popup.
+    list_popup: Option<views::ListPopup>,
+    /// A bisect in progress (the Log title says where it stands).
+    bisect: Option<ops::bisect::State>,
+    /// A bisect step landed: put the Log cursor on the commit under test
+    /// once the refresh brings the rows.
+    bisect_follow: bool,
+    /// `[git] commands` that passed validation.
+    customs: Vec<ops::custom::Custom>,
+    /// A custom command's output viewer.
+    custom_out: Option<views::CustomOut>,
 }
 
 /// What a template file looked like when its editor opened, so a
@@ -291,6 +309,23 @@ enum FormPurpose {
     LogPath,
     /// `x` in the rebase planner: an `exec` line after the cursor row.
     RebaseExec,
+    /// `g` in Log / the reflog: the reset mode for `target`.
+    Reset { target: String, label: String },
+    /// `hard` chosen: the word typed to confirm.
+    ResetHard { target: String, label: String },
+    /// `t` in Log: tag name + optional message for `sha`.
+    Tag { sha: String, short: String },
+    /// `B` in Log: the good commit, `bad` the cursor's.
+    BisectStart { bad: String },
+    /// `a` in the worktree list: branch + path.
+    WorktreeAdd,
+    /// `m` in the PRs pane: the merge method.
+    PrMerge { number: u64 },
+    /// The PR number typed to confirm the merge.
+    PrMergeConfirm {
+        number: u64,
+        method: ops::pr::MergeMethod,
+    },
 }
 
 /// State for the conflict-resolve popup (`M` in the Status pane on a
@@ -768,6 +803,13 @@ impl GitTab {
             ship_token: 0,
             body_draft_suffix: String::new(),
             pr_drafts: HashMap::new(),
+            log_anchor: None,
+            reflog: None,
+            list_popup: None,
+            bisect: None,
+            bisect_follow: false,
+            customs: Vec::new(),
+            custom_out: None,
         };
         // Open on the repo the session was launched in, not the first
         // configured one. Stats only (no child process).
@@ -777,6 +819,7 @@ impl GitTab {
             tab.preview_awaits_refresh = true;
             tab.dispatch(GitOp::Refresh);
         }
+        tab.load_customs();
         tab
     }
 
@@ -819,6 +862,21 @@ impl GitTab {
                             result,
                         } => self.merge_ship_done(token, step, result),
                         GitOutcome::Gh { then, result } => self.merge_gh(then, result),
+                        GitOutcome::Reflog(r) => self.merge_reflog(r),
+                        GitOutcome::ListLoaded { kind, result } => self.merge_list(kind, result),
+                        GitOutcome::Bisect(r) => self.merge_bisect(r),
+                        GitOutcome::BisectActive(testing) => match testing {
+                            Some(t) => {
+                                if self.bisect.is_none() {
+                                    self.bisect = Some(ops::bisect::State {
+                                        testing: Some(t),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                            None => self.bisect = None,
+                        },
+                        GitOutcome::CustomDone { name, result } => self.merge_custom(name, result),
                         GitOutcome::PrPane(r) => {
                             self.pr_pane.fetching = false;
                             match r {
@@ -863,7 +921,10 @@ impl GitTab {
                         } => {
                             if query == self.log_query && limit == self.log_limit {
                                 match rows {
-                                    Ok(rows) => self.set_log_rows(rows),
+                                    Ok(rows) => {
+                                        self.set_log_rows(rows);
+                                        self.follow_bisect();
+                                    }
                                     Err(e) => self.last_status_msg = Some(e),
                                 }
                             }
@@ -937,6 +998,11 @@ impl GitTab {
                             // Any successful write op should refresh the
                             // panes so the user sees the new state.
                             self.dispatch(GitOp::Refresh);
+                            // ... and the reflog / list popup showing it.
+                            if self.reflog.is_some() {
+                                self.dispatch(GitOp::LoadReflog);
+                            }
+                            self.reload_list();
                         }
                         GitOutcome::PrList(list) => {
                             if let Some(ui) = self.prs.as_mut() {
@@ -1475,6 +1541,58 @@ impl GitTab {
                 self.spawn_git(async move {
                     let result = ops::pr::run_gh(program, &repo.path, &args).await;
                     let _ = tx.send(GitOutcome::Gh { then, result });
+                });
+            }
+            GitOp::Revert { sha } => {
+                self.spawn_git(async move {
+                    let r = ops::commit::revert(&repo.path, &sha).await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::LoadReflog => {
+                self.spawn_git(async move {
+                    let r = ops::reflog::load(&repo.path).await;
+                    let _ = tx.send(GitOutcome::Reflog(r));
+                });
+            }
+            GitOp::LoadList(kind) => {
+                self.spawn_git(async move {
+                    use views::{ListData, ListKind};
+                    let p = &repo.path;
+                    let result = match kind {
+                        ListKind::Tags => ops::branch::tags(p).await.map(ListData::Tags),
+                        ListKind::Worktrees => {
+                            ops::worktree::list(p).await.map(ListData::Worktrees)
+                        }
+                        ListKind::Submodules => {
+                            ops::worktree::submodules(p).await.map(ListData::Submodules)
+                        }
+                    };
+                    let _ = tx.send(GitOutcome::ListLoaded { kind, result });
+                });
+            }
+            GitOp::PushTag { name } => {
+                self.spawn_git(async move {
+                    let remote = ops::remote::default_remote(&repo.path).await;
+                    let r = ops::branch::write(
+                        &repo.path,
+                        ops::branch::tag_push_argv(&remote, &name),
+                        format!("pushed tag {name} to {remote}"),
+                    )
+                    .await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
+            GitOp::Bisect { args } => {
+                self.spawn_git(async move {
+                    let r = ops::bisect::run(&repo.path, &args).await;
+                    let _ = tx.send(GitOutcome::Bisect(r));
+                });
+            }
+            GitOp::Custom { name, command } => {
+                self.spawn_git(async move {
+                    let result = ops::custom::run(&repo.path, &command).await;
+                    let _ = tx.send(GitOutcome::CustomDone { name, result });
                 });
             }
             GitOp::PrReviewReply { number, in_reply_to_id, body_file } => {
@@ -2220,6 +2338,11 @@ impl GitTab {
         self.remotes_open = false;
         self.in_progress = None;
         self.form = None;
+        self.log_anchor = None;
+        self.reflog = None;
+        self.list_popup = None;
+        self.bisect = None;
+        self.bisect_follow = false;
         self.dispatch(GitOp::Refresh);
     }
 
@@ -2947,16 +3070,28 @@ impl GitTab {
     fn refresh_side_panes(&mut self, repo: &Repo, force_prs: bool) {
         let tx = self.tx.clone();
         let path = repo.path.clone();
-        self.in_flight = self.in_flight.saturating_add(3);
+        self.in_flight = self.in_flight.saturating_add(4);
         self.spawn_git(async move {
             let ip = ops::commit::in_progress(&path);
+            // A stat; HEAD is asked for only while a bisect runs.
+            let bisecting = ops::bisect::active(&path);
             let (st, ab) = tokio::join!(
                 gitcmd::stash_list(path.clone()),
                 gitcmd::ahead_behind(path.clone()),
             );
+            let testing = if bisecting {
+                Some(
+                    ops::bisect::head_short(&path)
+                        .await
+                        .unwrap_or_else(|| "?".into()),
+                )
+            } else {
+                None
+            };
             let _ = tx.send(GitOutcome::StashPane(st.unwrap_or_default()));
             let _ = tx.send(GitOutcome::AheadBehind(ab));
             let _ = tx.send(GitOutcome::InProgress(ip));
+            let _ = tx.send(GitOutcome::BisectActive(testing));
         });
         self.refresh_pr_pane(repo, force_prs);
     }
@@ -3403,6 +3538,9 @@ impl GitTab {
         self.log_more = ops::log::commit_count(&rows) >= self.log_limit;
         self.commits = rows;
         clamp_cursor(&mut self.log_cursor, self.commits.len());
+        if self.log_anchor.is_some_and(|a| a >= self.commits.len()) {
+            self.log_anchor = None;
+        }
         self.fix_log_cursor(true);
     }
 
@@ -3616,6 +3754,47 @@ impl GitTab {
                     ui.cursor = at;
                 }
             }
+            FormPurpose::Reset { target, label } => self.submit_reset(&form, target, label),
+            FormPurpose::ResetHard { target, label } => {
+                if v0 != "hard" {
+                    self.last_status_msg = Some(format!(
+                        "reset --hard cancelled: typed {v0:?}, not \"hard\""
+                    ));
+                    return;
+                }
+                self.run_reset(ops::commit::ResetMode::Hard, target, label);
+            }
+            FormPurpose::Tag { sha, short } => {
+                if v0.is_empty() {
+                    self.last_status_msg = Some("tag: no name given".into());
+                    return;
+                }
+                let message = form.value(1).trim().to_string();
+                let kind = if message.is_empty() {
+                    "tag"
+                } else {
+                    "annotated tag"
+                };
+                self.dispatch(GitOp::BranchWrite {
+                    args: ops::branch::tag_create_argv(&v0, &sha, &message),
+                    ok: format!("{kind} {v0} at {short}"),
+                });
+            }
+            FormPurpose::BisectStart { bad } => {
+                if v0.is_empty() {
+                    self.last_status_msg = Some("bisect: no good commit given".into());
+                    return;
+                }
+                self.dispatch(GitOp::Bisect {
+                    args: ops::bisect::start_argv(&bad, &v0),
+                });
+                self.last_status_msg = Some("bisect: starting...".into());
+            }
+            FormPurpose::WorktreeAdd => self.submit_worktree_add(&form),
+            FormPurpose::PrMerge { number } => self.submit_pr_merge(&form, number),
+            FormPurpose::PrMergeConfirm { number, method } => {
+                self.run_pr_merge(&v0, number, method)
+            }
         }
     }
 
@@ -3711,6 +3890,14 @@ impl GitTab {
                         Some(n) => self.open_pr_in_browser(n),
                         None => self.last_status_msg = Some("no PR selected".into()),
                     }
+                    true
+                }
+                KeyCode::Char('c') => {
+                    self.pr_checkout();
+                    true
+                }
+                KeyCode::Char('m') => {
+                    self.open_pr_merge();
                     true
                 }
                 _ => false,
@@ -3845,13 +4032,20 @@ impl GitTab {
                     self.copy(b.name, "branch name");
                 }
             }
+            KeyCode::Char('w') => self.open_list(views::ListKind::Worktrees),
+            KeyCode::Char('M') => self.open_list(views::ListKind::Submodules),
             _ => return false,
         }
         true
     }
 
     fn log_key(&mut self, code: KeyCode) -> bool {
+        // The reflog sits in the Log pane's place with its own keys.
+        if self.reflog.is_some() {
+            return self.reflog_key(code);
+        }
         let c = self.log_commit().cloned();
+        let bisecting = self.bisect.is_some();
         match code {
             KeyCode::Char('j') | KeyCode::Down
                 if self.log_more && self.log_cursor + 1 >= self.commits.len() =>
@@ -3864,11 +4058,43 @@ impl GitTab {
                 self.preview_follow(Pane::Log);
                 self.log_load_more();
             }
-            KeyCode::Char('g') | KeyCode::Home => {
+            // `g` is reset (lazygit's key), so top is `Home` only.
+            KeyCode::Home => {
                 self.log_cursor = 0;
                 self.fix_log_cursor(true);
                 self.preview_follow(Pane::Log);
             }
+            // While bisecting: good / bad / skip / reset.
+            KeyCode::Char('g') if bisecting => self.bisect_mark("good"),
+            KeyCode::Char('b') if bisecting => self.bisect_mark("bad"),
+            KeyCode::Char('s') if bisecting => self.bisect_mark("skip"),
+            KeyCode::Char('R') if bisecting => self.bisect_mark("reset"),
+            KeyCode::Char('g') => {
+                let Some(c) = c else { return true };
+                let label = format!("{} ({})", c.sha_short, c.subject);
+                self.open_reset(c.sha_or_short(), label);
+            }
+            KeyCode::Char('B') => self.start_bisect(),
+            KeyCode::Char('C') => self.cherry_pick(),
+            KeyCode::Char('V') => {
+                self.log_anchor = match self.log_anchor {
+                    Some(_) => None,
+                    None => Some(self.log_cursor),
+                };
+                self.last_status_msg = Some(if self.log_anchor.is_some() {
+                    "range: move the cursor, C cherry-picks it (V / Esc clears)".into()
+                } else {
+                    "range cleared".into()
+                });
+            }
+            KeyCode::Esc if self.log_anchor.is_some() => {
+                self.log_anchor = None;
+                self.last_status_msg = Some("range cleared".into());
+            }
+            KeyCode::Char('v') => self.revert(),
+            KeyCode::Char('t') => self.open_tag_form(),
+            KeyCode::Char('T') => self.open_list(views::ListKind::Tags),
+            KeyCode::Char('Z') => self.open_reflog(),
             KeyCode::Char('r') => {
                 let Some(c) = c else { return true };
                 self.dispatch(GitOp::RewordLoad {
@@ -4102,6 +4328,14 @@ const BRANCH_KEYS: &[(&str, &str)] = &[
     ("f", "fetch --all --prune"),
     ("u", "set HEAD's upstream to it"),
     ("y", "copy the branch name"),
+    (
+        "w",
+        "worktrees: list, a add (branch + path), d remove, Enter switches the tab's repo to it",
+    ),
+    (
+        "M",
+        "submodules: list, u update --init, Enter opens it as the tab's repo",
+    ),
     ("P/p", "push / pull popup"),
     ("H", "PRs (list / create)"),
 ];
@@ -4114,7 +4348,33 @@ const LOG_KEYS: &[(&str, &str)] = &[
         "cursor (past the last row: the next 200 commits)",
     ),
     ("Enter", "review the commit"),
-    ("g/G", "top / bottom (G loads 200 more)"),
+    ("Home/G", "top / bottom (G loads 200 more)"),
+    (
+        "C",
+        "cherry-pick the commit onto HEAD (the V range, oldest first); conflicts open the resolve popup",
+    ),
+    (
+        "V",
+        "mark a range from here (move, then C picks it; V / Esc clears)",
+    ),
+    ("v", "revert the commit (--no-edit; y/N)"),
+    (
+        "g",
+        "reset HEAD to the commit: soft / mixed / hard popup (hard: type `hard`)",
+    ),
+    (
+        "t",
+        "tag the commit: name, optional message (a message makes it annotated)",
+    ),
+    ("T", "tags: list, d delete, p push to the remote"),
+    (
+        "Z",
+        "reflog in this pane's place (Enter review, g reset to it - the undo; Esc back)",
+    ),
+    (
+        "B",
+        "bisect: the commit is bad, prompt for a good one; then g / b / s / R",
+    ),
     (
         "r",
         "reword the commit (HEAD: amend --only; older: rebase -i)",
@@ -4132,6 +4392,19 @@ const LOG_KEYS: &[(&str, &str)] = &[
     ("N", "abort a rebase / merge in progress"),
     ("P/p", "push / pull popup"),
     ("R", "refresh"),
+];
+
+/// The Log pane's keys while a bisect runs (ahead of `LOG_KEYS`; the
+/// title says `bisect: testing <sha> (N steps left)`).
+const LOG_BISECT_KEYS: &[(&str, &str)] = &[
+    ("g (bisect)", "mark the commit under test good"),
+    ("b (bisect)", "mark the commit under test bad"),
+    ("s (bisect)", "skip the commit under test"),
+    ("R (bisect)", "bisect reset (back where you started)"),
+    (
+        "Enter (bisect)",
+        "review a commit (the cursor jumps to the one under test after each step)",
+    ),
 ];
 
 /// The Stashes pane's keys.
@@ -4397,6 +4670,8 @@ impl Tab for GitTab {
             "config reloaded: {} repo(s) from [git] repos",
             self.repos.len()
         ));
+        // Collisions in `[git] commands` replace that line.
+        self.load_customs();
     }
 
     fn role(&self) -> TabRole {
@@ -4480,6 +4755,12 @@ impl Tab for GitTab {
         if self.rebase.is_some() {
             self.render_rebase(frame, frame.area());
         }
+        if self.list_popup.is_some() {
+            self.render_list_popup(frame, frame.area());
+        }
+        if self.custom_out.is_some() {
+            self.render_custom_out(frame, frame.area());
+        }
         if let Some((form, _)) = &self.form {
             form.render(frame, frame.area());
         }
@@ -4500,6 +4781,8 @@ impl Tab for GitTab {
             || self.resolve.is_some()
             || self.rebase.is_some()
             || self.body_modal.is_some()
+            || self.list_popup.is_some()
+            || self.custom_out.is_some()
             || (self.focus == Pane::Diff && self.diff.typing())
     }
 
@@ -4623,6 +4906,18 @@ impl Tab for GitTab {
         // Interactive-rebase planner popup.
         if self.rebase.is_some() {
             self.handle_rebase_key(key.code);
+            return;
+        }
+
+        // A custom command's output viewer (a read-only vim buffer).
+        if self.custom_out.is_some() {
+            self.handle_custom_out(event);
+            return;
+        }
+
+        // The tag / worktree / submodule popup.
+        if self.list_popup.is_some() {
+            self.handle_list_key(key.code);
             return;
         }
 
@@ -4774,6 +5069,13 @@ impl Tab for GitTab {
         if self.handle_pane_key(key.code) {
             return;
         }
+        // `[git] commands`: validated against the built-ins at load.
+        if let KeyCode::Char(c) = key.code
+            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+            && self.custom_key(c)
+        {
+            return;
+        }
 
         match key.code {
             KeyCode::Char('r') => {
@@ -4896,6 +5198,16 @@ impl Tab for GitTab {
         if self.rebase.is_some() {
             return REBASE_KEYS.to_vec();
         }
+        if self.custom_out.is_some() {
+            return views::CUSTOM_OUT_KEYS.to_vec();
+        }
+        if let Some(l) = &self.list_popup {
+            return match l.kind {
+                views::ListKind::Tags => views::TAG_KEYS.to_vec(),
+                views::ListKind::Worktrees => views::WORKTREE_KEYS.to_vec(),
+                views::ListKind::Submodules => views::SUBMODULE_KEYS.to_vec(),
+            };
+        }
         if self.stashes.is_some() {
             return STASH_POPUP_KEYS.to_vec();
         }
@@ -4929,22 +5241,25 @@ impl Tab for GitTab {
                 ],
             };
         }
-        match self.focus {
+        let mut keys = match self.focus {
             Pane::Status => STATUS_KEYS.to_vec(),
             Pane::Branches => BRANCH_KEYS.to_vec(),
+            Pane::Log if self.reflog.is_some() => views::REFLOG_KEYS.to_vec(),
+            Pane::Log if self.bisect.is_some() => LOG_BISECT_KEYS
+                .iter()
+                .chain(LOG_KEYS.iter())
+                .copied()
+                .collect(),
             Pane::Log => LOG_KEYS.to_vec(),
-            Pane::Prs => vec![
-                ("j/k Down/Up", "select PR; past the top -> pane above"),
-                ("Enter", "review the PR (base..head)"),
-                ("H", "PR popup (create / approve / comment)"),
-                ("o", "open the PR in the browser (gh pr view --web)"),
-                ("R", "refresh (gh pr list)"),
-                ("P/p", "push / pull popup"),
-                ("h/l Left/Right", "move between columns / Preview"),
-            ],
+            Pane::Prs => views::PR_PANE_KEYS.to_vec(),
             Pane::Stashes => STASH_PANE_KEYS.to_vec(),
             Pane::Diff => PREVIEW_KEYS.to_vec(),
+        };
+        // The `[git] commands` live in this pane.
+        if !(self.focus == Pane::Log && self.reflog.is_some()) {
+            keys.extend(self.custom_hints());
         }
+        keys
     }
 
     /// The focused pane / popup's keys: `hints` is already per state.
@@ -4978,6 +5293,14 @@ impl Tab for GitTab {
             "Here: conflict resolution"
         } else if self.rebase.is_some() {
             "Here: interactive rebase"
+        } else if self.custom_out.is_some() {
+            "Here: custom command output"
+        } else if let Some(l) = &self.list_popup {
+            match l.kind {
+                views::ListKind::Tags => "Here: tags",
+                views::ListKind::Worktrees => "Here: worktrees",
+                views::ListKind::Submodules => "Here: submodules",
+            }
         } else if self.stashes.is_some() {
             "Here: stash popup"
         } else if let Some(ui) = self.prs.as_ref() {
@@ -4991,6 +5314,8 @@ impl Tab for GitTab {
             match self.focus {
                 Pane::Status => "Here: Status pane",
                 Pane::Branches => "Here: Branches pane",
+                Pane::Log if self.reflog.is_some() => "Here: reflog",
+                Pane::Log if self.bisect.is_some() => "Here: Log pane (bisecting)",
                 Pane::Log => "Here: Log pane",
                 Pane::Prs => "Here: PRs pane",
                 Pane::Stashes => "Here: Stashes pane",
@@ -5019,9 +5344,12 @@ impl Tab for GitTab {
                     ),
                     (
                         "B / S / L / D",
-                        "Direct shortcut: focus Branches, Status, Log, Preview (in Branches `D` is force delete)",
+                        "Direct shortcut: focus Branches, Status, Log, Preview (in Branches `D` is force delete; in Log `B` is bisect)",
                     ),
-                    ("O / Z", "Focus the PRs / Stashes pane"),
+                    (
+                        "O / Z",
+                        "Focus the PRs / Stashes pane (in Log `Z` is the reflog, `B` bisect)",
+                    ),
                     (
                         "j / k (Down / Up)",
                         "Move the cursor; past a pane's last / first row, focus the pane below / above (Status > Branches > Log > Stashes > PRs; with three columns, within a column: Branches > Log, Status > Stashes > PRs). The Preview shows the Status file / Log commit selected last.",
@@ -5057,6 +5385,38 @@ impl Tab for GitTab {
             HelpSection {
                 title: "Git tab - Log pane",
                 bindings: LOG_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - bisect (B in Log)",
+                bindings: LOG_BISECT_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - reflog (Z in Log)",
+                bindings: views::REFLOG_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - tags (T in Log)",
+                bindings: views::TAG_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - worktrees (w in Branches)",
+                bindings: views::WORKTREE_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - submodules (M in Branches)",
+                bindings: views::SUBMODULE_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - PRs pane",
+                bindings: views::PR_PANE_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - custom commands ([git] commands)",
+                bindings: self.custom_help(),
+            },
+            HelpSection {
+                title: "Git tab - custom command output",
+                bindings: views::CUSTOM_OUT_KEYS.to_vec(),
             },
             HelpSection {
                 title: "Git tab - Stashes pane",
@@ -5568,11 +5928,23 @@ impl GitTab {
 
     fn render_log(&self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Log;
+        if self.reflog.is_some() {
+            return self.render_reflog(frame, area, focused);
+        }
         let graph_style = Style::default().fg(Color::LightMagenta);
+        let range = self.log_anchor.map(|a| {
+            if a <= self.log_cursor {
+                (a, self.log_cursor)
+            } else {
+                (self.log_cursor, a)
+            }
+        });
         let items: Vec<ListItem> = self
             .commits
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
+                let in_range = range.is_some_and(|(a, b)| i >= a && i <= b);
                 let mut spans = Vec::with_capacity(6);
                 if !c.graph.is_empty() {
                     spans.push(Span::styled(format!("{} ", c.graph), graph_style));
@@ -5594,12 +5966,26 @@ impl GitTab {
                         Style::default().fg(Color::Gray),
                     ));
                 }
-                ListItem::new(Line::from(spans))
+                let mut line = Line::from(spans);
+                if in_range {
+                    line = line.style(Style::default().bg(Color::Rgb(40, 40, 60)));
+                }
+                ListItem::new(line)
             })
             .collect();
         let n = ops::log::commit_count(&self.commits);
+        let picked = if self.log_anchor.is_some() {
+            format!("  V:{} picked", self.picked_commits().len())
+        } else {
+            String::new()
+        };
+        let bisect = self
+            .bisect
+            .as_ref()
+            .map(|b| format!("  {}", b.header()))
+            .unwrap_or_default();
         let title = format!(
-            " Log {n}{}{} ",
+            " Log {n}{}{}{picked}{bisect} ",
             if self.log_more { "+" } else { "" },
             self.log_query.describe()
         );
@@ -7503,6 +7889,13 @@ impl GitTab {
             }
             (GhThen::Browser { number }, Ok(_)) => {
                 self.last_status_msg = Some(format!("PR #{number}: opened in the browser"));
+            }
+            (GhThen::Wrote { msg, prs }, Ok(_)) => {
+                self.last_status_msg = Some(msg);
+                if prs && let Some(repo) = self.current_repo().cloned() {
+                    self.refresh_pr_pane(&repo, true);
+                }
+                self.dispatch(GitOp::Refresh);
             }
         }
     }
@@ -10488,9 +10881,10 @@ mod layout_render_tests {
         t.log_cursor = 3;
         key(&mut t, KeyCode::Char('j'));
         assert_eq!(t.preview_source, Some(PreviewSource::Log(4)));
+        // (`B` / `Z` in the Log pane are bisect / the reflog: leave first.)
+        key(&mut t, KeyCode::Char('O'));
         key(&mut t, KeyCode::Char('B'));
         key(&mut t, KeyCode::Char('j'));
-        key(&mut t, KeyCode::Char('O'));
         key(&mut t, KeyCode::Char('Z'));
         assert_eq!(t.preview_source, Some(PreviewSource::Log(4)));
         key(&mut t, KeyCode::Char('S'));

@@ -81,6 +81,13 @@ no-op.
   block, and `editor_decoration_defaults` — that test keeps the three
   in agreement.
 - `[explorer]`, `[notes]` — per-tab.
+- `[git]` — `repos` (scan roots) and `commands` (`Vec<GitCommand>`:
+  `{ key, name, command, confirm }`, default empty; `DEFAULT_TOML`
+  shows a commented `[[git.commands]]` example): the Git tab's custom
+  keys - `command` runs through `sh -c` with `{sha}` / `{branch}` /
+  `{file}` filled in; the tab validates keys against its built-ins
+  (`kludge-tab-git` `ops::custom::validate`). Test:
+  `git_commands_default_empty_and_parse`.
 - `[http]` — `watch_linked` (default `false`): the HTTP tab watches
   collections linked to Bruno folders and re-reads one when its files
   change (`R` re-reads either way); `tree_start` (`TreeStart`:

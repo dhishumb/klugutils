@@ -114,6 +114,8 @@ the remote branches.
 | `f` | `git fetch --all --prune` |
 | `u` | Make it HEAD's upstream |
 | `y` | Copy the name |
+| `w` | Worktrees (below) |
+| `M` | Submodules (below) |
 
 `P` asks how to push: plain, `--force-with-lease` (you type the branch
 name to confirm) or `-u origin <branch>` (picked for you when the
@@ -137,7 +139,83 @@ the last row) loads 200 more.
 | `y` / `Y` | Copy the short / full SHA |
 | `c` | Check the commit out (detached HEAD, y/N) |
 | `r` | Reword |
-| `g` / `G` | Top / bottom |
+| `C` | Cherry-pick the commit onto HEAD (or the `V` range, oldest first) |
+| `V` | Start a range at the cursor; move, then `C` picks it (`V` / `Esc` clears) |
+| `v` | Revert the commit (`--no-edit`, y/N; a merge reverts against its first parent) |
+| `g` | Reset HEAD to the commit: soft / mixed / hard (hard: type `hard`) |
+| `t` | Tag the commit: a name, and a message for an annotated tag |
+| `T` | The tag list: `d` delete (y/N), `p` push to the remote, `y` copy |
+| `Z` | The reflog in the Log's place (below) |
+| `B` | Bisect (below) |
+| `Home` / `G` | Top / bottom (`g` is reset, lazygit's key) |
+
+A cherry-pick or revert that stops on conflicts opens the resolve popup
+like a merge does; `Y` continues, `N` aborts (`CHERRY-PICK in progress`
+/ `REVERT in progress` in the header).
+
+### Reflog: undo
+
+`Z` in the Log pane lists HEAD's reflog in the Log's place, newest
+first: `HEAD@{n}  sha  action  subject` (`commit`, `checkout`, `reset`,
+`rebase (finish)`, ...). `Enter` reviews the commit HEAD was at; `g`
+resets to it with the same soft / mixed / hard popup - after a bad
+reset, rebase or amend, `Z`, `j` to the entry before it, `g` is the
+undo. `y` copies the SHA, `Home` / `G` / `PgUp` / `PgDn` move, `Z` or
+`Esc` goes back to the log. Only the rows on screen are drawn, so a
+10k-entry reflog scrolls like a short one.
+
+### Bisect
+
+`B` on a Log commit starts `git bisect` with that commit as bad and
+asks for a good one (a SHA, tag or ref). The Log title then says
+`bisect: testing <sha> (N steps left)` and the cursor sits on the commit
+under test after every step: `Enter` reviews it, `g` / `b` mark it good
+/ bad, `s` skips it. When git names the culprit the title says
+`bisect: <sha> is the first bad commit - R resets`; `R` (`git bisect
+reset`) ends it any time. A bisect started outside kludge shows up the
+same way.
+
+### Worktrees and submodules
+
+`w` in Branches lists the worktrees (`*` marks the main one): `Enter`
+makes the tab's repo that worktree, `a` adds one (a branch - created
+when it doesn't exist - and a path, by default `../<repo>-<branch>`),
+`d` removes one (y/N; never the main one). `M` lists the submodules
+with their state (`ok`, `not initialized`, `other commit`): `u` runs
+`git submodule update --init` on the one under the cursor, `Enter` opens
+it as the tab's repo. `R` reloads either list, `q` / `Esc` closes.
+
+### PRs pane
+
+Besides `Enter` (review) and `o` (browser): `c` checks the PR's branch
+out (`gh pr checkout <n>`); `m` merges it - pick merge / squash /
+rebase, then type the PR number to confirm (`gh pr merge <n>
+--merge|--squash|--rebase`).
+
+### Custom commands
+
+`[git] commands` in the config binds plain keys to shell commands:
+
+```toml
+[[git.commands]]
+key = "x"
+name = "show stat"
+command = "git show --stat {sha}"
+confirm = false
+```
+
+`{sha}`, `{branch}` and `{file}` are the commit under the Log cursor,
+the branch under the Branches cursor and the file under the Status
+cursor (shell-quoted). A command works in the panes its placeholders
+name - `{sha}` in Log, `{branch}` in Branches, `{file}` in Status - and
+in every list pane when it names none. It runs with `sh -c` in the repo
+(the session's profile env applied); its output opens in a read-only
+vim viewer (`q` / `Esc` closes), and the tab refreshes after.
+`confirm = true` asks y/N with the expanded command first. A key that
+is a built-in where the command would work (or taken by an earlier
+command, or not one plain character) is skipped, and the status line
+says which. `?` lists the live ones under the pane's keys and every one
+under "custom commands".
 
 ### Stashes
 

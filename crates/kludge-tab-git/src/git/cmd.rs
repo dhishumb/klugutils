@@ -286,6 +286,28 @@ pub enum GitOp {
         args: Vec<String>,
         then: GhThen,
     },
+    /// `v` in Log: revert `sha` (`ops::commit::revert`; conflicts come
+    /// back as `GitOutcome::Conflict`).
+    Revert {
+        sha: String,
+    },
+    /// `Z` in Log: HEAD's reflog -> `GitOutcome::Reflog`.
+    LoadReflog,
+    /// A list popup's rows (tags / worktrees / submodules).
+    LoadList(crate::views::ListKind),
+    /// `p` in the tag list: push one tag to the default remote.
+    PushTag {
+        name: String,
+    },
+    /// A bisect command (`start` / `good` / `bad` / `skip` / `reset`).
+    Bisect {
+        args: Vec<String>,
+    },
+    /// A `[git] commands` entry, its placeholders already filled in.
+    Custom {
+        name: String,
+        command: String,
+    },
 }
 
 /// What a `GitOp::Gh` was for, so its answer lands in the right place.
@@ -299,6 +321,9 @@ pub enum GhThen {
     ThreadToggled { number: u64 },
     /// `gh pr view --web` for PR `number`.
     Browser { number: u64 },
+    /// A `gh` write that changed the repo (PR checkout / merge): say
+    /// `msg` and refresh (the PR pane too when `prs`).
+    Wrote { msg: String, prs: bool },
 }
 
 #[derive(Debug)]
@@ -419,6 +444,23 @@ pub enum GitOutcome {
     /// A `GitOp::Gh`'s answer: stdout, or gh's error verbatim.
     Gh {
         then: GhThen,
+        result: Result<String, String>,
+    },
+    /// `LoadReflog`'s answer.
+    Reflog(Result<Vec<crate::ops::reflog::Entry>, String>),
+    /// `LoadList`'s answer.
+    ListLoaded {
+        kind: crate::views::ListKind,
+        result: Result<crate::views::ListData, String>,
+    },
+    /// A bisect command's report.
+    Bisect(Result<crate::ops::bisect::Report, String>),
+    /// Every refresh: the commit under test while a bisect is in
+    /// progress (`None`: no bisect).
+    BisectActive(Option<String>),
+    /// A custom command finished: its output (`Err` on a failure).
+    CustomDone {
+        name: String,
         result: Result<String, String>,
     },
 }

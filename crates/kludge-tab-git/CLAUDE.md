@@ -573,18 +573,26 @@ elsewhere), `r` rewords in Log / renames in Stashes (repo dropdown
 elsewhere), `c` checks a commit out in Log (commit elsewhere), `p`
 pops in Stashes (pull elsewhere), `M` toggles merges in Log (resolve
 elsewhere), `Y` copies the full SHA in Log unless a rebase / merge is
-in progress (then it continues, as everywhere). Each pane's table is
+in progress (then it continues, as everywhere), `B` / `Z` are bisect /
+the reflog in Log (focus Branches / Stashes elsewhere), `M` lists
+submodules in Branches (resolve elsewhere), `c` / `m` check out / merge
+a PR in the PRs pane (commit / resolve elsewhere). Each pane's table is
 one `const` (`STATUS_KEYS`, `BRANCH_KEYS`, `LOG_KEYS`,
-`STASH_PANE_KEYS`, `PREVIEW_KEYS`, `REBASE_KEYS`, `STASH_POPUP_KEYS`,
-`FORM_KEYS`) feeding both `hints()` (the `?` Here section) and
-`help_sections()`, so they can't drift; the test
-`parity_tests::every_new_key_is_in_here_and_the_help_modal` holds every
-key to both and to no Ctrl / Alt.
+`LOG_BISECT_KEYS`, `STASH_PANE_KEYS`, `PREVIEW_KEYS`, `REBASE_KEYS`,
+`STASH_POPUP_KEYS`, `FORM_KEYS`; `views::{REFLOG_KEYS, TAG_KEYS,
+WORKTREE_KEYS, SUBMODULE_KEYS, CUSTOM_OUT_KEYS, PR_PANE_KEYS}`) feeding
+both `hints()` (the `?` Here section) and `help_sections()`, so they
+can't drift; the tests
+`parity_tests::every_new_key_is_in_here_and_the_help_modal` and
+`views_tests::help_lists_every_new_key` hold every key to both and to
+no Ctrl / Alt.
 
-**Operations live in `src/ops/`** - `branch.rs` (listing + writes),
-`remote.rs` (push / pull / fetch), `log.rs` (the graph listing),
-`commit.rs` (amend, reword, detached checkout, the work-tree discard,
-continue / abort), `stash.rs`. Each is a pure argv builder (unit-
+**Operations live in `src/ops/`** - `branch.rs` (listing + writes,
+tags), `remote.rs` (push / pull / fetch), `log.rs` (the graph listing),
+`commit.rs` (amend, reword, detached checkout, cherry-pick, revert,
+reset, the work-tree discard, continue / abort), `stash.rs`,
+`reflog.rs`, `worktree.rs` (worktrees + submodules), `bisect.rs`,
+`custom.rs` (`[git] commands`), `pr.rs` (gh writes). Each is a pure argv builder (unit-
 tested) plus an async runner through `ops::run` / `run_raw`, which use
 `cmd::spawn_cmd` (so the session's child env applies). The tab
 dispatches them as `GitOp`s (`BranchWrite { args, ok }`, `Integrate`,
@@ -653,6 +661,8 @@ ahead / behind (`^1 v2`, `gone`) and `-> <upstream>`.
 | `f` | `git fetch --all --prune` |
 | `u` | Set HEAD's upstream to the cursor branch (`branch --set-upstream-to`) |
 | `y` | Copy the branch name |
+| `w` | Worktree popup (below) |
+| `M` | Submodule popup (below) - not `m`, which merges |
 
 ## Push / pull (anywhere but the Stashes pane's `p`)
 
@@ -684,7 +694,15 @@ query / limit are dropped.
 
 | Key | Action |
 | --- | ------ |
-| `g` / `G` | Top / bottom (`G` loads 200 more) |
+| `Home` / `G` | Top / bottom (`G` loads 200 more); `g` is reset (below) |
+| `C` | Cherry-pick the cursor commit, or the `V` range oldest first (`views::picked_commits`), as `GitOp::Integrate` (`ops::commit::cherry_pick_argv`): conflicts come back as `Conflict` and open the resolve popup |
+| `V` / `Esc` | Range anchor at the cursor (`log_anchor`; rows shaded, title `V:N picked`) / clear it |
+| `v` | Revert (`GitOp::Revert` -> `ops::commit::revert`: `revert --no-edit`, `-m 1` for a merge; y/N; conflicts as above, `REVERT_HEAD` in `in_progress`) |
+| `g` | Reset popup (`FormPurpose::Reset`): soft / mixed (preselected) / hard; hard opens a second form that needs `hard` typed (`ResetHard`) -> `ops::commit::reset_argv` as a `BranchWrite` |
+| `t` | Tag form (`FormPurpose::Tag`): name + optional message (annotated with one; `ops::branch::tag_create_argv`) |
+| `T` | Tag popup (below) |
+| `Z` | The reflog in this pane's place (below) |
+| `B` | Bisect (below); while bisecting `g` / `b` / `s` / `R` are good / bad / skip / reset (`LOG_BISECT_KEYS`) |
 | `r` | Reword: the editor opens on the commit's message; HEAD -> `commit --amend --only -F` (staged changes stay staged), older -> `rebase -i --autostash <sha>^` (`--root` for a root commit) with a `GIT_SEQUENCE_EDITOR` script that turns the todo's first `pick` into `reword` and a `GIT_EDITOR` script that writes the message - lazygit's way. Merge commits are refused |
 | `/` | Search form: `text` = `--grep` (any case), `s/text` = `-S`, `a/name` = `--author`; empty clears |
 | `f` | File history form (prefilled with the Status cursor's path): `--follow -- <path>`, no `--graph` / `--all`; empty clears |
@@ -692,6 +710,81 @@ query / limit are dropped.
 | `y` / `Y` | Copy the short / full SHA (`Y` continues instead while a rebase / merge is in progress) |
 | `c` | Check out the commit detached (`checkout --detach`, `y/N`) |
 | `Enter` / `I` | Review the commit / the rebase planner, as before |
+
+## Second lazygit pass (`src/views.rs`, v3.34)
+
+Tab-side state and keys live in `views.rs` (`impl GitTab` in a child
+module); the git work is in `ops::{commit, branch, reflog, worktree,
+bisect, custom, pr}` - pure argv builders plus runners through
+`ops::run` / `spawn_cmd` (the child env applies). New `GitOp`s:
+`Revert`, `LoadReflog`, `LoadList(ListKind)`, `PushTag`, `Bisect`,
+`Custom`; outcomes `Reflog`, `ListLoaded`, `Bisect`, `BisectActive`,
+`CustomDone`; `GhThen::Wrote { msg, prs }` (a gh write that changed the
+repo: refresh, and the PR pane when `prs`). A `Done` also reloads an
+open reflog and list popup.
+
+- **Reflog** (`ReflogView`, `Z` in Log): `ops::reflog::load` runs
+  `reflog show --format=%gd%x1f%h%x1f%H%x1f%gs -n20000` (`%gs` split at
+  `: ` into action / subject; an unborn HEAD lists nothing).
+  `render_reflog` replaces the Log pane's body and builds only the
+  visible rows (`top: Cell`, `built: Cell` for the test). Keys
+  (`reflog_key`, ahead of `log_key`): `j k Home G PgUp PgDn`, `Enter`
+  review (`ReviewTarget::Commit`), `g` the reset popup on the entry's
+  SHA, `y`, `Z` / `Esc` back; the pane switches fall through.
+- **Bisect** (`bisect: Option<ops::bisect::State>`): `B` opens a form
+  for the good commit (`FormPurpose::BisectStart`) -> `bisect start
+  <bad> <good>`; `ops::bisect::run` parses `(roughly N steps)` / `<sha>
+  is the first bad commit` and asks `rev-parse --short HEAD`; the
+  report sets `bisect` and `bisect_follow` (the next Log page puts the
+  cursor on the commit under test, `follow_bisect`). The Log title
+  appends `State::header()`: `bisect: testing <sha> (N steps left)` /
+  `bisect: <sha> is the first bad commit - R resets`. Every refresh
+  stats `BISECT_START` (`ops::bisect::active`) and, only while one runs,
+  asks HEAD (`GitOutcome::BisectActive`), so a bisect started outside
+  shows up and a reset elsewhere clears it.
+- **List popups** (`ListPopup { kind: ListKind, data, cursor, error }`,
+  hints in the title like the stash popup): tags (`T` in Log;
+  `for-each-ref --sort=-creatordate refs/tags`, annotated ones
+  dereferenced; `d` y/N delete, `p` `GitOp::PushTag` to
+  `default_remote`, `y`), worktrees (`w` in Branches; `worktree list
+  --porcelain`; `a` form branch + path, `-b` when the branch is new,
+  path default `../<repo>-<branch>`; `d` y/N remove, refused on the
+  main entry; `Enter` -> `follow_repo_of(path)`), submodules (`M` in
+  Branches; `submodule status`; `u` `submodule update --init -- <path>`;
+  `Enter` on an initialized one -> `follow_repo_of`). `R` reloads, `q`
+  / `Esc` closes.
+- **PRs pane**: `c` -> `GitOp::Gh` `pr checkout <n>`; `m` -> method
+  form (`FormPurpose::PrMerge`, `ops::pr::MergeMethod`) then the number
+  typed (`PrMergeConfirm`) -> `pr merge <n> --merge|--squash|--rebase`.
+- **Custom commands** (`[git] commands`, `customs`): `load_customs`
+  (in `new` and `config_changed`) runs `ops::custom::validate` with
+  `views::reserved_keys(needs)` - the shell's keys (`q i ? ! ~ \ `` ` ``
+  and digits), the tab-wide keys and the own keys of every pane the
+  command is live in (`live_panes`: `{file}` Status, `{branch}`
+  Branches, `{sha}` Log; none -> every list pane, never the Preview).
+  Rejections (collision, not one printable char, duplicate, empty
+  command) are joined into the status line. A key reaches `custom_key`
+  after `handle_pane_key` declined it: `custom::expand` fills the
+  placeholders from the Log / Branches / Status cursors (shell-quoted;
+  a missing one is an error), `confirm` goes through
+  `PendingConfirm::Op`, `GitOp::Custom` runs `sh -c` (120 s, both
+  streams, `[exit N]` on failure) and `merge_custom` opens `CustomOut`:
+  a `Buffer::readonly` popup (the viewer rule; `q` in normal mode or
+  `Esc` closes) and refreshes. Here lists the live ones per pane
+  (`custom_hints`), `?` all of them (`custom_help`; strings interned
+  once, `views::intern`).
+
+Tests: `ops::{reflog, worktree, bisect, custom}::tests`,
+`ops::commit::tests::{each_reset_kind, cherry_pick_and_revert}`,
+`ops::branch::tests::tags_create_list_delete_push`,
+`ops::pr::tests::checkout_and_merge_argv`, and `views_tests` (fixture
+repos through the keys: cherry-pick clean / range / conflicting, revert,
+reset soft and hard-typed, tags with a local origin, reflog reset,
+worktree add / switch / remove, a local submodule through the child env,
+PR checkout / merge through a fake `gh`, bisect with the title text,
+custom commands with every placeholder and a collision report, the
+help tables, the ASCII screens, the windowed 10k reflog;
+`probe_reflog_10k_pane_frame` is the ignored measurement).
 
 ## Stashes (pane and the `T` popup)
 

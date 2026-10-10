@@ -1,15 +1,19 @@
 //! The lazygit-parity operations: branch / remote / log / commit /
-//! stash writes beyond the v1 set in `git/cmd.rs`. Every operation is
+//! stash / reflog / worktree / bisect / custom-command writes beyond the v1 set in `git/cmd.rs`. Every operation is
 //! a pure argv builder (unit-tested) plus a thin async runner that goes
 //! through [`run`] — so every `git` here gets the session's child env
 //! (`cmd::spawn_cmd`).
 
+pub mod bisect;
 pub mod branch;
 pub mod commit;
+pub mod custom;
 pub mod log;
 pub mod pr;
+pub mod reflog;
 pub mod remote;
 pub mod stash;
+pub mod worktree;
 
 use std::{path::Path, process::Stdio};
 

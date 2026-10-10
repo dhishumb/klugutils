@@ -454,7 +454,7 @@ Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 | Key                      | Action                                  |
 | ------------------------ | --------------------------------------- |
 | `r` / `R`                | Open repo dropdown / refresh            |
-| `B` / `S` / `L` / `D`    | Focus Branches / Status / Log / Diff (in the Diff `B` is a motion: `h` at column 0 leaves) |
+| `B` / `S` / `L` / `D`    | Focus Branches / Status / Log / Diff (in the Diff `B` is a motion: `h` at column 0 leaves; in Log `B` is bisect and `Z` the reflog) |
 | (Diff)                   | A read-only vim viewer (above): motions, `v` / `V` + `y`, `yy`, `Y`, `/` `?` `n` `N` |
 | `j` / `k` / `Enter`      | Move cursor / open                      |
 | `s` / `u` / `d` (Status) | Stage / unstage / discard               |
@@ -477,8 +477,16 @@ Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 | `m` `b` `f` `u` `y` (Branches) | Merge into HEAD (`--no-ff` toggle) / rebase onto / fetch --all --prune / set HEAD's upstream / copy name |
 | `r` (Log)                | Reword the commit (HEAD: amend; older: scripted `rebase -i`) |
 | `/` `f` `M` (Log)        | Search (`text`, `s/text` = -S, `a/name`) / file history (`--follow`) / merges on-off |
-| `g` / `G` (Log)          | Top / bottom (`G` loads the next 200 commits) |
+| `Home` / `G` (Log)       | Top / bottom (`G` loads the next 200 commits) |
 | `y` / `Y` / `c` (Log)    | Copy short / full SHA / check out detached (y/N) |
+| `C` / `V` (Log)          | Cherry-pick the commit / mark a range for `C` (oldest first; conflicts open the resolve popup) |
+| `v` / `g` (Log)          | Revert (`--no-edit`, y/N) / reset to the commit (soft · mixed · hard, hard typed) |
+| `t` / `T` (Log)          | Tag the commit (a message makes it annotated) / tag list (`d` delete · `p` push · `y` copy) |
+| `Z` (Log)                | Reflog in the Log's place (`Enter` review · `g` reset to it - the undo · `Esc` back) |
+| `B` (Log)                | Bisect: the commit is bad, prompt for good; then `g` / `b` / `s` good / bad / skip, `R` reset; the title says `bisect: testing <sha> (N steps left)` |
+| `w` / `M` (Branches)     | Worktrees (`Enter` switch · `a` add · `d` remove) / submodules (`Enter` open · `u` update --init) |
+| `c` / `m` (PRs pane)     | `gh pr checkout` / `gh pr merge` (merge · squash · rebase, the number typed) |
+| `[git] commands` keys    | Your own plain keys: `sh -c` with `{sha}` / `{branch}` / `{file}`, output in a viewer popup; built-in collisions skipped |
 | `d`, `V` then `d` (Diff) | Discard the hunk / the selected lines from the work tree (y/N; index untouched) |
 | `o` (Diff)               | Open the file in the Editor at the cursor's line |
 | `H`                      | Open the PR popup (requires `gh`)       |

@@ -795,7 +795,10 @@ fn every_new_key_is_in_here_and_the_help_modal() {
             Pane::Branches,
             &["n", "d", "D", "R", "m", "b", "f", "u", "y", "Enter"],
         ),
-        (Pane::Log, &["r", "/", "f", "M", "g/G", "y", "Y", "c", "I"]),
+        (
+            Pane::Log,
+            &["r", "/", "f", "M", "Home/G", "y", "Y", "c", "I"],
+        ),
         (Pane::Stashes, &["a", "p", "d", "n", "r"]),
         (Pane::Diff, &["d", "V then d", "o"]),
     ];

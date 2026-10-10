@@ -6,6 +6,49 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Git tab, second lazygit pass.** Log pane: `C` cherry-picks the
+  commit (`V` marks a range, picked oldest first), `v` reverts it
+  (`--no-edit`, y/N), `g` resets HEAD to it with a soft / mixed / hard
+  popup (hard needs `hard` typed), `t` tags it (a message makes it
+  annotated), `T` lists tags (`d` delete, `p` push, `y` copy). Conflicts
+  from a pick or revert open the resolve popup (`Y` / `N`; the header
+  says `CHERRY-PICK` / `REVERT in progress`).
+- **Reflog undo.** `Z` in the Log pane shows HEAD's reflog in the Log's
+  place (`HEAD@{n}  sha  action  subject`): `Enter` reviews an entry,
+  `g` resets to it (the same popup), `Esc` goes back. Drawn windowed:
+  only the visible rows are built, whatever the reflog's length.
+- **Bisect.** `B` in the Log pane starts `git bisect` with the cursor
+  commit bad and a prompted good one; the Log title says `bisect:
+  testing <sha> (N steps left)`, the cursor follows the commit under
+  test, `g` / `b` / `s` mark good / bad / skip and `R` resets.
+- **Worktrees and submodules.** `w` in Branches lists worktrees (`Enter`
+  switches the tab's repo to one, `a` adds - branch + path, the branch
+  created if new -, `d` removes); `M` lists submodules (`u` runs
+  `submodule update --init`, `Enter` opens one as the tab's repo).
+- **PR checkout and merge.** In the PRs pane `c` runs `gh pr checkout`,
+  `m` `gh pr merge` with a merge / squash / rebase popup and the PR
+  number typed to confirm.
+- **Custom commands.** `[[git.commands]]` (`key`, `name`, `command`,
+  `confirm`) binds a plain key to `sh -c` with `{sha}` / `{branch}` /
+  `{file}` from the Log / Branches / Status cursors, live in the panes
+  those name; the output opens in a read-only vim viewer. Keys are
+  checked against the built-ins at load: a collision is reported in the
+  status line and skipped.
+
+### Changed
+
+- Git Log pane: top is `Home` only - `g` is now reset (lazygit's key).
+  In the Log pane `B` is bisect and `Z` the reflog (they focus Branches
+  / Stashes everywhere else); while a bisect runs `g` / `b` / `s` / `R`
+  are good / bad / skip / reset.
+- The Git tab's submodule list is `M` in Branches, not the plan's `m`:
+  `m` already merges the cursor branch there.
+
+Upgrading: nothing to do; `[git] commands` is optional (empty by
+default).
+
 ## [3.33.0] — 2026-10-10
 
 ### Added

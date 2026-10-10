@@ -646,6 +646,23 @@ pub struct GitConfig {
     /// paths are expanded against `$HOME` at load time. Empty list means
     /// the Git tab will render an error directing the user here.
     pub repos: Vec<String>,
+    /// Custom commands (`[[git.commands]]`): a plain key in the Git tab
+    /// runs `command` with `{sha}` / `{branch}` / `{file}` filled in.
+    pub commands: Vec<GitCommand>,
+}
+
+/// One `[git] commands` entry: `key` (one plain character) runs
+/// `command` through `sh -c` in the repo, from the panes its
+/// placeholders name (`{sha}` Log, `{branch}` Branches, `{file}`
+/// Status; every list pane with none). `confirm` asks `y/N` first. A
+/// key that collides with a built-in is reported and skipped.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct GitCommand {
+    pub key: String,
+    pub name: String,
+    pub command: String,
+    pub confirm: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1458,6 +1475,16 @@ fail_open            = true
 [git]
 # repos = ["~/source", "~/work", "~/projects/specific-repo"]
 repos = []
+# Custom commands: a plain key runs `command` (sh -c, in the repo) with
+# {sha} / {branch} / {file} from the Log / Branches / Status cursors,
+# from the panes those name (every list pane with none); output opens in
+# a read-only viewer. `confirm = true` asks y/N first. A key that
+# collides with a built-in is reported in the status line and skipped.
+# [[git.commands]]
+# key = "x"
+# name = "show stat"
+# command = "git show --stat {sha}"
+# confirm = false
 
 # Editor tab - vim-modal multi-buffer editor with recursive splits.
 [editor]
@@ -2016,6 +2043,34 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let cfg: Config = v.try_into().unwrap();
         assert_eq!(cfg.editor.which_key_delay_ms, DEFAULT_WHICH_KEY_DELAY_MS);
+    }
+
+    #[test]
+    fn git_commands_default_empty_and_parse() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert!(cfg.git.commands.is_empty());
+        // The commented example in DEFAULT_TOML, uncommented, parses.
+        let example: String = DEFAULT_TOML
+            .lines()
+            .skip_while(|l| !l.starts_with("# [[git.commands]]"))
+            .take(5)
+            .map(|l| l.trim_start_matches("# ").to_string() + "\n")
+            .collect();
+        let cfg: Config = toml::from_str(&example).expect("example parses");
+        assert_eq!(
+            cfg.git.commands,
+            [GitCommand {
+                key: "x".into(),
+                name: "show stat".into(),
+                command: "git show --stat {sha}".into(),
+                confirm: false,
+            }]
+        );
+        let cfg: Config = toml::from_str(
+            "[git]\ncommands = [{ key = \"e\", command = \"echo {file}\", confirm = true }]\n",
+        )
+        .unwrap();
+        assert!(cfg.git.commands[0].confirm && cfg.git.commands[0].name.is_empty());
     }
 
     #[test]

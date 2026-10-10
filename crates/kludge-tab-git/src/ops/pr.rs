@@ -271,6 +271,61 @@ pub fn created_url(stdout: &str) -> String {
         .to_string()
 }
 
+/// `c` in the PRs pane: `gh pr checkout <n>`.
+pub fn checkout_argv(number: u64) -> Vec<String> {
+    vec!["pr".into(), "checkout".into(), number.to_string()]
+}
+
+/// How `m` in the PRs pane merges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// The popup's order.
+    pub const ALL: [MergeMethod; 3] =
+        [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase];
+
+    /// The popup's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "merge (a merge commit)",
+            MergeMethod::Squash => "squash (one commit)",
+            MergeMethod::Rebase => "rebase (the commits on top)",
+        }
+    }
+
+    /// The `gh pr merge` flag.
+    pub fn flag(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "--merge",
+            MergeMethod::Squash => "--squash",
+            MergeMethod::Rebase => "--rebase",
+        }
+    }
+
+    /// The method a popup label names (merge for anything else).
+    pub fn from_label(label: &str) -> MergeMethod {
+        MergeMethod::ALL
+            .into_iter()
+            .find(|m| m.label() == label)
+            .unwrap_or(MergeMethod::Merge)
+    }
+}
+
+/// `gh pr merge <n> --merge|--squash|--rebase`.
+pub fn merge_argv(number: u64, method: MergeMethod) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "merge".into(),
+        number.to_string(),
+        method.flag().into(),
+    ]
+}
+
 /// Run `<program> <args>` in `repo` (the session's child env applied):
 /// stdout on success, `gh <verb>: <stderr>` verbatim otherwise.
 pub async fn run_gh(program: &str, repo: &Path, args: &[String]) -> Result<String, String> {
@@ -444,5 +499,18 @@ mod tests {
             created_url("Creating...\nhttps://github.com/o/r/pull/4\n"),
             "https://github.com/o/r/pull/4"
         );
+    }
+
+    #[test]
+    fn checkout_and_merge_argv() {
+        assert_eq!(checkout_argv(7), ["pr", "checkout", "7"]);
+        for (m, f) in [
+            (MergeMethod::Merge, "--merge"),
+            (MergeMethod::Squash, "--squash"),
+            (MergeMethod::Rebase, "--rebase"),
+        ] {
+            assert_eq!(merge_argv(7, m), ["pr", "merge", "7", f]);
+            assert_eq!(MergeMethod::from_label(m.label()), m);
+        }
     }
 }

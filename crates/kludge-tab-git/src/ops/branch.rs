@@ -147,6 +147,80 @@ pub fn checkout_remote_argv(remote_branch: &str, local_exists: bool) -> Vec<Stri
     }
 }
 
+/// One tag (`T` in Log lists them).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tag {
+    pub name: String,
+    /// The commit it points at (dereferenced for an annotated tag).
+    pub sha_short: String,
+    /// The annotation's subject, else the commit's.
+    pub subject: String,
+    pub annotated: bool,
+}
+
+/// `for-each-ref` format for [`parse_tags`]: name, object type, object,
+/// dereferenced object, subject.
+pub const TAG_FORMAT: &str = "--format=%(refname:short)%1f%(objecttype)%1f%(objectname:short)%1f%(*objectname:short)%1f%(contents:subject)";
+
+/// argv listing the tags, newest first.
+pub fn tag_list_argv() -> Vec<String> {
+    argv(&[
+        "for-each-ref",
+        "--sort=-creatordate",
+        TAG_FORMAT,
+        "refs/tags",
+    ])
+}
+
+/// Parse [`tag_list_argv`] output.
+pub fn parse_tags(text: &str) -> Vec<Tag> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.splitn(5, '\x1f').collect();
+            if f.len() < 5 || f[0].is_empty() {
+                return None;
+            }
+            let annotated = f[1] == "tag";
+            let sha = if annotated && !f[3].is_empty() {
+                f[3]
+            } else {
+                f[2]
+            };
+            Some(Tag {
+                name: f[0].to_string(),
+                sha_short: sha.to_string(),
+                subject: f[4].to_string(),
+                annotated,
+            })
+        })
+        .collect()
+}
+
+/// `t` in Log: tag `sha` as `name`; a non-empty `message` makes it an
+/// annotated tag.
+pub fn tag_create_argv(name: &str, sha: &str, message: &str) -> Vec<String> {
+    if message.trim().is_empty() {
+        argv(&["tag", name, sha])
+    } else {
+        argv(&["tag", "-a", name, "-m", message, sha])
+    }
+}
+
+/// `d` in the tag list.
+pub fn tag_delete_argv(name: &str) -> Vec<String> {
+    argv(&["tag", "-d", name])
+}
+
+/// `p` in the tag list: push one tag to `remote`.
+pub fn tag_push_argv(remote: &str, name: &str) -> Vec<String> {
+    argv(&["push", remote, &format!("refs/tags/{name}")])
+}
+
+/// List the tags.
+pub async fn tags(repo: &Path) -> Result<Vec<Tag>, String> {
+    Ok(parse_tags(&run(repo, &tag_list_argv(), &[]).await?))
+}
+
 /// Run a branch write; `ok` is the success message.
 pub async fn write(repo: &Path, args: Vec<String>, ok: String) -> Result<String, String> {
     run(repo, &args, &[]).await?;
@@ -327,6 +401,54 @@ mod tests {
         rt.block_on(super::super::remote::fetch(&clone)).unwrap();
         let listed = rt.block_on(list(&clone)).unwrap();
         assert!(!listed.iter().any(|b| b.name == "origin/doomed"));
+        let _ = std::fs::remove_dir_all(origin);
+        let _ = std::fs::remove_dir_all(clone);
+    }
+
+    /// Tag create (lightweight and annotated) / list / delete / push to
+    /// a local origin.
+    #[test]
+    fn tags_create_list_delete_push() {
+        assert_eq!(tag_create_argv("v1", "abc", ""), ["tag", "v1", "abc"]);
+        assert_eq!(
+            tag_create_argv("v1", "abc", "rel"),
+            ["tag", "-a", "v1", "-m", "rel", "abc"]
+        );
+        assert_eq!(tag_delete_argv("v1"), ["tag", "-d", "v1"]);
+        assert_eq!(
+            tag_push_argv("origin", "v1"),
+            ["push", "origin", "refs/tags/v1"]
+        );
+        let Some(origin) = repo("tags-origin", 1) else {
+            return;
+        };
+        let clone = dir("tags-clone");
+        git(&clone, &["clone", "-q", origin.to_str().unwrap(), "."]).unwrap();
+        git(&clone, &["config", "user.name", "t"]).unwrap();
+        git(&clone, &["config", "user.email", "t@example.invalid"]).unwrap();
+        commit_line(&clone, "f.txt", "two", "c2").unwrap();
+        let rt = rt();
+        let w = |args: Vec<String>| rt.block_on(write(&clone, args, "ok".into()));
+        let c1 = git(&clone, &["rev-parse", "--short", "HEAD~1"]).unwrap();
+        w(tag_create_argv("light", "HEAD~1", "")).unwrap();
+        w(tag_create_argv("ann", "HEAD", "release notes")).unwrap();
+        let listed = rt.block_on(tags(&clone)).unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let light = listed.iter().find(|t| t.name == "light").unwrap();
+        assert!(!light.annotated && c1.trim().starts_with(&light.sha_short[..7]));
+        let ann = listed.iter().find(|t| t.name == "ann").unwrap();
+        assert!(ann.annotated && ann.subject == "release notes");
+        w(tag_push_argv("origin", "ann")).unwrap();
+        assert!(
+            git(&origin, &["tag", "--list"]).unwrap().contains("ann"),
+            "pushed"
+        );
+        w(tag_delete_argv("light")).unwrap();
+        let listed = rt.block_on(tags(&clone)).unwrap();
+        assert_eq!(
+            listed.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["ann"]
+        );
         let _ = std::fs::remove_dir_all(origin);
         let _ = std::fs::remove_dir_all(clone);
     }

@@ -1,5 +1,6 @@
 //! Rewriting commits: amend, reword (HEAD or older, through a scripted
-//! `rebase -i`), detached checkout, and the worktree discard patch.
+//! `rebase -i`), detached checkout, cherry-pick, revert, reset, and the
+//! worktree discard patch.
 
 use std::path::Path;
 
@@ -160,6 +161,82 @@ pub fn checkout_detached_argv(sha: &str) -> Vec<String> {
     argv(&["checkout", "--detach", sha])
 }
 
+/// `C` in Log: cherry-pick `shas` onto HEAD, in the order given (the
+/// tab passes a `V` range oldest first).
+pub fn cherry_pick_argv(shas: &[String]) -> Vec<String> {
+    let mut a = argv(&["cherry-pick"]);
+    a.extend(shas.iter().cloned());
+    a
+}
+
+/// `v` in Log: revert `sha` without opening an editor; a merge commit
+/// reverts against its first parent (`-m 1`).
+pub fn revert_argv(sha: &str, merge: bool) -> Vec<String> {
+    let mut a = argv(&["revert", "--no-edit"]);
+    if merge {
+        a.push("-m".into());
+        a.push("1".into());
+    }
+    a.push(sha.into());
+    a
+}
+
+/// Run a revert; conflicts come back as an error that says to resolve
+/// (the tab opens the resolve popup).
+pub async fn revert(repo: &Path, sha: &str) -> Result<String, String> {
+    let parents = run(repo, &argv(&["rev-list", "--parents", "-n1", sha]), &[]).await?;
+    let merge = parents.split_whitespace().count() > 2;
+    let short: String = sha.chars().take(8).collect();
+    super::branch::integrate(repo, revert_argv(sha, merge), format!("revert {short}")).await
+}
+
+/// `g` in Log / the reflog: how far a reset goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetMode {
+    /// Move HEAD only; the index and the work tree keep the changes.
+    Soft,
+    /// Move HEAD and the index; the work tree keeps the changes.
+    Mixed,
+    /// Move HEAD, the index and the work tree: uncommitted work is lost.
+    Hard,
+}
+
+impl ResetMode {
+    /// The popup's order.
+    pub const ALL: [ResetMode; 3] = [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard];
+
+    /// The popup's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ResetMode::Soft => "soft (keep the index and the work tree)",
+            ResetMode::Mixed => "mixed (keep the work tree)",
+            ResetMode::Hard => "hard (discard uncommitted changes)",
+        }
+    }
+
+    /// The `git reset` flag.
+    pub fn flag(self) -> &'static str {
+        match self {
+            ResetMode::Soft => "--soft",
+            ResetMode::Mixed => "--mixed",
+            ResetMode::Hard => "--hard",
+        }
+    }
+
+    /// The mode a popup label names (mixed for anything else).
+    pub fn from_label(label: &str) -> ResetMode {
+        ResetMode::ALL
+            .into_iter()
+            .find(|m| m.label() == label)
+            .unwrap_or(ResetMode::Mixed)
+    }
+}
+
+/// `git reset --soft|--mixed|--hard <target>`.
+pub fn reset_argv(mode: ResetMode, target: &str) -> Vec<String> {
+    argv(&["reset", mode.flag(), target])
+}
+
 /// Pipe `patch` to `git apply --reverse` against the work tree (not the
 /// index): discards a hunk or lines from the file, the index untouched.
 /// The patch is a reverse-mode one (`hunk_patch(.., reverse = true)` or
@@ -197,8 +274,8 @@ pub async fn discard_patch(repo: &Path, patch: &str) -> Result<String, String> {
     Ok("discarded".into())
 }
 
-/// `rebase-merge` / `rebase-apply` / `MERGE_HEAD` / `CHERRY_PICK_HEAD`
-/// in the work tree's git dir: what is in progress, for `Y` / `N` and
+/// `rebase-merge` / `rebase-apply` / `MERGE_HEAD` / `CHERRY_PICK_HEAD` /
+/// `REVERT_HEAD` in the work tree's git dir: what is in progress, for `Y` / `N` and
 /// the header. Stats only (no `git` process) - it runs every refresh.
 pub fn in_progress(repo: &Path) -> Option<&'static str> {
     let gitdir = crate::git::repo::resolve_gitdir(repo)?;
@@ -207,6 +284,7 @@ pub fn in_progress(repo: &Path) -> Option<&'static str> {
         ("rebase-apply", "rebase"),
         ("MERGE_HEAD", "merge"),
         ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
     ]
     .into_iter()
     .find(|(p, _)| gitdir.join(p).exists())
@@ -363,5 +441,113 @@ mod tests {
         for p in [origin, clone, solo] {
             let _ = std::fs::remove_dir_all(p);
         }
+    }
+
+    #[test]
+    fn pass2_argv_builders() {
+        assert_eq!(
+            cherry_pick_argv(&["a".into(), "b".into()]),
+            ["cherry-pick", "a", "b"]
+        );
+        assert_eq!(revert_argv("x", false), ["revert", "--no-edit", "x"]);
+        assert_eq!(
+            revert_argv("x", true),
+            ["revert", "--no-edit", "-m", "1", "x"]
+        );
+        for (m, f) in [
+            (ResetMode::Soft, "--soft"),
+            (ResetMode::Mixed, "--mixed"),
+            (ResetMode::Hard, "--hard"),
+        ] {
+            assert_eq!(reset_argv(m, "HEAD~1"), ["reset", f, "HEAD~1"]);
+            assert_eq!(ResetMode::from_label(m.label()), m);
+        }
+    }
+
+    /// Each reset kind on a fixture: soft keeps the change staged, mixed
+    /// unstaged, hard drops it.
+    #[test]
+    fn each_reset_kind() {
+        let Some(d) = repo("reset", 3) else { return };
+        let rt = rt();
+        let w = |args: Vec<String>| rt.block_on(run(&d, &args, &[]));
+        w(reset_argv(ResetMode::Soft, "HEAD~1")).unwrap();
+        assert_eq!(tu::message(&d, "HEAD"), "c2");
+        assert!(
+            git(&d, &["status", "--porcelain"])
+                .unwrap()
+                .contains("M  f.txt")
+        );
+        w(reset_argv(ResetMode::Mixed, "HEAD~1")).unwrap();
+        assert_eq!(tu::message(&d, "HEAD"), "c1");
+        assert!(
+            git(&d, &["status", "--porcelain"])
+                .unwrap()
+                .contains(" M f.txt")
+        );
+        w(reset_argv(ResetMode::Hard, "HEAD")).unwrap();
+        assert_eq!(git(&d, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(d.join("f.txt")).unwrap(),
+            "line 1\n"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Cherry-pick (clean, a range, and a conflicting one that reports
+    /// conflicts and leaves CHERRY_PICK_HEAD), revert (REVERT_HEAD on a
+    /// conflict too).
+    #[test]
+    fn cherry_pick_and_revert() {
+        let Some(d) = repo("pick", 1) else { return };
+        git(&d, &["checkout", "-q", "-b", "side"]).unwrap();
+        commit_line(&d, "s.txt", "s1", "s1").unwrap();
+        commit_line(&d, "s.txt", "s2", "s2").unwrap();
+        commit_line(&d, "t.txt", "t", "t").unwrap();
+        let sha = |r: &str| git(&d, &["rev-parse", r]).unwrap().trim().to_string();
+        let (s1, s2, t) = (sha("side~2"), sha("side~1"), sha("side"));
+        git(&d, &["checkout", "-q", "main"]).unwrap();
+        let rt = rt();
+        let pick = |shas: Vec<String>| {
+            rt.block_on(super::super::branch::integrate(
+                &d,
+                cherry_pick_argv(&shas),
+                "cherry-pick".into(),
+            ))
+        };
+        pick(vec![t.clone()]).unwrap();
+        assert_eq!(tu::message(&d, "HEAD"), "t");
+        pick(vec![s1, s2]).unwrap();
+        assert_eq!(
+            git(&d, &["log", "--format=%s", "-3"]).unwrap(),
+            "s2\ns1\nt\n"
+        );
+        // Revert the last one.
+        let head = sha("HEAD");
+        let r = rt.block_on(revert(&d, &head)).unwrap();
+        assert!(r.starts_with("revert "), "{r}");
+        assert!(tu::message(&d, "HEAD").starts_with("Revert \"s2\""));
+        // A conflicting pick: main changes f.txt's line, side too.
+        git(&d, &["checkout", "-q", "-b", "other", "main~4"]).unwrap();
+        std::fs::write(d.join("f.txt"), "other\n").unwrap();
+        git(&d, &["commit", "-qam", "other"]).unwrap();
+        let other = sha("HEAD");
+        git(&d, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(d.join("f.txt"), "mine\n").unwrap();
+        git(&d, &["commit", "-qam", "mine"]).unwrap();
+        let e = pick(vec![other]).unwrap_err();
+        assert!(e.contains("conflicts"), "{e}");
+        assert_eq!(in_progress(&d), Some("cherry-pick"));
+        rt.block_on(abort_op(&d)).unwrap();
+        assert_eq!(in_progress(&d), None);
+        // A conflicting revert: revert `mine`'s parent change after a
+        // later edit to the same line.
+        std::fs::write(d.join("f.txt"), "mine again\n").unwrap();
+        git(&d, &["commit", "-qam", "again"]).unwrap();
+        let e = rt.block_on(revert(&d, &sha("HEAD~1"))).unwrap_err();
+        assert!(e.contains("conflicts"), "{e}");
+        assert_eq!(in_progress(&d), Some("revert"));
+        rt.block_on(abort_op(&d)).unwrap();
+        let _ = std::fs::remove_dir_all(d);
     }
 }
