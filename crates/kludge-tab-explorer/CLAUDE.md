@@ -12,8 +12,17 @@ listing for directories).
 | `k` / `↑`      | Cursor up                               |
 | `h` / `←`      | Up to parent directory                  |
 | `l` / `→` / `⏎`| Enter directory, or open file in the **kludge Editor tab** |
-| `g` / `Home`   | Top of listing                          |
+| `gg` / `Home`  | Top of listing                          |
 | `G` / `End`    | Bottom of listing                       |
+| `g.`           | The git repo root above `cwd` (`repo_root`) |
+| `gh`           | Home (`ExplorerTab::home`, `$HOME`; tests set it) - `~` is the shell's popup |
+| `-`            | The previous directory (`prev_dir`, set by `set_cwd`) |
+| `f`            | Filter the listing live (`filter`, `filter_typing`); `Enter` keeps, `Esc` clears |
+| `s` / `S`      | Cycle the sort name / modified / size / extension; reverse it |
+| `b{a-z}`       | Bookmark `cwd` (`files/bookmarks`, every session) |
+| `'` / `'{a-z}` | List the bookmarks (preview pane) / jump |
+| `z`            | Size of the entry or the marked ones, on a worker; `Esc` stops |
+| `L`            | Follow the symlink under the cursor     |
 | `.`            | Toggle hidden files                     |
 | `R`            | Re-read directory                       |
 | `E`            | Alias for `Enter` — open in kludge Editor tab |
@@ -22,8 +31,7 @@ listing for directories).
 | `o`            | Open in OS default app (PDF, MS docs, …)|
 | `O`            | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
 | `Y`            | Copy highlighted path to system clipboard|
-| `f`            | Fuzzy-find files under cwd via `fzf`    |
-| `/`            | Fuzzy-grep text under cwd via `fzf`     |
+| `/`            | Fuzzy-grep text under cwd via `fzf` (files by name: `<leader> f` / `F3`) |
 | `m`            | Toggle the mark on the entry (and step down) - was `Space`, which is only the leader now |
 | `M`            | Mark every entry here; again unmarks them |
 | `u`            | Clear every mark                        |
@@ -31,9 +39,80 @@ listing for directories).
 | `x`            | Cut highlighted entry                   |
 | `p`            | Paste yanked / cut entry into cwd       |
 | `a`            | Add file (or dir if name ends with `/`) |
-| `r`            | Rename highlighted entry                |
-| `dd`           | Delete highlighted entry (with confirm) |
+| `r`            | Rename highlighted entry; with marks, bulk rename (`bulk.rs`) |
+| `dd` / `D`     | Trash the marked entries or the entry (one y/n confirm with the count; `trash.rs`) |
+| `X`            | Delete them for good (type `yes`)       |
 | `]`            | Focus the preview (a text file): a read-only vim viewer |
+
+## The listing: `all`, `entries`, sort, filter
+
+`all: Vec<Arc<Entry>>` is `cwd` read with size and mtime
+(`list_dir_full`, a stat per entry - the browsed directory only; the
+parent pane and a directory preview use `list_dir` without stats) and
+sorted by `sort_all`: directories first, then `SortKey` (`Name`;
+`Modified` newest first; `Size` largest first; `Extension`), `S`
+(`sort_rev`) reversing the second part. `entries` is what passes the
+filter (`apply_filter`: `Entry::lower` contains the lowercased text);
+`Arc` so a keystroke clones pointers, not names (PROBE: 10k entries,
+worst 0.31 ms / mean 0.19 ms per keystroke in release). `refresh`,
+`resort` and `refilter` keep the cursor on the same name when it is
+still listed. The listing's bottom border is `listing_footer`
+(`[size rev]  f:rs 3/40`). `[files] sort` is applied by
+`config_changed` only when the value changed (`sort_config`), so a
+reload keeps an `s` the user pressed. A chord's first key (`g`, `b`,
+`'`) is `pending: Option<Pending>`; while it, the filter prompt, a
+prompt or the bulk buffer is up the tab `captures_input`, so the second
+key never reaches the shell's `q` / `i` / `~`.
+
+## Marks, trash, bulk rename
+
+Every bulk op takes the marks, else the cursor entry
+(`collect_for_clipboard`): yank / cut, `dd` / `D`
+(`Prompt::DeleteConfirm(Vec<PathBuf>)`, footer `trash  3 items ?
+(y/n)`), `X` (`Prompt::PermanentConfirm`: deleted only on `yes` +
+Enter), `r`, `z`. `remove_all` trashes (`[files] trash`, `trash_on`)
+or deletes and reports the count. `trash.rs`: `Trash { kind, home,
+data_home, use_command }` - `TrashKind::MacOs` (`~/.Trash/<name>`,
+`name 1.ext` when taken; the `trash` command when on `PATH` and
+`use_command`) and `TrashKind::Xdg` (`files/<name>` +
+`info/<name>.trashinfo`, `Path=` percent-encoded, `DeletionDate=` in
+UTC); both layouts are tested on every OS under a temp HOME
+(`set_trash`). `bulk.rs`: `buffer_text` (one name per line) in a
+`Buffer::scratch_host_persisted` shown in the preview pane (`bulk:
+Option<BulkRename>`); `:wq` -> `plan` refuses a changed line count (no
+deletes from rename), an empty or non-plain name, a duplicate, or an
+existing path that is not itself being renamed - the buffer stays open
+with the reason on its status; else `apply` moves in two phases through
+temporary names (swaps work). Here: `FILES_BULK_HERE`.
+
+## Bookmarks, sizes, symlinks
+
+`bookmarks.rs`: the KV table `files/bookmarks` (key: the letter, value:
+the path), through `with_store(kv)` (kludge-core passes `Services::kv`;
+without it they last the session). Reads and writes run on
+`kludge-bookmark-*` threads; a process-wide `generation()` moves on
+each write and `Bookmarks::poll` (from `Tab::poll`) re-reads when it
+did, so another session's `b` lands within a poll. `sizes.rs`: `z`
+starts one `kludge-files-size` walker per path (no symlink following)
+with a running `AtomicU64`; `poll` redraws while one runs and once when
+it ends; `Esc` (`Sizes::cancel`) stops them and drops the partial
+totals (`hold` is the test hook that keeps a walk running). Symlinks:
+`Entry::link` (`read_link`), `is_dir` follows the link; a row gets `@`
+after the name, `render_preview` titles ` -> <target> |`, and `L`
+(`follow_link`) goes into the target directory or to the target file.
+
+Tests (`pass_tests`): `marked_dd_trashes_all_and_lists_the_count`,
+`capital_x_deletes_for_good_after_typing_yes`,
+`bulk_rename_applies_and_refuses_collisions_and_deleted_lines`,
+`f_filters_the_listing_live`,
+`sort_cycles_reverses_and_starts_from_the_config`,
+`bookmarks_persist_across_two_sessions` (two tabs over one in-memory
+KV), `dash_home_and_repo_root`,
+`z_counts_sizes_on_a_worker_and_esc_cancels`,
+`symlinks_show_at_and_target_and_l_follows`, `help_lists_every_new_key`,
+`probe_filter_10k_entries`; `trash::tests`, `bulk::tests`; the glyph
+guard's `files:filter`, `files:bookmarks`, `files:delete-forever`,
+`files:trash-prompt`, `files:bulk-rename`.
 
 ## The preview is a vim viewer (`]`)
 
@@ -121,20 +200,19 @@ directory so editors like nvim/helix detect the project root from
 there. While the child runs, the TUI suspends (alternate screen +
 raw mode released); on return the file listing is re-read.
 
-## Fuzzy search (`f` and `/`)
+## Fuzzy grep (`/`)
 
-Both keys use the same `TabAction::FzfSelect` machinery: the app
-suspends the TUI, runs `<producer> | fzf` with fzf attached to
-/dev/tty for its UI, captures fzf's stdout as the selection, then
-routes it back to the tab via `Tab::fzf_selected`. The Files tab
-parses the selection (path for `f`, `path:line:col:text` for `/`),
-then `cd`s to the file's parent and selects it — the preview pane
-on the right updates automatically.
+`/` uses the `TabAction::FzfSelect` machinery: the app suspends the
+TUI, runs `<producer> | fzf` with fzf attached to /dev/tty for its UI,
+captures fzf's stdout as the selection, then routes it back to the tab
+via `Tab::fzf_selected` (`pending_grep`). The Files tab parses
+`path:line:col:text`, then `cd`s to the file's parent and selects it.
+The old `f` fzf file jump is gone (`f` is the filter; `<leader> f` /
+`F3` is the project-wide finder).
 
 External binaries (all assumed on `$PATH`):
 
-- `fzf` — required for both keys
-- `fd` (preferred) or `find` — file-name producer for `f`
+- `fzf` — required
 - `rg` (preferred) or `grep` — text producer for `/`
 
 If `fzf` itself is missing the suspend just no-ops; the app keeps
@@ -143,8 +221,12 @@ running.
 ## The `?` Here section
 
 `ExplorerTab::here` per state - browse (`FILES_BROWSE_HERE`), the inline
-editor (`FILES_EDIT_HERE`), a create / rename prompt
-(`FILES_PROMPT_HERE`), the delete confirm (`FILES_CONFIRM_HERE`) - feeds
+editor (`FILES_EDIT_HERE`), the bulk rename buffer (`FILES_BULK_HERE`),
+a create / rename prompt (`FILES_PROMPT_HERE`), the trash / delete
+confirm (`FILES_CONFIRM_HERE`), the typed permanent delete
+(`FILES_PERMANENT_HERE`), the filter prompt (`FILES_FILTER_HERE`), the
+bookmark list (`FILES_BOOKMARKS_HERE`), the focused preview
+(`FILES_PREVIEW_HERE`) - feeds
 `hint_row` and `help_here` (titled `Here: <state>`; the tab
 is named Explorer in the bar). The glyph guard asserts `Here:
 browse` on its `help` screen.

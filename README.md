@@ -435,7 +435,8 @@ move around it, `/` searches, `q` dismisses it.
 4. Press `/`. The fuzzy-finder opens and grep matches stream in. Pick
    one with `Enter`. The Files tab `cd`s to that file's parent and
    selects it.
-5. Press `f`. Same idea but file names instead of grep.
+5. Press `f` and type: the listing narrows as you type (`Enter` keeps
+   the filter, `Esc` clears it). `s` cycles the sort, `S` reverses it.
 6. Move the cursor onto a small text file, press `l`. The right pane
    becomes a modal editor. Type `:q` to back out (or actually edit
    it, `:w` to save).
@@ -666,8 +667,20 @@ it running, detached, until you reattach or end it.
 | `kludge --end <id>`      | End a session for good (not just detach)                |
 | `kludge --end-detached`  | End every session with no terminal attached             |
 | `kludge --standalone`    | Single process, no server (escape hatch)                |
+| `kludge --check-update`  | Ask the install checkout's remote for a newer release now |
 | `kludge server status`   | Sessions, embedding-model residency, server threads     |
 | `kludge server start\|stop\|restart` | Manage the daemon                          |
+
+From inside kludge, `<leader> <leader> <leader>` (or F4 > "Switch
+session...") lists the server's sessions: `Enter` moves this terminal to
+a detached one - the session you leave keeps running, detached - `n`
+starts a new one in this directory, `d` ends a detached one.
+
+Once a day the server asks the checkout you installed from
+(`scripts/install.sh` records it in `~/.kludge/install.json`) for its
+tags; a newer `vX.Y.Z` puts the upgrade command on the status row until
+you dismiss it (F4 > "Dismiss update notice"). `[ui] update_check =
+false` turns it off.
 
 With `[router.embeddings] backend = "bundled"` the ONNX model is not
 loaded when the server starts; the first semantic query loads it and
@@ -1397,16 +1410,24 @@ child listing.
 | -------------- | --------------------------------------- |
 | `j` / `k`      | Cursor down / up                        |
 | `h` / `l`      | Up to parent / enter dir or open file   |
-| `g` / `G`      | Top / bottom                            |
+| `gg` / `G`     | Top / bottom                            |
+| `g.` / `gh` / `-` | Repo root / home / previous directory |
+| `f`            | Filter the listing live                 |
+| `s` / `S`      | Cycle the sort / reverse it             |
+| `b{a-z}` / `'{a-z}` | Bookmark this directory / jump (`'` lists) |
+| `z`            | Size of the entry (or the marked ones)  |
+| `L`            | Follow a symlink (`@` after its name)   |
 | `.`            | Toggle hidden files                     |
 | `R`            | Re-read directory                       |
 | `e` / `E`      | Open in `$EDITOR` / promote to Editor tab |
 | `o`            | Open in OS default app                  |
 | `Y`            | Copy path to system clipboard           |
-| `f` / `/`      | Fuzzy-find files / fuzzy-grep text      |
+| `/`            | Fuzzy-grep text (files by name: `<leader> f` / `F3`) |
+| `m` / `M`      | Mark / mark all - every bulk op takes the marks |
 | `y` / `x` / `p`| Yank / cut / paste                      |
-| `a` / `r`      | Add (`name/` for dir) / rename          |
-| `dd`           | Delete (with confirm)                   |
+| `a` / `r`      | Add (`name/` for dir) / rename (bulk, in a vim buffer, with marks) |
+| `dd` / `D`     | Move to the trash (with confirm)        |
+| `X`            | Delete for good (type `yes`)            |
 
 Pressing `l` on a text file drops the right pane into a modal editor —
 `:w`, `:q`, `:wq`, `ZZ`, `ZQ`, `:open` (hand off to `$EDITOR`) all
@@ -1420,7 +1441,7 @@ work. For real editing, prefer the Editor tab.
       preview pane (terminals without inline-graphics support will show
       a placeholder; that's expected, not a bug).
 - [ ] `dd` on an empty file or scratch dir; confirm the dialog, watch
-      it disappear.
+      it disappear - and find it in the OS trash.
 - [ ] Yank with `y` then `p` in a different directory.
 - [ ] `Y` on a file, then paste somewhere else — full path arrives.
 
@@ -1679,12 +1700,12 @@ next launch. Don't delete it while kludge is running.
 - If a *specific* crate fails, file an issue with the full error
   output.
 
-### Files tab `f` / `/` does nothing
+### Files tab `/` does nothing
 
-- Both keys require `fzf` on `$PATH`. `which fzf` to confirm.
-- `f` additionally needs `fd` *or* `find`; `/` needs `rg` *or* `grep`.
-- If the fuzzy-finder exits without a selection (Esc), the keys are a
-  no-op — that's expected.
+- It requires `fzf` on `$PATH`. `which fzf` to confirm; it also needs
+  `rg` *or* `grep`.
+- If the fuzzy-finder exits without a selection (Esc), the key is a
+  no-op — that's expected. (`f` is the in-directory filter now, no fzf.)
 
 ### Editor: no diagnostics on a `.rs` / `.ts` / `.py` / `.go` file
 
@@ -1727,8 +1748,9 @@ next launch. Don't delete it while kludge is running.
 
 ### "I deleted a file with `dd` and want it back"
 
-There is no undo. The Files tab uses real `unlink` / `rmdir`, not a
-trash can. Use a filesystem snapshot or git.
+`dd` / `D` move to the OS trash (`~/.Trash` on macOS, the XDG trash
+elsewhere) - restore it from there. `X`, and `dd` with `[files] trash =
+false`, delete for good: then use a filesystem snapshot or git.
 
 ### kludge ate my keystrokes / focus is stuck
 

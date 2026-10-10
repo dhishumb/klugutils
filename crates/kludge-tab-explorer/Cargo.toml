@@ -11,6 +11,8 @@ kludge-lsp     = { path = "../kludge-lsp" }
 kludge-tab-api = { path = "../kludge-tab-api" }
 # `Tab::config_changed`'s argument (`[ui] markdown_viewer`); in-repo.
 kludge-config  = { path = "../kludge-config" }
+# `files/bookmarks` (shared directory bookmarks); in-repo.
+kludge-storage = { path = "../kludge-storage" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"

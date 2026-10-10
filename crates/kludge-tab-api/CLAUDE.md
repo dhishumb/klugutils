@@ -62,6 +62,10 @@ tab crates don't have to learn the whole app shell to compile.
 - **`TabAction::OpenProfilePicker`** — the shell's profile picker, for
   the editor's `<leader> p` / `<leader> P` (it owns the leader in a
   buffer).
+- **`TabAction::OpenSessionSwitcher`** — the shell's session switcher
+  (`GlobalChord::SessionSwitch`'s action). Nothing posts it yet: the
+  editor's leader keeps the tab group on a third press; wiring its
+  `<leader> <leader> <leader>` to this is the follow-up.
 - **`leader`** — the global `<leader>` chords, one table and one state
   machine for every tab. `GLOBAL_LEADER_TREE` (`?` `/` `1-9` `c` `f`
   `i` `p` `P` `s`: the which-key rows), `TAB_LEADER_TREE` (the tab
@@ -71,11 +75,16 @@ tab crates don't have to learn the whole app shell to compile.
   `action() -> TabAction`), `Leader { key, pending, tabs, synthetic }`
   with `feed(&KeyEvent) -> LeaderOutcome { Consumed |
   Global(GlobalChord) | Replay(leader, key) | Pass }` (`Esc` cancels,
-  the leader twice opens the tab group and a third keeps it, a
+  the leader twice opens the tab group and a third is
+  `GlobalChord::SessionSwitch` -> `TabAction::OpenSessionSwitcher`, a
   non-chord key replays the typed leader - a `keys`-armed synthetic one
   is dropped instead), `tabs_pending()`, `sheet()` (the first level
   carries a `+tab` row spelled with the leader, `with_tab_group` /
-  `tab_group_entry`; the group is `tab_sheet`, level `leader/leader`),
+  `tab_group_entry`; the group is `tab_sheet`, level `leader/leader`,
+  plus `session_switch_entry` (`Space  sessions`) in the shell's
+  `Leader::sheet` only - `tab_sheet` itself, which the editor shows,
+  leaves it out: the editor's own leader keeps the group on a third
+  press),
   `take()` (a paste mid-chord), `arm_synthetic` / `cancel` / `set_key`;
   `leader_label`. Pure, unit-tested here. The shell's `App` holds one
   per session; the editor calls `GlobalChord::of_code` from its own

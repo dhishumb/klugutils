@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -281,6 +281,14 @@ pub enum ClientMsg {
     OpenTab {
         name: String,
     },
+    /// Move this attached client to session `id` (sent in answer to
+    /// [`ServerMsg::SwitchTo`]): the reader of this connection - the only
+    /// thread that may hand the socket on - detaches it from the current
+    /// session, which keeps running detached, and attaches it to `id`
+    /// exactly as `--attach` does (`Attached { session_id }`, a full
+    /// repaint). A target that is gone or attached elsewhere is refused:
+    /// the client stays where it is and its session shows why.
+    Switch(SessionId),
     /// Disconnecting for good.
     Bye,
 }
@@ -326,6 +334,10 @@ pub enum ServerMsg {
     /// re-attach and after a resize, where diffing against a stale
     /// buffer would leave debris.
     Redraw,
+    /// The session switcher picked session `id` for this client: answer
+    /// with [`ClientMsg::Switch`] on the same connection (the server-side
+    /// reader that owns the socket only acts on what it reads).
+    SwitchTo { id: SessionId },
     /// Do this on your tty and report back with `OpResult`.
     RunOnClient { id: u64, op: ClientOp },
     /// The session ended (user quit); the client should exit cleanly.

@@ -91,7 +91,7 @@ environment, to what **this session** starts:
 | The markdown viewer (`[ui] markdown_viewer`, or the OS opener when it is empty or not on `PATH`): Files / Notes `O`, Editor `:preview!` | yes (its `PATH` also decides where the viewer is looked up) |
 | Language servers | **no** - one server per project root, shared by every terminal |
 | Chat agents (ACP: claude / aider / copilot) | **no** - shared by every terminal |
-| kludge's own helpers (`rg` for search and `!grep`, the fzf file lister, the `git` queries behind `!ship`'s file list, debug-adapter discovery probes, image previews) | no |
+| kludge's own helpers (`rg` for search and `!grep`, the fzf file lister, the `git` queries behind `!ship`'s file list, debug-adapter discovery probes, image previews, the Files tab's `trash` command, the server's daily `git ls-remote` update check) | no |
 | Files `o` (open in the default app) | no - the OS launcher starts the app |
 
 A value overrides the inherited variable; an **empty value unsets it**

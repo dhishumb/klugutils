@@ -32,8 +32,10 @@ mod rules;
 mod runtime;
 mod search;
 mod server;
+mod session_switch;
 mod sysmon;
 mod term;
+mod update_check;
 mod whichkey;
 
 use std::sync::Arc;
@@ -134,6 +136,17 @@ fn main() -> color_eyre::Result<()> {
         }
         Some("--end-detached") => {
             return client::run(client::ClientMode::EndDetached);
+        }
+        Some("--check-update") => {
+            let runtime = Runtime::spawn();
+            let (config, _) = config_cmd::cli_config(runtime.handle().clone())?;
+            return match update_check::cli(&config.ui.update_remote) {
+                Ok(line) => {
+                    println!("{line}");
+                    Ok(())
+                }
+                Err(e) => Err(color_eyre::eyre::eyre!("update check: {e}")),
+            };
         }
         Some("--help") | Some("-h") => {
             print_help();
@@ -246,6 +259,7 @@ fn print_help() {
              kludge --attach <id>          Re-attach to a detached session.\n  \
              kludge --end <id>             End a session for good (closes it, not just detach).\n  \
              kludge --end-detached         End every session with no client attached.\n  \
+             kludge --check-update         Ask the install checkout's remote for a newer vX.Y.Z tag now.\n  \
              kludge --standalone           Run single-process, no server (escape hatch).\n  \
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc] | bundle export|import.\n  \

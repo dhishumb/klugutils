@@ -25,10 +25,54 @@ focused one.
 | `k` / `↑`     | Cursor up                                             |
 | `h` / `←`     | Up to parent directory                                |
 | `l` / `→` / `⏎` | Enter directory · open file in internal editor      |
-| `g` / `Home`  | Top of listing                                        |
+| `gg` / `Home` | Top of listing                                        |
 | `G` / `End`   | Bottom of listing                                     |
+| `g.`          | The root of the git repo this directory is in         |
+| `gh`          | Your home directory                                   |
+| `-`           | Back to the previous directory                        |
+| `L`           | Follow the symlink under the cursor to its target     |
 | `.`           | Toggle hidden files                                   |
 | `R`           | Refresh listing                                       |
+
+`~` stays the shell's system popup, so home is `gh` (yazi's key).
+
+## Filter and sort
+
+| Key     | Action                                                          |
+| ------- | --------------------------------------------------------------- |
+| `f`     | Filter this listing live: type to narrow (any case), `Up` / `Down` move, `Enter` keeps the filter, `Esc` drops it |
+| `Esc`   | In the listing: drop a kept filter (or stop a size count first) |
+| `s`     | Cycle the sort: name -> modified (newest first) -> size (largest first) -> extension |
+| `S`     | Reverse the sort (directories stay first)                       |
+
+The listing's bottom border shows the sort and the filter:
+`[size rev]  f:rs 3/40`. `[files] sort` is the starting sort; a reload
+changes it only when the setting does. The old `f` (fzf file jump) is
+gone - `<leader> f` / `F3` is the project-wide finder.
+
+## Bookmarks
+
+| Key       | Action                                                        |
+| --------- | ------------------------------------------------------------- |
+| `b{a-z}`  | Bookmark this directory under a letter                        |
+| `'`       | List the bookmarks (in the preview pane); a letter jumps, `Esc` closes |
+| `'{a-z}`  | Jump to that bookmark                                         |
+
+Bookmarks are yours, not a session's: they live in the database
+(`files/bookmarks`) and every session sees one set within a poll of
+the write. (`m` stays the entry mark, so setting a bookmark is `b`, not
+vim's `m`.)
+
+## Sizes and symlinks
+
+`z` counts the size of the entry under the cursor - or of every marked
+entry - on a worker; the row shows the running total (`d/  12.3M...`)
+and the final one (`d/  12.4M`). `Esc` stops a count in flight.
+
+A symlink lists with an `@` after its name (`docs@`, `build/@` for a
+link to a directory, which browses like one) and the preview's title
+starts with `-> <target>`. `L` follows it: into the directory it points
+at, or to the file it points at, selected in its directory.
 
 ## Multi-select
 
@@ -43,6 +87,9 @@ mark a run by hammering `m`; `M` marks every entry in the directory
 | `m`      | Toggle mark on entry · advances cursor          |
 | `M`      | Mark every entry here; again unmarks them       |
 | `u`      | Clear all marks                                 |
+
+Marks apply to every bulk operation: yank / cut, `dd` / `D` / `X`,
+`r` (bulk rename) and `z` (sizes).
 
 ## Yank / cut / paste
 
@@ -60,10 +107,27 @@ Paste lands new copies under unique names if a collision exists
 | Key   | Action                                                          |
 | ----- | --------------------------------------------------------------- |
 | `a`   | Create new file (or directory if name ends with `/`)            |
-| `r`   | Rename the cursor entry                                         |
-| `dd`  | Delete the cursor entry (with `y/n` confirm)                    |
+| `r`   | Rename the cursor entry; with marks, bulk rename (below)        |
+| `dd` / `D` | Move the marked entries - or the cursor entry - to the trash, after one `y/n` confirm naming the count (`3 items ? (y/n)`) |
+| `X`   | Delete the marked entries - or the cursor entry - for good: type `yes` + `Enter` (anything else keeps them) |
 
 Each opens a footer prompt — `Esc` cancels, `Enter` submits.
+
+**The trash** (`[files] trash = true`, the default): on macOS
+`~/.Trash` (the `trash` command when it is on `PATH`, so Finder's "put
+back" works; else a move with a unique name), elsewhere the XDG trash
+(`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`: the file under
+`files/`, a `.trashinfo` under `info/`). `[files] trash = false` makes
+`dd` / `D` delete for good too.
+
+**Bulk rename** (`r` with marks): the marked names open in a scratch
+vim buffer in the preview pane, one per line. Edit them with the usual
+vim keys; `:wq` renames every changed line, `:q!` (or `Esc` on an
+unchanged buffer) cancels. Before anything moves it refuses a deleted
+or added line (no deletes from rename), an empty name, a name with a
+`/`, a name given twice, and a name that already exists and is not one
+of the entries being renamed - the buffer stays open with the reason.
+Swaps (`a` <-> `b`) work: everything moves to a temporary name first.
 
 ## Open files
 
@@ -83,18 +147,16 @@ can't sensibly be rendered in a terminal.
 the child runs, kludge releases the alternate-screen / raw-mode and
 restores them on return.
 
-## Fuzzy navigation (`fzf`)
+## Fuzzy grep (`fzf`)
 
 | Key | Action                                                            |
 | --- | ----------------------------------------------------------------- |
-| `f` | Fuzzy-find files under cwd via `fzf`                              |
 | `/` | Fuzzy-grep text under cwd via `fzf` (uses `rg` if available)      |
 
-Both keys suspend the TUI, hand control to fzf, capture the selection,
-and route the cursor to the picked file — no manual navigation needed.
-
-External binaries used (must be on `$PATH`): `fzf`, `fd` (or `find`),
-`rg` (or `grep`). Missing `fzf` makes the keys no-op.
+It suspends the TUI, hands control to fzf, captures the selection, and
+routes the cursor to the picked file. External binaries used (must be on
+`$PATH`): `fzf`, `rg` (or `grep`). Missing `fzf` makes the key a no-op.
+For files by name, `<leader> f` / `F3` opens the workspace search.
 
 ## Internal modal editor
 
@@ -150,7 +212,8 @@ protocols — kludge will show a fallback message in that case.
 ## Help modal
 
 Press `?` for the keybinding reference. It opens on **Here:
-browse** (or `inline edit`, `name prompt`, `delete?`): the keys of
+browse** (or `inline edit`, `name prompt`, `delete?`, `delete for
+good?`, `filter`, `bookmarks`, `bulk rename`): the keys of
 the state you are in, described in full. The tab's most-used keys
 follow as their own category; `j`/`k` moves and `h`/`l` browses the rest,
 or press `/` to fuzzy-search every binding with the matches

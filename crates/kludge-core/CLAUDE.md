@@ -571,6 +571,8 @@ Lists every globally addressable thing:
   process popup, focus chat, cycle chat/terminal, suspend to shell,
   tab next/prev, quit, palette (self), **Set app profile...**
   (`Action::ProfilePick`, keymap `profile.pick`: the profile picker).
+  **Switch session...** (`Action::SessionSwitch`, `session.switch`),
+  **Dismiss update notice** (`Action::UpdateDismiss`, `update.dismiss`).
   `Action::GoTab(name)` (keymap `tab.<name>`, any `DEFAULT_TABS` name,
   `explorer` = `files`) is bindable but no palette row - the Tabs rows
   cover it. The built-in `keymaps` document binds `ctrl+e g h l n t y`
@@ -729,6 +731,74 @@ footer `Enter set app profile  Esc cancel` / `Enter pin  Esc cancel`.
 Tests: `profile_picker::tests`, `picker_tests` (leader, editor chord,
 palette pin, `q` closes the picker not the app) and the glyph guard's
 `profile-picker` screen (on the overlay background).
+
+## Session switcher (`<leader> <leader> <leader>`)
+
+`crates/kludge-core/src/session_switch.rs`, `App::session_switch:
+Option<SessionSwitcher>` - per session, like every overlay. Opened by
+the shell's third leader (`GlobalChord::SessionSwitch`; the tab group's
+sheet lists `Space  sessions`, which `which_key_pending`'s tab-letter
+filter keeps), the palette's "Switch session..." and the keymap action
+`session.switch` (`Action::SessionSwitch`), and
+`TabAction::OpenSessionSwitcher` (for the editor, which does not post
+it yet: its own leader keeps the tab group on a third press - a
+follow-up in `kludge-tab-editor`). Rows: `> id state this tab age cwd`
+from `Frontend::sessions()` - the server's `Registry::list()` read in
+`WireFrontend` (no I/O, no client round trip); `None` standalone, where
+the one row is this session (`App::started` for its age) and the title
+says `standalone: no server`. It owns every key while up (checked after
+the profile picker): `j`/`k`, `g`/`G`, `Enter` (this session: close; an
+attached one: refused with a note; a detached one:
+`SessionOp::Switch`), `n` (`SessionOp::New { cwd, shell }` of this
+session), `d` + `y` (a detached one: `SessionOp::End`), `R` re-read,
+`Esc` / `q` close. `handle_key` is pure and returns
+`SwitchOutcome::Op`; `App::run` hands the op to the frontend between
+events (`service_session_switch`, which also refreshes the list when
+`wants_list` and shows `Frontend::take_session_note` - a switch the
+reader refused - reopening the switcher). `WireFrontend::session_op`:
+`Switch` checks the target and sends `ServerMsg::SwitchTo` (the move
+itself is the reader's `hand_over`, see `kludge-ipc`); `New` spawns a
+session for this client's caps and registers it, then sends `SwitchTo`;
+`End` calls `SessionHandle::end` on a detached one. Standalone answers
+every op with `frontend::NEEDS_DAEMON`. A successful switch closes the
+switcher, so the session left behind shows its tab when someone comes
+back. Tests: `session_switch::tests` (pure keys / rows),
+`app::session_switch_tests` (the third leader, the sheet row, standalone
+`n` / `d`, palette, keymap, `TabAction`, help rows),
+`server::tests::the_switcher_moves_the_client_and_starts_and_ends_sessions`
+(two sessions, a fake client that answers `SwitchTo`: `j Enter` moves
+it, A stays registered detached; `n` starts C in B's cwd; `d y` ends
+A), `a_switch_to_an_attached_session_is_refused`,
+`probe_switcher_open_with_20_sessions` (PROBE), the glyph guard's
+`session-switch` screen.
+
+## Update check (`update_check.rs`)
+
+`Services::update: Arc<UpdateCheck>` - one per server. Every session's
+`poll_async` calls `maybe_start(now, [ui] update_check, remote, version)`:
+one lock when nothing is due (`due`: never ran, or 24 h since the last
+start - in memory, so a restart checks again). The remote is `[ui]
+update_remote`, else the checkout in `~/.kludge/install.json` (written by
+`scripts/install.sh` from a git checkout), asked as `git -C <checkout>
+ls-remote --tags origin`; no remote counts as that day's check. The
+check runs on a `kludge-update-check` thread with `GIT_TERMINAL_PROMPT=0`
+/ ssh `BatchMode` and a 60 s kill; an error is one server-log line and
+nothing shown. `newest_tag` takes the highest `vX.Y.Z` (numeric; `^{}`
+and pre-releases ignored); newer than `CARGO_PKG_VERSION` sets the
+notice `vX.Y.Z available: git fetch --tags && git checkout vX.Y.Z &&
+./scripts/install.sh --upgrade`, which `render_status_row` draws in
+place of the tab-group hint (yellow) until `dismiss` - the palette's
+"Dismiss update notice" / keymap `update.dismiss`, server-wide, for that
+version. `kludge --check-update` (`update_check::cli`) runs the same
+check now and prints the line. Tests never touch the network: every
+`UpdateCheck::default()` built under `cfg(test)` is off, and
+`update_check::tests` use `UpdateCheck::live()` against a local bare
+repo with tags (`a_newer_tag_shows_once_a_day_until_dismissed`: newer ->
+the line; same version -> nothing; no remote -> nothing; the injected
+clock: once per day; a bad remote -> nothing; the `install.json`
+checkout's origin). App side: `session_switch_tests::
+the_update_notice_shows_until_dismissed`, glyph screen
+`shell:update-notice`.
 
 ## Workspace search (`<leader> f` · `<leader> /` · `F3`)
 
@@ -1039,6 +1109,9 @@ can't be a task), `kludge-session-N-writer` and, per attached client,
 Notes tab's `kludge-notes-vault` (one per `[notes] vault` folder, for
 the process; with its `notify` watcher), `kludge-notes-walk` (the
 workspace file list for code links, once) and `kludge-notes-import`, and
+`kludge-update-check` (once a day), the Files tab's
+`kludge-bookmark-{read,save}` and `kludge-files-size`,
+`kludge-chat-prepare`, `kludge-chat-retrieve`, `kludge-pty-reader` and
 the search modal's `kludge-search-{walk,grep,semantic,ask,preview}`
 (`search::spawn_named`). Foreign ones: `notify-rs fsevents loop` (the
 coder index's file watcher, once a project is indexed) and unnamed

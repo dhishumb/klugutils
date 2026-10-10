@@ -124,6 +124,19 @@ mkdir -p "$BIN_DIR"
 install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
 ok "installed $BIN_DIR/kludge"
 
+# 2b. Record the checkout this install came from, for the server's daily
+# update check (`[ui] update_check`: `git ls-remote --tags` against this
+# checkout's origin; `kludge --check-update` asks now). Only a git
+# checkout is recorded - a release tarball has no remote to ask.
+if [[ -e "$REPO_ROOT/.git" ]]; then
+    mkdir -p "$KLUDGE_DIR"
+    esc_root="${REPO_ROOT//\\/\\\\}"
+    esc_root="${esc_root//\"/\\\"}"
+    printf '{"checkout": "%s", "installed_at": "%s"}\n' \
+        "$esc_root" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$KLUDGE_DIR/install.json"
+    ok "recorded the checkout in $KLUDGE_DIR/install.json (update check)"
+fi
+
 # 3a. Stop a server left running by the previous install.
 #
 # kludge is a daemon plus thin clients, and the two handshake on a

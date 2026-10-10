@@ -346,6 +346,9 @@ pub enum TabAction {
     /// Open the shell's profile picker (`<leader> p` / `<leader> P`), for
     /// the editor, which owns the leader while a buffer is open.
     OpenProfilePicker,
+    /// Open the shell's session switcher (`<leader> <leader> <leader>`):
+    /// the server's sessions; `Enter` moves this client to one.
+    OpenSessionSwitcher,
     /// Bring the tab with this `[ui] tabs` name (`"editor"`, `"git"`,
     /// `"files"`, ...) forward, building it on first use: the
     /// `<leader> <leader> <letter>` chords ([`GlobalChord::GoTab`]) posted

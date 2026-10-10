@@ -143,7 +143,8 @@ to hand-edit. See [`init`](#init) below.
 [editor]  # editor tab, plus the detached-session cache shed
 [lsp]     # language-server lifecycle
 [search]  # workspace search modal: Ask agent, exclusions
-[ui]      # overlay background, tab order, quit confirm
+[ui]      # overlay background, tab order, quit confirm, update check
+[files]   # the Files tab: trash, starting sort
 [profiles] # the profile (KEY=value set) a session starts on
 ```
 
@@ -421,6 +422,8 @@ the next `!index` (or `i` in the modal). `!reload` applies a change.
 | `tabs` | list of strings | `["editor", "git", "http", "cloud", "notes", "settings", "files"]` | The tab bar's order, and so what the digit keys jump to. Names are case-insensitive (`explorer` works for `files`) |
 | `confirm_quit` | bool | `true` | `q` asks first: a one-line confirm over the bottom row of the tab (`end this session? ...`, or `quit kludge? ...` with `--standalone`). `y` or a second `q` confirms; `Esc` or any other key stays and is not acted on. `false` quits at once |
 | `markdown_viewer` | string | `"mdx"` | External markdown viewer: `O` on a markdown file in Files, `O` on a note in Notes (exported to a temp `.md`) and `:preview!` / `<leader> m o` in the Editor run `<viewer> <path>` detached, with the session's profile env. Words split on spaces (`"glow -p"`). Not on `PATH`: the OS opener (`open` / `xdg-open`), and the status line says `mdx not found: opened with open`. Empty: the OS opener only. Applies on `!reload` |
+| `update_check` | bool | `true` | Once a day per server, on a worker: `git ls-remote --tags` against the install checkout's `origin` (the path `scripts/install.sh` records in `~/.kludge/install.json`). A `vX.Y.Z` newer than the running version puts `vX.Y.Z available: git fetch --tags && git checkout vX.Y.Z && ./scripts/install.sh --upgrade` on the status row until dismissed (F4 > "Dismiss update notice", keymap `update.dismiss`; server-wide, for that version). No network or no remote: nothing shown, one line in the server log. `kludge --check-update` asks now |
+| `update_remote` | string | `""` | The remote the update check asks instead (a URL or a path). Empty: the recorded checkout's `origin` |
 
 kludge paints no background anywhere else, so tabs keep the terminal's
 own palette. An overlay cleared to the *default* background is
@@ -442,6 +445,13 @@ running sessions keep their order - open a new terminal (or `kludge
 [ui]
 tabs = ["files", "editor", "git"]   # Files first; HTTP, Cloud, Notes, Settings follow
 ```
+
+## `[files]`
+
+| Key     | Type   | Default  | Effect |
+| ------- | ------ | -------- | ------ |
+| `trash` | bool   | `true`   | `dd` / `D` move to the OS trash: `~/.Trash` on macOS (the `trash` command when on `PATH`), the XDG trash (`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`) elsewhere. `X` is the permanent delete (type `yes`). `false`: `dd` / `D` delete for good too |
+| `sort`  | string | `"name"` | The listing's starting sort: `name`, `modified` (newest first), `size` (largest first) or `extension`. Directories always come first; `s` cycles and `S` reverses in the tab. A reload re-applies it only when the value changed |
 
 ## `[cloud]`
 

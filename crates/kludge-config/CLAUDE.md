@@ -88,6 +88,13 @@ no-op.
   `{file}` filled in; the tab validates keys against its built-ins
   (`kludge-tab-git` `ops::custom::validate`). Test:
   `git_commands_default_empty_and_parse`.
+- `[files]` — `FilesConfig { trash (true), sort ("name") }`: the Files
+  tab's `dd` / `D` go to the OS trash (`X` is the permanent delete), and
+  its starting sort (`name` / `modified` / `size` / `extension`).
+- `[ui] update_check` (true) / `update_remote` ("") — the server's daily
+  `git ls-remote --tags` against the install checkout (`~/.kludge/
+  install.json`) or the given remote; `kludge-core`'s `update_check.rs`.
+  Test: `files_and_update_check_defaults` (struct = `DEFAULT_TOML`).
 - `[http]` — `watch_linked` (default `false`): the HTTP tab watches
   collections linked to Bruno folders and re-reads one when its files
   change (`R` re-reads either way); `tree_start` (`TreeStart`:

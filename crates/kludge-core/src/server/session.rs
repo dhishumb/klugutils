@@ -19,7 +19,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
@@ -32,7 +32,7 @@ use ratatui::Terminal;
 use ratatui_image::picker::{Picker, ProtocolType};
 
 use crate::app::{App, Services};
-use crate::frontend::{Frontend, OpOutcome};
+use crate::frontend::{Frontend, OpOutcome, SessionOp};
 use crate::server::Registry;
 
 /// What reaches the session thread. Client messages arrive wrapped;
@@ -47,6 +47,9 @@ enum SessionInput {
     /// `App` — tabs, buffers, debug session — is dropped, and an
     /// attached client is told to quit.
     End,
+    /// This session's client asked to move (`ClientMsg::Switch`) and the
+    /// reader refused: the client stays; the switcher shows why.
+    SwitchRefused(String),
 }
 
 /// The tab in front and the tabs built, for `kludge --list` / `kludge
@@ -71,6 +74,9 @@ pub struct SessionHandle {
     active_tab: Arc<Mutex<TabSummary>>,
     /// Editor buffers open, for `kludge --list`. Updated on each draw.
     buffers: Arc<AtomicU32>,
+    /// The registry, for a reader handing its client to another session
+    /// (`ClientMsg::Switch`). Weak: the registry holds this handle.
+    registry: Weak<Registry>,
 }
 
 impl SessionHandle {
@@ -108,21 +114,67 @@ impl SessionHandle {
     /// pumps the client's messages into the session loop. Called both
     /// for a brand-new session and for a re-attach.
     pub fn attach_client(&self, reader: UnixStream, writer: UnixStream, caps: TermCaps) {
-        *self.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         self.attached.store(true, Ordering::Relaxed);
-        let _ = self.input_tx.send(SessionInput::Attached(caps));
+        self.bind(reader, writer, caps);
+    }
+
+    /// [`SessionHandle::attach_client`] only when no client is attached
+    /// (checked and claimed in one step); else the streams come back.
+    #[allow(clippy::result_large_err)]
+    pub fn try_attach_client(
+        &self,
+        reader: UnixStream,
+        writer: UnixStream,
+        caps: TermCaps,
+    ) -> Result<(), (UnixStream, UnixStream)> {
+        if self
+            .attached
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err((reader, writer));
+        }
+        self.bind(reader, writer, caps);
+        Ok(())
+    }
+
+    fn bind(&self, reader: UnixStream, writer: UnixStream, caps: TermCaps) {
+        *self.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+        let _ = self.input_tx.send(SessionInput::Attached(caps.clone()));
 
         let tx = self.input_tx.clone();
         let attached = self.attached.clone();
         let out = self.out.clone();
+        let registry = self.registry.clone();
+        let id = self.id;
         std::thread::Builder::new()
             .name(format!("kludge-session-{}-reader", self.id))
             .spawn(move || {
                 let mut reader = reader;
+                // The client's terminal as it is now, for a switch.
+                let mut caps = caps;
                 loop {
                     match kludge_ipc::read_msg::<_, ClientMsg>(&mut reader) {
                         Ok(ClientMsg::Bye) | Ok(ClientMsg::Detach) => break,
+                        Ok(ClientMsg::Switch(to)) => {
+                            match hand_over(&registry, id, to, reader, &out, &caps) {
+                                // The client is the other session's now;
+                                // this one carries on detached.
+                                Ok(()) => {
+                                    attached.store(false, Ordering::Relaxed);
+                                    let _ = tx.send(SessionInput::Detached);
+                                    return;
+                                }
+                                Err((back, reason)) => {
+                                    reader = back;
+                                    let _ = tx.send(SessionInput::SwitchRefused(reason));
+                                }
+                            }
+                        }
                         Ok(msg) => {
+                            if let ClientMsg::Resize { cols, rows } = &msg {
+                                (caps.cols, caps.rows) = (*cols, *rows);
+                            }
                             if tx.send(SessionInput::Client(msg)).is_err() {
                                 // Session thread is gone.
                                 return;
@@ -139,6 +191,47 @@ impl SessionHandle {
                 let _ = tx.send(SessionInput::Detached);
             })
             .ok();
+    }
+}
+
+/// `ClientMsg::Switch(to)` read by session `from`'s reader: give this
+/// client (`reader` and the write half in `out`) to session `to`, exactly
+/// as `--attach` binds one - `Attached { session_id }`, then the target's
+/// full repaint. Refused (the reader back, and why) when `to` is gone,
+/// is `from`, or has a client already.
+fn hand_over(
+    registry: &Weak<Registry>,
+    from: SessionId,
+    to: SessionId,
+    reader: UnixStream,
+    out: &Arc<Mutex<Option<UnixStream>>>,
+    caps: &TermCaps,
+) -> Result<(), (UnixStream, String)> {
+    let Some(target) = registry.upgrade().and_then(|r| r.get(to)) else {
+        return Err((reader, format!("no session {to}")));
+    };
+    if to == from {
+        return Err((reader, format!("already in session {to}")));
+    }
+    if target.attached() {
+        return Err((reader, format!("session {to} is attached to another client")));
+    }
+    let Some(mut writer) = out.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return Err((reader, "this client is gone".into()));
+    };
+    if kludge_ipc::write_msg(&mut writer, &ServerMsg::Attached { session_id: to }).is_err() {
+        return Err((reader, "this client is gone".into()));
+    }
+    match target.try_attach_client(reader, writer, caps.clone()) {
+        Ok(()) => {
+            eprintln!("kludge server: a client moved from session {from} to session {to}");
+            Ok(())
+        }
+        Err((reader, writer)) => {
+            // Lost a race to another client: stay here.
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+            Err((reader, format!("session {to} is attached to another client")))
+        }
     }
 }
 
@@ -169,6 +262,7 @@ pub fn spawn_session(
         attached: attached.clone(),
         active_tab: active_tab.clone(),
         buffers: buffers.clone(),
+        registry: Arc::downgrade(&registry),
     });
 
     // Writer thread: drains rendered frames and writes them to
@@ -200,10 +294,15 @@ pub fn spawn_session(
         std::thread::Builder::new()
             .name(format!("kludge-session-{id}"))
             .spawn(move || {
+                let control = SessionControl {
+                    registry: registry.clone(),
+                    services: services.clone(),
+                    shutdown: shutdown.clone(),
+                };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_session(
                         id, ctx, caps, services, input_rx, frame_tx, attached, active_tab, buffers,
-                        shutdown,
+                        shutdown, control,
                     )
                 }));
                 match result {
@@ -241,6 +340,7 @@ fn run_session(
     active_tab: Arc<Mutex<TabSummary>>,
     buffers: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
+    control: SessionControl,
 ) -> io::Result<()> {
     let picker = picker_from_caps(&caps);
     let mut app = App::new_session(services, picker, ctx);
@@ -250,6 +350,7 @@ fn run_session(
         WireBackend::new(caps.cols.max(1), caps.rows.max(1), frame_tx),
         caps.glyph_widths.clone(),
     );
+    let last_caps = caps.clone();
     // `WireBackend::Error` is `Infallible`, so this can only be `Ok`.
     let terminal = Terminal::new(backend).expect("WireBackend construction is infallible");
 
@@ -266,6 +367,9 @@ fn run_session(
         finished: false,
         redraw_pending: true,
         open_tab: None,
+        control,
+        caps: last_caps,
+        session_note: None,
     };
     app.run(&mut fe)
 }
@@ -300,6 +404,14 @@ fn picker_from_caps(caps: &TermCaps) -> Picker {
     picker
 }
 
+/// What a session needs to list, start, end and switch sessions (the
+/// session switcher).
+struct SessionControl {
+    registry: Arc<Registry>,
+    services: Arc<Services>,
+    shutdown: Arc<AtomicBool>,
+}
+
 /// The server side of a client connection, as the session loop sees it.
 struct WireFrontend {
     id: SessionId,
@@ -319,6 +431,13 @@ struct WireFrontend {
     redraw_pending: bool,
     /// A `ClientMsg::OpenTab` waiting for the app loop.
     open_tab: Option<String>,
+    /// The registry and shared layers, for the session switcher.
+    control: SessionControl,
+    /// The attached client's terminal (a new session from the switcher
+    /// is spawned for it).
+    caps: TermCaps,
+    /// A refused switch, for the switcher.
+    session_note: Option<String>,
 }
 
 impl WireFrontend {
@@ -328,6 +447,7 @@ impl WireFrontend {
         match msg {
             SessionInput::Client(ClientMsg::Input(ev)) => Some(ev),
             SessionInput::Client(ClientMsg::Resize { cols, rows }) => {
+                (self.caps.cols, self.caps.rows) = (cols, rows);
                 self.apply_size(cols, rows);
                 // Tabs that lay out against the terminal size want to
                 // hear about this too.
@@ -335,6 +455,7 @@ impl WireFrontend {
             }
             SessionInput::Attached(caps) => {
                 self.attached.store(true, Ordering::Relaxed);
+                self.caps = caps.clone();
                 eprintln!(
                     "kludge server: session {} glyph widths: {}",
                     self.id,
@@ -358,6 +479,10 @@ impl WireFrontend {
                 self.finished = true;
                 None
             }
+            SessionInput::SwitchRefused(reason) => {
+                self.session_note = Some(reason);
+                None
+            }
             // `OpResult` outside `run_op` means the client answered an
             // op we already gave up on. Nothing to do.
             SessionInput::Client(ClientMsg::OpResult { .. }) => None,
@@ -369,6 +494,8 @@ impl WireFrontend {
             // Handshake messages belong to the accept path, never to an
             // attached client's stream.
             SessionInput::Client(ClientMsg::Hello { .. } | ClientMsg::Caps(_)) => None,
+            // The reader acts on a switch itself; it never forwards one.
+            SessionInput::Client(ClientMsg::Switch(_)) => None,
             SessionInput::Client(ClientMsg::Detach) | SessionInput::Client(ClientMsg::Bye) => {
                 self.attached.store(false, Ordering::Relaxed);
                 None
@@ -527,6 +654,77 @@ impl Frontend for WireFrontend {
 
     fn take_open_tab(&mut self) -> Option<String> {
         self.open_tab.take()
+    }
+
+    fn sessions(&mut self) -> Option<Vec<SessionInfo>> {
+        Some(self.control.registry.list())
+    }
+
+    fn session_id(&self) -> Option<SessionId> {
+        Some(self.id)
+    }
+
+    fn session_op(&mut self, op: SessionOp) -> Result<String, String> {
+        let reg = self.control.registry.clone();
+        match op {
+            SessionOp::Switch(to) => {
+                let target = reg.get(to).ok_or_else(|| format!("no session {to}"))?;
+                if to == self.id {
+                    return Err(format!("already in session {to}"));
+                }
+                if target.attached() {
+                    return Err(format!("session {to} is attached to another client"));
+                }
+                if !self.attached.load(Ordering::Relaxed) {
+                    return Err("no client to move".into());
+                }
+                // The client answers with `ClientMsg::Switch`; this
+                // session's reader then hands it over.
+                self.terminal
+                    .backend_mut()
+                    .inner_mut()
+                    .send(ServerMsg::SwitchTo { id: to });
+                Ok(format!("switching to session {to}"))
+            }
+            SessionOp::New { cwd, shell } => {
+                if !self.attached.load(Ordering::Relaxed) {
+                    return Err("no client to move".into());
+                }
+                let id = reg.allocate_id();
+                let ctx = SessionCtx::new(cwd.clone(), shell);
+                let handle = spawn_session(
+                    id,
+                    cwd,
+                    ctx,
+                    self.caps.clone(),
+                    self.control.services.clone(),
+                    reg.clone(),
+                    self.control.shutdown.clone(),
+                );
+                reg.insert(handle);
+                self.terminal
+                    .backend_mut()
+                    .inner_mut()
+                    .send(ServerMsg::SwitchTo { id });
+                Ok(format!("started session {id}; switching"))
+            }
+            SessionOp::End(id) => {
+                let target = reg.get(id).ok_or_else(|| format!("no session {id}"))?;
+                if id == self.id {
+                    return Err("this session: q ends it".into());
+                }
+                if target.attached() {
+                    return Err(format!("session {id} has a client: only a detached one ends here"));
+                }
+                target.end();
+                eprintln!("kludge server: session {id} ended from session {}'s switcher", self.id);
+                Ok(format!("ending session {id}"))
+            }
+        }
+    }
+
+    fn take_session_note(&mut self) -> Option<String> {
+        self.session_note.take()
     }
 
     fn finished(&self) -> bool {

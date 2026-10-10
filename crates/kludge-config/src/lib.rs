@@ -36,6 +36,8 @@ pub struct Config {
     pub git: GitConfig,
     pub editor: EditorConfig,
     pub explorer: ExplorerConfig,
+    /// `[files]` - the Files tab's behaviour (trash, sort).
+    pub files: FilesConfig,
     pub search: SearchConfig,
     pub ui: UiConfig,
     pub lsp: LspConfig,
@@ -220,6 +222,15 @@ pub struct UiConfig {
     /// <path>` detached. Not on `PATH`: the OS opener (`open` /
     /// `xdg-open`) instead. Empty: the OS opener only.
     pub markdown_viewer: String,
+    /// Once a day the server asks the install checkout's remote for its
+    /// tags (`git ls-remote --tags`, on a worker) and, when a newer
+    /// `vX.Y.Z` than the running one exists, puts a one-line upgrade hint
+    /// on the status row until dismissed. `false`: never asks.
+    pub update_check: bool,
+    /// The remote the update check asks (a URL or a path). Empty: the
+    /// `origin` of the checkout `scripts/install.sh` recorded in
+    /// `~/.kludge/install.json`.
+    pub update_remote: String,
 }
 
 /// Default for `[ui] markdown_viewer`.
@@ -238,6 +249,8 @@ impl Default for UiConfig {
             confirm_quit: true,
             tab_bar: false,
             markdown_viewer: DEFAULT_MARKDOWN_VIEWER.into(),
+            update_check: true,
+            update_remote: String::new(),
         }
     }
 }
@@ -667,6 +680,29 @@ impl Default for ExplorerConfig {
     fn default() -> Self {
         Self {
             image_protocol: "auto".into(),
+        }
+    }
+}
+
+/// `[files]` - the Files tab.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesConfig {
+    /// `dd` / `D` move to the OS trash (macOS `~/.Trash`, the XDG trash
+    /// elsewhere); `X` is the permanent delete. `false`: `dd` / `D`
+    /// delete for good too (after the y / n confirm).
+    pub trash: bool,
+    /// The listing's starting sort: `name` (default), `modified`, `size`
+    /// or `extension`. Directories always come first; `s` cycles and `S`
+    /// reverses in the tab.
+    pub sort: String,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            trash: true,
+            sort: "name".into(),
         }
     }
 }
@@ -1200,6 +1236,7 @@ impl Default for Config {
             git: GitConfig::default(),
             editor: EditorConfig::default(),
             explorer: ExplorerConfig::default(),
+            files: FilesConfig::default(),
             search: SearchConfig::default(),
             ui: UiConfig::default(),
             lsp: LspConfig::default(),
@@ -1666,6 +1703,17 @@ templates = "templates"
 #   "halfblocks" - universal colored-block fallback
 image_protocol = "auto"
 
+# Files tab behaviour.
+[files]
+# dd / D move the entry (or the marked entries) to the OS trash: ~/.Trash
+# on macOS (the `trash` command when it is on PATH), the XDG trash
+# (~/.local/share/Trash) elsewhere. X deletes for good after you type
+# `yes`. false: dd / D delete for good too (after the y / n confirm).
+trash = true
+# The listing's starting sort: "name", "modified", "size" or "extension".
+# Directories always come first. s cycles, S reverses (shown in the title).
+sort = "name"
+
 # Workspace search modal (<leader> f | <leader> / | F3).
 [search]
 # Agent that answers Ask mode - one-shot, off the chat transcript.
@@ -1706,6 +1754,16 @@ tab_bar = false
 # OS opener (open / xdg-open) and the status line says so. Empty: the OS
 # opener only.
 markdown_viewer = "mdx"
+# Once a day the server runs `git ls-remote --tags` against the checkout
+# you installed from (recorded by scripts/install.sh in
+# ~/.kludge/install.json) and, when a newer vX.Y.Z tag exists, shows the
+# upgrade command on the status row until dismissed (palette: "Dismiss
+# update notice"). No network: nothing is shown. `kludge --check-update`
+# asks now. false: never asks.
+update_check = true
+# The remote to ask instead of the install checkout's origin (a URL or a
+# path). Empty: the recorded checkout's origin.
+update_remote = ""
 
 # Profiles: named KEY=value sets in two parts - [http] (the HTTP tab's
 # {{KEY}}: base URLs, tokens) and [env] (exported to what the session
@@ -2305,6 +2363,26 @@ mod tests {
         assert_eq!(d.idle_unload_minutes, 5);
         assert_eq!(cfg.router.embeddings.threads, 4);
         assert_eq!(d.threads, 4);
+    }
+
+    /// `[files]` (trash on, sort by name) and the `[ui]` update check (on,
+    /// no remote override): the structs and DEFAULT_TOML agree.
+    #[test]
+    fn files_and_update_check_defaults() {
+        let d = Config::default();
+        assert!(d.files.trash);
+        assert_eq!(d.files.sort, "name");
+        assert!(d.ui.update_check);
+        assert!(d.ui.update_remote.is_empty());
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        assert_eq!(cfg.files.trash, d.files.trash);
+        assert_eq!(cfg.files.sort, d.files.sort);
+        assert_eq!(cfg.ui.update_check, d.ui.update_check);
+        assert_eq!(cfg.ui.update_remote, d.ui.update_remote);
+        let off: Config =
+            toml::from_str("[files]\ntrash = false\nsort = \"size\"\n[ui]\nupdate_check = false\n")
+                .unwrap();
+        assert!(!off.files.trash && off.files.sort == "size" && !off.ui.update_check);
     }
 
     /// Every editor-decoration field defaults as documented, and

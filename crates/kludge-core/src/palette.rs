@@ -232,6 +232,16 @@ pub fn build_entries(
             kind: PaletteKind::App(Action::WhichKey),
         },
         PaletteEntry {
+            label: "Switch session...".into(),
+            hint: "move this terminal to another session | <leader> <leader> <leader>".into(),
+            kind: PaletteKind::App(Action::SessionSwitch),
+        },
+        PaletteEntry {
+            label: "Dismiss update notice".into(),
+            hint: "hide the vX.Y.Z available line on the status row | update.dismiss".into(),
+            kind: PaletteKind::App(Action::UpdateDismiss),
+        },
+        PaletteEntry {
             label: "End this session".into(),
             hint: "closes it for good, not just detach | session.end".into(),
             kind: PaletteKind::App(Action::EndSession),

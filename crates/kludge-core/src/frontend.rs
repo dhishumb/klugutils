@@ -24,11 +24,26 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use kludge_ipc::{ClientOp, NormalizingBackend};
+use kludge_ipc::{ClientOp, NormalizingBackend, SessionId, SessionInfo};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 
 use crate::app::App;
+
+/// What the session switcher asks the server to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionOp {
+    /// Move this client to session `id` (it must be detached).
+    Switch(SessionId),
+    /// Start a session in `cwd` and move this client to it.
+    New { cwd: std::path::PathBuf, shell: String },
+    /// End session `id` (a detached one) for good.
+    End(SessionId),
+}
+
+/// The answer standalone gives every [`SessionOp`].
+pub const NEEDS_DAEMON: &str =
+    "switching sessions needs the server: run kludge without --standalone";
 
 /// Result of a [`ClientOp`] that ran against a real terminal.
 #[derive(Debug, Clone, Default)]
@@ -71,6 +86,29 @@ pub trait Frontend {
     /// A tab the client asked to bring forward (`ClientMsg::OpenTab`),
     /// once. Standalone has no client to ask.
     fn take_open_tab(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The server's sessions, for the session switcher; `None` with no
+    /// server (standalone: this process is the only session).
+    fn sessions(&mut self) -> Option<Vec<SessionInfo>> {
+        None
+    }
+
+    /// This session's id under the server.
+    fn session_id(&self) -> Option<SessionId> {
+        None
+    }
+
+    /// Ask the server to switch / start / end a session. `Ok` is the line
+    /// the switcher shows; a switch finishes when the client answers (a
+    /// refusal then arrives through [`Frontend::take_session_note`]).
+    fn session_op(&mut self, _op: SessionOp) -> Result<String, String> {
+        Err(NEEDS_DAEMON.into())
+    }
+
+    /// A note from the server about a switch that did not happen, once.
+    fn take_session_note(&mut self) -> Option<String> {
         None
     }
 

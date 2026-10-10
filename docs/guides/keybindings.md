@@ -30,6 +30,7 @@ the old bar back across the top (and drops the status row).
 | `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`5`, Notes `1`–`2`, for their views; a focused text viewer takes every digit as a count - see below) |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
 | `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring a tab forward by letter: Editor / Git / HTTP / Cloud / Notes / Settings / Files — every tab, an editor buffer included; the second leader press shows the letters on the which-key sheet |
+| `<leader> <leader> <leader>` | Session switcher: the server's sessions (id, tab in front, cwd, attached / detached, age); `Enter` moves this terminal to a detached one, `n` starts one here, `d` ends a detached one (`y`), `R` re-reads, `Esc` closes. Also F4 > "Switch session...", keymap `session.switch`. Not from inside an editor buffer yet (the editor's own leader keeps the tab group there) |
 | `F3`           | Workspace search modal, from anywhere               |
 | `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
 | `i`            | Focus chat input                                    |
@@ -129,15 +130,23 @@ searches back (`F1` still opens help); leave it (`h` at column 0, `Esc`,
 | `k` / `↑`          | Cursor up                                       |
 | `h` / `←`          | Up to parent directory                          |
 | `l` / `→` / `⏎`    | Enter directory · open file in internal editor  |
-| `g` / `Home`       | Top of listing                                  |
+| `gg` / `Home`      | Top of listing                                  |
 | `G` / `End`        | Bottom of listing                               |
+| `g.`               | The root of the git repo this directory is in   |
+| `gh`               | Home directory (`~` is the shell's popup)       |
+| `-`                | Back to the previous directory                  |
+| `f`                | Filter the listing live (`Enter` keeps, `Esc` clears) |
+| `s` / `S`          | Cycle the sort name / modified / size / extension; reverse it (directories stay first) |
+| `b{a-z}`           | Bookmark this directory (shared by every session) |
+| `'` / `'{a-z}`     | List the bookmarks / jump to one                |
+| `z`                | Count the size of the entry (or the marked ones) on a worker; `Esc` stops |
+| `L`                | Follow the symlink under the cursor (an `@` after the name) |
 | `.`                | Toggle hidden files                             |
 | `R`                | Refresh listing                                 |
 | `e`                | Open cursor file in `$EDITOR`                   |
 | `o`                | Open in OS default app                          |
 | `Y`                | Copy cursor path to system clipboard            |
-| `f`                | Fuzzy file find via `fzf`                       |
-| `/`                | Fuzzy text grep via `fzf`                       |
+| `/`                | Fuzzy text grep via `fzf` (files by name: `<leader> f` / `F3`) |
 | `]`                | Focus the preview: a read-only vim viewer over the file (`[`, `Esc` or `h` at column 0 back) |
 | `r` (focused preview) | A markdown file: raw / rendered (rendered is the default) |
 | `O`                | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
@@ -153,8 +162,9 @@ searches back (`F1` still opens help); leave it (`h` at column 0, `Esc`,
 | `x`       | Cut marked entries, or cursor entry                 |
 | `p`       | Paste clipboard into cwd                            |
 | `a`       | Add new file (or dir if name ends with `/`)         |
-| `r`       | Rename cursor entry                                 |
-| `dd`      | Delete cursor entry (with `y/n` confirm)            |
+| `r`       | Rename cursor entry; with marks, bulk rename in a vim buffer (`:wq` renames, `:q!` cancels; collisions and deleted lines refused) |
+| `dd` / `D` | Trash the marked entries, or the cursor entry (one `y/n` confirm with the count; `[files] trash = false` deletes) |
+| `X`       | Delete the marked entries, or the cursor entry, for good (type `yes`) |
 
 ## Files tab — internal editor
 

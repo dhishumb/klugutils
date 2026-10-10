@@ -72,6 +72,23 @@ it and `App::run` takes it through `Frontend::take_open_tab` between
 events, bringing that tab forward by name (`App::activate_named`; an
 unknown name, e.g. a slim build, does nothing).
 
+`ClientMsg::Switch(id)` / `ServerMsg::SwitchTo { id }` (v12, attached
+clients) are the session switcher's move. The App runs in the server, but
+only the session's **reader thread** owns the client's socket (it sits in
+a blocking read, so nothing else can take the read half from it), so the
+switch is a round trip: `WireFrontend::session_op(Switch)` sends
+`SwitchTo { id }`, the client answers `Switch(id)` on the same
+connection (`client::switch_reply`), and the reader that reads it calls
+`hand_over`: refused (the reader keeps reading, the session gets
+`SessionInput::SwitchRefused` and the switcher shows why) when `id` is
+gone, is this session, or has a client; else it takes the write half out
+of the old session's `out`, writes `Attached { session_id: id }` and
+binds both halves to the target with `SessionHandle::try_attach_client`
+(a compare-and-swap on `attached`, so two clients can't both win) - the
+target repaints as on `--attach`, the old session gets `Detached` and
+keeps running. The reader tracks the client's size from `Resize` so the
+target gets current caps.
+
 ## Modules
 
 - **`proto`** — `ClientMsg` / `ServerMsg` / `ClientOp` / `TermCaps` /
@@ -117,7 +134,8 @@ and the control messages (`EndSession`, `EndDetached`, `Status` →
 `EnvPut.section` and the session child env on `ClientOp::ShellSuspend` /
 `SuspendAndRun` (`env`, applied by whichever process runs the op) to 8;
 `HttpImport` / `HttpImportOk` to 9; `DbOp` / `BundleImport` to 10;
-`SessionInfo.built_tabs` (lazily built tabs, `kludge server status`) to 11.
+`SessionInfo.built_tabs` (lazily built tabs, `kludge server status`) to 11;
+`ClientMsg::Switch` / `ServerMsg::SwitchTo` (the session switcher) to 12.
 
 ## Why the cell types are mirrored
 

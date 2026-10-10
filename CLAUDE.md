@@ -72,7 +72,8 @@ one consistent interface:
 - **Tab 7 — File explorer.** Three-pane [yazi]-style layout: parent
   directory · current directory · preview of the selection (file contents
   for text, metadata for binary, child listing for directories). Browse,
-  preview, open, move/copy/delete files.
+  preview, open, move/copy/trash/delete files (marks drive every bulk op,
+  bulk rename in a vim buffer); filter, sort, bookmarks, sizes.
 - **Tab order.** The default above is `[ui] tabs` (`editor git http
   cloud notes settings files`); a config can reorder it, unlisted tabs
   follow. Nothing may route by position: role-y routes go through the
@@ -254,6 +255,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge --standalone`    | Single-process, no server (escape hatch)        |
 | `kludge --end <id>`      | End a session for good (not just detach)        |
 | `kludge --end-detached`  | End every session with no client attached       |
+| `kludge --check-update`  | Ask the install checkout's remote for a newer `vX.Y.Z` tag now (the server does it daily, `[ui] update_check`, and shows the upgrade line on the status row) |
 | `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count |
 | `kludge config edit`     | A new session with the Settings tab in front (`ClientMsg::OpenTab`); `$EDITOR` when no server runs |
 | `kludge profile list\|import <name> <file\|-> [--http\|--env]\|export <name> [--http\|--env\|--all]` | Profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs. `kludge env ...` is a hidden alias for one release |
@@ -433,6 +435,7 @@ input or inline terminal, and a zellij user deletes them.
 | `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`5` (its Adapt view opens with `A` in Valkey) and Notes `1`..`2` for their views - `Tab::claims_digit_key`; a focused text viewer takes every digit as a count) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (built on first visit) — every tab, an editor buffer included; the second leader shows the letters (`TAB_LEADER_TREE`). Keymap actions `tab.<name>`; the default `keymaps` document binds `ctrl+e g h l n t y` to them as *user* bindings |
+| `<leader> <leader> <leader>` | Session switcher: the server's sessions; `Enter` moves this terminal to a detached one (`ClientMsg::Switch`; the one left keeps running detached), `n` a new session here, `d` ends a detached one. Also F4 > "Switch session...", keymap `session.switch`. Not inside an editor buffer yet (its leader keeps the tab group) |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |
 | `<leader> /`   | Workspace search modal, Text (grep) mode |
@@ -474,7 +477,9 @@ checkboxes `m` (Files mark, HTTP key / value rows). The
 
 The prefix is **speculative**: pressing it arms a pending state and the
 shell waits for the second key. A chord key acts; `Esc` cancels; the
-leader again opens the tab group (a third press keeps it); anything
+leader again opens the tab group (a third press opens the session
+switcher - not yet inside an editor buffer, whose own leader keeps the
+group); anything
 else means the leader was not a chord, so the shell replays one leader
 keystroke to the tab and then handles the key - harmless, since no tab
 binds Space. No opt-out is needed.

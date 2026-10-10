@@ -47,6 +47,7 @@ use crate::{
     process_view::{ProcessOutcome, ProcessView},
     profile_picker::{PickFor, PickOutcome, ProfilePicker},
     search::{OpenTarget, SearchDeps, SearchKeyOutcome, SearchModal, SearchSession},
+    session_switch::{SessionSwitcher, SwitchOutcome},
     sysmon::SysMonitor,
     term::TerminalPane,
     whichkey::WhichKey,
@@ -163,6 +164,16 @@ pub struct App {
     /// The profile picker (`<leader> P`, the palette's "Set app
     /// profile..." / "Set HTTP profile..."). Per session.
     profile_picker: Option<ProfilePicker>,
+    /// The session switcher (`<leader> <leader> <leader>`, the palette's
+    /// "Switch session...", keymap `session.switch`). Per session; what it
+    /// asks the server for goes through the frontend in `run`.
+    pub(crate) session_switch: Option<SessionSwitcher>,
+    /// A switcher request waiting for the frontend (`run` takes it).
+    pub(crate) session_op: Option<crate::frontend::SessionOp>,
+    /// When this session started (the switcher's age column, standalone).
+    started: Instant,
+    /// `[ui] update_check` / `[ui] update_remote`, followed on reload.
+    update_cfg: (bool, String),
     /// What the search modal remembers between opens in this session:
     /// recent roots (`F6`) and the filter form (`F7`).
     search_session: SearchSession,
@@ -359,6 +370,9 @@ pub struct Services {
     /// and forms stay per session.
     #[cfg(feature = "tab-cloud")]
     pub cloud: Arc<kludge_tab_cloud::hub::CloudHub>,
+    /// The daily update check: one per server, its notice (until
+    /// dismissed) on every session's status row.
+    pub update: Arc<crate::update_check::UpdateCheck>,
 }
 
 /// Build the agent registry: every kind that ships in `kludge-agents`
@@ -486,7 +500,8 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
     slots.push(TabSlot::lazy(
         spec("files", "Explorer", TabRole::Explorer),
         Box::new(move |s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
-            let mut files = ExplorerTab::new(picker, s.lsp.clone(), ctx.clone(), s.docs.clone());
+            let mut files = ExplorerTab::new(picker, s.lsp.clone(), ctx.clone(), s.docs.clone())
+                .with_store(s.kv.clone());
             files.config_changed(config);
             Box::new(files) as Box<dyn Tab>
         }),
@@ -708,6 +723,7 @@ impl Services {
             chat,
             agents_registry,
             tab_help: Mutex::new(HashMap::new()),
+            update: Arc::new(crate::update_check::UpdateCheck::default()),
         })
     }
 }
@@ -826,6 +842,10 @@ impl App {
             ctx,
             search: None,
             profile_picker: None,
+            session_switch: None,
+            session_op: None,
+            started: Instant::now(),
+            update_cfg: (config.ui.update_check, config.ui.update_remote.clone()),
             search_session: SearchSession::default(),
             search_deps,
             draws: 0,
@@ -942,6 +962,7 @@ impl App {
         self.shed_after = cfg.editor.detached_shed();
         self.confirm_quit = cfg.ui.confirm_quit;
         self.tab_bar = cfg.ui.tab_bar;
+        self.update_cfg = (cfg.ui.update_check, cfg.ui.update_remote.clone());
         self.keymap = hub.keymap();
         self.search_deps.config = cfg.clone();
         // `[search] exclude` also shapes the shared index's walk.
@@ -1286,6 +1307,19 @@ impl App {
         let config_changed = self.sync_config().is_some() || reloaded;
         // The active profile's `env` part, for what this session spawns.
         self.poll_child_env();
+        // Once a day per server, on a worker: is there a newer tag?
+        let (enabled, remote) = &self.update_cfg;
+        self.services.update.maybe_start(
+            std::time::SystemTime::now(),
+            *enabled,
+            || {
+                crate::update_check::remote_for(
+                    remote,
+                    crate::update_check::install_json_path().as_deref(),
+                )
+            },
+            env!("CARGO_PKG_VERSION"),
+        );
         let tab_active = self.tabs[self.active].poll();
         // The search modal's workers report here, never in render.
         let search_active = self.search.as_mut().is_some_and(|s| s.poll());
@@ -1385,6 +1419,11 @@ impl App {
                 self.activate_named(&name);
                 last_change = std::time::Instant::now();
             }
+            // The session switcher reaches the server through the
+            // frontend: its list, its requests, a refused switch.
+            if self.service_session_switch(fe) {
+                last_change = std::time::Instant::now();
+            }
         }
         // Last-mile session checkpoint. Done after the loop exits so
         // any in-flight tab actions on the final tick have settled.
@@ -1393,6 +1432,74 @@ impl App {
         self.checkpoint_session();
         fe.leave()?;
         Ok(())
+    }
+
+    /// Open the session switcher; `run` fills its list from the frontend.
+    pub(crate) fn open_session_switch(&mut self) {
+        self.session_switch = Some(SessionSwitcher::open());
+    }
+
+    /// Between events: give the switcher the server's list when it wants
+    /// one, hand the frontend a request, show a refused switch. Returns
+    /// whether anything changed.
+    pub(crate) fn service_session_switch(&mut self, fe: &mut dyn Frontend) -> bool {
+        let mut changed = false;
+        if let Some(op) = self.session_op.take() {
+            let switching = matches!(
+                op,
+                crate::frontend::SessionOp::Switch(_) | crate::frontend::SessionOp::New { .. }
+            );
+            match fe.session_op(op) {
+                // The client moves: this session carries on detached, the
+                // switcher closed for when it comes back.
+                Ok(_) if switching => self.session_switch = None,
+                Ok(msg) => {
+                    if let Some(sw) = self.session_switch.as_mut() {
+                        sw.set_note(msg, true);
+                    }
+                }
+                Err(e) => {
+                    let sw = self.session_switch.get_or_insert_with(SessionSwitcher::open);
+                    sw.set_note(e, false);
+                }
+            }
+            changed = true;
+        }
+        if let Some(note) = fe.take_session_note() {
+            let sw = self.session_switch.get_or_insert_with(SessionSwitcher::open);
+            sw.set_note(note, false);
+            sw.wants_list = true;
+            changed = true;
+        }
+        if self.session_switch.as_ref().is_some_and(|s| s.wants_list) {
+            let list = fe.sessions();
+            let this = fe.session_id();
+            // Standalone: this session is the one row.
+            let row = kludge_ipc::SessionInfo {
+                id: 1,
+                cwd: self.ctx.cwd_buf(),
+                active_tab: self.tabs[self.active].name().to_string(),
+                attached: true,
+                age_secs: self.started.elapsed().as_secs(),
+                buffers: self.open_buffers() as u32,
+                built_tabs: self.built_tabs(),
+            };
+            if let Some(sw) = self.session_switch.as_mut() {
+                sw.set_list(list, this, || row);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// A key while the session switcher is up: it owns every key.
+    fn handle_switch_key(&mut self, key: crossterm::event::KeyEvent) {
+        let Some(sw) = self.session_switch.as_mut() else { return };
+        match sw.handle_key(key, self.ctx.cwd(), self.ctx.shell()) {
+            SwitchOutcome::Consumed => {}
+            SwitchOutcome::Close => self.session_switch = None,
+            SwitchOutcome::Op(op) => self.session_op = Some(op),
+        }
     }
 
     /// Perform one `TabAction` the active tab posted.
@@ -1474,6 +1581,7 @@ impl App {
             TabAction::OpenProfilePicker => {
                 self.open_profile_picker(PickFor::App);
             }
+            TabAction::OpenSessionSwitcher => self.open_session_switch(),
             TabAction::ActivateTab(name) => {
                 self.activate_named(&name);
             }
@@ -1669,6 +1777,7 @@ impl App {
         // it turned off. Overlays render last and own it while open.
         let overlay_open = self.search.is_some()
             || self.profile_picker.is_some()
+            || self.session_switch.is_some()
             || self.help.is_some()
             || self.process_open
             || self.palette.is_some();
@@ -1713,6 +1822,9 @@ impl App {
             }
             if let Some(p) = self.profile_picker.as_ref() {
                 p.render(frame, frame.area());
+            }
+            if let Some(sw) = self.session_switch.as_ref() {
+                sw.render(frame, frame.area());
             }
             if let Some(help) = self.help.as_mut() {
                 help.render(frame);
@@ -1777,6 +1889,9 @@ impl App {
         }
         if let Some(p) = self.profile_picker.as_ref() {
             p.render(frame, frame.area());
+        }
+        if let Some(sw) = self.session_switch.as_ref() {
+            sw.render(frame, frame.area());
         }
         if let Some(help) = self.help.as_mut() {
             help.render(frame);
@@ -1845,6 +1960,7 @@ impl App {
             || self.process_open
             || self.search.is_some()
             || self.profile_picker.is_some()
+            || self.session_switch.is_some()
         {
             return None;
         }
@@ -1861,11 +1977,14 @@ impl App {
         if let Some(mut sheet) = self.leader.sheet() {
             // The tab group lists only the tabs this build has.
             if self.leader.tabs_pending() {
+                let third = kludge_tab_api::leader_label(self.leader.key());
                 sheet.entries.retain(|e| {
-                    kludge_tab_api::TAB_LEADER_TREE
-                        .iter()
-                        .find(|(k, _)| *k == e.key)
-                        .is_some_and(|(_, name)| self.tab_index(name).is_some())
+                    // The third leader (the session switcher) stays.
+                    e.key == third
+                        || kludge_tab_api::TAB_LEADER_TREE
+                            .iter()
+                            .find(|(k, _)| *k == e.key)
+                            .is_some_and(|(_, name)| self.tab_index(name).is_some())
                 });
             } else {
                 // The tab's own `<leader>` chords (Notes: `d` daily note).
@@ -1924,13 +2043,20 @@ impl App {
     /// `{{KEY}}` profile differs). The tab's own status line stays the
     /// tab's - this row is the shell's.
     fn render_status_row(&self, frame: &mut Frame, area: Rect) {
-        let (left, profile, tab) = status_row_text(
+        let (hint, profile, tab) = status_row_text(
             self.leader.key(),
             &self.tab_letters(),
             &self.profile_label(),
             self.active + 1,
             self.tabs[self.active].name(),
         );
+        // A newer release (the daily update check) takes the hint's place
+        // until dismissed (palette: "Dismiss update notice").
+        let notice = self.services.update.notice();
+        let left = match &notice {
+            Some(n) => format!(" {n}"),
+            None => hint,
+        };
         let right_w = (profile.chars().count() + tab.chars().count()) as u16;
         let chunks =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w.min(area.width))])
@@ -1939,7 +2065,11 @@ impl App {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     fit(&left, chunks[0].width as usize),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(if notice.is_some() {
+                        Color::LightYellow
+                    } else {
+                        Color::DarkGray
+                    }),
                 ))),
                 chunks[0],
             );
@@ -2103,6 +2233,12 @@ impl App {
         // The profile picker owns every key while open, too.
         if self.profile_picker.is_some() {
             self.handle_picker_key(*key);
+            return;
+        }
+
+        // So does the session switcher.
+        if self.session_switch.is_some() {
+            self.handle_switch_key(*key);
             return;
         }
 
@@ -2285,8 +2421,8 @@ impl App {
             search.paste(text);
             return;
         }
-        // The profile picker has no text input.
-        if self.profile_picker.is_some() {
+        // The profile picker and the session switcher have no text input.
+        if self.profile_picker.is_some() || self.session_switch.is_some() {
             return;
         }
         if self.term_focused {
@@ -2396,6 +2532,10 @@ impl App {
             Action::WhichKey => self.toggle_which_key(),
             Action::Search => self.open_search(SearchMode::Files, None, None),
             Action::ProfilePick => self.open_profile_picker(PickFor::App),
+            Action::SessionSwitch => self.open_session_switch(),
+            Action::UpdateDismiss => {
+                self.services.update.dismiss();
+            }
             // A keymap binding lands on the same confirmation the
             // palette entry asks.
             Action::EndSession => {
@@ -2462,6 +2602,7 @@ impl App {
                 }
             }
             GlobalChord::GoTab(name) => self.activate_named(name),
+            GlobalChord::SessionSwitch => self.open_session_switch(),
         }
     }
 
@@ -2972,6 +3113,10 @@ fn global_help_sections() -> Vec<HelpSection> {
                     "<leader> <leader> e / g / h / c / n / s / f",
                     "Bring a tab forward by letter: editor / git / http / cloud / notes / settings / files (built on first visit; the second leader shows the letters)",
                 ),
+                (
+                    "<leader> <leader> <leader>",
+                    "Session switcher: the server's sessions; Enter moves this terminal to one (also F4 > Switch session..., keymap session.switch)",
+                ),
                 ("F4", "Open the cross-app command palette (works from anywhere)"),
                 ("<leader> f / F3", "Workspace search - Files mode (F3 works from anywhere)"),
                 ("<leader> /", "Workspace search - Text (grep) mode"),
@@ -3014,6 +3159,20 @@ fn global_help_sections() -> Vec<HelpSection> {
                     "Filter tokens in the query (override the F7 form)",
                 ),
                 ("Esc", "Close the modal"),
+            ],
+        },
+        HelpSection {
+            title: "Session switcher",
+            bindings: vec![
+                ("j / k | Up / Down", "Select a session (id, tab in front, cwd, attached / detached, age)"),
+                (
+                    "Enter",
+                    "Move this terminal to the selected detached session; the one you leave keeps running detached",
+                ),
+                ("n", "Start a new session in this session's directory and move to it"),
+                ("d", "End the selected detached session for good (asks y)"),
+                ("R", "Re-read the list"),
+                ("Esc / q", "Close"),
             ],
         },
         HelpSection {
@@ -3835,6 +3994,22 @@ mod glyph_guard_tests {
     const W: u16 = 120;
     const H: u16 = 40;
 
+    /// A frontend with no server behind it (the switcher's standalone
+    /// list).
+    struct GuardFe;
+
+    impl Frontend for GuardFe {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
     fn allowed(c: char) -> bool {
         c.is_ascii() || ('\u{2500}'..='\u{259F}').contains(&c)
     }
@@ -4071,7 +4246,7 @@ mod glyph_guard_tests {
             out.push(("files:preview-visual".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Char('['), NONE);
-            press(&mut app, KeyCode::Char('g'), NONE);
+            press(&mut app, KeyCode::Home, NONE);
             // README.md: the rendered markdown preview, then raw (`r`).
             for _ in 0..12 {
                 let buf = snapshot(&mut app, W, H);
@@ -4095,7 +4270,40 @@ mod glyph_guard_tests {
             out.push(("files:md-raw".into(), buf));
             press(&mut app, KeyCode::Char('r'), NONE);
             press(&mut app, KeyCode::Char('['), NONE);
-            press(&mut app, KeyCode::Char('g'), NONE);
+            press(&mut app, KeyCode::Home, NONE);
+            // The live filter (`f`), the sort in the bottom title.
+            type_str(&mut app, "fREAD");
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(t.contains(" filter ") && t.contains("[name]"), "{t}");
+            out.push(("files:filter".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            // The bookmark list (`'`).
+            press(&mut app, KeyCode::Char('\''), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(screen_text(&buf).contains("bookmarks"), "{}", screen_text(&buf));
+            out.push(("files:bookmarks".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            // `X`: the typed confirm.
+            type_str(&mut app, "Xye");
+            let buf = snapshot(&mut app, W, H);
+            assert!(screen_text(&buf).contains("delete for good"), "{}", screen_text(&buf));
+            out.push(("files:delete-forever".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            // `dd` on two marks: the trash confirm with the count.
+            type_str(&mut app, "mmdd");
+            let buf = snapshot(&mut app, W, H);
+            assert!(screen_text(&buf).contains("2 items"), "{}", screen_text(&buf));
+            out.push(("files:trash-prompt".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            // `r` with the marks: the bulk rename buffer.
+            press(&mut app, KeyCode::Char('r'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(screen_text(&buf).contains("bulk rename"), "{}", screen_text(&buf));
+            out.push(("files:bulk-rename".into(), buf));
+            type_str(&mut app, ":q!\n");
+            press(&mut app, KeyCode::Char('u'), NONE);
+            press(&mut app, KeyCode::Home, NONE);
         }
 
         // The Git tab reached from the Files tab, the way a user does.
@@ -5705,6 +5913,21 @@ mod glyph_guard_tests {
         out.push(("palette".into(), snapshot(&mut app, W, H)));
         app.palette = None;
 
+        // The session switcher with no server: this session, one row.
+        app.open_session_switch();
+        app.service_session_switch(&mut GuardFe);
+        let buf = snapshot(&mut app, W, H);
+        assert!(screen_text(&buf).contains("standalone: no server"), "{}", screen_text(&buf));
+        out.push(("session-switch".into(), buf));
+        app.session_switch = None;
+
+        // A newer release: the update notice on the status row.
+        app.services.update.set_newer((99, 0, 0));
+        let buf = snapshot(&mut app, W, H);
+        assert!(screen_text(&buf).contains("v99.0.0 available"), "{}", screen_text(&buf));
+        out.push(("shell:update-notice".into(), buf));
+        app.services.update.dismiss();
+
         // `q` on a tab that doesn't capture input: the one-line confirm
         // over the bottom row of the tab. `Esc` stays.
         if let Some(&files) = app.roles.get(&TabRole::Explorer) {
@@ -5946,6 +6169,7 @@ mod glyph_guard_tests {
             "http:move-picker",
             "help",
             "profile-picker",
+            "session-switch",
             "palette",
             "search",
             "search:chips",
@@ -9175,5 +9399,151 @@ mod ship_action_tests {
         assert!(screen.contains(" ship: "), "{screen}");
         assert!(app.tab_mut(app.active).captures_input());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod session_switch_tests {
+    //! The session switcher's shell routes (`<leader> <leader> <leader>`,
+    //! the palette, `session.switch`), its standalone list, the help rows
+    //! and the update notice. The server side is `server::tests::the_
+    //! switcher_moves_the_client_and_starts_and_ends_sessions`.
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    struct NoServer;
+
+    impl Frontend for NoServer {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    fn text(app: &mut App) -> String {
+        let buf = snapshot(app, 120, 40);
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    fn files_app(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = crate::search::test_dir(tag);
+        let mut app = test_app(test_services(), dir.clone());
+        let files = app.roles[&TabRole::Explorer];
+        app.set_active(files);
+        (app, dir)
+    }
+
+    /// `<leader> <leader>` lists `Space sessions` beside the tab letters;
+    /// a third leader opens the switcher; with no server it is this one
+    /// session and `n` / `d` say they need the daemon; `Esc` closes.
+    #[test]
+    fn the_third_leader_opens_the_switcher() {
+        let (mut app, dir) = files_app("switch-leader");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let sheet = app.which_key_pending().expect("the tab group's sheet");
+        let row = sheet.entries.iter().find(|e| e.key == "Space").expect("the third leader's row");
+        assert_eq!(row.desc, "sessions");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        assert!(app.session_switch.is_some(), "a third leader opens the switcher");
+        assert!(!app.leader.is_pending());
+        app.service_session_switch(&mut NoServer);
+        let t = text(&mut app);
+        assert!(t.contains("standalone: no server") && t.contains("attached") && t.contains("this"), "{t}");
+        // It owns every key: `q` does not quit, `j` stays here.
+        press(&mut app, KeyCode::Char('n'), NONE);
+        assert!(matches!(app.session_op, Some(crate::frontend::SessionOp::New { .. })));
+        app.service_session_switch(&mut NoServer);
+        let sw = app.session_switch.as_ref().expect("still open");
+        assert_eq!(sw.note.as_ref().unwrap().0, crate::frontend::NEEDS_DAEMON);
+        press(&mut app, KeyCode::Char('d'), NONE);
+        assert!(app.session_switch.as_ref().unwrap().note.as_ref().unwrap().0.contains("q ends it"));
+        press(&mut app, KeyCode::Enter, NONE);
+        assert!(app.session_switch.is_none(), "Enter on this session closes");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.session_switch.is_none() && !app.quit);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The palette's "Switch session..." and the `session.switch` keymap
+    /// action open it; `TabAction::OpenSessionSwitcher` too.
+    #[test]
+    fn the_palette_and_the_keymap_open_it() {
+        let (mut app, dir) = files_app("switch-palette");
+        press(&mut app, KeyCode::F(4), NONE);
+        for c in "switch session".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        assert!(app.session_switch.is_some(), "palette");
+        app.session_switch = None;
+        let (map, warn) = crate::keymaps::KeyMap::parse("[global]\n\"F12\" = \"session.switch\"\n");
+        assert!(warn.is_empty(), "{warn:?}");
+        app.keymap = map;
+        press(&mut app, KeyCode::F(12), NONE);
+        assert!(app.session_switch.is_some(), "keymap");
+        app.session_switch = None;
+        app.perform_action(TabAction::OpenSessionSwitcher, &mut NoServer).unwrap();
+        assert!(app.session_switch.is_some(), "tab action");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The update notice takes the status row's hint until "Dismiss update
+    /// notice" (palette) hides it.
+    #[test]
+    fn the_update_notice_shows_until_dismissed() {
+        let (mut app, dir) = files_app("update-notice");
+        assert!(!text(&mut app).contains("available:"));
+        app.services.update.set_newer((99, 1, 0));
+        let t = text(&mut app);
+        assert!(
+            t.contains("v99.1.0 available: git fetch --tags && git checkout v99.1.0"),
+            "{t}"
+        );
+        press(&mut app, KeyCode::F(4), NONE);
+        for c in "dismiss update".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        let t = text(&mut app);
+        assert!(!t.contains("available:") && t.contains("Space Space"), "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `?` modal's global sections list the new chord and the
+    /// switcher's keys (`help_lists_every_new_key`, shell half).
+    #[test]
+    fn help_lists_every_new_key() {
+        let all: Vec<(String, String)> = global_help_sections()
+            .iter()
+            .flat_map(|s| {
+                s.bindings
+                    .iter()
+                    .map(|(k, d)| (format!("{}: {k}", s.title), d.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for want in [
+            "Global: <leader> <leader> <leader>",
+            "Session switcher: Enter",
+            "Session switcher: n",
+            "Session switcher: d",
+            "Session switcher: R",
+            "Session switcher: Esc / q",
+        ] {
+            assert!(all.iter().any(|(k, _)| k == want), "missing {want}");
+        }
     }
 }

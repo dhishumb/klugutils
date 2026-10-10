@@ -53,11 +53,11 @@ impl Registry {
         }
     }
 
-    fn allocate_id(&self) -> SessionId {
+    pub(crate) fn allocate_id(&self) -> SessionId {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn insert(&self, handle: Arc<SessionHandle>) {
+    pub(crate) fn insert(&self, handle: Arc<SessionHandle>) {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(handle.id, handle);
     }
 
@@ -66,7 +66,7 @@ impl Registry {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
-    fn get(&self, id: SessionId) -> Option<Arc<SessionHandle>> {
+    pub(crate) fn get(&self, id: SessionId) -> Option<Arc<SessionHandle>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
     }
 
@@ -74,8 +74,8 @@ impl Registry {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Snapshot for `kludge --list`.
-    fn list(&self) -> Vec<SessionInfo> {
+    /// Snapshot for `kludge --list` (and the session switcher).
+    pub(crate) fn list(&self) -> Vec<SessionInfo> {
         let mut out: Vec<SessionInfo> = self
             .sessions
             .lock()
@@ -1392,6 +1392,202 @@ mod tests {
             eprintln!("STARTUP {name} median {m:.1} ms  all {v:.1?}");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A fake client bound to `handle` that answers `SwitchTo` the way the
+    /// real one does (`client::switch_reply`) and reports every
+    /// `Attached` it sees. Keys go through the returned writer.
+    struct FakeClient {
+        writer: Arc<Mutex<UnixStream>>,
+        attached: std::sync::mpsc::Receiver<SessionId>,
+    }
+
+    impl FakeClient {
+        fn attach(handle: &SessionHandle) -> Self {
+            let (server_end, client_end) = UnixStream::pair().expect("socketpair");
+            handle.attach_client(server_end.try_clone().expect("clone"), server_end, caps());
+            let writer = Arc::new(Mutex::new(client_end.try_clone().unwrap()));
+            let (tx, attached) = std::sync::mpsc::channel();
+            let w = writer.clone();
+            std::thread::spawn(move || {
+                let mut r = client_end;
+                while let Ok(msg) = kludge_ipc::read_msg::<_, ServerMsg>(&mut r) {
+                    if let Some(reply) = crate::client::switch_reply(&msg) {
+                        let mut w = w.lock().unwrap();
+                        kludge_ipc::write_msg(&mut *w, &reply).unwrap();
+                    }
+                    if let ServerMsg::Attached { session_id } = msg
+                        && tx.send(session_id).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            Self { writer, attached }
+        }
+
+        fn keys(&self, s: &str) {
+            use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+            let mut w = self.writer.lock().unwrap();
+            for c in s.chars() {
+                let code = match c {
+                    '\n' => KeyCode::Enter,
+                    c => KeyCode::Char(c),
+                };
+                let ev = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+                kludge_ipc::write_msg(&mut *w, &ClientMsg::Input(ev)).unwrap();
+            }
+        }
+
+        /// The next session this client was attached to (a hang-catcher
+        /// deadline only).
+        fn moved_to(&self) -> SessionId {
+            self.attached
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the client was never moved")
+        }
+    }
+
+    /// Wait until `ok` holds for the registry's list (hang-catcher only).
+    fn wait_list(registry: &Registry, ok: impl Fn(&[SessionInfo]) -> bool) -> Vec<SessionInfo> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let list = registry.list();
+            if ok(&list) {
+                return list;
+            }
+            assert!(std::time::Instant::now() < deadline, "registry never settled: {list:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Plan test 3: the session switcher over two sessions on the server
+    /// harness (no pty). `<leader> <leader> <leader>` opens it in A; `j
+    /// Enter` moves the client to B (`ClientMsg::Switch`): A stays
+    /// registered, detached. From B, `n` starts C in B's cwd and moves
+    /// there; `d y` on the detached A ends it.
+    #[test]
+    fn the_switcher_moves_the_client_and_starts_and_ends_sessions() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let a = spawn(&registry, &services);
+        let b = spawn(&registry, &services);
+        let client = FakeClient::attach(&a);
+        wait_list(&registry, |l| l.iter().any(|s| s.id == a.id && s.attached));
+
+        client.keys("   j\n");
+        assert_eq!(client.moved_to(), b.id);
+        let list = wait_list(&registry, |l| {
+            l.iter().any(|s| s.id == b.id && s.attached) && l.iter().any(|s| s.id == a.id && !s.attached)
+        });
+        assert_eq!(list.len(), 2, "A keeps running, detached: {list:?}");
+
+        // `n`: a new session in B's cwd, and the client moves to it.
+        client.keys("   n");
+        let c = client.moved_to();
+        assert!(c != a.id && c != b.id);
+        let list = wait_list(&registry, |l| {
+            l.len() == 3 && l.iter().any(|s| s.id == c && s.attached)
+        });
+        assert!(list.iter().all(|s| s.id == c || !s.attached), "{list:?}");
+        assert_eq!(
+            list.iter().find(|s| s.id == c).unwrap().cwd,
+            list.iter().find(|s| s.id == b.id).unwrap().cwd
+        );
+
+        // `d` on the detached A (the first row), `y`: ended.
+        client.keys("   gdy");
+        wait_list(&registry, |l| l.iter().all(|s| s.id != a.id));
+        let left: Vec<SessionId> = registry.list().iter().map(|s| s.id).collect();
+        assert_eq!(left, vec![b.id, c]);
+
+        for id in [b.id, c] {
+            handle_control(ClientMsg::EndSession { id }, &services, &registry);
+        }
+    }
+
+    /// A switch to a session that has a client is refused by the reader
+    /// (the race the switcher's own check can't close): the client stays.
+    #[test]
+    fn a_switch_to_an_attached_session_is_refused() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let a = spawn(&registry, &services);
+        let b = spawn(&registry, &services);
+        let c = spawn(&registry, &services);
+        let ca = FakeClient::attach(&a);
+        let _cb = FakeClient::attach(&b);
+        wait_list(&registry, |l| l.iter().filter(|s| s.attached).count() == 2);
+        // Straight to the reader, as a stale switcher would: B has a
+        // client, 999 is gone, the own id is no move; then the detached C,
+        // which works. The reader takes them in order, so the first
+        // `Attached` the client sees is C's: none of the others moved it.
+        {
+            let mut w = ca.writer.lock().unwrap();
+            for to in [b.id, 999, a.id, c.id] {
+                kludge_ipc::write_msg(&mut *w, &ClientMsg::Switch(to)).unwrap();
+            }
+        }
+        assert_eq!(ca.moved_to(), c.id);
+        let list = wait_list(&registry, |l| {
+            l.iter().any(|s| s.id == a.id && !s.attached) && l.iter().any(|s| s.id == c.id && s.attached)
+        });
+        assert!(list.iter().any(|s| s.id == b.id && s.attached), "B keeps its client");
+        for id in [a.id, b.id, c.id] {
+            handle_control(ClientMsg::EndSession { id }, &services, &registry);
+        }
+    }
+
+    /// Measurement: open the switcher (list + first frame) with 20
+    /// sessions registered. PROBE line; the bound is a hang-catcher.
+    #[test]
+    fn probe_switcher_open_with_20_sessions() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let handles: Vec<_> = (0..20).map(|_| spawn(&registry, &services)).collect();
+        let dir = crate::search::test_dir("switch-probe");
+        let mut app = crate::app::test_support::test_app(services.clone(), dir.clone());
+        struct Fe(Arc<Registry>);
+        impl crate::frontend::Frontend for Fe {
+            fn draw(&mut self, _: &mut crate::app::App) -> io::Result<()> {
+                Ok(())
+            }
+            fn next_event(&mut self, _: Duration) -> io::Result<Option<crossterm::event::Event>> {
+                Ok(None)
+            }
+            fn run_op(&mut self, _: kludge_ipc::ClientOp) -> io::Result<crate::frontend::OpOutcome> {
+                Ok(Default::default())
+            }
+            fn sessions(&mut self) -> Option<Vec<SessionInfo>> {
+                Some(self.0.list())
+            }
+            fn session_id(&self) -> Option<SessionId> {
+                Some(1)
+            }
+        }
+        let mut fe = Fe(registry.clone());
+        // Warm the frame (the tab's first render) so the probe measures
+        // the switcher, not the editor's first draw.
+        let _ = crate::app::test_support::snapshot(&mut app, 120, 40);
+        let t = std::time::Instant::now();
+        app.open_session_switch();
+        app.service_session_switch(&mut fe);
+        let listed = t.elapsed();
+        let buf = crate::app::test_support::snapshot(&mut app, 120, 40);
+        let took = t.elapsed();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains(" sessions "), "{text}");
+        assert_eq!(app.session_switch.as_ref().unwrap().lines().len(), 20);
+        eprintln!(
+            "PROBE session switcher open, 20 sessions: {:.2} ms to the first frame ({:.2} ms open + list)",
+            took.as_secs_f64() * 1e3,
+            listed.as_secs_f64() * 1e3
+        );
+        assert!(took < Duration::from_secs(10));
+        for h in handles {
+            handle_control(ClientMsg::EndSession { id: h.id }, &services, &registry);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

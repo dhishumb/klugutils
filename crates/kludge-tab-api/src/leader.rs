@@ -5,7 +5,8 @@
 //! focus chat, `p` / `P` the profile picker, `?` help, `1`..`9` a tab,
 //! and the leader again opens the tab group: `<leader> <leader> e`
 //! Editor, `g` Git, `h` HTTP, `c` Cloud, `n` Notes, `s` Settings, `f`
-//! Files ([`TAB_LEADER_TREE`]).
+//! Files ([`TAB_LEADER_TREE`]); a third leader opens the session
+//! switcher (`<leader> <leader> <leader>`, [`GlobalChord::SessionSwitch`]).
 //!
 //! The shell runs [`Leader`] for every tab that doesn't capture input and
 //! for every tab that does but has nothing being typed
@@ -67,15 +68,27 @@ pub fn with_tab_group(mut entries: Vec<WhichKeyEntry>, leader: char) -> Vec<Whic
     entries
 }
 
-/// The tab group's which-key sheet (`<leader> <leader>` pending).
+/// The tab group's which-key sheet (`<leader> <leader>` pending): the
+/// tab letters. The shell's [`Leader::sheet`] adds the third leader (the
+/// session switcher), which the editor's own leader does not answer.
 pub fn tab_sheet(leader: char, footer: &str) -> WhichKeySheet {
     let l = leader_label(leader);
+    let entries = which_key_rows(TAB_LEADER_TREE, &[], &[]);
     WhichKeySheet {
         level: "leader/leader".into(),
         title: format!("{l} {l}  tab"),
         footer: footer.into(),
-        entries: which_key_rows(TAB_LEADER_TREE, &[], &[]),
+        entries,
         pin: false,
+    }
+}
+
+/// The tab group's row for the third leader: the session switcher.
+pub fn session_switch_entry(leader: char) -> WhichKeyEntry {
+    WhichKeyEntry {
+        key: leader_label(leader),
+        desc: "sessions".into(),
+        prefix: false,
     }
 }
 
@@ -101,6 +114,8 @@ pub enum GlobalChord {
     /// `<leader> <leader> <letter>` - the tab with this `[ui] tabs` name
     /// (`"editor"`, `"git"`, ...; [`TAB_LEADER_TREE`]).
     GoTab(&'static str),
+    /// `<leader> <leader> <leader>` - the session switcher.
+    SessionSwitch,
 }
 
 impl GlobalChord {
@@ -159,6 +174,7 @@ impl GlobalChord {
             Self::ProfilePicker => TabAction::OpenProfilePicker,
             Self::Tab(n) => TabAction::SwitchTab(n),
             Self::GoTab(name) => TabAction::ActivateTab(name.to_string()),
+            Self::SessionSwitch => TabAction::OpenSessionSwitcher,
         }
     }
 }
@@ -259,7 +275,8 @@ impl Leader {
     }
 
     /// Feed one key press. `Esc` cancels a pending chord; the leader
-    /// again opens the tab group, and a third press keeps that armed.
+    /// again opens the tab group, and a third press opens the session
+    /// switcher.
     pub fn feed(&mut self, key: &KeyEvent) -> LeaderOutcome {
         if !self.pending {
             if self.is_leader(key) {
@@ -285,6 +302,9 @@ impl Leader {
             return LeaderOutcome::Global(g);
         }
         if self.is_leader(key) {
+            if tabs {
+                return LeaderOutcome::Global(GlobalChord::SessionSwitch);
+            }
             self.pending = true;
             self.tabs = true;
             self.synthetic = synthetic;
@@ -310,7 +330,10 @@ impl Leader {
             "Esc  cancel | other key  goes to the tab"
         };
         if self.tabs {
-            return Some(tab_sheet(self.key, footer));
+            let mut sheet = tab_sheet(self.key, footer);
+            sheet.entries.push(session_switch_entry(self.key));
+            sheet.entries.sort_by_cached_key(|e| sort_key(&e.key));
+            return Some(sheet);
         }
         Some(WhichKeySheet {
             level: "leader".into(),
@@ -427,11 +450,20 @@ mod tests {
             LeaderOutcome::Global(GlobalChord::GoTab("cloud"))
         );
         assert!(!l.is_pending());
-        // A third leader keeps the group; Esc cancels it.
+        // A third leader opens the session switcher; Esc cancels the group.
         let mut l = armed();
         l.feed(&k(' '));
-        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
-        assert!(l.tabs_pending());
+        assert_eq!(
+            l.feed(&k(' ')),
+            LeaderOutcome::Global(GlobalChord::SessionSwitch)
+        );
+        assert!(!l.is_pending());
+        assert!(matches!(
+            GlobalChord::SessionSwitch.action(),
+            TabAction::OpenSessionSwitcher
+        ));
+        let mut l = armed();
+        l.feed(&k(' '));
         assert_eq!(
             l.feed(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             LeaderOutcome::Consumed
@@ -488,7 +520,12 @@ mod tests {
         let sheet = l.sheet().unwrap();
         assert_eq!(sheet.level, "leader/leader");
         let keys: Vec<&str> = sheet.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys, ["c", "e", "f", "g", "h", "n", "s"]);
+        for k in ["c", "e", "f", "g", "h", "n", "s", "Space"] {
+            assert!(keys.contains(&k), "{k}: {keys:?}");
+        }
+        assert_eq!(keys.len(), 8);
+        let third = sheet.entries.iter().find(|e| e.key == "Space").unwrap();
+        assert_eq!(third.desc, "sessions");
         let desc: Vec<&str> = sheet.entries.iter().map(|e| e.desc.as_str()).collect();
         assert!(
             desc.contains(&"editor") && desc.contains(&"files"),

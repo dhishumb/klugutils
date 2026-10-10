@@ -137,6 +137,64 @@ Upgrading: nothing to do; `[notes]` defaults apply (no vault, 30-day
 trash, `templates` category). Deleted notes now go to the trash: `T`
 restores them.
 
+### Upgrading
+
+Protocol v12 (`ClientMsg::Switch` / `ServerMsg::SwitchTo`): `kludge
+server restart` after the upgrade. In the Files tab two keys moved:
+
+| Was | Now |
+| --- | --- |
+| `g` top of the listing | `gg` (`g` starts `g.` / `gh` / `gg`; `Home` still works) |
+| `f` fzf file jump | `f` filters the listing; `<leader> f` / `F3` is the file finder |
+| `dd` deletes for good | `dd` / `D` move to the trash (`[files] trash = false` restores the old delete); `X` deletes for good |
+
+Re-run `./scripts/install.sh` once so it records the checkout for the
+update check (`~/.kludge/install.json`), or set `[ui] update_remote`.
+
+### Added
+
+- **Files tab: marks drive every bulk op.** `dd` / `D` on marked entries
+  trash them all after one confirm naming the count (`trash  3 items ?
+  (y/n)`); `r` with marks opens **bulk rename** - the names in a scratch
+  vim buffer, one per line, `:wq` renames every changed line (a deleted
+  line, an empty or duplicate name and a name that already exists are
+  refused before anything moves; swaps work), `:q!` cancels; `z` counts
+  sizes of all of them.
+- **Files tab: trash instead of delete.** `dd` / `D` move to the OS
+  trash - macOS `~/.Trash` (the `trash` command when on `PATH`), the XDG
+  trash with its `.trashinfo` elsewhere; `X` deletes for good after you
+  type `yes`. `[files] trash = true`.
+- **Files tab: filter, sort, bookmarks, jumps.** `f` filters the listing
+  live (`Enter` keeps, `Esc` clears; 10k entries: 0.2 ms a keystroke);
+  `s` cycles the sort name / modified / size / extension, `S` reverses
+  (directories stay first; shown on the listing's bottom border; `[files]
+  sort = "name"`); `b{a-z}` bookmarks a directory, `'` lists the
+  bookmarks and `'{a-z}` jumps - stored in `files/bookmarks`, shared by
+  every session; `-` the previous directory, `gh` home, `g.` the repo
+  root.
+- **Files tab: sizes and symlinks.** `z` counts the size of the entry
+  (or the marked ones) on a worker with a running total in the row; `Esc`
+  stops it. A symlink shows `@` after its name and `-> target` in the
+  preview's title; `L` follows it.
+- **Session switcher** (`<leader> <leader> <leader>`, F4 > "Switch
+  session...", keymap `session.switch`): the server's sessions - id, the
+  tab in front, cwd, attached / detached, age. `Enter` moves this
+  terminal to a detached session (the one you leave keeps running
+  detached, as after closing the terminal), `n` starts a new session in
+  this one's directory, `d` ends a detached one (`y`), `Esc` closes.
+  `--standalone` lists its one session and says switching needs the
+  server. Not yet from inside an editor buffer (the editor's own leader
+  keeps the tab group on a third press).
+- **Update check**: once a day the server runs `git ls-remote --tags`
+  against the checkout you installed from (recorded by
+  `scripts/install.sh` in `~/.kludge/install.json`, or `[ui]
+  update_remote`) and, when a newer `vX.Y.Z` exists, shows `vX.Y.Z
+  available: git fetch --tags && git checkout vX.Y.Z &&
+  ./scripts/install.sh --upgrade` on the status row until dismissed (F4 >
+  "Dismiss update notice", keymap `update.dismiss`). No network: nothing
+  shown. `kludge --check-update` asks now; `[ui] update_check = false`
+  turns it off.
+
 ## [3.33.0] — 2026-10-10
 
 ### Added

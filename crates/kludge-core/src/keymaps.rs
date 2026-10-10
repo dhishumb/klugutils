@@ -71,6 +71,12 @@ pub enum Action {
     /// Open the profile picker (`<leader> P`): pick this session's app
     /// profile. Bound as `"profile.pick"`.
     ProfilePick,
+    /// Open the session switcher (`<leader> <leader> <leader>`). Bound as
+    /// `"session.switch"`.
+    SessionSwitch,
+    /// Hide the update notice on the status row. Bound as
+    /// `"update.dismiss"`.
+    UpdateDismiss,
 }
 
 /// Loaded keymap. Lookups are by `(KeyCode, KeyModifiers)` — we strip
@@ -159,6 +165,9 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 #   which_key.pin     - pin the which-key chord sheet (palette word `keys`)
 #   search            - workspace search modal, Files mode (F3 built-in)
 #   session.end       - end this session for good (asks to confirm)
+#   session.switch    - the session switcher (<leader> <leader> <leader>)
+#   profile.pick      - the profile picker (<leader> p)
+#   update.dismiss    - hide the "vX.Y.Z available" line on the status row
 #
 # Per-tab keys (vim motions, `:wq`, fold chords, the diff pane's `za`,
 # the editor's `<leader> e`, etc.) are NOT remappable from this file -
@@ -361,9 +370,11 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "search" => Action::Search,
         "session.end" => Action::EndSession,
         "profile.pick" => Action::ProfilePick,
+        "session.switch" => Action::SessionSwitch,
+        "update.dismiss" => Action::UpdateDismiss,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / tab.<name> / palette / which_key.pin / search / session.end / profile.pick)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / tab.<name> / palette / which_key.pin / search / session.end / session.switch / profile.pick / update.dismiss)"
             ));
         }
     })

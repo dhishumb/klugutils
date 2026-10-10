@@ -406,6 +406,14 @@ fn paint_loop(
                     let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
                     return Ok(());
                 }
+                // The session switcher picked another session: answer on
+                // this connection; the server's reader moves it.
+                Ok(msg @ ServerMsg::SwitchTo { .. }) => {
+                    if let Some(reply) = switch_reply(&msg) {
+                        kludge_ipc::write_msg(stream, &reply)?;
+                        stream.flush()?;
+                    }
+                }
                 Ok(ServerMsg::Welcome { .. })
                 | Ok(ServerMsg::Attached { .. })
                 | Ok(ServerMsg::Refused { .. })
@@ -446,6 +454,14 @@ fn paint_loop(
             }
             stream.flush()?;
         }
+    }
+}
+
+/// What the client answers a [`ServerMsg::SwitchTo`] with.
+pub(crate) fn switch_reply(msg: &ServerMsg) -> Option<ClientMsg> {
+    match msg {
+        ServerMsg::SwitchTo { id } => Some(ClientMsg::Switch(*id)),
+        _ => None,
     }
 }
 
