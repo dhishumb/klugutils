@@ -334,6 +334,15 @@ on the view.
 - **One crate per tab** under `crates/kludge-tab-<name>/`. Each tab owns
   its state, rendering, and key handling. Cross-tab plumbing goes through
   `kludge-tab-api`'s `TabAction` — tab crates never depend on each other.
+- **Every editable buffer is a full vim buffer.** Any text a user can
+  edit - an Editor file, the HTTP body / script editors, the Notes
+  editor, the Git commit / PR editors, the Settings raw modes, the DB
+  row editor, the Files inline edit - is a `kludge_buffer::Buffer` with
+  `BufferOpts::vim_full()`: `%` on brackets and quotes, auto-pairs and
+  auto-indent by the host's syntax, surround, text objects, `> < = gq
+  J`, `.` and undo. The constructor path applies it, so a host cannot
+  forget it; `host_vim_table` runs every host constructor through the
+  same key table. Opt out only for single-line prompts and the `:` line.
 - **`Tab` trait** (in `kludge-tab-api`) defines the surface every tab
   exposes to the app shell: `name()`, `render()`, `handle_event()`,
   `role()`, optional `captures_input()` / `chat_context()` / `hints()` /
