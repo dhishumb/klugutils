@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.0.0] — 2026-10-10
+
 **4.0.0** (major): the store is one SQLite file (`~/.kludge/kludge.db`, with
 sqlite-vec for the vectors and FTS5 for full text) instead of the
 LanceDB directory (`~/.kludge/lance/`). The first start moves your data
