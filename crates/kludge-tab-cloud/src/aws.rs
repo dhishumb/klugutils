@@ -104,13 +104,32 @@ impl AwsRequest {
         region: &str,
         t: SystemTime,
     ) -> Vec<(String, String)> {
+        self.signed_headers_for(&self.path, creds, region, t)
+    }
+
+    /// The path SigV4 signs for a REST API other than S3: each segment
+    /// encoded twice (the wire path is encoded once), so `my%3Afn` signs
+    /// as `my%253Afn`. Lambda needs it for an ARN as the function name.
+    pub fn double_encoded_path(&self) -> String {
+        sigv4::uri_encode(&self.path, true)
+    }
+
+    /// [`AwsRequest::signed_headers`] signing `canonical_path` as the path
+    /// (the wire keeps `self.path`).
+    pub fn signed_headers_for(
+        &self,
+        canonical_path: &str,
+        creds: &Creds,
+        region: &str,
+        t: SystemTime,
+    ) -> Vec<(String, String)> {
         let payload_hash = sigv4::sha256_hex(&self.body);
         let mut headers = self.headers.clone();
         headers.push(("x-amz-content-sha256".into(), payload_hash.clone()));
         let req = sigv4::Request {
             method: self.method,
             host: &self.host,
-            path: &self.path,
+            path: canonical_path,
             query: self.query.clone(),
             headers: headers.clone(),
             payload_hash,
@@ -129,11 +148,34 @@ impl AwsRequest {
         region: &str,
         limit: usize,
     ) -> CloudResult<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
+        let canonical = self.path.clone();
+        self.send_signing(&canonical, creds, region, limit).await
+    }
+
+    /// [`AwsRequest::send`] for a REST API that signs the path encoded
+    /// twice ([`AwsRequest::double_encoded_path`]: Lambda).
+    pub async fn send_double_encoded(
+        self,
+        creds: &Creds,
+        region: &str,
+        limit: usize,
+    ) -> CloudResult<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
+        let canonical = self.double_encoded_path();
+        self.send_signing(&canonical, creds, region, limit).await
+    }
+
+    async fn send_signing(
+        self,
+        canonical_path: &str,
+        creds: &Creds,
+        region: &str,
+        limit: usize,
+    ) -> CloudResult<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
         let client = http_client()?;
         let method =
             reqwest::Method::from_bytes(self.method.as_bytes()).map_err(|e| e.to_string())?;
         let mut rb = client.request(method, self.url());
-        for (k, v) in self.signed_headers(creds, region, SystemTime::now()) {
+        for (k, v) in self.signed_headers_for(canonical_path, creds, region, SystemTime::now()) {
             rb = rb.header(k, v);
         }
         if !self.body.is_empty() {

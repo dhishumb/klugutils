@@ -9,9 +9,9 @@
 //!   fingerprint, a list and a detail connection each, idle entries
 //!   swept after [`valkey::POOL_IDLE`]);
 //! - the HTTP client (the process-wide `reqwest::Client`, `aws::http_client`);
-//! - the S3 bucket / DynamoDB table lists per (profile fingerprint,
-//!   region), for [`LIST_TTL`] (`R` invalidates; the Adapt view's table
-//!   discovery reads the DynamoDB one);
+//! - the S3 bucket / DynamoDB table / Lambda function lists per (profile
+//!   fingerprint, region), for [`LIST_TTL`] (`R` invalidates; the Adapt
+//!   view's table discovery reads the DynamoDB one);
 //! - the Vault tokens ([`crate::vault::VaultHub`], in `Backends::vault`):
 //!   one login per (profile fingerprint, address, mount, role), held to
 //!   `lease - 60 s`, renewed or logged in again - memory only;
@@ -41,7 +41,7 @@ use crate::elasticache::{AwsCache, CacheUser};
 use crate::s3::Bucket;
 use crate::valkey::{self, RealValkey};
 
-/// How long a listed set of buckets / tables is reused.
+/// How long a listed set of buckets / tables / functions is reused.
 pub const LIST_TTL: Duration = Duration::from_secs(60);
 
 /// A cached listing.
@@ -52,6 +52,8 @@ pub enum Listed {
     Buckets(Vec<Bucket>, bool),
     /// `ListTables` (or `DYNAMODB_TABLES`) and whether configured.
     Tables(Vec<String>, bool),
+    /// `ListFunctions` (or `LAMBDA_FUNCTIONS`) and whether configured.
+    Functions(Vec<crate::lambda::FunctionSummary>, bool),
 }
 
 /// The bucket / table lists by `(profile fingerprint, region, service)`.
@@ -304,6 +306,7 @@ impl CloudHub {
             vault: Arc::default(),
             ec: Arc::new(crate::elasticache::RealElastiCache),
             aws: Arc::new(AwsLists::with_store(kv.clone())),
+            lambda: Arc::new(crate::lambda::RealLambda),
         };
         Arc::new(Self {
             creds: Arc::new(CredCache::new().with_store(CredStore::new(kv))),

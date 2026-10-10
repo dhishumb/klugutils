@@ -18,6 +18,10 @@
 //! With `VAULT_ADDRESS` set, a `vault` line: the AWS IAM login and a
 //! `LIST` of the KV top level (never a secret read) - the address, the
 //! role, the lease, or Vault's error.
+//! A `lambda` line: `ListFunctions` (every page, the count), or with
+//! `LAMBDA_FUNCTIONS` each named function's `GetFunction`; a refused
+//! `ListFunctions` is a skip that names `LAMBDA_FUNCTIONS` (the role may
+//! be scoped), any other error a failure.
 //! Nothing secret is printed: the credentials line names the source
 //! kind and the expiry, never a value; the vault line never the token.
 
@@ -31,6 +35,7 @@ use crate::auth::{
 use crate::aws::Access;
 use crate::connections::{self, PROFILE_CONN, ValkeyConn};
 use crate::elasticache::{self, AwsRow, Discovery};
+use crate::lambda;
 use crate::scoped;
 use crate::valkey;
 use crate::vault::{self, VaultConfig};
@@ -460,6 +465,17 @@ pub async fn run_with(
         lines.push(line);
     }
 
+    // Lambda: the named functions, else the account's list.
+    lines.push(if creds_ok.is_some() {
+        probe_lambda(env, b, &access).await
+    } else {
+        Line {
+            what: "lambda".into(),
+            status: no_creds(),
+            took: None,
+        }
+    });
+
     // Vault: the login and the top level, when the profile names one.
     if let Some(cfg) = VaultConfig::from_env(env) {
         lines.push(probe_vault(cfg, b, &access, no_creds()).await);
@@ -468,6 +484,47 @@ pub async fn run_with(
     Report {
         profile: env.profile.clone(),
         lines,
+    }
+}
+
+/// The `lambda` line: with `LAMBDA_FUNCTIONS`, `GetFunction` of each
+/// named function (`GetFunction a, b (LAMBDA_FUNCTIONS): 2 of 2 ok`, a
+/// failure naming the function and the permission); else every page of
+/// `ListFunctions` (`ListFunctions: N functions`), a refusal a skip.
+async fn probe_lambda(env: &CloudEnv, b: &Backends, access: &Access) -> Line {
+    let t = Instant::now();
+    let status = match lambda::configured_functions(env) {
+        Some(names) => {
+            let mut failed = Vec::new();
+            for n in &names {
+                if let Err(e) = b.lambda.get_function(access, n).await {
+                    failed.push(format!("{n}: {}", scoped::hint(e, "lambda:GetFunction", n)));
+                }
+            }
+            let what = format!("GetFunction {} (LAMBDA_FUNCTIONS)", names.join(", "));
+            let ok = names.len() - failed.len();
+            if failed.is_empty() {
+                Status::Ok(format!("{what}: {ok} of {} ok", names.len()))
+            } else {
+                Status::Fail(format!(
+                    "{what}: {ok} of {} ok; {}",
+                    names.len(),
+                    failed.join("; ")
+                ))
+            }
+        }
+        None => match lambda::list_all(&*b.lambda, access).await {
+            Ok(v) => Status::Ok(format!("ListFunctions: {}", plural(v.len(), "function"))),
+            Err(e) if scoped::is_access_denied(&e) => Status::Skip(format!(
+                "lambda:ListFunctions denied (name the functions in LAMBDA_FUNCTIONS): {e}"
+            )),
+            Err(e) => Status::Fail(e),
+        },
+    };
+    Line {
+        what: "lambda".into(),
+        status,
+        took: Some(t.elapsed()),
     }
 }
 
@@ -677,6 +734,7 @@ mod tests {
              dynamodb     ok    ListTables: 2 tables\n\
              elasticache  ok    DescribeServerlessCaches: 0, DescribeReplicationGroups: 0, DescribeUsers: 0 (0 iam)\n\
              valkey       ok    PING: PONG, valkey 8.0.0\n\
+             lambda       ok    ListFunctions: 3 functions\n\
              result: ok"
         );
         assert!(text.contains(" ms)\n"), "timed: {text}");
@@ -786,6 +844,103 @@ mod tests {
         assert_eq!(r.exit_code(), 1);
         // Nothing secret printed.
         assert!(!t.contains("mock-secret") && !t.contains("AKIAMOCK"), "{t}");
+    }
+
+    /// Plan test: the `lambda` line - `ListFunctions` counted (every
+    /// page), `LAMBDA_FUNCTIONS` probed with `GetFunction` each (no
+    /// list), a missing one failing with the permission hint; a refused
+    /// `ListFunctions` a skip naming `LAMBDA_FUNCTIONS`, another error a
+    /// failure; no credentials, the AWS skip.
+    #[test]
+    fn the_lambda_line_lists_or_gets_the_named_functions() {
+        use crate::mock::MockLambda;
+        let go = |l: MockLambda, env: &CloudEnv| {
+            let m = Mocks {
+                lambda: Arc::new(l),
+                ..Mocks::sample()
+            };
+            let r = rt().block_on(run(
+                env,
+                &m.backends(),
+                &CredCache::new(),
+                SystemTime::now(),
+            ));
+            (untimed(&r.render()), r.exit_code(), m.lambda.calls())
+        };
+        let (t, code, calls) = go(
+            MockLambda {
+                page: 2,
+                ..MockLambda::sample()
+            },
+            &configured_env("dev"),
+        );
+        assert!(
+            t.contains("lambda       ok    ListFunctions: 3 functions\n"),
+            "{t}"
+        );
+        assert_eq!(code, 0);
+        assert_eq!(calls, ["ListFunctions -", "ListFunctions 2"], "paged");
+
+        let named = configured_env("dev").with_overrides(
+            &[],
+            vec![("LAMBDA_FUNCTIONS".into(), "orders-api, thumbnailer".into())],
+        );
+        let (t, code, calls) = go(MockLambda::sample(), &named);
+        assert!(
+            t.contains("lambda       ok    GetFunction orders-api, thumbnailer (LAMBDA_FUNCTIONS): 2 of 2 ok\n"),
+            "{t}"
+        );
+        assert_eq!(code, 0);
+        assert_eq!(calls, ["GetFunction orders-api", "GetFunction thumbnailer"]);
+        let missing = configured_env("dev").with_overrides(
+            &[],
+            vec![("LAMBDA_FUNCTIONS".into(), "orders-api,gone".into())],
+        );
+        let (t, code, _) = go(MockLambda::sample(), &missing);
+        assert!(
+            t.contains("lambda       fail: GetFunction orders-api, gone (LAMBDA_FUNCTIONS): 1 of 2 ok; gone: lambda 404 GetFunction: ResourceNotFoundException: Function not found: gone"),
+            "{t}"
+        );
+        assert_eq!(code, 1);
+
+        let (t, code, _) = go(
+            MockLambda {
+                deny: vec!["ListFunctions"],
+                ..MockLambda::sample()
+            },
+            &configured_env("dev"),
+        );
+        assert!(
+            t.contains("lambda       skip: lambda:ListFunctions denied (name the functions in LAMBDA_FUNCTIONS): lambda 403 ListFunctions: AccessDeniedException"),
+            "{t}"
+        );
+        assert_eq!(code, 0, "a refusal does not fail the check");
+        let down = MockLambda::sample();
+        down.set_down(Some("lambda: error sending request"));
+        let (t, code, _) = go(down, &configured_env("dev"));
+        assert!(
+            t.contains("lambda       fail: lambda: error sending request\n"),
+            "{t}"
+        );
+        assert_eq!(code, 1);
+
+        let (t, _, calls) = go(
+            MockLambda::sample(),
+            &CloudEnv::new(
+                "kv",
+                vec![("VALKEY_URL".into(), "redis://h:6379".into())],
+                vec![],
+            ),
+        );
+        assert!(
+            t.contains("lambda       skip: no AWS credentials in the profile"),
+            "{t}"
+        );
+        assert!(calls.is_empty());
+        assert!(
+            !t.contains("mock-secret") && !t.contains("lambda-secret"),
+            "{t}"
+        );
     }
 
     #[test]
@@ -1106,6 +1261,7 @@ mod tests {
             vault: Default::default(),
             ec: Arc::new(crate::mock::MockElastiCache::default()),
             aws: Default::default(),
+            lambda: Arc::new(crate::mock::MockLambda::default()),
         };
         let r = rt().block_on(run(&env, &b, &CredCache::new(), SystemTime::now()));
         let t = untimed(&r.render());

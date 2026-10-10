@@ -26,6 +26,14 @@ pub use vault::{
     vault_fake,
 };
 
+/// The mock Lambda + CloudWatch Logs (the Lambda view's tests, the glyph
+/// guard).
+pub mod lambda;
+pub use lambda::{
+    LAMBDA_FN, LAMBDA_IMAGE_FN, LAMBDA_QUIET_FN, LAMBDA_SECRET, MockLambda, lambda_config,
+    lambda_env,
+};
+
 fn log<T>(calls: &Mutex<Vec<T>>, s: T) {
     calls.lock().unwrap_or_else(|e| e.into_inner()).push(s);
 }
@@ -1011,6 +1019,8 @@ pub struct Mocks {
     pub ec: Arc<MockElastiCache>,
     /// The discovered lists every `backends()` shares.
     pub aws: Arc<AwsLists>,
+    /// Lambda + Logs: [`MockLambda::sample`] by default.
+    pub lambda: Arc<MockLambda>,
 }
 
 impl Mocks {
@@ -1023,6 +1033,7 @@ impl Mocks {
             vault: Arc::default(),
             ec: Arc::default(),
             aws: Arc::default(),
+            lambda: Arc::new(MockLambda::sample()),
         }
     }
 
@@ -1039,6 +1050,7 @@ impl Mocks {
             vault: Arc::default(),
             ec: Arc::default(),
             aws: Arc::default(),
+            lambda: Arc::new(MockLambda::sample()),
         }
     }
 
@@ -1052,6 +1064,7 @@ impl Mocks {
             vault: self.vault.clone(),
             ec: self.ec.clone(),
             aws: self.aws.clone(),
+            lambda: self.lambda.clone(),
         }
     }
 }
@@ -1448,6 +1461,7 @@ pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
         vault: Arc::default(),
         ec: Arc::default(),
         aws: Arc::default(),
+        lambda: Arc::new(crate::mock::MockLambda::sample()),
     }
 }
 

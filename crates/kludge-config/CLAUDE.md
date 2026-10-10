@@ -98,7 +98,9 @@ no-op.
 - `[cloud]` — `allow_writes` (default `false`): the Cloud tab's put /
   delete (`P` / `D`) run only when on, and confirm even then;
   `value_search_max_keys` (default 2000): how many listed keys the
-  Valkey `?` value search reads. Read
+  Valkey `?` value search reads; `lambda_log_lines` (default 200): how
+  many of a function's last log lines the Lambda view's Logs section
+  reads. Read
   through `Tab::config_changed` (kludge-core calls it once when it
   builds the tab).
 - `[lsp]` — `idle_shutdown_minutes` (10; 0 = never). `LspConfig::

@@ -120,6 +120,9 @@ pub struct CloudConfig {
     /// The Valkey view's `?` value search reads at most this many of the
     /// listed keys' values.
     pub value_search_max_keys: usize,
+    /// The Lambda view's Logs section reads a function's last this many
+    /// log lines (CloudWatch Logs `FilterLogEvents`).
+    pub lambda_log_lines: usize,
 }
 
 impl Default for CloudConfig {
@@ -127,6 +130,7 @@ impl Default for CloudConfig {
         Self {
             allow_writes: false,
             value_search_max_keys: 2000,
+            lambda_log_lines: 200,
         }
     }
 }
@@ -1588,7 +1592,7 @@ watch_linked = false
 # collection). zR / zM in the tree open / close everything.
 tree_start = "collapsed"
 
-# Cloud tab - Valkey / S3 / DynamoDB, with the active profile's
+# Cloud tab - Valkey / S3 / DynamoDB / Vault / Lambda, with the active profile's
 # credentials (AWS_REGION + AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or
 # CLOUD_LOGIN_CMD, a credential-process command; VALKEY_URL for Valkey;
 # `kludge cloud check` tests a profile). Read-only unless
@@ -1598,6 +1602,9 @@ allow_writes = false
 # The Valkey view's `?` searches the values of at most this many of the
 # listed keys (on a worker; Esc cancels).
 value_search_max_keys = 2000
+# The Lambda view's Logs section shows a function's last this many log
+# lines (CloudWatch Logs; R in the section reads them again).
+lambda_log_lines = 200
 
 # Files tab - three-pane yazi-style explorer.
 [explorer]

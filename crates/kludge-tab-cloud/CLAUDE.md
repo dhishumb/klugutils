@@ -1,4 +1,4 @@
-# kludge-tab-cloud - Cloud tab (Valkey / S3 / DynamoDB / Vault; Adapt via `A`)
+# kludge-tab-cloud - Cloud tab (Valkey / S3 / DynamoDB / Vault / Lambda; Adapt via `A`)
 
 Addon crate behind the `tab-cloud` feature on `kludge-core`
 (default-on); `TabRole::Other`. Plan: `docs/plans/cloud-tab.md`
@@ -20,7 +20,10 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 
 | File | What |
 | --- | --- |
-| `lib.rs` | `CloudTab` (the shell: strip, body, status row, keys, jobs, poll; `new(kv, rt, ctx, hub)`, `over_hub` for tests), `Backends` (`kv` / `s3` / `ddb` + `lists: Arc<hub::ListCache>` + `vault: Arc<vault::VaultHub>`), `failed_outcome` (an Adapt / Vault job's failure as its answer), `SystemClip`, `MemClip` |
+| `lib.rs` | `CloudTab` (the shell: strip, body, status row, keys, jobs, poll; `new(kv, rt, ctx, hub)`, `over_hub` for tests), `Backends` (`kv` / `s3` / `ddb` + `lists: Arc<hub::ListCache>` + `vault: Arc<vault::VaultHub>` + `lambda: Arc<dyn lambda::LambdaApi>`), `Tags` (`of(job)`: an Adapt / Vault / Lambda job's tag) + `failed_outcome(tags, msg)` (such a job's failure as its answer), `SystemClip`, `MemClip` |
+| `lambda.rs` | Lambda + CloudWatch Logs, read-only: `LambdaApi` (`list_functions`, `get_function`, `list_versions`, `list_aliases`, `get_policy` (`None` = no policy), `filter_log_events`) + `RealLambda`, `FunctionSummary` (`from_config`, `row`, `modified_day` / `modified_short`, `known`), `FunctionsPage` / `FunctionInfo` / `Paged` / `LogEvent` / `LogPage` / `LogTail` (`text`), `parse_functions` / `parse_function` / `parse_paged` / `parse_policy` / `parse_log_events`, `error_code` / `error_line` / `is_not_found`, `mask_config` / `mask_code` / `env_pairs` / `env_error`, `lambda_request` / `function_path` / `logs_request` / `filter_body`, `list_all` / `list_functions` (`LAMBDA_FUNCTIONS` or the list) / `all_pages` / `recent_logs` (`LOG_WINDOWS`), `configured_functions`, `short_name`, `log_group`, `window_text`, `PROFILE_KEYS`; tests in `lambda/tests.rs` |
+| `views/lambda.rs` | `LambdaView`: `Section` (`ALL`, `label`), `Part::{Loading, Ready, Note, Failed}`, `Open` (the function's parts, `env`, `revealed` / `all`), `open_function` (five jobs), `show` / `redraw`, `section_json`, `detail_for`, `detail_key` (`v V Y`), `yank`, `leave_env`, `merge_part`, `set_log_lines` |
+| `mock/lambda.rs` | `MockLambda` (`sample`: `orders-api` with env (`LAMBDA_SECRET`) / tags / versions / alias / policy / 300 recent log lines, `thumbnailer` an image with no policy and no log group, `nightly-report` with 50 two-hour-old lines; `many(n)`; `page` / `log_page` sizes, `deny`, `set_down`, `calls()`), `lambda_config`, `lambda_env`, `LAMBDA_FN` / `LAMBDA_IMAGE_FN` / `LAMBDA_QUIET_FN`; re-exported from `mock`, `Mocks::lambda` |
 | `vault.rs` | HashiCorp Vault: `VaultConfig::from_env` (`None` without `VAULT_ADDRESS`), `PROFILE_KEYS`, `derive_role` / `role_from_arn`, `sts_url`, `login_request` -> `LoginRequest { path, body, sts_url, sts_headers, signed }`, `Token` (redacted `Debug`; `fresh_at` / `alive_at` / `left`), `lease_text`, `VaultError { status, text }` (`plain`, `forbidden`), `SecretData` (keys-only `Debug`), `value_text`, `versions_of`, `VaultHub` (the token cache + clients: `token(cfg, a, fresh)`, `list`, `read`, `metadata`, `logins` / `renewals` / `held`, `with_clock`); tests in `vault/tests.rs` |
 | `hub.rs` | `CloudHub` (server-wide: `creds()`, `backends()`, `valkey()` pool, `vault()` (the Vault token cache, `Backends::vault`), `http()`; `new(kv)`, `with_parts`, `with_pool`), `ListCache` (`get` / `put` / `invalidate` by `profile_print(env)` + region + service, `LIST_TTL` 60 s), `Listed::{Buckets, Tables}`; the ElastiCache discovery: `AwsLists` (`Backends::aws`: `key(profile, print, endpoint, region)`, `peek` (memory) / `load` (memory, else `cloud/valkey_aws`) / `put` / `persist` / `generation`, `pick` / `set_pick` (the prompt's IAM user, memory only), `take_conversion` (once per process); `with_store(kv)`), `AwsListed { at, caches, users }` (`age`, `stale`, `to_json` / `from_json`), `AWS_LIST_TTL` 24 h |
 | `elasticache.rs` | ElastiCache discovery: `AwsCache` / `CacheUser` / `Page` / `Discovery` (`all_denied`, `problems`, `summary`), `parse_serverless` / `parse_replication_groups` / `parse_users` / `parse_error` / `error_line` / `denied_code`, `request` (the Query API GET), the `ElastiCache` trait + `RealElastiCache`, `discover` (every page, `PAGE_MAX` 20); the profile key: `PROFILE_KEY` (`ELASTICACHE_CACHES`), `CacheEntry` (`parse`, `text`, `endpoint`, `serverless`, `cache_name`, `cache`), `derive_name`, `parse_entries` / `entries_value`, `stored_entries` / `set_stored_entries` (an `EnvProfile`'s), `profile_caches(env)` (own, `shared`'s); the rows: `Origin::{Discovered, Profile, Shared}`, `AwsRow` (`id` = `aws:<name>`, `shown`), `merge`, `pick_user`, `iam_users`, `to_conn`, `AWS_ID` / `is_aws_id`; tests in `elasticache/tests.rs` (fixtures, signing, a loopback fake Query API) |
@@ -40,7 +43,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `filter_expr.rs` | DynamoDB condition expressions typed with literals: `parse` -> `Cond` (`Operand`, `Lit`, `Seg`, `Cmp`, `Func`), `render` with `Placeholders` (`#n` / `:v`, or `#k` / `:k` for a key condition), `compile` -> `Compiled { expression, names, values, cond, source }`, `matches` (evaluates a `Cond` on a DynamoDB-JSON item: the mocks) |
 | `s3.rs` | `ObjectStore` (+ `probe`, default over `list`), `parse_buckets` / `parse_list` / `parse_error` / `error_line`, `request` / `list_request` / `probe_request`, `RealS3` |
 | `dynamo.rs` | `TableStore`, `TableDesc` (+ `indexes: Vec<IndexDef>`, `attr_types`, `keys_of(index)`, `attr_type`), `ItemSource::{Scan(Option<Compiled>), Query(QuerySpec)}`, `QuerySpec`, `scan_body` / `query_body` (the request bodies; the mock logs them), `parse_tables` / `parse_describe` / `describe_table` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
-| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Vault Adapt`; `DIGITS` 4), Vault: `Job::Vault { request, work: VaultWork::{Top { fresh }, List { path }, Secret { path, version }} }` -> `Outcome::Vault { request, work, result: Result<VaultData::{Top { lease, list }, Keys, Secret { data, meta }}, VaultError> }` (`vault_work`), `Job` (`KvMeta { keys, cancel }`, `KvInspect { key, request }`), `Outcome` (incl. partial `Progress` / `KvValueHits`; `KvMeta { meta, skipped }`, `KvDetail { request, .. }`), `execute(job, b, a, cwd, progress)`, `cached_buckets` / `cached_tables` (the hub's list cache), page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag::{Open, Tables, Part}, work: AdaptWork::{Query, Get, Tables, Hash} }` -> `Outcome::Adapt { tag, result: Result<AdaptData::{Items, Got, Tables, Hash}, String> }` (`adapt_work`) |
+| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Vault Lambda Adapt`; `DIGITS` 5), Lambda: `Job::Lambda { request, work: LambdaWork::{List, Function, Versions, Aliases, Policy, Logs { lines }} }` -> `Outcome::Lambda { request, work, result: Result<LambdaData::{Functions { list, configured }, Function, Versions, Aliases, Policy, Logs}, String> }` (`lambda_work`, `cached_functions`), Vault: `Job::Vault { request, work: VaultWork::{Top { fresh }, List { path }, Secret { path, version }} }` -> `Outcome::Vault { request, work, result: Result<VaultData::{Top { lease, list }, Keys, Secret { data, meta }}, VaultError> }` (`vault_work`), `Job` (`KvMeta { keys, cancel }`, `KvInspect { key, request }`), `Outcome` (incl. partial `Progress` / `KvValueHits`; `KvMeta { meta, skipped }`, `KvDetail { request, .. }`), `execute(job, b, a, cwd, progress)`, `cached_buckets` / `cached_tables` (the hub's list cache), page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag::{Open, Tables, Part}, work: AdaptWork::{Query, Get, Tables, Hash} }` -> `Outcome::Adapt { tag, result: Result<AdaptData::{Items, Got, Tables, Hash}, String> }` (`adapt_work`) |
 | `adapt.rs` | The Adapt model: `Role` (`suffix`, `key`, `label`), `AdaptConfig::from_env` (overrides), `PROFILE_KEYS`, `discover` -> `Tables` (`of`, `failed`), `key_parts`, `Hash` (`provider_id`, `metadata_version`), the requests (`key_query`, `versions_query`, `runtime_query` + `RUNTIME_FIELDS`, `installs_query`, `rbac_key` / `install_key` / `user_key`), `LATEST_VERSION` / `is_latest` / `version_label`, `Runtime` / `Install` / `RoleUsers` / `roles` / `notify_ids`, `Loaded`, `Tags` / `people`, `jwt_claims` / `shown_claims` / `mask_user` / `Person` / `MASKED` / `epoch_ms`, `health` (`Facts` -> `Flag { Level, text }`), `age` / `ago` / `stamp` / `when`, `mapping_keys` / `mapping_text` / `mappings_doc` / `unified`; tests in `adapt/tests.rs` |
 | `views/vault.rs` | `VaultView`: `set_config`, `header`, `prompt_app` / `add_app` / `forget_selected`, the tree (`Node`, `walk`, lazy `Folder`s, `expanded`, `visible` via `Pane::set_only`), the secret (`Open`: `revealed`, `all`, `showing_meta`; `secret_text`, `title`, `meta_line`, `meta_doc`, `redraw`), `detail_key` (`v V Y m [ ]`), `yank`, `step`, `leave_secret`, `MASK`, `DIVIDER`, `FORBIDDEN` |
 | `mock/vault.rs` | The fake Vault on loopback (std threads, `connection: close`): `vault_fake(VaultState)` -> `FakeVault { address, log, state }` (`lines`, `count`, `logins`), `VaultState` (`sample`: `ap000001` / `ap000002` under `plat/`, a deleted version; `wide(n, per)`; `top_forbidden`, `forbidden`, `lease`, `renewable`, `server_id`, `role`), `vault_env`, `VAULT_SECRET` / `VAULT_ROLE` / `VAULT_ROLE_ARN`; re-exported from `mock` |
@@ -56,7 +59,8 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   its `http` part as the fallback for a key the env part lacks or leaves
   empty (`CloudEnv::get`). `AWS_REGION` (or its alias
   `AWS_DEFAULT_REGION`: `CloudEnv::region`); `AWS_S3_REGION` /
-  `AWS_DYNAMODB_REGION` override it per service
+  `AWS_DYNAMODB_REGION` / `AWS_LAMBDA_REGION` (Lambda and its logs)
+  override it per service
   (`CloudEnv::service_region`; `Access::region_for(service)` = the
   override, else `Access::region` = the credentials' region, else the
   profile's) - S3 and DynamoDB build the endpoint host and sign with
@@ -892,6 +896,121 @@ disk: the token and the values live in memory (the `VaultHub` in the
   one needs that; written against Vault's documented API and its Go
   client's request shape, not a live Vault.
 
+## The Lambda view (`lambda.rs`, `views/lambda.rs`)
+
+Plan: `docs/plans/cloud-lambda-view.md`. `5 Lambda` in the view row
+(`ViewId::Lambda` is index 4; Adapt moved to 5 and still has no digit).
+**Strictly read-only**: the client has no invoke and no write call;
+`D` / `P` say `read-only`. Nothing from Lambda is written to disk but
+what `s` exports; the function list lives in the hub's `ListCache`
+(memory, 60 s), the rest in the session's view.
+
+- **Calls** (REST JSON, SigV4 service `lambda`, `https://lambda.<region>
+  .amazonaws.com/2015-03-31/...`): `GET functions/?MaxItems=50[&Marker]`,
+  `GET functions/<name>` (`Configuration`, `Code`, `Tags`,
+  `Concurrency`), `GET functions/<name>/versions` / `/aliases`
+  (`MaxItems` 50, `Marker`, `NextMarker`), `GET functions/<name>/policy`
+  (the `Policy` JSON string parsed; 404 `ResourceNotFoundException` =
+  `None`). The name is a name or an ARN, `uri_encode`d; a non-S3 REST
+  API signs every path segment **encoded twice**
+  (`AwsRequest::send_double_encoded` / `double_encoded_path` /
+  `signed_headers_for` in `aws.rs`: the wire path `%3A`, the canonical
+  `%253A`). Logs: `POST /` on `logs.<region>.amazonaws.com`,
+  `x-amz-target: Logs_20140328.FilterLogEvents`, `application/x-amz-json-
+  1.1`, `{logGroupName: /aws/lambda/<short name>, startTime, limit:
+  10000, nextToken}`. Region: `region_for("lambda")` / `("logs")` =
+  `AWS_LAMBDA_REGION`, else the credentials' / profile's;
+  `LAMBDA_ENDPOINT` / `LOGS_ENDPOINT` override the hosts. Errors
+  `lambda <status> <Op>: <Code>: <message> (request id <id>)` (`Code`
+  from `x-amzn-errortype`, else the body's `__type` / `code` / `Type`;
+  `AccessDenied` for a bare 403) / `logs ...`; refusals get
+  `scoped::hint` (`lambda:GetFunction` ...).
+- **The log tail** (`recent_logs(api, a, fn, n, now)`): `FilterLogEvents`
+  reads forward, so each of `LOG_WINDOWS` (5m, 1h, 1d, 7d) is read page
+  by page (`LOG_PAGES` 10) into a ring of the last `n`; the first window
+  holding `n` wins, else the widest; a window past its page cap is
+  `truncated` (the meta line says the newest may be missing). `n` =
+  `[cloud] lambda_log_lines` (200; `config_changed` ->
+  `LambdaView::set_log_lines`, kept across a profile reset).
+- **The list** (`Job::Lambda { work: List }` -> `cached_functions` ->
+  `lambda::list_functions`): `LAMBDA_FUNCTIONS` (`scoped::split_names`;
+  names or ARNs; `FunctionSummary::named`, row `(configured)`, filled in
+  from `GetFunction` when opened) never calls `ListFunctions`; else every
+  page (`LIST_PAGES` 50), sorted by name; a refusal -> the error plus
+  `- hint: the role needs lambda:ListFunctions, or name the functions in
+  LAMBDA_FUNCTIONS`. Rows `{*| } {name:<w} {runtime:<10} {mem:>6}
+  {timeout:>5} {YYYY-MM-DD}` (`w` the widest name, 8..=28; `*` = open);
+  the hay is name + runtime. Title `functions N` / `functions N
+  (configured)`. `R` on the left invalidates the hub's lists (as S3 /
+  DynamoDB) and lists again.
+- **Opening** (`Enter` / `l` on a function, `open_function`): a new
+  `Open` with every `Part::Loading` and a fresh `request`, five jobs at
+  once (`Function`, `Versions`, `Aliases`, `Policy`, `Logs`), focus on
+  the middle, Config in the detail (`loading...` until `GetFunction`
+  lands). An answer whose `request` is not the open's is dropped; a
+  failure answers its section (`failed_outcome` via `Tags`), never the
+  status line - except `GetFunction`'s (`Act::Error`). Middle rows
+  (`section_label`): `Config`, `Environment  N`, `Tags  N`, `Versions
+  N`, `Aliases  N`, `Policy` (`  none`), `Logs  N`, with `  ...`
+  loading / `  !` failed / `  -` a note. `moved(Middle)` shows the
+  section under the cursor; `Enter` focuses the detail; `R` on the
+  middle opens the function again (cursor and section kept); `R` in the
+  detail re-reads only the shown section (`Logs`: one `FilterLogEvents`
+  run, no `GetFunction`).
+- **The detail** (`detail_for`): Config = `mask_config(Configuration)` +
+  `Code` (`mask_code`: the presigned query -> `?(presigned query
+  hidden)`) + `Concurrency`, pretty JSON, meta `runtime  memory  timeout
+  modified`; Tags = the object; Versions = every version through
+  `mask_config` (ListVersionsByFunction returns each version's
+  environment); Aliases = the array; Policy = `{Policy, RevisionId}`, or
+  `(no resource-based policy)`; Logs = `LogTail::text` (`stamp(ms)
+  <message>` oldest first), meta `N lines, last 5m (R re-reads, /
+  searches)`, empty `(no log lines in the last 7d)`; Environment = the
+  Vault table (`key | value`, key padded to 40 max, `TABLE_HEAD` 2,
+  `cell` for a revealed value, `MASK` else; title `(masked) env <fn>` /
+  `(1 of 3 revealed) env` / `(revealed) env`; meta `N variables (v
+  reveals a row, V all)` + `Environment.Error`), the cursor on the first
+  row. A note / failure section is its text (`not permitted: the role
+  needs <perm> on <resource>` + the error; `no log group /aws/lambda/<fn>
+  (never invoked, or it logs elsewhere)` for a missing group).
+- **Reveal** (the Vault rule; the tab routes before the viewer, only
+  while no count / chord / query is pending and `table_shown`): `v` the
+  row, `V` all (`v` on a row then leaves "all"), `Y` refused while
+  `masked_any`, else the pairs as JSON with the real values; a viewer
+  yank (`yy`, `y{motion}`) over the table -> `yank` (the cursor row's
+  real value when revealed, else `y: `k` is masked - v reveals it
+  first`). `leave_env` (mask, redraw) on `DetailAct::Back`,
+  `move_focus` off the detail, `switch` away from Lambda; `show` of
+  another section, another function and a `GetFunction` answer start
+  masked.
+- **Export** (`s`): left = the list as JSON (`lambda-functions.json`);
+  middle / detail = the shown section as `ExportSpec::Text` -
+  `section_json` (masked) / the log text (`<fn>-logs.log`) / the
+  environment object with only the revealed rows real (title `... (masked
+  values stay masked)` while any is masked); `<fn>-<slug>.json`. Not
+  gated by `allow_writes` (a local file).
+- **Here**: `CLOUD_LAMBDA_LEFT_HERE`, `CLOUD_LAMBDA_SECTIONS_HERE`,
+  `CLOUD_LAMBDA_ENV_HERE` (the table), `CLOUD_LAMBDA_LOGS_HERE`,
+  `CLOUD_LAMBDA_DETAIL_HERE` (Config / Tags / Versions / Aliases /
+  Policy); not configured `CLOUD_UNSET_HERE` titled `Here: Lambda not
+  configured`. Help section `Cloud Lambda`; the `Cloud` section's views
+  row is `1 / 2 / 3 / 4 / 5`.
+- **`kludge cloud check`** (`check::probe_lambda`, after the Valkey
+  lines): `lambda ok ListFunctions: N functions`; with `LAMBDA_FUNCTIONS`
+  `GetFunction a, b (LAMBDA_FUNCTIONS): 2 of 2 ok` (a failure lists the
+  failing names with the hint); a refused `ListFunctions` = `skip:
+  lambda:ListFunctions denied (name the functions in LAMBDA_FUNCTIONS):
+  <error>`; no credentials = the AWS skip / fail wording.
+- **Measured** (`tests::lambda::measure_lambda_view`, `#[ignore]`,
+  release, the mock): a 500-function list, frame median 0.25 ms, max
+  2.1 ms (36 rows built); `Enter` -> Config drawn, median 1.8 ms, max
+  5.1 ms (20 opens).
+- **Not done**: no live tail (the log read is a snapshot; `R` again);
+  `LAMBDA_FUNCTIONS` is not seeded into profiles; a qualified ARN
+  (`...:function:f:live`) there is passed as is (the log group drops the
+  qualifier) and untested; written against the documented
+  Lambda / Logs APIs and botocore's request shapes, not a live account.
+
 ## The Valkey namespace tree (`views/valkey.rs`)
 
 The left pane's namespaces are a tree over every `:` segment of the keys
@@ -1004,7 +1123,8 @@ b's filter / pattern / detail untouched by a).
 connections / keys, S3 buckets / objects, DynamoDB tables / items,
 Adapt sections / items / detail and Adapt "not configured" (its
 credentials; `Esc` / `[` back), the Vault applications / tree / secret
-/ `a` prompt - titled `Here: <pane>`. The Valkey
+/ `a` prompt, the Lambda functions / sections / environment / logs /
+detail - titled `Here: <pane>`. The Valkey
 keys' table lists `A`. In the Valkey view a bare `?` is still
 the value search (from the lists; in the detail it searches the value
 backward); `F1` opens help there.
@@ -1018,7 +1138,7 @@ backward); `F1` opens help there.
   right = `Detail`. Valkey starts focused on the middle, S3 / DynamoDB
   on the left. `]` / `[` move focus (Left -> Middle -> Detail, the
   detail only once open; no wrap) - they do **not** switch views any
-  more (`1`..`4`, claimed via `claims_digit_key`, do; Adapt has no
+  more (`1`..`5`, claimed via `claims_digit_key`, do; Adapt has no
   digit - `A` in Valkey opens it, and `[` from its sections leaves it;
   in the Vault secret `[` / `]` step versions instead).
   Each view sets its pane widths (`View::widths`: `22 33 45`; Adapt's
@@ -1065,7 +1185,7 @@ backward); `F1` opens help there.
   size, then back. While the detail has the focus it claims every digit
   (counts) and `?` (backward search) - `CloudTab::detail_focused`,
   `claims_digit_key` / `claims_help_key`, and `normal_key` routes digits,
-  `?` and any key while the viewer is pending straight to it - so `1`..`3`
+  `?` and any key while the viewer is pending straight to it - so `1`..`5`
   switch views from the lists (`[` leaves the detail first). The value
   search `?` is a list-pane key now. `.` runs `json::value_range` on a
   `kludge-cloud-filter` thread drained in `poll` (`Detail::poll`).
@@ -1164,14 +1284,16 @@ backward); `F1` opens help there.
 - **Keys** (normal mode, `normal_key`): a prompt or a typing detail
   takes every key; then `Esc` cancels running work (`cancel_running`:
   export, value search, load-all); then the detail's digits / `?` /
-  pending viewer keys (`detail_key`); then `1`..`3`, `[` on the Adapt
+  pending viewer keys (`detail_key`); then `1`..`5`, `[` on the Adapt
   sections (`leave_adapt`), `]` / `[`, `d` (Adapt items / detail:
   `AdaptView::diff`), `A` (Valkey middle: `open_in_adapt`), `s`,
-  `R` (`refresh(focus)`; S3 / DynamoDB left and Adapt also invalidate
+  `R` (`refresh(focus)`; S3 / DynamoDB / Lambda left and Adapt also invalidate
   the hub's list cache), `D`, `P`, `?` (Valkey); then `list_key` (which
   calls `View::moved` after a cursor move; `h` on the left is
   `View::left_back`) or `detail_key` (Adapt: `Back` -> `pop_drill`
-  first). No Ctrl / Alt. `q`, `i` stay the shell's.
+  first; Lambda: `v` / `V` / `Y` over the environment table, a yank ->
+  `LambdaView::yank`, `Back` -> `leave_env`). No Ctrl / Alt. `q`, `i`
+  stay the shell's.
 - **Writes**: `[cloud] allow_writes` (default `false`,
   `Tab::config_changed`) gates `D` / `P` in `CloudTab::act` and again in
   `run`; with it on, every write goes through a `render_confirm` (`y`
@@ -1387,7 +1509,30 @@ view switch, the chat context value-free -,
 `every_vault_state_is_ascii` (not configured, three sizes, full size,
 a refused login and `R`), `two_tabs_over_one_hub_log_in_once`,
 `a_wide_application_lists_one_folder_per_open`; probe
-`measure_vault_tree`), `check::tests::the_vault_line_logs_in_and_lists_the_top_level`
+`measure_vault_tree`), Lambda (plan `cloud-lambda-view.md`): `lambda::tests`
+(`fixtures_parse_with_paging` - every call's JSON with its marker /
+token, the row; `errors_are_one_line_and_masking_hides_values`;
+`the_log_tail_widens_its_window_and_keeps_the_newest` - one window, the
+widest, no log group, pages capped; `the_real_client_against_a_fake_pages_and_scopes`
+- a loopback fake: `Marker` followed, paths, an ARN encoded, a missing
+policy `None`, a refusal's line, logs signed for `logs` with the
+target; `an_arn_path_signs_double_encoded`), `tests::lambda`
+(`the_three_panes_render_from_the_mock` - the five reads on open,
+every section, masked JSON, read-only `D` / `P`, the chat context;
+`the_environment_is_masked_until_revealed`;
+`logs_are_fetched_searched_and_re_fetched`;
+`lambda_functions_bypass_the_list`; `a_refused_policy_and_logs_show_the_note`;
+`the_export_is_masked`; `five_selects_the_view_and_help_lists_every_new_key`;
+`every_lambda_state_is_ascii`; the probe `measure_lambda_view`),
+`check::tests::the_lambda_line_lists_or_gets_the_named_functions`,
+kludge-core's `cloud_cmd::tests::check_reports_and_exit_codes` (the
+lambda line), `app::cloud_tests` (`5` is the view) and the glyph
+guard's `cloud:lambda-*` screens (the list, the filter prompt, every
+section, the environment masked / one row / all revealed, the logs full
+size, the export form, refused sections, a refused list, not
+configured; the secret only on the revealed ones, never the code
+location's token).
+`check::tests::the_vault_line_logs_in_and_lists_the_top_level`
 (test 4), kludge-core's `cloud_cmd::tests::check_reports_and_exit_codes`
 (the vault line through the CLI) and the glyph guard's `cloud:vault-*`
 screens (top level, `a` prompt, tree, masked / one row revealed / all

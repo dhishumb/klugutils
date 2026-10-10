@@ -47,6 +47,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "AWS_DEFAULT_REGION",
     "AWS_S3_REGION",
     "AWS_DYNAMODB_REGION",
+    "AWS_LAMBDA_REGION",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
@@ -91,6 +92,12 @@ pub const PROFILE_KEYS: &[&str] = &[
     "VAULT_NAMESPACE",
     "VAULT_CACERT",
     "AWS_STS_REGION",
+    // The Lambda view's (`lambda::PROFILE_KEYS`): the functions a role
+    // may read without `ListFunctions`, and the endpoints LocalStack /
+    // tests point at.
+    "LAMBDA_FUNCTIONS",
+    "LAMBDA_ENDPOINT",
+    "LOGS_ENDPOINT",
 ];
 
 /// The keys the `shared` profile backs for every other profile in this
@@ -232,11 +239,14 @@ impl CloudEnv {
     }
 
     /// The per-service region override: `AWS_S3_REGION` for `s3`,
-    /// `AWS_DYNAMODB_REGION` for `dynamodb`; none for anything else.
+    /// `AWS_DYNAMODB_REGION` for `dynamodb`, `AWS_LAMBDA_REGION` for
+    /// `lambda` and `logs`; none for anything else.
     pub fn service_region(&self, service: &str) -> Option<&str> {
         match service {
             "s3" => self.get("AWS_S3_REGION"),
             "dynamodb" => self.get("AWS_DYNAMODB_REGION"),
+            // A function's logs live in its region.
+            "lambda" | "logs" => self.get("AWS_LAMBDA_REGION"),
             _ => None,
         }
     }

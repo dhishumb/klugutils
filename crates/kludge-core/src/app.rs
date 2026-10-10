@@ -5531,6 +5531,102 @@ mod glyph_guard_tests {
                     }
                 }
             }
+            // Lambda (`5`, over MockLambda): the function list, a filter,
+            // a function's every section (the environment masked / one row
+            // revealed / all revealed), the logs full size, the export
+            // form, refused sections, a refused list, not configured. An
+            // environment value is on screen only where revealed.
+            {
+                use kludge_tab_cloud::mock::{LAMBDA_SECRET, MockLambda, lambda_env};
+                let from = out.len();
+                let mocks = kludge_tab_cloud::mock::Mocks::sample();
+                reinstall(&mut app, mocks.backends(), lambda_env("lambda", &[]));
+                press(&mut app, KeyCode::Char('['), NONE);
+                press(&mut app, KeyCode::Char('['), NONE);
+                press(&mut app, KeyCode::Char('5'), NONE);
+                assert_eq!(app.active, cloud, "5 is the Lambda view");
+                out.push((
+                    "cloud:lambda-functions".into(),
+                    settle(&mut app, 3, |t| t.contains("functions 3")),
+                ));
+                type_str(&mut app, "/ord");
+                out.push(("cloud:lambda-filter-prompt".into(), snapshot(&mut app, W, H)));
+                press(&mut app, KeyCode::Esc, NONE);
+                type_str(&mut app, "gj\n");
+                out.push((
+                    "cloud:lambda-config".into(),
+                    settle(&mut app, 3, |t| t.contains("Logs  200")),
+                ));
+                type_str(&mut app, "j");
+                out.push((
+                    "cloud:lambda-env-masked".into(),
+                    settle(&mut app, 3, |t| t.contains("DB_PASSWORD | ********")),
+                ));
+                type_str(&mut app, "\njv");
+                out.push((
+                    "cloud:lambda-env-row-revealed".into(),
+                    snapshot(&mut app, W, H),
+                ));
+                press(&mut app, KeyCode::Char('V'), NONE);
+                out.push(("cloud:lambda-env-revealed".into(), snapshot(&mut app, W, H)));
+                press(&mut app, KeyCode::Char('['), NONE);
+                for name in ["tags", "versions", "aliases", "policy", "logs"] {
+                    press(&mut app, KeyCode::Char('j'), NONE);
+                    out.push((format!("cloud:lambda-{name}"), snapshot(&mut app, W, H)));
+                }
+                type_str(&mut app, "\nf");
+                out.push(("cloud:lambda-logs-full".into(), snapshot(&mut app, W, H)));
+                press(&mut app, KeyCode::Char('f'), NONE);
+                press(&mut app, KeyCode::Char('s'), NONE);
+                out.push(("cloud:lambda-export-form".into(), snapshot(&mut app, W, H)));
+                press(&mut app, KeyCode::Esc, NONE);
+                let denied = kludge_tab_cloud::mock::Mocks {
+                    lambda: std::sync::Arc::new(MockLambda {
+                        deny: vec!["GetPolicy", "FilterLogEvents"],
+                        ..MockLambda::sample()
+                    }),
+                    ..kludge_tab_cloud::mock::Mocks::sample()
+                };
+                reinstall(&mut app, denied.backends(), lambda_env("lambda-denied", &[]));
+                let _ = settle(&mut app, 3, |t| t.contains("functions 3"));
+                press(&mut app, KeyCode::Char('['), NONE);
+                press(&mut app, KeyCode::Char('['), NONE);
+                type_str(&mut app, "gj\n");
+                let _ = settle(&mut app, 3, |t| t.contains("Policy  -"));
+                type_str(&mut app, "jjjjj");
+                out.push((
+                    "cloud:lambda-policy-denied".into(),
+                    settle(&mut app, 3, |t| t.contains("not permitted")),
+                ));
+                let refused = kludge_tab_cloud::mock::Mocks {
+                    lambda: std::sync::Arc::new(MockLambda {
+                        deny: vec!["ListFunctions"],
+                        ..MockLambda::sample()
+                    }),
+                    ..kludge_tab_cloud::mock::Mocks::sample()
+                };
+                reinstall(&mut app, refused.backends(), lambda_env("lambda-refused", &[]));
+                out.push((
+                    "cloud:lambda-list-denied".into(),
+                    settle(&mut app, 3, |t| t.contains("list failed: R")),
+                ));
+                reinstall(
+                    &mut app,
+                    mocks.backends(),
+                    CloudEnv::new("lambda-bare", vec![], vec![]),
+                );
+                out.push((
+                    "cloud:lambda-not-configured".into(),
+                    settle(&mut app, 3, |t| t.contains("Lambda: not configured")),
+                ));
+                for (name, buf) in &out[from..] {
+                    let t = screen_text(buf);
+                    assert!(!t.contains("presigned-token"), "{name} shows the code url");
+                    if !name.contains("revealed") {
+                        assert!(!t.contains(LAMBDA_SECRET), "{name} shows a value");
+                    }
+                }
+            }
             for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
                 assert!(
                     !screen_text(buf).contains("mock-secret-do-not-show"),
@@ -7388,11 +7484,11 @@ mod cloud_tests {
     use super::test_support::*;
     use super::*;
 
-    /// The Cloud tab claims `1`..`3` for its views (`Tab::claims_digit_key`;
+    /// The Cloud tab claims `1`..`5` for its views (`Tab::claims_digit_key`;
     /// Adapt has no digit, `A` opens it); other digits and `<leader> N`
     /// still jump tabs.
     #[test]
-    fn cloud_takes_one_to_three_and_other_digits_still_jump() {
+    fn cloud_takes_one_to_five_and_other_digits_still_jump() {
         let dir = crate::search::test_dir("cloud-digits");
         let mut a = test_app(test_services(), dir.clone());
         let cloud = a.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
@@ -7406,10 +7502,9 @@ mod cloud_tests {
         assert_eq!(a.active, 0, "<leader> 1 still jumps");
         a.activate(cloud);
         press(&mut a, KeyCode::Char('5'), KeyModifiers::NONE);
-        assert_eq!(a.active, 4, "5 is not a Cloud view: the tab jump");
-        // Notes (tab 5) claims `1` / `2` for its views; `6` still jumps.
+        assert_eq!(a.active, cloud, "5 is the Lambda view here");
         press(&mut a, KeyCode::Char('6'), KeyModifiers::NONE);
-        assert_eq!(a.active, 5);
+        assert_eq!(a.active, 5, "6 is not a Cloud view: the tab jump");
         // Elsewhere digits jump as before.
         press(&mut a, KeyCode::Char('1'), KeyModifiers::NONE);
         assert_eq!(a.active, 0);

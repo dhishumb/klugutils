@@ -284,6 +284,7 @@ mod tests {
             vault: Default::default(),
             ec: Arc::new(crate::mock::MockElastiCache::default()),
             aws: Default::default(),
+            lambda: Arc::new(crate::mock::MockLambda::default()),
         };
         let a = Access {
             env: env_with(&[
@@ -328,6 +329,7 @@ mod tests {
                     vault: Default::default(),
                     ec: Arc::new(crate::mock::MockElastiCache::default()),
                     aws: Default::default(),
+                    lambda: Arc::new(crate::mock::MockLambda::default()),
                 },
                 d,
             )

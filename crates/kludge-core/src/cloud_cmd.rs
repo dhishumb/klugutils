@@ -1,7 +1,8 @@
 //! `kludge cloud check [profile]` - resolve a profile's cloud
 //! credentials and run one read-only probe per configured service
-//! (`kludge_tab_cloud::check`; with `VAULT_ADDRESS`, the Vault login
-//! and a top-level `LIST`). Opens LanceDB directly (no server
+//! (`kludge_tab_cloud::check`; Lambda `ListFunctions`, or `GetFunction`
+//! of each `LAMBDA_FUNCTIONS` name; with `VAULT_ADDRESS`, the Vault
+//! login and a top-level `LIST`). Opens LanceDB directly (no server
 //! needed): stored temporary credentials (`cloud/creds`) are used while
 //! valid, else the login runs and its set is stored - the only write.
 //!
@@ -683,6 +684,8 @@ fn print_help() {
                  left`); else the login runs and its set is stored. With S3_BUCKETS /\n      \
                  DYNAMODB_TABLES set, the first configured bucket (ListObjectsV2,\n      \
                  one key) / table (DescribeTable) is probed instead of the list.\n      \
+                 A lambda line: ListFunctions (the count), or with LAMBDA_FUNCTIONS\n      \
+                 GetFunction of each named function; a refused list is a skip.\n      \
                  With VAULT_ADDRESS set, a vault line: the AWS IAM login and a LIST\n      \
                  of the KV top level (never a secret read) - address, role, lease.\n  \
              kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>\n      \
@@ -757,6 +760,7 @@ mod tests {
             "dynamodb     ok    ListTables: 2 tables",
             "elasticache  ok    DescribeServerlessCaches: 0, DescribeReplicationGroups: 0, DescribeUsers: 0 (0 iam)",
             "valkey       ok    PING: PONG, valkey 8.0.0",
+            "lambda       ok    ListFunctions: 3 functions",
             "result: ok",
         ] {
             assert!(text.contains(want), "{want}:\n{text}");

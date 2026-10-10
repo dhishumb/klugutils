@@ -860,8 +860,8 @@ fn filter_more_and_copy() {
 fn digits_are_claimed_only_outside_popups() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
-    assert!(t.claims_digit_key('1') && t.claims_digit_key('4'));
-    assert!(!t.claims_digit_key('5') && !t.claims_digit_key('6'));
+    assert!(t.claims_digit_key('1') && t.claims_digit_key('5'));
+    assert!(!t.claims_digit_key('6') && !t.claims_digit_key('7'));
     press(&mut t, KeyCode::Char('/'));
     assert!(
         !t.claims_digit_key('2'),
@@ -2277,6 +2277,7 @@ fn a_refused_configured_resource_names_the_permission() {
         vault: Default::default(),
         ec: Arc::new(crate::mock::MockElastiCache::default()),
         aws: Default::default(),
+        lambda: Arc::new(crate::mock::MockLambda::default()),
     };
     let env = configured_env("dev").with_overrides(
         &[],
@@ -2728,3 +2729,6 @@ mod vault;
 /// The Valkey view's `[aws]` section: ElastiCache discovery and the
 /// profile's `ELASTICACHE_CACHES`.
 mod aws;
+
+/// The Lambda view over `MockLambda` (plan `cloud-lambda-view.md`).
+mod lambda;

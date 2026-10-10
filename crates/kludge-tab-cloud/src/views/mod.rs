@@ -1,6 +1,7 @@
-//! The five views: each three panes over the shared [`Base`] - left
+//! The six views: each three panes over the shared [`Base`] - left
 //! (the top-level list: Valkey connections + namespaces, S3 buckets,
-//! DynamoDB tables, the Vault applications, the Adapt sections),
+//! DynamoDB tables, the Vault applications, the Lambda functions, the
+//! Adapt sections),
 //! middle (the drill-down: keys, prefixes and objects, items) and the
 //! detail - behind the [`View`] trait the tab dispatches to. The tab
 //! owns the keys that mean the same everywhere (moving, `/`, paging,
@@ -9,6 +10,7 @@
 
 pub mod adapt;
 pub mod dynamo;
+pub mod lambda;
 pub mod s3;
 pub mod valkey;
 pub mod vault;

@@ -1150,7 +1150,7 @@ stored, nothing else is written.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `1` / `2` / `3` | Valkey / S3 / DynamoDB view            |
+| `1` - `5`      | Valkey / S3 / DynamoDB / Vault / Lambda view (see `docs/guides/cloud.md`) |
 | `]` / `[`      | Next / previous pane (left, middle, detail) |
 | `j` / `k`, `g` / `G`, `PgDn` / `PgUp` | Move in the pane; `G` in the middle keeps loading pages (`Esc` stops) |
 | `Enter` / `l`  | Drill in: a namespace / bucket / table, a prefix, a key / object / item |

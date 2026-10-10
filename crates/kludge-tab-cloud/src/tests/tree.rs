@@ -84,6 +84,7 @@ fn kv(keys: &[&str]) -> Mocks {
         vault: Arc::default(),
         ec: Arc::default(),
         aws: Arc::default(),
+        lambda: Arc::new(crate::mock::MockLambda::sample()),
     }
 }
 

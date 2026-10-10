@@ -19,12 +19,13 @@ use crate::detail::{KvTable, Ranged};
 use crate::dynamo::{self, ItemSource, ItemsPage, QuerySpec, TableDesc, TablesPage};
 use crate::export::{self, ExportSpec};
 use crate::hub::Listed;
+use crate::lambda::{self, FunctionInfo, FunctionSummary, LogTail};
 use crate::s3::{self, Bucket, ListPage, ObjectMeta};
 use crate::scoped;
 use crate::valkey::{self, PageAt, ScanPage, Shape, Typed};
 use crate::vault::{SecretData, VaultConfig, VaultError};
 
-/// Which of the five views.
+/// Which of the six views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewId {
     Valkey,
@@ -32,22 +33,25 @@ pub enum ViewId {
     Dynamo,
     /// HashiCorp Vault KV v2 over AWS IAM auth (`views/vault.rs`).
     Vault,
+    /// Lambda functions, read-only (`views/lambda.rs`).
+    Lambda,
     /// One provider joined from its Valkey hash (`views/adapt.rs`).
     Adapt,
 }
 
 impl ViewId {
-    /// All five: `1` .. `4`, then Adapt (no digit; opened by `A`).
-    pub const ALL: [ViewId; 5] = [
+    /// All six: `1` .. `5`, then Adapt (no digit; opened by `A`).
+    pub const ALL: [ViewId; 6] = [
         ViewId::Valkey,
         ViewId::S3,
         ViewId::Dynamo,
         ViewId::Vault,
+        ViewId::Lambda,
         ViewId::Adapt,
     ];
 
-    /// The views with a digit (`1` .. `4`), in order.
-    pub const DIGITS: usize = 4;
+    /// The views with a digit (`1` .. `5`), in order.
+    pub const DIGITS: usize = 5;
 
     /// Position in [`ViewId::ALL`].
     pub fn index(self) -> usize {
@@ -56,7 +60,8 @@ impl ViewId {
             ViewId::S3 => 1,
             ViewId::Dynamo => 2,
             ViewId::Vault => 3,
-            ViewId::Adapt => 4,
+            ViewId::Lambda => 4,
+            ViewId::Adapt => 5,
         }
     }
 
@@ -67,9 +72,42 @@ impl ViewId {
             ViewId::S3 => "S3",
             ViewId::Dynamo => "DynamoDB",
             ViewId::Vault => "Vault",
+            ViewId::Lambda => "Lambda",
             ViewId::Adapt => "Adapt",
         }
     }
+}
+
+/// What a Lambda job reads (`name`: a function name or ARN).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LambdaWork {
+    /// The function list (`LAMBDA_FUNCTIONS`, else `ListFunctions`).
+    List,
+    /// `GetFunction`: the configuration, the code, the tags.
+    Function { name: String },
+    /// `ListVersionsByFunction`, every page.
+    Versions { name: String },
+    /// `ListAliases`, every page.
+    Aliases { name: String },
+    /// `GetPolicy`.
+    Policy { name: String },
+    /// The last `lines` log lines (`FilterLogEvents`).
+    Logs { name: String, lines: usize },
+}
+
+/// A Lambda job's answer.
+#[derive(Clone, Debug)]
+pub enum LambdaData {
+    Functions {
+        list: Vec<FunctionSummary>,
+        configured: bool,
+    },
+    Function(Box<FunctionInfo>),
+    Versions(Vec<Value>),
+    Aliases(Vec<Value>),
+    /// `None`: no resource policy.
+    Policy(Option<Value>),
+    Logs(LogTail),
 }
 
 /// What a Vault job reads (KV v2 paths are relative to the KV mount).
@@ -276,6 +314,12 @@ pub enum Job {
         request: u64,
         work: VaultWork,
     },
+    /// A Lambda / Logs read (`request`: as Vault's). Its failure is in
+    /// the outcome: one section refused never blocks the others.
+    Lambda {
+        request: u64,
+        work: LambdaWork,
+    },
     /// `s`: write `spec` to `path` (never over a file unless `overwrite`).
     Export {
         view: ViewId,
@@ -304,6 +348,7 @@ impl Job {
             Job::Export { view, .. } => *view,
             Job::Adapt { .. } => ViewId::Adapt,
             Job::Vault { .. } => ViewId::Vault,
+            Job::Lambda { .. } => ViewId::Lambda,
             _ => ViewId::Dynamo,
         }
     }
@@ -438,6 +483,12 @@ pub enum Outcome {
         request: u64,
         work: VaultWork,
         result: Result<VaultData, VaultError>,
+    },
+    /// A Lambda read: the data, or the call's error line.
+    Lambda {
+        request: u64,
+        work: LambdaWork,
+        result: Result<LambdaData, String>,
     },
 }
 
@@ -822,6 +873,11 @@ pub async fn execute(
             work: work.clone(),
             result: vault_work(b, a, work).await,
         },
+        Job::Lambda { request, work } => Outcome::Lambda {
+            request,
+            work: work.clone(),
+            result: lambda_work(b, a, work).await,
+        },
         Job::Export {
             view,
             spec,
@@ -863,6 +919,53 @@ async fn cached_tables(b: &Backends, a: &Access) -> CloudResult<(Vec<String>, bo
         Listed::Tables(page.names.clone(), c),
     );
     Ok((page.names, c))
+}
+
+/// The function list for `a`'s profile, from the shared list cache when
+/// it holds a fresh one (`R` on the list invalidates).
+async fn cached_functions(b: &Backends, a: &Access) -> CloudResult<(Vec<FunctionSummary>, bool)> {
+    let region = a.region_for("lambda").to_string();
+    if let Some(Listed::Functions(v, c)) = b.lists.get(&a.env, &region, "lambda") {
+        return Ok((v, c));
+    }
+    let (v, c) = lambda::list_functions(b, a).await?;
+    b.lists
+        .put(&a.env, &region, "lambda", Listed::Functions(v.clone(), c));
+    Ok((v, c))
+}
+
+/// Run a Lambda read; its error is the answer, not the job's.
+async fn lambda_work(b: &Backends, a: &Access, work: LambdaWork) -> Result<LambdaData, String> {
+    let api = &*b.lambda;
+    Ok(match work {
+        LambdaWork::List => {
+            let (list, configured) = cached_functions(b, a).await?;
+            LambdaData::Functions { list, configured }
+        }
+        LambdaWork::Function { name } => LambdaData::Function(Box::new(
+            api.get_function(a, &name)
+                .await
+                .map_err(|e| scoped::hint(e, "lambda:GetFunction", &name))?,
+        )),
+        LambdaWork::Versions { name } => LambdaData::Versions(
+            lambda::all_pages(api, a, &name, true)
+                .await
+                .map_err(|e| scoped::hint(e, "lambda:ListVersionsByFunction", &name))?,
+        ),
+        LambdaWork::Aliases { name } => LambdaData::Aliases(
+            lambda::all_pages(api, a, &name, false)
+                .await
+                .map_err(|e| scoped::hint(e, "lambda:ListAliases", &name))?,
+        ),
+        LambdaWork::Policy { name } => LambdaData::Policy(api.get_policy(a, &name).await?),
+        LambdaWork::Logs { name, lines } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            LambdaData::Logs(lambda::recent_logs(api, a, &name, lines, now).await?)
+        }
+    })
 }
 
 /// Run an Adapt read; its error is the answer, not the job's.

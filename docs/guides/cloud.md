@@ -1,8 +1,10 @@
 # Cloud tab
 
-Tab 4 browses **Valkey** (and Redis), **S3**, **DynamoDB** and
+Tab 4 browses **Valkey** (and Redis), **S3**, **DynamoDB**,
 **HashiCorp Vault** KV v2 secrets (read-only, through Vault's AWS IAM
-auth) with the credentials of the profile active in this terminal, and
+auth) and **Lambda** functions (read-only: configuration, environment,
+tags, versions, aliases, policy, the last log lines) with the
+credentials of the profile active in this terminal, and
 joins one
 gateway provider - picked by its Valkey hash - across its stores in the
 **Adapt** view. It is an addon
@@ -10,7 +12,7 @@ gateway provider - picked by its Valkey hash - across its stores in the
 it out).
 
 ```
- 1 Valkey   2 S3   3 DynamoDB   4 Vault                       read-only
+ 1 Valkey   2 S3   3 DynamoDB   4 Vault   5 Lambda            read-only
 + buckets  2 ---+ s3://logs/2024/  3 ----+ s3://logs/config.json  L1/4 -+
 | assets        | 01/                    | 41 B  application/json  ...  |
 | logs          | 02/                    | {                            |
@@ -19,7 +21,7 @@ it out).
  profile:dev  region:us-east-1  creds:static  | last note or error
 ```
 
-- The **strip** at the top: the four views (Adapt joins it while it is
+- The **strip** at the top: the five views (Adapt joins it while it is
   open), and whether writes are on.
 - Three **panes** per view. **Left**: the top-level list - the Valkey
   connections (`[aws]`: the ElastiCache caches discovered or named in
@@ -329,6 +331,19 @@ For odd deployments only, these override:
 | `VAULT_CACERT` | none; a PEM file of the CA that signed Vault's certificate |
 | `AWS_STS_REGION` | `AWS_REGION`, else `us-east-1`; `global` signs for `sts.amazonaws.com` |
 
+### Lambda
+
+Nothing to set beyond the AWS credentials and region above. Optional:
+
+| Key | |
+| --- | --- |
+| `LAMBDA_FUNCTIONS` | The functions to list when the role may read them but not `ListFunctions`: names or ARNs, comma or newline separated (`orders-api, arn:aws:lambda:us-east-1:123456789012:function:report`). Set, `ListFunctions` is never called; the list says `(configured)` |
+| `AWS_LAMBDA_REGION` | The region of the functions and their CloudWatch logs (default: the credentials' / `AWS_REGION`) |
+| `LAMBDA_ENDPOINT`, `LOGS_ENDPOINT` | Other hosts for the Lambda and CloudWatch Logs APIs (LocalStack: `http://localhost:4566`) |
+
+`[cloud] lambda_log_lines` (200) is how many of a function's last log
+lines the Logs section reads.
+
 ### Valkey connections
 
 The Valkey view's left pane lists two sections, one source each:
@@ -521,6 +536,19 @@ describes refused is a skip, not a failure (a resource-scoped role):
 (ELASTICACHE_CACHES lists 2 caches)`; one refused says `denied (<code>)`
 in its place; any other error fails the check.
 
+The `lambda` line counts the functions (`ListFunctions`, every page),
+or with `LAMBDA_FUNCTIONS` reads each named one (`GetFunction`):
+
+```
+lambda       ok    ListFunctions: 14 functions  (220 ms)
+lambda       ok    GetFunction orders-api, report (LAMBDA_FUNCTIONS): 2 of 2 ok  (140 ms)
+lambda       fail: GetFunction orders-api, gone (LAMBDA_FUNCTIONS): 1 of 2 ok; gone: lambda 404 GetFunction: ResourceNotFoundException: Function not found: gone
+lambda       skip: lambda:ListFunctions denied (name the functions in LAMBDA_FUNCTIONS): lambda 403 ListFunctions: AccessDeniedException: ...
+```
+
+A refused `ListFunctions` is a skip (the role may be scoped to some
+functions), any other error a failure.
+
 With `VAULT_ADDRESS` set there is a `vault` line: the login and a
 `LIST` of the KV top level - never a secret read:
 
@@ -543,7 +571,7 @@ configured service fails, or when nothing is configured at all; else 0.
 
 | Key | |
 | --- | --- |
-| `1` / `2` / `3` / `4` | Valkey / S3 / DynamoDB / Vault, from the lists. The tab keeps plain `1`..`4`; `<leader> N` still jumps tabs, other digits (`5` too) jump as usual. In the detail every digit is a count (leave it with `[` first; in Vault's secret `h` / `Esc`, since `[` / `]` step versions there). Each view keeps its panes, cursors and detail |
+| `1` / `2` / `3` / `4` / `5` | Valkey / S3 / DynamoDB / Vault / Lambda, from the lists. The tab keeps plain `1`..`5`; `<leader> N` still jumps tabs, other digits (`6` and up) jump as usual. In the detail every digit is a count (leave it with `[` first; in Vault's secret `h` / `Esc`, since `[` / `]` step versions there). Each view keeps its panes, cursors and detail |
 | `A` | In the Valkey keys: the [Adapt](#adapt) view on the provider whose hash is under the cursor - its only way in. A key whose hash has no `metadata.provider_id` says `A: not an Adapt provider hash (no metadata.provider_id)` and stays. `Esc` on the sections (nothing to close) or `[` from them goes back to Valkey |
 | `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
 | `s` | Export what the focused pane shows (see [Export](#export)) |
@@ -843,6 +871,86 @@ server-id header is one message away from fixed. No token, no value
 is ever in a message, the chat context (paths and key counts only) or
 a log.
 
+## Lambda
+
+The account's functions and one function read, **strictly read-only**:
+no invoke, no write. Press **`5`**.
+
+```
+ 1 Valkey   2 S3   3 DynamoDB   4 Vault   5 Lambda                       read-only
++ functions 3 ------------------------------+ orders-api ---+ (masked) env orders-api  L3/5 +
+|   nightly-report nodejs20.x  128MB    3s 20| Config        | 3 variables (v reveals a row..|
+| * orders-api     python3.12  256MB   30s 20| Environment  3| key         | value           |
+|   thumbnailer    image      1024MB  900s 20| Tags  2       | ------------+---------        |
+|                                           | Versions  3   | DB_HOST     | ********        |
+|                                           | Aliases  1    | DB_PASSWORD | ********        |
+|                                           | Policy        | LOG_LEVEL   | ********        |
+|                                           | Logs  200     |                               |
+```
+
+**Left: the functions** - name, runtime (`image` for a container
+image), memory, timeout, last modified - from `ListFunctions` (every
+page), or `LAMBDA_FUNCTIONS` when set (a configured name shows
+`(configured)` until it is opened). The list is shared by every
+terminal on the server for 60 s; `R` lists again. `/` filters by name
+or runtime, `y` copies the name, `s` exports the list as JSON.
+
+**Middle: the sections** of the open function. `Enter` / `l` on a
+function runs its five reads at once - `GetFunction` (Config,
+Environment and Tags), `ListVersionsByFunction`, `ListAliases`,
+`GetPolicy` and the logs - and Config shows first; each row fills in as
+its read lands: `...` loading, `!` failed, `-` not permitted or absent,
+`none` for no resource policy. `j` / `k` show a section in the detail as
+the cursor lands on it; `Enter` / `l` / `]` go into it; `R` reads every
+section again.
+
+**Right: the detail**, the read-only viewer:
+
+| Section | Shows |
+| --- | --- |
+| Config | `GetFunction`'s configuration as JSON - runtime, handler, role, memory, timeout, layers, VPC, ... - with every environment value `********` and the code location's presigned query hidden; the meta line `runtime  memory  timeout  modified` |
+| Environment | A `key \| value` table, every value `********` (see below) |
+| Tags | The tags as a JSON object |
+| Versions | Every published version (and `$LATEST`) as JSON, environment values masked |
+| Aliases | Every alias: name, version, routing, description |
+| Policy | The resource-based policy document; `(no resource-based policy)`; refused: `not permitted: the role needs lambda:GetPolicy on <function>` |
+| Logs | The last `[cloud] lambda_log_lines` (200) lines of `/aws/lambda/<name>`, oldest first, each `2026-10-09 12:34:56Z  <message>` |
+
+In **Environment**:
+
+| Key | |
+| --- | --- |
+| `v` | Reveal / mask the value under the cursor |
+| `V` | Reveal / mask every value |
+| `yy` | Copy the **real** value of the revealed row under the cursor; a masked row's is refused |
+| `Y` | Copy every key and value as JSON - refused while anything is masked |
+| `s` | Export the environment as JSON: masked values stay `********` |
+| `R` | Read the function again |
+| `h` at column 0 / `Esc` | Back to the sections |
+
+A reveal lasts until you leave the section - another section or
+function, the focus leaving the detail, another view masks every value
+again (the Vault rule). Search and motions work over what is shown, so a
+masked value can't be found by searching.
+
+In **Logs**, `/` `?` `n` `N` search the lines, `R` reads them again,
+`f` shows them full size and `s` exports a `.log` file. The lines come
+from CloudWatch Logs `FilterLogEvents`, which reads forward in time, so
+the view takes them from a window that widens - the last 5 minutes, an
+hour, a day, a week - until it holds the lines asked for (at most ten
+pages a window; past that the meta line says the newest may be
+missing). The meta line names the window: `200 lines, last 5m`. A
+function that never logged says `no log group /aws/lambda/<name>`; a
+refused read says which permission (`logs:FilterLogEvents`) is missing.
+
+`s` on a section exports it as shown: the JSON (environment values
+masked), the environment with only the revealed rows real, the log
+lines. Errors are one line, `lambda 403 GetPolicy: AccessDeniedException:
+<message> (request id <id>)`; a refusal adds `- hint: the role needs
+<permission> on <function>`. No environment value is ever in a message,
+the chat context (names only) or a log, and nothing is written to disk
+except what `s` exports.
+
 ## Adapt
 
 One gateway provider, joined across its stores, **read-only**. The
@@ -1005,6 +1113,9 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
   read whole).
 - Vault: other secret engines than KV v2, other auth methods than AWS
   IAM, a token cached across server restarts (by design: memory only).
+- Lambda: invoking a function, any write (configuration, aliases,
+  concurrency), live-tailing logs (`R` reads the last lines again),
+  layers' and event-source mappings' own views.
 - Adapt writes (edits, installs, rollbacks): the gateway's service
   orchestrates them; the view only reads. Artifactory itself (the view
   shows the ZIP path).
@@ -1024,4 +1135,6 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
 | An S3 object in the detail | 1 MB at a time, 16 MB in all (`s` exports the whole) |
 | An S3 put | 5 MB, one request |
 | A Vault answer | 16 MB; a value on a table row: 80 characters (`yy` copies it whole) |
+| The Lambda list | 50 pages of 50 functions (2500); versions / aliases: 20 pages of 50 |
+| Lambda log lines | `[cloud] lambda_log_lines` (200), from the narrowest of 5m / 1h / 1d / 7d that holds them, 10 pages a window |
 | Search hits in the detail | 10,000 (the count says `10000+`) |

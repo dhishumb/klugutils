@@ -49,6 +49,43 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 Upgrading: nothing to do; `[git] commands` is optional (empty by
 default).
 
+- **Cloud: a Lambda view (`5 Lambda`).** The account's functions and one
+  function read, strictly read-only (no invoke, no write), with the
+  credentials the tab already resolves. Left: the functions - name,
+  runtime, memory, timeout, last modified; `/` filters by name or
+  runtime; `LAMBDA_FUNCTIONS` (comma / newline separated names or ARNs)
+  lists them without `ListFunctions`, as `S3_BUCKETS` does for buckets.
+  `Enter` opens one: its seven sections load at once - `Config`,
+  `Environment`, `Tags`, `Versions`, `Aliases`, `Policy`, `Logs` -
+  Config first, the rest as their reads land (`...` loading, `!`
+  failed, `-` not permitted / none). The detail is the read-only viewer:
+  JSON for Config / Tags / Versions / Aliases / Policy with every
+  environment value masked (the code location's presigned query hidden),
+  a `key | value` table for Environment with each value `********` until
+  `v` (the row) / `V` (all) reveals it - masked again once you leave the
+  section; `yy` copies a revealed value, `Y` is refused while anything is
+  masked - and the last log lines (`[cloud] lambda_log_lines`, 200;
+  CloudWatch Logs `FilterLogEvents` on `/aws/lambda/<name>`, from a
+  window that widens 5m -> 1h -> 1d -> 7d until it holds them) with `R`
+  to read them again and `/` to search. A refused `GetPolicy` or log read
+  is a note naming the permission; a function that never logged says so.
+  `s` exports the function list or the section as shown (the environment
+  masked unless revealed). REST JSON over SigV4 (`lambda`, the path
+  signed double-encoded so an ARN works; `logs` for the log reads);
+  `AWS_LAMBDA_REGION` overrides the region for both, `LAMBDA_ENDPOINT` /
+  `LOGS_ENDPOINT` the hosts (LocalStack). The function list is shared
+  through the `CloudHub` list cache (60 s, `R` re-lists); cursors and
+  reveals are per terminal; nothing is written to disk. `kludge cloud
+  check` prints a `lambda` line: `ListFunctions: N functions`, or with
+  `LAMBDA_FUNCTIONS` each named function's `GetFunction`; a refused list
+  is a skip.
+
+Upgrading: nothing to do. `5` in the Cloud tab is its Lambda view now
+(it used to jump to tab 5 from there; `<leader> 5` still does). New
+optional profile keys: `LAMBDA_FUNCTIONS`, `AWS_LAMBDA_REGION`,
+`LAMBDA_ENDPOINT`, `LOGS_ENDPOINT`; new config key `[cloud]
+lambda_log_lines = 200`.
+
 ## [3.33.0] — 2026-10-10
 
 ### Added

@@ -27,7 +27,7 @@ the old bar back across the top (and drops the status row).
 | `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
 | `q`            | Quit - asks first: `end this session? y / q to end it, Esc or any other key to stay` over the bottom row of the tab (`quit kludge? ...` with `--standalone`). `y` or a second `q` confirms; any other key cancels and does nothing else. `[ui] confirm_quit = false` quits at once |
 | `Tab` / `S-Tab`| Cycle tabs (default order: Editor · Git · HTTP · Cloud · Notes · Settings · Files; `[ui] tabs` reorders) |
-| `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`3`, Notes `1`–`2`, for their views; a focused text viewer takes every digit as a count - see below) |
+| `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`5`, Notes `1`–`2`, for their views; a focused text viewer takes every digit as a count - see below) |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
 | `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring a tab forward by letter: Editor / Git / HTTP / Cloud / Notes / Settings / Files — every tab, an editor buffer included; the second leader press shows the letters on the which-key sheet |
 | `F3`           | Workspace search modal, from anywhere               |
@@ -576,13 +576,20 @@ use `F1`).
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` | Valkey / S3 / DynamoDB view (from the lists; the detail takes digits as counts) |
+| `1` / `2` / `3` / `4` / `5` | Valkey / S3 / DynamoDB / Vault / Lambda view (from the lists; the detail takes digits as counts) |
 | `]` / `[` | Next / previous pane |
 | (detail) | A read-only vim viewer (above), also over a `.` filtered value and a `?` value-search hit |
 | `Enter` (Valkey, left) | Connect to the connection under the cursor (`@` = this terminal's); on a namespace, list its keys |
 | `n` / `e` / `d` (Valkey, left) | Add / edit / remove a Valkey connection (name, url, auth `url` or `aws`); `e` on the `profile` entry opens the profile in Settings |
 | `e` (a "not configured" screen) | Open the profile in the Settings tab |
 | `n` (Valkey "not configured") | Add a Valkey connection |
+| `Enter` / `l` (Lambda, functions) | Open the function: Config, Environment, Tags, Versions, Aliases, Policy, Logs load at once |
+| `j` / `k` (Lambda, sections) | Show the section in the detail; `Enter` goes into it |
+| `v` / `V` (Lambda environment) | Reveal / mask the row / every value (masked again once you leave the section) |
+| `yy` / `Y` (Lambda environment) | Copy the revealed row's real value / every value (refused while anything is masked) |
+| `R` (Lambda) | Functions: list again; sections: read all again; detail: the shown section again (Logs: the last lines) |
+| `/` `?` `n` `N` (Lambda logs) | Search the log lines |
+| `s` (Lambda) | Export the function list / the section as shown (the environment masked unless revealed) |
 
 ## Settings tab (tab 6)
 

@@ -1,5 +1,6 @@
-//! Cloud tab: browse Valkey, S3, DynamoDB and Vault (KV v2, read-only)
-//! with the active profile's credentials. Addon crate behind the `tab-cloud` feature on
+//! Cloud tab: browse Valkey, S3, DynamoDB, Vault (KV v2, read-only) and
+//! Lambda (read-only) with the active profile's credentials. Addon crate
+//! behind the `tab-cloud` feature on
 //! `kludge-core` (default-on); `TabRole::Other`.
 //!
 //! ```text
@@ -12,7 +13,7 @@
 //!  profile:dev  region:us-east-1  creds:static  | last note or error
 //! ```
 //!
-//! The shape: a view strip (`1` .. `4`; Adapt, opened by `A`, joins it
+//! The shape: a view strip (`1` .. `5`; Adapt, opened by `A`, joins it
 //! while it is open), three panes per view
 //! (`views/`: left list, middle list, detail; `[` / `]` move between
 //! them), a status row. Keys are handled on the session thread and never
@@ -39,6 +40,7 @@ pub mod export;
 pub mod filter_expr;
 pub mod hub;
 pub mod jobs;
+pub mod lambda;
 pub mod mock;
 pub mod s3;
 pub mod scoped;
@@ -75,11 +77,12 @@ use crate::detail::DetailAct;
 use crate::dynamo::TableStore;
 use crate::elasticache::{AwsRow, CacheEntry, Discovery, Origin};
 use crate::export::{ExportForm, FormKey};
-use crate::jobs::{AdaptTag, Job, Outcome, VaultWork, ViewId};
+use crate::jobs::{AdaptTag, Job, LambdaWork, Outcome, VaultWork, ViewId};
 use crate::s3::ObjectStore;
 use crate::valkey::KvBrowser;
 use crate::views::adapt::AdaptView;
 use crate::views::dynamo::DynamoView;
+use crate::views::lambda::LambdaView;
 use crate::views::s3::S3View;
 use crate::views::valkey::ValkeyView;
 use crate::views::vault::VaultView;
@@ -104,6 +107,8 @@ pub struct Backends {
     /// The discovered `[aws]` lists (shared; over `cloud/valkey_aws` in
     /// the hub) and the prompt's IAM-user picks.
     pub aws: Arc<hub::AwsLists>,
+    /// Lambda and its CloudWatch logs (read-only).
+    pub lambda: Arc<dyn lambda::LambdaApi>,
 }
 
 impl Backends {
@@ -119,6 +124,7 @@ impl Backends {
             vault: Arc::default(),
             ec: Arc::new(elasticache::RealElastiCache),
             aws: Arc::default(),
+            lambda: Arc::new(lambda::RealLambda),
         }
     }
 }
@@ -172,6 +178,8 @@ struct Reply {
     adapt: Option<AdaptTag>,
     /// A Vault job's request and work: the same for the Vault view.
     vault: Option<(u64, VaultWork)>,
+    /// A Lambda job's request and work: the same for the Lambda view.
+    lambda: Option<(u64, LambdaWork)>,
     sent: bool,
 }
 
@@ -193,8 +201,11 @@ impl Drop for Reply {
                 page: self.page,
                 export: self.export,
                 result: failed_outcome(
-                    self.adapt.take(),
-                    self.vault.take(),
+                    Tags {
+                        adapt: self.adapt.take(),
+                        vault: self.vault.take(),
+                        lambda: self.lambda.take(),
+                    },
                     "the request failed (worker stopped)".into(),
                 ),
                 auth: None,
@@ -204,24 +215,62 @@ impl Drop for Reply {
     }
 }
 
-/// A job's failure as its answer: an Adapt or Vault read answers its
-/// view (so its section / node stops waiting), anything else is an error.
-fn failed_outcome(
+/// What a job that answers its view on failure is for (at most one set).
+#[derive(Clone, Default)]
+struct Tags {
     adapt: Option<AdaptTag>,
     vault: Option<(u64, VaultWork)>,
-    msg: String,
-) -> Result<Outcome, String> {
-    match (adapt, vault) {
-        (Some(tag), _) => Ok(Outcome::Adapt {
+    lambda: Option<(u64, LambdaWork)>,
+}
+
+impl Tags {
+    fn of(job: &Job) -> Self {
+        match job {
+            Job::Adapt { tag, .. } => Tags {
+                adapt: Some(tag.clone()),
+                ..Tags::default()
+            },
+            Job::Vault { request, work } => Tags {
+                vault: Some((*request, work.clone())),
+                ..Tags::default()
+            },
+            Job::Lambda { request, work } => Tags {
+                lambda: Some((*request, work.clone())),
+                ..Tags::default()
+            },
+            _ => Tags::default(),
+        }
+    }
+}
+
+/// A job's failure as its answer: an Adapt, Vault or Lambda read answers
+/// its view (so its section / node stops waiting), anything else is an
+/// error.
+fn failed_outcome(tags: Tags, msg: String) -> Result<Outcome, String> {
+    match tags {
+        Tags {
+            adapt: Some(tag), ..
+        } => Ok(Outcome::Adapt {
             tag,
             result: Err(msg),
         }),
-        (None, Some((request, work))) => Ok(Outcome::Vault {
+        Tags {
+            vault: Some((request, work)),
+            ..
+        } => Ok(Outcome::Vault {
             request,
             work,
             result: Err(vault::VaultError::plain(msg)),
         }),
-        (None, None) => Err(msg),
+        Tags {
+            lambda: Some((request, work)),
+            ..
+        } => Ok(Outcome::Lambda {
+            request,
+            work,
+            result: Err(msg),
+        }),
+        _ => Err(msg),
     }
 }
 
@@ -317,7 +366,7 @@ pub const READ_ONLY: &str = "read-only: set [cloud] allow_writes = true to write
 /// `G` stops loading pages after this many more rows (`G` again goes on).
 pub const LOAD_ALL_MAX: usize = 100_000;
 
-/// The Cloud tab: Valkey / S3 / DynamoDB / Vault / Adapt.
+/// The Cloud tab: Valkey / S3 / DynamoDB / Vault / Lambda / Adapt.
 pub struct CloudTab {
     rt: Handle,
     ctx: SessionCtx,
@@ -351,6 +400,8 @@ pub struct CloudTab {
     allow_writes: bool,
     /// `[cloud] value_search_max_keys`.
     value_search_max: usize,
+    /// `[cloud] lambda_log_lines`.
+    lambda_log_lines: usize,
     /// The running export's cancel flag (`Esc`).
     export_cancel: Option<Arc<AtomicBool>>,
     view: ViewId,
@@ -361,6 +412,7 @@ pub struct CloudTab {
     s3: S3View,
     dynamo: DynamoView,
     vault: VaultView,
+    lambda: LambdaView,
     adapt: AdaptView,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
@@ -460,6 +512,7 @@ impl CloudTab {
             auto_after: None,
             allow_writes: false,
             value_search_max: kludge_config::CloudConfig::default().value_search_max_keys,
+            lambda_log_lines: kludge_config::CloudConfig::default().lambda_log_lines,
             export_cancel: None,
             view: ViewId::Valkey,
             adapt_from: ViewId::Valkey,
@@ -467,6 +520,7 @@ impl CloudTab {
             s3: S3View::default(),
             dynamo: DynamoView::default(),
             vault: VaultView::default(),
+            lambda: LambdaView::default(),
             adapt: AdaptView::default(),
             tx,
             rx,
@@ -1384,6 +1438,7 @@ impl CloudTab {
             ViewId::S3 => &self.s3,
             ViewId::Dynamo => &self.dynamo,
             ViewId::Vault => &self.vault,
+            ViewId::Lambda => &self.lambda,
             ViewId::Adapt => &self.adapt,
         }
     }
@@ -1394,6 +1449,7 @@ impl CloudTab {
             ViewId::S3 => &mut self.s3,
             ViewId::Dynamo => &mut self.dynamo,
             ViewId::Vault => &mut self.vault,
+            ViewId::Lambda => &mut self.lambda,
             ViewId::Adapt => &mut self.adapt,
         }
     }
@@ -1406,6 +1462,18 @@ impl CloudTab {
     /// The Vault view (tests and the glyph guard read its state).
     pub fn vault_view(&self) -> &VaultView {
         &self.vault
+    }
+
+    /// The Lambda view (tests and the glyph guard read its state).
+    pub fn lambda_view(&self) -> &LambdaView {
+        &self.lambda
+    }
+
+    /// Tests: `[cloud] lambda_log_lines`.
+    #[doc(hidden)]
+    pub fn set_lambda_log_lines(&mut self, n: usize) {
+        self.lambda_log_lines = n.max(1);
+        self.lambda.set_log_lines(self.lambda_log_lines);
     }
 
     /// The Valkey connection Adapt reads hashes with: the Valkey view's.
@@ -1514,6 +1582,8 @@ impl CloudTab {
             self.s3 = S3View::default();
             self.dynamo = DynamoView::default();
             self.vault = VaultView::default();
+            self.lambda = LambdaView::default();
+            self.lambda.set_log_lines(self.lambda_log_lines);
             self.adapt = AdaptView::default();
             self.auth_note = None;
             self.cred_info = None;
@@ -1636,14 +1706,8 @@ impl CloudTab {
             self.error = Some(READ_ONLY.into());
             return;
         }
-        let adapt_tag = match &job {
-            Job::Adapt { tag, .. } => Some(tag.clone()),
-            _ => None,
-        };
-        let vault_tag = match &job {
-            Job::Vault { request, work } => Some((*request, work.clone())),
-            _ => None,
-        };
+        let tags = Tags::of(&job);
+        let adapt_tag = tags.adapt.clone();
         // Valkey runs against the picked connection: its env is the
         // profile with the connection's `VALKEY_*` keys (credentials are
         // still fetched for the profile itself). Adapt reads its hash
@@ -1709,8 +1773,9 @@ impl CloudTab {
             conn_epoch,
             page,
             export,
-            adapt: adapt_tag.clone(),
-            vault: vault_tag.clone(),
+            adapt: tags.adapt.clone(),
+            vault: tags.vault.clone(),
+            lambda: tags.lambda.clone(),
             sent: false,
         };
         let progress_tx = Mutex::new(self.tx.clone());
@@ -1736,9 +1801,9 @@ impl CloudTab {
                         Some(c)
                     }
                     Err(e) => {
-                        // An Adapt / Vault read answers its section with
-                        // the failure (the others go on).
-                        done.result = failed_outcome(adapt_tag, vault_tag, e.to_string());
+                        // An Adapt / Vault / Lambda read answers its
+                        // section with the failure (the others go on).
+                        done.result = failed_outcome(tags, e.to_string());
                         done.auth = Some(e);
                         reply.send(done);
                         return;
@@ -1791,7 +1856,10 @@ impl CloudTab {
         // A credentials failure that came back as an Adapt answer (said
         // after the merge, which clears the error line).
         let adapt_auth = match (&d.auth, &d.result) {
-            (Some(e), Ok(Outcome::Adapt { .. } | Outcome::Vault { .. })) => Some(e.clone()),
+            (
+                Some(e),
+                Ok(Outcome::Adapt { .. } | Outcome::Vault { .. } | Outcome::Lambda { .. }),
+            ) => Some(e.clone()),
             _ => None,
         };
         match d.result {
@@ -1956,6 +2024,9 @@ impl CloudTab {
         if self.view == ViewId::Vault && v != ViewId::Vault {
             // A reveal lasts until the secret is left.
             self.vault.leave_secret();
+        }
+        if self.view == ViewId::Lambda && v != ViewId::Lambda {
+            self.lambda.leave_env();
         }
         self.view = v;
         self.note = None;
@@ -2222,7 +2293,7 @@ impl CloudTab {
             return self.detail_key(key);
         }
         match key.code {
-            KeyCode::Char(c @ '1'..='4') => {
+            KeyCode::Char(c @ '1'..='5') => {
                 return self.switch(ViewId::ALL[(c as u8 - b'1') as usize]);
             }
             // Adapt is reached through `A` only: `[` from its leftmost
@@ -2285,7 +2356,8 @@ impl CloudTab {
                 }
                 // The bucket / table lists are shared (the hub's cache):
                 // `R` on them, or in Adapt, reads them again.
-                if ((focus == Focus::Left && matches!(v, ViewId::S3 | ViewId::Dynamo))
+                if ((focus == Focus::Left
+                    && matches!(v, ViewId::S3 | ViewId::Dynamo | ViewId::Lambda))
                     || v == ViewId::Adapt)
                     && let Some(env) = &self.env
                 {
@@ -2338,6 +2410,9 @@ impl CloudTab {
         }
         if self.view == ViewId::Vault && self.vault.base().focus != Focus::Detail {
             self.vault.leave_secret();
+        }
+        if self.view == ViewId::Lambda && self.lambda.base().focus != Focus::Detail {
+            self.lambda.leave_env();
         }
     }
 
@@ -2537,6 +2612,19 @@ impl CloudTab {
         {
             return self.act(a);
         }
+        // Lambda: the same over the masked environment table (`v` / `V`
+        // reveal, `Y` refused while masked, a yank copies the real value
+        // of the revealed row).
+        let lambda_table = v == ViewId::Lambda && self.lambda.table_shown();
+        if lambda_table
+            && let Some(d) = self.lambda.base().detail.as_ref()
+            && !d.typing()
+            && !d.view.keys.is_pending()
+            && let KeyCode::Char(c @ ('v' | 'V' | 'Y')) = key.code
+            && let Some(a) = self.lambda.detail_key(c)
+        {
+            return self.act(a);
+        }
         let Some(d) = self.view_mut(v).base_mut().detail.as_mut() else {
             self.view_mut(v).base_mut().focus = Focus::Middle;
             return;
@@ -2552,9 +2640,16 @@ impl CloudTab {
                 if v == ViewId::Vault {
                     self.vault.leave_secret();
                 }
+                if v == ViewId::Lambda {
+                    self.lambda.leave_env();
+                }
             }
             DetailAct::Copy(..) if vault_table => {
                 let a = self.vault.yank();
+                self.act(a);
+            }
+            DetailAct::Copy(..) if lambda_table => {
+                let a = self.lambda.yank();
                 self.act(a);
             }
             DetailAct::Copy(text, what) => self.copy(&text, &what),
@@ -2739,6 +2834,11 @@ impl CloudTab {
             ViewId::Adapt => creds_lines(
                 "Adapt (DynamoDB)",
                 "  DYNAMODB_ENDPOINT       (optional: DynamoDB Local)",
+            )
+            .map(with_edit),
+            ViewId::Lambda => creds_lines(
+                "Lambda",
+                "  LAMBDA_FUNCTIONS        (optional: the functions, when the role may not list)",
             )
             .map(with_edit),
             ViewId::Vault => {
@@ -3118,6 +3218,8 @@ impl Tab for CloudTab {
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
         self.allow_writes = config.cloud.allow_writes;
         self.value_search_max = config.cloud.value_search_max_keys.max(1);
+        self.lambda_log_lines = config.cloud.lambda_log_lines.max(1);
+        self.lambda.set_log_lines(self.lambda_log_lines);
     }
 
     fn profile_changed(&mut self, name: &str) {
@@ -3156,7 +3258,7 @@ impl Tab for CloudTab {
 
     fn claims_digit_key(&self, c: char) -> bool {
         // The detail takes every digit as a count (a vim viewer).
-        !self.captures_input() && (matches!(c, '1'..='4') || self.detail_focused())
+        !self.captures_input() && (matches!(c, '1'..='5') || self.detail_focused())
     }
 
     fn claims_help_key(&self) -> bool {
@@ -3182,8 +3284,8 @@ impl Tab for CloudTab {
                 title: "Cloud",
                 bindings: vec![
                     (
-                        "1 / 2 / 3 / 4",
-                        "Valkey / S3 / DynamoDB / Vault view (<leader> N still jumps tabs)",
+                        "1 / 2 / 3 / 4 / 5",
+                        "Valkey / S3 / DynamoDB / Vault / Lambda view (<leader> N still jumps tabs)",
                     ),
                     (
                         "A",
@@ -3308,6 +3410,47 @@ impl Tab for CloudTab {
                 ],
             },
             HelpSection {
+                title: "Cloud Lambda",
+                bindings: vec![
+                    (
+                        "5",
+                        "The Lambda view: functions and one function read - config, environment (masked), tags, versions, aliases, policy, logs (read-only; no invoke)",
+                    ),
+                    (
+                        "Enter / l (functions)",
+                        "Open the function: its seven sections load at once, Config first",
+                    ),
+                    (
+                        "/ (functions)",
+                        "Filter the functions by name / runtime (LAMBDA_FUNCTIONS lists them without ListFunctions)",
+                    ),
+                    (
+                        "j / k (sections)",
+                        "Config, Environment, Tags, Versions, Aliases, Policy, Logs: shown in the detail",
+                    ),
+                    (
+                        "v / V (environment)",
+                        "Reveal the row / every row until you leave the section",
+                    ),
+                    (
+                        "yy (environment)",
+                        "Copy the real value of the revealed row under the cursor; Y needs every row revealed",
+                    ),
+                    (
+                        "R",
+                        "Functions: list again; sections: read every section again; detail: the shown section again (Logs: the last lines again)",
+                    ),
+                    (
+                        "/ ? n N (logs)",
+                        "Search the log lines (the detail's viewer search)",
+                    ),
+                    (
+                        "s",
+                        "Export the function list / the section as shown (the environment masked unless revealed)",
+                    ),
+                ],
+            },
+            HelpSection {
                 title: "Cloud Adapt",
                 bindings: vec![
                     (
@@ -3376,6 +3519,8 @@ impl CloudTab {
                 ("Here: Valkey not configured", CLOUD_VALKEY_UNSET_HERE)
             } else if v == ViewId::Vault {
                 ("Here: Vault not configured", CLOUD_UNSET_HERE)
+            } else if v == ViewId::Lambda {
+                ("Here: Lambda not configured", CLOUD_UNSET_HERE)
             } else if v == ViewId::Adapt {
                 ("Here: Adapt not configured", CLOUD_ADAPT_UNSET_HERE)
             } else {
@@ -3398,6 +3543,23 @@ impl CloudTab {
                     ("Here: Vault secret", CLOUD_VAULT_SECRET_HERE)
                 }
                 Focus::Detail => ("Here: detail", CLOUD_DETAIL_HERE),
+            };
+        }
+        if v == ViewId::Lambda {
+            let base = self.lambda.base();
+            if base.pane(base.focus).is_some_and(|p| p.prompt.is_some()) {
+                return ("Here: prompt", CLOUD_PROMPT_HERE);
+            }
+            return match base.focus {
+                Focus::Left => ("Here: Lambda functions", CLOUD_LAMBDA_LEFT_HERE),
+                Focus::Middle => ("Here: Lambda sections", CLOUD_LAMBDA_SECTIONS_HERE),
+                Focus::Detail if self.lambda.table_shown() => {
+                    ("Here: Lambda environment", CLOUD_LAMBDA_ENV_HERE)
+                }
+                Focus::Detail if self.lambda.shown() == Some(views::lambda::Section::Logs) => {
+                    ("Here: Lambda logs", CLOUD_LAMBDA_LOGS_HERE)
+                }
+                Focus::Detail => ("Here: Lambda detail", CLOUD_LAMBDA_DETAIL_HERE),
             };
         }
         if v == ViewId::Adapt {
@@ -3425,6 +3587,7 @@ impl CloudTab {
             (ViewId::Dynamo, _) => ("Here: DynamoDB items", CLOUD_DDB_MID_HERE),
             (ViewId::Adapt, _) => ("Here: Adapt", CLOUD_ADAPT_SECTIONS_HERE),
             (ViewId::Vault, _) => ("Here: Vault", CLOUD_VAULT_APPS_HERE),
+            (ViewId::Lambda, _) => ("Here: Lambda", CLOUD_LAMBDA_LEFT_HERE),
         }
     }
 }
@@ -3515,7 +3678,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
         "Re-read the connections, discover the [aws] caches again, re-read the keys",
     ),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3545,7 +3708,7 @@ const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "adapt",
         "The Adapt view on this provider (a hash with metadata.provider_id; Esc / [ back)",
     ),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3559,7 +3722,7 @@ const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     ("y", "copy", "Copy the name"),
     ("R", "re-read", "List again"),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3587,7 +3750,7 @@ const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete the object / put a local file ([cloud] allow_writes)",
     ),
     ("y", "copy", "Copy the key"),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3628,7 +3791,7 @@ const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Delete the item / put one ([cloud] allow_writes)",
     ),
     ("h", "tables", "Back to the tables"),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_VAULT_APPS_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3655,7 +3818,7 @@ const CLOUD_VAULT_APPS_HERE: &[kludge_tab_api::HereKey] = &[
         "A new Vault login, then the top level and the open application",
     ),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_VAULT_TREE_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3679,7 +3842,7 @@ const CLOUD_VAULT_TREE_HERE: &[kludge_tab_api::HereKey] = &[
         "LIST the application and every opened folder again",
     ),
     ("] / [", "panes", "Next / previous pane"),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_VAULT_SECRET_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3736,6 +3899,157 @@ const CLOUD_VAULT_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
     ("Esc", "cancel", "Nothing changes"),
 ];
 
+const CLOUD_LAMBDA_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Functions: name, runtime, memory, timeout, last modified (LAMBDA_FUNCTIONS: configured)",
+    ),
+    (
+        "Enter / l",
+        "open",
+        "Open the function: Config, Environment, Tags, Versions, Aliases, Policy, Logs load at once",
+    ),
+    ("/", "filter", "Filter by name / runtime live"),
+    ("y", "copy", "Copy the function's name"),
+    ("s", "export", "Export the function list as JSON"),
+    ("R", "re-list", "List the functions again"),
+    ("] / [", "panes", "Next / previous pane"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
+];
+
+const CLOUD_LAMBDA_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "section",
+        "Config, Environment, Tags, Versions, Aliases, Policy, Logs: shown in the detail (... loading, ! failed, - not permitted / none)",
+    ),
+    ("Enter / l / ]", "detail", "Into the section's detail"),
+    (
+        "s",
+        "export",
+        "Export the section as shown (the environment masked)",
+    ),
+    ("y", "copy", "Copy the function's name"),
+    ("R", "re-read", "Read every section of the function again"),
+    ("h / [", "functions", "Back to the functions"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
+];
+
+const CLOUD_LAMBDA_ENV_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "v",
+        "reveal row",
+        "Reveal / mask the value under the cursor (until you leave the section)",
+    ),
+    (
+        "V",
+        "reveal all",
+        "Reveal / mask every value of the environment",
+    ),
+    (
+        "yy",
+        "copy value",
+        "Copy the real value of the revealed row under the cursor",
+    ),
+    (
+        "Y",
+        "copy all",
+        "Copy every key and value - refused while anything is masked",
+    ),
+    (
+        "s",
+        "export",
+        "Export the environment as JSON: masked values stay masked",
+    ),
+    (
+        "j k / ? n N",
+        "move / search",
+        "vim motions and search over what is shown (read-only)",
+    ),
+    ("R", "re-read", "Read the function (GetFunction) again"),
+    (
+        "h at col 0 / Esc",
+        "back",
+        "Back to the sections (the values are masked again)",
+    ),
+];
+
+const CLOUD_LAMBDA_LOGS_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "R",
+        "re-fetch",
+        "Read the last log lines again ([cloud] lambda_log_lines, FilterLogEvents)",
+    ),
+    (
+        "/ ? n N",
+        "search",
+        "Search the log lines forward / back; next / previous hit",
+    ),
+    (
+        "h j k l w b e 0 $ gg G",
+        "move",
+        "vim motions over the lines (read-only; counts: 3j)",
+    ),
+    (
+        "v V y  yy  Y",
+        "copy",
+        "Select chars / lines and copy; the line; every line",
+    ),
+    (
+        "f",
+        "full size",
+        "The log over the whole tab (f / q / Esc back)",
+    ),
+    ("s", "export", "Export the lines to a .log file"),
+    (
+        "h at col 0 / Esc",
+        "back",
+        "Back to the sections (digits are counts here: [ first to switch views)",
+    ),
+];
+
+const CLOUD_LAMBDA_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "h j k l w b e 0 $",
+        "move",
+        "vim motions over the JSON (read-only; environment values masked; counts: 3j)",
+    ),
+    (
+        "gg G { } % PgUp PgDn zz",
+        "jump",
+        "Top / bottom, paragraphs, the matching bracket, a page, centre",
+    ),
+    ("za zM zR", "fold", "Toggle / close all / open all"),
+    (
+        "/ ? n N",
+        "search",
+        "Search forward / back; next / previous hit",
+    ),
+    (
+        "v V y  yy  Y",
+        "copy",
+        "Select chars / lines and copy; the line; the whole text",
+    ),
+    (
+        ".",
+        "JSON filter",
+        "The value at a path (.Runtime; . alone clears)",
+    ),
+    (
+        "f",
+        "full size",
+        "The detail over the whole tab (f / q / Esc back)",
+    ),
+    ("s", "export", "Export the section as JSON"),
+    ("R", "re-read", "Read the shown section again"),
+    (
+        "h at col 0 / Esc",
+        "back",
+        "Back to the sections (digits are counts here: [ first to switch views)",
+    ),
+];
+
 const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "j / k",
@@ -3756,7 +4070,7 @@ const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
         "back",
         "Back to the view Adapt was opened from (Esc clears a filter first)",
     ),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_ADAPT_ITEMS_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3887,7 +4201,7 @@ const CLOUD_ADAPT_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
         "Open the profile in the Settings tab (its cloud credentials)",
     ),
     ("Esc / [", "back", "Back to the view Adapt was opened from"),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
     ("R", "retry", "Try the login again"),
 ];
 const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3896,7 +4210,7 @@ const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
         "edit profile",
         "Open the profile in the Settings tab to set the keys",
     ),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
     ("R", "retry", "Try the login again"),
 ];
 
@@ -3911,7 +4225,7 @@ const CLOUD_VALKEY_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
         "edit profile",
         "Open the profile in the Settings tab (its cloud credentials)",
     ),
-    ("1 - 4", "views", "Valkey / S3 / DynamoDB / Vault"),
+    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
 ];
 
 const CLOUD_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
