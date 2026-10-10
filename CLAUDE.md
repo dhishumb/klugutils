@@ -737,7 +737,10 @@ them, generalised. Check these before claiming daemon code works.
   small, exercise integration by running the binary.
 - Before claiming a UI change works, run the binary (`cargo run`) —
   type checks and unit tests do not catch layout regressions.
-- `cargo test --workspace` is the smoke check. `cargo check
+- `cargo test --workspace` is the smoke check, **plus a plain `cargo
+  build -p kludge-core`** (no `--tests`): a `#[cfg(test)]`-gated import
+  used by non-test code passes every test and breaks the release binary
+  (v3.34.0 shipped that way; v3.34.1 fixed it). `cargo check
   --no-default-features -p kludge-core` covers the slim-build matrix
   (no addon tabs); add that before touching feature gating.
 

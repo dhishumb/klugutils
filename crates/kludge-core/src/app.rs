@@ -23,8 +23,9 @@ use kludge_tab_api::{
     Attachment, GlobalChord, HelpSection, Leader, LeaderOutcome, SearchMode, SessionCtx, Tab, TabAction, TabRole, TabSpec, WhichKeySheet, WkLayout, WkOp,
     WK_COL_GAP, which_key_layout, wk_transition,
 };
+use kludge_tab_api::which_key_rows;
 #[cfg(test)]
-use kludge_tab_api::{GLOBAL_LEADER_TREE, which_key_rows};
+use kludge_tab_api::GLOBAL_LEADER_TREE;
 use kludge_tab_git::GitTab;
 #[cfg(feature = "tab-cloud")]
 use kludge_tab_cloud::CloudTab;
