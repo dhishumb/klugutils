@@ -24,6 +24,14 @@ All notable changes to plyterm will be documented here. Format adapted from
   Home/End go to the ends, forward Delete removes the character after
   the cursor and ⌥⌫ the word before it. A letter typed with ⌘ or Ctrl
   held is a chord and no longer also lands in the text.
+- **The installer sees the daemon from a shell inside plyterm.** macOS
+  `pgrep` leaves out the caller's own ancestors, and a shell in a
+  plyterm pane has plyd above it. Run from there, the installer found
+  no daemon, skipped the in-place switch and reported the daemon as
+  unchanged, while the daemon swapped itself on the new window's
+  handshake. Run from another terminal it behaved. It now asks pgrep
+  for ancestors too, so the switch is done and reported by the
+  installer wherever it runs.
 
 ## [2.0.0] — 2026-10-07
 

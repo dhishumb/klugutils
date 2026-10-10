@@ -186,6 +186,21 @@ for b in "${BINS[@]}"; do
     fi
 done
 
+# Every running plyd, by pid. macOS pgrep (and pkill) leave out the
+# caller's own ancestors, and a shell in a plyterm pane has plyd above
+# it: run from there, `pgrep -x plyd` found nothing, so the installer
+# thought no daemon was running, skipped the swap and said the daemon
+# was unchanged — while the daemon swapped itself on the new window's
+# handshake. `-a` puts the ancestors back. Linux pgrep never drops
+# them, and its `-a` means something else.
+plyd_pids() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        pgrep -a -x plyd 2>/dev/null || true
+    else
+        pgrep -x plyd 2>/dev/null || true
+    fi
+}
+
 # A plyd that was running when a different plyd was installed keeps
 # running the old code until it restarts, and the *next* install may
 # find plyd unchanged against its record. Remember those daemons by pid
@@ -194,7 +209,7 @@ done
 STALE_DAEMONS="$BIN_DIR/.plyd.stale-pids"
 note_stale_daemons() {
     local running pid keep=""
-    running="$(pgrep -x plyd 2>/dev/null || true)"
+    running="$(plyd_pids)"
     for pid in $running; do
         if [[ "$PLYD_CHANGED" == "1" ]] || grep -qx "$pid" "$STALE_DAEMONS" 2>/dev/null; then
             keep+="$pid"$'\n'
@@ -449,7 +464,7 @@ hot_swap_daemon() {
     local running pid exe dir status i=0
     [[ -n "$PREV_PLYD_VERSION" ]] || return 1
     version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE" || return 1
-    running="$(pgrep -x plyd 2>/dev/null || true)"
+    running="$(plyd_pids)"
     [[ -n "$running" && "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" == "1" ]] || return 1
     pid="$running"
     if printf '%s\n' "$PREV_STALE_PIDS" | grep -qx "$pid"; then
@@ -523,7 +538,7 @@ relaunch_running_app() {
     if [[ -n "${PLY_NO_RELAUNCH:-}" ]]; then return; fi
     local gui=0 daemon=0
     if pgrep -x ply >/dev/null 2>&1; then gui=1; fi
-    if pgrep -x plyd >/dev/null 2>&1; then daemon=1; fi
+    if [[ -n "$(plyd_pids)" ]]; then daemon=1; fi
     if [[ "$gui" == "0" && "$daemon" == "0" ]]; then
         return   # nothing running; the next launch picks up the new binaries
     fi
