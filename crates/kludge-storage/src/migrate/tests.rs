@@ -520,3 +520,398 @@ mod with_the_old_store {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// A work-scale 3.x store with history, for an out-of-process check of
+/// the migrator: `KLUDGE_STRESS_DIR=<dir> cargo test -p kludge-storage
+/// --features lance-migrate build_stress_fixture -- --ignored --nocapture`
+/// writes `<dir>/lance` (overwrites, deletes, clears, many versions, 30k
+/// vectors, multi-MB bodies, binary keys) and `<dir>/manifest.json`, the
+/// state it should hold afterwards (`fnv1a64` of every value / payload /
+/// embedding). Migrate it with the binary, then compare the database
+/// against the manifest and the Lance files with an independent reader.
+#[cfg(feature = "lance-migrate")]
+mod stress {
+    use super::*;
+    use crate::NOTES_TABLE;
+    use crate::traits::{KvStore, VectorRow, VectorStore};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    fn fnv(b: &[u8]) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for x in b {
+            h ^= *x as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    }
+
+    fn emb_bytes(e: &[f32]) -> Vec<u8> {
+        e.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn f(&mut self) -> f32 {
+            (self.below(2000) as f32) / 1000.0 - 1.0
+        }
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.below(256) as u8).collect()
+        }
+        fn emb(&mut self, dim: usize) -> Vec<f32> {
+            (0..dim).map(|_| self.f()).collect()
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn build_stress_fixture() {
+        let Ok(dir) = std::env::var("KLUDGE_STRESS_DIR") else {
+            eprintln!("KLUDGE_STRESS_DIR not set; skipped");
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let lance_dir = dir.join("lance");
+        let _ = std::fs::remove_dir_all(&lance_dir);
+        std::fs::create_dir_all(&lance_dir).unwrap();
+        let old = LanceStore::open_owned(lance_dir.clone()).unwrap();
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let mut kv: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
+        let mut vec: BTreeMap<String, BTreeMap<String, (String, Vec<f32>)>> = BTreeMap::new();
+        let t0 = Instant::now();
+
+        // http/history + bodies: 20,000 time-keyed entries in 20 batches,
+        // bodies of 0..8 KB, five of 1-6 MB, some binary; then deletes.
+        let mut hist = BTreeMap::new();
+        let mut bodies = BTreeMap::new();
+        for b in 0..20u64 {
+            let mut rows = Vec::new();
+            let mut brows = Vec::new();
+            for i in 0..1000u64 {
+                let n = b * 1000 + i;
+                let key = (1_700_000_000_000_000i64 + n as i64 * 1_000_003)
+                    .to_be_bytes()
+                    .to_vec();
+                let method = ["GET", "POST", "PUT", "DELETE"][(n % 4) as usize];
+                let status = [200, 201, 404, 500][(n % 4) as usize];
+                let entry = serde_json::json!({
+                    "ts": 1_700_000_000_000_000i64 + n as i64 * 1_000_003,
+                    "method": method,
+                    "url": format!("https://api.work.example.com/v{}/orders/{n}?page={}", n % 3, n % 17),
+                    "status": status,
+                    "headers": {"content-type": "application/json", "x-request-id": format!("{:032x}", rng.next())},
+                    "elapsed_ms": n % 900,
+                })
+                .to_string()
+                .into_bytes();
+                let body = match n {
+                    7 => rng.bytes(6 * 1024 * 1024),
+                    1234 => format!("{{\"big\":\"{}\"}}", "y".repeat(3 * 1024 * 1024)).into_bytes(),
+                    5000 | 9999 | 15000 => rng.bytes(1024 * 1024 + n as usize),
+                    _ if n % 97 == 0 => Vec::new(),
+                    _ if n % 11 == 0 => rng.bytes((n % 8192) as usize),
+                    _ => format!("{{\"n\":{n},\"items\":[{}],\"text\":\"caf\u{e9} \u{1F600} line\\nbreak\"}}", "1,".repeat((n % 2000) as usize)).into_bytes(),
+                };
+                rows.push((key.clone(), entry.clone()));
+                brows.push((key.clone(), body.clone()));
+                hist.insert(key.clone(), entry);
+                bodies.insert(key, body);
+            }
+            old.put_batch("http/history", &rows).unwrap();
+            old.put_batch("http/history_body", &brows).unwrap();
+        }
+        // Overwrite 300 entries (a re-run), delete 500 by prefix and 50 by key.
+        for n in (0..20000u64).step_by(67).take(300) {
+            let key = (1_700_000_000_000_000i64 + n as i64 * 1_000_003)
+                .to_be_bytes()
+                .to_vec();
+            let v = format!(
+                "{{\"ts\":{},\"method\":\"GET\",\"url\":\"https://rerun/{n}\",\"status\":204}}",
+                n
+            )
+            .into_bytes();
+            old.put("http/history", &key, &v).unwrap();
+            hist.insert(key, v);
+        }
+        let mut prefixes: Vec<Vec<u8>> = Vec::new();
+        for k in hist.keys().skip(3000).take(500) {
+            prefixes.push(k.clone());
+        }
+        for (i, k) in prefixes.iter().enumerate() {
+            if i < 450 {
+                continue;
+            }
+            KvStore::delete_row(&old, "http/history", k).unwrap();
+            KvStore::delete_row(&old, "http/history_body", k).unwrap();
+            hist.remove(k);
+            bodies.remove(k);
+        }
+        let p6 = prefixes[0][..6].to_vec();
+        let removed: Vec<Vec<u8>> = hist
+            .keys()
+            .filter(|k| k.starts_with(&p6))
+            .cloned()
+            .collect();
+        let n1 = old.delete_where_prefix("http/history", &p6).unwrap();
+        let n2 = old.delete_where_prefix("http/history_body", &p6).unwrap();
+        assert_eq!(n1, removed.len());
+        assert_eq!(n2, removed.len());
+        for k in &removed {
+            hist.remove(k);
+            bodies.remove(k);
+        }
+        eprintln!(
+            "history: {} rows ({} removed by prefix) at {:?}",
+            hist.len(),
+            removed.len(),
+            t0.elapsed()
+        );
+        kv.insert("http/history".into(), hist);
+        kv.insert("http/history_body".into(), bodies);
+
+        // Big collections overwritten three times; chat transcripts.
+        let mut coll = BTreeMap::new();
+        for i in 0..40u64 {
+            let key = format!("col-{i:03}").into_bytes();
+            for rev in 0..3u64 {
+                let v = format!(
+                    "{{\"name\":\"Collection {i}\",\"rev\":{rev},\"items\":\"{}\"}}",
+                    "x".repeat((50_000 + i as usize * 3_000) as usize)
+                )
+                .into_bytes();
+                old.put("http/collections", &key, &v).unwrap();
+                coll.insert(key.clone(), v);
+            }
+        }
+        kv.insert("http/collections".into(), coll);
+        let mut chat = BTreeMap::new();
+        let mut rows = Vec::new();
+        for i in 0..50u64 {
+            let key = format!("conv/{:016x}", 0x1000 + i).into_bytes();
+            let v = format!(
+                "[{{\"role\":\"user\",\"text\":\"{}\"}}]",
+                "hello \u{00e9}\u{00e8} ".repeat(8_000)
+            )
+            .into_bytes();
+            rows.push((key.clone(), v.clone()));
+            chat.insert(key, v);
+        }
+        old.put_batch("chat/transcripts", &rows).unwrap();
+        kv.insert("chat/transcripts".into(), chat);
+
+        // Odd keys and values; an emptied table; a dropped-then-recreated one.
+        let mut odd = BTreeMap::new();
+        let oddrows: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (vec![0u8], vec![]),
+            (vec![0, 0, 0], vec![0]),
+            (vec![0xff; 64], rng.bytes(100_000)),
+            (
+                "ключ/\u{1F600}/\t".as_bytes().to_vec(),
+                "значение".as_bytes().to_vec(),
+            ),
+            (b"a'b\"c\\d".to_vec(), b"quotes".to_vec()),
+            (b"x".repeat(2000), b"long key".to_vec()),
+            (vec![0xc3, 0x28, 0xa0, 0xa1], vec![0xf0, 0x28, 0x8c, 0x28]),
+        ];
+        for (k, v) in &oddrows {
+            old.put("odd/keys", k, v).unwrap();
+            odd.insert(k.clone(), v.clone());
+        }
+        kv.insert("odd/keys".into(), odd);
+        old.put("was/emptied", b"k", b"v").unwrap();
+        old.put("was/emptied", b"k2", b"v2").unwrap();
+        KvStore::clear(&old, "was/emptied").unwrap();
+        kv.insert("was/emptied".into(), BTreeMap::new());
+        old.put("dropped", b"k", b"v").unwrap();
+        KvStore::drop_table(&old, "dropped").unwrap();
+        old.put("dropped", b"again", b"v2").unwrap();
+        kv.insert(
+            "dropped".into(),
+            [(b"again".to_vec(), b"v2".to_vec())].into_iter().collect(),
+        );
+        for (t, n) in [
+            ("config/docs", 5),
+            ("config/history", 60),
+            ("env/profiles", 10),
+            ("env/history", 60),
+            ("env/meta", 12),
+            ("coder/index/meta", 3),
+            ("editor/workspaces", 30),
+        ] {
+            let mut m = BTreeMap::new();
+            for i in 0..n {
+                let k = format!("{t}-key-{i:04}").into_bytes();
+                let v =
+                    format!("[section]\nvalue = \"{}\"\n", "v".repeat(i * 37 % 4000)).into_bytes();
+                old.put(t, &k, &v).unwrap();
+                if i % 2 == 0 {
+                    // Overwrite half of them once.
+                    let v2 = format!("{} # rev2", String::from_utf8_lossy(&v)).into_bytes();
+                    old.put(t, &k, &v2).unwrap();
+                    m.insert(k, v2);
+                } else {
+                    m.insert(k, v);
+                }
+            }
+            kv.insert(t.into(), m);
+        }
+        eprintln!("kv done at {:?}", t0.elapsed());
+
+        // coder/index/chunks: 30,000 x 384 in batches of 1,000; 5,000
+        // re-upserted with new text and vectors; 1,000 deleted.
+        let dim = 384;
+        let mut chunks: BTreeMap<String, (String, Vec<f32>)> = BTreeMap::new();
+        for b in 0..30u64 {
+            let rows: Vec<VectorRow> = (0..1000u64)
+                .map(|i| {
+                    let n = b * 1000 + i;
+                    let e = rng.emb(dim);
+                    let p = serde_json::json!({
+                        "path": format!("crates/kludge-tab-{}/src/f{}.rs", n % 9, n),
+                        "start": n % 400, "end": n % 400 + 30, "lang": "rust",
+                        "content": format!("fn f{n}() {{\n    // caf\u{e9} \u{1F600}\n    let x = {n};\n}}\n"),
+                        "hash": format!("{:016x}", rng.next()),
+                    });
+                    chunks.insert(format!("ch-{n:06}"), (p.to_string(), e.clone()));
+                    VectorRow { id: format!("ch-{n:06}"), embedding: e, payload: p }
+                })
+                .collect();
+            VectorStore::upsert(&old, "coder/index/chunks", &rows).unwrap();
+        }
+        for b in 0..5u64 {
+            let rows: Vec<VectorRow> = (0..1000u64)
+                .map(|i| {
+                    let n = (b * 1000 + i) * 6 % 30000;
+                    let e = rng.emb(dim);
+                    let p = serde_json::json!({"path": format!("re/{n}.rs"), "content": format!("re-indexed {n}"), "rev": 2});
+                    chunks.insert(format!("ch-{n:06}"), (p.to_string(), e.clone()));
+                    VectorRow { id: format!("ch-{n:06}"), embedding: e, payload: p }
+                })
+                .collect();
+            VectorStore::upsert(&old, "coder/index/chunks", &rows).unwrap();
+        }
+        let gone: Vec<String> = (0..30000u64)
+            .step_by(30)
+            .map(|n| format!("ch-{n:06}"))
+            .collect();
+        for c in gone.chunks(100) {
+            VectorStore::delete(&old, "coder/index/chunks", c).unwrap();
+        }
+        for id in &gone {
+            chunks.remove(id);
+        }
+        eprintln!("chunks: {} rows at {:?}", chunks.len(), t0.elapsed());
+        vec.insert("coder/index/chunks".into(), chunks);
+
+        // notes/items: 2,000 notes with long unicode bodies; 500 edited; 100
+        // trashed; one with a zero vector.
+        let mut notes: BTreeMap<String, (String, Vec<f32>)> = BTreeMap::new();
+        for b in 0..10u64 {
+            let rows: Vec<VectorRow> = (0..200u64)
+                .map(|i| {
+                    let n = b * 200 + i;
+                    let e = if n == 17 { vec![0.0; dim] } else { rng.emb(dim) };
+                    let p = serde_json::json!({
+                        "id": format!("note-{n:05}"), "title": format!("Meeting notes {n} \u{2014} caf\u{e9}"),
+                        "body_md": format!("# Heading\n\n{}\n\n[[Other note|alias]] `code` \u{1F600}\u{00e9}\u{4e2d}\u{6587}\n", "lorem ipsum dolor sit amet ".repeat((n % 700) as usize)),
+                        "tags": ["work", format!("t{}", n % 7)], "category": format!("c{}", n % 5),
+                        "updated_at": 1_700_000_000 + n, "created_at": 1_700_000_000,
+                    });
+                    notes.insert(format!("note-{n:05}"), (p.to_string(), e.clone()));
+                    VectorRow { id: format!("note-{n:05}"), embedding: e, payload: p }
+                })
+                .collect();
+            VectorStore::upsert(&old, NOTES_TABLE, &rows).unwrap();
+        }
+        let rows: Vec<VectorRow> = (0..500u64)
+            .map(|i| {
+                let n = i * 4;
+                let e = rng.emb(dim);
+                let p = serde_json::json!({"id": format!("note-{n:05}"), "title": format!("Edited {n}"), "body_md": "edited body \u{00e9}", "tags": [], "category": "", "updated_at": 1_800_000_000 + n});
+                notes.insert(format!("note-{n:05}"), (p.to_string(), e.clone()));
+                VectorRow { id: format!("note-{n:05}"), embedding: e, payload: p }
+            })
+            .collect();
+        VectorStore::upsert(&old, NOTES_TABLE, &rows).unwrap();
+        let gone: Vec<String> = (0..2000u64)
+            .step_by(20)
+            .map(|n| format!("note-{n:05}"))
+            .collect();
+        VectorStore::delete(&old, NOTES_TABLE, &gone).unwrap();
+        for id in &gone {
+            notes.remove(id);
+        }
+        vec.insert(NOTES_TABLE.into(), notes);
+        // An empty vector table (every row deleted) and one never filled.
+        VectorStore::upsert(
+            &old,
+            "vec/emptied",
+            &[VectorRow {
+                id: "x".into(),
+                embedding: vec![1.0; 8],
+                payload: serde_json::json!({}),
+            }],
+        )
+        .unwrap();
+        VectorStore::delete(&old, "vec/emptied", &["x".to_string()]).unwrap();
+        vec.insert("vec/emptied".into(), BTreeMap::new());
+        VectorStore::ensure_vector_table(&old, "vec/fresh", 16).unwrap();
+        vec.insert("vec/fresh".into(), BTreeMap::new());
+        eprintln!("notes done at {:?}", t0.elapsed());
+
+        // The manifest.
+        let kv_m: serde_json::Map<String, serde_json::Value> = kv
+            .iter()
+            .map(|(t, rows)| {
+                let m: serde_json::Map<String, serde_json::Value> = rows
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                            serde_json::Value::String(fnv(v)),
+                        )
+                    })
+                    .collect();
+                (t.clone(), serde_json::Value::Object(m))
+            })
+            .collect();
+        let vec_m: serde_json::Map<String, serde_json::Value> = vec
+            .iter()
+            .map(|(t, rows)| {
+                let m: serde_json::Map<String, serde_json::Value> = rows
+                    .iter()
+                    .map(|(id, (p, e))| {
+                        (
+                            id.clone(),
+                            serde_json::json!([fnv(p.as_bytes()), fnv(&emb_bytes(e))]),
+                        )
+                    })
+                    .collect();
+                (t.clone(), serde_json::Value::Object(m))
+            })
+            .collect();
+        let manifest = serde_json::json!({"kv": kv_m, "vec": vec_m, "hash": "fnv1a64"});
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let kv_rows: usize = kv.values().map(|m| m.len()).sum();
+        let vectors: usize = vec.values().map(|m| m.len()).sum();
+        eprintln!(
+            "fixture: {} kv tables ({kv_rows} rows), {} vector tables ({vectors} vectors) in {:?}",
+            kv.len(),
+            vec.len(),
+            t0.elapsed()
+        );
+    }
+}

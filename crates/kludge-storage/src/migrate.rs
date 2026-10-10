@@ -619,12 +619,26 @@ fn copy_and_verify(
     let mut report = MigrationReport::default();
     let mut kv_data: Vec<(String, KvRows)> = Vec::new();
     let mut vec_data: Vec<VecTable> = Vec::new();
+    // The old store's own row count (its manifest) must match what the
+    // scan returned: a scan that silently dropped a batch would otherwise
+    // verify fine against itself.
+    let counted = |t: &str, read: usize| -> StorageResult<()> {
+        let n = <LanceStore as KvStore>::len(old, t)?;
+        if n != read {
+            return Err(format!(
+                "read `{t}`: the old store counts {n} rows but the scan returned {read}"
+            ));
+        }
+        Ok(())
+    };
     for t in &names {
         if old.is_vector_table(t)? {
             let dim = old.vector_dim(t)?;
             let mut order = Vec::new();
             let mut by_id: VecRows = BTreeMap::new();
-            for (id, emb, payload) in old.raw_vector_rows(t)? {
+            let raw = old.raw_vector_rows(t)?;
+            counted(t, raw.len())?;
+            for (id, emb, payload) in raw {
                 if by_id.insert(id.clone(), (emb, payload)).is_some() {
                     report.duplicates += 1;
                 } else {
@@ -635,6 +649,7 @@ fn copy_and_verify(
         } else {
             let rows = <LanceStore as KvStore>::iter(old, t, 0, usize::MAX)?;
             let n = rows.len();
+            counted(t, n)?;
             let map: BTreeMap<Vec<u8>, Vec<u8>> = rows.into_iter().collect();
             report.duplicates += n - map.len();
             kv_data.push((t.clone(), map));

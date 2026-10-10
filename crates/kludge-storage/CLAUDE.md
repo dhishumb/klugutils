@@ -133,7 +133,9 @@ fails on a mention anywhere else in `crates/*/src` (kludge-core's
    then every row read back and compared (keys and values; ids, payload
    text and the embedding's bits), and per vector table 20 sampled
    searches with the row's own embedding must find the same top-1 in
-   both (or a tie). A failure removes the partial file, leaves Lance as
+   both (or a tie); and before any of that, each table's scan must
+   return as many rows as the old store's own count (`len`), so a scan
+   that dropped a batch cannot verify against itself. A failure removes the partial file, leaves Lance as
    it was and keeps running on it (`LanceStore::open_owned`: its own
    2-thread runtime) with `migration failed: <why>; still on Lance, run
    kludge migrate-lance`. The failure is **sticky**: `kludge.db.migration-failed`
@@ -164,7 +166,17 @@ migrates with counts, bytes, top-1 and FTS checked, the backup there
 and Lance gone, a second start doing nothing; a corrupted copy
 (`MigrateOptions::tamper`) rolls back onto Lance and stays there until a
 by-hand `migrate`; `--verify-only` writes
-nothing; a restored backup migrates again; `--force`.
+nothing; a restored backup migrates again; `--force`. Out of process:
+`migrate::tests::stress::build_stress_fixture` (ignored,
+`KLUDGE_STRESS_DIR=<dir>`) writes a work-scale 3.x store with history
+(20k HTTP entries and bodies up to 6 MB, 30k 384-d vectors re-indexed
+and partly deleted, 2k notes, overwritten / cleared / dropped tables,
+binary and NUL keys) and a manifest of what it should hold; migrate it
+with the binary (`kludge migrate-lance --from <dir>/lance --to
+<dir>/kludge.db`) and run `scripts/compare-lance-sqlite.py` (pylance +
+sqlite3 + sqlite-vec through `uv run`; the header has the line) on the
+backup, the database and the manifest. The same script checks a real
+upgrade: `lance.bak-<stamp>` against `kludge.db`.
 
 ## Config store (`config_store.rs`)
 

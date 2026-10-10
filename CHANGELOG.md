@@ -6,6 +6,35 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.0.1] — 2026-10-10
+
+**4.0.1** (patch): the 4.0 migration checked again, from outside.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.0.1 && ./scripts/install.sh --upgrade
+&& kludge server restart`. Nothing changes in the store. If you upgraded
+to 4.0.0 already and want the proof on your own data, run
+`scripts/compare-lance-sqlite.py` (header has the one-liner) against
+`~/.kludge/lance.bak-<stamp>` and `~/.kludge/kludge.db`: it reads both
+with readers kludge does not share and prints a line per table.
+
+### Changed
+
+- The migrator refuses to go on when the old store's own row count
+  (its manifest) differs from what the scan returned - before, a scan
+  that dropped a batch would have verified fine against itself.
+- `scripts/compare-lance-sqlite.py`: an out-of-process check of a
+  migrated store (pylance + sqlite3 + sqlite-vec, via `uv run`),
+  every row compared; a manifest as an optional third source.
+- `migrate::tests::stress::build_stress_fixture` (ignored): writes a
+  work-scale 3.x store with history (20k HTTP entries and bodies up to
+  6 MB, 30k 384-d vectors re-indexed and partly deleted, 2k notes,
+  overwritten / cleared / dropped tables, binary and NUL keys) plus the
+  manifest of what it should hold, for the script above. Run today
+  against it and against a copy of the owner's real store: every row
+  the same, 0 differences.
+
 ## [4.0.0] — 2026-10-10
 
 **4.0.0** (major): the store is one SQLite file (`~/.kludge/kludge.db`, with
