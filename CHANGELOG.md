@@ -6,6 +6,116 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**4.0.0** (major): the store is one SQLite file (`~/.kludge/kludge.db`, with
+sqlite-vec for the vectors and FTS5 for full text) instead of the
+LanceDB directory (`~/.kludge/lance/`). The first start moves your data
+across, verifies every row, and keeps the old directory as a backup.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.0.0 && ./scripts/install.sh --upgrade`,
+then `kludge` (the server restarts on the new binary; protocol bump). On
+that first start - the server, `--standalone` or any CLI command that
+opens the store, whichever comes first:
+
+1. every table of `~/.kludge/lance/` is copied into `kludge.db`: KV rows
+   byte for byte, vector rows with their embeddings and payloads, in one
+   transaction; the new full-text indexes are built from the same rows;
+2. the copy is **verified** before anything moves: each table's row
+   count, every row read back and compared (embeddings bit for bit), and
+   20 vector searches per vector table must find the same nearest row in
+   both stores;
+3. `~/.kludge/lance/` is renamed **`~/.kludge/lance.bak-<YYYYMMDD-HHMMSS>/`**
+   (UTC) - your backup - and the server log and the chat pane say
+   `migrated N tables (R rows), V vectors from Lance; backup at
+   ~/.kludge/lance.bak-...`.
+
+If a check fails, nothing changes: the partial copy is removed, the old
+directory stays, kludge keeps running on it and says `migration failed:
+<why>; still on Lance, run kludge migrate-lance`. The failure stands
+(later starts stay on the old store) until `kludge migrate-lance` - run
+it with the server stopped; `--verify-only` copies into memory and only
+reports - succeeds. If anything looks wrong after a migration, `kludge db
+restore-lance` lists the backups and `kludge db restore-lance
+lance.bak-<time>` moves `kludge.db` aside (kept as
+`kludge.db.bak-<time>`) and puts the backup back for the next start to
+migrate again. Delete the backup by hand once you're happy.
+`$KLUDGE_LANCE_PATH` still works for 4.0.x (the database goes to
+`<its parent>/kludge.db`, with a deprecation line); use
+`$KLUDGE_DB_PATH=<file>` from now on. The migrator itself (the
+`lance-migrate` cargo feature, on by default) goes away in 4.1.
+
+### Changed
+
+- **One SQLite file replaces LanceDB.** `kludge-storage`'s new
+  `SqliteStore` implements the same `KvStore` / `VectorStore` traits
+  (every caller unchanged) plus a new `TextSearch`. KV tables are rows
+  of one `kv(tbl, key, value)` table; each vector table is a sqlite-vec
+  `vec0` table (exact cosine KNN, `distance_metric=cosine`); WAL,
+  `synchronous=NORMAL`, one writer connection plus three readers,
+  `busy_timeout` 5 s, `secure_delete` on (a deleted secret is
+  overwritten in the file), `auto_vacuum=INCREMENTAL`; the file is
+  owner-only (`0600`). No tokio runtime underneath any more: a
+  row-at-a-time call is microseconds (a profile-sized get 4 us, a put
+  6 us, release build). Schema in
+  `crates/kludge-storage/CLAUDE.md`.
+- **Builds lost the arrow / datafusion / lance stack** outside the
+  migrator: a cold dev build of the default binary without
+  `lance-migrate` takes 46 s (619 crates in the graph) against 277 s
+  (902) before, with a 198 MiB debug binary instead of 558 MiB; with
+  the migrator (the 4.0.x default) it is still the old size (4.1 drops
+  it). `cargo
+  check --no-default-features -p kludge-core` and `--features tab-http`
+  have no lancedb in their graph.
+- **`kludge db` over SQLite.** `compact <table>` hands free pages back
+  (`PRAGMA incremental_vacuum`), `compact` alone is a `VACUUM`; `list`
+  adds the full-text indexes and the file's size; `vacuum` removes
+  leftovers of dropped vector tables. The DB view (Notes `2`) lists the
+  rows of vector tables too (`notes/items`, `coder/index/chunks`: the
+  id, the payload in the Detail).
+- **`kludge server status`** prints `store: <path> (<n> bytes)`.
+
+### Added
+
+- **Full-text search.** Notes `/` is full text over titles, bodies and
+  tags (ranked - a title match first - with a ` ~ snippet` on each row;
+  every word must match, each as a prefix). The HTTP history's `/` also
+  finds words in the kept **response bodies** (a body match shows its
+  snippet). The DB view's `/` on `notes/items` is the same full-text
+  search. The store keeps both indexes (`fts_notes`, `fts_http_history`,
+  porter + unicode61) in step with every write itself, whoever writes.
+- **`kludge migrate-lance [--from <dir>] [--to <file>] [--verify-only]
+  [--force]`** and **`kludge db restore-lance [<backup>]`** (above).
+
+### Fixed
+
+- `kludge-tab-http` used `tokio::fs` without declaring tokio's `fs`
+  feature (the LanceDB stack had been turning it on); every crate now
+  checks on its own.
+
+### Dependencies
+
+- New: `rusqlite` 0.37 (`bundled`: SQLite with FTS5 compiled in) and
+  `sqlite-vec` 0.1.10-alpha.4, **vendored** under `vendor/sqlite-vec`
+  (the crates.io package `#include`s two C files it does not ship;
+  built with its DiskANN and rescore index types off - kludge uses the
+  flat KNN). `lancedb` / `arrow` are now optional (feature
+  `lance-migrate`). `flate2`, `tar`, `bincode`, `md-5` and `chrono`
+  no longer come free with the LanceDB stack (they are small on their
+  own).
+
+### Measured
+
+| | 3.34.1 (LanceDB) | 4.0 (SQLite) |
+| --- | --- | --- |
+| Cold `cargo build -p kludge-core`, dev, `debug = 0` | 277 s, 4.7 GiB `target/`, 558 MiB binary, 902 crates | without `lance-migrate`: 46 s, 2.6 GiB, 198 MiB, 619 crates; with it (4.0.x default): 203 s, 4.8 GiB, 561 MiB, 908 crates |
+| KV get / put of a 2 KiB row (release) | - | 4 us / 6 us median (12 us / 9 us p99); 50-row scan 0.03 ms |
+| Top-10 cosine over 10,000 x 384 (release) | 2.4 ms | 2.8 - 3.3 ms (vec0, NEON on aarch64); top-4000 15 ms |
+| Migration of the test fixture (2,006 KV rows, 503 vectors, every row verified, 23 searches compared) | - | 41 ms release, 215 ms debug |
+
+Build times are one cold run each on a 10-core M-series Mac with other
+work running; read them as orders of magnitude.
+
 ## [3.34.1] — 2026-10-10
 
 ### Fixed

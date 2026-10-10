@@ -283,7 +283,7 @@ tab crates don't have to learn the whole app shell to compile.
   `n` / `C` / `D` come back `Ignored` and a multi-line paste lands every
   pair in that part. `label_of(section)` is the name forms use. The model it edits is `kludge-profiles` (pure: serde +
   regex), which is why this crate depends on it; `kludge-storage`
-  (LanceDB) and `kludge-buffer` (a cycle: it depends on this crate) stay
+  (SQLite) and `kludge-buffer` (a cycle: it depends on this crate) stay
   out, so raw mode's vim buffer is the hosts'.
 - **`Tab::shed_caches()`** — drop render-only caches that rebuild on
   the next draw. The shell calls it once a session has been detached for

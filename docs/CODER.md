@@ -2,22 +2,23 @@
 
 Status: shipped in **v1.0.0** (2026-05-15). Phases A–F plus the
 Tier-2 polish (multi-hop retrieval, resumable runs, AST-based Rust
-lints, step-DAG analysis) and the LanceDB swap are live. Only a few
+lints, step-DAG analysis) and the store swap (LanceDB in v1, SQLite +
+sqlite-vec since 4.0) are live. Only a few
 nice-to-haves remain.
 
 ## Status at a glance
 
 | Slice                                  | Status         | Surface area                                       |
 | -------------------------------------- | -------------- | -------------------------------------------------- |
-| Phase A — RAG indexing                 | ✅ done        | `!index` / `!search`, LanceDB `coder/index/*`      |
-| Phase A.5 — sub-linear ANN             | ✅ done (LanceDB) | Native cosine ANN via LanceDB. The `instant-distance` HNSW from the v0 era is gone. |
+| Phase A — RAG indexing                 | ✅ done        | `!index` / `!search`, the store's `coder/index/*`  |
+| Phase A.5 — vector search              | ✅ done (sqlite-vec, 4.0) | Exact cosine KNN in a `vec0` table (LanceDB's ANN in v1-v3). The `instant-distance` HNSW from the v0 era is gone. |
 | Phase B — Rules layer                  | ✅ done        | `rules.toml` (user + project), `!rules`, `!lint`   |
 | Phase C — Coder scaffolding            | ✅ done        | `Coder { roles, test cmd resolution }`             |
 | Phase D — Decomposer                   | ✅ done        | `!agent <utt>` → planner → plan card → confirm     |
 | Phase E v1 — Iteration loop            | ✅ done        | per-step coder + `ApplyState` + native lint        |
 | Phase E v2 polish                      | ✅ done        | auto test cmd + retry, reviewer pass, `!skip`      |
 | Phase F — Documentation                | ✅ done        | this doc + `guides/coder.md` / `indexing.md` / `rules.md` |
-| LanceDB swap                           | ✅ done (v1)   | Single embedded store backs KV + vector tables    |
+| Store swap                             | ✅ done (v1, 4.0) | Single embedded store backs KV + vector tables (+ full text since 4.0: SQLite) |
 | RAG 8/5 — Multi-hop retrieval          | ✅ done        | Symbol mining + re-embed + merge; opt-out via `[coder] multihop_retrieval` |
 | Coder 12/2 — Resumable runs            | ✅ done        | `coder/runs` checkpoints; `!resume [id]`           |
 | Coder 12/5 — AST-based lints (Rust)    | ✅ done        | `ast = "rust/unwrap-call"` / `"rust/panic-macro"`; tree-sitter for other langs queued |
@@ -62,7 +63,7 @@ Code generation stays delegated; everything else is kludge's job.
 
 | Area              | Choice                                                         |
 | ----------------- | -------------------------------------------------------------- |
-| Vector store      | **LanceDB** (since v1.0.0) — single embedded store with native cosine ANN. Backs both KV-shaped tables and vector-shaped tables behind the `KvStore` / `VectorStore` traits in `kludge-storage`. |
+| Vector store      | **SQLite + sqlite-vec** (since 4.0; LanceDB v1-v3) — one embedded file with exact cosine KNN. Backs both KV-shaped tables and vector-shaped tables behind the `KvStore` / `VectorStore` traits in `kludge-storage`. |
 | Rules location    | **Both** `~/.kludge/rules.toml` (user defaults) + `<repo>/.kludge/rules.toml` (per-project, checked in). Project wins on conflict. |
 | Agent roles       | **Per-role agent** (`coder.roles.{planner, coder, reviewer}`); each falls back to chat default if unset. |
 | Enforcement       | **System prompt + native kludge lint + run tests/checks + reviewer pass.** Tests drive the iteration loop; reviewer + native lint are advisory annotations. The loop stops only when the task finishes; the user re-prompts based on observation. |
@@ -74,13 +75,16 @@ on top of a sled tree, with brute-force cosine as a fallback. v1
 swapped to LanceDB once upstream `lance` built cleanly — LanceDB's
 native ANN means the separate HNSW blob is gone, the `Index` API
 is unchanged from the caller's perspective, and KV + vector both
-share one on-disk store.
+share one on-disk store. 4.0 replaced LanceDB with one SQLite file
+(sqlite-vec for the vectors, FTS5 for text): the tables are small and
+read a row at a time, so an exact KNN is fast enough and the build lost
+the arrow / datafusion stack.
 
 ### Why not Qdrant
 
 Qdrant is great, but it's a separate server process. For a personal
 coding agent on one repo at a time, the operational footprint isn't
-worth the feature gain. LanceDB indexes the active repo in seconds
+worth the feature gain. The embedded store indexes the active repo in seconds
 and lives next to the rest of the on-disk state. If we ever want
 filtering / snapshots / multi-repo querying, a Qdrant adapter
 behind the same `VectorStore` trait is one file.
@@ -91,17 +95,18 @@ behind the same `VectorStore` trait is one file.
 - `kludge-agents/src/index.rs` walks the repo (gitignore-aware via
   the `ignore` crate), chunks text files into overlapping windows,
   embeds each chunk via the shared `EmbeddingClient`, and upserts
-  into the LanceDB `coder/index/chunks` vector table (id +
-  embedding + payload_json) and `coder/index/meta` KV table
+  into the `coder/index/chunks` vector table (id + embedding +
+  payload JSON) and `coder/index/meta` KV table
   (mtime + chunk-id list + persisted directory map).
 - Chat commands: `!index [path] [--reset]`, `!search <query>`,
   `!tree`.
 - See [`guides/indexing.md`](guides/indexing.md).
 
-### Phase A.5 — sub-linear ANN  · DONE (LanceDB)
+### Phase A.5 — vector search  · DONE (sqlite-vec since 4.0)
 - v0 of this phase rolled `instant-distance` HNSW with brute-force
   cosine fallback into a separate `coder/index/hnsw` sled tree.
-- v1 swapped to LanceDB's native cosine ANN: no separate blob to
+- v1 swapped to LanceDB's native cosine ANN (and 4.0 to sqlite-vec's
+  exact KNN): no separate blob to
   maintain, the rebuild step is gone, and the `Index::search` /
   `search_multihop` public API is unchanged from the caller's
   perspective.
@@ -220,8 +225,7 @@ behind the same `VectorStore` trait is one file.
     `y/n/q` confirm only intercepts when the input field is empty so
     `!skip` typed and Entered works as expected.
 
-- Still deferred (v3+): LanceDB swap once upstream `lance` builds
-  cleanly; live diff card during apply (today we render full file
+- Still deferred: live diff card during apply (today we render full file
   content); cost surfacing per role; AST-based lints.
 
 ### Phase F — Documentation  · DONE
@@ -256,7 +260,7 @@ behind the same `VectorStore` trait is one file.
 
 ## Data shapes
 
-### `Index` (v1: LanceDB native ANN)
+### `Index` (sqlite-vec since 4.0)
 
 ```rust
 struct ChunkPayload {
@@ -270,10 +274,10 @@ struct ChunkPayload {
 }
 ```
 
-LanceDB tables:
+Store tables:
 - `coder/index/chunks` (vector) — one row per chunk: id
-  (sha256(repo|path|chunk_idx)) + embedding (FixedSizeList of f32) +
-  payload_json (serialized `ChunkPayload`).
+  (sha256(repo|path|chunk_idx)) + embedding (`f32`s, a `vec0` row) +
+  payload JSON (serialized `ChunkPayload`).
 - `coder/index/meta` (KV) — single `repo_meta` blob mapping
   `path → (mtime, chunk_ids)` for incremental re-embed, plus the
   `dir_map` blob captured during `!index`.
@@ -334,7 +338,7 @@ the coder agent, so `!apply` works as-is on each generated step.
 
 ## Open follow-ups (out of scope today)
 
-- ~~Persisted run history (`coder/runs` LanceDB table).~~ Shipped — `!runs` / `!run <id>`.
+- ~~Persisted run history (`coder/runs` table).~~ Shipped — `!runs` / `!run <id>`.
 - ~~Resumable runs after restart.~~ Shipped (Phase 12/2). Run state is checkpointed to `coder/runs` after the plan is parsed and again before each step is dispatched (`status = "in_flight"`, full plan + step index + test command). On chat startup any in-flight records are listed in the transcript with a hint to `!resume [id]`. `!resume` defaults to the newest in-flight run, accepts a prefix id, and rebuilds the `CoderRun` then re-dispatches the coder agent at the saved step. Generating/applying/testing/reviewing all snap back to "re-issue this step" — the in-process channels can't survive a restart, so the cleanest restart point is the step boundary.
 - Per-role token-cost surfacing in the chat footer.
 - ~~AST-based lints (`syn` for Rust; tree-sitter for everything else).~~ Shipped (Phase 12/5) for Rust. `[[lints]]` entries now accept `ast = "rust/unwrap-call"` (or `rust/panic-macro`) instead of `deny` / `require`; the lint engine parses the file with `syn` and walks it with a `syn::visit::Visit` that tracks `#[cfg(test)]` / `#[test]` scope so production-only findings get emitted. Tree-sitter for non-Rust languages is queued — the `AstCheck` enum + dispatch is ready to grow.
@@ -342,4 +346,4 @@ the coder agent, so `!apply` works as-is on each generated step.
 - Multi-language test discovery beyond cargo / npm / pytest / go.
 - Recency boost in retrieval (recently edited files weighted higher).
 - Auto-watch + reindex on file change (currently manual via `!index`).
-- LanceDB swap once upstream is fixed.
+- ~~LanceDB swap once upstream is fixed.~~ Shipped in v1; replaced by SQLite + sqlite-vec in 4.0.

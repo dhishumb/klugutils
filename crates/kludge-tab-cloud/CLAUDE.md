@@ -589,7 +589,7 @@ can describe + the profile's `ELASTICACHE_CACHES` (+ `shared`'s);
   `[alias=]host[:port]` validated by `CacheEntry::parse`, appended to the
   active profile's `ELASTICACHE_CACHES` through `EnvStore`
   (`write_profile`, a std thread; a repeated endpoint refused; the
-  http-part copy dropped so the env one is read) - no Lance row; the
+  http-part copy dropped so the env one is read) - no store row; the
   profile generation moves, `poll` reloads it. `e` on a profile /
   shared row -> `entry_form` (section disabled, `old` = the row id;
   writes the row's profile), `d` -> `Mode::EntryDelete` (`y`). On a
@@ -1477,7 +1477,7 @@ in the user store`, the README rendered, Health;
 guard's `cloud:adapt-*` screens and `cloud:view-row-adapt-closed` /
 `cloud:view-row-adapt-open`.
 `cloud_cmd::tests::check_uses_stored_credentials_and_logout_removes_them`
-(Lance; `stored, 54m left`, logout, `--all`, the startup prune). Probes (`#[ignore]`, release, `CARGO_TARGET_DIR=
+(a real store; `stored, 54m left`, logout, `--all`, the startup prune). Probes (`#[ignore]`, release, `CARGO_TARGET_DIR=
 target/probe`): `measure_open_tab_with_mocks`,
 `measure_ten_thousand_key_frames`, `measure_list_filter_keystrokes`
 (<= 1 ms per keystroke on 10k rows), `measure_two_mb_object_detail`

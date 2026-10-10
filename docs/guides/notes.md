@@ -1,7 +1,8 @@
 # Notes tab
 
-Vector-searchable markdown notebook backed by the embedded
-LanceDB. Each note is one row in the `notes/items` vector table
+Vector- and full-text-searchable markdown notebook backed by the
+embedded store (`~/.kludge/kludge.db`). Each note is one row in the
+`notes/items` vector table (and in the store's full-text index)
 with payload `{ title, body_md, tags, pinned, category,
 attachments, created_at, updated_at }`. Notes are addressable by
 title via wiki-style `[[Title]]` links, surfacing as inline jumps
@@ -13,7 +14,7 @@ The Notes tab is an addon: compile gate `tab-notes` on
 ## Two views: Notes | DB
 
 The tab's top row reads `1 Notes | 2 DB`. `2` shows the **DB browser**
-(the embedded LanceDB's tables, rows, sizes, deletes and compaction -
+(the embedded store's tables, rows, sizes, deletes and compaction -
 see [db.md](db.md#the-db-view-inside-the-notes-tab)) and `1` comes back
 to the notes; `]` / `[` cycle the two - the Cloud tab's `1` `2` `3`
 pattern. They only switch when nothing is being typed: in a filter, a
@@ -171,7 +172,7 @@ import /Users/me/export: 1 added, 1 updated, 1 skipped, 1 warning(s), 2 other fi
 ```
 
 `--dry-run` plans and reports, writing nothing (no embedding either).
-The CLI writes LanceDB directly whether a server runs or not; a running
+The CLI writes the store directly whether a server runs or not; a running
 session shows the notes after `R`. Measured: 1,000 notes in 167 ms
 without embedding (debug build).
 
@@ -279,7 +280,7 @@ back to substring on title + body.
 ## Persistence
 
 Everything (notes, attachments, vector embeddings) lives in
-`~/.kludge/lance/` via the shared `kludge-storage` LanceDB
+`~/.kludge/kludge.db` via the shared `kludge-storage` SQLite
 backend. Migration from sled (pre-1.0) lands via `kludge
 migrate-sled`. No notes-tab-specific schema versioning: the
 payload is serde-versioned with `#[serde(default)]` on each

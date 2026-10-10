@@ -725,15 +725,14 @@ mod tests {
             )
             .unwrap();
         }
-        let lance =
-            std::env::temp_dir().join(format!("kludge-notes-1000-lance-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&lance);
+        let db_dir =
+            std::env::temp_dir().join(format!("kludge-notes-1000-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&db_dir);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        let store =
-            Arc::new(kludge_storage::LanceStore::open(lance.clone(), rt.handle().clone()).unwrap());
+        let store = Arc::new(kludge_storage::SqliteStore::open(db_dir.join("kludge.db")).unwrap());
         let embedder = Arc::new(kludge_agents::embeddings::EmbeddingClient::with_fake_model(
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
@@ -776,6 +775,6 @@ mod tests {
             again.summary()
         );
         let _ = std::fs::remove_dir_all(&d);
-        let _ = std::fs::remove_dir_all(&lance);
+        let _ = std::fs::remove_dir_all(&db_dir);
     }
 }

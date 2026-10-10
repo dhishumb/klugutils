@@ -72,7 +72,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
     }
 
-    let cli = config_cmd::open_store(rt.clone())?;
+    let cli = config_cmd::open_store()?;
     let existing = cli.store.load(doc::CONFIG).map_err(|e| eyre!(e))?;
     if customized(existing.as_deref()) && !force {
         return Err(eyre!(
@@ -440,7 +440,7 @@ mod tests {
     /// `config` plus the profile overlay — valid, and init writes no file.
     #[test]
     fn init_seeds_rows_and_writes_no_file() {
-        let (kv, dir) = crate::config_hub::tests::temp_lance("init");
+        let (kv, dir) = crate::config_hub::tests::temp_store("init");
         let cli = CliStore {
             store: kludge_storage::ConfigStore::new(kv.clone()),
             kv,

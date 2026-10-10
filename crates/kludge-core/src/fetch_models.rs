@@ -38,7 +38,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
     }
 
-    let (cfg, warn) = crate::config_cmd::cli_config(rt.clone())?;
+    let (cfg, warn) = crate::config_cmd::cli_config()?;
     if let Some(w) = warn {
         eprintln!("fetch-models: config warning - {w}");
     }

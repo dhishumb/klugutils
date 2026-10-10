@@ -1,9 +1,9 @@
 //! Semantic mode of the workspace search modal: vector search over the
 //! shared coder index, filtered to the modal's root.
 //!
-//! `Index::search` embeds the query and `block_on`s the LanceDB call on
-//! the runtime, so it must run on a plain std thread — never the UI
-//! thread, and never a tokio worker (a nested `block_on` panics there).
+//! `Index::search` embeds the query by `block_on`ing the runtime, so it
+//! must run on a plain std thread — never the UI thread, and never a
+//! tokio worker (a nested `block_on` panics there).
 
 use std::{
     path::{Path, PathBuf},

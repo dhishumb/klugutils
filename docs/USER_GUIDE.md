@@ -53,7 +53,7 @@ First five keys to learn:
 including any shortcuts a focused widget pulls in.
 
 After your first `!index`, jump to **tab 5 (DB)** to browse what got
-persisted — it's a read-only LanceDB viewer with inline vector
+persisted — it's a read-only store viewer with inline vector
 search (`v`).
 
 ## Guides
@@ -61,7 +61,7 @@ search (`v`).
 | Guide                                       | What it covers                                  |
 | ------------------------------------------- | ------------------------------------------------ |
 | [Files tab](guides/files.md)                | Three-pane explorer, marks, previews, editor    |
-| [HTTP tab](guides/http.md)                  | HTTP client (REST + GraphQL + WebSocket) with LanceDB persistence |
+| [HTTP tab](guides/http.md)                  | HTTP client (REST + GraphQL + WebSocket), persisted in the store |
 | [Notes tab](guides/notes.md)                | Markdown notebook · wiki-links · backlinks · attachments |
 | [Git tab](guides/git.md)                    | Status / log / PRs / stashes, the review view, staging |
 | [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply, !tree |
@@ -116,12 +116,14 @@ or text object (`dw`, `ci"`, `da(`), `.` to repeat, `*` / `#`, `>>` /
 | `~/.kludge/rules.toml`            | Optional user-level coder rules                 |
 | `~/.kludge/keymaps.toml`          | Optional additive user keymap overrides         |
 | `~/.kludge/debug.toml`            | Optional DAP `[[launch]]` entries               |
-| `~/.kludge/lance/`                | LanceDB store (HTTP collections, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs`) |
+| `~/.kludge/kludge.db`             | The store, one SQLite file (config documents, profiles, HTTP collections + history, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs`) |
 | `~/.kludge/dap.log`               | DAP / panic log                                 |
 | `~/.kludge/*.example/`            | Annotated reference snippets seeded by `scripts/install.sh` |
 
 All auto-created on first run / first install. Override the
-LanceDB path with `KLUDGE_LANCE_PATH=…`.
+database path with `KLUDGE_DB_PATH=…`. Upgrading from 3.x moves
+`~/.kludge/lance/` into `kludge.db` on the first start and keeps it as
+`~/.kludge/lance.bak-<time>/` ([db.md](guides/db.md#upgrading-from-3x-the-migration-and-its-backup)).
 
 To inspect what's actually in the database, jump to **tab 5 (DB)**
 in the running app — it discovers tables automatically and decodes

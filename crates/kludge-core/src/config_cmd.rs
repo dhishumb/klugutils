@@ -3,8 +3,9 @@
 //!
 //! Without a server these open the store directly (and run the same
 //! first-start import + seeding the server would). With one running,
-//! reads still go straight to LanceDB (concurrent readers are fine) but
-//! a write goes through the server (`ClientMsg::ConfigPut`), so the
+//! reads still go straight to the database (SQLite in WAL mode: readers
+//! never block, and another process's writes wait on the busy timeout)
+//! but a write goes through the server (`ClientMsg::ConfigPut`), so the
 //! running server saves it, reloads, and every session sees it.
 
 use std::io::{Read, Write};
@@ -12,7 +13,7 @@ use std::sync::Arc;
 
 use color_eyre::eyre::eyre;
 use kludge_config::Config;
-use kludge_storage::{ConfigStore, KvStore, LanceStore, doc, is_valid_doc};
+use kludge_storage::{ConfigStore, KvStore, doc, is_valid_doc};
 
 use crate::config_hub::{self, Overrides};
 
@@ -22,7 +23,7 @@ const SETTINGS_TAB: &str = "Settings";
 /// A store opened for a CLI command.
 pub(crate) struct CliStore {
     pub store: ConfigStore,
-    /// The LanceDB handle the store is over (the env CLI shares it).
+    /// The database handle the store is over (the env CLI shares it).
     pub kv: Arc<dyn KvStore>,
     /// A server is running: writes must go through it.
     pub server: bool,
@@ -31,9 +32,8 @@ pub(crate) struct CliStore {
 /// Open the config store for a CLI command. With no server running this
 /// also does the server's first-start work (legacy import, defaults), so
 /// `kludge config export` right after an upgrade shows the imported text.
-pub(crate) fn open_store(rt: tokio::runtime::Handle) -> color_eyre::Result<CliStore> {
-    let lance = LanceStore::open_default(rt).map_err(|e| eyre!("lance open: {e}"))?;
-    let kv: Arc<dyn KvStore> = Arc::new(lance);
+pub(crate) fn open_store() -> color_eyre::Result<CliStore> {
+    let kv = open_db()?.kv;
     let store = ConfigStore::new(kv.clone());
     let server = crate::server::server_running();
     if !server {
@@ -44,23 +44,32 @@ pub(crate) fn open_store(rt: tokio::runtime::Handle) -> color_eyre::Result<CliSt
     Ok(CliStore { store, kv, server })
 }
 
+/// Open the database for a CLI command (`kludge_storage::open`: on the
+/// first 4.0 start this migrates the 3.x store), printing what the
+/// opening had to say.
+pub(crate) fn open_db() -> color_eyre::Result<kludge_storage::OpenedStore> {
+    let opened = kludge_storage::open().map_err(|e| eyre!("open the store: {e}"))?;
+    for line in opened.notes.iter().chain(&opened.log) {
+        eprintln!("kludge: {line}");
+    }
+    Ok(opened)
+}
+
 /// The parsed config for a CLI command (`fetch-models`, `models`): the
 /// store's documents with the usual overrides, plus any warning.
-pub(crate) fn cli_config(
-    rt: tokio::runtime::Handle,
-) -> color_eyre::Result<(Config, Option<String>)> {
-    let cli = open_store(rt)?;
+pub(crate) fn cli_config() -> color_eyre::Result<(Config, Option<String>)> {
+    let cli = open_store()?;
     let snap = config_hub::load_snapshot(&cli.store, &Overrides::from_env());
     Ok(((*snap.config).clone(), snap.warnings.config))
 }
 
-pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
+pub fn run(args: &[String]) -> color_eyre::Result<()> {
     let sub = args.first().map(String::as_str);
     if matches!(sub, None | Some("--help") | Some("-h") | Some("help")) {
         print_help();
         return Ok(());
     }
-    let cli = open_store(rt)?;
+    let cli = open_store()?;
     match (sub, &args[1..]) {
         (Some("list"), []) => {
             for line in list_lines(&cli.store)? {
@@ -337,7 +346,7 @@ pub(crate) fn format_utc(ms: u64) -> String {
 
 fn print_help() {
     eprintln!(
-        "kludge config - the config documents (stored in LanceDB)\n\
+        "kludge config - the config documents (stored in ~/.kludge/kludge.db)\n\
          \n\
          USAGE:\n  \
              kludge config list                  Documents, last saved, size, history depth.\n  \
@@ -359,7 +368,7 @@ mod tests {
     use super::*;
 
     fn store(tag: &str) -> (ConfigStore, std::path::PathBuf) {
-        let (kv, dir) = crate::config_hub::tests::temp_lance(tag);
+        let (kv, dir) = crate::config_hub::tests::temp_store(tag);
         (ConfigStore::new(kv), dir)
     }
 

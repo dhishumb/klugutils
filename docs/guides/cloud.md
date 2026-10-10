@@ -1072,8 +1072,8 @@ minutes) and the bucket / table lists (for a minute; `R` on a list reads
 it again). What each terminal picks - its profile, connection, cursors,
 filters, forms - stays its own.
 
-- The store directory (`~/.kludge/lance`, `$KLUDGE_LANCE_PATH`) is kept
-  mode `0700`; an older `0755` one is tightened on open.
+- The database file (`~/.kludge/kludge.db`, `$KLUDGE_DB_PATH`) is kept
+  mode `0600`; an older looser one is tightened on open.
 - The row is bound to the profile's login inputs by a salted, stretched
   hash (PBKDF2-HMAC-SHA256), never the inputs themselves: an edited
   profile's row is removed on the next lookup.
@@ -1088,8 +1088,9 @@ kludge cloud logout [profile]   # the profile's row (default: the active one)
 kludge cloud logout --all       # every profile's
 ```
 
-removes them and compacts the table, so the secrets leave the old Lance
-versions too (Lance keeps every version's files until a compaction). With
+removes them and compacts the table (the store overwrites a deleted
+row's bytes at delete time, and the compaction hands the freed pages
+back). With
 a server running it goes through the server, and every terminal drops
 the copy it holds in memory; a Cloud tab in front then logs in again.
 

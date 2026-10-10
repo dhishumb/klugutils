@@ -32,7 +32,7 @@ pub const TABLE: &str = CLOUD_CREDS_TABLE;
 pub const ROUNDS: u32 = 4096;
 
 /// The stored credentials over any [`KvHandle`]. Every method is sync
-/// (the Lance backend `block_on`s): call from a blocking thread, never
+/// (blocking file I/O): call from a blocking thread, never
 /// from inside an async task.
 #[derive(Clone)]
 pub struct CredStore {
@@ -274,7 +274,7 @@ impl CredStore {
 
 /// Startup housekeeping (the server's and standalone's start, beside
 /// `EnvStore::prepare`): remove expired rows, then compact the table so
-/// the removed secrets leave the old Lance versions too. Returns the log
+/// the freed pages go back to the file system too. Returns the log
 /// lines (none when nothing expired).
 pub fn prepare(kv: &KvHandle, now: SystemTime) -> Vec<String> {
     let store = CredStore::new(kv.clone());

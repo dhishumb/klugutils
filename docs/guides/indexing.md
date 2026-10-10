@@ -2,9 +2,9 @@
 
 kludge ships a small RAG index over the active repo so the coding-agent
 layer can pull in relevant code as context. Embedded chunks live in
-the LanceDB `coder/index/chunks` vector table; cosine ANN is
-delegated to LanceDB's built-in indexer (no separate HNSW blob — the
-v1.0.0 store handles indexing natively).
+the `coder/index/chunks` vector table of the store (`~/.kludge/kludge.db`);
+the cosine search is sqlite-vec's exact KNN over that table (no
+separate HNSW blob to build or keep warm).
 
 ## Quick start
 
@@ -63,7 +63,7 @@ By default the walker:
 
 The index is **per-repo**: each indexed chunk records its absolute
 repo_root, so running `!index` in a different repo doesn't clobber the
-previous one. They share the same LanceDB store but live under
+previous one. They share the same store but live under
 different keys.
 
 ## Tuning
@@ -95,11 +95,11 @@ indexing prose.
 | `coder/index/chunks` (vector)      | One row per chunk: id + embedding (FixedSizeList) + payload_json (path · line range · snippet · repo_root · indexed_at). |
 | `coder/index/meta` (KV)            | Per-file mtime + chunk-ID list (`repo_meta` key) and the persisted directory map (`dir_map` key). |
 
-Tables inside the same LanceDB store used by the rest of kludge
-(`~/.kludge/lance/` by default; override with `KLUDGE_LANCE_PATH=…`).
+Tables inside the same store used by the rest of kludge
+(`~/.kludge/kludge.db` by default; override with `KLUDGE_DB_PATH=…`).
 
 To poke at any of these from inside kludge without leaving the app,
-jump to **the DB view** (Notes tab, then `L`) — read-only LanceDB browser with inline
+jump to **the DB view** (Notes tab, then `L`) — read-only store browser with inline
 vector search.
 
 ## Embedding model
@@ -121,9 +121,10 @@ across mismatched dims is meaningless).
 - `!index` issues one HTTP call to ollama per chunk, sequentially. On a
   ~500-file Rust repo expect 1–3 minutes for a full re-embed and
   near-instant runs after that (mtime-driven).
-- `!search` delegates to LanceDB's native cosine ANN — no separate
+- `!search` is an exact cosine search in sqlite-vec — no separate
   index build step is needed. Embeddings are upserted into the
-  `coder/index/chunks` table; LanceDB handles the rest.
+  `coder/index/chunks` table; measured at 10,000 chunks of 384
+  dimensions in a few milliseconds per query (see the 4.0 CHANGELOG).
 - Mixing embedding models corrupts the table (cosine across
   mismatched dimensions is meaningless). Run `!index --reset` after
   switching models so the table is rebuilt from scratch.

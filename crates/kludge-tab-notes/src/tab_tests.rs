@@ -601,3 +601,75 @@ fn each_new_state_has_a_here_table() {
     press(&mut f.tab, KeyCode::Esc);
     assert_eq!(here(&f.tab), "Here: browse");
 }
+
+/// `/` over the real store: full text over titles and bodies, ranked (a
+/// title match first), a snippet on each row; without a text index (the
+/// in-memory store) it stays a title substring filter.
+#[test]
+fn slash_is_full_text_over_the_store_with_snippets() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("kludge-notes-fts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+    let seed = NoteStore::new(db.clone(), db.clone(), fake_embedder(), rt.handle().clone());
+    seed.upsert(
+        "a",
+        &note("Groceries", "milk, eggs and a sourdough loaf", None),
+    )
+    .unwrap();
+    seed.upsert("b", &note("Sourdough starter", "feed it daily", None))
+        .unwrap();
+    seed.upsert("c", &note("Meeting", "the quarterly roadmap", None))
+        .unwrap();
+    let mut tab = NotesTab::new(
+        db.clone(),
+        db.clone(),
+        fake_embedder(),
+        rt.handle().clone(),
+        ratatui_image::picker::Picker::halfblocks(),
+    );
+    keys(&mut tab, "/sourdo");
+    let shown: Vec<String> = tab
+        .visible_notes()
+        .iter()
+        .map(|n| n.title.clone())
+        .collect();
+    assert_eq!(
+        shown,
+        vec!["Sourdough starter", "Groceries"],
+        "ranked, body words too"
+    );
+    let s = screen(&mut tab, 140, 12);
+    assert!(s.contains("Notes | /sourdo (2 full-text)"), "{s}");
+    assert!(s.contains("~ milk, eggs and a [sou"), "{s}");
+    keys(&mut tab, " loaf");
+    let shown: Vec<String> = tab
+        .visible_notes()
+        .iter()
+        .map(|n| n.title.clone())
+        .collect();
+    assert_eq!(shown, vec!["Groceries"], "every word must match");
+    press(&mut tab, KeyCode::Esc);
+    assert_eq!(tab.visible_notes().len(), 3);
+    assert!(tab.fts.is_none());
+    drop(tab);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // No text index: a title substring filter, as before.
+    let mut f = fx(&[
+        ("x", note("Sourdough", "", None)),
+        ("y", note("Other", "sourdough in the body", None)),
+    ]);
+    keys(&mut f.tab, "/sour");
+    let shown: Vec<String> = f
+        .tab
+        .visible_notes()
+        .iter()
+        .map(|n| n.title.clone())
+        .collect();
+    assert_eq!(shown, vec!["Sourdough"]);
+}

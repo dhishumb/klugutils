@@ -21,6 +21,13 @@ pub const CLOUD_VALKEY_TABLE: &str = "cloud/valkey";
 /// time they were listed (24 h). No secret: names, endpoints, flags.
 pub const CLOUD_VALKEY_AWS_TABLE: &str = "cloud/valkey_aws";
 
+/// The HTTP tab's request history (key = the send's time in
+/// microseconds, big-endian): full-text indexed with its bodies.
+pub const HTTP_HISTORY_TABLE: &str = "http/history";
+
+/// The kept response bodies of [`HTTP_HISTORY_TABLE`] (same keys).
+pub const HTTP_HISTORY_BODY_TABLE: &str = "http/history_body";
+
 /// The HTTP tab's OAuth token cache (token presets and manual OAuth
 /// configs), one row per configuration hash: access / refresh tokens.
 pub const HTTP_OAUTH_TOKENS_TABLE: &str = "http/oauth_tokens";

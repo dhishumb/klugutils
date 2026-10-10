@@ -25,8 +25,8 @@ dirs = "5"
 # The vault folder's watcher - already in the tree (kludge-core, the HTTP
 # tab's linked folders): zero added bytes.
 notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
-# Local dates for `{{date}}` / `{{time}}` and the daily note - already in
-# the tree via lance (with `clock`): zero added bytes.
+# Local dates for `{{date}}` / `{{time}}` and the daily note (before 4.0
+# it also came with the LanceDB stack; small on its own).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `EditorMode` for the `[[` autocomplete (insert mode only) - the
 # vendored crate kludge-buffer wraps: zero added bytes.

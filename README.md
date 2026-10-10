@@ -105,7 +105,7 @@ reorders them):
   `kludge://image/<id>` URL scheme. `[[wiki-link]]` cross-references
   with `f` to follow. Filter by tag (`t`) or category (`C`).
   Its second view (`L`) is the **DB browser** for the embedded
-  LanceDB (chunks, meta, transcripts, workspaces, HTTP collections,
+  store (chunks, meta, transcripts, workspaces, HTTP collections,
   notes, …) with row deletes, table drops and compaction, plus an
   inline vector-search UI over the indexed code.
 - **Settings tab** — the config documents (`config`, `keymaps`,
@@ -365,7 +365,7 @@ The installer seeds nothing. The first server start creates:
 
 ```
 ~/.kludge/
-├── lance/                  LanceDB store: the config documents + everything else
+├── kludge.db               the store (one SQLite file): the config documents + everything else
 ├── models/                 bundled embedding model (`kludge fetch-models`)
 ├── run/                    server socket + pid (or $XDG_RUNTIME_DIR/kludge)
 ├── server.log              daemon stdout/stderr
@@ -374,12 +374,12 @@ The installer seeds nothing. The first server start creates:
 ```
 
 There is no config file. The config documents — `config`, `keymaps`,
-`debug`, `rules` and `profile:<name>` — are rows in `lance/`, each
+`debug`, `rules` and `profile:<name>` — are rows in `kludge.db`, each
 keeping its last 20 versions; edit them in the Settings tab (tab 6, or
 `kludge config edit [doc]`, which opens it when a server runs and
 `$EDITOR` otherwise), or `kludge config export [doc]` / `kludge config
 import <doc> <file>`, and `kludge config list` shows what's stored. A repo's own
-`<repo>/.kludge/rules.toml` stays a file. The `lance/` store is the
+`<repo>/.kludge/rules.toml` stays a file. `kludge.db` is the
 entire embedded database (config, HTTP collections, notes, coder
 index, transcripts, breakpoints, run records, …).
 
@@ -1106,8 +1106,9 @@ counter; `Esc` stops). A profile's `[http]` part can set `_timeout_ms`,
 `_ca_cert` for every request. Scripts stay
 external: `node` / `python3` from `$PATH`.
 
-Collections, history, and OAuth tokens persist into LanceDB under
-`http/*` tables. `{{KEY}}` resolves from the terminal's **HTTP
+Collections, history, and OAuth tokens persist in the store under
+`http/*` tables (the history `/` searches response bodies too, through
+the store's full-text index). `{{KEY}}` resolves from the terminal's **HTTP
 profile** - its `[http]` part, then its `[env]` part - falling back to
 a `shared` profile, then the collection's vars. The HTTP profile
 follows the app profile (`profile:<name>` in the tab bar) unless you
@@ -1209,8 +1210,9 @@ browser ([below](#the-db-view-2-in-the-notes-tab)) - `1 Notes | 2 DB`;
 `1` / `2` switch, `]` / `[` cycle (while nothing is typed; `3`..`9`
 still jump tabs).
 
-Vector-searchable markdown notebook. Notes are persisted as rows in
-the LanceDB `notes/items` table with payloads `{ title, body_md,
+Vector- and full-text-searchable markdown notebook (`/` is full text
+over titles and bodies, ranked, with a snippet). Notes are persisted as
+rows in the store's `notes/items` table with payloads `{ title, body_md,
 tags, pinned, category, attachments, created_at, updated_at }`. The
 inline editor is the standard `kludge_buffer::Buffer` with vim
 modes.
@@ -1270,7 +1272,7 @@ the tab's top, `2` shows it, `1` comes back, `]` / `[` cycle (they are
 characters while a prompt is typing). The bottom row always lists the keys that work from
 the pane in front, and `?` (`F1` while a prompt types) opens its help.
 
-A browser for the embedded LanceDB store, with the few writes that
+A browser for the embedded store (SQLite), with the few writes that
 clean it up. Three columns: **Tables** (every named table on disk,
 with its row count and size on disk) · **Entries** (the rows in the
 focused table, paginated) · **Detail** (the value at the focused row,
@@ -1299,14 +1301,13 @@ no config required.
 | `?` (`F1` in a prompt) | Help: every DB key                            |
 | `1` / `2`, `]` / `[` | Back to Notes / the DB view; cycle them         |
 
-Every write runs off the render path. A LanceDB delete doesn't shrink
-anything on its own - the old versions keep the files - so `C` (or
-`kludge db compact`) is where the space comes back. The same from a
-shell:
+Every write runs off the render path. A delete leaves free pages in the
+file (its bytes overwritten), so `C` (or `kludge db compact`) is where
+the space goes back to the file system. The same from a shell:
 
 | Command | Does |
 | ------- | ---- |
-| `kludge db list` | Tables, rows, size on disk; the total |
+| `kludge db list` | Tables, rows, bytes; the total; the full-text indexes and the file's size |
 | `kludge db delete <table> <key> [--prefix]` | Delete a row (or every row whose key starts with `<key>`) |
 | `kludge db drop <table> [--force]` | Drop a table; one with rows needs its name typed; `config/docs` / `env/profiles` need `--force` |
 | `kludge db compact [table]` | Compact one table, or all |
@@ -1578,7 +1579,7 @@ cargo run
 ```
 
 `!index` does two things in one pass: it embeds text-file chunks into
-the LanceDB vector table (drives `!search` + the `!agent` retrieval),
+the store's vector table (drives `!search` + the `!agent` retrieval),
 and it captures the full directory layout (drives `!tree` and gets
 injected into the planner's system context so the agent knows the
 repo shape). Re-runs are incremental — only changed files are
@@ -1668,7 +1669,8 @@ description = "bounces input back; useful for plumbing tests"
 
 Override paths via:
 
-- `KLUDGE_LANCE_PATH=…`  — embedded database location (config included)
+- `KLUDGE_DB_PATH=…`     — the database file (config included); the 3.x
+  `KLUDGE_LANCE_PATH=<dir>` is still read for 4.0.x (`<its parent>/kludge.db`)
 - `KLUDGE_CONFIG_PATH=…` — an override *file* that wins over the stored
   `config` document (tests and isolated daemons; likewise
   `KLUDGE_DEBUG_CONFIG` and `KLUDGE_RULES_PATH`)
@@ -1679,7 +1681,7 @@ Full schema: [`docs/guides/config.md`](docs/guides/config.md).
 
 | Path                            | What                                            |
 | ------------------------------- | ----------------------------------------------- |
-| `~/.kludge/lance/`              | LanceDB store: the config documents (`config`, `keymaps`, `debug`, `rules`, `profile:<name>`, with history), HTTP, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs` |
+| `~/.kludge/kludge.db`           | The store (SQLite): the config documents (`config`, `keymaps`, `debug`, `rules`, `profile:<name>`, with history), HTTP, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs` |
 | `<repo>/.kludge/rules.toml`     | Optional — coder-loop rules (project-level, checked in) |
 | `~/.kludge/models/`             | Bundled embedding model (`kludge fetch-models`) |
 | `~/.kludge/run/`                | Server socket + pid                             |
@@ -1687,17 +1689,21 @@ Full schema: [`docs/guides/config.md`](docs/guides/config.md).
 | `~/.kludge/imported/`           | Pre-v3.8 `*.toml` files, moved here after their one-time import |
 | `~/.kludge/dap.log`             | DAP / panic log — first place to look when something misbehaves |
 
-`lance/` is auto-created on first launch; a config document you never
+`kludge.db` is auto-created on first launch (from 3.x: the first 4.0
+start migrates `~/.kludge/lance/` into it, verified, and keeps the old
+directory as `~/.kludge/lance.bak-<time>/` - see
+[docs/guides/db.md](docs/guides/db.md#upgrading-from-3x-the-migration-and-its-backup));
+a config document you never
 saved loads its built-in default. Sample `[[agents]]` / routing / rules snippets are in
 [`docs/guides/agents.md`](docs/guides/agents.md) and
 [`docs/guides/rules.md`](docs/guides/rules.md).
 
 To inspect what's actually persisted, open the **DB view** inside
-kludge (the Notes tab, `5`, then `L`) — a LanceDB browser that
+kludge (the Notes tab, `5`, then `L`) — a store browser that
 discovers tables automatically.
 
-If kludge ever gets into a weird state, deleting `~/.kludge/lance/`
-is safe — you'll lose saved transcripts, named workspaces, notes,
+If kludge ever gets into a weird state, deleting `~/.kludge/kludge.db`
+(with its `-wal` / `-shm` files) is safe — you'll lose saved transcripts, named workspaces, notes,
 and the coder index, but the binary will recreate the database on
 next launch. Don't delete it while kludge is running.
 
@@ -1818,13 +1824,13 @@ false`, delete for good: then use a filesystem snapshot or git.
 - **`!` to suspend** is much friendlier than `Ctrl-Z` — kludge
   cleanly releases the alternate screen + raw mode, you get your
   shell back, `exit` returns you exactly where you were.
-- **Workspaces are persisted in the embedded LanceDB store** —
-  deleting `~/.kludge/lance/` wipes them. Saved transcripts, notes,
+- **Workspaces are persisted in the embedded store** —
+  deleting `~/.kludge/kludge.db` wipes them. Saved transcripts, notes,
   attachments, and the coder index all live there too.
 - **The chat agent can drive tabs.** Try `i`, then "open the parent
   directory" while focused on the Files tab. Whether this works
   depends on the configured agent.
-- **Don't delete `~/.kludge/lance/` while kludge is running.** Quit
+- **Don't delete `~/.kludge/kludge.db` while kludge is running.** Quit
   first, then nuke it.
 
 ## FAQ

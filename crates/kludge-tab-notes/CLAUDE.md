@@ -1,7 +1,7 @@
 # kludge-tab-notes — Notes tab
 
-Markdown notes persisted as rows in the LanceDB vector table
-`notes/items`. Each row's payload_json is `{ title, body_md, tags,
+Markdown notes persisted as rows in the vector table `notes/items`
+(full-text indexed by the store: `fts_notes`). Each row's payload is `{ title, body_md, tags,
 pinned, attachments, category, created_at, updated_at, source_path?,
 conflict? }`; on save the editor re-embeds `title + "\n" + body` via
 the shared `EmbeddingClient` and upserts.
@@ -83,6 +83,19 @@ as `:q` (it runs `:q`, via `Buffer::handle_event_closing_on_esc`). From
 insert/visual it returns to normal, after an operator (`d`, `g`, `Z`)
 it cancels the chord, and it clears a `:` / `/` prompt first. Dirty,
 it stays open with `unsaved changes | :wq to save, :q! to discard`.
+
+## `/` is full text
+
+`/` (`Mode::Filter`) asks the store's FTS5 index (`KvStore::text_search`
+-> `search(NOTES_TABLE, q, 200)`) on every key that changes the query
+(`refresh_fts`, also after `reload`; never in `render`) and keeps the
+`(id, snippet)` hits in `fts`; `visible_notes` lists them best first,
+`render_list` appends ` ~ <snippet>` (matched words in `[ ]`) and the
+title reads `Notes | /<q> (N full-text)`. Every word must match, each
+as a prefix; the store keeps the index in step with every write itself.
+Over a store without one (the in-memory test stores) `/` is the old
+title substring filter. Test:
+`tab_tests::slash_is_full_text_over_the_store_with_snippets`.
 
 ## Caching
 
@@ -210,7 +223,7 @@ glyph guard's `notes:graph` / `notes:trash` / `notes:links`. Timing
 | `L` | Load the embedder for Related                 |
 | `I` | Import a folder (category from the folder path) |
 | `<leader> d` | Today's daily note in the editor     |
-| `/` | Filter prompt (substring on title)            |
+| `/` | Full-text search: titles, bodies, tags, best match first, a `~ snippet` on each row (a title substring filter over a store without a text index) |
 | `t` | Filter by tag substring                       |
 | `C` | Filter by category substring                  |
 | `s` | Vector search prompt ("**s**earch")           |

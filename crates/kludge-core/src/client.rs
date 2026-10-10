@@ -575,12 +575,17 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
     paths::socket_path()?;
     spawn_daemon()?;
 
-    // Wait for the socket to answer. Startup opens LanceDB and may load
+    // Wait for the socket to answer. Startup opens the store and may load
     // an embedding model, so give it room — but not forever.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let store = kludge_storage::StorePaths::default_paths();
     while std::time::Instant::now() < deadline {
         if crate::server::server_running() {
             return Ok(());
+        }
+        // The first 4.0 start migrates the old store first: wait for it.
+        if kludge_storage::migrate::in_progress(&store) {
+            deadline = std::time::Instant::now() + Duration::from_secs(30);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -816,11 +821,15 @@ fn status_lines(st: &ServerStatus) -> Vec<String> {
         ),
         (state, None) => format!("{} model {state} (not used yet)", st.model.backend),
     };
-    vec![
+    let mut out = vec![
         format!("  sessions: {attached} attached, {detached} detached"),
         format!("  embeddings: {model}"),
         format!("  threads: {threads}"),
-    ]
+    ];
+    if !st.store.is_empty() {
+        out.push(format!("  store: {}", st.store));
+    }
+    out
 }
 fn protocol_name(p: ProtocolType) -> String {
     match p {
@@ -913,6 +922,7 @@ mod tests {
                 last_used_secs: Some(90),
             },
             threads: 14,
+            store: "/home/u/.kludge/kludge.db (65536 bytes)".into(),
         };
         let built = built_tab_lines(&st.sessions);
         assert_eq!(built[0], "  session 1 tabs built: editor");
@@ -923,5 +933,6 @@ mod tests {
         assert!(lines[0].contains("1 attached, 2 detached"));
         assert!(lines[1].contains("bundled model resident, last used 1m ago"));
         assert!(lines[2].contains("14"));
+        assert_eq!(lines[3], "  store: /home/u/.kludge/kludge.db (65536 bytes)");
     }
 }

@@ -35,7 +35,7 @@ agent currently streaming.
 
 | Command                          | Status   | Effect                                                  |
 | -------------------------------- | -------- | ------------------------------------------------------- |
-| `!index [path] [--reset]`        | live     | Walk + embed + persist into LanceDB; native ANN cosine search. See [indexing.md](indexing.md). |
+| `!index [path] [--reset]`        | live     | Walk + embed + persist into the store; exact cosine search (sqlite-vec). See [indexing.md](indexing.md). |
 | `!search <query>`                | live     | Top-k snippets via the index.                           |
 | `!rules` / `!rules reload`       | live     | List / reload merged rules. See [rules.md](rules.md).   |
 | `!lint <path>`                   | live     | Run native lints over one file.                         |

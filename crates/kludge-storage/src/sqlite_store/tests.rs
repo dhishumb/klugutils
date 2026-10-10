@@ -1,0 +1,601 @@
+use super::*;
+use crate::{HTTP_HISTORY_BODY_TABLE, HTTP_HISTORY_TABLE, NOTES_TABLE};
+
+pub(crate) fn tmp_db(tag: &str) -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir()
+        .join(format!(
+            "kludge-sqlite-{tag}-{}-{nanos}-{n}",
+            std::process::id()
+        ))
+        .join("kludge.db")
+}
+
+fn store(tag: &str) -> SqliteStore {
+    SqliteStore::open(tmp_db(tag)).unwrap()
+}
+
+fn cleanup(s: &SqliteStore) {
+    if let Some(dir) = s.path().and_then(|p| p.parent()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The database file is the owner's only: `0600` when created, and an
+/// older `0644` one is tightened on open.
+#[cfg(unix)]
+#[test]
+fn the_file_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let s = store("perm");
+    let p = s.path().unwrap().to_path_buf();
+    assert_eq!(mode(&p), 0o600);
+    drop(s);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let s = SqliteStore::open(&p).unwrap();
+    assert_eq!(mode(&p), 0o600);
+    cleanup(&s);
+}
+
+#[test]
+fn kv_roundtrip() {
+    let s = store("kv");
+    s.put("t", b"hello", b"world").unwrap();
+    assert_eq!(
+        s.get("t", b"hello").unwrap().as_deref(),
+        Some(&b"world"[..])
+    );
+    s.put("t", b"hello", b"again").unwrap();
+    assert_eq!(
+        s.get("t", b"hello").unwrap().as_deref(),
+        Some(&b"again"[..])
+    );
+    assert_eq!(s.len("t").unwrap(), 1);
+    <SqliteStore as KvStore>::delete(&s, "t", b"hello").unwrap();
+    assert_eq!(s.get("t", b"hello").unwrap(), None);
+    assert_eq!(s.get("missing", b"x").unwrap(), None);
+    // Binary keys and values, including NUL and invalid UTF-8.
+    let k = [0u8, 255, 1, 0];
+    let v = [0xffu8, 0xfe, 0, 7];
+    s.put("bin", &k, &v).unwrap();
+    assert_eq!(s.get("bin", &k).unwrap().unwrap(), v.to_vec());
+    cleanup(&s);
+}
+
+#[test]
+fn iteration_is_in_key_order_and_pages() {
+    let s = store("iter");
+    for i in [5u64, 1, 3, 2, 4] {
+        s.put("h", &i.to_be_bytes(), format!("v{i}").as_bytes())
+            .unwrap();
+    }
+    let all = s.iter("h", 0, usize::MAX).unwrap();
+    let keys: Vec<u64> = all
+        .iter()
+        .map(|(k, _)| u64::from_be_bytes(k.as_slice().try_into().unwrap()))
+        .collect();
+    assert_eq!(keys, vec![1, 2, 3, 4, 5]);
+    assert_eq!(s.iter("h", 1, 2).unwrap().len(), 2);
+    assert_eq!(s.iter_keys("h", 3, 10).unwrap().len(), 2);
+    assert_eq!(s.iter_keys("h", 0, 0).unwrap().len(), 0);
+    cleanup(&s);
+}
+
+#[test]
+fn vector_upsert_and_search() {
+    let s = store("vec");
+    let rows = vec![
+        VectorRow {
+            id: "a".into(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            payload: serde_json::json!({"label": "x"}),
+        },
+        VectorRow {
+            id: "b".into(),
+            embedding: vec![0.0, 1.0, 0.0, 0.0],
+            payload: serde_json::json!({"label": "y"}),
+        },
+        VectorRow {
+            id: "c".into(),
+            embedding: vec![2.0, 0.1, 0.0, 0.0],
+            payload: serde_json::json!({"label": "z"}),
+        },
+    ];
+    <SqliteStore as VectorStore>::upsert(&s, "vec", &rows).unwrap();
+    let hits = <SqliteStore as VectorStore>::search(&s, "vec", &[1.0, 0.0, 0.0, 0.0], 3).unwrap();
+    let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "c", "b"]);
+    assert!(
+        hits[0].distance.abs() < 1e-6,
+        "identical: {}",
+        hits[0].distance
+    );
+    assert!(
+        (hits[2].distance - 1.0).abs() < 1e-6,
+        "orthogonal: {}",
+        hits[2].distance
+    );
+    assert_eq!(hits[0].payload["label"], "x");
+    // An upsert replaces the row in place.
+    <SqliteStore as VectorStore>::upsert(
+        &s,
+        "vec",
+        &[VectorRow {
+            id: "b".into(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            payload: serde_json::json!({"label": "y2"}),
+        }],
+    )
+    .unwrap();
+    assert_eq!(<SqliteStore as VectorStore>::count(&s, "vec").unwrap(), 3);
+    let raw = s.vector_rows_raw("vec").unwrap();
+    assert_eq!(raw[1].0, "b");
+    assert_eq!(raw[1].1, vec![1.0, 0.0, 0.0, 0.0], "stored as given");
+    assert_eq!(raw[1].2, "{\"label\":\"y2\"}");
+    <SqliteStore as VectorStore>::delete(&s, "vec", &["a".into()]).unwrap();
+    assert_eq!(<SqliteStore as VectorStore>::count(&s, "vec").unwrap(), 2);
+    let listed = <SqliteStore as VectorStore>::list(&s, "vec", 10).unwrap();
+    assert_eq!(listed.len(), 2);
+    // A dimension the table does not hold is refused.
+    let bad = VectorRow {
+        id: "d".into(),
+        embedding: vec![1.0, 0.0],
+        payload: serde_json::json!({}),
+    };
+    assert!(<SqliteStore as VectorStore>::upsert(&s, "vec", &[bad]).is_err());
+    assert!(<SqliteStore as VectorStore>::search(&s, "vec", &[1.0], 1).is_err());
+    assert!(
+        <SqliteStore as VectorStore>::search(&s, "nope", &[1.0], 1)
+            .unwrap()
+            .is_empty()
+    );
+    // The KV surface sees a vector table's rows as (id, payload).
+    assert_eq!(s.len("vec").unwrap(), 2);
+    assert_eq!(
+        s.iter_keys("vec", 0, 10).unwrap(),
+        vec![b"b".to_vec(), b"c".to_vec()]
+    );
+    assert_eq!(
+        s.get("vec", b"c").unwrap().unwrap(),
+        b"{\"label\":\"z\"}".to_vec()
+    );
+    assert!(
+        s.put("vec", b"k", b"v").is_err(),
+        "no KV write into a vector table"
+    );
+    cleanup(&s);
+}
+
+fn stats_of(s: &SqliteStore, t: &str) -> TableStats {
+    s.tables_with_stats()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.name == t)
+        .unwrap()
+}
+
+#[test]
+fn stats_list_rows_and_bytes() {
+    let s = store("stats");
+    for i in 0..5u8 {
+        s.put("a/b", &[b'k', i], b"value").unwrap();
+    }
+    s.put("c", b"x", b"y").unwrap();
+    <SqliteStore as VectorStore>::upsert(
+        &s,
+        "v/x",
+        &[VectorRow {
+            id: "1".into(),
+            embedding: vec![1.0, 2.0],
+            payload: serde_json::json!({}),
+        }],
+    )
+    .unwrap();
+    let all = s.tables_with_stats().unwrap();
+    let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["a/b", "c", "v/x"], "sorted");
+    let ab = stats_of(&s, "a/b");
+    assert_eq!(ab.rows, 5);
+    assert_eq!(ab.bytes_on_disk, Some(5 * (2 + 5)));
+    assert_eq!(stats_of(&s, "v/x").bytes_on_disk, Some(2 + 8));
+    assert!(s.orphans().unwrap().is_empty());
+    // A cleared table is still a table; a dropped one is not.
+    KvStore::clear(&s, "c").unwrap();
+    assert!(s.tables().unwrap().contains(&"c".to_string()));
+    s.drop_table("c").unwrap();
+    assert!(!s.tables().unwrap().contains(&"c".to_string()));
+    cleanup(&s);
+}
+
+#[test]
+fn delete_row_prefix_and_drop() {
+    let s = store("del");
+    for k in ["doc/1", "doc/2", "doc/3", "other/1", "it's"] {
+        s.put("t", k.as_bytes(), b"v").unwrap();
+    }
+    assert_eq!(s.delete_row("t", b"other/1").unwrap(), 1);
+    assert_eq!(s.delete_row("t", b"other/1").unwrap(), 0, "already gone");
+    assert_eq!(s.delete_row("missing-table", b"x").unwrap(), 0);
+    assert_eq!(s.delete_where_prefix("t", b"doc/").unwrap(), 3);
+    assert_eq!(s.len("t").unwrap(), 1);
+    assert_eq!(s.delete_row("t", b"it's").unwrap(), 1);
+
+    // Vector tables are keyed by `id`.
+    let rows: Vec<VectorRow> = ["n/1", "n/2", "m/1"]
+        .iter()
+        .map(|id| VectorRow {
+            id: id.to_string(),
+            embedding: vec![1.0, 0.0],
+            payload: serde_json::json!({}),
+        })
+        .collect();
+    <SqliteStore as VectorStore>::upsert(&s, "vec", &rows).unwrap();
+    assert_eq!(s.delete_where_prefix("vec", b"n/").unwrap(), 2);
+    assert_eq!(s.delete_row("vec", b"m/1").unwrap(), 1);
+    assert_eq!(<SqliteStore as VectorStore>::count(&s, "vec").unwrap(), 0);
+
+    s.drop_table("t").unwrap();
+    assert!(!s.tables().unwrap().contains(&"t".to_string()));
+    assert!(s.drop_table("t").unwrap_err().contains("no table"));
+    s.drop_table("vec").unwrap();
+    assert!(!s.tables().unwrap().contains(&"vec".to_string()));
+    // The name is free again, at another dimension.
+    <SqliteStore as VectorStore>::upsert(
+        &s,
+        "vec",
+        &[VectorRow {
+            id: "x".into(),
+            embedding: vec![1.0, 0.0, 0.0],
+            payload: serde_json::json!({}),
+        }],
+    )
+    .unwrap();
+    assert!(s.orphans().unwrap().is_empty());
+    cleanup(&s);
+}
+
+/// Deleting rows leaves free pages; `compact` hands them back and
+/// `compact_all` (VACUUM) rewrites the file.
+#[test]
+fn compact_gives_space_back_after_deletes() {
+    let s = store("compact");
+    let big = vec![b'x'; 4096];
+    for i in 0..200u32 {
+        s.put("h", format!("k/{i:03}").as_bytes(), &big).unwrap();
+    }
+    s.checkpoint().unwrap();
+    let full = s.size_on_disk();
+    assert_eq!(s.delete_where_prefix("h", b"k/").unwrap(), 200);
+    let r = s.compact("h").unwrap();
+    eprintln!("compact report: {r:?}");
+    assert!(r.bytes_before.is_some());
+    assert!(r.versions_removed > 0, "free pages released: {r:?}");
+    let after = r.bytes_after.unwrap();
+    assert!(after < full / 2, "space came back: {full} -> {after}");
+    assert_eq!(s.len("h").unwrap(), 0);
+    s.put("h", b"again", b"v").unwrap();
+    assert_eq!(s.get("h", b"again").unwrap().as_deref(), Some(&b"v"[..]));
+    let all = s.compact_all().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(s.get("h", b"again").unwrap().as_deref(), Some(&b"v"[..]));
+    cleanup(&s);
+}
+
+#[test]
+fn vacuum_removes_unowned_vec_tables() {
+    let s = store("orphans");
+    s.put("real", b"k", b"v").unwrap();
+    s.write(|c| {
+        c.execute_batch("CREATE VIRTUAL TABLE vec_ghost USING vec0(embedding float[2]);")
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert_eq!(s.orphans().unwrap(), vec!["vec_ghost".to_string()]);
+    assert_eq!(s.vacuum_orphans().unwrap(), vec!["vec_ghost".to_string()]);
+    assert!(s.orphans().unwrap().is_empty());
+    assert_eq!(s.get("real", b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    cleanup(&s);
+}
+
+fn note(title: &str, body: &str, tags: &[&str]) -> serde_json::Value {
+    serde_json::json!({"title": title, "body_md": body, "tags": tags, "category": "work/ideas", "updated_at": 1})
+}
+
+#[test]
+fn notes_are_full_text_searchable_ranked_with_snippets() {
+    let s = store("fts-notes");
+    let rows: Vec<VectorRow> = [
+        (
+            "n1",
+            note("Groceries", "milk, eggs and a sourdough loaf", &["home"]),
+        ),
+        (
+            "n2",
+            note("Sourdough starter", "feed the starter daily", &["baking"]),
+        ),
+        (
+            "n3",
+            note("Meeting", "discuss the quarterly roadmap", &["work"]),
+        ),
+    ]
+    .into_iter()
+    .map(|(id, p)| VectorRow {
+        id: id.into(),
+        embedding: vec![1.0, 0.0],
+        payload: p,
+    })
+    .collect();
+    <SqliteStore as VectorStore>::upsert(&s, NOTES_TABLE, &rows).unwrap();
+    let ts = s.text_search().unwrap();
+    let hits = ts.search(NOTES_TABLE, "sourdough", 10).unwrap();
+    let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["n2", "n1"],
+        "a title match ranks above a body match"
+    );
+    assert!(hits[0].rank <= hits[1].rank);
+    assert!(
+        hits[1].snippet.contains("[sourdough]"),
+        "{}",
+        hits[1].snippet
+    );
+    // Every word must match, each as a prefix; tags and porter stems too.
+    assert_eq!(
+        ts.search(NOTES_TABLE, "feed start", 10).unwrap()[0].id,
+        "n2"
+    );
+    assert_eq!(ts.search(NOTES_TABLE, "baking", 10).unwrap()[0].id, "n2");
+    assert_eq!(
+        ts.search(NOTES_TABLE, "discussing", 10).unwrap()[0].id,
+        "n3"
+    );
+    assert!(
+        ts.search(NOTES_TABLE, "milk roadmap", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(ts.search(NOTES_TABLE, "  ", 10).unwrap().is_empty());
+    assert!(
+        ts.search(NOTES_TABLE, "\"(", 10).unwrap().is_empty(),
+        "never syntax"
+    );
+    // An edit re-indexes; a delete unindexes.
+    <SqliteStore as VectorStore>::upsert(
+        &s,
+        NOTES_TABLE,
+        &[VectorRow {
+            id: "n1".into(),
+            embedding: vec![1.0, 0.0],
+            payload: note("Groceries", "milk and rye", &[]),
+        }],
+    )
+    .unwrap();
+    assert_eq!(ts.search(NOTES_TABLE, "sourdough", 10).unwrap().len(), 1);
+    <SqliteStore as VectorStore>::delete(&s, NOTES_TABLE, &["n2".into()]).unwrap();
+    assert!(ts.search(NOTES_TABLE, "sourdough", 10).unwrap().is_empty());
+    s.delete_row(NOTES_TABLE, b"n3").unwrap();
+    assert!(ts.search(NOTES_TABLE, "roadmap", 10).unwrap().is_empty());
+    <SqliteStore as KvStore>::clear(&s, NOTES_TABLE).unwrap();
+    assert!(ts.search(NOTES_TABLE, "milk", 10).unwrap().is_empty());
+    let stats = s.text_index_stats().unwrap();
+    assert_eq!(stats[0], ("fts_notes".to_string(), 0, 0));
+    cleanup(&s);
+}
+
+#[test]
+fn http_history_is_searchable_by_line_and_body() {
+    let s = store("fts-http");
+    let entry = |ts: i64, method: &str, url: &str, status: u16| {
+        (
+            ts.to_be_bytes().to_vec(),
+            serde_json::to_vec(&serde_json::json!({
+                "ts": ts, "method": method, "url": url, "status": status
+            }))
+            .unwrap(),
+        )
+    };
+    let (k1, v1) = entry(1, "GET", "https://api.example.com/users", 200);
+    let (k2, v2) = entry(2, "POST", "https://api.example.com/orders", 500);
+    s.put(HTTP_HISTORY_TABLE, &k1, &v1).unwrap();
+    s.put(HTTP_HISTORY_BODY_TABLE, &k1, br#"{"name":"Ada Lovelace"}"#)
+        .unwrap();
+    s.put(HTTP_HISTORY_TABLE, &k2, &v2).unwrap();
+    s.put(
+        HTTP_HISTORY_BODY_TABLE,
+        &k2,
+        b"internal error: database locked",
+    )
+    .unwrap();
+    let ts = s.text_search().unwrap();
+    let hit = |q: &str| -> Vec<Vec<u8>> {
+        ts.search(HTTP_HISTORY_TABLE, q, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| crate::fts::id_key(&h.id).unwrap())
+            .collect()
+    };
+    assert_eq!(hit("lovelace"), vec![k1.clone()], "a body word");
+    assert_eq!(hit("orders 500"), vec![k2.clone()], "url + status");
+    assert_eq!(hit("post"), vec![k2.clone()]);
+    let snip = ts.search(HTTP_HISTORY_TABLE, "locked", 10).unwrap();
+    assert!(snip[0].snippet.contains("[locked]"), "{}", snip[0].snippet);
+    assert_eq!(hit("example").len(), 2);
+    // The body row going clears the body; the entry going unindexes it.
+    KvStore::delete(&s, HTTP_HISTORY_BODY_TABLE, &k1).unwrap();
+    assert!(hit("lovelace").is_empty());
+    assert_eq!(hit("users"), vec![k1.clone()]);
+    KvStore::delete(&s, HTTP_HISTORY_TABLE, &k1).unwrap();
+    assert!(hit("users").is_empty());
+    s.delete_where_prefix(HTTP_HISTORY_TABLE, &[]).unwrap();
+    assert!(hit("orders").is_empty());
+    cleanup(&s);
+}
+
+/// The indexes are re-derived from the tables when they predate this
+/// build (and by hand).
+#[test]
+fn text_indexes_rebuild_from_their_tables() {
+    let s = store("fts-rebuild");
+    <SqliteStore as VectorStore>::upsert(
+        &s,
+        NOTES_TABLE,
+        &[VectorRow {
+            id: "n".into(),
+            embedding: vec![1.0],
+            payload: note("Kayak trip", "paddle", &[]),
+        }],
+    )
+    .unwrap();
+    s.write(|c| {
+        c.execute_batch("DELETE FROM fts_notes; DELETE FROM fts_rows; DELETE FROM meta WHERE key = 'fts_version';")
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert!(
+        s.text_search()
+            .unwrap()
+            .search(NOTES_TABLE, "kayak", 5)
+            .unwrap()
+            .is_empty()
+    );
+    let p = s.path().unwrap().to_path_buf();
+    drop(s);
+    let s = SqliteStore::open(&p).unwrap();
+    assert_eq!(
+        s.text_search()
+            .unwrap()
+            .search(NOTES_TABLE, "kayak", 5)
+            .unwrap()
+            .len(),
+        1
+    );
+    cleanup(&s);
+}
+
+/// Two handles on one file (the server and a CLI command): each sees
+/// the other's writes, and concurrent writers queue on the busy timeout.
+#[test]
+fn two_handles_share_one_file() {
+    let a = store("two");
+    let b = SqliteStore::open(a.path().unwrap()).unwrap();
+    a.put("t", b"k", b"from a").unwrap();
+    assert_eq!(b.get("t", b"k").unwrap().unwrap(), b"from a".to_vec());
+    let a = std::sync::Arc::new(a);
+    let b = std::sync::Arc::new(b);
+    let threads: Vec<_> = (0..4)
+        .map(|i| {
+            let s = if i % 2 == 0 { a.clone() } else { b.clone() };
+            std::thread::spawn(move || {
+                for j in 0..50u32 {
+                    s.put("c", format!("{i}/{j}").as_bytes(), b"x").unwrap();
+                    let _ = s.len("c").unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(a.len("c").unwrap(), 200);
+    assert_eq!(b.len("c").unwrap(), 200);
+    cleanup(&a);
+}
+
+#[test]
+fn meta_values_and_memory_stores() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    assert_eq!(
+        s.meta_get("schema_version").unwrap().as_deref(),
+        Some(SCHEMA_VERSION)
+    );
+    s.meta_set("x", "1").unwrap();
+    s.meta_set("x", "2").unwrap();
+    assert_eq!(s.meta_get("x").unwrap().as_deref(), Some("2"));
+    s.put("t", b"k", b"v").unwrap();
+    assert_eq!(s.get("t", b"k").unwrap().unwrap(), b"v".to_vec());
+    assert_eq!(s.size_on_disk(), 0);
+}
+
+/// Measurement (`cargo test -p kludge-storage --release probe_latency --
+/// --ignored --nocapture`): a profile-sized KV read / write, and a
+/// 10k-chunk cosine search at 384 dims.
+#[test]
+#[ignore]
+fn probe_latency() {
+    let s = store("probe");
+    let value = vec![b'p'; 2048];
+    for i in 0..50 {
+        s.put("env/profiles", format!("p{i}").as_bytes(), &value)
+            .unwrap();
+    }
+    let time = |n: usize, f: &mut dyn FnMut(usize)| {
+        let mut v: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = std::time::Instant::now();
+                f(i);
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (v[v.len() / 2], v[v.len() * 99 / 100])
+    };
+    let (g50, g99) = time(1000, &mut |i| {
+        std::hint::black_box(
+            s.get("env/profiles", format!("p{}", i % 50).as_bytes())
+                .unwrap(),
+        );
+    });
+    let (p50, p99) = time(500, &mut |i| {
+        s.put("env/profiles", format!("p{}", i % 50).as_bytes(), &value)
+            .unwrap();
+    });
+    let (i50, _) = time(100, &mut |_| {
+        std::hint::black_box(s.iter("env/profiles", 0, usize::MAX).unwrap());
+    });
+    println!(
+        "kv get: median {g50:.4} ms p99 {g99:.4} ms | put: median {p50:.4} ms p99 {p99:.4} ms | iter 50 rows: median {i50:.4} ms"
+    );
+    let dim = 384;
+    let mut x: u64 = 0x9e3779b97f4a7c15;
+    let mut rnd = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % 2000) as f32 / 1000.0 - 1.0
+    };
+    let rows: Vec<VectorRow> = (0..10_000)
+        .map(|i| VectorRow {
+            id: format!("c{i}"),
+            embedding: (0..dim).map(|_| rnd()).collect(),
+            payload: serde_json::json!({"path": format!("src/f{i}.rs"), "content": "fn x() {}"}),
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    for chunk in rows.chunks(500) {
+        <SqliteStore as VectorStore>::upsert(&s, "coder/index/chunks", chunk).unwrap();
+    }
+    let ins = t.elapsed().as_secs_f64() * 1e3;
+    let q: Vec<f32> = (0..dim).map(|_| rnd()).collect();
+    let (s50, s99) = time(30, &mut |_| {
+        std::hint::black_box(
+            <SqliteStore as VectorStore>::search(&s, "coder/index/chunks", &q, 10).unwrap(),
+        );
+    });
+    let (w50, _) = time(10, &mut |_| {
+        std::hint::black_box(
+            <SqliteStore as VectorStore>::search(&s, "coder/index/chunks", &q, 4000).unwrap(),
+        );
+    });
+    println!(
+        "vec0 cosine, 10k x {dim}: insert {ins:.0} ms total | top-10 median {s50:.2} ms p99 {s99:.2} ms | top-4000 median {w50:.2} ms | file {} KiB",
+        s.size_on_disk() / 1024
+    );
+    cleanup(&s);
+}

@@ -11,7 +11,10 @@
 //! diffs against it.
 //!
 //! In the overlay: `/` searches (every word must appear in the method,
-//! URL, status, date, request name or collection; typing filters live),
+//! URL, status, date, request name or collection - or, through the
+//! store's full-text index (`http/history` + `http/history_body`, FTS5),
+//! in the method, URL, status or the kept response body, each word also
+//! as a prefix; a body match shows its snippet; typing filters live),
 //! `f` cycles a collection filter, `Enter` / `l` loads the request and
 //! its response into the request tab, `d` deletes the entry, `X` clears
 //! the history (`y`), `Esc` clears the search / filter (then closes), `q`
@@ -33,7 +36,7 @@ use crate::{
 };
 
 /// Response bodies of history entries (same keys as `http/history`).
-pub(crate) const TREE_HISTORY_BODY: &str = "http/history_body";
+pub(crate) const TREE_HISTORY_BODY: &str = kludge_storage::HTTP_HISTORY_BODY_TABLE;
 
 /// One send.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -81,6 +84,9 @@ pub(crate) struct HistState {
     pub shown: Vec<usize>,
     /// Each cached entry's search text, lowercased.
     pub hay: Vec<String>,
+    /// Full-text matches of the search in force, by entry time: the
+    /// snippet where the words were found (shown under body matches).
+    pub snippets: std::collections::HashMap<i64, String>,
     /// `X` asked: `y` clears.
     pub confirm_clear: bool,
 }
@@ -112,6 +118,31 @@ pub(crate) fn filter_indices(
         .filter(|&i| {
             coll.is_none_or(|c| entries[i].collection.as_deref() == Some(c))
                 && words.iter().all(|w| hay[i].contains(w.as_str()))
+        })
+        .collect()
+}
+
+/// Most full-text matches one history search asks the store for.
+const TEXT_LIMIT: usize = 1000;
+
+/// The store's full-text matches for `query` (method, URL, status,
+/// body): entry time -> snippet. Empty without a text index or a query.
+pub(crate) fn text_matches(
+    kv: &dyn kludge_storage::KvStore,
+    query: &str,
+) -> std::collections::HashMap<i64, String> {
+    let Some(ts) = kv.text_search() else {
+        return Default::default();
+    };
+    if query.trim().is_empty() {
+        return Default::default();
+    }
+    ts.search(TREE_HISTORY, query, TEXT_LIMIT)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|h| {
+            let key: [u8; 8] = kludge_storage::fts::id_key(&h.id)?.try_into().ok()?;
+            Some((i64::from_be_bytes(key), h.snippet))
         })
         .collect()
 }
@@ -238,7 +269,9 @@ impl HttpTab {
         self.hist = HistState::default();
     }
 
-    /// Recompute `hist.shown` from the search and the collection filter.
+    /// Recompute `hist.shown` from the search and the collection filter:
+    /// the substring match over the cached lines, plus the store's
+    /// full-text matches (which reach into the response bodies).
     pub(crate) fn refilter_history(&mut self) {
         let q = self
             .hist
@@ -246,12 +279,25 @@ impl HttpTab {
             .as_deref()
             .unwrap_or(&self.hist.filter)
             .to_string();
-        self.hist.shown = filter_indices(
+        let mut shown = filter_indices(
             &self.hist.hay,
             &self.history_cache,
             &q,
             self.hist.coll.as_deref(),
         );
+        self.hist.snippets = text_matches(&*self.kv, &q);
+        if !self.hist.snippets.is_empty() {
+            let coll = self.hist.coll.as_deref();
+            let extra = (0..self.history_cache.len()).filter(|&i| {
+                let e = &self.history_cache[i];
+                self.hist.snippets.contains_key(&e.ts)
+                    && coll.is_none_or(|c| e.collection.as_deref() == Some(c))
+            });
+            shown.extend(extra);
+            shown.sort_unstable();
+            shown.dedup();
+        }
+        self.hist.shown = shown;
         let n = self.hist.shown.len();
         self.history_cursor = self.history_cursor.min(n.saturating_sub(1));
     }
@@ -482,7 +528,10 @@ impl HttpTab {
                         Style::default().fg(Color::LightCyan),
                     ));
                 }
-                None => head.push(Span::styled("/ searches method, URL, status, date", dim)),
+                None => head.push(Span::styled(
+                    "/ searches method, URL, status, date and response bodies",
+                    dim,
+                )),
             }
             if let Some(c) = &self.hist.coll {
                 head.push(Span::styled(
@@ -544,6 +593,18 @@ impl HttpTab {
                 if let Some(name) = &e.request_name {
                     spans.push(Span::styled(format!("  [{name}]"), dim.italic()));
                 }
+                // Found by the full-text index but not in the line: say where.
+                if let Some(snip) = self.hist.snippets.get(&e.ts)
+                    && !filter_indices(
+                        std::slice::from_ref(&self.hist.hay[i]),
+                        std::slice::from_ref(e),
+                        self.hist.query.as_deref().unwrap_or(&self.hist.filter),
+                        None,
+                    )
+                    .contains(&0)
+                {
+                    spans.push(Span::styled(format!("  ~ {snip}"), dim.italic()));
+                }
                 Line::from(spans).style(row_style)
             })
             .collect();
@@ -577,6 +638,67 @@ mod tests {
         assert_eq!(filter_indices(&hay, &es, "", Some("coll1")).len(), 8);
         assert_eq!(filter_indices(&hay, &es, "2025-10", None).len(), 30);
         assert!(filter_indices(&hay, &es, "nope", None).is_empty());
+    }
+
+    /// `/` over the real store reaches into the response bodies (the
+    /// FTS5 index), a body match showing its snippet; the substring match
+    /// over the line still works, and the collection filter holds.
+    #[test]
+    fn search_reaches_the_bodies_through_the_store() {
+        use std::sync::Arc;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("kludge-http-fts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let kv: Arc<dyn kludge_storage::KvStore> = db;
+        let mut t = crate::test_support::tab_with_requests(&rt, kv.clone(), 1);
+        for (i, body) in [
+            (1usize, r#"{"name":"Ada Lovelace"}"#),
+            (2, "plain"),
+            (3, ""),
+        ] {
+            let e = entry(i);
+            kv.put(
+                TREE_HISTORY,
+                &e.ts.to_be_bytes(),
+                &serde_json::to_vec(&e).unwrap(),
+            )
+            .unwrap();
+            if !body.is_empty() {
+                kv.put(TREE_HISTORY_BODY, &e.ts.to_be_bytes(), body.as_bytes())
+                    .unwrap();
+            }
+        }
+        t.open_history();
+        assert_eq!(t.hist.shown.len(), 3);
+        t.hist.query = Some("lovelace".into());
+        t.refilter_history();
+        let shown: Vec<i64> = t
+            .hist
+            .shown
+            .iter()
+            .map(|&i| t.history_cache[i].ts)
+            .collect();
+        assert_eq!(shown, vec![entry(1).ts], "a body word");
+        let s = crate::test_support::screen(&mut t, 160, 30);
+        assert!(s.contains("~ {\"name\":\"Ada [Lovelace]\"}"), "{s}");
+        t.hist.query = Some("api3".into());
+        t.refilter_history();
+        assert_eq!(
+            t.hist.shown.len(),
+            1,
+            "the line still matches (api3 = entry 3)"
+        );
+        t.hist.query = Some("lovel".into());
+        t.hist.coll = Some("coll2".into());
+        t.refilter_history();
+        assert!(t.hist.shown.is_empty(), "the collection filter holds");
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

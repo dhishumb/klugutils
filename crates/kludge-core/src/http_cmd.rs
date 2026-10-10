@@ -49,7 +49,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
                     (p, l, None)
                 }
             };
-            let result = import(rt, &path, link);
+            let result = import(&path, link);
             if let Some(t) = temp {
                 let _ = std::fs::remove_file(t);
             }
@@ -57,7 +57,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
         Some("run") => {
             let (opts, report) = parse_run(&args[1..])?;
-            let cli = crate::config_cmd::open_store(rt.clone())?;
+            let cli = crate::config_cmd::open_store()?;
             let code = execute_run(cli.kv.clone(), rt, &opts, report.as_deref())?;
             if code != 0 {
                 std::process::exit(code);
@@ -161,16 +161,12 @@ fn curl_arg(args: &[String]) -> color_eyre::Result<Option<String>> {
 }
 
 /// Import `path` through the running server, else into the store here.
-fn import(
-    rt: tokio::runtime::Handle,
-    path: &std::path::Path,
-    link: bool,
-) -> color_eyre::Result<()> {
+fn import(path: &std::path::Path, link: bool) -> color_eyre::Result<()> {
     let (summary, lines, via) = if crate::server::server_running() {
         let (s, l) = crate::client::http_import(path, link)?;
         (s, l, " (through the running server)")
     } else {
-        let cli = crate::config_cmd::open_store(rt)?;
+        let cli = crate::config_cmd::open_store()?;
         let kv: Arc<dyn KvStore> = cli.kv.clone();
         for line in EnvStore::new(kv.clone()).prepare() {
             eprintln!("kludge: {line}");
@@ -302,7 +298,7 @@ mod tests {
     }
 
     /// The exit code: 0 when every step passed, 1 when one failed; the
-    /// report file written. A loopback server, a Lance store in a temp dir.
+    /// report file written. A loopback server, a store in a temp dir.
     #[test]
     fn run_exit_code_and_report() {
         use std::io::{BufRead, BufReader, Write};
@@ -331,8 +327,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kludge-http-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let lance = kludge_storage::LanceStore::open(dir.join("lance"), rt.clone()).unwrap();
-        let kv: Arc<dyn KvStore> = Arc::new(lance);
+        let db = kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap();
+        let kv: Arc<dyn KvStore> = Arc::new(db);
         EnvStore::new(kv.clone()).seed_defaults().unwrap();
         let req = |name: &str, path: &str| kludge_tab_http::SavedRequest {
             name: name.into(),

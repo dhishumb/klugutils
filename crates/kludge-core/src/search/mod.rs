@@ -1394,19 +1394,17 @@ mod tests {
     }
 
     /// Not a gate: Semantic query → results with whatever embedder the
-    /// `config` document in the store at `KLUDGE_LANCE_PATH` configures,
+    /// `config` document in the store at `KLUDGE_DB_PATH` configures,
     /// over that store's index, averaged over 5 queries after one warm-up.
     #[test]
     #[ignore]
     fn measure_semantic_query_time() {
         let root = bench_root();
         let rt = crate::runtime::Runtime::spawn();
-        let lance_path = std::env::var("KLUDGE_LANCE_PATH").expect("KLUDGE_LANCE_PATH");
-        let lance = std::sync::Arc::new(
-            kludge_storage::LanceStore::open(lance_path.into(), rt.handle().clone()).unwrap(),
-        );
+        let db_path = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH");
+        let db = std::sync::Arc::new(kludge_storage::SqliteStore::open(db_path).unwrap());
         let cfg = crate::config_hub::load_snapshot(
-            &kludge_storage::ConfigStore::new(lance.clone()),
+            &kludge_storage::ConfigStore::new(db.clone()),
             &crate::config_hub::Overrides::from_env(),
         )
         .config;
@@ -1415,8 +1413,8 @@ mod tests {
         ));
         let index = std::sync::Arc::new(
             kludge_agents::index::Index::open(
-                lance.clone(),
-                lance,
+                db.clone(),
+                db,
                 embed,
                 rt.handle().clone(),
                 cfg.coder.index.clone(),

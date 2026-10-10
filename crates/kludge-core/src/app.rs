@@ -327,7 +327,7 @@ enum TerminalState {
 ///
 /// Built once — at server start, or at launch in standalone mode — and
 /// handed to each session by `Arc`. This is the whole point of the
-/// daemon: ten terminals share one LanceDB handle, one `rust-analyzer`
+/// daemon: ten terminals share one database handle, one `rust-analyzer`
 /// per project, one in-process embedding model, one set of agent child
 /// processes, instead of ten of each.
 pub struct Services {
@@ -374,6 +374,9 @@ pub struct Services {
     /// The daily update check: one per server, its notice (until
     /// dismissed) on every session's status row.
     pub update: Arc<crate::update_check::UpdateCheck>,
+    /// What the store is, for `kludge server status`: the database file
+    /// and its size (`<path> (<n> bytes)`), set by `startup_services`.
+    pub store_desc: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
 }
 
 /// Build the agent registry: every kind that ships in `kludge-agents`
@@ -611,7 +614,7 @@ pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
 }
 
 impl Services {
-    /// Open the shared layers. The LanceDB handle and the (lazily
+    /// Open the shared layers. The database handle and the (lazily
     /// loaded) embedding model live here, so exactly one of these
     /// exists per process.
     pub fn new(
@@ -725,6 +728,7 @@ impl Services {
             agents_registry,
             tab_help: Mutex::new(HashMap::new()),
             update: Arc::new(crate::update_check::UpdateCheck::default()),
+            store_desc: Mutex::new(None),
         })
     }
 }
@@ -3430,7 +3434,7 @@ mod which_key_tests {
 }
 
 
-/// Fixtures for tests that need a real `Services` / `App`: a LanceDB in
+/// Fixtures for tests that need a real `Services` / `App`: a database in
 /// a fresh temp dir, one process-wide runtime, default config.
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -3459,10 +3463,10 @@ pub(crate) mod test_support {
         embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
     ) -> Arc<Services> {
         let rt = runtime();
-        let dir = crate::search::test_dir("lance");
-        let lance = Arc::new(kludge_storage::LanceStore::open(dir, rt.clone()).expect("lance"));
-        let kv: Arc<dyn KvStore> = lance.clone();
-        let vec: Arc<dyn VectorStore> = lance;
+        let dir = crate::search::test_dir("store");
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite"));
+        let kv: Arc<dyn KvStore> = db.clone();
+        let vec: Arc<dyn VectorStore> = db;
         Arc::new(
             Services::with_embed(
                 Arc::new(LspManager::new(rt.clone())),
@@ -3479,10 +3483,10 @@ pub(crate) mod test_support {
     /// A fresh, isolated `Services` over `config`.
     pub(crate) fn test_services_with(config: Config) -> Arc<Services> {
         let rt = runtime();
-        let dir = crate::search::test_dir("lance");
-        let lance = Arc::new(kludge_storage::LanceStore::open(dir, rt.clone()).expect("lance"));
-        let kv: Arc<dyn KvStore> = lance.clone();
-        let vec: Arc<dyn VectorStore> = lance;
+        let dir = crate::search::test_dir("store");
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite"));
+        let kv: Arc<dyn KvStore> = db.clone();
+        let vec: Arc<dyn VectorStore> = db;
         Arc::new(
             Services::new(
                 Arc::new(LspManager::new(rt.clone())),
@@ -8044,7 +8048,7 @@ mod tab_order_tests {
 
         // `e` on the row left: the editor captures keys (`?` is text, F1
         // is help, digits don't switch views); vim keys edit it; `:wq`
-        // writes it compact through Lance.
+        // writes it compact through the store.
         press(&mut app, KeyCode::Char('e'), NONE);
         let t = settle(&mut app, &|t| t.contains(" edit a0/guard / k2 "));
         assert!(t.contains(" edit a0/guard / k2 "), "{t}");

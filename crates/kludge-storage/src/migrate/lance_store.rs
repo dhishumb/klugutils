@@ -1,4 +1,6 @@
-//! LanceDB-backed [`KvStore`] + [`VectorStore`].
+//! LanceDB-backed [`KvStore`] + [`VectorStore`]: the 3.x store, kept
+//! only so the 4.0 migrator (`migrate.rs`, feature `lance-migrate`) can
+//! read it - and so a failed migration can keep running on it.
 //!
 //! KV tables are 2-column Arrow records `(key: Binary, value: Binary)`.
 //! Vector tables are 3-column records `(id: Utf8, embedding:
@@ -8,10 +10,8 @@
 //!
 //! The trait surface is sync; LanceDB is async-first, so every method
 //! drives the LanceDB future on the runtime handle this store was
-//! constructed with via [`Handle::block_on`]. The runtime must be the
-//! `current_thread` or multi-thread tokio runtime that owns the
-//! LanceDB connection — kludge already keeps one alive in
-//! [`crate::Runtime`].
+//! constructed with via [`Handle::block_on`] ([`LanceStore::open_owned`]
+//! builds and keeps a runtime of its own).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +55,8 @@ pub struct LanceStore {
     rt: Handle,
     /// The database directory (each table is `<sanitized>.lance` in it).
     root: PathBuf,
+    /// The runtime [`LanceStore::open_owned`] made (dropped last).
+    _owned: Option<tokio::runtime::Runtime>,
 }
 
 impl LanceStore {
@@ -75,19 +77,132 @@ impl LanceStore {
             conn,
             rt,
             root: path,
+            _owned: None,
         })
     }
 
-    /// Default kludge lance path: `$KLUDGE_LANCE_PATH` or
-    /// `~/.kludge/lance/`.
-    pub fn open_default(rt: Handle) -> StorageResult<Self> {
-        let path = if let Ok(p) = std::env::var("KLUDGE_LANCE_PATH") {
-            PathBuf::from(p)
-        } else {
-            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            home.join(".kludge").join("lance")
-        };
-        Self::open(path, rt)
+    /// Open the database at `path` on a small runtime of its own (the
+    /// migrator, and the fallback when a migration failed).
+    pub fn open_owned(path: PathBuf) -> StorageResult<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("kludge-lance")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("lance: runtime: {e}"))?;
+        let mut s = Self::open(path, rt.handle().clone())?;
+        s._owned = Some(rt);
+        Ok(s)
+    }
+
+    /// Whether `table` is a vector table (`id` / `embedding` /
+    /// `payload_json`) rather than a KV one.
+    pub fn is_vector_table(&self, table: &str) -> StorageResult<bool> {
+        self.block_on(async {
+            let tbl = self
+                .open_kv_table(table)
+                .await
+                .map_err(|e| format!("lance: open {table}: {e}"))?;
+            Ok(matches!(key_column(&tbl).await?, KeyCol::Id))
+        })
+    }
+
+    /// A vector table's embedding dimension.
+    pub fn vector_dim(&self, table: &str) -> StorageResult<usize> {
+        self.block_on(async {
+            let tbl = self
+                .open_kv_table(table)
+                .await
+                .map_err(|e| format!("lance: open {table}: {e}"))?;
+            let schema = tbl
+                .schema()
+                .await
+                .map_err(|e| format!("lance: schema: {e}"))?;
+            match schema.field_with_name("embedding").map(|f| f.data_type().clone()) {
+                Ok(DataType::FixedSizeList(_, n)) => Ok(n as usize),
+                _ => Err(format!("lance: {table} has no fixed-size `embedding` column")),
+            }
+        })
+    }
+
+    /// Every row of vector table `table` as stored: `(id, embedding,
+    /// payload_json text)`.
+    pub fn raw_vector_rows(&self, table: &str) -> StorageResult<Vec<(String, Vec<f32>, String)>> {
+        self.block_on(async {
+            let tbl = self
+                .open_kv_table(table)
+                .await
+                .map_err(|e| format!("lance: open {table}: {e}"))?;
+            let total = tbl
+                .count_rows(None)
+                .await
+                .map_err(|e| format!("lance rows: count {table}: {e}"))?;
+            let mut stream = tbl
+                .query()
+                .limit(total.max(1))
+                .execute()
+                .await
+                .map_err(|e| format!("lance rows: query {table}: {e}"))?;
+            let mut out = Vec::with_capacity(total);
+            while let Some(b) = stream
+                .try_next()
+                .await
+                .map_err(|e| format!("lance rows: stream {table}: {e}"))?
+            {
+                let ids = b
+                    .column_by_name("id")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                let payloads = b
+                    .column_by_name("payload_json")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                let embeds = b
+                    .column_by_name("embedding")
+                    .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>());
+                let (Some(ids), Some(payloads), Some(embeds)) = (ids, payloads, embeds) else {
+                    return Err(format!("lance rows: {table}: unexpected columns"));
+                };
+                for i in 0..b.num_rows() {
+                    let v = embeds.value(i);
+                    let f = v
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .ok_or_else(|| format!("lance rows: {table}: embedding not f32"))?;
+                    out.push((
+                        ids.value(i).to_string(),
+                        f.values().to_vec(),
+                        payloads.value(i).to_string(),
+                    ));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Write many KV rows in one merge (test fixtures).
+    #[cfg(test)]
+    pub(crate) fn put_batch(&self, table: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> StorageResult<()> {
+        self.block_on(async {
+            let tbl = self
+                .ensure_kv_table_async(table)
+                .await
+                .map_err(|e| format!("lance put: ensure {table}: {e}"))?;
+            let schema = kv_schema();
+            let keys = BinaryArray::from_iter_values(rows.iter().map(|(k, _)| k.as_slice()));
+            let values = BinaryArray::from_iter_values(rows.iter().map(|(_, v)| v.as_slice()));
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(keys), Arc::new(values)])
+                .map_err(|e| format!("lance put: build batch: {e}"))?;
+            let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            let boxed: Box<dyn RecordBatchReader + Send> = Box::new(batches);
+            let mut merge = tbl.merge_insert(&["key"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+                .execute(boxed)
+                .await
+                .map_err(|e| format!("lance put: merge {table}: {e}"))?;
+            Ok(())
+        })
     }
 
     /// The database directory this store was opened on.

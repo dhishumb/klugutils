@@ -72,12 +72,13 @@ stays delegated to the configured ACP agents.
 - Plan: `docs/CODER.md`
 - User guides: `docs/guides/{coder,indexing,rules}.md`
 - Status: Phase A (RAG indexing) is shipping. Phases B–F queued.
-- Vector store: LanceDB native ANN. `Index` no longer maintains its
-  own HNSW — `search()` delegates to `VectorStore::search`
-  (cosine distance) on the `coder/index/chunks` table. Chunks are
-  stored as vector rows: id (sha256-derived) + embedding
-  (FixedSizeList) + payload_json (path / line range / snippet /
-  repo_root / indexed_at).
+- Vector store: sqlite-vec (a `vec0` table, exact cosine KNN; 4.0
+  replaced LanceDB). `Index` no longer maintains its own HNSW —
+  `search()` delegates to `VectorStore::search` (cosine distance) on
+  the `coder/index/chunks` table; `search_where` widens to
+  `MAX_FILTERED_FETCH` (4000, under vec0's 4096 cap). Chunks are
+  stored as vector rows: id (sha256-derived) + embedding (`f32`s) +
+  payload JSON (path / line range / snippet / repo_root / indexed_at).
 - **Roots.** `repo_root` is stored canonical (`index::canonical_root`:
   symlinks resolved — `/var` → `/private/var` — `.` / `..` / trailing
   slashes gone; a missing path normalised lexically), and every

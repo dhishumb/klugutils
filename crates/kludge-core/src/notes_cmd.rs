@@ -3,8 +3,9 @@
 //! Notes tab, with a per-file report. The import itself is
 //! `kludge_tab_notes::import_dir` (the tab's `I` runs the same code).
 //!
-//! It writes the store directly, server or not: LanceDB takes concurrent
-//! writers, and the notes need no server-side reload beyond the Notes
+//! It writes the store directly, server or not: SQLite orders a second
+//! process's writes on its busy timeout, and the notes need no
+//! server-side reload beyond the Notes
 //! list's `R` (each session reads the table when it lists it). Embedding
 //! uses `[router.embeddings]` here, in this process.
 
@@ -12,7 +13,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use color_eyre::eyre::eyre;
-use kludge_storage::LanceStore;
 use kludge_tab_notes::{ImportOptions, NoteStore, import_dir};
 
 /// Run `kludge notes <args>`.
@@ -38,16 +38,15 @@ fn import(
     dir: &std::path::Path,
     opts: &ImportOptions,
 ) -> color_eyre::Result<()> {
-    let (config, warning) = crate::config_cmd::cli_config(rt.clone())?;
+    let (config, warning) = crate::config_cmd::cli_config()?;
     if let Some(w) = warning {
         eprintln!("kludge: {w}");
     }
-    let lance =
-        Arc::new(LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?);
+    let opened = crate::config_cmd::open_db()?;
     let embedder = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
         config.router.embeddings.clone(),
     ));
-    let store = NoteStore::new(lance.clone(), lance, embedder, rt);
+    let store = NoteStore::new(opened.kv.clone(), opened.vec.clone(), embedder, rt);
     let rep = import_dir(&store, dir, opts).map_err(|e| eyre!("notes import: {e}"))?;
     for l in rep.lines() {
         eprintln!("  {l}");

@@ -557,7 +557,7 @@ PR popup keys (after `H`):
 
 ## DB view (inside the Notes tab, tab 5)
 
-Browser over the embedded LanceDB store + inline vector search, with
+Browser over the embedded store (SQLite) + inline vector search, with
 delete / drop / compact ([db.md](db.md)). `L` in the Notes tab shows
 it, `H` goes back; a footer row lists the keys for the pane in front.
 
@@ -671,7 +671,7 @@ See [settings.md](settings.md); `?` opens on **Here:
 | `!reset` / `!reset all`   | Tear down current / every cached session              |
 | `!apply [--yolo]`         | Execute most recent plan                              |
 | `!cancel`                 | Send `session/cancel` to every live session           |
-| `!save <name>`            | Save transcript to LanceDB                            |
+| `!save <name>`            | Save transcript to the store                          |
 | `!load <name>`            | Append a saved transcript                             |
 | `!transcripts`            | List saved transcripts                                |
 | `!clear`                  | Clear the transcript view                             |

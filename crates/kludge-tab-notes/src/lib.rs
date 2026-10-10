@@ -1,13 +1,13 @@
-//! The Notes tab — markdown notes persisted as rows in a LanceDB
-//! vector table, vector-searchable via the same embedding pipeline
-//! as the coder index. Addon crate gated by the `tab-notes` feature
-//! on `kludge-core`.
+//! The Notes tab — markdown notes persisted as rows in a vector table
+//! (`notes/items`), vector-searchable via the same embedding pipeline
+//! as the coder index, full-text searchable (`/`) through the store's
+//! FTS5 index. Addon crate gated by the `tab-notes` feature on
+//! `kludge-core`.
 //!
-//! v1 covers list / view / create / edit / delete plus substring
-//! filter and vector search. Images are intentionally out of scope —
-//! storing inline-binary attachments in Lance is a v2 decision that
-//! belongs in the polish phase after the text-only flow is in your
-//! hands.
+//! List / view / create / edit / delete, `/` full-text search over
+//! titles and bodies (ranked, with a snippet; a title substring filter
+//! when the store keeps no text index), and vector search. Image bytes
+//! live in the `notes/images` KV table, not in the note row.
 
 mod features;
 mod graph;
@@ -299,7 +299,22 @@ pub struct NotesTab {
     related_due: Option<(String, Instant)>,
     /// The `[[` autocomplete popup over the editor.
     complete: Option<features::Autocomplete>,
+    /// `/`'s full-text matches for the query typed (the store's FTS5
+    /// index over titles, bodies, tags and categories), best first; `None`
+    /// when nothing is typed or the store keeps no text index (then `/`
+    /// is a title substring filter).
+    fts: Option<FtsHits>,
 }
+
+/// `/`'s full-text result for one query.
+struct FtsHits {
+    query: String,
+    /// `(note id, snippet)`, best first.
+    hits: Vec<(String, String)>,
+}
+
+/// Most full-text matches `/` lists.
+const FTS_LIMIT: usize = 200;
 
 /// The Notes tab's two views.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -356,6 +371,7 @@ impl NotesTab {
             related_for: None,
             related_due: None,
             complete: None,
+            fts: None,
             kv,
             vec,
             embedder,
@@ -483,7 +499,37 @@ impl NotesTab {
         if self.list_cursor >= self.notes.len() {
             self.list_cursor = self.notes.len().saturating_sub(1);
         }
+        self.refresh_fts();
         self.refresh_detail();
+    }
+
+    /// Re-run `/`'s full-text search for the query typed (the store's
+    /// FTS5 index: microseconds on a human-scale table, so on the key
+    /// that changed the query, never in `render`).
+    fn refresh_fts(&mut self) {
+        let Mode::Filter(q) = &self.mode else {
+            self.fts = None;
+            return;
+        };
+        if q.trim().is_empty() {
+            self.fts = None;
+            return;
+        }
+        self.fts = self.kv.text_search().and_then(|ts| {
+            let hits = ts.search(NOTES_TABLE, q, FTS_LIMIT).ok()?;
+            Some(FtsHits {
+                query: q.clone(),
+                hits: hits.into_iter().map(|h| (h.id, h.snippet)).collect(),
+            })
+        });
+    }
+
+    /// The full-text result for the filter typed now, when it is current.
+    fn fts_current(&self) -> Option<&FtsHits> {
+        match (&self.mode, &self.fts) {
+            (Mode::Filter(q), Some(f)) if f.query == *q => Some(f),
+            _ => None,
+        }
     }
 
     fn refresh_detail(&mut self) {
@@ -1397,6 +1443,7 @@ impl NotesTab {
             KeyCode::Char(c) => buf.push(c),
             _ => {}
         }
+        self.refresh_fts();
     }
 
     fn handle_search_key(&mut self, code: KeyCode) {
@@ -1446,6 +1493,16 @@ impl NotesTab {
         if let Mode::Search(s) = &self.mode {
             return s.hits.iter().collect();
         }
+        // `/` with a text index: the full-text matches, best first.
+        if let Some(f) = self.fts_current() {
+            let by_id: HashMap<&str, &NoteSummary> =
+                self.notes.iter().map(|n| (n.id.as_str(), n)).collect();
+            return f
+                .hits
+                .iter()
+                .filter_map(|(id, _)| by_id.get(id.as_str()).copied())
+                .collect();
+        }
         self.notes
             .iter()
             .filter(|n| match title_filter.as_deref() {
@@ -1469,7 +1526,10 @@ impl NotesTab {
 
     fn render_list(&self, frame: &mut Frame, area: Rect) {
         let title = match &self.mode {
-            Mode::Filter(s) => format!("Notes | /{s}"),
+            Mode::Filter(s) => match self.fts_current() {
+                Some(f) => format!("Notes | /{s} ({} full-text)", f.hits.len()),
+                None => format!("Notes | /{s}"),
+            },
             Mode::TagFilter(s) => format!("Notes | tag:{s}"),
             Mode::CategoryFilter(s) => format!("Notes | cat:{s}"),
             Mode::ExportPrompt(s) => format!("Notes | export -> {s}"),
@@ -1502,6 +1562,15 @@ impl NotesTab {
             .borders(Borders::ALL)
             .title(title)
             .border_style(border_style(focused));
+        let snippets: HashMap<&str, &str> = self
+            .fts_current()
+            .map(|f| {
+                f.hits
+                    .iter()
+                    .map(|(id, s)| (id.as_str(), s.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let items: Vec<ListItem> = self
             .visible_notes()
             .into_iter()
@@ -1542,6 +1611,13 @@ impl NotesTab {
                     format!("| {}", format_relative_ts(n.updated_at)),
                     dim,
                 ));
+                // A full-text match: where the words were found.
+                if let Some(snip) = snippets.get(n.id.as_str()) {
+                    spans.push(Span::styled(
+                        format!("  ~ {snip}"),
+                        dim.add_modifier(Modifier::ITALIC),
+                    ));
+                }
                 ListItem::new(Line::from(spans))
             })
             .collect();
@@ -2033,6 +2109,7 @@ impl NotesTab {
                 Mode::Graph(g) if g.typing => g.filter.push_str(&line),
                 _ => {}
             }
+            self.refresh_fts();
             return;
         }
         let Event::Key(k) = event else { return };
@@ -2156,7 +2233,10 @@ impl NotesTab {
                     ("e", "Edit selected (from the list; Enter in the detail)"),
                     ("d", "Move the note to the trash (T lists it)"),
                     ("R", "Reload from store (and sync the vault)"),
-                    ("/", "Substring filter on title"),
+                    (
+                        "/",
+                        "Full-text search: titles, bodies, tags (ranked, with a snippet)",
+                    ),
                     ("t", "Filter by tag substring"),
                     (
                         "C",
@@ -2282,7 +2362,7 @@ impl NotesTab {
                     ),
                     (
                         "(storage)",
-                        "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only - no LanceDB blob column needed.",
+                        "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only - no blob column needed.",
                     ),
                     (
                         "(cap)",
@@ -2364,7 +2444,11 @@ const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "trash list",
         "The trash: r / Enter restore, x purge for good; purged after [notes] trash_days",
     ),
-    ("/", "filter", "Substring filter on the title"),
+    (
+        "/",
+        "full text",
+        "Full-text search over titles, bodies and tags, best match first, a snippet on each row",
+    ),
     (
         "t / C",
         "tag / category",
@@ -2513,7 +2597,11 @@ const NOTES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
 ];
 
 const NOTES_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "narrow", "The list narrows as you type"),
+    (
+        "type",
+        "narrow",
+        "The list narrows as you type (`/`: full text over titles and bodies, every word as a prefix)",
+    ),
     ("Enter", "keep", "Keep the filter and go back to the list"),
     ("Esc", "clear", "Clear the filter"),
 ];

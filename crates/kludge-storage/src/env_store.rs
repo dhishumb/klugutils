@@ -1613,19 +1613,14 @@ mod tests {
 
     /// The store over the real backend.
     #[test]
-    fn round_trips_through_lance() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
+    fn round_trips_through_sqlite() {
         let dir = std::env::temp_dir().join(format!(
-            "kludge-envstore-lance-{}-{}",
+            "kludge-envstore-sqlite-{}-{}",
             std::process::id(),
             now_ms()
         ));
-        let lance = crate::LanceStore::open(dir.join("lance"), rt.handle().clone()).unwrap();
-        let s = EnvStore::new(Arc::new(lance));
+        let db = crate::SqliteStore::open(dir.join("kludge.db")).unwrap();
+        let s = EnvStore::new(Arc::new(db));
         assert!(!s.prepare().is_empty(), "first start seeds");
         let mut p = s.load("local").unwrap().unwrap();
         p.set(Section::Env, "DB_URL", "postgres://x");
@@ -1633,7 +1628,6 @@ mod tests {
         assert_eq!(s.load("local").unwrap().unwrap(), p);
         assert_eq!(s.list().unwrap(), DEFAULT_PROFILES);
         drop(s);
-        drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

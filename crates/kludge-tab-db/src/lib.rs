@@ -1,4 +1,4 @@
-//! DB tab — a browser for the embedded LanceDB, plus a vector-search
+//! DB tab — a browser for the embedded store (SQLite), plus a vector-search
 //! front end for the coder index, plus the few writes that clean it up:
 //! `d` delete the selected row, `D` drop the focused table (its name
 //! typed), `C` compact it - and `e`, which edits a text row in the vim
@@ -81,8 +81,13 @@ pub struct DbTab {
     focus: Pane,
 
     /// Inline filter input (set by `/`). When `Some`, captures keystrokes
-    /// into the buffer. When applied, narrows `entries.keys` by prefix.
+    /// into the buffer. When applied, narrows `entries.keys` by substring;
+    /// on `notes/items` over a store with a text index, to the notes the
+    /// full-text search finds (`text_hits`).
     filter_input: Option<String>,
+    /// `/` on `notes/items`: `(table, query, ids best first)` of the
+    /// store's full-text search for the filter typed.
+    text_hits: Option<(String, String, Vec<Vec<u8>>)>,
 
     /// Vector-search overlay. When `Some`, the entries column shows
     /// vector results instead of the focused tree's keys.
@@ -263,6 +268,7 @@ impl DbTab {
             regs: Registers::new(),
             focus: Pane::Trees,
             filter_input: None,
+            text_hits: None,
             vector: None,
             tx,
             rx,
@@ -694,8 +700,34 @@ impl DbTab {
         if let Some(s) = self.filter_input.as_mut() {
             s.push_str(&line);
             self.entry_cursor = 0;
+            self.refresh_text_hits();
             self.refresh_detail_for_cursor();
         }
+    }
+
+    /// `/` on the notes table: the store's full-text matches for the
+    /// filter typed (FTS5 over titles, bodies, tags; microseconds - on
+    /// the key, never in `render`). A hit not loaded yet joins the list.
+    fn refresh_text_hits(&mut self) {
+        self.text_hits = None;
+        let table = self.entries.tree_name.clone();
+        let Some(q) = self.filter_input.clone().filter(|q| !q.trim().is_empty()) else {
+            return;
+        };
+        let Some(ts) = self.kv.text_search() else { return };
+        if !ts.text_tables().contains(&table.as_str()) || table != kludge_storage::NOTES_TABLE {
+            return;
+        }
+        let Ok(hits) = ts.search(&table, &q, KEYS_PAGE) else {
+            return;
+        };
+        let ids: Vec<Vec<u8>> = hits.into_iter().map(|h| h.id.into_bytes()).collect();
+        for id in &ids {
+            if !self.entries.keys.contains(id) {
+                self.entries.keys.push(id.clone());
+            }
+        }
+        self.text_hits = Some((table, q, ids));
     }
 
     fn modal_key(&mut self, m: Modal, key: &crossterm::event::KeyEvent) {
@@ -841,7 +873,7 @@ impl DbTab {
         let kv = self.kv.clone();
         let tx = self.tx.clone();
         // KvStore::iter_keys is sync; we keep it on a blocking task so
-        // a slow backend (LanceDB scan on a large table) doesn't stall
+        // a slow read (a big table on a busy disk) doesn't stall
         // the render loop.
         self.rt.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -907,6 +939,15 @@ impl DbTab {
         let filter = self.filter_input.as_deref().unwrap_or("");
         if filter.is_empty() {
             return (0..self.entries.keys.len()).collect();
+        }
+        if let Some((table, q, ids)) = &self.text_hits
+            && *table == self.entries.tree_name
+            && q == filter
+        {
+            return ids
+                .iter()
+                .filter_map(|id| self.entries.keys.iter().position(|k| k == id))
+                .collect();
         }
         self.entries
             .keys
@@ -1463,6 +1504,7 @@ impl Tab for DbTab {
             match key.code {
                 KeyCode::Esc => {
                     self.filter_input = None;
+                    self.text_hits = None;
                 }
                 KeyCode::Enter => {
                     // Apply (already applied live); just close the prompt.
@@ -1474,6 +1516,7 @@ impl Tab for DbTab {
                         s.pop();
                     }
                     self.entry_cursor = 0;
+                    self.refresh_text_hits();
                     self.refresh_detail_for_cursor();
                 }
                 KeyCode::Char(c) => {
@@ -1481,6 +1524,7 @@ impl Tab for DbTab {
                         s.push(c);
                     }
                     self.entry_cursor = 0;
+                    self.refresh_text_hits();
                     self.refresh_detail_for_cursor();
                 }
                 _ => {}
@@ -1663,7 +1707,10 @@ impl Tab for DbTab {
             HelpSection {
                 title: "DB tab - search",
                 bindings: vec![
-                    ("/", "Inline prefix filter on the focused tree's keys (Esc cancels)"),
+                    (
+                        "/",
+                        "Live filter on the focused tree's keys (Esc cancels); on notes/items, full text over the notes",
+                    ),
                     ("v", "Vector search prompt; Enter runs it, Esc cancels"),
                     ("M (browse)", "Load the next batch of keys (200 per fetch)"),
                     ("M (vector)", "Double top-K and re-run"),
@@ -2996,3 +3043,84 @@ const DB_DROP_HERE: &[kludge_tab_api::HereKey] = &[
     ("Enter", "drop", "Drop it once the name matches"),
     ("Esc", "cancel", "Nothing changes"),
 ];
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use kludge_agents::embeddings::EmbeddingClient;
+    use kludge_storage::{VectorRow, VectorStore};
+
+    /// `/` on `notes/items` over the real store is full text (titles and
+    /// bodies, best first) - the notes' rows list now, keyed by id; a
+    /// match not loaded yet joins the list. Another table keeps the key
+    /// substring filter.
+    #[test]
+    fn slash_on_the_notes_table_is_full_text() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("kludge-db-fts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let note = |id: &str, title: &str, body: &str| VectorRow {
+            id: id.into(),
+            embedding: vec![1.0, 0.0],
+            payload: serde_json::json!({"title": title, "body_md": body}),
+        };
+        db.upsert(
+            kludge_storage::NOTES_TABLE,
+            &[
+                note("n-1", "Packing", "passport and the zephyr jacket"),
+                note("n-2", "Zephyr notes", "about the wind"),
+                note("n-3", "Other", "nothing here"),
+            ],
+        )
+        .unwrap();
+        db.put("plain", b"zephyr-key", b"v").unwrap();
+        db.put("plain", b"other", b"v").unwrap();
+        let kv: Arc<dyn KvStore> = db.clone();
+        let index = Arc::new(
+            Index::open(
+                kv.clone(),
+                db.clone(),
+                Arc::new(EmbeddingClient::new(kludge_config::EmbeddingsConfig::default())),
+                rt.handle().clone(),
+                kludge_config::CoderIndexConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mut t = DbTab::new(kv.clone(), index, rt.handle().clone());
+        assert_eq!(kv.iter_keys(kludge_storage::NOTES_TABLE, 0, 10).unwrap().len(), 3);
+        // The notes table, with only one row loaded so far.
+        t.entries.tree_name = kludge_storage::NOTES_TABLE.into();
+        t.entries.keys = vec![b"n-3".to_vec()];
+        let press = |t: &mut DbTab, c: char| {
+            t.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+        };
+        press(&mut t, '/');
+        for c in "zeph".chars() {
+            press(&mut t, c);
+        }
+        let shown: Vec<String> = t
+            .filtered_entry_indices()
+            .into_iter()
+            .map(|i| String::from_utf8_lossy(&t.entries.keys[i]).into_owned())
+            .collect();
+        assert_eq!(shown, vec!["n-2", "n-1"], "title match first; loaded on demand");
+        // Another table: the key substring filter.
+        t.handle_event(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        t.entries.tree_name = "plain".into();
+        t.entries.keys = vec![b"zephyr-key".to_vec(), b"other".to_vec()];
+        press(&mut t, '/');
+        for c in "zeph".chars() {
+            press(&mut t, c);
+        }
+        assert!(t.text_hits.is_none());
+        assert_eq!(t.filtered_entry_indices(), vec![0]);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -133,7 +133,7 @@ done
 cat > "$STAGE/INSTALL.txt" <<EOF
 kludge $VERSION ($TRIPLE)
 
-Install (new user — config lives in ~/.kludge/lance, created on first run):
+Install (new user — config lives in ~/.kludge/kludge.db, created on first run):
 
   KLUDGE_BIN=./kludge ./scripts/install.sh
 

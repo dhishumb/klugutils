@@ -54,7 +54,7 @@ rules = [
 [code.tests]
 rules = [
   "Every change to src/ adds or updates a test in the same module.",
-  "No mocks for the database; integration tests hit a real LanceDB table.",
+  "No mocks for the database; integration tests hit a real SQLite table.",
 ]
 
 [agent_use]

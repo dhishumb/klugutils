@@ -10,7 +10,7 @@ builds a `DbTab` and hands it to `NotesTab::with_db_view` as a
 still gates it and implies `tab-notes`. It still implements `Tab`
 whole - keys, footer, help - so it doesn't know it is embedded.
 
-Browser over the embedded LanceDB plus a vector-search front end for
+Browser over the embedded store (SQLite) plus a vector-search front end for
 the coder index, with three writes to clean it up (`d` / `D` / `C`)
 and a row editor (`e`, below). Three columns: **Trees** (left,
 ~22%) · **Entries** (middle, ~33%) · **Detail** (right, fill).
@@ -30,8 +30,11 @@ The Detail column tries JSON first (pretty-printed), then UTF-8 text
 without a NUL as it is (a config document's TOML), and falls back to a
 256-byte hex+ascii preview with a `(binary, N bytes)` header for the
 rest (e.g. the HNSW bincode blob). Vector tables (`notes/items`,
-`coder/index/chunks`) list no rows here: `KvStore::iter` skips batches
-without `key` / `value` columns - only their count and size show.
+`coder/index/chunks`) list their rows too since 4.0: the store's KV
+surface reads a vector table as `(id, payload JSON)`, so the Detail
+shows the payload (the embedding is not shown). `e` is still refused
+for both (see the row editor), `d` deletes a row (a note leaves the
+full-text index with it).
 
 ## Keybindings
 
@@ -45,7 +48,7 @@ without `key` / `value` columns - only their count and size show.
 | `g` / `G`      | Top / bottom of the focused column      |
 | `R`            | Re-discover trees and reload current tree |
 | `M`            | Browse mode: load next 200 keys. Vector mode: double top-K (capped at 200) and re-run. |
-| `/`            | Open inline filter prompt — live substring filter (case-insensitive) on keys; `Esc` cancels, `Enter` confirms (filter persists) |
+| `/`            | Open inline filter prompt — live substring filter (case-insensitive) on keys; on `notes/items` (a store with a text index) full text over the notes instead, best first; `Esc` cancels, `Enter` confirms (filter persists) |
 | `v`            | Open vector-search prompt over the coder index |
 | `Enter` (vector mode) | Open the focused chunk's file in the Editor tab (via `TabAction::OpenInEditorTab`) |
 | `Esc` (vector mode)   | Close the vector overlay and return to browse |
@@ -136,7 +139,12 @@ by `(query, top_k)`).
 
 `/` overlays a `filter>` prompt above the list. Filtering is
 **live** — each keystroke narrows the visible keys (substring match
-against the lossy-utf8 form). `Esc` cancels and clears; `Enter`
+against the lossy-utf8 form). On `notes/items`, when the store keeps a
+text index (`KvStore::text_search`), it is the store's full-text search
+instead (`refresh_text_hits`, on the key, never in `render`): the notes
+whose title / body / tags / category match every word, best first; a
+match not loaded yet is appended to the list. Test:
+`text_tests::slash_on_the_notes_table_is_full_text`. `Esc` cancels and clears; `Enter`
 keeps the filter in place but closes the prompt. Backspace works
 as expected. Filter is per-tree and clears when you switch trees.
 
@@ -213,7 +221,7 @@ validator -> refused), `env_profile_edits_go_through_the_env_store`
 `a_shell_writer_owns_its_table`, `rows_that_are_not_edited_here_say_why`
 (binary, `cloud/creds`, coder, notes); `edit::tests`. kludge-core:
 `tab_order_tests::notes_2_shows_the_db_view_which_deletes_and_compacts`
-(`e` + vim keys + `:wq` through Lance, `F1` from the editor),
+(`e` + vim keys + `:wq` through the store, `F1` from the editor),
 `db_writer_tests` (the `cloud/valkey` writer), the glyph guard's
 `db:edit-json` / `db:edit-refused`.
 

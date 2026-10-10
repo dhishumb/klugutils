@@ -17,7 +17,12 @@ path = "src/main.rs"
 # Default features mirror the current monolithic build. Each addon tab
 # is wired to its own crate so `--no-default-features` produces a slim
 # build of just the core tabs (Explorer, Editor, Git).
-default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "tab-cloud", "bundled-embeddings"]
+default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "tab-cloud", "bundled-embeddings", "lance-migrate"]
+# The 4.0 first-start migration from the 3.x store (LanceDB) into
+# kludge.db, and `kludge migrate-lance` / `kludge db restore-lance`.
+# On in 4.0.x so every upgrade can migrate; to be dropped in 4.1. It is
+# the only thing that pulls lancedb / arrow into the build.
+lance-migrate = ["kludge-storage/lance-migrate"]
 tab-http      = ["dep:kludge-tab-http"]
 # The DB browser: the Notes tab's second view (`Notes | DB`), so it
 # brings the Notes tab with it.
@@ -99,8 +104,9 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 base64 = "0.22"
 serde_urlencoded = "0.7"
 # `kludge fetch-models` downloads + extracts the bundled embedder
-# tarball. Already pulled in transitively by lance, so direct deps
-# don't add bytes to the build.
+# tarball. Before 4.0 these came free with the LanceDB stack; now they
+# are real (small) dependencies of their own (flate2 also comes with
+# reqwest's gzip).
 flate2 = "1"
 tar = "0.4"
 shell-words = "1"

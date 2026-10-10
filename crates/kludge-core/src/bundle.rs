@@ -484,7 +484,7 @@ mod tests {
     use super::*;
 
     fn kv(tag: &str) -> (KvHandle, std::path::PathBuf) {
-        crate::config_hub::tests::temp_lance(tag)
+        crate::config_hub::tests::temp_store(tag)
     }
 
     const CONFIG: &str = "# mine\n[editor]\ntab_width = 4 # four\n\n[[agents]]\nname = \"local\"\nkind = \"ollama\"\n";

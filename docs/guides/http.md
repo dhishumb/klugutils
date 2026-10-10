@@ -1,7 +1,7 @@
 # HTTP tab
 
 A Bruno-style HTTP client. Collections, requests and pre/post scripts
-persist in the LanceDB store under `~/.kludge/lance/` (KV tables
+persist in the store, `~/.kludge/kludge.db` (KV tables
 `http/collections`, `http/history`). `{{KEY}}` comes from kludge's
 shared **profiles** (`env/profiles`, edited in the sidebar's Profiles
 view and in the Settings tab) — see [profiles.md](profiles.md).
@@ -530,7 +530,7 @@ For Authorization Code, the flow is paste-back:
 | `g`                    | Generate auth URL → clipboard (Authorization code)     |
 | `o`                    | Clear stored access / refresh tokens and their cache rows |
 
-Stored tokens are saved with the request (LanceDB `http/collections`
+Stored tokens are saved with the request (the `http/collections`
 table) and apply on subsequent kludge runs. Press `o` to clear them when
 you want a fresh fetch.
 
@@ -1344,7 +1344,7 @@ multi-line copy-pastes work as-is.
 
 ## Request history
 
-Every completed send appends an entry to the `http/history` LanceDB
+Every completed send appends an entry to the `http/history`
 table: method, URL, status, elapsed, size, the request and profile
 names, the collection, **the request as sent from the tab** (headers,
 params, body, auth, scripts...) and the response's status line and
@@ -1359,7 +1359,7 @@ Press `'` from any pane to open the history overlay:
 | -------------- | --------------------------------------------------- |
 | `j` / `k`      | Cursor up / down                                    |
 | `g` / `G`      | Top / bottom                                        |
-| `/`            | Search: every word must appear in the method, URL, status, date (`2026-10-09 14:30`), request name or collection, any case; it filters as you type, `Enter` keeps it, `Esc` drops what was typed |
+| `/`            | Search: every word must appear in the method, URL, status, date (`2026-10-09 14:30`), request name or collection, any case - or, through the store's full-text index, in the method, URL, status or the kept **response body** (each word also as a prefix; a body match shows ` ~ <snippet>`); it filters as you type, `Enter` keeps it, `Esc` drops what was typed |
 | `f`            | Show one collection's sends; again for the next collection, then all |
 | `Enter` / `l`  | Load the entry: its request into the request tab (marked `+`) and its response into the response pane (`D` then diffs against the history) |
 | `d`            | Delete the entry                                    |
@@ -1377,7 +1377,7 @@ body cut at the cap says so in the status line.
 | --- | ----------------------------------------------------------- |
 | `S` | Save the currently-loaded request (method, URL, headers, params, body, scripts, settings) to its collection |
 
-LanceDB KV tables used:
+KV tables used (in `~/.kludge/kludge.db`):
 
 | Table              | Holds                                              |
 | ------------------ | -------------------------------------------------- |

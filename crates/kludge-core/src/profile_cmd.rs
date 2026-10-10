@@ -2,7 +2,8 @@
 //! command line (`kludge env ...` is the old name: still accepted, with
 //! a note, for one release).
 //!
-//! Reads go straight to LanceDB (concurrent readers are fine). An import
+//! Reads go straight to the database (SQLite in WAL mode: readers never
+//! block). An import
 //! goes through the running server when there is one
 //! (`ClientMsg::EnvPut`), so every session's HTTP / Settings tab and child
 //! environment re-read the profile; without a server it writes the store
@@ -126,7 +127,7 @@ fn flags(args: &[String]) -> (Vec<&String>, Vec<&str>) {
 
 /// Run `kludge profile <args>`; `alias` is the word typed (`env` is the
 /// deprecated one).
-pub fn run(rt: tokio::runtime::Handle, args: &[String], alias: &str) -> color_eyre::Result<()> {
+pub fn run(args: &[String], alias: &str) -> color_eyre::Result<()> {
     if alias == "env" {
         eprintln!(
             "kludge: `kludge env` is now `kludge profile` (the old name goes in a later release)"
@@ -148,7 +149,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String], alias: &str) -> color_ey
             )),
         }
     };
-    let cli = crate::config_cmd::open_store(rt)?;
+    let cli = crate::config_cmd::open_store()?;
     let kv: Arc<dyn KvStore> = cli.kv.clone();
     let store = EnvStore::new(kv);
     if !cli.server {
@@ -211,7 +212,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String], alias: &str) -> color_ey
 
 fn print_help() {
     eprintln!(
-        "kludge profile - profiles (KEY=value sets, stored in LanceDB)\n\
+        "kludge profile - profiles (KEY=value sets, stored in ~/.kludge/kludge.db)\n\
          \n\
          A profile has two parts: http (the HTTP tab's {{{{KEY}}}}) and env (the\n\
          environment of what a session spawns: the inline terminal, chat !sh,\n\
@@ -234,7 +235,7 @@ mod tests {
     use super::*;
 
     fn store(tag: &str) -> (EnvStore, std::path::PathBuf) {
-        let (kv, dir) = crate::config_hub::tests::temp_lance(tag);
+        let (kv, dir) = crate::config_hub::tests::temp_store(tag);
         let s = EnvStore::new(kv);
         s.prepare();
         (s, dir)

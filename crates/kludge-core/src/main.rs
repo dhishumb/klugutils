@@ -20,6 +20,7 @@ mod key_scan;
 mod http_cmd;
 mod init;
 mod keymaps;
+mod migrate;
 mod models_cmd;
 #[cfg(feature = "tab-notes")]
 mod notes_cmd;
@@ -41,7 +42,7 @@ mod whichkey;
 use std::sync::Arc;
 
 use app::App;
-use kludge_storage::{KvStore, LanceStore, SledStore};
+use kludge_storage::{KvStore, SledStore};
 use ratatui_image::picker::{Picker, ProtocolType};
 use runtime::Runtime;
 
@@ -52,10 +53,8 @@ fn main() -> color_eyre::Result<()> {
     // One-shot subcommands run before the TUI starts.
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("migrate-sled") => {
-            let runtime = Runtime::spawn();
-            return run_migrate_sled(runtime.handle().clone(), &args[1..]);
-        }
+        Some("migrate-sled") => return run_migrate_sled(&args[1..]),
+        Some(word) if migrate::is_migrate_command(word) => return migrate::run_migrate(&args[1..]),
         Some("fetch-models") => {
             let runtime = Runtime::spawn();
             return fetch_models::run(runtime.handle().clone(), &args[1..]);
@@ -68,19 +67,10 @@ fn main() -> color_eyre::Result<()> {
             let runtime = Runtime::spawn();
             return models_cmd::run(runtime.handle().clone(), &args[1..]);
         }
-        Some("config") => {
-            let runtime = Runtime::spawn();
-            return config_cmd::run(runtime.handle().clone(), &args[1..]);
-        }
-        Some("db") => {
-            let runtime = Runtime::spawn();
-            return db_cmd::run(runtime.handle().clone(), &args[1..]);
-        }
+        Some("config") => return config_cmd::run(&args[1..]),
+        Some("db") => return db_cmd::run(&args[1..]),
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
-        Some(word @ ("profile" | "env")) => {
-            let runtime = Runtime::spawn();
-            return profile_cmd::run(runtime.handle().clone(), &args[1..], word);
-        }
+        Some(word @ ("profile" | "env")) => return profile_cmd::run(&args[1..], word),
         #[cfg(feature = "tab-http")]
         Some("http") => {
             let runtime = Runtime::spawn();
@@ -138,8 +128,7 @@ fn main() -> color_eyre::Result<()> {
             return client::run(client::ClientMode::EndDetached);
         }
         Some("--check-update") => {
-            let runtime = Runtime::spawn();
-            let (config, _) = config_cmd::cli_config(runtime.handle().clone())?;
+            let (config, _) = config_cmd::cli_config()?;
             return match update_check::cli(&config.ui.update_remote) {
                 Ok(line) => {
                     println!("{line}");
@@ -177,12 +166,13 @@ fn run_standalone() -> color_eyre::Result<()> {
     if server::server_running() {
         eprintln!(
             "kludge: warning - a kludge server is already running. Two \
-             processes writing the same LanceDB directory is exactly what \
-             the daemon exists to avoid. Consider plain `kludge` instead."
+             processes each running their own sessions over one store is \
+             exactly what the daemon exists to avoid. Consider plain \
+             `kludge` instead."
         );
     }
 
-    // The same startup the daemon runs: LanceDB, then the config store
+    // The same startup the daemon runs: the store, then the config store
     // (legacy import + defaults), then `Services`. The picker settings
     // are handed over in-process — there is no Welcome to carry them.
     let services: Arc<app::Services> = server::startup_services()?;
@@ -273,7 +263,8 @@ fn print_help() {
              kludge cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>]\n  \
              kludge cloud valkey add <name> <url> [--aws|--manual]  The same from a redis[s]:// url.\n  \
              kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
-             kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
+             kludge migrate-sled [opts]    Copy data from a sled directory into kludge.db.\n  \
+             {migrate}\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \
              kludge models <list|refresh>  Inspect or refresh the per-agent models[] catalog.\n  \
@@ -282,19 +273,17 @@ fn print_help() {
          \n\
          migrate-sled options:\n  \
              --from <path>     Sled directory       (default: ~/.kludge/db)\n  \
-             --to   <path>     LanceDB directory    (default: ~/.kludge/lance)\n  \
+             --to   <path>     Database file        (default: ~/.kludge/kludge.db)\n  \
              --dry-run         Report tree counts, don't write.\n  \
              --yes             Skip the interactive confirmation prompt.\n\
          \n\
-         Override the LanceDB location with KLUDGE_LANCE_PATH=/path.",
+         Override the database file with KLUDGE_DB_PATH=/path/kludge.db.",
         env!("CARGO_PKG_VERSION"),
+        migrate = migrate::help_line(),
     );
 }
 
-fn run_migrate_sled(
-    rt: tokio::runtime::Handle,
-    args: &[String],
-) -> color_eyre::Result<()> {
+fn run_migrate_sled(args: &[String]) -> color_eyre::Result<()> {
     let mut from: Option<std::path::PathBuf> = None;
     let mut to: Option<std::path::PathBuf> = None;
     let mut dry_run = false;
@@ -328,7 +317,7 @@ fn run_migrate_sled(
 
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let from = from.unwrap_or_else(|| home.join(".kludge").join("db"));
-    let to = to.unwrap_or_else(|| home.join(".kludge").join("lance"));
+    let to = to.unwrap_or_else(kludge_storage::default_db_path);
 
     eprintln!(
         "migrate-sled: from {} -> to {}",
@@ -373,19 +362,16 @@ fn run_migrate_sled(
         }
     }
 
-    let lance = LanceStore::open(to.clone(), rt)
-        .map_err(|e| color_eyre::eyre::eyre!("open lance: {e}"))?;
+    let db = kludge_storage::SqliteStore::open(to.clone())
+        .map_err(|e| color_eyre::eyre::eyre!("open {}: {e}", to.display()))?;
     let mut copied = 0usize;
     for t in &tables {
         let rows = sled
             .iter(t, 0, usize::MAX)
             .map_err(|e| color_eyre::eyre::eyre!("iter {t}: {e}"))?;
-        for (k, v) in &rows {
-            lance
-                .put(t, k, v)
-                .map_err(|e| color_eyre::eyre::eyre!("put {t}: {e}"))?;
-            copied += 1;
-        }
+        db.put_many(t, &rows)
+            .map_err(|e| color_eyre::eyre::eyre!("put {t}: {e}"))?;
+        copied += rows.len();
         eprintln!("  - {t}: {} keys", rows.len());
     }
     eprintln!("done - {copied} rows copied into {}", to.display());

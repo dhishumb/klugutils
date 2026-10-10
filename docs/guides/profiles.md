@@ -126,9 +126,10 @@ never values, and the tab bar shows only the profile name.
   the new value, or `Esc` to keep the old one. A secret-looking key's
   value is typed as `*`s in the add form.
 
-Secrets are stored as plain rows in LanceDB, like the HTTP tab's auth
+Secrets are stored as plain rows in the store, like the HTTP tab's auth
 fields - there is no encryption at rest. Anyone who can read
-`~/.kludge/lance/` can read them.
+`~/.kludge/kludge.db` (owner-only, `0600`) can read them; a deleted one
+is overwritten in the file, not left behind.
 
 ## The profile grid
 

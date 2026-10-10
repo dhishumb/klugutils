@@ -6,7 +6,7 @@ visit); a persistent chat agent at the bottom can drive any tab.
 
 kludge runs Emacs-style: a long-lived **server** owns the state, and each
 terminal runs a thin **client** attached over a Unix socket. Ten terminals
-share one LanceDB handle, one language server per project, one embedding
+share one database handle, one language server per project, one embedding
 model and one chat conversation — and a session outlives the terminal it
 was launched from, so a crashed terminal reattaches instead of starting
 over.
@@ -32,8 +32,9 @@ one consistent interface:
 - **Tab 3 — HTTP client.** [Bruno]-style layout: left sidebar with the
   collection tree, top bar with method + URL + send, tabbed middle pane for
   request params/headers/body/auth, and a response pane underneath showing
-  status/headers/body. Collections, history, and environments persisted in
-  the embedded [LanceDB].
+  status/headers/body. Collections, history (full-text searchable,
+  response bodies included), and environments persisted in the embedded
+  [SQLite] store.
 - **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB / Vault browser
   (`1 Valkey  2 S3  3 DynamoDB  4 Vault`; Adapt opens with `A` in
   Valkey) over the
@@ -55,7 +56,7 @@ one consistent interface:
   Its second view is the **DB browser** (`1 Notes | 2 DB` across the
   top; `1` / `2` pick a view and `]` / `[` cycle, the Cloud tab's pattern,
   while nothing is typed - `3`..`9` still jump tabs): a read-only-by-default browser over the embedded
-  LanceDB (rows, sizes, `e` edit a text row through its owner's store,
+  store (rows, sizes, `e` edit a text row through its owner's store,
   delete / drop / compact) plus vector-search over
   the coder index - the `kludge-tab-db` crate, embedded behind
   `tab-db`; it is no longer a tab of its own.
@@ -95,13 +96,16 @@ one consistent interface:
 | TUI framework        | `ratatui` 0.30              |                                         |
 | Terminal backend     | `crossterm` 0.29            |                                         |
 | Error reporting      | `color-eyre` 0.6            |                                         |
-| Storage (KV + vec)   | `lancedb` 0.27 + `arrow` 57 | All persistence. KV tables = 2-col binary; vector tables = id + embedding + payload_json |
+| Storage (KV + vec + text) | `rusqlite` 0.37 (`bundled`) | All persistence: one file, `~/.kludge/kludge.db` (WAL). KV tables are `tbl` values of one `kv(tbl, key, value)` table; see `crates/kludge-storage/CLAUDE.md` |
+| Vector search        | `sqlite-vec` 0.1.10-alpha.4, **vendored** in `vendor/sqlite-vec` | One `vec0` table per vector table (`distance_metric=cosine`, exact KNN). Vendored because the crates.io package misses two of its C files; built with DiskANN / rescore off |
+| Full-text search     | SQLite FTS5 (in the bundled SQLite) | `fts_notes` (Notes `/`, the DB view's `/` on `notes/items`), `fts_http_history` (HTTP history `/`, bodies included); kept in step by the store itself |
+| 3.x store migrator   | `lancedb` 0.27 + `arrow` 57, feature `lance-migrate` | Read-only, first-start migration from `~/.kludge/lance/` (default-on in 4.0.x, gone in 4.1). Nothing else in the tree uses them |
 | HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama / openai-compat / azure-oauth chat + embeddings |
 | In-process embeddings | `fastembed` 4 (+ ORT)      | `[router.embeddings] backend = "bundled"` — air-gap-friendly. Behind feature `bundled-embeddings` (default-on), drop with `--no-default-features` |
-| Bundled tarball       | `flate2` 1 + `tar` 0.4      | `kludge fetch-models` extracts the bundled-embedder release asset. Both transitively from lance — zero added bytes. |
-| Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / DAP / pty / coder loop; LanceDB calls `block_on` against this |
+| Bundled tarball       | `flate2` 1 + `tar` 0.4      | `kludge fetch-models` extracts the bundled-embedder release asset (small crates of their own since the 4.0 store change; `flate2` also comes with reqwest's gzip). |
+| Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / DAP / pty / coder loop and the embedder; storage needs none |
 | Serialization        | `serde` + `serde_json`      | Request/response models, payloads      |
-| TOML config          | `toml` 0.8                  | The `config` / `keymaps` / `debug` / `rules` / `profile:<name>` documents, stored as TOML text in LanceDB (`kludge_storage::ConfigStore`); `<repo>/.kludge/rules.toml` stays a file |
+| TOML config          | `toml` 0.8                  | The `config` / `keymaps` / `debug` / `rules` / `profile:<name>` documents, stored as TOML text in the database (`kludge_storage::ConfigStore`); `<repo>/.kludge/rules.toml` stays a file |
 | TOML editing         | `toml_edit` 0.22            | The Settings tab's property grid (comments and order survive an edit). Already in the tree via `toml` — zero added bytes. |
 | Syntax highlighting  | `syntect` 5                 | Files-tab text preview                  |
 | Inline images        | `ratatui-image` 10 + `image`| Files-tab image preview                 |
@@ -113,9 +117,9 @@ one consistent interface:
 | Diff rendering       | `similar` 2                 | `!apply` step previews                  |
 | Clipboard            | `arboard` 3                 | Files-tab `Y` copy-path                  |
 | Repo walker          | `ignore` 0.4                | gitignore-aware walk for `!index`       |
-| Hashing              | `sha2` 0.10 (+ `md-5` 0.10) | Chunk-id derivation + note-id derivation; `md-5` (in the tree via lance) is the HTTP tab's Digest / NTLM MD5 - MD4 is in-crate |
+| Hashing              | `sha2` 0.10 (+ `md-5` 0.10) | Chunk-id derivation + note-id derivation; `md-5` is the HTTP tab's Digest / NTLM MD5 - MD4 is in-crate |
 | Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
-| Client/server IPC    | `bincode` 1 + `std::os::unix::net` | Length-prefixed frames over a Unix socket. bincode already ships via the lance stack — zero added bytes. |
+| Client/server IPC    | `bincode` 1 + `std::os::unix::net` | Length-prefixed frames over a Unix socket. |
 | Fuzzy matching       | `nucleo-matcher` 0.3        | `?` help modal only — returns match indices for highlighting. The palette keeps its hand-rolled scorer. |
 | Legacy sled (migrator only) | `sled` 0.34          | Read-side only for `kludge migrate-sled` |
 
@@ -131,7 +135,8 @@ kludge-core/             # bin crate — app shell, main, chat, runtime, sysmon,
 kludge-tab-api/          # Tab trait, TabAction, ChatContext, SessionCtx (+ child env), shared UI: overlay, whichkey, form, profile_grid
 kludge-profiles/         # the pure profile model: EnvProfile (http + env parts), .env parse / write, the secret-key rule
 kludge-ipc/              # server<->client wire protocol + WireBackend (cell-diff streaming)
-kludge-storage/          # KvStore + VectorStore traits + LanceStore impl + (legacy) SledStore for the migrator
+kludge-storage/          # KvStore + VectorStore + TextSearch traits, SqliteStore (sqlite-vec, FTS5), the 3.x migrator, (legacy) SledStore
+vendor/sqlite-vec/       # sqlite-vec 0.1.10-alpha.4 (MIT), vendored: the published package misses two C files
 kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
 kludge-lsp/              # async-lsp wrapper, server actor, lang registry
 kludge-dap/              # DAP client — protocol, framing, manager actor, config
@@ -181,7 +186,7 @@ are touched:
 - [`kludge-ipc`](crates/kludge-ipc/CLAUDE.md) — server/client wire
   protocol, `WireBackend`, why ratatui cells are mirrored
 - [`kludge-storage`](crates/kludge-storage/CLAUDE.md) — KV/vector
-  traits, LanceDB backend, table-name sanitization
+  / full-text traits, the SQLite schema, the 3.x migration
 - [`kludge-agents`](crates/kludge-agents/CLAUDE.md) — router rules,
   coder index, RAG (planned)
 - [`kludge-lsp`](crates/kludge-lsp/CLAUDE.md) — diagnostics,
@@ -257,15 +262,16 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge --end <id>`      | End a session for good (not just detach)        |
 | `kludge --end-detached`  | End every session with no client attached       |
 | `kludge --check-update`  | Ask the install checkout's remote for a newer `vX.Y.Z` tag now (the server does it daily, `[ui] update_check`, and shows the upgrade line on the status row) |
-| `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count |
+| `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count, the store (path and size) |
 | `kludge config edit`     | A new session with the Settings tab in front (`ClientMsg::OpenTab`); `$EDITOR` when no server runs |
 | `kludge profile list\|import <name> <file\|-> [--http\|--env]\|export <name> [--http\|--env\|--all]` | Profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs. `kludge env ...` is a hidden alias for one release |
 | `kludge config bundle export <file\|-> [--http]` / `import <file\|-> [--merge\|--replace] [--only config\|profiles\|http]` | Every config document, overlay and profile (secrets in plain text) and optionally the HTTP collections in one TOML file; import validates all first, goes through the server (`ClientMsg::BundleImport`) when one runs |
-| `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values; `stored, 54m left` when a stored set is used) and probe S3 ListBuckets / DynamoDB ListTables / Valkey PING + INFO server; exit 1 on a failure. Opens LanceDB directly; a fresh login's set is stored in `cloud/creds`, nothing else written (feature `tab-cloud`) |
+| `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values; `stored, 54m left` when a stored set is used) and probe S3 ListBuckets / DynamoDB ListTables / Valkey PING + INFO server; exit 1 on a failure. Opens the store directly; a fresh login's set is stored in `cloud/creds`, nothing else written (feature `tab-cloud`) |
 | `kludge cloud logout [profile\|--all]` | Remove stored temporary cloud credentials (`cloud/creds`) of the profile (default: the active one) or every profile, then compact the table; through the server (`ClientMsg::DbOp`) when one runs, so sessions drop their in-memory copies |
-| `kludge notes import <dir> [--category-from-path] [--dry-run]` | A folder of markdown into the Notes tab (front matter, folder categories, relative images, `[[links]]` kept); a re-import updates, never duplicates; per-file report. Writes LanceDB directly (feature `tab-notes`) |
+| `kludge notes import <dir> [--category-from-path] [--dry-run]` | A folder of markdown into the Notes tab (front matter, folder categories, relative images, `[[links]]` kept); a re-import updates, never duplicates; per-file report. Writes the store directly (feature `tab-notes`) |
 | `kludge http import <path> [--link]` / `run <collection[/folder]> [--data f] [--env p] [--report out.xml\|.json] [--iterations n] [--delay ms] [--bail]` | Import a collection (Bruno / Postman / OpenAPI / Insomnia / HAR / curl; through the server when one runs) / run one headless like the HTTP tab's runner: a line per step, the JUnit or JSON report, exit 1 when a step failed; read-only (feature `tab-http`) |
-| `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the LanceDB store; destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
+| `kludge migrate-lance [--from <dir>] [--to <file>] [--verify-only] [--force]` | Copy the 3.x store into `kludge.db` by hand (the first 4.0 start does it): every row compared after the copy, 20 vector searches per table; the old directory becomes `lance.bak-<time>/`. `kludge db restore-lance [<backup>]` puts a backup back (kludge.db moved aside, kept) so the next start migrates again; both refuse while a server runs |
+| `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the store (`compact` = free pages back, no table = `VACUUM`; `list` adds the full-text indexes and the file size); destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
 `~/.kludge/run/server.sock` (mode 0600 — an attached session reaches the
@@ -276,7 +282,7 @@ logs to `~/.kludge/server.log`.
 
 | Shared (one per server) | Per session |
 | ----------------------- | ----------- |
-| `LanceStore`, tokio runtime | `App` and every tab instance |
+| `SqliteStore` (one writer + reader connections), tokio runtime | `App` and every tab instance |
 | `LspManager` — one server per (lang, root) | tty size, `Picker`, cwd, `$SHELL` |
 | `Index` + `EmbeddingClient` (the ONNX model) | chat input line, scroll, `@`-picker |
 | `SysMonitor`, `ConfigHub` (the config documents + parsed `Config`) | editor buffers/splits, explorer cwd, git cursors |
@@ -290,8 +296,9 @@ single-controller, so two clients launching one would collide.
 
 ### Config lives in the database
 
-`~/.kludge/` holds no config file (v3.8+): `lance/`, `models/`, `run/`,
-`server.log`, `imported/`. The documents `config`, `keymaps`, `debug`,
+`~/.kludge/` holds no config file (v3.8+): `kludge.db` (4.0+; the
+3.x `lance/` directory becomes `lance.bak-<time>/` when the first 4.0
+start migrates it), `models/`, `run/`, `server.log`, `imported/`. The documents `config`, `keymaps`, `debug`,
 `rules` and `profile:<name>` are rows of `config/docs` (TOML text,
 verbatim) with 20 versions of history in `config/history`, owned by
 `ConfigStore` (`kludge-storage`) behind `Services::hub`
@@ -362,11 +369,14 @@ on the view.
 - **Chat agent lives in `crates/kludge-core/src/chat.rs`** and is a
   sibling of the tabs, not a tab itself.
 - **No blocking work in the render loop.** HTTP requests, large file
-  reads, LLM calls, LanceDB ops, DAP responses all run on worker tasks;
+  reads, LLM calls, bulk store work (vector search, index writes), DAP
+  responses all run on worker tasks;
   results come back through a channel and are merged into state on the
   next tick.
-- **Storage trait surface is sync** even though LanceDB is async-first
-  — the Lance backend `block_on`s internally. Keeps call sites untouched.
+- **Storage trait surface is sync** — SQLite answers a row-at-a-time
+  call in microseconds, with no runtime underneath. A full-text search
+  on a key press (Notes `/`, HTTP history `/`) is fine; a vector search
+  or a bulk write still goes to a worker.
 - **Keep `main.rs` thin** — wire up the terminal, construct the app, run
   the loop. All real logic lives in modules.
 - **Every pane that shows text answers the same vim vocabulary** — a
@@ -646,7 +656,7 @@ them, generalised. Check these before claiming daemon code works.
 - **Test multi-client behaviour with two live clients.** Every finding
   above is invisible from one terminal. Drive a second `kludge` under
   `script(1)` against an *isolated* daemon (`XDG_RUNTIME_DIR=/tmp/x
-  KLUDGE_LANCE_PATH=/tmp/x/lance`) — never against the user's running
+  KLUDGE_DB_PATH=/tmp/x/kludge.db`) — never against the user's running
   server, and never with a socket path over 103 bytes.
 - **Don't black-box keychords through a pty; unit-test the state
   machine.** The image-capability probe (`from_query_stdio`) writes to
@@ -726,10 +736,13 @@ them, generalised. Check these before claiming daemon code works.
   Users install by cloning and building, so there's no tarball upload.
 - Prefer small, focused PRs that touch one crate at a time.
 - Don't add a dependency without flagging it in the PR description.
-- When adding a dep that the LanceDB-via-arrow stack already pulls in
-  (anything in the `arrow-*` / `tokio` / `serde` families), check the
-  version actually used by lancedb first — mismatched arrow versions
-  silently break `Scannable` blanket impls.
+- Every crate declares the dependency features it uses: removing the
+  LanceDB stack (4.0) exposed one that leaned on its feature unification
+  (`tokio::fs` in kludge-tab-http). `cargo check -p <crate> --tests` on
+  its own is the check.
+- Nothing outside `crates/kludge-storage/src/migrate*` and
+  `crates/kludge-core/src/migrate.rs` names the 3.x store (a test reads
+  every source for it); the migrator goes away in 4.1.
 - New public functions get a one-line doc comment; private helpers do
   not need comments unless the *why* is non-obvious.
 - Tests live next to the code they cover (`#[cfg(test)] mod tests`).
@@ -745,7 +758,7 @@ them, generalised. Check these before claiming daemon code works.
   (no addon tabs); add that before touching feature gating.
 
 [Ratatui]: https://ratatui.rs
-[LanceDB]: https://lancedb.github.io/lancedb/
+[SQLite]: https://sqlite.org
 [yazi]: https://github.com/sxyazi/yazi
 [Bruno]: https://github.com/usebruno/bruno
 

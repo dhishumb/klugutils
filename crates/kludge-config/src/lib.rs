@@ -1,5 +1,5 @@
 //! User config for kludge. Parsed from the `config` document (the
-//! config store in LanceDB; see `kludge_storage::ConfigStore`) once
+//! config store in the database; see `kludge_storage::ConfigStore`) once
 //! at startup, then handed around as `Arc<Config>` to every consumer:
 //! the app shell, the chat / agent layer, and the tab crates that
 //! need sub-config sections (`EditorConfig`, `GitConfig`, …).

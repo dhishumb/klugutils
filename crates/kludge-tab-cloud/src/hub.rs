@@ -173,7 +173,7 @@ impl AwsListed {
 /// ([`AwsLists::key`]) in memory, backed by `cloud/valkey_aws` when made
 /// over a store; the IAM users picked at the prompt (memory only, by
 /// profile + endpoint); and whether this process converted the typed
-/// `[aws]` rows yet. The store methods are sync (Lance `block_on`s):
+/// `[aws]` rows yet. The store methods are sync (blocking file I/O):
 /// call them from a std thread, never the session loop or a task.
 #[derive(Default)]
 pub struct AwsLists {

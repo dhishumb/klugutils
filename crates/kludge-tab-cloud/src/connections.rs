@@ -41,7 +41,7 @@
 //! profile's own `VALKEY_URL` / `VALKEY_HOST` (+ `VALKEY_PORT`,
 //! `VALKEY_USER`) is the implicit connection named [`PROFILE_CONN`].
 //!
-//! Every method of [`ConnStore`] is sync (the Lance backend `block_on`s):
+//! Every method of [`ConnStore`] is sync (blocking file I/O):
 //! call it from a std thread, never inside an async task.
 
 use std::fmt;

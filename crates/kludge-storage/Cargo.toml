@@ -2,27 +2,38 @@
 name = "kludge-storage"
 version.workspace = true
 edition = "2024"
-description = "Storage layer for kludge — KV + vector traits, sled (legacy) + LanceDB backends"
+description = "Storage layer for kludge — KV + vector + full-text traits over one SQLite file (sqlite-vec, FTS5)"
 license = "MIT"
 
+[features]
+# The 4.0 first-start migrator: reads the pre-4.0 store and copies it
+# into kludge.db. Off here; kludge-core turns it on by default for the
+# 4.0.x releases so every upgrade can migrate (to be dropped in 4.1).
+# Nothing but `migrate.rs` (and the reader it gates) uses these crates.
+lance-migrate = ["dep:lancedb", "dep:arrow", "dep:arrow-array", "dep:arrow-schema", "dep:futures", "dep:tokio"]
+
 [dependencies]
-# Legacy backend — kept through Phase 2 step (a) so the migrator can
-# read existing data. Removed in the cutover commit.
+# Legacy backend — kept so `kludge migrate-sled` can read a pre-v2
+# store.
 sled = "0.34.7"
 
-# New backend. arrow 57.x matches the version lancedb 0.27 itself
-# uses internally — mismatched arrow versions silently break the
-# `Scannable` blanket impls.
-lancedb = "0.27"
-arrow = "57"
-arrow-array = "57"
-arrow-schema = "57"
-futures = "0.3"
+# The store. NEW DEPENDENCIES (4.0): `rusqlite` with the bundled SQLite
+# amalgamation (FTS5, dbstat and JSON1 compiled in; no system library
+# needed) and `sqlite-vec`, which compiles the vec0 extension's single C
+# file with `cc` and links it statically - vendored under
+# `vendor/sqlite-vec` (the crates.io 0.1.10-alpha.4 package does not compile:
+# it misses two of its C files; see that Cargo.toml).
+rusqlite = { version = "0.37", features = ["bundled"] }
+sqlite-vec = { path = "../../vendor/sqlite-vec" }
 
-# Async runtime — Lance is async-first, but the rest of kludge is sync,
-# so the LanceStore wraps Handle::block_on internally. Consumers pass
-# the runtime Handle in at construction (same as the index / chat).
-tokio = { version = "1.52.1", features = ["rt-multi-thread", "sync"] }
+# The migrator's reader only (feature `lance-migrate`). arrow 57.x is
+# the version lancedb 0.27 itself uses.
+lancedb = { version = "0.27", optional = true }
+arrow = { version = "57", optional = true }
+arrow-array = { version = "57", optional = true }
+arrow-schema = { version = "57", optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "sync"], optional = true }
 
 # The pure profile model (EnvProfile, .env text), re-exported.
 kludge-profiles = { path = "../kludge-profiles" }

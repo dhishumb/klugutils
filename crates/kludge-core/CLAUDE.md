@@ -109,7 +109,12 @@ import, a no-op once there is a `config` row; defaults are never
 written as rows) and `load_snapshot` (one `load_all` scan; per
 document: override file -> row -> built-in default, `default_text`). Startup
 is `server::startup_services()` for both the daemon and standalone:
-runtime -> LanceDB -> hub -> `Services`.
+store (`kludge_storage::open`, which migrates a 3.x store on the first
+4.0 start) -> runtime -> hub -> `Services`. `startup_services_on(opened)`
+is the same over an opened store: its notes go to the log and, as
+`store: ...` system lines, to the chat transcript (test:
+`migrate::tests::a_failed_migration_starts_on_the_old_store_with_a_system_line`);
+`Services::store_desc` feeds `kludge server status`'s `store:` line.
 
 Reload is pull: `hub.reload()` swaps the snapshot, re-applies the
 overlay background and bumps `generation()`. `ChatPane::sync_config`
@@ -156,7 +161,7 @@ With a server: `ClientMsg::BundleImport` -> `server::bundle_import`
 `cloud_cmd.rs` is `kludge cloud check [profile] [--valkey <name> |
 --all-valkey]` (`check_text_with` takes a `Backends` so tests inject
 mocks, and a `check::ValkeyPick`; the stored connections come from
-`ConnStore`; opens LanceDB directly, its
+`ConnStore`; opens the store directly, its
 `CredCache` is over the `CredStore`, so a valid stored set is used and a
 fresh login's set is stored - the only write) and `kludge cloud logout
 [profile] | --all` (`logout_text(kv, who, run)`: counts the rows
@@ -168,17 +173,18 @@ in-memory copies. `server::startup_services` runs
 `kludge_tab_cloud::auth::store::prepare` (expired rows removed, the table
 compacted) after `EnvStore::prepare`.
 `kludge cloud valkey list | add <name> <url> [--aws|--url] | rm <name>`
-(`valkey_text(kv, args)`) writes `cloud/valkey` straight to LanceDB
+(`valkey_text(kv, args)`) writes `cloud/valkey` straight to the store
 (tables open per call, so a running server's sessions see it on their
 next read: `R` in the Valkey connections, or the next connection-list
 read); passwords print masked. Test:
 `cloud_cmd::tests::valkey_connections_from_the_cli`, `valkey_cache_flag_and_the_scoped_check` (`--cache`, and `check` on `S3_BUCKETS` / `DYNAMODB_TABLES`).
 `notes_cmd.rs` (feature `tab-notes`) is `kludge notes import <dir>
 [--category-from-path] [--dry-run]`: `kludge_tab_notes::import_dir` over
-a `NoteStore` on `LanceStore::open_default` with an `EmbeddingClient`
+a `NoteStore` on `config_cmd::open_db` with an `EmbeddingClient`
 from `cli_config`'s `[router.embeddings]`; prints the per-file report
-(`+` / `~` / `-` / `!`) then the summary. It writes LanceDB directly
-even with a server running (LanceDB takes concurrent writers; sessions
+(`+` / `~` / `-` / `!`) then the summary. It writes the store directly
+even with a server running (SQLite orders the two processes' writes on
+its busy timeout; sessions
 see the notes on `R`). Test: `notes_cmd::tests::import_args_parse`.
 `db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
 | clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
@@ -192,6 +198,21 @@ server-side too. `history_victims` keeps the newest N per `<name>/<ms>`
 group (`config/history`, `env/history`) or of `http/history` (BE ms
 keys); the trimmed tables are compacted. Protocol v10 added `DbOp`,
 `BundleImport` and their `*Ok` replies.
+Since 4.0 the store is SQLite: `compact <t>` hands free pages back,
+`compact` alone is a `VACUUM` (one `(database)` report), `list` ends
+with `file_lines` (the full-text indexes' rows and the file's size) and
+`vacuum` removes vec0 tables / payload rows no vector table owns.
+`migrate.rs` is the CLI side of the 4.0 migration - `kludge
+migrate-lance [--from] [--to] [--verify-only] [--force]` (refused while
+a server runs, except `--verify-only`) and `kludge db restore-lance
+[<backup>] [--yes]` (lists the backups without one; the backup's name
+typed; refused while a server runs) - and the only file in this crate
+that may name the old store (`kludge-storage`'s guard skips every
+`migrate.rs`). Protocol v13 added `ServerStatus::store` (`kludge server
+status`'s `store: <path> (<n> bytes)` line). The client's
+`ensure_server_running` keeps waiting while `<db>.migrating` is fresh
+(`kludge_storage::migrate::in_progress`), so a first start that migrates
+a big store doesn't time out.
 
 Tests: `config_hub::tests` (defaults + override, profile doc, put),
 `config_reload_tests::a_settings_tab_save_reaches_every_session`
@@ -262,7 +283,7 @@ and every `App`'s child env re-read on `poll`.
 `profile_cmd.rs` is `kludge profile list | import <name> <file|->
 [--http|--env] | export <name> [--http|--env|--all]` (`main.rs` also
 routes the pre-v3.11 `kludge env ...` here, printing a note): reads
-straight from LanceDB; `import` goes through the server
+straight from the store; `import` goes through the server
 (`ClientMsg::EnvPut { section }` -> `profile_cmd::import_text`, shared
 with the CLI's no-server path) when one runs. `import_text` parses with
 `parse_sections(text, section)` (markers win), refuses a text with any
@@ -287,7 +308,7 @@ the matching screens).
 ## Async runtime
 
 Sits on a dedicated thread (`runtime.rs`). The TUI event loop
-stays sync; LSP / DAP / Lance / ollama / pty / coder work runs
+stays sync; LSP / DAP / ollama / pty / coder / embedding work runs
 there. Communicate with sync code via `std::sync::mpsc` and
 `tokio::sync::mpsc`.
 
@@ -965,7 +986,7 @@ Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
 `should_submit`, `can_send_to_chat`, `chat_context`, `kludge_tab_api::leader`)
 are unit-tested; `app.rs`'s
 `search_tests` drive a real `App` over `test_support::test_services()`
-(an isolated LanceDB in a temp dir) for key routing, `OpenAt`,
+(an isolated database in a temp dir) for key routing, `OpenAt`,
 two-session isolation, Ask → `F2` → chat (queued on this view only),
 and `grep_root_and_the_search_session_outlive_one_open`; `search::tests`
 drive a `SearchModal` over isolated services with a fake embedder for

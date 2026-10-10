@@ -448,7 +448,7 @@ const KEYS: &[(&str, &str)] = &[
 ];
 
 /// Third addendum: `n` in `[aws]` appends `name=host:port` to the active
-/// profile's `ELASTICACHE_CACHES` (no Lance row), `e` edits the entry, `d`
+/// profile's `ELASTICACHE_CACHES` (no store row), `e` edits the entry, `d`
 /// removes it (`y`); the list follows the profile.
 #[test]
 fn n_e_d_in_aws_edit_the_profile_key() {
@@ -643,7 +643,7 @@ fn typed_aws_rows_convert_on_the_first_read() {
 }
 
 /// Measurement: opening the Valkey view with a cached list - from the
-/// hub's memory (another session's) and from a real LanceDB store (a
+/// hub's memory (another session's) and from a real store (a
 /// restart) - until its rows are drawn.
 #[test]
 fn measure_open_with_a_cached_list() {
@@ -663,15 +663,15 @@ fn measure_open_with_a_cached_list() {
     let memory = t0.elapsed();
     assert_eq!(mocks.ec.calls().len(), 3, "not asked again");
 
-    // LanceDB: a fresh hub over a store holding the list.
+    // The store: a fresh hub over a store holding the list.
     let dir = std::env::temp_dir().join(format!("kludge-aws-measure-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let lance: kludge_storage::KvHandle =
-        Arc::new(kludge_storage::LanceStore::open(dir.join("lance"), rt()).unwrap());
-    let lists = AwsLists::with_store(lance.clone());
+    let db: kludge_storage::KvHandle =
+        Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+    let lists = AwsLists::with_store(db.clone());
     lists.persist(&key, &listed).unwrap();
     let mocks = Mocks {
-        aws: Arc::new(AwsLists::with_store(lance)),
+        aws: Arc::new(AwsLists::with_store(db)),
         ..ec_mocks(MockElastiCache::sample())
     };
     let t0 = Instant::now();
@@ -681,10 +681,10 @@ fn measure_open_with_a_cached_list() {
         assert!(t0.elapsed() < Duration::from_secs(60));
         std::thread::sleep(Duration::from_micros(200));
     }
-    let lance_open = t0.elapsed();
+    let store_open = t0.elapsed();
     assert!(mocks.ec.calls().is_empty(), "fresh: not asked");
     eprintln!(
-        "measure: open the Valkey view with a cached [aws] list: memory {memory:?}, LanceDB {lance_open:?}"
+        "measure: open the Valkey view with a cached [aws] list: memory {memory:?}, store {store_open:?}"
     );
     let _ = screen(&mut t);
     let _ = std::fs::remove_dir_all(&dir);

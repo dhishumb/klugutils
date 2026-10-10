@@ -2,7 +2,7 @@
 //! clients.
 //!
 //! kludge runs Emacs-style: one long-lived server process owns the
-//! state and the expensive singletons (LanceDB, language servers, the
+//! state and the expensive singletons (the database, language servers, the
 //! embedding model, agent child processes), and each terminal runs a
 //! thin client attached over a Unix socket. Clients get independent
 //! views — like Emacs frames — rather than mirrors of one screen.

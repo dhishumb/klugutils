@@ -68,7 +68,7 @@ attachments─┤              │
 
 ## `~/.kludge/config.toml`
 
-Lives next to the LanceDB store (`~/.kludge/lance/`). Loaded at
+Lives next to the store (`~/.kludge/kludge.db`). Loaded at
 startup, default-written if missing. `!reload` re-reads from disk.
 
 ```toml
@@ -167,7 +167,7 @@ All commands start with `!`. Anything else is a prompt to the current agent.
 | `!reload`          | Re-read `~/.kludge/config.toml`.                          |
 | `!reset`           | Tear down the current agent's session.                    |
 | `!reset all`       | Tear down every cached session.                           |
-| `!save <name>`     | Persist the current transcript to LanceDB (`chat/transcripts`). |
+| `!save <name>`     | Persist the current transcript to the store (`chat/transcripts`). |
 
 ## Agent layer (Rust)
 
@@ -329,7 +329,7 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
   `running: <label> …` immediately and `<label>: N bytes · ok|failed`
   when the child finishes (drained every render tick).
 - `!save <name>` serialises the current transcript (skips in-flight
-  assistant turns) into the `chat/transcripts` LanceDB KV table.
+  assistant turns) into the `chat/transcripts` KV table.
   `!load <name>` appends a saved transcript back into the live pane.
   `!transcripts` lists everything saved.
 - All four context commands queue an `Attachment::Text` (not File) so

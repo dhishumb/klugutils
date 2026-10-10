@@ -5,7 +5,7 @@
 #
 #   default   Full install — build (or reuse) release binary, install it,
 #             print the next steps. Nothing is seeded: config lives in the
-#             database, ~/.kludge/lance is created the first time the
+#             database, ~/.kludge/kludge.db is created the first time the
 #             server starts, and unsaved documents use built-in defaults. A
 #             pre-v3.8 ~/.kludge/*.toml is imported then, once, and moved
 #             to ~/.kludge/imported/. Safe to re-run.
@@ -211,7 +211,7 @@ migrate_image_protocol() {
 migrate_image_protocol
 
 # 3b. Smoke-test the freshly-installed binary. `--version` is a pure
-# `println!` — no LanceDB / tokio / TUI bring-up — so a clean exit
+# `println!` — no store / tokio / TUI bring-up — so a clean exit
 # confirms the binary spawns end-to-end.
 if version_out="$("$BIN_DIR/kludge" --version 2>&1)"; then
     ok "smoke test: $version_out"
@@ -232,12 +232,20 @@ if [[ "$MODE" == "upgrade" ]]; then
     echo
     bold "kludge upgraded."
     echo "Run \`kludge\` to attach — a server on the new binary starts automatically."
+    if [[ -d "$KLUDGE_DIR/lance" && ! -e "$KLUDGE_DIR/kludge.db" ]]; then
+        echo
+        echo "Its first start moves the 3.x store ($KLUDGE_DIR/lance) into"
+        echo "$KLUDGE_DIR/kludge.db, verifies every row, and keeps the old directory"
+        echo "as $KLUDGE_DIR/lance.bak-<time>/ (\`kludge db restore-lance\` puts it back)."
+    fi
     exit 0
 fi
 
-# 5. Nothing to seed: the server creates ~/.kludge/lance on its first
+# 5. Nothing to seed: the server creates ~/.kludge/kludge.db on its first
 # start, unsaved config documents use built-in defaults (and a pre-v3.8
-# ~/.kludge/*.toml once, moving the files to ~/.kludge/imported/).
+# ~/.kludge/*.toml once, moving the files to ~/.kludge/imported/). An
+# upgrade from 3.x: that first start migrates ~/.kludge/lance/ into
+# kludge.db (every row verified) and keeps it as ~/.kludge/lance.bak-<time>/.
 
 # 6. Tell the user what to do next.
 echo
@@ -284,7 +292,7 @@ launched from, so a closed or crashed terminal reattaches with
 \`kludge --attach\`.
 
 Layout under $KLUDGE_DIR (created on first run):
-  lance/               the database: config documents (config, keymaps,
+  kludge.db            the database: config documents (config, keymaps,
                        debug, rules, profile:<name>) with history, HTTP
                        collections, transcripts, workspaces, the index
   models/              bundled embedding model (\`kludge fetch-models\`)
@@ -293,6 +301,9 @@ Layout under $KLUDGE_DIR (created on first run):
   server.log           daemon stdout/stderr — first place to look if
                        \`kludge\` can't reach a server it just started
   imported/            pre-v3.8 *.toml files, moved here after import
+  lance.bak-<time>/    after a 3.x upgrade: the old store, kept by the first
+                       4.0 start's migration (\`kludge db restore-lance\`
+                       puts it back; delete it once you are happy)
 
 Uninstall: kludge server stop && rm $BIN_DIR/kludge
            (and $KLUDGE_DIR if you want a clean slate)

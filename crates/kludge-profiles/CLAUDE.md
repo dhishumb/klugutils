@@ -6,9 +6,8 @@ one), the `.env` text readers / writers and the secret-key rule.
 `kludge-storage` keeps the rows (`EnvStore`) and re-exports all of this,
 so existing `kludge_storage::...` paths still resolve;
 `kludge-tab-api`'s `profile_grid` edits it. The split exists so the
-grid can live in the tab API without pulling LanceDB into every tab's
-build (kludge-buffer / explorer / editor would otherwise compile after
-lancedb). Deps: `serde`, `serde_json` (cookies are opaque JSON),
+grid can live in the tab API without pulling the store (SQLite) into
+every tab's build. Deps: `serde`, `serde_json` (cookies are opaque JSON),
 `regex` - all already in the tree.
 
 - **Stored shape.** The `http` part serializes as `vars` (its name

@@ -242,6 +242,7 @@ mod tests {
                 last_used_secs: Some(12),
             },
             threads: 14,
+            store: "/tmp/k/kludge.db (4096 bytes)".into(),
         });
         for msg in [status, ServerMsg::Ended { ids: vec![1, 4] }] {
             let mut buf = Vec::new();

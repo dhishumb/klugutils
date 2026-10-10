@@ -107,7 +107,7 @@ mod tests {
     use crate::NotePayload;
 
     /// The measurement: one Related refresh (embed + two vector searches)
-    /// over a real LanceDB holding 1,000 notes, the (fake) embedder
+    /// over a real store holding 1,000 notes, the (fake) embedder
     /// resident. `cargo test -p kludge-tab-notes related_refresh_timing
     /// -- --ignored --nocapture`.
     #[test]
@@ -119,15 +119,14 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let lance =
-            Arc::new(kludge_storage::LanceStore::open(dir.clone(), rt.handle().clone()).unwrap());
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
         let embedder = Arc::new(EmbeddingClient::with_fake_model(
             Duration::ZERO,
             Duration::ZERO,
         ));
         let store = crate::store::NoteStore::new(
-            lance.clone(),
-            lance.clone(),
+            db.clone(),
+            db.clone(),
             embedder.clone(),
             rt.handle().clone(),
         );
@@ -156,13 +155,13 @@ mod tests {
         for i in 0..20 {
             let text = format!("Note {i}\nbody {i}");
             let (n, _, ms) =
-                compute(rt.handle(), &embedder, lance.as_ref(), None, "n0", &text).unwrap();
+                compute(rt.handle(), &embedder, db.as_ref(), None, "n0", &text).unwrap();
             assert_eq!(n.len(), TOP);
             times.push(ms);
         }
         times.sort();
         println!(
-            "related refresh over 1000 notes (LanceDB, resident fake embedder): min {} ms, median {} ms, max {} ms",
+            "related refresh over 1000 notes (SQLite + vec0, resident fake embedder): min {} ms, median {} ms, max {} ms",
             times[0],
             times[times.len() / 2],
             times[times.len() - 1]

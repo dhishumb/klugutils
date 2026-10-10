@@ -460,7 +460,7 @@ fn gen_folder(root: &std::path::Path, n: usize) {
 
 /// Release probe (plan Measurement): Bruno import of a generated
 /// 200-request folder, and a refresh of it after one file changed, into
-/// a real LanceDB store. `CARGO_TARGET_DIR=target/probe cargo test
+/// a real store. `CARGO_TARGET_DIR=target/probe cargo test
 /// --release -p kludge-tab-http -- --ignored probe_ --nocapture`.
 #[test]
 #[ignore]
@@ -468,12 +468,8 @@ fn probe_bruno_import_and_refresh_of_200_requests() {
     let base = scratch_dir("probe");
     let root = base.join("gen");
     gen_folder(&root, 200);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let lance = kludge_storage::LanceStore::open(base.join("lance"), rt.handle().clone()).unwrap();
-    let kv: Arc<dyn KvStore> = Arc::new(lance);
+    let db = kludge_storage::SqliteStore::open(base.join("kludge.db")).unwrap();
+    let kv: Arc<dyn KvStore> = Arc::new(db);
     // Warm the table so the first put's create isn't in the number.
     save_row(
         &*kv,

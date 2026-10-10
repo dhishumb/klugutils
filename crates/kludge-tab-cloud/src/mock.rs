@@ -1824,7 +1824,7 @@ impl TableStore for Down {
 }
 
 /// An in-memory [`kludge_storage::KvStore`] (tables of sorted rows), for
-/// the stored-credentials tests: no Lance, no disk.
+/// the stored-credentials tests: no database, no disk.
 #[derive(Default)]
 pub struct MemStore(Mutex<MemTables>);
 

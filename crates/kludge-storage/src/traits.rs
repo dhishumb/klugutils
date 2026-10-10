@@ -1,22 +1,21 @@
 //! Storage traits.
 //!
-//! Two surfaces: [`KvStore`] for byte-level KV namespaces (replaces
-//! `sled::Tree` consumers — chat transcripts, HTTP collections,
-//! editor workspaces, DB-tab browser) and [`VectorStore`] for the
-//! embedding-indexed tables (coder index, Notes tab).
+//! Three surfaces: [`KvStore`] for byte-level KV namespaces (chat
+//! transcripts, HTTP collections, editor workspaces, the DB browser),
+//! [`VectorStore`] for the embedding-indexed tables (coder index, Notes
+//! tab) and [`TextSearch`] for the full-text indexes kept beside some of
+//! them (the notes, the HTTP history).
 //!
-//! Both are sync; an async backend (LanceDB) holds a runtime
-//! [`tokio::runtime::Handle`] and `block_on`s inside each method.
-//! That keeps every existing call site untouched at the
-//! sync/async boundary.
+//! All are sync: the SQLite backend answers a row-at-a-time call in
+//! microseconds, so call sites need no runtime at the storage boundary.
 
 use std::sync::Arc;
 
 pub type StorageError = String;
 pub type StorageResult<T> = Result<T, StorageError>;
 
-/// Byte-level KV API. Tables are isolated namespaces (sled trees,
-/// LanceDB tables — same concept).
+/// Byte-level KV API. Tables are isolated namespaces (sled trees, the
+/// `tbl` column of the SQLite `kv` table - same concept).
 pub trait KvStore: Send + Sync {
     fn get(&self, table: &str, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> StorageResult<()>;
@@ -44,18 +43,17 @@ pub trait KvStore: Send + Sync {
     fn tables(&self) -> StorageResult<Vec<String>>;
 
     /// Flush any buffered writes. Backends with synchronous durability
-    /// (LanceDB writes commit on `add`) may no-op.
+    /// (SQLite commits every write) may no-op.
     fn flush(&self) -> StorageResult<()>;
 
     // -- maintenance (`kludge db`, the DB tab) --------------------------
     //
-    // Defaults work over the methods above, so a backend that has no
-    // on-disk versions (the legacy sled store, test fakes) gets sane
-    // behaviour for free; `LanceStore` overrides every one.
+    // Defaults work over the methods above, so a backend with nothing
+    // to reclaim (the legacy sled store, test fakes) gets sane behaviour
+    // for free; `SqliteStore` overrides every one.
 
     /// Every table with its row count and, when the backend can tell,
-    /// its size on disk (every file under the table's directory, old
-    /// versions included - what compaction can reclaim is in there).
+    /// the bytes its rows hold.
     fn tables_with_stats(&self) -> StorageResult<Vec<TableStats>> {
         let mut out = Vec::new();
         for name in self.tables()? {
@@ -96,14 +94,14 @@ pub trait KvStore: Send + Sync {
         Ok(keys.len())
     }
 
-    /// Remove `table` entirely (rows, versions, its directory). Callers
+    /// Remove `table` entirely (its rows and its registration). Callers
     /// guard the tables that hold the user's config.
     fn drop_table(&self, table: &str) -> StorageResult<()> {
         self.clear(table)
     }
 
-    /// Merge small files and remove old versions of `table`, reclaiming
-    /// the space deleted rows still hold on disk.
+    /// Give the space deleted rows of `table` held back to the file
+    /// system.
     fn compact(&self, table: &str) -> StorageResult<CompactReport> {
         Ok(CompactReport {
             table: table.to_string(),
@@ -120,16 +118,22 @@ pub trait KvStore: Send + Sync {
         Ok(out)
     }
 
-    /// Table directories the backend cannot open (no readable version:
-    /// a half-created or half-dropped table). Listing only.
+    /// Storage the backend holds for no registered table (a
+    /// half-created or half-dropped table). Listing only.
     fn orphans(&self) -> StorageResult<Vec<String>> {
         Ok(Vec::new())
     }
 
-    /// Remove the directories [`KvStore::orphans`] lists. Returns what
-    /// went.
+    /// Remove what [`KvStore::orphans`] lists. Returns what went.
     fn vacuum_orphans(&self) -> StorageResult<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    /// The backend's full-text indexes, when it keeps any (the SQLite
+    /// store does; test fakes do not, and callers fall back to a plain
+    /// substring match).
+    fn text_search(&self) -> Option<&dyn TextSearch> {
+        None
     }
 }
 
@@ -138,8 +142,8 @@ pub trait KvStore: Send + Sync {
 pub struct TableStats {
     pub name: String,
     pub rows: usize,
-    /// Bytes under the table's directory; `None` when the backend has
-    /// no per-table files.
+    /// Bytes the table's rows hold (keys + values, or payloads +
+    /// embeddings); `None` when the backend cannot tell.
     pub bytes_on_disk: Option<u64>,
 }
 
@@ -147,13 +151,14 @@ pub struct TableStats {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactReport {
     pub table: String,
-    /// Size on disk before and after (`None` when unknown).
+    /// Size of the database on disk before and after (`None` when
+    /// unknown).
     pub bytes_before: Option<u64>,
     pub bytes_after: Option<u64>,
-    /// Data fragments rewritten into fewer, larger ones.
+    /// Unused for SQLite (kept for the report's shape).
     pub fragments_removed: usize,
     pub fragments_added: usize,
-    /// Old versions pruned, and the bytes that freed.
+    /// Free pages handed back to the file system, and their bytes.
     pub versions_removed: u64,
     pub bytes_removed: u64,
 }
@@ -171,10 +176,8 @@ pub type KvHandle = Arc<dyn KvStore>;
 
 /// A row in a vector table.
 ///
-/// `payload` is opaque JSON: backends store it as a single string
-/// column (`payload_json`) alongside the embedding. v1 favours
-/// flexibility over typed columns — schema-aware decoding (e.g. for
-/// the Notes tab's image blobs) is a Phase 3 concern.
+/// `payload` is opaque JSON: backends store it as one text column
+/// beside the embedding.
 #[derive(Clone, Debug)]
 pub struct VectorRow {
     pub id: String,
@@ -211,3 +214,34 @@ pub trait VectorStore: Send + Sync {
 }
 
 pub type VectorHandle = Arc<dyn VectorStore>;
+
+/// One full-text match.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextHit {
+    /// The row's id in the indexed table (a note id; a KV key as hex).
+    pub id: String,
+    /// BM25 rank: lower is a better match. Hits come best first.
+    pub rank: f64,
+    /// A short excerpt around the match, the matched words in `[ ]`.
+    pub snippet: String,
+}
+
+/// Full-text search over the indexes a backend keeps beside some
+/// tables. `table` names the *indexed* table (`notes/items`,
+/// `http/history`); the backend keeps the index in step with that
+/// table's writes by itself, so callers mostly only `search`.
+pub trait TextSearch: Send + Sync {
+    /// The indexed tables this backend knows.
+    fn text_tables(&self) -> Vec<&'static str>;
+
+    /// Set the fields of row `id` (a field not named keeps its value).
+    /// Refused for a table with no index.
+    fn index(&self, table: &str, id: &str, fields: &[(&str, &str)]) -> StorageResult<()>;
+
+    /// Drop row `id` from `table`'s index.
+    fn unindex(&self, table: &str, id: &str) -> StorageResult<()>;
+
+    /// Up to `limit` rows matching every word of `query` (each word also
+    /// as a prefix), best first. An empty query matches nothing.
+    fn search(&self, table: &str, query: &str, limit: usize) -> StorageResult<Vec<TextHit>>;
+}

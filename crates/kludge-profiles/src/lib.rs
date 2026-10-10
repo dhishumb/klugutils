@@ -9,7 +9,7 @@
 //! No storage and no UI here: `kludge-storage` keeps the rows (and
 //! re-exports this crate), `kludge-tab-api`'s profile grid draws them.
 //! That split is what lets the grid live in the tab API without pulling
-//! LanceDB into every tab's build.
+//! the database into every tab's build.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;

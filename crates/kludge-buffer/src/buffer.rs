@@ -73,7 +73,7 @@ pub struct Buffer {
     /// `EditOutcome::Quit { force: false }` (for `:wq` / `ZZ`).
     /// The host tab is responsible for reading the buffer text via
     /// [`Buffer::text`] and persisting it through its own backend
-    /// (Lance, network, …). Used by the Notes tab so editing
+    /// (a database, network, …). Used by the Notes tab so editing
     /// markdown notes doesn't leak `.md` files to disk.
     pub host_persistence: bool,
     /// 1-based line numbers in this file that have a DAP breakpoint
@@ -363,7 +363,7 @@ impl Buffer {
     /// Notes so editing markdown notes doesn't leak `.md` files.
     /// The host reads the text via [`Buffer::text`] on the
     /// `Quit { force: false }` outcome and persists through its
-    /// own backend (LanceDB, network, …).
+    /// own backend (a database, network, …).
     ///
     /// `initial_text` seeds the buffer; `label` is the cosmetic
     /// path string shown in the modeline (kept in `[...]` form so
@@ -1926,7 +1926,7 @@ impl Buffer {
         // file-write path entirely. `:w` flags the buffer clean and
         // status-messages; `:wq` / `:x` emit `Quit { force: false }`
         // immediately so the host can read text via `Buffer::text`
-        // and persist however it likes (Lance, network, …).
+        // and persist however it likes (a database, network, …).
         if self.host_persistence {
             match cmd {
                 ":w" | ":write" => {

@@ -640,22 +640,16 @@ pub(crate) mod tests {
 
     /// The store over the real backend, not just the in-memory one.
     #[test]
-    fn round_trips_through_lance() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let dir = temp_home("lance");
-        let lance = crate::LanceStore::open(dir.join("lance"), rt.handle().clone()).unwrap();
-        let s = ConfigStore::new(Arc::new(lance));
+    fn round_trips_through_sqlite() {
+        let dir = temp_home("sqlite");
+        let db = crate::SqliteStore::open(dir.join("kludge.db")).unwrap();
+        let s = ConfigStore::new(Arc::new(db));
         s.save("config", "a = 1\n").unwrap();
         s.save("config", "a = 2\n").unwrap();
         assert_eq!(s.load("config").unwrap().as_deref(), Some("a = 2\n"));
         assert_eq!(s.history("config").unwrap()[0].text, "a = 1\n");
         assert_eq!(s.docs().unwrap().len(), 1);
         drop(s);
-        drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -534,7 +534,7 @@ fn every_state_renders_ascii_only() {
     }
 }
 
-fn lance(tag: &str) -> (KvHandle, tokio::runtime::Runtime, std::path::PathBuf) {
+fn real_store(tag: &str) -> (KvHandle, tokio::runtime::Runtime, std::path::PathBuf) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -542,7 +542,7 @@ fn lance(tag: &str) -> (KvHandle, tokio::runtime::Runtime, std::path::PathBuf) {
         .unwrap();
     let dir = std::env::temp_dir().join(format!("kludge-settings-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let kv = kludge_storage::LanceStore::open(dir.join("lance"), rt.handle().clone()).unwrap();
+    let kv = kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap();
     (Arc::new(kv), rt, dir)
 }
 
@@ -565,7 +565,7 @@ fn big_config() -> String {
 #[test]
 #[ignore]
 fn measure_open_on_a_300_line_config() {
-    let (kv, _rt, dir) = lance("open");
+    let (kv, _rt, dir) = real_store("open");
     let text = big_config();
     ConfigStore::new(kv.clone())
         .save(doc::CONFIG, &text)

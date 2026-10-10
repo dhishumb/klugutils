@@ -227,8 +227,8 @@ estimates from the rendered prompt at ~1.3 tokens/word.
 | `!transcripts`    | List saved transcripts                            |
 
 In-flight assistant turns are skipped on save so you don't get half
-streams. Transcripts are stored as JSON in the LanceDB
-`chat/transcripts` KV table.
+streams. Transcripts are stored as JSON in the store's
+`chat/transcripts` KV table (`~/.kludge/kludge.db`).
 
 ## Command reference
 
@@ -249,7 +249,7 @@ streams. Transcripts are stored as JSON in the LanceDB
 | `!reset` / `!reset all` | Tear down current / every cached session            |
 | `!apply [--yolo]`     | Execute most recent plan                              |
 | `!cancel`             | Send `session/cancel` to every live session           |
-| `!save <name>`        | Save transcript to LanceDB                            |
+| `!save <name>`        | Save transcript to the store                          |
 | `!load <name>`        | Append a saved transcript                             |
 | `!transcripts`        | List saved transcripts                                |
 | `!clear`              | Clear the transcript view (sessions stay live)        |
@@ -268,12 +268,12 @@ streams. Transcripts are stored as JSON in the LanceDB
 
 ## Browsing what got persisted (DB tab)
 
-The chat pane writes a few things to the embedded LanceDB store:
+The chat pane writes a few things to the embedded store (`~/.kludge/kludge.db`):
 saved transcripts (`!save`), the coder index (`!index` chunks +
 meta), coder run records (`coder/runs` — drives `!resume`), notes
 (if you use the Notes tab), and any session state. To look at
 what's actually there without having to know the schema, hit
-**the DB view** (Notes tab, `L`) — it's a read-only LanceDB browser that discovers
+**the DB view** (Notes tab, `L`) — it's a read-only store browser that discovers
 tables automatically and decodes JSON-shaped payloads
 pretty-printed.
 

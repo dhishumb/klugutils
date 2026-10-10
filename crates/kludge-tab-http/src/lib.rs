@@ -162,7 +162,7 @@ const METHODS: &[&str] =
     &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
 
 const TREE_COLLECTIONS: &str = "http/collections";
-const TREE_HISTORY: &str = "http/history";
+const TREE_HISTORY: &str = kludge_storage::HTTP_HISTORY_TABLE;
 const HISTORY_LIMIT: usize = 1024;
 
 /// Response bodies are kept up to this size (the view is windowed, so a

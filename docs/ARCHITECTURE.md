@@ -25,7 +25,8 @@ independent views — Emacs frames, not mirrored screens. Sessions outlive
 their client: closing a terminal detaches, and `kludge --attach <id>`
 resumes with tab state intact.
 
-`Services` holds what is shared once per server: the LanceDB handle, the
+`Services` holds what is shared once per server: the store (one SQLite
+file: KV, vectors, full text), the
 tokio runtime, `LspManager`, the coder `Index` and its embedding model,
 `SysMonitor`, and the shared `ChatPane`. `DapManager` is deliberately
 per-session — a debug session is single-controller.
@@ -120,7 +121,7 @@ mode), hover (`K`), go-to-definition (`<leader> d`), code actions
 (`<leader> a`), signature help (auto on `(` / `,`). Per-pane modeline
 with mode badge / path / dirty marker / cursor / git branch / LSP
 counts. Workspaces (named buffer + split snapshots) persist in
-LanceDB.
+the store.
 
 ### Tab 4 — Git (lazygit-flavored)
 
@@ -133,7 +134,7 @@ explicit `XY` glyph pair (left = index, right = working tree). `H`
 opens a modal PR popup that shells out to `gh` (list / view / approve
 / comment / open-in-browser).
 
-### Tab 5 — DB (LanceDB browser + vector search)
+### Tab 5 — DB (store browser + vector search; the Notes tab's second view)
 
 ```
 ┌────────────────┬─────────────────────────┬───────────────────────────┐
@@ -150,7 +151,7 @@ opens a modal PR popup that shells out to `gh` (list / view / approve
    tables (22%)         entries (33%)             detail (Fill)
 ```
 
-Read-only browser. Tables are discovered via the LanceDB store's
+Read-only browser. Tables are discovered via the store's table
 listing so anything new shows up automatically — no per-table
 registration. Rows load lazily in batches of 200 (`M` to load
 more). Values decode JSON-shaped → pretty-print, otherwise hex
@@ -158,13 +159,15 @@ preview. `v` opens an inline vector-search prompt (results
 replace the entries column, `Enter` jumps to the chunk's file in
 the Editor tab via `OpenInEditorTab` + the same `pending_jump`
 plumbing the LSP go-to-definition uses). The vector search shares
-the `Arc<Index>` with the chat pane, which delegates cosine ANN to
-LanceDB's native indexer (no separate HNSW blob to keep warm).
+the `Arc<Index>` with the chat pane, which delegates cosine KNN to
+sqlite-vec (exact; no separate HNSW blob to keep warm). `/` on
+`notes/items` is the store's full-text search.
 
 ### Tab 6 — Notes
 
-Vector-searchable markdown notebook. Each note is a row in the
-`notes/items` LanceDB vector table, carrying title / body_md /
+Vector- and full-text-searchable markdown notebook. Each note is a row
+in the `notes/items` vector table (and the store's `fts_notes` index),
+carrying title / body_md /
 tags / pinned / category / attachments. The body is edited in an
 inline `kludge-buffer` popup with vim modes. Image attachments
 go to a sibling `notes/images` KV table keyed by sha256; refs in
@@ -190,7 +193,7 @@ flowchart TB
     runtime[kludge-core/runtime.rs<br/>tokio multi-thread runtime]
     config[kludge-config<br/>the config document]
     rules[kludge-core/rules.rs<br/>rules document + project file — incl. AST lints]
-    storage[kludge-storage<br/>KvStore + VectorStore traits<br/>LanceStore impl + SledStore migrator]
+    storage[kludge-storage<br/>KvStore + VectorStore + TextSearch<br/>SqliteStore: sqlite-vec + FTS5<br/>3.x migrator + SledStore]
     term[kludge-core/term.rs<br/>portable-pty + vt100 + tui-term]
 
     subgraph tabcrates[crates/kludge-tab-*]
@@ -212,7 +215,7 @@ flowchart TB
         manager[lib.rs<br/>AgentManager<br/>UserMsg / AgentEvent]
         acp[acp.rs / ollama.rs / echo.rs<br/>per-backend adapters]
         embeddings[embeddings.rs<br/>EmbeddingClient + router]
-        index[index.rs<br/>LanceDB chunks + multi-hop]
+        index[index.rs<br/>vec0 chunks + multi-hop]
         plan[plan.rs<br/>Plan / PlanStep / extract_plan]
         router[router.rs<br/>rules + role tiebreak]
         coder[coder/<br/>Coder + decomposer + step_dag + prompts]
@@ -252,8 +255,8 @@ flowchart TB
 `Arc<Index>` is constructed once in `app.rs` and shared between the
 chat pane (writes via `!index`, reads for `!search` / `!agent` —
 including the multi-hop layer) and the DB tab (read-only browser
-+ vector search). LanceDB handles ANN indexing natively, so the
-"warm cache" concern from the old HNSW design is gone.
++ vector search). sqlite-vec answers the cosine KNN exactly from the
+file, so the "warm cache" concern from the old HNSW design is gone.
 
 ## Data flow: a key press
 
@@ -286,17 +289,27 @@ short `crossterm::event::poll` timeout so a quiet UI still advances).
 
 ## Persistence
 
-All tables live in a single LanceDB store at `~/.kludge/lance/`
-(override with `KLUDGE_LANCE_PATH`). The store exposes two trait
-surfaces — `KvStore` (binary key → binary value) and `VectorStore`
-(id + embedding + payload_json) — backed by the same underlying
-LanceDB connection.
+All tables live in one SQLite file, `~/.kludge/kludge.db` (override
+with `KLUDGE_DB_PATH`; WAL journal, one writer connection and a few
+readers). The store exposes three trait surfaces — `KvStore` (binary
+key → binary value: rows of one `kv(tbl, key, value)` table),
+`VectorStore` (id + embedding + payload JSON: a sqlite-vec `vec0` table
+per vector table, exact cosine KNN) and `TextSearch` (FTS5 indexes the
+store keeps in step with `notes/items` and `http/history` +
+`http/history_body`). Schema and details: `crates/kludge-storage/CLAUDE.md`.
+
+4.0 replaced the LanceDB directory (`~/.kludge/lance/`) with this file:
+the first 4.0 start copies every table, verifies every row and 20
+vector searches per table, and keeps the old directory as
+`~/.kludge/lance.bak-<time>/` (`kludge migrate-lance` by hand, `kludge
+db restore-lance` to put a backup back). The old reader is the cargo
+feature `lance-migrate`, default-on in 4.0.x only.
 
 | Subsystem     | Table                     | Kind   | Notes                                              |
 | ------------- | ------------------------- | ------ | -------------------------------------------------- |
 | HTTP client   | `http/collections`        | KV     | One blob per collection (vars + requests)          |
 |               | `http/envs`               | KV     | Named variable sets + per-env cookie jar           |
-|               | `http/history`            | KV     | Per-send log keyed by epoch micros (cap 1024)      |
+|               | `http/history`            | KV     | Per-send log keyed by epoch micros (cap 1024); full-text indexed with `http/history_body` |
 |               | `http/meta`               | KV     | `active_env` pointer                               |
 | Editor tab    | `editor/workspaces`       | KV     | Named buffer + split + explorer snapshots          |
 |               | `editor/breakpoints`      | KV     | DAP breakpoints per file                           |
@@ -304,7 +317,7 @@ LanceDB connection.
 | Coder index   | `coder/index/chunks`      | vector | One row per chunk (id · embedding · payload_json)  |
 |               | `coder/index/meta`        | KV     | Per-file mtime + chunk-id list (incremental re-embed) and the `dir_map` snapshot captured during `!index` |
 | Coder runs    | `coder/runs`              | KV     | Persisted `PersistedRun` records (incl. in-flight resume payload) for `!runs` / `!resume` |
-| Notes         | `notes/items`             | vector | One row per note (title · body_md · tags · pinned · category · attachments) |
+| Notes         | `notes/items`             | vector | One row per note (title · body_md · tags · pinned · category · attachments); full-text indexed (`fts_notes`) |
 |               | `notes/images`            | KV     | Raw image bytes keyed by sha256 (referenced from `notes/items` via `kludge://image/<id>`) |
 
 The DB tab (tab 5) discovers all of the above via the store's
@@ -319,7 +332,7 @@ Config files live next to the DB:
 
 | Path                                  | Purpose                            |
 | ------------------------------------- | ---------------------------------- |
-| `~/.kludge/lance/` `config/docs`      | Config documents: config / keymaps / debug / rules / profile:<name> (+ `config/history`) |
+| `~/.kludge/kludge.db` `config/docs`   | Config documents: config / keymaps / debug / rules / profile:<name> (+ `config/history`) |
 | `<repo>/.kludge/rules.toml`           | Project rules (override user)      |
 
 ## Threading model
@@ -335,12 +348,15 @@ Config files live next to the DB:
 
 - **Ratatui over cursive/tui-rs forks** — actively maintained, idiomatic
   immediate-mode model fits a chat-driven app well.
-- **LanceDB over sled or sqlite** — single embedded store backs both
-  KV-shaped tables (small JSON blobs per row) and vector-shaped
-  tables (cosine ANN over embedding columns). No schema migrations
-  needed up front; native ANN replaces the v0-era `instant-distance`
-  HNSW + brute-force fallback. (sled is kept around for the
-  `kludge migrate-sled` import path; not used at runtime.)
+- **SQLite (+ sqlite-vec + FTS5) over LanceDB** (4.0) — kludge's store
+  is a few dozen small KV tables and two vector tables read and written
+  a row at a time. LanceDB, built for columnar bulk scans, cost the
+  longest builds and the biggest dependency set, an async API behind a
+  sync trait, and a compaction story (every write a new version). One
+  SQLite file answers row-at-a-time calls in microseconds, sqlite-vec
+  gives exact cosine KNN for the index sizes kludge has, and FTS5 adds
+  the full-text search the Notes and HTTP history `/` use. (sled is
+  kept for the `kludge migrate-sled` import path; not used at runtime.)
 - **Chat as a sibling, not a tab** — the chat pane has to be reachable while
   any tab is focused; making it a tab would force the user to leave their
   work to talk to it.

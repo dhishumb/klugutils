@@ -2,12 +2,13 @@
 //! credentials and run one read-only probe per configured service
 //! (`kludge_tab_cloud::check`; Lambda `ListFunctions`, or `GetFunction`
 //! of each `LAMBDA_FUNCTIONS` name; with `VAULT_ADDRESS`, the Vault
-//! login and a top-level `LIST`). Opens LanceDB directly (no server
+//! login and a top-level `LIST`). Opens the store directly (no server
 //! needed): stored temporary credentials (`cloud/creds`) are used while
 //! valid, else the login runs and its set is stored - the only write.
 //!
 //! `kludge cloud logout [profile] | --all` removes stored credentials
-//! (and compacts the table, so they leave the old Lance versions too);
+//! (and compacts the table, handing the freed pages back - the rows are
+//! zeroed on delete);
 //! through the server when one is up, so its sessions drop their copies.
 //!
 //! `kludge cloud valkey list | add <name> --aws|--manual --host <h>
@@ -16,8 +17,8 @@
 //! [--tls|--no-tls] [--timeout <ms>] [--db <n>] | add <name> <url>
 //! [--aws|--manual] | rm
 //! <name>` manages the Valkey connections: `[manual]` rows in
-//! `cloud/valkey` straight in LanceDB (tables are opened per call, so a
-//! running server's sessions see the change on their next read: `R` in
+//! `cloud/valkey` straight in the store (read per call, so a running
+//! server's sessions see the change on their next read: `R` in
 //! the Valkey view, the next entry); `--aws --iam` is an
 //! `ELASTICACHE_CACHES` entry of the active profile instead (through the
 //! server's `EnvPut` when one runs), and `--aws` with a password a
@@ -32,7 +33,7 @@ use std::time::SystemTime;
 
 use color_eyre::eyre::eyre;
 use kludge_ipc::DbOp;
-use kludge_storage::{ConfigStore, EnvStore, KvStore, LanceStore};
+use kludge_storage::{ConfigStore, EnvStore, KvStore};
 use kludge_tab_cloud::Backends;
 use kludge_tab_cloud::auth::{CloudEnv, CredCache, CredStore};
 use kludge_tab_cloud::check::{self, ValkeyPick};
@@ -600,9 +601,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
         (Some("check"), rest) if check_args(rest).is_some() => {
             let (profile, pick) = check_args(rest).unwrap_or_default();
-            let lance =
-                LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
-            let kv: Arc<dyn KvStore> = Arc::new(lance);
+            let kv: Arc<dyn KvStore> = crate::config_cmd::open_db()?.kv;
             // The CLI's own hub (no server here): its clients and pool.
             let hub = kludge_tab_cloud::hub::CloudHub::new(kv.clone());
             let (text, code) =
@@ -616,15 +615,14 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             Ok(())
         }
         (Some("valkey"), rest) => {
-            let lance =
-                LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
+            let kv = crate::config_cmd::open_db()?.kv;
             let stdin = || std::io::read_to_string(std::io::stdin());
             let how = if crate::server::server_running() {
                 ProfileWrites::Server
             } else {
                 ProfileWrites::Direct
             };
-            match valkey_text_with(Arc::new(lance), rest, stdin, how) {
+            match valkey_text_with(kv, rest, stdin, how) {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())
@@ -644,9 +642,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
                 }
                 p => Logout::Profile(p.map(str::to_string)),
             };
-            let lance =
-                LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
-            let kv: Arc<dyn KvStore> = Arc::new(lance);
+            let kv: Arc<dyn KvStore> = crate::config_cmd::open_db()?.kv;
             let text = if crate::server::server_running() {
                 // The server's sessions hold copies in memory: its write
                 // tells them (`cloud_creds_generation`).
@@ -736,7 +732,7 @@ mod tests {
     /// exit code, an unknown profile; no value printed, no network.
     #[test]
     fn check_reports_and_exit_codes() {
-        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-check");
+        let (kv, dir) = crate::config_hub::tests::temp_store("cloud-check");
         let rt = crate::app::test_support::runtime();
         let full = [
             ("AWS_REGION", "us-east-1"),
@@ -822,7 +818,7 @@ mod tests {
     /// ones, and the argument parser.
     #[test]
     fn valkey_connections_from_the_cli() {
-        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-valkey");
+        let (kv, dir) = crate::config_hub::tests::temp_store("cloud-valkey");
         let rt = crate::app::test_support::runtime();
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let no_stdin =
@@ -1121,7 +1117,7 @@ mod tests {
     /// `[manual]`) and says so; the next says nothing.
     #[test]
     fn valkey_cli_converts_typed_aws_rows_once() {
-        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-convert");
+        let (kv, dir) = crate::config_hub::tests::temp_store("cloud-convert");
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let no_stdin =
             || -> std::io::Result<String> { panic!("stdin read without --password-stdin") };
@@ -1177,7 +1173,7 @@ mod tests {
     /// in again), `--all` every row; startup's prune drops expired rows.
     #[test]
     fn check_uses_stored_credentials_and_logout_removes_them() {
-        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-stored");
+        let (kv, dir) = crate::config_hub::tests::temp_store("cloud-stored");
         let rt = crate::app::test_support::runtime();
         let (script, n) = kludge_tab_cloud::mock::login_script(&dir.join("login"), "0", 0);
         let cmd = script.display().to_string();
@@ -1250,7 +1246,7 @@ mod tests {
     /// without `--aws --iam`.
     #[test]
     fn valkey_serverless_flag() {
-        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-serverless");
+        let (kv, dir) = crate::config_hub::tests::temp_store("cloud-serverless");
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let no_stdin =
             || -> std::io::Result<String> { panic!("stdin read without --password-stdin") };
@@ -1301,7 +1297,7 @@ mod tests {
     /// bucket / table and says so.
     #[test]
     fn valkey_cache_flag_and_the_scoped_check() {
-        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-cache");
+        let (kv, dir) = crate::config_hub::tests::temp_store("cloud-cache");
         let rt = crate::app::test_support::runtime();
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let no_stdin =

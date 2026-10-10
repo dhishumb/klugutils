@@ -155,7 +155,8 @@ kludge server restart
 
 **`timed out waiting for the kludge server to start`** — the daemon
 failed during startup. It logs to `~/.kludge/server.log`; the usual
-causes are a LanceDB directory another process still holds, or a
+causes are a failed 3.x store migration (the chat pane and the log say
+why; `kludge migrate-lance` retries), or a
 bad `[router.embeddings]` backend. `kludge --standalone` runs
 single-process and will surface the same error inline.
 
@@ -206,7 +207,7 @@ the models directory across.
 
 Config is not a file any more. The documents `config`, `keymaps`,
 `debug`, `rules` and `profile:<name>` are rows in the database at
-`~/.kludge/lance/`, each with its last 20 versions kept. The install
+`~/.kludge/kludge.db`, each with its last 20 versions kept. The install
 seeds nothing; the first server start creates the database, and a
 document you never saved loads its built-in default.
 

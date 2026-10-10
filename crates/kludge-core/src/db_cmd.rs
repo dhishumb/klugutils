@@ -1,8 +1,9 @@
 //! `kludge db list | delete | drop | compact | clear-history |
-//! clear-index | vacuum` - look after the LanceDB store.
+//! clear-index | vacuum` - look after the store (`~/.kludge/kludge.db`,
+//! one SQLite file).
 //!
-//! Reads (`list`, the counts a confirmation shows) go straight to
-//! LanceDB. Writes go through the running server when there is one
+//! Reads (`list`, the counts a confirmation shows) go straight to the
+//! database. Writes go through the running server when there is one
 //! (`ClientMsg::DbOp` -> [`perform`]), so its open handles and every
 //! session see them; without one they run here, on a directly opened
 //! store. Every destructive command first prints what it will do and
@@ -12,11 +13,10 @@
 //! user's config and profiles: `drop` refuses them without `--force`,
 //! and so does [`perform`] on the server side.
 //!
-//! Why `compact` matters: a LanceDB write never rewrites a file - a
-//! delete adds a version that stops referencing rows, and every save of
-//! a config document or a profile is a new version. The old versions'
-//! files stay until `compact` (compaction + pruning every version but the
-//! latest) removes them.
+//! `compact` hands the pages deleted rows freed back to the file system
+//! (`PRAGMA incremental_vacuum` for one table, `VACUUM` - the file
+//! rewritten - for all); deleted rows' bytes are zeroed at delete time
+//! (`secure_delete`), so compaction only gives space back.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Arc;
@@ -25,7 +25,6 @@ use color_eyre::eyre::eyre;
 use kludge_ipc::DbOp;
 use kludge_storage::{
     CompactReport, DOCS_TABLE, ENV_HISTORY_TABLE, ENV_PROFILES_TABLE, HISTORY_TABLE, KvStore,
-    LanceStore,
 };
 
 /// Tables `drop` refuses without `--force`: they hold the user's config.
@@ -153,9 +152,29 @@ pub(crate) fn list_lines(kv: &dyn KvStore) -> Result<Vec<String>, String> {
     let orphans = kv.orphans()?;
     if !orphans.is_empty() {
         out.push(format!(
-            "{} table dir(s) with no readable version: {} (`kludge db vacuum`)",
+            "{} leftover(s) of tables that are gone: {} (`kludge db vacuum`)",
             orphans.len(),
             orphans.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+/// `db list`'s tail for the SQLite store: the full-text indexes (derived
+/// from their tables, so not droppable) and the file's size.
+pub(crate) fn file_lines(db: &kludge_storage::SqliteStore) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (name, rows, bytes) in db.text_index_stats()? {
+        out.push(format!(
+            "{name}: {rows} row(s), {} of text (full-text index)",
+            human_bytes(bytes)
+        ));
+    }
+    if let Some(p) = db.path() {
+        out.push(format!(
+            "{}: {} on disk (with its write-ahead log)",
+            p.display(),
+            human_bytes(db.size_on_disk())
         ));
     }
     Ok(out)
@@ -223,7 +242,7 @@ fn index_tables(kv: &dyn KvStore) -> Result<Vec<String>, String> {
 fn compact_line(r: &CompactReport) -> String {
     match (r.bytes_before, r.bytes_after) {
         (Some(b), Some(a)) => format!(
-            "compacted `{}`: {} -> {} ({} old version(s) removed)",
+            "compacted `{}`: {} -> {} ({} free page(s) released)",
             r.table,
             human_bytes(b),
             human_bytes(a),
@@ -257,10 +276,10 @@ pub(crate) fn describe(kv: &dyn KvStore, op: &DbOp) -> Result<String, String> {
         }
         DbOp::Drop { table, .. } => {
             let rows = kv.len(table)?;
-            format!("drop table `{table}` ({rows} row(s)) - rows, versions and its directory")
+            format!("drop table `{table}` ({rows} row(s))")
         }
         DbOp::Compact { table: Some(t) } => format!("compact `{t}`"),
-        DbOp::Compact { table: None } => "compact every table".into(),
+        DbOp::Compact { table: None } => "compact the database (VACUUM)".into(),
         DbOp::ClearHistory { which, keep } => {
             let v = history_victims(kv, which.as_deref(), *keep)?;
             let parts: Vec<String> = v
@@ -287,7 +306,7 @@ pub(crate) fn describe(kv: &dyn KvStore, op: &DbOp) -> Result<String, String> {
         DbOp::Vacuum => {
             let o = kv.orphans()?;
             format!(
-                "remove {} table dir(s) with no readable version{}",
+                "remove {} leftover(s) of tables that are gone{}",
                 o.len(),
                 if o.is_empty() {
                     String::new()
@@ -346,12 +365,7 @@ pub(crate) fn perform(kv: &dyn KvStore, op: &DbOp) -> Result<Vec<String>, String
             for r in &rs {
                 out.push(compact_line(r));
             }
-            out.push(format!(
-                "total: {} -> {} ({} tables)",
-                human_bytes(b),
-                human_bytes(a),
-                rs.len()
-            ));
+            out.push(format!("total: {} -> {}", human_bytes(b), human_bytes(a)));
         }
         DbOp::ClearHistory { which, keep } => {
             for (t, keys) in history_victims(kv, which.as_deref(), *keep)? {
@@ -377,7 +391,7 @@ pub(crate) fn perform(kv: &dyn KvStore, op: &DbOp) -> Result<Vec<String>, String
         }
         DbOp::Vacuum => {
             let gone = kv.vacuum_orphans()?;
-            out.push(format!("removed {} table dir(s)", gone.len()));
+            out.push(format!("removed {} leftover(s)", gone.len()));
             out.extend(gone.into_iter().map(|n| format!("  {n}")));
         }
     }
@@ -423,7 +437,7 @@ fn flags(args: &[String]) -> color_eyre::Result<Flags> {
     Ok(f)
 }
 
-fn ask(prompt: &str) -> Option<String> {
+pub(crate) fn ask(prompt: &str) -> Option<String> {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
@@ -432,11 +446,16 @@ fn ask(prompt: &str) -> Option<String> {
 }
 
 /// Run `kludge db <args>`.
-pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
+pub fn run(args: &[String]) -> color_eyre::Result<()> {
     let sub = args.first().map(String::as_str);
     if matches!(sub, None | Some("--help") | Some("-h") | Some("help")) {
         print_help();
         return Ok(());
+    }
+    if let Some(s) = sub
+        && crate::migrate::is_restore_subcommand(s)
+    {
+        return crate::migrate::run_restore(&args[1..]);
     }
     let f = flags(&args[1..])?;
     let pos: Vec<&str> = f.pos.iter().map(String::as_str).collect();
@@ -465,11 +484,16 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             return Err(eyre!("db: unknown or malformed subcommand - see above"));
         }
     };
-    let lance = LanceStore::open_default(rt).map_err(|e| eyre!("lance open: {e}"))?;
-    let kv: Arc<dyn KvStore> = Arc::new(lance);
+    let opened = crate::config_cmd::open_db()?;
+    let kv: Arc<dyn KvStore> = opened.kv.clone();
     let Some(op) = op else {
         for l in list_lines(&*kv).map_err(|e| eyre!(e))? {
             println!("{l}");
+        }
+        if let Some(db) = &opened.sqlite {
+            for l in file_lines(db).map_err(|e| eyre!(e))? {
+                println!("{l}");
+            }
         }
         return Ok(());
     };
@@ -488,6 +512,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
     }
     let lines = if crate::server::server_running() {
         drop(kv);
+        drop(opened);
         crate::client::db_op(op)?
     } else {
         perform(&*kv, &op).map_err(|e| eyre!("db: {e}"))?
@@ -500,20 +525,25 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
 fn print_help() {
     eprintln!(
-        "kludge db - look after the LanceDB store (~/.kludge/lance, $KLUDGE_LANCE_PATH)\n\
+        "kludge db - look after the store (~/.kludge/kludge.db, $KLUDGE_DB_PATH)\n\
          \n\
          USAGE:\n  \
-             kludge db list                        Tables: rows, size on disk; the total.\n  \
+             kludge db list                        Tables: rows, bytes; the full-text\n                                        indexes; the file's size.\n  \
              kludge db delete <table> <key> [--prefix]\n                                        Delete a row (every row whose key starts\n                                        with <key>, with --prefix).\n  \
              kludge db drop <table> [--force]      Drop a table. A table with rows needs its\n                                        name typed; config/docs and env/profiles\n                                        need --force.\n  \
-             kludge db compact [table]             Merge files, prune old versions: where the\n                                        space deleted rows held comes back.\n  \
+             kludge db compact [table]             Give the space deleted rows held back to\n                                        the file system (no table: VACUUM).\n  \
              kludge db clear-history [config|profiles|http] [--keep N]\n                                        Keep the newest N (5) history rows per\n                                        document / profile / of the HTTP log.\n  \
              kludge db clear-index                 Empty the coder index (`!index` rebuilds).\n  \
-             kludge db vacuum                      Remove table dirs with no readable version.\n\
+             kludge db vacuum                      Remove leftovers of tables that are gone.\n  \
+             kludge db {restore}             Put an old-store backup back (see below).\n\
          \n\
          Destructive commands print what they will do, then need `y` typed (a\n\
          terminal) or --yes (a script). With a server running they run through\n\
-         it, so every session sees the result."
+         it, so every session sees the result.\n\
+         \n\
+         {restore_help}",
+        restore = crate::migrate::restore_usage(),
+        restore_help = crate::migrate::restore_help(),
     );
 }
 
@@ -601,7 +631,7 @@ mod tests {
     }
 
     fn kv(tag: &str) -> (Arc<dyn KvStore>, std::path::PathBuf) {
-        crate::config_hub::tests::temp_lance(tag)
+        crate::config_hub::tests::temp_store(tag)
     }
 
     #[test]

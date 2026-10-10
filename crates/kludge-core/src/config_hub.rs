@@ -343,11 +343,10 @@ impl ConfigHub {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn temp_lance(tag: &str) -> (KvHandle, PathBuf) {
+    pub(crate) fn temp_store(tag: &str) -> (KvHandle, PathBuf) {
         let dir = crate::search::test_dir(&format!("cfghub-{tag}"));
-        let rt = crate::app::test_support::runtime();
-        let lance = kludge_storage::LanceStore::open(dir.join("lance"), rt).expect("lance");
-        (Arc::new(lance), dir)
+        let db = kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite");
+        (Arc::new(db), dir)
     }
 
     fn as_value(c: &Config) -> toml::Value {
@@ -358,7 +357,7 @@ pub(crate) mod tests {
     /// writing a row; an override file still wins.
     #[test]
     fn empty_store_loads_the_defaults_and_an_override_wins() {
-        let (kv, dir) = temp_lance("defaults");
+        let (kv, dir) = temp_store("defaults");
         let hub = ConfigHub::open(kv.clone(), None, Overrides::default());
         let (want, _) = Config::load_from(DEFAULT_TOML, &|_| Ok(None));
         assert_eq!(as_value(&hub.config()), as_value(&want));
@@ -398,7 +397,7 @@ pub(crate) mod tests {
         if std::env::var_os("KLUDGE_PROFILE").is_some() {
             return;
         }
-        let (kv, dir) = temp_lance("profile");
+        let (kv, dir) = temp_store("profile");
         let store = ConfigStore::new(kv.clone());
         store
             .save(
@@ -418,7 +417,7 @@ pub(crate) mod tests {
 
     #[test]
     fn put_validates_saves_and_bumps_the_generation() {
-        let (kv, dir) = temp_lance("put");
+        let (kv, dir) = temp_store("put");
         let hub = ConfigHub::open(kv, None, Overrides::default());
         let g0 = hub.generation();
         let err = hub

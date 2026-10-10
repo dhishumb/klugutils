@@ -494,7 +494,7 @@ store is memory-only — unsaved work still dies with the server.
   the Editor tab.
 - **`Buffer::scratch_host_persisted(label, initial_text)`** —
   in-memory only, no file path. Caller persists via its own
-  storage (e.g. Notes upserts to LanceDB on `:wq`). Used by Notes,
+  storage (e.g. Notes upserts to the store on `:wq`). Used by Notes,
   Git commit message, PR body, the HTTP tab's body / script editor.
 - **`Buffer::scratch_with_text(label, text, ext)`** — an ordinary
   scratch (like `:enew`) that starts clean with `text` and the `ext`

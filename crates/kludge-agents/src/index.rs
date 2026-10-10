@@ -2,10 +2,9 @@
 //!
 //! Walks the repo (gitignore-aware via the `ignore` crate), chunks text
 //! files into overlapping windows, embeds each chunk via the shared
-//! `EmbeddingClient`, and persists them as rows in a LanceDB vector
-//! table. Search is delegated to `VectorStore::search` — LanceDB
-//! builds and uses its own ANN index, so we no longer carry our own
-//! HNSW.
+//! `EmbeddingClient`, and persists them as rows in a vector table.
+//! Search is delegated to `VectorStore::search` (sqlite-vec's exact
+//! cosine KNN), so we no longer carry our own HNSW.
 //!
 //! Metadata (per-file `mtime` + chunk id list for incremental
 //! re-embed, plus the persisted directory snapshot) still lives in a
@@ -114,7 +113,7 @@ const MULTIHOP_MAX_SYMBOLS: usize = 6;
 pub const MAX_FILTERED_FETCH: usize = 4_000;
 
 /// Payload columns stored alongside the embedding in the chunks vector
-/// table. Kept as JSON for v1 — schema-aware Lance columns are a
+/// table. Kept as JSON for v1 — typed columns are a
 /// follow-up if performance ever matters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ChunkPayload {
@@ -519,8 +518,8 @@ impl Index {
         })
     }
 
-    /// Top-k cosine search via the VectorStore backend (LanceDB does
-    /// its own ANN under the hood). Returns `score = 1.0 - distance`
+    /// Top-k cosine search via the VectorStore backend (an exact KNN
+    /// in sqlite-vec). Returns `score = 1.0 - distance`
     /// to keep the original "higher is better" semantic that the
     /// transcript renderer expects.
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<Hit>, String> {
@@ -1105,11 +1104,10 @@ mod root_tests {
     }
 
     fn index(rt: &tokio::runtime::Runtime) -> Index {
-        let lance =
-            Arc::new(kludge_storage::LanceStore::open(tmp("lance"), rt.handle().clone()).unwrap());
+        let db = Arc::new(kludge_storage::SqliteStore::open(tmp("store").join("kludge.db")).unwrap());
         Index::open(
-            lance.clone(),
-            lance,
+            db.clone(),
+            db,
             Arc::new(EmbeddingClient::with_fake_model(
                 Duration::ZERO,
                 Duration::ZERO,

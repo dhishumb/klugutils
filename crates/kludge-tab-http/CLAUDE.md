@@ -724,8 +724,8 @@ cache (`http/oauth_tokens`, key `oauth::manual_cache_key`: a SHA-256 of
 the resolved token URL, client, secret, grant, scope, user, password)
 and stores what it refreshed there, so another tab / session with the
 same config takes it. KV calls from the worker go through
-`spawn_blocking` (`LanceStore` `block_on`s, which panics on a runtime
-thread).
+`spawn_blocking` (store calls are blocking file I/O: never on a
+runtime thread).
 
 **Token presets** (`oauth.rs` bottom half; the engine is the
 `kludge-oauth` crate - read its CLAUDE.md). There is no preset table: a
@@ -842,7 +842,7 @@ fails the send); a `401` runs `second_round_auth` (Digest:
 `digest::challenges` -> `authorization`; NTLM: `challenge_in` ->
 `parse_challenge` -> `authenticate`), drains the 401's body (the NTLM
 connection goes back to the pool) and sends once more. MD5 comes from
-`md-5` (in the tree via lance); MD4 is `ntlm::md4` (RFC 1320).
+`md-5`; MD4 is `ntlm::md4` (RFC 1320).
 `curl.rs` writes `--digest` / `--ntlm` / `--aws-sigv4`, Bruno's
 `auth:digest` / `auth:ntlm` / `auth:awsv4` import / export
 (`bruno::bru_mode`), Postman / Insomnia read and write them. The Auth
@@ -881,7 +881,14 @@ out) writes the entry and the capped body, trims both tables.
 `open_history` loads every entry (small rows) and builds `HistState {
 query, filter, coll, shown, hay, confirm_clear }`; `hay_of` is the
 lowercased search text, `filter_indices` the search (every word, the
-collection). `load_history_entry` fills the tab (`fill_from_request!`)
+collection). Since 4.0 `refilter_history` adds the store's full-text
+matches (`text_matches`: `KvStore::text_search` -> `search(http/history,
+q, 1000)` over method, URL, status and the kept body - FTS5, kept in
+step by the store on every put / delete of `http/history` and
+`http/history_body`), so `/` finds a word in a response body; such a row
+shows ` ~ <snippet>` when the line itself does not match
+(`hist.snippets`). Test: `history::tests::search_reaches_the_bodies_through_the_store`.
+`load_history_entry` fills the tab (`fill_from_request!`)
 and the response (`body_of`). `history_of_request(n, url)`: this
 request's entries with a response. Measured (`probe_history_search`,
 release): see the plan's Measurement.

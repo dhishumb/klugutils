@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -115,6 +115,8 @@ pub struct ServerStatus {
     pub model: ModelStatus,
     /// Threads in the server process right now (0 when unknown).
     pub threads: u32,
+    /// The store: the database file and its size (empty when unknown).
+    pub store: String,
 }
 
 /// Work the server needs the *client* to perform, because it needs a
