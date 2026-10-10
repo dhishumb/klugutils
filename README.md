@@ -67,6 +67,9 @@ per-install key in `~/.hoarder/.key`.
   Bitwarden, Keychain Access) are never recorded.
 - **Encrypted persistence** — `history.json`, `permanent.json`, and
   `secrets.json` are XChaCha20-Poly1305 blobs on disk.
+- **Paste on select (optional)** — Hoarder can also send the `⌘v`
+  keystroke itself (Settings → Paste; needs Accessibility). Off by
+  default: selecting copies, you paste.
 - **Focus restoration** — pastes land in the app you were in before
   opening the popup, not the terminal that launched Hoarder.
 
@@ -159,7 +162,8 @@ open -a Hoarder     # or: hoarder &
    clipboard but the paste itself won't fire, and the popup shows a
    banner that opens the right Settings pane.
 2. Press **`⌃⇧v`** to open the popup.
-3. Copy some text, hit `⌃⇧v` again, arrow-down to it, **`⏎`** to paste.
+3. Copy some text, hit `⌃⇧v` again, arrow-down to it, **`⏎`** — you are
+   back in your app with it on the clipboard; **`⌘v`** pastes it.
 
 A tray icon appears in the menubar: left-click toggles the popup,
 right-click offers *Quit Hoarder*. Settings lives inside the popup via

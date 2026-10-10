@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.5.0 — 2026-10-10
+
+- **Selecting an item now copies it and returns you to your app; you
+  paste with `⌘v`.** The synthesized paste keystroke is off by default
+  because it kept landing in the wrong place (or nowhere, without the
+  Accessibility grant). Enter, click and the slot hotkeys all behave this
+  way. Turn **Settings → Paste → "Paste on select"** on to get the old
+  one-motion paste back; the Accessibility banner and launch prompt only
+  appear in that mode.
+- **Secrets without the keystroke:** the secret waits on the clipboard
+  for your `⌘v`, then the previous clipboard text is put back (or the
+  clipboard cleared) after 30 s or as soon as you copy something else.
+  Capture still skips the secret.
+- **Fix: focus never returned to Plyterm** (and any app launched through
+  a shim script): macOS reported it with no pid, so the hand-back gave
+  up. Hoarder now asks the window server who owns the front window, and
+  if the previous app still can't be named or refuses activation, it
+  deactivates itself so AppKit brings the previous app back.
+
 ## v2.4.5 — 2026-10-09
 
 - **Fix: Enter / click put the item on the clipboard but never pasted.**

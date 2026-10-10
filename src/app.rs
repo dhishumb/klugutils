@@ -595,7 +595,9 @@ impl HoarderApp {
         )
         .size(11.0)
         .color(pal.accent);
-        let r = ui.add(egui::Label::new(text).sense(Sense::click()).selectable(false));
+        let r = ui
+            .add(egui::Label::new(text).sense(Sense::click()).selectable(false))
+            .on_hover_text("Or turn off \"Paste on select\" in Settings and paste with ⌘v yourself.");
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -774,7 +776,7 @@ impl eframe::App for HoarderApp {
                     return;
                 }
                 self.draw_header(ui, &pal);
-                if !self.accessibility_ok {
+                if self.cfg.paste_on_select && !self.accessibility_ok {
                     self.draw_permission_banner(ui, &pal);
                 }
                 if let Some(i) = self.draw_list(ui, &pal, &items) {

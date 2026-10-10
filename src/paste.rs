@@ -1,5 +1,6 @@
-//! Put text on the clipboard and synthesize the paste chord into whatever
-//! app had focus before the popup opened. Blocking; run it on a thread.
+//! Put text on the clipboard, hand focus back to whatever app had it
+//! before the popup opened and — if `paste_on_select` is on — synthesize
+//! the paste chord there. Blocking; run it on a thread.
 
 use std::thread;
 use std::time::Duration;
@@ -7,7 +8,11 @@ use std::time::Duration;
 use clipboard_rs::{Clipboard, ClipboardContext};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-use crate::focus;
+use crate::{config, focus};
+
+/// How long a secret stays on the clipboard waiting for the user's own
+/// ⌘v when the paste keystroke is not synthesized.
+const SECRET_LINGER: Duration = Duration::from_secs(30);
 
 /// The caller hides the popup (a viewport command, applied after the
 /// current frame) and calls this on a worker thread. With `restore_focus`
@@ -16,6 +21,7 @@ use crate::focus;
 /// Hoarder is still the active app when the keystroke fires and the paste
 /// goes nowhere.
 pub fn paste_text(text: String, restore_focus: bool) {
+    let synth = config::get().paste_on_select;
     hand_back_focus(restore_focus);
 
     match ClipboardContext::new() {
@@ -31,6 +37,10 @@ pub fn paste_text(text: String, restore_focus: bool) {
         }
     }
 
+    if !synth {
+        eprintln!("hoarder: item on the clipboard; paste with Cmd/Ctrl+v");
+        return;
+    }
     thread::sleep(Duration::from_millis(20));
 
     if let Err(e) = synthesize_paste() {
@@ -45,7 +55,10 @@ pub fn paste_text(text: String, restore_focus: bool) {
 /// Paste a secret without leaving a trace: capture is suppressed for
 /// the value, and whatever text was on the clipboard before is put back
 /// (or the clipboard is cleared) once the target app has taken the paste.
+/// Without the synthesized keystroke the secret waits on the clipboard
+/// for the user's own ⌘v — until the clipboard changes or 30 s pass.
 pub fn paste_secret(value: String, restore_focus: bool) {
+    let synth = config::get().paste_on_select;
     hand_back_focus(restore_focus);
 
     let ctx = match ClipboardContext::new() {
@@ -58,17 +71,32 @@ pub fn paste_secret(value: String, restore_focus: bool) {
     let previous = ctx.get_text().ok().filter(|t| !t.is_empty());
 
     crate::clipboard::suppress_capture_of(&value);
-    if let Err(e) = ctx.set_text(value) {
+    if let Err(e) = ctx.set_text(value.clone()) {
         eprintln!("hoarder: clipboard set_text failed: {e:?}");
         return;
     }
-    thread::sleep(Duration::from_millis(20));
-    if let Err(e) = synthesize_paste() {
-        eprintln!("hoarder: paste synth failed ({e}); secret is on the clipboard for 5 s");
-        thread::sleep(Duration::from_millis(5000));
+    if synth {
+        thread::sleep(Duration::from_millis(20));
+        if let Err(e) = synthesize_paste() {
+            eprintln!("hoarder: paste synth failed ({e}); secret is on the clipboard for 5 s");
+            thread::sleep(Duration::from_millis(5000));
+        } else {
+            // Give the target app time to read the pasteboard.
+            thread::sleep(Duration::from_millis(500));
+        }
     } else {
-        // Give the target app time to read the pasteboard.
-        thread::sleep(Duration::from_millis(500));
+        eprintln!(
+            "hoarder: secret on the clipboard; paste with Cmd/Ctrl+v (cleared after {} s)",
+            SECRET_LINGER.as_secs()
+        );
+        let deadline = std::time::Instant::now() + SECRET_LINGER;
+        while std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(500));
+            if ctx.get_text().ok().as_deref() != Some(value.as_str()) {
+                // The user copied something else; nothing of ours is left.
+                return;
+            }
+        }
     }
     match previous {
         Some(prev) => {

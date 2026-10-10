@@ -22,11 +22,23 @@ per-row decoration.
 hotkeys `⌃⇧1`–`⌃⇧9` still work but are not displayed: slot 1 is the first
 pinned item, then recent clips, then secrets.
 
-Clicking a row pastes it, the same as `Enter`. Clicking anywhere outside
+Clicking a row selects it, the same as `Enter`. Clicking anywhere outside
 the popup hides it.
 
 Hoarder uses Control as its leader on every platform, so nothing here
 changes on Windows; macOS just draws it as `⌃`.
+
+## Selecting and pasting
+
+`Enter` or a click puts the item on the clipboard, closes the popup and
+hands focus back to the app you came from. Press `⌘v` (`Ctrl+v` on
+Windows) there to paste. The slot hotkeys do the same without opening the
+popup.
+
+If you prefer one motion, turn on **Settings → Paste → "Paste on
+select"**: Hoarder then also sends the paste keystroke. On macOS that
+needs Accessibility permission; the popup shows a banner (click it to
+open the right Settings pane) until the grant is in place.
 
 ## Keybinds
 
@@ -36,7 +48,7 @@ changes on Windows; macOS just draws it as `⌃`.
 | --------------- | ----------------------------------------------------------------------- |
 | `Ctrl+Shift+c`   | Copy in the current app (sends ⌘c / Ctrl+c for you), so the whole flow stays on Control |
 | `Ctrl+Shift+v`   | Toggle the popup (rebindable in Settings)                               |
-| `Ctrl+Shift+1..9`| Paste slot N directly, no UI (explicitly bound item, else positional)   |
+| `Ctrl+Shift+1..9`| Copy slot N to the clipboard, no UI (bound item, else positional)      |
 
 ### Inside the popup (input focused)
 
@@ -44,7 +56,7 @@ changes on Windows; macOS just draws it as `⌃`.
 | --------------- | ----------------------------------------------------------------------- |
 | Type text       | Filter the list (case-insensitive substring on item text / secret label)|
 | `↑` / `↓`       | Move selection within the filtered list                                 |
-| `Enter`         | Paste the highlighted item (fetches from keychain if it's a secret)     |
+| `Enter`         | Select the highlighted item: copy it, return to your app (⌘v pastes)   |
 | `Esc`           | Hide the popup                                                          |
 | `Tab` / `⇧Tab`  | Cycle through the Clips, Pinned and Secrets tabs                        |
 | `Ctrl+p`         | Pin / unpin the highlighted clip                                        |
@@ -64,9 +76,10 @@ changes on Windows; macOS just draws it as `⌃`.
 
 ### Slot hotkeys
 
-`Ctrl+Shift+1`–`Ctrl+Shift+9` paste without opening the popup. By default
+`Ctrl+Shift+1`–`Ctrl+Shift+9` select a slot without opening the popup
+(copy it; with "Paste on select" also paste it). By default
 slot 1 is the first pinned item, then recent clips, then secrets. To make
-a slot always paste one specific item, highlight it in the Pinned or
+a slot always mean one specific item, highlight it in the Pinned or
 Secrets tab and press `Ctrl+N`: the row gets a `⌃⇧N` badge and that key is
 taken away from whatever had it. Press `Ctrl+N` again on the same item to
 unbind. On the Clips tab `Ctrl+N` pins the clip first.
@@ -188,10 +201,11 @@ All three are read at startup: **restart Hoarder** after changing them.
 - **Secret values never touch disk in plaintext.** They live in the OS
   keychain, fetched on demand.
 - **Secrets don't stay on the system clipboard.** Saving one clears the
-  clipboard if it still holds the value; pasting one restores whatever
-  was on the clipboard before (or clears it) about half a second after
-  the paste, and Hoarder does not record the secret while it passes
-  through.
+  clipboard if it still holds the value. Selecting one puts it on the
+  clipboard for your `⌘v`, then restores whatever was there before (or
+  clears it) after 30 s or as soon as you copy something else; with
+  "Paste on select" that happens half a second after the paste. Hoarder
+  does not record the secret while it passes through.
 - **Sensitive clipboard payloads are skipped at the source.** Password
   managers tag their clipboard items with community UTIs; Hoarder
   respects them before the text ever enters memory.

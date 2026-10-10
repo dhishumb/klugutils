@@ -85,6 +85,20 @@ impl Panel {
                     config::update(|c| c.margin_right = mr as i32);
                 }
 
+                section(ui, "Paste");
+                if ui
+                    .checkbox(&mut cfg.paste_on_select, "Paste on select (send the paste keystroke)")
+                    .on_hover_text(
+                        "Off: Enter / click / slot hotkey puts the item on the clipboard and returns \
+                         you to your app; press ⌘v (Ctrl+v) to paste. On: Hoarder also sends that \
+                         keystroke for you — needs Accessibility permission on macOS.",
+                    )
+                    .changed()
+                {
+                    let v = cfg.paste_on_select;
+                    config::update(|c| c.paste_on_select = v);
+                }
+
                 section(ui, "Capture");
                 let mut hs = cfg.history_size as i64;
                 if number_row(ui, "History size", &mut hs, 1, 1000, "Number of clipboard items to remember (FIFO).") {
@@ -155,7 +169,7 @@ impl Panel {
                     let v = cfg.copy_hotkey.clone();
                     config::update(|c| c.copy_hotkey = v);
                 }
-                if text_row(ui, "Slot modifier", &mut cfg.slot_modifier, "Ctrl+Shift · CmdOrCtrl+Shift  (+1…9 pastes a slot)") {
+                if text_row(ui, "Slot modifier", &mut cfg.slot_modifier, "Ctrl+Shift · CmdOrCtrl+Shift  (+1…9 selects a slot)") {
                     let v = cfg.slot_modifier.clone();
                     config::update(|c| c.slot_modifier = v);
                 }

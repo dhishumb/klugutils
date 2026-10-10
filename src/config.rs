@@ -38,6 +38,11 @@ pub struct Config {
     /// Clipboard payloads larger than this (in bytes) are not captured.
     /// Bounds memory: history is `history_size × max_entry_bytes` at worst.
     pub max_entry_bytes: usize,
+    /// Selecting an item (Enter / click / slot hotkey) also sends the OS
+    /// paste keystroke into the previous app. Off by default: the item
+    /// goes to the clipboard, focus returns to your app, you press ⌘v /
+    /// Ctrl+v. On macOS the keystroke needs the Accessibility grant.
+    pub paste_on_select: bool,
     /// Path last registered as the login item, so `autostart::sync_on_startup`
     /// can re-register when the binary moves (e.g. ~/.cargo/bin → /Applications).
     pub autostart_path: String,
@@ -67,6 +72,7 @@ impl Default for Config {
             slot_modifier: "Ctrl+Shift".into(),
             quit_hotkey: "Ctrl+Shift+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            paste_on_select: false,
             autostart_path: String::new(),
         }
     }

@@ -7,9 +7,10 @@ mod imp {
 
     #[allow(deprecated)]
     use objc2_app_kit::NSApplicationActivationOptions;
-    use objc2::runtime::NSObjectProtocol;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObjectProtocol};
     use objc2_app_kit::{NSApplication, NSRunningApplication, NSWorkspace};
-    use objc2_foundation::MainThreadMarker;
+    use objc2_foundation::{MainThreadMarker, NSArray, NSDictionary, NSString, ns_string};
 
     static PREV_PID: AtomicI32 = AtomicI32::new(0);
 
@@ -21,13 +22,68 @@ mod imp {
         let workspace = NSWorkspace::sharedWorkspace();
         if let Some(app) = workspace.frontmostApplication() {
             let pid = app.processIdentifier();
-            if pid != our_pid && pid != 0 {
-                PREV_PID.store(pid, Ordering::Relaxed);
-                eprintln!(
-                    "hoarder: previous app = {} (pid {pid})",
-                    app.localizedName().map(|n| n.to_string()).unwrap_or_default()
-                );
+            let name = app.localizedName().map(|n| n.to_string()).unwrap_or_default();
+            if pid == our_pid {
+                return;
             }
+            if pid > 0 {
+                PREV_PID.store(pid, Ordering::Relaxed);
+                eprintln!("hoarder: previous app = {name} (pid {pid})");
+                return;
+            }
+            // Apps launched through a shim script (Plyterm.app) report
+            // pid -1 here; ask the window server who owns the top window.
+            match frontmost_window_owner(our_pid) {
+                Some(pid) => {
+                    PREV_PID.store(pid, Ordering::Relaxed);
+                    eprintln!("hoarder: previous app = {name} (pid {pid}, via window list)");
+                }
+                None => eprintln!("hoarder: previous app = {name} with no pid; will deactivate instead"),
+            }
+        }
+    }
+
+    /// Owner pid of the frontmost normal-level window that isn't ours.
+    fn frontmost_window_owner(our_pid: i32) -> Option<i32> {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGWindowListCopyWindowInfo(
+                option: u32,
+                relative_to: u32,
+            ) -> *mut NSArray<NSDictionary<NSString, AnyObject>>;
+        }
+        const ON_SCREEN_ONLY: u32 = 1 << 0;
+        const EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+        // SAFETY: CGWindowListCopyWindowInfo returns a +1 CFArray (toll-free
+        // bridged to NSArray) or NULL; we take ownership of it.
+        let list = unsafe {
+            Retained::from_raw(CGWindowListCopyWindowInfo(
+                ON_SCREEN_ONLY | EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            ))
+        }?;
+        let int = |o: Option<Retained<AnyObject>>| -> i64 {
+            // SAFETY: the values under these keys are CFNumbers.
+            o.map_or(-1, |o| unsafe { objc2::msg_send![&*o, longLongValue] })
+        };
+        for dict in list.iter() {
+            if int(dict.objectForKey(ns_string!("kCGWindowLayer"))) != 0 {
+                continue;
+            }
+            let pid = int(dict.objectForKey(ns_string!("kCGWindowOwnerPID"))) as i32;
+            if pid > 0 && pid != our_pid {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    /// Last resort when the previous app can't be named: step down and
+    /// let AppKit activate whichever app was active before us.
+    fn deactivate() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).deactivate();
+            eprintln!("hoarder: deactivated; previous app should regain focus");
         }
     }
 
@@ -38,13 +94,15 @@ mod imp {
     /// caller yields first — and falls back to it otherwise.
     pub fn restore_prev_app() {
         let pid = PREV_PID.load(Ordering::Relaxed);
-        if pid == 0 {
+        if pid <= 0 {
+            deactivate();
             return;
         }
         let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(
             pid as libc::pid_t,
         ) else {
             eprintln!("hoarder: previous app pid {pid} is gone");
+            deactivate();
             return;
         };
         #[allow(deprecated)]
@@ -60,6 +118,9 @@ mod imp {
             app.activateWithOptions(opts)
         };
         eprintln!("hoarder: restore focus to pid {pid}: {}", if ok { "ok" } else { "refused" });
+        if !ok {
+            deactivate();
+        }
     }
 }
 

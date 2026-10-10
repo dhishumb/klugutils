@@ -76,9 +76,12 @@ fn main() {
     secrets::init();
     clipboard::start_capture();
     autostart::sync_on_startup();
-    // The paste keystroke needs the Accessibility grant. Ask now (the
-    // system dialog) rather than silently dropping the first paste.
-    if platform::accessibility_trusted(true) {
+    // The synthesized paste keystroke needs the Accessibility grant. When
+    // that mode is on, ask now (the system dialog) rather than silently
+    // dropping the first paste.
+    if !cfg.paste_on_select {
+        eprintln!("hoarder: paste on select is off; items go to the clipboard, you press Cmd/Ctrl+v");
+    } else if platform::accessibility_trusted(true) {
         eprintln!("hoarder: accessibility: trusted");
     } else {
         eprintln!(
