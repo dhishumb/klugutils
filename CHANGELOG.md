@@ -6,6 +6,18 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.34.0] — 2026-10-10
+
+### Upgrading
+
+`git pull && git checkout v3.34.0 && ./scripts/install.sh --upgrade`, then
+`kludge server restart` (protocol bump for the session switcher). Six
+passes in one release: editor pass 2 (every editable buffer is a full
+vim buffer), Git pass 2, Files pass + session switcher + update check,
+HTTP pass 2 (a `kludge-sigv4` crate now shared with Cloud), Cloud Lambda
+view (`5`), Notes vault / import / links. Keys that moved are listed
+under each section below.
+
 ### Added
 
 - **Git tab, second lazygit pass.** Log pane: `C` cherry-picks the
