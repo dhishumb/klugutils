@@ -221,13 +221,22 @@ it ever gets lost.
 hotkey is registered once at startup; the new string takes effect on the
 next launch.
 
-**The synthesized `Cmd+v` doesn't paste.** Grant Accessibility permission
-in System Settings → Privacy & Security → Accessibility. Until granted,
-Hoarder still writes the item to the clipboard — you can manually press
-`Cmd+v`. If it stopped working right after an upgrade, the build was not
-signed with the stable local certificate (`HOARDER_SKIP_CODESIGN=1`, or the
-cert creation failed): toggle Hoarder off and on in that Accessibility
-list.
+**The synthesized `Cmd+v` doesn't paste** (the item lands on the clipboard,
+but you have to press `Cmd+v` yourself). Hoarder lacks Accessibility
+permission. The popup shows a banner while that is the case; click it (or
+go to System Settings → Privacy & Security → Accessibility) and enable
+Hoarder. The banner clears the next time the popup opens. If Hoarder is
+already toggled on there and pastes still don't land, the entry is stale
+(an earlier build signed differently, e.g. `HOARDER_SKIP_CODESIGN=1`):
+
+```bash
+tccutil reset Accessibility com.dhishumb.hoarder
+```
+
+then enable it again when the dialog appears. `~/.hoarder/hoarder.log`
+(written when Hoarder is launched from Finder or the login item) says
+`accessibility: trusted` or `NOT trusted` at startup, and records each
+paste attempt.
 
 **`hoarder` exits immediately with "another instance is already running".**
 That's the single-instance lock (`~/.hoarder/hoarder.lock`). Use the one

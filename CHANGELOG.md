@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.4.5 — 2026-10-09
+
+- **Fix: Enter / click put the item on the clipboard but never pasted.**
+  The synthesized `⌘v` was being dropped because Hoarder's Accessibility
+  entry was stale (left over from earlier, differently-signed builds);
+  macOS shows the toggle as on and never prompts again, so the failure
+  was silent. Now:
+  - Hoarder asks for Accessibility at launch (the system dialog) when it
+    isn't trusted.
+  - The popup shows a banner while the grant is missing; clicking it
+    opens System Settings → Privacy & Security → Accessibility. The
+    banner clears on the next open once the toggle is on — no restart.
+  - If the toggle is already on but pastes still don't land, run
+    `tccutil reset Accessibility com.dhishumb.hoarder` and re-enable it.
+- **Log file.** When launched from Finder or the login item, stderr goes
+  to `~/.hoarder/hoarder.log` (truncated each launch), so "paste synth
+  failed" and focus hand-back results are no longer lost. A terminal
+  launch still logs to the terminal.
+
 ## v2.4.4 — 2026-10-08
 
 - **Fix: 2.4.3 pasted nothing.** Activating on show meant the "previous

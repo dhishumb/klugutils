@@ -200,6 +200,33 @@ mod imp {
         }
     }
 
+    /// True when macOS lets this process synthesize keystrokes (the
+    /// Accessibility grant). With `prompt`, the system "would like to
+    /// control this computer" dialog is shown when it isn't; once the app
+    /// is in the Accessibility list macOS never prompts again, even if
+    /// the entry is stale, so the popup also shows a banner.
+    pub fn accessibility_trusted(prompt: bool) -> bool {
+        use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXIsProcessTrustedWithOptions(options: *const NSDictionary<NSString, NSNumber>) -> bool;
+        }
+        let opts = NSDictionary::from_slices(
+            &[ns_string!("AXTrustedCheckOptionPrompt")],
+            &[&*NSNumber::new_bool(prompt)],
+        );
+        // SAFETY: NSDictionary is toll-free bridged to CFDictionary and
+        // stays alive for the call.
+        unsafe { AXIsProcessTrustedWithOptions(&*opts) }
+    }
+
+    /// Open System Settings on Privacy & Security → Accessibility.
+    pub fn open_accessibility_settings() {
+        let _ = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+
     /// True while the physical key with this virtual key code is down.
     pub fn key_is_down(vk: u16) -> bool {
         unsafe extern "C" {
@@ -326,6 +353,11 @@ mod imp {
     }
 
     pub const VK_RETURN: u16 = 0x0D;
+    /// Windows needs no permission to synthesize input.
+    pub fn accessibility_trusted(_prompt: bool) -> bool {
+        true
+    }
+    pub fn open_accessibility_settings() {}
 
     pub fn cursor_monitor() -> Option<MonitorRect> {
         let mut pt = POINT::default();
@@ -373,6 +405,11 @@ mod imp {
         false
     }
     pub const VK_RETURN: u16 = 0;
+    /// No permission model here.
+    pub fn accessibility_trusted(_prompt: bool) -> bool {
+        true
+    }
+    pub fn open_accessibility_settings() {}
     pub fn cursor_monitor() -> Option<MonitorRect> {
         None
     }

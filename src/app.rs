@@ -119,6 +119,9 @@ pub struct HoarderApp {
     visible: bool,
     shown_at: Option<Instant>,
     window_configured: bool,
+    /// Can we synthesize the paste keystroke? Re-checked on every show so
+    /// the banner clears as soon as the grant lands (no restart needed).
+    accessibility_ok: bool,
 
     tab: Tab,
     mode: Mode,
@@ -158,6 +161,7 @@ impl HoarderApp {
             _hotkeys: hotkeys,
             _tray: tray,
             visible: false,
+            accessibility_ok: platform::accessibility_trusted(false),
             shown_at: None,
             window_configured: false,
             tab: Tab::Clips,
@@ -276,6 +280,7 @@ impl HoarderApp {
         // Snapshot the frontmost app BEFORE we take focus, so paste can
         // hand focus back to it.
         focus::capture_prev_app();
+        self.accessibility_ok = platform::accessibility_trusted(false);
         self.query.clear();
         self.selected = 0;
         self.mode = Mode::Search;
@@ -582,6 +587,25 @@ impl HoarderApp {
         ui.add_space(6.0);
     }
 
+    /// Shown while the paste keystroke would be dropped: without the
+    /// Accessibility grant, Enter only puts the item on the clipboard.
+    fn draw_permission_banner(&mut self, ui: &mut Ui, pal: &Palette) {
+        let text = RichText::new(
+            "Paste needs Accessibility access. Click to open System Settings and enable Hoarder.",
+        )
+        .size(11.0)
+        .color(pal.accent);
+        let r = ui.add(egui::Label::new(text).sense(Sense::click()).selectable(false));
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if r.clicked() {
+            platform::open_accessibility_settings();
+            platform::accessibility_trusted(true);
+        }
+        ui.add_space(4.0);
+    }
+
     fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, items: &[Item]) -> Option<usize> {
         if items.is_empty() {
             let total = match self.tab {
@@ -750,6 +774,9 @@ impl eframe::App for HoarderApp {
                     return;
                 }
                 self.draw_header(ui, &pal);
+                if !self.accessibility_ok {
+                    self.draw_permission_banner(ui, &pal);
+                }
                 if let Some(i) = self.draw_list(ui, &pal, &items) {
                     self.selected = i;
                     self.paste_item(&ctx, items[i].clone());

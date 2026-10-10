@@ -36,7 +36,8 @@ pub fn paste_text(text: String, restore_focus: bool) {
     if let Err(e) = synthesize_paste() {
         eprintln!(
             "hoarder: paste synth failed ({e}); text is on the clipboard, \
-             use Cmd/Ctrl+v manually"
+             use Cmd/Ctrl+v manually. On macOS enable Hoarder under System \
+             Settings → Privacy & Security → Accessibility"
         );
     }
 }

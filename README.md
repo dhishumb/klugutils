@@ -153,10 +153,11 @@ signature: it opens, but their Accessibility grant won't persist across
 open -a Hoarder     # or: hoarder &
 ```
 
-1. **Grant Accessibility permission** when macOS prompts (System Settings
-   → Privacy & Security → Accessibility) — required for the synthesized
-   `⌘v` keystroke. Until granted, items go to the clipboard but the
-   paste itself won't fire automatically.
+1. **Grant Accessibility permission** when macOS prompts at launch
+   (System Settings → Privacy & Security → Accessibility) — required for
+   the synthesized `⌘v` keystroke. Until granted, items go to the
+   clipboard but the paste itself won't fire, and the popup shows a
+   banner that opens the right Settings pane.
 2. Press **`⌃⇧v`** to open the popup.
 3. Copy some text, hit `⌃⇧v` again, arrow-down to it, **`⏎`** to paste.
 

@@ -64,8 +64,9 @@ fn main() {
             }
         }
     }
-    eprintln!("hoarder: starting (build {})", env!("CARGO_PKG_VERSION"));
     paths::migrate_legacy();
+    route_stderr_to_log();
+    eprintln!("hoarder: starting (build {})", env!("CARGO_PKG_VERSION"));
     if !acquire_instance_lock() {
         eprintln!("hoarder: another instance is already running; exiting");
         return;
@@ -75,6 +76,16 @@ fn main() {
     secrets::init();
     clipboard::start_capture();
     autostart::sync_on_startup();
+    // The paste keystroke needs the Accessibility grant. Ask now (the
+    // system dialog) rather than silently dropping the first paste.
+    if platform::accessibility_trusted(true) {
+        eprintln!("hoarder: accessibility: trusted");
+    } else {
+        eprintln!(
+            "hoarder: accessibility: NOT trusted — pastes will only reach the clipboard \
+             until Hoarder is enabled in System Settings → Privacy & Security → Accessibility"
+        );
+    }
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Hoarder")
@@ -140,6 +151,30 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
     }
     if tx.send(event).is_ok() {
         ctx.request_repaint();
+    }
+}
+
+/// When launched from Finder or the login item, stderr goes nowhere, so
+/// every "paste synth failed" is lost. Send it to `~/.hoarder/hoarder.log`
+/// instead (truncated on each launch). A terminal launch keeps its tty.
+fn route_stderr_to_log() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: plain fd query.
+        if unsafe { libc::isatty(2) } == 1 {
+            return;
+        }
+        let Some(path) = paths::file("hoarder.log") else {
+            return;
+        };
+        let Ok(file) = std::fs::File::create(&path) else {
+            return;
+        };
+        // SAFETY: dup2 onto fd 2; the File is leaked so the fd stays open.
+        if unsafe { libc::dup2(file.as_raw_fd(), 2) } != -1 {
+            std::mem::forget(file);
+        }
     }
 }
 
