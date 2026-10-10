@@ -73,7 +73,17 @@ LSP sync with a large-file guard, colour schemes and `.editorconfig`.
   `charset` ignored), walking up from the file; it overrides the
   auto-detected indent and the save rules per buffer. `[editor]
   editorconfig = true`.
-- **Send selection**: visual `<leader> t c` sends the selection to the
+- **Auto comments** (`<leader> t c`): the agent documents the function
+  / type under the cursor (or the visual selection): prompt = the
+  selected code + the file's language + the 20 lines around it, asking
+  for doc comments in the language's convention (`///` Rust, docstrings
+  Python, JSDoc, Go comments) and nothing else changed; the reply is
+  shown as a diff preview in a popup (the `!apply` step-preview
+  renderer), `y` applies it as one undo step, `n` discards. `<leader>
+  t C` does the whole file (every undocumented public item), same
+  preview. Uses the shared agent registry like the search modal's Ask
+  (never the chat lock); no agent configured -> status line says so.
+- **Send selection**: visual `<leader> t a` attaches the selection to the
   chat input as a queued attachment (the Ask modal's `F2` path),
   `<leader> t t` writes it to the inline terminal (bracketed paste).
 - Rules: no Ctrl/Alt, no bare Space, ASCII (signs and virtual text
