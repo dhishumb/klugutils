@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.33.0] — 2026-10-10
+
 ### Added
 
 - **Git tab: the ship pipeline** (`W` in the Git tab, `!ship --commit` /
