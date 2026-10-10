@@ -66,8 +66,13 @@ view keeps the digit), `digits_typed_while_editing_a_note_stay_text`,
 
 ## Edit flow
 
-Inline `kludge_buffer::Buffer` popup via
-`Buffer::scratch_host_persisted`. New / edit operates on an
+Inline `kludge_buffer::Buffer` via `Buffer::scratch_host_persisted`,
+drawn over the **whole tab body** on the terminal's own background
+(`overlay::clear_plain`, not the `[ui] overlay_background` fill - an
+editor inherits the palette like the Editor tab; the `[[` autocomplete
+popup over it keeps the fill). It soft-wraps, so `j` / `k` step by
+screen row (kludge-buffer's display-row motions) and a long paragraph
+can be edited mid-sentence. New / edit operates on an
 in-memory scratch buffer; on `EditOutcome::Quit { force: false }`
 the tab reads `Buffer::text()`, parses `# Title` out of the first
 line, embeds the combined text, and upserts directly via

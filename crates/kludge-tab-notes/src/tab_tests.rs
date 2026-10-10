@@ -673,3 +673,59 @@ fn slash_is_full_text_over_the_store_with_snippets() {
         .collect();
     assert_eq!(shown, vec!["Sourdough"]);
 }
+
+const LONG_SENTENCE: &str = "The quick brown fox jumps over the lazy dog while the editor \
+     wraps this one long sentence across several screen rows so that every row of it \
+     must be reachable with j and k instead of only from its start or its end.";
+
+fn editing_cursor(tab: &NotesTab) -> (usize, usize) {
+    match &tab.mode {
+        Mode::Editing(e) => (e.buffer.editor.cursor.row, e.buffer.editor.cursor.col),
+        _ => panic!("not editing"),
+    }
+}
+
+/// The owner's report: `j` walks a wrapped paragraph row by row, so an
+/// edit lands mid-sentence.
+#[test]
+fn j_reaches_the_middle_of_a_wrapped_paragraph() {
+    let mut f = fx(&[("l", note("Long", LONG_SENTENCE, None))]);
+    f.tab
+        .set_registers(kludge_buffer::registers::Registers::in_memory());
+    select(&mut f.tab, "Long");
+    keys(&mut f.tab, "e");
+    assert!(matches!(f.tab.mode, Mode::Editing(_)));
+    // 60 wide: the editor's border leaves 58 text cells.
+    screen(&mut f.tab, 60, 20);
+    keys(&mut f.tab, "jj");
+    assert_eq!(editing_cursor(&f.tab), (2, 0), "onto the paragraph");
+    keys(&mut f.tab, "j");
+    assert_eq!(editing_cursor(&f.tab), (2, 58), "its second screen row");
+    keys(&mut f.tab, "iX");
+    let text = match &f.tab.mode {
+        Mode::Editing(e) => e.buffer.text(),
+        _ => panic!("still editing"),
+    };
+    let line = text.lines().nth(2).unwrap();
+    assert_eq!(line.find('X'), Some(58), "{line}");
+    assert!(line.ends_with("its end."), "mid sentence: {line}");
+}
+
+/// The editor takes the whole tab body (no list beside it).
+#[test]
+fn the_editor_fills_the_tab_body() {
+    let mut f = fx(&[
+        ("l", note("Long", LONG_SENTENCE, None)),
+        ("z", note("Zebra elsewhere", "other", None)),
+    ]);
+    select(&mut f.tab, "Long");
+    keys(&mut f.tab, "e");
+    assert!(matches!(f.tab.mode, Mode::Editing(_)));
+    let s = screen(&mut f.tab, 60, 20);
+    let rows: Vec<Vec<char>> = s.lines().map(|l| l.chars().collect()).collect();
+    assert_eq!(rows[0][0], '┌', "{s}");
+    assert_eq!(rows[0][59], '┐', "{s}");
+    assert_eq!(rows[19][0], '└', "{s}");
+    assert_eq!(rows[19][59], '┘', "{s}");
+    assert!(!s.contains("Zebra"), "the list is hidden: {s}");
+}

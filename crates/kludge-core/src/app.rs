@@ -6186,10 +6186,12 @@ mod glyph_guard_tests {
         let bad = offenders(&screens);
         let _ = std::fs::remove_dir_all(&dir);
         // `[ui] overlay_background` (the default, set by
-        // `Services::new`): overlays sit on it, tabs never do.
+        // `Services::new`): overlays sit on it, tabs never do. Popup
+        // editors (`git:commit`, `notes:editor`) are not overlays here:
+        // they sit on the terminal palette like the Editor tab
+        // (`overlay::clear_plain`), so they fall in the "never" branch.
         let bg = Color::Rgb(0x14, 0x16, 0x20);
         let overlays = [
-            "git:commit",
             "git:review-worktree",
             "git:review-visual",
             "git:review-commit",
@@ -6198,7 +6200,6 @@ mod glyph_guard_tests {
             "git:review-commit-split@160x50",
             "git:review-split-fallback@100x30",
             "git:ship-pipeline",
-            "notes:editor",
             "notes:graph",
             "notes:trash",
             "http:move-picker",

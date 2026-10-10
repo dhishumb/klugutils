@@ -6,6 +6,31 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.0.2] — 2026-10-10
+
+**4.0.2** (patch): mid-paragraph editing in wrapped buffers; popup
+editors on the terminal palette.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.0.2 && ./scripts/install.sh --upgrade
+&& kludge server restart`. No store change. `j` / `k` in a wrapped
+buffer now step by screen row (`gj` / `gk` are the explicit aliases);
+nothing changes with `[editor] wrap = false`.
+
+### Fixed
+
+- In a soft-wrapped buffer (the Notes editor, the Git commit / PR body,
+  the HTTP body, Settings raw, the DB row editor, the Files inline edit,
+  the Editor with `wrap` on) `j` / `k` / `Down` / `Up` (insert mode
+  too) move by screen row, like vim's `gj` / `gk`, with a sticky
+  column, so the middle of a wrapped paragraph can be reached and
+  edited. `gj` / `gk` are explicit aliases. Operators stay logical
+  (`dj` deletes two lines); with `wrap` off nothing changes.
+- The Notes editor takes the whole tab body, and it and the Git commit
+  / PR body editor sit on the terminal's own background like the
+  Editor tab instead of the dark `[ui] overlay_background` fill.
+
 ## [4.0.1] — 2026-10-10
 
 **4.0.1** (patch): the 4.0 migration checked again, from outside.

@@ -291,38 +291,18 @@ impl ScreenMap {
                 continue;
             }
             if wrap {
-                let indent = if break_indent {
-                    edtui::break_indent_width(line, width, tab_width)
-                } else {
-                    0
-                };
-                let mut limit = width;
-                let mut x0 = 0usize;
-                let mut seg_width = 0usize;
-                segment.clear();
-                for (col, &ch) in line.iter().enumerate() {
-                    let cw = char_width(ch, tab_width);
-                    if seg_width + cw > limit {
-                        map.push_row(src_row, &segment, tab_width, x0);
-                        segment.clear();
-                        seg_width = 0;
-                        limit = width.saturating_sub(indent).max(1);
-                        x0 = indent;
-                        if map.rows.len() >= height {
-                            break;
-                        }
+                // The same rows the display-row motions step through
+                // (`wrapmotion::display_segments`; an empty line takes
+                // a row, as `RenderLine::num_lines` reserves one).
+                let segs =
+                    crate::wrapmotion::display_segments(line, width, tab_width, break_indent);
+                for seg in segs {
+                    if map.rows.len() >= height {
+                        break;
                     }
-                    segment.push((col, ch));
-                    seg_width += cw;
-                }
-                if map.rows.len() >= height {
-                    break;
-                }
-                // `wrap_spans` drops a trailing empty chunk but
-                // `RenderLine::num_lines` still reserves one row for an
-                // empty line, so an empty line occupies a row.
-                if !segment.is_empty() || line.is_empty() {
-                    map.push_row(src_row, &segment, tab_width, x0);
+                    segment.clear();
+                    segment.extend((seg.start_col..seg.end_col).map(|col| (col, line[col])));
+                    map.push_row(src_row, &segment, tab_width, seg.x0);
                 }
             } else {
                 segment.clear();

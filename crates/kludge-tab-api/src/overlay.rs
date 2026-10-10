@@ -47,6 +47,13 @@ pub fn clear(frame: &mut Frame, area: Rect) {
     clear_buf(frame.buffer_mut(), area, background());
 }
 
+/// Clear `area` for a popup that hosts a full editor: reset its cells
+/// and fill nothing, so the editor inherits the terminal palette like
+/// the Editor tab (the Notes editor, the Git commit / PR body).
+pub fn clear_plain(frame: &mut Frame, area: Rect) {
+    clear_buf(frame.buffer_mut(), area, None);
+}
+
 /// [`clear`] against a raw buffer with an explicit colour.
 pub fn clear_buf(buf: &mut Buffer, area: Rect, bg: Option<Color>) {
     let area = area.intersection(buf.area);
@@ -83,6 +90,32 @@ mod tests {
             assert_eq!(buf[(x, 0)].bg, Color::Reset);
             assert_eq!(buf[(x, 0)].symbol(), " ");
         }
+    }
+
+    #[test]
+    fn clear_plain_resets_even_when_a_background_is_set() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(10, 4)).unwrap();
+        let bg = Color::Rgb(0x14, 0x16, 0x20);
+        let area = Rect::new(2, 1, 5, 2);
+        term.draw(|f| {
+            let full = f.area();
+            // What an overlay fill left behind.
+            clear_buf(f.buffer_mut(), full, Some(bg));
+            f.buffer_mut()
+                .set_string(2, 1, "xxxxx", Style::default().bg(bg));
+            clear_plain(f, area);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        for y in 1..3 {
+            for x in 2..7 {
+                assert_eq!(buf[(x, y)].bg, Color::Reset, "({x}, {y})");
+                assert_eq!(buf[(x, y)].symbol(), " ");
+            }
+        }
+        // Outside the area keeps its fill.
+        assert_eq!(buf[(0, 0)].bg, bg);
     }
 
     #[test]

@@ -36,6 +36,7 @@ mod host_vim_table;
 #[cfg(test)]
 mod viewer_vocabulary;
 pub mod vim;
+pub mod wrapmotion;
 
 pub use buffer::{
     Buffer, BufferOpts, ESC_DIRTY_MSG, EditOutcome, EscOutcome, InlayRow, LspAnswer, OpenOpts,

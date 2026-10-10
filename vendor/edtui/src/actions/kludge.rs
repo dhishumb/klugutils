@@ -571,6 +571,21 @@ impl Execute for MoveBy {
     }
 }
 
+/// KLUDGE-PATCH: motions — put the cursor on a position the host
+/// resolved itself (kludge's display-row `j` / `k` in a wrapped buffer);
+/// in visual mode the selection follows, as every edtui motion's does.
+#[derive(Clone, Copy, Debug)]
+pub struct MoveTo(pub Index2);
+
+impl Execute for MoveTo {
+    fn execute(&mut self, state: &mut EditorState) {
+        state.cursor = self.0;
+        if state.mode == EditorMode::Visual {
+            set_selection_with_lines(&mut state.selection, state.cursor, &state.lines);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // Text objects
 // ---------------------------------------------------------------------

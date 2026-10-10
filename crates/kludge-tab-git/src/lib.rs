@@ -6172,7 +6172,9 @@ impl GitTab {
     fn render_body_modal(&mut self, frame: &mut Frame, full: Rect) {
         let Some(modal) = self.body_modal.as_mut() else { return };
         let area = centered(full, 80, 70);
-        kludge_tab_api::overlay::clear(frame, area);
+        // An editor, not a picker: the terminal's own background, like
+        // the Editor tab.
+        kludge_tab_api::overlay::clear_plain(frame, area);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(Span::styled(

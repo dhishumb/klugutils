@@ -300,6 +300,10 @@ tab crates don't have to learn the whole app shell to compile.
   process-wide `RwLock` (config is shared by every session), set by
   `set_background` from `Services::new` and `!reload`; unset (tests,
   `"none"`) means plain `Clear`. `clear_buf` is the pure form.
+  `overlay::clear_plain(frame, area)` resets without the fill: for a
+  popup that hosts a full editor (the Notes editor, the Git commit / PR
+  body), which inherits the terminal palette like the Editor tab.
+  Pickers and viewers keep `clear`.
 - **`SessionCtx`** — the directory and shell a session was launched
   from, plus its **child env**. Cheap to clone (`Arc` inside); cwd and
   shell are fixed. `child_env()` is the active profile's `[env]` part,

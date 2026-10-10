@@ -133,6 +133,13 @@ pub struct Buffer {
     /// only when folding is on; the Editor's gutter reads it.
     screen_rows: Vec<Option<(usize, bool)>>,
     text_area: Rect,
+    /// The wrap geometry of the last render: what the display-row
+    /// `j` / `k` step through. `None` until the first render.
+    view_geom: Option<crate::wrapmotion::ViewGeom>,
+    /// The sticky screen x of the last display-row step (vim's
+    /// `curswant`), with the cursor and `text_rev` it left: valid only
+    /// while both are unchanged.
+    disp_want: Option<(Index2, u64, usize)>,
     /// Editor pass 2: changelist, snippets, hints, plain mode, ...
     p2: pass2::State,
 }
@@ -299,6 +306,8 @@ impl Buffer {
             text_rev: 0,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
+            view_geom: None,
+            disp_want: None,
             x: daily::Extras::default(),
             p2: pass2::State::default(),
         }))
@@ -353,6 +362,8 @@ impl Buffer {
             text_rev: 0,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
+            view_geom: None,
+            disp_want: None,
             x: daily::Extras::default(),
             p2: pass2::State::default(),
         }))
@@ -596,6 +607,8 @@ impl Buffer {
             text_rev: 0,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
+            view_geom: None,
+            disp_want: None,
             x: daily::Extras::default(),
             p2: pass2::State::default(),
         })
@@ -1195,6 +1208,11 @@ impl Buffer {
                 if self.snippet_key(key) || self.insert_hook(key) {
                     return;
                 }
+                if let Some(down) = vertical_key(key, false)
+                    && self.display_row_motion(down, 1)
+                {
+                    return;
+                }
                 self.handler.on_key_event(*key, &mut self.editor);
             }
             EditorMode::Search => {
@@ -1231,6 +1249,11 @@ impl Buffer {
         let row = self.editor.cursor.row;
         match cmd {
             Command::PassThrough { count } => {
+                if let Some(down) = vertical_key(key, true)
+                    && self.display_row_motion(down, count)
+                {
+                    return;
+                }
                 let normal = self.is_normal_mode();
                 if normal && mutating_key(key) {
                     if self.readonly {
@@ -1298,6 +1321,12 @@ impl Buffer {
             }
             Command::Z(c) => self.z_command(c),
             Command::FoldEdge { end } => self.fold_edge(end),
+            Command::DisplayRow { down, count } => {
+                if !self.display_row_motion(down, count) {
+                    let c = if down { 'j' } else { 'k' };
+                    self.feed_edtui(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), count);
+                }
+            }
             Command::Dot { count } => self.repeat_last_change(count),
             cmd @ (Command::Reselect
             | Command::InsertLast
@@ -1307,6 +1336,41 @@ impl Buffer {
             | Command::Percent { .. }) => self.run_pass2(cmd, key),
             other => self.run_daily(other),
         }
+    }
+
+    /// `count` display rows down / up in a wrapped buffer (`j` / `k` /
+    /// `Down` / `Up` / `gj` / `gk`), with a sticky screen x. False when
+    /// the logical motion applies instead: wrap off, no render yet, block
+    /// mode, or the cursor in a hidden row.
+    fn display_row_motion(&mut self, down: bool, count: usize) -> bool {
+        let Some(geom) = self.view_geom.filter(|g| g.wrap && g.width > 0) else {
+            return false;
+        };
+        if self.x.block.is_some() {
+            return false;
+        }
+        let cur = self.editor.cursor;
+        let want = self
+            .disp_want
+            .filter(|(at, rev, _)| *at == cur && *rev == self.text_rev)
+            .map(|(_, _, x)| x);
+        let insert = self.editor.mode == EditorMode::Insert;
+        let Some((row, col, want)) = crate::wrapmotion::step(
+            &self.editor.lines,
+            &self.editor.hidden,
+            geom,
+            (cur.row, cur.col),
+            want,
+            down,
+            count,
+            insert,
+        ) else {
+            return false;
+        };
+        let to = Index2::new(row, col);
+        self.editor.execute(edtui::actions::kludge::MoveTo(to));
+        self.disp_want = Some((to, self.text_rev, want));
+        true
     }
 
     /// Feed a key to edtui `count` times, as one undo group. Stops early
@@ -2347,6 +2411,12 @@ impl Buffer {
             self.refresh_folds();
         }
         self.text_area = layout[0];
+        self.view_geom = Some(crate::wrapmotion::ViewGeom {
+            width: layout[0].width as usize,
+            tab_width: opts.tab_width,
+            wrap: opts.wrap,
+            break_indent: opts.break_indent && opts.wrap,
+        });
         // `scrolloff`: settle the viewport before edtui looks at it (edtui
         // only scrolls when the cursor is off screen).
         if opts.scrolloff > 0 {
@@ -3473,6 +3543,21 @@ pub fn editor_command() -> (String, Vec<String>) {
     let program = parts.next().unwrap_or("vi").to_string();
     let args: Vec<String> = parts.map(String::from).collect();
     (program, args)
+}
+
+/// `Down` / `Up` (and, outside insert mode, `j` / `k`) with no modifier:
+/// `Some(down)`.
+fn vertical_key(key: &KeyEvent, letters: bool) -> Option<bool> {
+    if key.modifiers != KeyModifiers::NONE {
+        return None;
+    }
+    match key.code {
+        KeyCode::Down => Some(true),
+        KeyCode::Up => Some(false),
+        KeyCode::Char('j') if letters => Some(true),
+        KeyCode::Char('k') if letters => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -5246,3 +5331,7 @@ mod daily_tests;
 #[cfg(test)]
 #[path = "pass2_tests.rs"]
 mod pass2_tests;
+
+#[cfg(test)]
+#[path = "wrap_motion_tests.rs"]
+mod wrap_motion_tests;

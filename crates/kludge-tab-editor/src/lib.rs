@@ -3042,6 +3042,10 @@ impl Tab for EditorTab {
                     ("; / ,", "Repeat the last find / in reverse"),
                     ("W / B / E", "WORD motions (whitespace-separated)"),
                     ("ge", "Back to the end of the previous word"),
+                    (
+                        "gj / gk",
+                        "Down / up one screen row of a wrapped line (what `j` / `k` do while wrap is on)",
+                    ),
                     ("^", "First non-blank character"),
                     ("H / M / L", "Top / middle / bottom line of the screen"),
                 ],

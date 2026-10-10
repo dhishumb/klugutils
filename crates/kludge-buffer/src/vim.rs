@@ -134,6 +134,12 @@ pub enum Command {
     },
     /// `gl`: every diagnostic on the line in a float (the host's).
     DiagFloat,
+    /// `gj` (`down`) / `gk`: `count` display rows in a wrapped buffer
+    /// (the same motion `j` / `k` make there); logical rows without wrap.
+    DisplayRow {
+        down: bool,
+        count: usize,
+    },
     /// `]c` (`next`) / `[c`: the next / previous git hunk.
     HunkJump {
         next: bool,
@@ -505,6 +511,10 @@ impl VimKeys {
                     }),
                     Some('J') if !visual => Outcome::Run(Command::Join {
                         spaces: false,
+                        count: n,
+                    }),
+                    Some(ch @ ('j' | 'k')) => Outcome::Run(Command::DisplayRow {
+                        down: ch == 'j',
                         count: n,
                     }),
                     _ => {

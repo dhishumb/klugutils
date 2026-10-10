@@ -1933,16 +1933,15 @@ impl NotesTab {
 
     fn notes_render(&mut self, frame: &mut Frame, area: Rect) {
         // If we're editing, the inline buffer takes over the whole tab
-        // body (modal). Restore the list/detail split when it closes.
+        // body (modal), on the terminal's own background like the Editor
+        // tab. Restore the list/detail split when it closes.
         let edit_active = matches!(self.mode, Mode::Editing(_));
         if edit_active {
-            // Use a centered popup with most of the area.
-            let popup = centered_rect(80, 80, area);
-            kludge_tab_api::overlay::clear(frame, popup);
+            kludge_tab_api::overlay::clear_plain(frame, area);
             if let Mode::Editing(state) = &mut self.mode {
-                state.buffer.render_with_focus(frame, popup, true);
+                state.buffer.render_with_focus(frame, area, true);
             }
-            self.render_autocomplete(frame, popup);
+            self.render_autocomplete(frame, area);
             return;
         }
         let cols = Layout::default()

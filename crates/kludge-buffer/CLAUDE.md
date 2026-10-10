@@ -102,7 +102,7 @@ where they get undo capture and the yank register for free.
 - `VimKeys::feed(key, visual) -> Outcome` is a pure state machine:
   counts (a leading `0` stays a motion; `2d3w` multiplies), operators
   `d c y > <` + motion / text object / find / doubled form, `f t F T`
-  + `; ,`, `r{c}`, the `g` prefix (`gg`, `ge`, `gJ`, `{n}gg`), the `z`
+  + `; ,`, `r{c}`, the `g` prefix (`gg`, `ge`, `gJ`, `gj`, `gk`, `{n}gg`), the `z`
   prefix, `[z` / `]z`, `.`, and the aliases `Y S C s D J` (parsed here so their
   counts are native). Anything else is `PassThrough { count }`: fed to
   edtui `count` times inside one undo group, stopping once it enters
@@ -131,6 +131,31 @@ where they get undo capture and the yank register for free.
 - New keys: plain characters only. `no_ctrl_or_alt_in_added_keys`
   walks edtui's `kludge_key_sequences()` and feeds the grammar's keys
   with Ctrl / Alt to prove they fall through.
+
+## Wrapped buffers: display-row `j` / `k` (`src/wrapmotion.rs`)
+
+With `wrap` on (`RenderOpts::default()`, so every host editor, and the
+Editor unless `:set nowrap`), `j` / `k` / `Down` / `Up` - and `Down` /
+`Up` in insert mode - step one **screen** row, like vim's `gj` / `gk`;
+`gj` / `gk` (`Command::DisplayRow`) are the explicit form and are plain
+`j` / `k` without wrap. `render_with_opts` records the geometry it drew
+with (`view_geom`: the `EditorView` rect width, `tab_width`, `wrap`,
+`break_indent`); until the first render, with `wrap` off, in block mode
+or with the cursor in a hidden row the motion is edtui's logical one.
+`wrapmotion::display_segments` is edtui's wrap rule (greedy,
+`char_width`, break-indented rows narrower and shifted) and
+`ScreenMap::build_full` lays its rows out from it, so the drawing and
+the motion share one rule. `wrapmotion::step` is pure: rows of the same
+line first, then the next / previous visible line (`HiddenRows::
+next_visible`, as `MoveDown` / `MoveUp`), the target column under the
+same screen x (normal / visual clamp to `len - 1`, insert may sit on
+`len` on a line's last row). The sticky x (vim's `curswant`) is kept in
+`disp_want` with the cursor and `text_rev` it left - any other motion
+or edit invalidates it. The intercept is in `run_command`'s
+`PassThrough` (normal / visual / read-only) and before edtui in insert
+mode; operators never reach it (`dj` / `yk` stay linewise). Visual
+selection follows through `edtui::actions::kludge::MoveTo` (vendor
+patch, `motions`). Tests: `wrapmotion::tests`, `buffer::wrap_motion_tests`.
 
 ## Daily-driver keys (`src/daily.rs` + the pure modules)
 
@@ -425,6 +450,7 @@ rows start at the line's indent (off unless `EditorView::break_indent(true)`):
 | `state.rs`, `state/undo.rs` | `undo_group` field; `capture()` honours it; `Stack::depth` |
 | `state/search.rs`, `actions/search.rs` | `reverse` flag set by `#` (and `?`), so `n` / `N` swap direction; `first()` starts *after* the cursor, as vim's `/` does (a match under the cursor comes last) |
 | `actions/kludge.rs` | `ReverseSearch`: `?`'s `Enter` - the match before the start, `reverse` set |
+| `actions/kludge.rs` | `MoveTo(Index2)`: the cursor to a position kludge resolved (display-row `j` / `k`), the visual selection following |
 
 Behaviour changes to edtui keys, all in the registrations: `w` / `b` /
 `e` use vim's word classes (`_` and non-ASCII letters are word
@@ -532,6 +558,8 @@ to a snapshot taken before decorations existed.
 
 **The screen map replicates edtui's layout, and a test proves it.**
 `ScreenMap::build` re-implements `wrap_spans`' greedy break rule
+(through `wrapmotion::display_segments`, shared with the display-row
+motions)
 (break when `width + char_width(ch) > max_width`, `char_width` =
 `tab_width` for `\t`, else unicode width) and, for `wrap = false`, the
 `col_skips` *char* skip. `decorations::tests::screen_map_matches_edtui_*`
