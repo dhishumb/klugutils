@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.32.0] — 2026-10-10
+
 ### Upgrading
 
 Protocol v11 (`SessionInfo.built_tabs`): `kludge server restart` after
