@@ -62,10 +62,85 @@ Tests: `launch_env_tests`.
 
 Available variables for substitution:
 `${file}` `${fileDirname}` `${fileBasename}`
-`${fileBasenameNoExtension}` `${workspaceFolder}`
-`${cargoPackageName}` `${cargoPackageDir}`. The cargo ones walk
-up from the file's dir looking for the closest `Cargo.toml` with
-`[package].name`.
+`${fileBasenameNoExtension}` `${fileExtname}` (with the dot)
+`${relativeFile}` `${relativeFileDirname}` (against
+`workspaceFolder`; `.` for a file at the root) `${workspaceFolder}`
+`${workspaceFolderBasename}` `${cargoPackageName}`
+`${cargoPackageDir}`. The cargo ones walk up from the file's dir
+looking for the closest `Cargo.toml` with `[package].name`. Any other
+`${..}` (`${lineNumber}`, `${selectedText}`, `${input:x}`) stays
+verbatim. An empty `program` is left out of the `launch` request
+(debugpy's `module`, js-debug's `runtimeExecutable` launches).
+
+## launch.json import (`vscode`)
+
+`vscode::import_launch_json(root)` reads `<root>/.vscode/launch.json`
+(JSONC: comments and trailing commas stripped in-crate, string-aware;
+a parse error names its line) and `convert`s each configuration to a
+`LaunchConfig` with `source = LaunchSource::VsCode` (`#[serde(skip)]`;
+only the picker reads it). `Ok(None)` without the file. `merge(document,
+imported)` is the picker's list: the `debug` document's entries, then
+the imported ones whose name no entry has (a duplicate goes to
+`skipped`: "same name as a [[launch]] entry"). The editor's `F5` and
+`kludge debug vscode [dir]` (kludge-core `debug_cmd`) both run it.
+
+| VS Code `type` | adapter |
+| --- | --- |
+| `debugpy`, `python` | `debugpy` |
+| `node`, `pwa-node`, `node-terminal` | `js-debug` (the request's `type` set to `pwa-node` / `node-terminal`: js-debug picks its launcher by it) |
+| `go` | `delve` |
+| `lldb` (CodeLLDB) | `codelldb` |
+| `lldb-dap`, `lldb-vscode`, `cppdbg`, `cppvsdbg` | `lldb-dap` |
+
+**Skipped**, each with a reason the picker's `?` shows: `request:
+"attach"` (the actor sends `launch` only), any other type (`chrome`,
+`msedge`, ...: "has no kludge adapter"), every `compounds` entry, and a
+name a document entry already has.
+
+**Mapped**: `name`, `program`, `args` (a string is split on
+whitespace), `cwd`, `env` (values stringified, `null` dropped),
+`envFile` (`kludge_profiles::parse_dotenv`, relative to the root,
+merged *under* `env`; a missing file is silent), `console:
+integratedTerminal | externalTerminal` -> `internalConsole` (kludge
+answers `runInTerminal` with `success: false`; CodeLLDB's `terminal:
+integrated | external` -> `console` likewise), this platform's
+`osx` / `linux` / `windows` block over the base. `preLaunchTask` /
+`postDebugTask` are not run (tasks.json); `presentation` /
+`internalConsoleOptions` dropped. Every other key passes through
+`extra` verbatim (JSON -> TOML, `null` dropped) - what VS Code sends.
+Per type: debugpy `program` defaults to `${file}` unless `module` /
+`code`; js-debug `cwd` defaults to the root; delve `mode: auto` ->
+`debug`, `program` defaults to `${fileDirname}`, `dlvFlags` dropped;
+CodeLLDB `cargo.args` -> `pre_launch = "cargo <args>"` and, with
+`build` / `test` and no `program`,
+`${cargoPackageDir}/target/debug/${cargoPackageName}`; `cppdbg`
+`environment: [{name, value}]` -> `env`, `stopAtEntry` ->
+`stopOnEntry`, `MIMode` / `miDebuggerPath` / `miDebuggerArgs` /
+`setupCommands` / `externalConsole` dropped. What a conversion lost is
+in `Imported::notes` (printed by `kludge debug vscode`, not shown by
+the picker).
+
+**Python interpreter** (the request's `python`; the adapter process
+stays on `find_debugpy_python`), set when the config has none or has
+`${command:python.interpreterPath}`, first found wins: `python` /
+`pythonPath` in the config; `.vscode/settings.json`
+`python.defaultInterpreterPath` (JSONC, `${workspaceFolder}`
+expanded, relative paths under the root); `$VIRTUAL_ENV/bin/python`;
+`<root>/.venv/bin/python`; `<root>/venv/bin/python`;
+`<root>/.python-version` -> `$PYENV_ROOT` (or `~/.pyenv`)
+`/versions/<v>/bin/python`; else unset (debugpy's own interpreter).
+
+**Import-time variables**: `${workspaceFolder}` (and
+`${workspaceFolder:x}`) / `${cwd}` -> the root (not the session cwd),
+`${workspaceFolderBasename}`, `${userHome}`, `${env:NAME}` (the
+editor reads the session's child env over the process env; unset ->
+empty), `${pathSeparator}` / `${/}` -> `/`,
+`${command:python.interpreterPath}`. The per-file ones stay for
+`LaunchVars` at launch; `${input:x}` is never resolved.
+
+Tests: `vscode::tests` (JSONC, the venv order, each type, skips,
+merge, variables, the file read), `config::tests::relative_file_and_ext_variables`,
+`launch_env_tests::launch_args_omits_an_empty_program`.
 
 ## Lifecycle
 
@@ -119,8 +194,6 @@ KV table `editor/breakpoints`, one JSON-encoded `Vec<u32>`
 
 - Visual gutter dots / execution-line marker (edtui owns the
   line-number area — needs overlay surgery).
-- Launch-config picker popup when multiple `[[launch]]` entries
-  match the current file.
 - Stack / variables / watch sidebar.
 - Mid-debug auto-open of files not yet in the buffer list.
 - Modeline state indicator.

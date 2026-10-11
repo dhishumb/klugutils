@@ -486,6 +486,28 @@ Editor-side debug bindings (`<leader> D <action>` chord, F-keys,
 breakpoint toggle, etc.) live in this tab's source; check
 `lib.rs::handle_leader_key` and `handle_leader_d_key`.
 
+**`F5` lists the `debug` document's entries and then
+`.vscode/launch.json`'s.** `dap_launch_or_continue` reads
+`kludge_dap::vscode::import_launch_json_with(root, env)` on the key
+press (never in `render`), `root` = `current_project_root`, else the
+active buffer's nearest ancestor with a `.vscode` directory (8 levels),
+else `ctx.cwd_buf()`; `env` = the session's child env over the process
+env. `vscode::merge` appends the imported configs (a duplicate name
+defers to the document) and `DapPickerState.skipped` keeps what was
+left out. An imported row carries ` .vscode` after its name; the
+footer's second line reads `N from .vscode/launch.json, M skipped (?
+why)`; `?` swaps the list for the skipped names and reasons (`?` /
+`Esc` back; with nothing launchable the picker opens on that list). A
+read / parse error is one status line (`.vscode/launch.json: <error>`)
+and the document entries still show; with nothing at all the status
+line names where it looked. The pickers draw with no buffer open too
+(a launch.json program needs none). Python: the import resolves the
+project's interpreter (settings, `$VIRTUAL_ENV`, `.venv`, `venv`,
+pyenv - see the dap guide). Node: the debuggee's `node` / `npm` come
+from the session's child env `PATH`, so an `.nvmrc` project sets `PATH`
+in its profile's `[env]`. `kludge debug vscode [dir]` prints the same
+conversion as `[[launch]]` TOML. Tests: `dap_picker_tests`.
+
 **A stop brings the Editor forward.** DAP events drain in `Tab::poll`
 (`drain_dap_events`), which the shell runs for every built tab, in
 front or not. `apply_dap_event`'s `Stopped` arm opens the debug panel,

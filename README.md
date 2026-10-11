@@ -85,7 +85,8 @@ reorders them):
   splits, a file-explorer sidebar, named workspaces. LSP (completion,
   hover, go-to-def, code actions, signature help, diagnostics) and
   DAP step-debug (breakpoints, multi-thread, vscode-js-debug
-  parent/child sessions).
+  parent/child sessions); `F5` also lists a project's
+  `.vscode/launch.json` configurations, Python venvs resolved.
 - **Git tab** — lazygit-flavored repo browser: branches, status, log,
   open PRs, stashes and a diff preview. `Enter` on a file, commit, PR
   or stash opens a full-tab **review view** (file list with viewed
@@ -334,7 +335,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v4.1.1          # optional — pin to the latest tagged release
+git checkout v4.2.0          # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
@@ -673,6 +674,7 @@ it running, detached, until you reattach or end it.
 | `kludge --check-update`  | Ask the install checkout's remote for a newer release now |
 | `kludge server status`   | Sessions, embedding-model residency, server threads     |
 | `kludge server start\|stop\|restart` | Manage the daemon                          |
+| `kludge debug vscode [dir]` | Print a project's `.vscode/launch.json` as `[[launch]]` TOML to paste into the `debug` document |
 
 From inside kludge, `<leader> <leader> <leader>` (or F4 > "Switch
 session...") lists the server's sessions: `Enter` moves this terminal to

@@ -6,6 +6,43 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.2.0] — 2026-10-11
+
+**4.2.0** (minor): the launch picker reads `.vscode/launch.json`.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.2.0 && ./scripts/install.sh --upgrade
+&& kludge server restart`. No store change. Nothing to configure: open
+a project with `.vscode/launch.json`, press `F5`.
+
+### Added
+
+- The editor's `F5` launch picker reads `.vscode/launch.json`: after
+  the `debug` document's `[[launch]]` entries come the project's VS
+  Code configurations, tagged `.vscode` (`debugpy` / `python` ->
+  debugpy, `node` / `pwa-node` -> js-debug, `go` -> delve, `lldb` ->
+  codelldb, `lldb-dap` / `cppdbg` -> lldb-dap; other keys pass through
+  to the adapter). A Python configuration runs under the project's
+  interpreter (`python.defaultInterpreterPath`, `$VIRTUAL_ENV`,
+  `.venv`, `venv`, pyenv's `.python-version`); `envFile` is read;
+  `console: integratedTerminal` goes to the debug output. `attach`,
+  browser types and compounds are skipped - the footer counts them and
+  `?` lists why. `kludge debug vscode [dir]` prints the same
+  conversion as `[[launch]]` TOML.
+- Launch variables `${relativeFile}`, `${relativeFileDirname}`,
+  `${fileExtname}` and `${workspaceFolderBasename}`.
+
+### Fixed
+
+- The `F5` picker drew nothing with no buffer open (the keys still
+  went to it); it draws now.
+- An empty `program` is no longer sent in the `launch` request
+  (debugpy refuses one next to `module`).
+- The session-switcher server test asserted the old session detached
+  the instant the new one attached; it waits for both now (it failed
+  about one run in four under load).
+
 ## [4.1.1] — 2026-10-11
 
 **4.1.1** (patch): the idle cost of 4.1.0's background polling,

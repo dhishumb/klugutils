@@ -16,8 +16,11 @@ mod manager;
 mod protocol;
 mod server;
 mod trace;
+pub mod vscode;
 
-pub use config::{DEFAULT_DEBUG_TOML, DebugConfig, LaunchConfig, LaunchVars, lang_for_ext};
+pub use config::{
+    DEFAULT_DEBUG_TOML, DebugConfig, LaunchConfig, LaunchSource, LaunchVars, lang_for_ext,
+};
 pub use manager::{
     BreakpointSpec, DapEvent, DapManager, DapSession, EvalResult, ExceptionFilter,
     ResolvedBreakpoint, Scope, StackFrame, Thread, Variable,

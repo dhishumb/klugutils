@@ -117,6 +117,21 @@ pub struct LaunchConfig {
     /// (the launch config is more specific and wins a conflict).
     #[serde(skip)]
     pub extra_env: Vec<(String, String)>,
+    /// Where the entry came from: the `debug` document, or a project's
+    /// `.vscode/launch.json` ([`crate::vscode`]). Only the launch picker
+    /// reads it (to tag the row); never serialized.
+    #[serde(skip)]
+    pub source: LaunchSource,
+}
+
+/// Where a [`LaunchConfig`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaunchSource {
+    /// A `[[launch]]` entry of the `debug` document.
+    #[default]
+    Document,
+    /// Converted from `<root>/.vscode/launch.json`.
+    VsCode,
 }
 
 /// The built-in `debug` document: no launch entries, the
@@ -260,10 +275,45 @@ impl LaunchVars {
             "fileBasename" => self.file_basename.clone(),
             "fileBasenameNoExtension" => self.file_basename_no_ext.clone(),
             "workspaceFolder" => self.workspace_folder.clone(),
+            "workspaceFolderBasename" => self
+                .workspace_folder
+                .as_deref()
+                .and_then(|w| std::path::Path::new(w).file_name())
+                .and_then(|s| s.to_str())
+                .map(String::from),
+            "relativeFile" => self.relative_file(),
+            "relativeFileDirname" => self.relative_file().map(|r| {
+                match std::path::Path::new(&r)
+                    .parent()
+                    .map(|p| p.display().to_string())
+                {
+                    Some(d) if !d.is_empty() => d,
+                    _ => ".".to_string(),
+                }
+            }),
+            "fileExtname" => self.file.as_deref().map(|f| {
+                std::path::Path::new(f)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{e}"))
+                    .unwrap_or_default()
+            }),
             "cargoPackageName" => self.cargo_package_name.clone(),
             "cargoPackageDir" => self.cargo_package_dir.clone(),
             _ => None,
         }
+    }
+
+    /// `file` relative to `workspace_folder` (the whole path when it is
+    /// not under it).
+    fn relative_file(&self) -> Option<String> {
+        let file = self.file.as_deref()?;
+        let rel = self
+            .workspace_folder
+            .as_deref()
+            .and_then(|w| std::path::Path::new(file).strip_prefix(w).ok())
+            .map(|r| r.display().to_string());
+        Some(rel.unwrap_or_else(|| file.to_string()))
     }
 
     /// Convenience: populate from a current editor file path + cwd.
@@ -411,6 +461,7 @@ mod tests {
             adapter_args: None,
             pre_launch: None,
             extra_env: Vec::new(),
+            source: LaunchSource::Document,
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/src/main.py")),
@@ -485,6 +536,7 @@ mod tests {
             adapter_args: None,
             pre_launch: Some("cargo build --package ${cargoPackageName}".into()),
             extra_env: Vec::new(),
+            source: LaunchSource::Document,
         };
         let mut vars = LaunchVars::default();
         vars.cargo_package_name = Some("fib-debug".into());
@@ -493,6 +545,32 @@ mod tests {
             out.pre_launch.as_deref(),
             Some("cargo build --package fib-debug"),
         );
+    }
+
+    #[test]
+    fn relative_file_and_ext_variables() {
+        let vars = LaunchVars::from_file_and_cwd(
+            Some(std::path::Path::new("/proj/src/app/main.py")),
+            Some(std::path::Path::new("/proj")),
+        );
+        assert_eq!(vars.substitute("${relativeFile}"), "src/app/main.py");
+        assert_eq!(vars.substitute("${relativeFileDirname}"), "src/app");
+        assert_eq!(vars.substitute("${fileExtname}"), ".py");
+        assert_eq!(vars.substitute("${workspaceFolderBasename}"), "proj");
+        // Still verbatim: no editor selection / line reaches LaunchVars.
+        assert_eq!(vars.substitute("${lineNumber} ${selectedText}"), "${lineNumber} ${selectedText}");
+        // A file at the root: its dir is `.`; outside the root, the whole path.
+        let top = LaunchVars::from_file_and_cwd(
+            Some(std::path::Path::new("/proj/Makefile")),
+            Some(std::path::Path::new("/proj")),
+        );
+        assert_eq!(top.substitute("${relativeFileDirname}"), ".");
+        assert_eq!(top.substitute("${fileExtname}"), "");
+        let out = LaunchVars::from_file_and_cwd(
+            Some(std::path::Path::new("/elsewhere/x.go")),
+            Some(std::path::Path::new("/proj")),
+        );
+        assert_eq!(out.substitute("${relativeFile}"), "/elsewhere/x.go");
     }
 
     #[test]
@@ -517,6 +595,7 @@ mod tests {
             adapter_args: None,
             pre_launch: None,
             extra_env: Vec::new(),
+            source: LaunchSource::Document,
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/main.py")),

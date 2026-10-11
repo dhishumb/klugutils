@@ -1516,10 +1516,12 @@ mod tests {
         client.keys("   n");
         let c = client.moved_to();
         assert!(c != a.id && c != b.id);
+        // B's detach lands after C's attach (the hand-over releases
+        // the old session once the client is on the new one), so wait
+        // for both rather than asserting B right after C.
         let list = wait_list(&registry, |l| {
-            l.len() == 3 && l.iter().any(|s| s.id == c && s.attached)
+            l.len() == 3 && l.iter().all(|s| (s.id == c) == s.attached)
         });
-        assert!(list.iter().all(|s| s.id == c || !s.attached), "{list:?}");
         assert_eq!(
             list.iter().find(|s| s.id == c).unwrap().cwd,
             list.iter().find(|s| s.id == b.id).unwrap().cwd

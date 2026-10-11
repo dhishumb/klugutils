@@ -8,6 +8,7 @@ mod cloud_cmd;
 mod config_cmd;
 mod config_hub;
 mod db_cmd;
+mod debug_cmd;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
@@ -69,6 +70,7 @@ fn main() -> color_eyre::Result<()> {
         }
         Some("config") => return config_cmd::run(&args[1..]),
         Some("db") => return db_cmd::run(&args[1..]),
+        Some("debug") => return debug_cmd::run(&args[1..]),
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
         Some(word @ ("profile" | "env")) => return profile_cmd::run(&args[1..], word),
         #[cfg(feature = "tab-http")]
@@ -255,6 +257,7 @@ fn print_help() {
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc] | bundle export|import.\n  \
              kludge profile <cmd>          list | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
              kludge db <cmd>               list | delete | drop | compact | clear-history | clear-index | vacuum.\n  \
+             kludge debug vscode [dir]     Print .vscode/launch.json as [[launch]] TOML for the `debug` document.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \

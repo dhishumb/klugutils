@@ -212,3 +212,42 @@ shows each hit as `old -> new`, `t` excludes or includes the
 selected hit, `Enter` applies it through the Editor: open buffers
 update (one undo each, not saved), other files are written, and the
 status line says `N files, M replacements`.
+
+## Debugging: `F5` and `.vscode/launch.json`
+
+`F5` lists the `debug` document's `[[launch]]` entries (`kludge config
+edit debug`) and then the project's `.vscode/launch.json`
+configurations, so a project you debugged in VS Code works without
+copying anything. The project is the editor's project root, else the
+nearest folder above the open file with a `.vscode` directory, else the
+directory you started kludge in. Imported rows are tagged `.vscode`; an
+entry with the same name as a document entry is left to the document.
+`attach` configurations, browser types (`chrome`, `msedge`) and
+`compounds` are skipped - the footer counts them and `?` in the picker
+lists each with the reason.
+
+The VS Code type picks the adapter: `debugpy` / `python` -> debugpy,
+`node` / `pwa-node` -> js-debug, `go` -> delve, `lldb` (CodeLLDB) ->
+codelldb, `lldb-dap` / `cppdbg` -> lldb-dap. Keys kludge does not know
+(`justMyCode`, `skipFiles`, `outFiles`, `sourceMap`, `buildFlags`, ...)
+reach the adapter unchanged. `console: integratedTerminal` runs in the
+debug output instead (kludge has no debuggee terminal); `preLaunchTask`
+is not run.
+
+**Python and your venv.** When the configuration names no `python`
+(or names `${command:python.interpreterPath}`), the program runs under,
+first found: `python.defaultInterpreterPath` from
+`.vscode/settings.json`, `$VIRTUAL_ENV/bin/python`, the project's
+`.venv/bin/python`, `venv/bin/python`, then the pyenv version in
+`.python-version`. With none, debugpy's own interpreter runs it. The
+adapter itself always runs from kludge's debugpy install, so the
+project needs nothing extra. `envFile` is read too, under `env`.
+
+**Node.** js-debug starts `node` / `npm` / `tsx` from the `PATH` the
+session gives what it spawns - your active profile's `[env]` part. For
+an `.nvmrc` project, put that Node's `bin` first on `PATH` in the
+profile.
+
+`kludge debug vscode [dir]` prints the converted configurations as
+`[[launch]]` TOML, with the skipped ones as `#` comments, to paste into
+the `debug` document and edit there.

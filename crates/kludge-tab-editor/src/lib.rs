@@ -52,7 +52,8 @@ type JumpLoc = (PathBuf, usize, usize);
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_dap::{
-    DapEvent, DapManager, DapSession, LaunchConfig, LaunchVars, Scope, StoppedReason, Variable,
+    DapEvent, DapManager, DapSession, LaunchConfig, LaunchSource, LaunchVars, Scope, StoppedReason,
+    Variable,
 };
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
@@ -551,11 +552,16 @@ struct ExceptionPicker {
     cursor: usize,
 }
 
-/// Open F5 picker. Cursor indexes into `configs` (sourced from
-/// the `debug` document's `[[launch]]` entries, in document order).
+/// Open F5 picker. Cursor indexes into `configs`: the `debug`
+/// document's `[[launch]]` entries in document order, then the project's
+/// `.vscode/launch.json` ones (`LaunchSource::VsCode`).
 struct DapPickerState {
     configs: Vec<LaunchConfig>,
     cursor: usize,
+    /// `(name, why)` of the launch.json configurations left out.
+    skipped: Vec<(String, String)>,
+    /// `?`: the skipped list in place of the configs.
+    show_skipped: bool,
 }
 
 /// What state the active debug session (if any) is in. Drives both
@@ -2188,6 +2194,14 @@ impl Tab for EditorTab {
             render_explorer(self, frame, v[0], v[0]);
             self.render_empty(frame, right_of_explorer(v[0]));
             self.render_status(frame, v[1]);
+            // F5 works with no buffer open (a `.vscode/launch.json`
+            // program needs none), so its pickers draw here too.
+            if self.dap_picker.is_some() {
+                self.render_dap_picker(frame, area);
+            }
+            if self.dap_exception_picker.is_some() {
+                self.render_exception_picker(frame, area);
+            }
             return;
         }
 
@@ -3335,7 +3349,10 @@ impl Tab for EditorTab {
                 title: "Editor - debug (F-keys, with <leader> D fallback)",
                 bindings: vec![
                     ("F9 | <leader> D b", "Toggle breakpoint at cursor line"),
-                    ("F5 | <leader> D c (or Enter)", "Open launch picker / continue if stopped"),
+                    (
+                        "F5 | <leader> D c (or Enter)",
+                        "Open launch picker (the `debug` document, then .vscode/launch.json) / continue if stopped",
+                    ),
                     ("Shift+F5 | <leader> D s", "Stop debugging"),
                     ("F10 | <leader> D n", "Step over (next)"),
                     ("F11 | F8 | <leader> D i", "Step into  (F8 = alias when macOS eats F11)"),
@@ -3795,6 +3812,11 @@ const EDITOR_PICKER_HERE: &[kludge_tab_api::HereKey] = &[
         "Pick a launch configuration / exception filter",
     ),
     ("Enter", "choose", "Use it"),
+    (
+        "?",
+        "why skipped",
+        "Launch picker: the .vscode/launch.json configurations left out, and why (? / Esc back)",
+    ),
     ("Esc", "cancel", "Close the picker"),
 ];
 
@@ -5498,18 +5520,71 @@ impl EditorTab {
             self.set_status("dap: not configured".into(), StatusKind::Error);
             return;
         };
-        let configs: Vec<LaunchConfig> = dap.config().launch.clone();
-        if configs.is_empty() {
-            self.set_status(
-                "dap: no [[launch]] entries in the `debug` config document".into(),
-                StatusKind::Error,
-            );
+        let document: Vec<LaunchConfig> = dap.config().launch.clone();
+        // The project's `.vscode/launch.json`, read on the key press (a
+        // small file, like a config read) - never in `render`.
+        let root = self.vscode_root();
+        let child_env = self.ctx.child_env();
+        let env = |k: &str| match child_env.iter().find(|(key, _)| key == k) {
+            Some((_, v)) if v.is_empty() => None,
+            Some((_, v)) => Some(v.clone()),
+            None => std::env::var(k).ok(),
+        };
+        let mut error = None;
+        let imported = match kludge_dap::vscode::import_launch_json_with(&root, &env) {
+            Ok(i) => i,
+            Err(e) => {
+                error = Some(e);
+                None
+            }
+        };
+        let found = imported.is_some();
+        let (configs, skipped) = kludge_dap::vscode::merge(document, imported.unwrap_or_default());
+        if let Some(e) = &error {
+            self.set_status(format!(".vscode/launch.json: {e}"), StatusKind::Error);
+        }
+        if configs.is_empty() && skipped.is_empty() {
+            if error.is_none() {
+                let what = if found { "nothing to launch in" } else { "no" };
+                self.set_status(
+                    format!(
+                        "dap: no [[launch]] entries in the `debug` document and {what} \
+                         .vscode/launch.json under {}",
+                        root.display()
+                    ),
+                    StatusKind::Error,
+                );
+            }
             return;
         }
+        // Nothing launchable but some skipped: open on the reasons.
+        let show_skipped = configs.is_empty();
         self.dap_picker = Some(DapPickerState {
             configs,
             cursor: 0,
+            skipped,
+            show_skipped,
         });
+    }
+
+    /// Where F5 looks for `.vscode/launch.json`: the project root, else
+    /// the active buffer's nearest ancestor with a `.vscode` directory
+    /// (8 levels at most), else the session's cwd.
+    fn vscode_root(&self) -> PathBuf {
+        if let Some(root) = &self.current_project_root {
+            return root.clone();
+        }
+        let mut dir = self
+            .active_buffer()
+            .and_then(|b| b.path.parent().map(Path::to_path_buf));
+        for _ in 0..8 {
+            let Some(d) = dir else { break };
+            if d.join(".vscode").is_dir() {
+                return d;
+            }
+            dir = d.parent().map(Path::to_path_buf);
+        }
+        self.ctx.cwd_buf()
     }
 
     /// Picker confirm — substitute `${file}` etc. against the active
@@ -5569,6 +5644,18 @@ impl EditorTab {
             None => return false,
         };
         let n = picker.configs.len();
+        // The skipped list: `?` / `Esc` back to the configs (or closed,
+        // when there are none).
+        if picker.show_skipped {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                if n == 0 {
+                    self.dap_picker = None;
+                } else {
+                    picker.show_skipped = false;
+                }
+            }
+            return true;
+        }
         if n == 0 {
             self.dap_picker = None;
             return true;
@@ -5577,6 +5664,7 @@ impl EditorTab {
             KeyCode::Esc => {
                 self.dap_picker = None;
             }
+            KeyCode::Char('?') => picker.show_skipped = true,
             // F5 (or Enter) confirms the current selection. F5
             // because the user's muscle memory is "F5 to go" —
             // requiring Enter to commit the picker felt like a
@@ -5739,6 +5827,7 @@ impl EditorTab {
             Span::styled(file_label, Style::default().fg(Color::LightCyan)),
         ]);
 
+        const TAG: &str = " .vscode";
         let items: Vec<ListItem> = picker
             .configs
             .iter()
@@ -5750,22 +5839,72 @@ impl EditorTab {
                 } else {
                     "    ".into()
                 };
+                // An imported row carries ` .vscode` after its name, the
+                // name column keeping its width.
+                let tag = if c.source == LaunchSource::VsCode {
+                    TAG
+                } else {
+                    ""
+                };
+                let pad = 22usize.saturating_sub(c.name.chars().count() + tag.len());
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{mark}{shortcut} "), Style::default().fg(Color::LightMagenta)),
-                    Span::styled(format!("{:<22}", c.name), Style::default().fg(Color::White)),
+                    Span::styled(c.name.clone(), Style::default().fg(Color::White)),
+                    Span::styled(tag, Style::default().fg(Color::DarkGray)),
+                    Span::raw(" ".repeat(pad)),
                     Span::styled(format!(" {:<10}", c.adapter), Style::default().fg(Color::DarkGray)),
                     Span::styled(c.program.clone(), Style::default().fg(Color::Gray)),
                 ]))
             })
             .collect();
 
+        let imported = picker
+            .configs
+            .iter()
+            .filter(|c| c.source == LaunchSource::VsCode)
+            .count();
+        let counts = (imported > 0 || !picker.skipped.is_empty()).then(|| {
+            let mut line = format!(" {imported} from .vscode/launch.json");
+            if !picker.skipped.is_empty() {
+                line.push_str(&format!(", {} skipped (? why)", picker.skipped.len()));
+            }
+            line
+        });
         let layout = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
-            Constraint::Length(1),
+            Constraint::Length(if counts.is_some() { 2 } else { 1 }),
         ])
         .split(inner);
         frame.render_widget(Paragraph::new(header), layout[0]);
+        let dim = Style::default().fg(Color::DarkGray);
+        if picker.show_skipped {
+            let mut rows: Vec<Line> = picker
+                .skipped
+                .iter()
+                .map(|(name, why)| {
+                    Line::from(vec![
+                        Span::styled(format!(" {name}"), Style::default().fg(Color::White)),
+                        Span::styled(format!("  - {why}"), dim),
+                    ])
+                })
+                .collect();
+            if rows.is_empty() {
+                rows.push(Line::styled(" nothing was skipped", dim));
+            }
+            frame.render_widget(Paragraph::new(rows), layout[1]);
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    format!(
+                        " skipped from .vscode/launch.json: {} | ? / Esc back ",
+                        picker.skipped.len()
+                    ),
+                    dim,
+                )),
+                layout[2],
+            );
+            return;
+        }
         let mut state = ListState::default();
         state.select(Some(picker.cursor));
         let list = List::new(items).highlight_style(
@@ -5775,13 +5914,12 @@ impl EditorTab {
                 .add_modifier(Modifier::BOLD),
         );
         frame.render_stateful_widget(list, layout[1], &mut state);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(
-                " j/k move | Enter run | 1-9 quick | Esc cancel ",
-                Style::default().fg(Color::DarkGray),
-            )])),
-            layout[2],
-        );
+        let mut footer = vec![Line::styled(
+            " j/k move | Enter run | 1-9 quick | Esc cancel ",
+            dim,
+        )];
+        footer.extend(counts.map(|c| Line::styled(c, dim)));
+        frame.render_widget(Paragraph::new(footer), layout[2]);
     }
 
     fn render_dap_banner(&self, frame: &mut Frame, area: Rect) {
@@ -7770,3 +7908,6 @@ mod daily_tests;
 
 #[cfg(test)]
 mod pass2_tests;
+
+#[cfg(test)]
+mod dap_picker_tests;

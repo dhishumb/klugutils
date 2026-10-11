@@ -6,6 +6,8 @@ description = "Debug Adapter Protocol client for kludge — actor + stdio framin
 license = "MIT"
 
 [dependencies]
+# The `.env` parser for launch.json's `envFile` (pure; already in the tree).
+kludge-profiles = { path = "../kludge-profiles" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.149"
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "net"] }

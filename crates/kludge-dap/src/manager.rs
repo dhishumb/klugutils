@@ -2126,7 +2126,12 @@ fn launch_args(cfg: &LaunchConfig) -> Value {
     obj.insert("type".into(), Value::String(cfg.adapter.clone()));
     obj.insert("request".into(), Value::String("launch".into()));
     obj.insert("name".into(), Value::String(cfg.name.clone()));
-    obj.insert("program".into(), Value::String(cfg.program.clone()));
+    // An empty program is left out: debugpy's `module` / `code` and
+    // js-debug's `runtimeExecutable` launches run without one, and
+    // debugpy rejects a program next to a module.
+    if !cfg.program.is_empty() {
+        obj.insert("program".into(), Value::String(cfg.program.clone()));
+    }
     if !cfg.args.is_empty() {
         obj.insert(
             "args".into(),
@@ -2310,6 +2315,7 @@ mod launch_env_tests {
                 ("SHARED".into(), "from-profile".into()),
                 ("UNSET_ME".into(), String::new()),
             ],
+            source: Default::default(),
         }
     }
 
@@ -2327,6 +2333,19 @@ mod launch_env_tests {
         none.env.clear();
         none.extra_env.clear();
         assert!(launch_args(&none).get("env").is_none());
+    }
+
+    #[test]
+    fn launch_args_omits_an_empty_program() {
+        assert_eq!(launch_args(&cfg())["program"], "main.py");
+        let mut module = cfg();
+        module.program.clear();
+        module
+            .extra
+            .insert("module".into(), toml::Value::String("pkg.cli".into()));
+        let args = launch_args(&module);
+        assert!(args.get("program").is_none(), "{args}");
+        assert_eq!(args["module"], "pkg.cli");
     }
 
     /// The adapter process gets it too: a value overrides, empty unsets.
