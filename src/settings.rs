@@ -100,6 +100,18 @@ impl Panel {
                 }
 
                 section(ui, "Capture");
+                if ui
+                    .checkbox(&mut cfg.trim_newlines, "Trim surrounding line breaks")
+                    .on_hover_text(
+                        "Drop newlines at the start and end of a copied item, so a whole-line \
+                         terminal selection doesn't paste with an extra Enter. Lines inside the \
+                         item are kept. Also applied when selecting older items.",
+                    )
+                    .changed()
+                {
+                    let v = cfg.trim_newlines;
+                    config::update(|c| c.trim_newlines = v);
+                }
                 let mut hs = cfg.history_size as i64;
                 if number_row(ui, "History size", &mut hs, 1, 1000, "Number of clipboard items to remember (FIFO).") {
                     cfg.history_size = hs as usize;

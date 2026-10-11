@@ -21,6 +21,7 @@ const SECRET_LINGER: Duration = Duration::from_secs(30);
 /// Hoarder is still the active app when the keystroke fires and the paste
 /// goes nowhere.
 pub fn paste_text(text: String, restore_focus: bool) {
+    let text = crate::clipboard::tidy(text);
     let synth = config::get().paste_on_select;
     hand_back_focus(restore_focus);
 

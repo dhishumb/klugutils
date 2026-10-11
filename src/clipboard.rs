@@ -235,7 +235,18 @@ fn is_sensitive_payload(ctx: &ClipboardContext) -> bool {
     })
 }
 
+/// `text` with leading/trailing line breaks removed when the
+/// `trim_newlines` setting is on; otherwise unchanged.
+pub fn tidy(text: String) -> String {
+    if !config::get().trim_newlines {
+        return text;
+    }
+    let t = text.trim_matches(['\n', '\r']);
+    if t.len() == text.len() { text } else { t.to_string() }
+}
+
 fn push_text(text: String) {
+    let text = tidy(text);
     if text.is_empty() {
         return;
     }

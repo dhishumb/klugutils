@@ -43,6 +43,11 @@ pub struct Config {
     /// goes to the clipboard, focus returns to your app, you press ⌘v /
     /// Ctrl+v. On macOS the keystroke needs the Accessibility grant.
     pub paste_on_select: bool,
+    /// Drop line breaks at the start and end of a clip. A whole-line
+    /// terminal selection otherwise carries a newline that pastes as an
+    /// extra Enter. Applied at capture and again when an item is selected
+    /// (so older history benefits too). Inner lines are untouched.
+    pub trim_newlines: bool,
     /// Path last registered as the login item, so `autostart::sync_on_startup`
     /// can re-register when the binary moves (e.g. ~/.cargo/bin → /Applications).
     pub autostart_path: String,
@@ -73,6 +78,7 @@ impl Default for Config {
             quit_hotkey: "Ctrl+Shift+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             paste_on_select: false,
+            trim_newlines: true,
             autostart_path: String::new(),
         }
     }

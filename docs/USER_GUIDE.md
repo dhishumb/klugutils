@@ -156,6 +156,11 @@ both the keychain entry and the metadata.
 
 ### Capture
 
+- **Trim surrounding line breaks** — on by default. Newlines at the very
+  start or end of a copied item are dropped (a whole-line selection in a
+  terminal otherwise pastes with an extra Enter). Lines inside the item
+  are kept. Applied when capturing and again when you select an item, so
+  clips recorded before this setting existed are cleaned too.
 - **History size** — 1 to 1000. New cap is honored on the next capture.
 - **Max item size (KB)** — 1 KB to 64 MB, default 1024 KB. Larger copies
   are not recorded (the clipboard itself is untouched). Together with

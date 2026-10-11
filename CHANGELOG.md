@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.5.1 — 2026-10-11
+
+- **Fix: pasting a clip typed an extra Enter.** Whole-line selections
+  (terminals especially) arrive with a line break at the start or end,
+  and that newline was pasted along with the text. New Capture setting
+  **"Trim surrounding line breaks"**, on by default: the ends of a clip
+  are trimmed when captured and again when selected, so existing history
+  is cleaned too. Lines inside an item are never touched.
+
 ## v2.5.0 — 2026-10-10
 
 - **Selecting an item now copies it and returns you to your app; you
