@@ -203,16 +203,19 @@ impl LspConfig {
     }
 }
 
-/// Default for `[ui] overlay_background`.
-pub const DEFAULT_OVERLAY_BACKGROUND: &str = "#141620";
+/// Default for `[ui] overlay_background`: no fill, overlays sit on
+/// the terminal's own background like everything else kludge draws.
+pub const DEFAULT_OVERLAY_BACKGROUND: &str = "none";
 
 /// `[ui]` — shell-wide look knobs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// Background every popup / overlay is filled with, as `#rrggbb`.
-    /// `"none"` (or empty) keeps overlays on the terminal's default
-    /// background — see-through in a transparent terminal.
+    /// `"none"` (the default, or empty) keeps overlays on the
+    /// terminal's own background; set a colour for a transparent
+    /// terminal, where a popup over whatever sits behind the window is
+    /// hard to read.
     pub overlay_background: String,
     /// The tab order (the digit keys, `Tab` cycling, the optional tab
     /// bar), by tab name (case-insensitive): `editor`,
@@ -1745,11 +1748,11 @@ ask_agent = ""
 # Shell-wide look.
 [ui]
 # Background painted under every popup / overlay (help, palette, pickers,
-# git modals, ...). kludge paints no background elsewhere, so in a
-# transparent terminal an overlay on the default background lets
-# whatever is behind the window bleed through its text. Hex colour
-# "#rrggbb", or "none" to keep overlays transparent.
-overlay_background = "#141620"
+# search, git modals, ...). "none" (the default) keeps them on the
+# terminal's own background, like everything else kludge draws. In a
+# transparent terminal, where whatever is behind the window bleeds
+# through a popup's text, set a hex colour "#rrggbb" (e.g. "#141620").
+overlay_background = "none"
 # The tab order (the digit keys, Tab cycling, the tab bar when shown).
 # Names are case-insensitive:
 # editor, git, http, cloud, notes, settings, files. Tabs left out follow
@@ -2233,10 +2236,12 @@ mod tests {
     #[test]
     fn ui_overlay_background_defaults_parses_and_opts_out() {
         let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
-        assert_eq!(cfg.ui.overlay_background, "#141620");
+        assert_eq!(cfg.ui.overlay_background, "none");
+        assert_eq!(cfg.ui.overlay_rgb(), None);
+        assert_eq!(Config::default().ui.overlay_rgb(), None);
+        let cfg: Config = toml::from_str("[ui]\noverlay_background = \"#141620\"").unwrap();
         assert_eq!(cfg.ui.overlay_rgb(), Some((0x14, 0x16, 0x20)));
-        assert_eq!(Config::default().ui.overlay_rgb(), Some((0x14, 0x16, 0x20)));
-        let cfg: Config = toml::from_str("[ui]\noverlay_background = \"none\"").unwrap();
+        let cfg: Config = toml::from_str("[ui]\noverlay_background = \"\"").unwrap();
         assert_eq!(cfg.ui.overlay_rgb(), None);
         assert_eq!(parse_hex_rgb("ff0080"), Some((255, 0, 128)));
         assert_eq!(parse_hex_rgb("#12345"), None);

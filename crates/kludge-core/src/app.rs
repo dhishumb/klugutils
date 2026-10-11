@@ -3448,8 +3448,9 @@ pub(crate) mod test_support {
 
     /// Held by tests that assert on, or change, the process-wide overlay
     /// background (`kludge_tab_api::overlay`). Every `Services` build
-    /// sets it to the default, which is what the glyph guard expects;
-    /// only the reload test sets another colour, and it restores it.
+    /// sets it from its config (the default is none); the reload test
+    /// sets a colour and restores the default. The glyph guard uses the
+    /// thread-local override instead (`set_thread_background`).
     pub(crate) static OVERLAY_BG_LOCK: Mutex<()> = Mutex::new(());
 
     /// A fresh, isolated `Services`.
@@ -6171,9 +6172,20 @@ mod glyph_guard_tests {
 
     #[test]
     fn every_screen_draws_only_ascii_and_box_drawing() {
-        let _bg = super::test_support::OVERLAY_BG_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // The default overlay background is none; the guard paints one
+        // so it can tell overlays (on it) from tabs and popup editors
+        // (never on it). On this thread only: every `Services` another
+        // test builds sets the process-wide colour, so the global
+        // cannot be relied on while the screens render.
+        struct ThreadBg;
+        impl Drop for ThreadBg {
+            fn drop(&mut self) {
+                kludge_tab_api::overlay::set_thread_background(None);
+            }
+        }
+        let bg = Color::Rgb(0x14, 0x16, 0x20);
+        kludge_tab_api::overlay::set_thread_background(Some(Some(bg)));
+        let _thread_bg = ThreadBg;
         let dir = crate::search::test_dir("glyphs");
         let screens = screens(&dir);
         // `GUARD_DUMP=<prefix>` prints the matching screens (eyeballing).
@@ -6185,12 +6197,11 @@ mod glyph_guard_tests {
         }
         let bad = offenders(&screens);
         let _ = std::fs::remove_dir_all(&dir);
-        // `[ui] overlay_background` (the default, set by
-        // `Services::new`): overlays sit on it, tabs never do. Popup
-        // editors (`git:commit`, `notes:editor`) are not overlays here:
-        // they sit on the terminal palette like the Editor tab
-        // (`overlay::clear_plain`), so they fall in the "never" branch.
-        let bg = Color::Rgb(0x14, 0x16, 0x20);
+        // The overlay background (painted above): overlays sit on it,
+        // tabs never do. Popup editors (`git:commit`, `notes:editor`)
+        // are not overlays here: they sit on the terminal palette like
+        // the Editor tab (`overlay::clear_plain`), so they fall in the
+        // "never" branch.
         let overlays = [
             "git:review-worktree",
             "git:review-visual",

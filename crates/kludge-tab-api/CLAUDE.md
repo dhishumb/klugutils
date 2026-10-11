@@ -293,8 +293,12 @@ tab crates don't have to learn the whole app shell to compile.
   would notice — text, cursors, open files, closed folds.
 - **`overlay`** — opaque popup backgrounds. `overlay::clear(frame,
   area)` renders `Clear` and then fills `area` with the `[ui]
-  overlay_background` colour (when set), so a popup stays readable in a
-  transparent terminal. Every popup / overlay clears through it; a bare
+  overlay_background` colour when one is set (the default is `"none"`
+  since 4.0.3: popups sit on the terminal's own background like the
+  tabs; a colour is for transparent terminals). Every popup / overlay
+  clears through it; `set_thread_background` overrides the colour for
+  renders on one thread (the glyph guard, which paints many screens
+  while other tests build their own `Services`). A bare
   `render_widget(Clear, ..)` anywhere under `crates/*/src` fails the
   `no_bare_clear_renders_outside_overlay_rs` scan. The colour is a
   process-wide `RwLock` (config is shared by every session), set by

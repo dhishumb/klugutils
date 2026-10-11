@@ -112,8 +112,9 @@ Pane details:
 
 A `ReviewUi` overlay, like `BlameUi` / `RebaseUi`, that takes the whole
 tab body and captures input. Like every overlay it clears through
-`kludge_tab_api::overlay::clear`, so it sits on the opaque `[ui]
-overlay_background` (the commit / PR body editor is the one exception:
+`kludge_tab_api::overlay::clear`, so it sits on `[ui]
+overlay_background` when one is set (none by default since 4.0.3; the
+commit / PR body editor is the one exception:
 it is an editor, so `render_body_modal` clears with
 `overlay::clear_plain` and sits on the terminal's own background, like
 the Editor tab). Opened with a `ReviewTarget`:

@@ -136,10 +136,11 @@ no-op.
   `Index::set_search_exclude` at startup and on reload.
   `search_exclude_is_empty_by_default_and_parses` keeps the default,
   the commented example and parsing in agreement.
-- `[ui]` — shell-wide look. `overlay_background` (default
-  `"#141620"`) is the `#rrggbb` fill every popup / overlay gets;
-  `"none"` keeps overlays on the terminal's default background (see-
-  through in a transparent terminal). `UiConfig::overlay_rgb()` parses
+- `[ui]` — shell-wide look. `overlay_background` (default `"none"`:
+  overlays sit on the terminal's own background like every tab) is an
+  optional `#rrggbb` fill every popup / overlay gets, for transparent
+  terminals where a popup over the window behind is hard to read
+  (4.0.3 turned the old `"#141620"` default off). `UiConfig::overlay_rgb()` parses
   it; `Services::new` and `!reload` hand the result to
   `kludge_tab_api::overlay::set_background`. `DEFAULT_TOML` is an
   `r##"..."##` literal because this value contains `"#`.

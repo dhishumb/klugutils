@@ -6,6 +6,26 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.0.3] — 2026-10-10
+
+**4.0.3** (patch): popups on the terminal palette by default.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.0.3 && ./scripts/install.sh --upgrade
+&& kludge server restart`. No store change. Every popup (help, palette,
+search, pickers, which-key, Git modals, HTTP / Notes popups) now sits on
+the terminal's own background. To keep the old dark fill, set `[ui]
+overlay_background = "#141620"` in the Settings tab; a saved config
+that already sets the key is untouched.
+
+### Changed
+
+- `[ui] overlay_background` defaults to `"none"`: overlays inherit the
+  terminal palette like the tabs and the editors, instead of a painted
+  `#141620`. The fill stays available for transparent terminals, where
+  a popup over the window behind is hard to read.
+
 ## [4.0.2] — 2026-10-10
 
 **4.0.2** (patch): mid-paragraph editing in wrapped buffers; popup

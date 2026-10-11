@@ -1,17 +1,19 @@
 //! Opaque overlay backgrounds.
 //!
 //! kludge paints no background of its own — tabs inherit the terminal
-//! palette. `ratatui::widgets::Clear` resets cells to the terminal's
-//! *default* background, which in a transparent terminal is
-//! see-through, so a popup drawn over a busy tab (or over whatever sits
-//! behind the window) is hard to read. Every popup / overlay clears its
-//! area through [`clear`] instead, which fills it with the configured
-//! `[ui] overlay_background` colour after the reset.
+//! palette, and since 4.0.3 so do popups by default. Every popup /
+//! overlay clears its area through [`clear`], which resets the cells
+//! (`ratatui::widgets::Clear`) and then fills them with `[ui]
+//! overlay_background` when one is set: in a transparent terminal the
+//! default background is see-through, so a popup drawn over whatever
+//! sits behind the window is hard to read, and a colour fixes that.
+//! The default is `"none"`: no fill, the terminal's own background.
 //!
 //! The colour is process-wide (config is shared by every session), so a
 //! global is the right home: [`set_background`] is called once at
 //! startup and again on `!reload`.
 
+use std::cell::Cell;
 use std::sync::RwLock;
 
 use ratatui::{
@@ -24,14 +26,30 @@ use ratatui::{
 
 static BACKGROUND: RwLock<Option<Color>> = RwLock::new(None);
 
+thread_local! {
+    static THREAD_BACKGROUND: Cell<Option<Option<Color>>> = const { Cell::new(None) };
+}
+
 /// Set the background overlays are filled with; `None` keeps the
 /// terminal's default (transparent) background.
 pub fn set_background(c: Option<Color>) {
     *BACKGROUND.write().unwrap_or_else(|e| e.into_inner()) = c;
 }
 
+/// Override the overlay background for renders on **this thread**
+/// only: `Some(bg)` wins over the process-wide colour, `None` lifts
+/// the override. For tests that render many screens on one thread
+/// while other threads build their own `Services` (each of which sets
+/// the shared colour); production code never calls it.
+pub fn set_thread_background(bg: Option<Option<Color>>) {
+    THREAD_BACKGROUND.with(|c| c.set(bg));
+}
+
 /// The background overlays are currently filled with.
 pub fn background() -> Option<Color> {
+    if let Some(bg) = THREAD_BACKGROUND.with(|c| c.get()) {
+        return bg;
+    }
     *BACKGROUND.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -116,6 +134,18 @@ mod tests {
         }
         // Outside the area keeps its fill.
         assert_eq!(buf[(0, 0)].bg, bg);
+    }
+
+    #[test]
+    fn a_thread_override_wins_on_its_thread_only() {
+        let bg = Color::Rgb(9, 9, 9);
+        set_thread_background(Some(Some(bg)));
+        assert_eq!(background(), Some(bg));
+        // Another thread reads the process-wide colour, untouched.
+        let other = std::thread::spawn(background).join().unwrap();
+        assert_ne!(other, Some(bg));
+        set_thread_background(None);
+        assert_eq!(background(), other);
     }
 
     #[test]
