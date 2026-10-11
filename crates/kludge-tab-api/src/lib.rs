@@ -450,15 +450,30 @@ pub trait Tab {
 
     /// Advance the tab's async state without rendering: drain LSP / DAP
     /// / search channels, adopt shared-document edits, etc. Called once
-    /// per app-loop iteration, *before* the render decision.
+    /// per app-loop iteration for every built tab, in front or not
+    /// (unless [`Tab::polls_in_background`] says otherwise), *before*
+    /// the render decision - so a debugger stop or an HTTP response
+    /// merges while another tab is in front.
     ///
-    /// Return `true` if anything changed or work is still in flight, so
-    /// the shell knows to draw this frame. This is what lets the shell
-    /// skip rendering an idle tab — a static editor then costs nothing,
-    /// instead of re-highlighting at 10 Hz per window. Default is a
-    /// no-op returning `false` (nothing to advance, nothing to draw).
+    /// Return `true` only for work this tab shows: the shell draws the
+    /// frame when the tab in front returns `true`, and ignores a
+    /// background tab's answer. This is what lets the shell skip
+    /// rendering an idle tab — a static editor then costs nothing,
+    /// instead of re-highlighting at 10 Hz per window. A background tab
+    /// that needs the user (the editor on a breakpoint hit) posts a
+    /// [`TabAction`] instead (`ActivateTab`): the shell takes pending
+    /// actions from every built tab, the one in front first. Default is
+    /// a no-op returning `false` (nothing to advance, nothing to draw).
     fn poll(&mut self) -> bool {
         false
+    }
+
+    /// Whether the shell polls this tab while another is in front.
+    /// Default `true`. A tab whose `poll` starts work that only makes
+    /// sense while it is shown (the Cloud tab's automatic login and
+    /// listing) answers `false` and is polled in front only.
+    fn polls_in_background(&self) -> bool {
+        true
     }
 
     /// Drop render-only caches that rebuild on the next draw. Called by
@@ -555,8 +570,9 @@ pub trait Tab {
         None
     }
 
-    /// Polled by the app shell after each event. If `Some`, the shell
-    /// performs the action and may invoke `after_resume` afterwards.
+    /// Polled by the app shell every loop, on every built tab (the one in
+    /// front first). If `Some`, the shell performs the action and may
+    /// invoke `after_resume` / `fzf_selected` on this tab afterwards.
     fn take_pending_action(&mut self) -> Option<TabAction> {
         None
     }

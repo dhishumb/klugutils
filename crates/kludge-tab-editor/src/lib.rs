@@ -3341,6 +3341,10 @@ impl Tab for EditorTab {
                     ("F11 | F8 | <leader> D i", "Step into  (F8 = alias when macOS eats F11)"),
                     ("Shift+F11 | Shift+F8 | <leader> D o", "Step out"),
                     ("<leader> o | <leader> D p", "Toggle debug-output panel (auto-opens on F5)"),
+                    (
+                        "(breakpoint hit)",
+                        "A breakpoint hit brings the Editor forward from any tab (the debug panel opens on the stop)",
+                    ),
                 ],
             },
             HelpSection {
@@ -3617,7 +3621,7 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "F5 F9 F10 F11",
         "debug",
-        "Launch / continue, breakpoint, step over, step into",
+        "Launch / continue, breakpoint, step over, step into; a breakpoint hit brings the Editor forward from any tab",
     ),
     (
         "<leader> ? / F1",
@@ -7053,6 +7057,15 @@ impl EditorTab {
                     format!("dap: stopped ({:?}) thread {}", reason, thread_id),
                     StatusKind::Info,
                 );
+                // A breakpoint hit while another tab is in front (an HTTP
+                // request into the debuggee) brings the Editor forward:
+                // the shell takes actions from every built tab. A no-op
+                // when the Editor is in front already (a step). The slot
+                // is single: an action already pending (a key's
+                // `OpenInEditorTab`) is kept, not overwritten.
+                if self.pending_action.is_none() {
+                    self.pending_action = Some(TabAction::ActivateTab("Editor".into()));
+                }
             }
             DapEvent::Continued => {
                 self.dap_state = DapState::Running;

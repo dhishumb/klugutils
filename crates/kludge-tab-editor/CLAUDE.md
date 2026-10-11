@@ -486,6 +486,21 @@ Editor-side debug bindings (`<leader> D <action>` chord, F-keys,
 breakpoint toggle, etc.) live in this tab's source; check
 `lib.rs::handle_leader_key` and `handle_leader_d_key`.
 
+**A stop brings the Editor forward.** DAP events drain in `Tab::poll`
+(`drain_dap_events`), which the shell runs for every built tab, in
+front or not. `apply_dap_event`'s `Stopped` arm opens the debug panel,
+seeks the buffer and posts `TabAction::ActivateTab("Editor")` - only
+into an empty `pending_action` (a key's pending `OpenInEditorTab` is
+kept, not overwritten) - which the shell takes from this tab even
+while another is in front: debug an endpoint from the HTTP tab and the
+breakpoint hit puts you in the Editor on the line. A step (`F10` /
+`F11`) also stops, with the Editor already in front: `activate_named`
+is then a no-op. `Terminated` / `Exited` post nothing. The debug help
+section and the normal-mode Here row say so. Tests:
+`daily_tests::a_stop_posts_activate_tab`, kludge-core's
+`debug_flow_tests::a_breakpoint_hit_in_the_editor_brings_it_forward_from_the_http_tab`
+(a real adapter process: a Python fake over stdio).
+
 ## The `?` Here section (`EditorTab::here`)
 
 `hint_row` / `help_here` from one `HereKey` table per state, first match

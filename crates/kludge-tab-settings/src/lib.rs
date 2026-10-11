@@ -1909,8 +1909,9 @@ impl Tab for SettingsTab {
     /// Start store work asked for since the last loop and merge results.
     fn poll(&mut self) -> bool {
         let mut changed = false;
-        // `poll` runs for the tab in front only, before the first draw
-        // after it was brought forward: the earliest moment to ask.
+        // `poll` runs from the first loop after the tab is built (on
+        // its first visit), before its first draw: the earliest moment
+        // to ask.
         if !self.started {
             self.started = true;
             self.open_doc(doc::CONFIG);

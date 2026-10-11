@@ -3211,6 +3211,13 @@ impl Tab for CloudTab {
             || self.aws.disc_rx.is_some()
     }
 
+    /// `poll` starts the automatic login, the `[aws]` discovery and the
+    /// front view's listing: none of it runs while another tab is in
+    /// front (`app::cloud_login_tests`).
+    fn polls_in_background(&self) -> bool {
+        false
+    }
+
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending.take()
     }

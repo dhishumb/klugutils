@@ -1302,7 +1302,9 @@ backward); `F1` opens help there.
   on DynamoDB a one-field DynamoDB-JSON form prefilled with the selected
   item. A write's `Outcome::Written` re-reads the middle pane.
 - **Automatic login** (`ensure_login` / `merge_login` in `poll`; the
-  shell polls only the tab in front, so nothing runs while it is not):
+  shell polls every built tab, but this one answers
+  `Tab::polls_in_background` with `false`, so nothing runs while it is
+  not in front):
   once the env is adopted and there is a source, when
   `CredCache::resident` is `None` (first entry, a profile change - the
   epoch reset clears the login state -, a logout, under the margin)

@@ -69,7 +69,7 @@ and `3`..`9` always jump kludge tabs. `?` opens on **Here:
 with `tab-db` brings `tab-notes` with it.
 
 Three columns: **Trees** (every table, with its row count and size on
-disk - `items (2, 2.7K)`), **Entries** (the keys, 200 at a time) and
+disk - `items (2, 2.7K)`), **Entries** (the keys, 100 at a time) and
 **Detail** (the value at the cursor, decoded). The bottom row always
 says which keys work from where you are:
 
@@ -89,7 +89,7 @@ anything else as a hex preview.
 | `Enter` | Trees: open the table's entries; Entries: the entry's detail; vector results: open the chunk in the Editor |
 | `g` / `G` | Top / bottom |
 | `R` | Re-discover tables (rows, sizes) |
-| `M` | Next 200 keys (vector mode: double top-K) |
+| `M` | Next 100 keys (vector mode: double top-K) |
 | `/` | Filter the keys (substring); on `notes/items`, full text over the notes (titles, bodies, tags), best match first |
 | `v` | Vector search over the coder index |
 | `e` (Entries / Detail) | Edit the selected row's text (below) |

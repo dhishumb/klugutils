@@ -11,7 +11,7 @@
 //! middle, decoded value on the right. Keeps the UI snappy by:
 //!
 //! - discovering tree names cheaply (sled exposes them in O(1)),
-//! - loading keys lazily in batches (default 200 per fetch, M loads more),
+//! - loading keys lazily in batches (default 100 per fetch, M loads more),
 //! - decoding only the value the cursor is sitting on,
 //! - running vector embedding + search on the tokio runtime so the
 //!   render loop never stalls.
@@ -52,10 +52,11 @@ pub const MASKED: &[&str] = kludge_storage::MASKED_TABLES;
 /// What a masked table's value shows.
 pub const MASKED_VALUE: &str = "********";
 
-/// Initial batch size for tree-key listing. Big enough that most trees
-/// fit in one read; small enough that even pathological trees (millions
-/// of chunks) don't stall on first load.
-const KEYS_PAGE: usize = 200;
+/// Batch size for tree-key listing: a table opens on its first 100 keys
+/// and `M` loads the next 100, so a big table (the coder index grows
+/// with every repo indexed) never loads more than asked for. Also the
+/// cap on the notes table's full-text hits (`/`).
+const KEYS_PAGE: usize = 100;
 
 /// Default top-K for vector search. Doubles each time the user hits M.
 const VECTOR_K_DEFAULT: usize = 10;
@@ -1712,7 +1713,7 @@ impl Tab for DbTab {
                         "Live filter on the focused tree's keys (Esc cancels); on notes/items, full text over the notes",
                     ),
                     ("v", "Vector search prompt; Enter runs it, Esc cancels"),
-                    ("M (browse)", "Load the next batch of keys (200 per fetch)"),
+                    ("M (browse)", "Load the next batch of keys (100 per fetch)"),
                     ("M (vector)", "Double top-K and re-run"),
                     ("Enter (vector)", "Open the selected chunk's file in the Editor tab"),
                 ],
@@ -2352,6 +2353,38 @@ mod write_tests {
         s
     }
 
+    /// A table opens on its first `KEYS_PAGE` (100) keys, the title says
+    /// `M` loads more, and `M` loads the rest (owner report 2026-10-11:
+    /// "only load a minimum amount, say 100, with an option of more").
+    #[test]
+    fn a_table_opens_on_one_page_and_m_loads_the_next() {
+        let rt = rt();
+        let names: Vec<String> = (0..KEYS_PAGE + 5).map(|i| format!("k{i:04}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let kv = Arc::new(RecKv::with(&[("big", &refs)]));
+        let mut t = tab(&rt, kv);
+        // `tab` settled on the first page; wait (60 s hang-catcher) on
+        // the state this test controls, never the clock.
+        let wait = |t: &mut DbTab, done: &dyn Fn(&DbTab) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !done(t) {
+                assert!(std::time::Instant::now() < deadline, "never settled");
+                t.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut t, &|t| t.entries.keys.len() == KEYS_PAGE);
+        assert_eq!(KEYS_PAGE, 100);
+        assert!(t.entries.has_more);
+        assert_eq!(t.entries.total, KEYS_PAGE + 5);
+        let s = screen(&mut t);
+        assert!(s.contains("(M to load more)"), "{s}");
+        key(&mut t, 'M');
+        wait(&mut t, &|t| t.entries.keys.len() == KEYS_PAGE + 5);
+        assert!(!t.entries.has_more);
+        assert!(!screen(&mut t).contains("(M to load more)"));
+    }
+
     #[test]
     fn the_table_list_shows_rows_and_size() {
         let rt = rt();
@@ -2949,7 +2982,7 @@ const DB_ENTRIES_HERE: &[kludge_tab_api::HereKey] = &[
     ("d", "delete", "Delete the row (y confirms)"),
     ("D / C", "drop / compact", "Drop / compact the table"),
     ("/", "filter", "Prefix filter on the keys"),
-    ("M", "more", "Load the next 200 keys"),
+    ("M", "more", "Load the next 100 keys"),
 ];
 
 const DB_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[

@@ -13,7 +13,14 @@ tab crates don't have to learn the whole app shell to compile.
 - **`TabAction`** — outgoing requests a tab can post for the shell
   to perform between events (e.g. `OpenInEditorTab`, `SuspendAndRun`,
   `FzfSelect`, `RunChatCommand`, `IndexProject`). The shell drains
-  one per tick via `take_pending_action`.
+  one per built tab per tick via `take_pending_action`, the tab in
+  front first - so a tab behind another can post one (the editor's
+  `ActivateTab("Editor")` on a breakpoint hit).
+- **`Tab::poll` / `Tab::polls_in_background`** — `poll` runs every loop
+  on every built tab, in front or not; only the front tab's `true` asks
+  for a redraw. A tab whose `poll` starts work that only makes sense
+  while shown answers `polls_in_background() -> false` (the Cloud tab);
+  default `true`.
 - **`TabRole`** — stable identity for the role-y tabs (`Editor` /
   `Explorer` / `Git`). The shell builds `HashMap<TabRole, usize>`
   once at registration so role-keyed routes (e.g.

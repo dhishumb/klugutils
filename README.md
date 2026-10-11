@@ -334,7 +334,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v4.0.3          # optional — pin to the latest tagged release
+git checkout v4.1.0          # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
@@ -1291,7 +1291,7 @@ no config required.
 | `Enter`              | Tables: open the table's entries; Entries: the row's detail |
 | `g` / `G`            | Top / bottom of the focused column              |
 | `R`                  | Re-discover tables + reload the focused one     |
-| `M`                  | Load more (next 200 keys, or 2× top-K in vector mode) |
+| `M`                  | Load more (next 100 keys, or 2× top-K in vector mode) |
 | `/`                  | Inline filter on the focused table's keys (Esc cancels) |
 | `v`                  | Vector-search prompt (top-K cosine over indexed chunks) |
 | `Enter` (vector)     | Open the selected chunk's file in the Editor tab |
@@ -1343,7 +1343,7 @@ so this works across repos as long as the index recorded them.
 - [ ] `Enter` on a vector hit → flips to the Editor tab with the file
       open.
 - [ ] `M` in browse mode on a big table (e.g. `coder/index/chunks`) →
-      next 200 keys load.
+      next 100 keys load.
 
 ## Tab 6 — Settings
 

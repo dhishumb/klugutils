@@ -570,7 +570,7 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 | `?` (`F1` in a prompt)         | Help: every DB key                         |
 | `g` / `G`                      | Top / bottom of the focused column         |
 | `R`                            | Re-discover trees                          |
-| `M`                            | Load more (next 200 keys, or 2× top-K in vector mode) |
+| `M`                            | Load more (next 100 keys, or 2× top-K in vector mode) |
 | `/`                            | Inline filter on the focused tree's keys (Esc cancels) |
 | `v`                            | Vector-search prompt (Esc cancels)         |
 | `Enter` (vector hit)           | Open the chunk's file in the Editor tab    |

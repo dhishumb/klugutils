@@ -6,6 +6,38 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.1.0] — 2026-10-11
+
+**4.1.0** (minor): a debugger stop reaches you from any tab; every
+built tab keeps working behind the one in front; the DB view pages 100
+keys.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.1.0 && ./scripts/install.sh --upgrade
+&& kludge server restart`. No store change. The 3.x migrator
+(`lance-migrate`) is still default-on in this release; it goes in the
+next minor once every machine has started on 4.x.
+
+### Fixed
+
+- A debugger stop while another tab is in front brings the Editor
+  forward: debug an endpoint from the HTTP tab and the breakpoint hit
+  puts you in the Editor on the line, with the debug panel and the
+  variables up. Before, the stop sat unseen until you switched back.
+- Every built tab keeps draining its async work while not in front: an
+  HTTP response arriving while you are in the Editor is there when you
+  come back, and a Git op, a Notes vault sync or a DB view page lands
+  the same way. Only the tab in front asks for redraws, so an idle
+  debug session behind the HTTP tab costs no repaints. The Cloud tab
+  still runs its login and listing only while in front.
+
+### Changed
+
+- The Notes tab's DB view loads 100 keys per page (was 200); `M` loads
+  the next 100. The notes table's `/` full-text search returns up to
+  100 hits (was 200).
+
 ## [4.0.3] — 2026-10-10
 
 **4.0.3** (patch): popups on the terminal palette by default.

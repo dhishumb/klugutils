@@ -22,7 +22,7 @@ under their parent (e.g. `coder/index/chunks` nests under
 once `KvStore::tables_with_stats` has come back (a blocking task started
 on the first `poll`, never in `new` - the thread audit counts), its size
 on disk: `items (2, 2.7K)`.
-Keys load lazily in batches of 200; `M` fetches the next batch.
+Keys load lazily in batches of 100 (`KEYS_PAGE`); `M` fetches the next batch.
 Only the value at the focused key is decoded, so big trees stay
 snappy.
 
@@ -47,7 +47,7 @@ full-text index with it).
 | `Tab` / `S-Tab`| Cycle focus through the three panes     |
 | `g` / `G`      | Top / bottom of the focused column      |
 | `R`            | Re-discover trees and reload current tree |
-| `M`            | Browse mode: load next 200 keys. Vector mode: double top-K (capped at 200) and re-run. |
+| `M`            | Browse mode: load next 100 keys. Vector mode: double top-K (capped at 200) and re-run. |
 | `/`            | Open inline filter prompt — live substring filter (case-insensitive) on keys; on `notes/items` (a store with a text index) full text over the notes instead, best first; `Esc` cancels, `Enter` confirms (filter persists) |
 | `v`            | Open vector-search prompt over the coder index |
 | `Enter` (vector mode) | Open the focused chunk's file in the Editor tab (via `TabAction::OpenInEditorTab`) |

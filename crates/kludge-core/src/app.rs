@@ -1275,10 +1275,11 @@ impl App {
     }
 
     /// Advance async state once, independent of rendering: chat drains
-    /// its channels, the active tab drains LSP / DAP / git / grep results
-    /// and adopts shared-document edits, the search modal's workers
-    /// report. This is what lets `run` skip the *draw* while still keeping
-    /// state live (a token streaming in, another window's edit landing).
+    /// its channels, every built tab drains LSP / DAP / git / grep / HTTP
+    /// results and adopts shared-document edits (`poll_tabs`), the search
+    /// modal's workers report. This is what lets `run` skip the *draw*
+    /// while still keeping state live (a token streaming in, another
+    /// window's edit landing).
     /// Returns whether anything changed, i.e. a redraw is owed.
     pub(crate) fn poll_async(&mut self) -> bool {
         let chat_active = {
@@ -1325,7 +1326,7 @@ impl App {
             },
             env!("CARGO_PKG_VERSION"),
         );
-        let tab_active = self.tabs[self.active].poll();
+        let tab_active = self.poll_tabs();
         // The search modal's workers report here, never in render.
         let search_active = self.search.as_mut().is_some_and(|s| s.poll());
         let picker = self
@@ -1333,6 +1334,54 @@ impl App {
             .as_mut()
             .is_some_and(|p| p.poll() || p.loading());
         chat_active || tab_active || search_active || config_changed || picker || shipped
+    }
+
+    /// Poll every built tab (`Tab::poll`), the one in front and the rest
+    /// (unless a tab opts out: `Tab::polls_in_background`), so a debugger
+    /// stop or an HTTP response merges while another tab is in front.
+    /// Only the tab in front decides the redraw: an idle editor with a
+    /// live debug session answers `true` every loop and must not keep
+    /// another tab repainting. A background tab that wants the user posts
+    /// a `TabAction`, which `perform_pending_actions` takes (and `run`
+    /// stamps the redraw for).
+    fn poll_tabs(&mut self) -> bool {
+        let active = self.active;
+        let mut front = false;
+        for (i, slot) in self.tabs.iter_mut().enumerate() {
+            let Some(tab) = slot.get_mut() else { continue };
+            if i == active {
+                front = tab.poll();
+            } else if tab.polls_in_background() {
+                tab.poll();
+            }
+        }
+        front
+    }
+
+    /// Perform the pending `TabAction` of every built tab, one per tab:
+    /// the tab in front first, then the others in tab order. A
+    /// background tab's action is how it reaches the user (the editor's
+    /// `ActivateTab("Editor")` on a breakpoint hit). Returns whether any
+    /// action ran.
+    pub(crate) fn perform_pending_actions(
+        &mut self,
+        fe: &mut dyn Frontend,
+    ) -> std::io::Result<bool> {
+        let active = self.active;
+        let order: Vec<usize> = std::iter::once(active)
+            .chain((0..self.tabs.len()).filter(|&i| i != active))
+            .collect();
+        let mut ran = false;
+        for from in order {
+            let Some(tab) = self.tabs.get_mut(from).and_then(TabSlot::get_mut) else {
+                continue;
+            };
+            if let Some(action) = tab.take_pending_action() {
+                ran = true;
+                self.perform_action_from(from, action, fe)?;
+            }
+        }
+        Ok(ran)
     }
 
     /// The session loop.
@@ -1407,16 +1456,17 @@ impl App {
                 last_change = std::time::Instant::now();
             }
             // Pending tab actions get drained every tick, NOT just
-            // after a keystroke. Some are queued async — most
-            // notably `DapEvent::AdapterMissing` schedules a
-            // `SuspendAndRun` for the installer. If we only checked
-            // inside the event branch, the install would never fire
-            // until the user pressed a key.
-            if let Some(action) = self.tabs[self.active].take_pending_action() {
+            // after a keystroke, and from every built tab, not just the
+            // one in front. Some are queued async — most notably
+            // `DapEvent::AdapterMissing` schedules a `SuspendAndRun` for
+            // the installer, and a breakpoint hit while another tab is in
+            // front posts `ActivateTab("Editor")`. If we only checked
+            // inside the event branch, or only the tab in front, those
+            // would wait for a keystroke or a tab switch.
+            if self.perform_pending_actions(fe)? {
                 // Handling an action changes state (and a suspend/fzf op
                 // leaves the client's screen scribbled), so keep drawing.
                 last_change = std::time::Instant::now();
-                self.perform_action(action, fe)?;
             }
             // `kludge config edit` against a running server: the client
             // asked for a tab by name right after attaching.
@@ -1507,9 +1557,22 @@ impl App {
         }
     }
 
-    /// Perform one `TabAction` the active tab posted.
+    /// Perform one `TabAction` the active tab posted. Test hook: the loop
+    /// goes through `perform_pending_actions`.
+    #[cfg(test)]
     pub(crate) fn perform_action(
         &mut self,
+        action: TabAction,
+        fe: &mut dyn Frontend,
+    ) -> std::io::Result<()> {
+        self.perform_action_from(self.active, action, fe)
+    }
+
+    /// Perform one `TabAction` tab `from` posted: a suspend's
+    /// `after_resume` and an fzf pick go back to that tab.
+    pub(crate) fn perform_action_from(
+        &mut self,
+        from: usize,
         action: TabAction,
         fe: &mut dyn Frontend,
     ) -> std::io::Result<()> {
@@ -1521,7 +1584,7 @@ impl App {
                     cwd,
                     env: self.ctx.child_env(),
                 })?;
-                self.tabs[self.active].after_resume(out.success);
+                self.tab_mut(from).after_resume(out.success);
             }
             TabAction::FzfSelect {
                 producer,
@@ -1533,7 +1596,7 @@ impl App {
                     fzf_args,
                     cwd,
                 })?;
-                self.tabs[self.active].fzf_selected(out.stdout);
+                self.tab_mut(from).fzf_selected(out.stdout);
             }
             TabAction::OpenInEditorTab(path) => {
                 if let Some(&idx) = self.roles.get(&TabRole::Editor) {
@@ -9596,5 +9659,351 @@ mod session_switch_tests {
         ] {
             assert!(all.iter().any(|(k, _)| k == want), "missing {want}");
         }
+    }
+}
+
+/// Every built tab keeps polling while another is in front, and the
+/// actions it posts reach the session: a debugger stop in the editor
+/// brings it forward from the HTTP tab (owner report 2026-10-11, plan
+/// `debug-stop-brings-editor-forward.md`).
+#[cfg(test)]
+mod debug_flow_tests {
+    use super::test_support::*;
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "tab-http")]
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    struct NoTty;
+
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    /// Counts its polls, answers `true` from every one, and hands the
+    /// shell the action put in `post`.
+    struct Probe {
+        polls: Arc<AtomicUsize>,
+        post: Arc<Mutex<Option<TabAction>>>,
+    }
+
+    impl Tab for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, _: &Event) {}
+        fn poll(&mut self) -> bool {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn take_pending_action(&mut self) -> Option<TabAction> {
+            self.post.lock().unwrap().take()
+        }
+    }
+
+    /// Poll until `poll_async` has nothing left to report from the
+    /// session's start (a child-env read, a first config sync). A hang
+    /// catcher, not the assertion.
+    fn settle(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while app.poll_async() {
+            assert!(Instant::now() < deadline, "the session never settled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A probe tab behind the editor is polled on every `poll_async`,
+    /// but its `true` does not ask for a redraw (it does in front); the
+    /// action it posts from behind is performed by the loop's pickup.
+    #[test]
+    fn a_tab_polls_while_another_is_in_front() {
+        let dir = crate::search::test_dir("bg-poll");
+        let mut app = test_app(test_services(), dir.clone());
+        settle(&mut app);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let post: Arc<Mutex<Option<TabAction>>> = Arc::default();
+        app.tabs.push(TabSlot::built(Box::new(Probe {
+            polls: polls.clone(),
+            post: post.clone(),
+        })));
+        let probe = app.tabs.len() - 1;
+        assert_ne!(app.active, probe);
+
+        assert!(!app.poll_async(), "a background tab's true draws nothing");
+        assert!(!app.poll_async());
+        assert_eq!(polls.load(Ordering::SeqCst), 2, "polled behind the editor");
+
+        // Its action reaches the session from behind.
+        *post.lock().unwrap() = Some(TabAction::ActivateTab("Probe".into()));
+        assert!(app.perform_pending_actions(&mut NoTty).unwrap());
+        assert_eq!(app.active, probe, "the probe brought itself forward");
+        assert!(
+            !app.perform_pending_actions(&mut NoTty).unwrap(),
+            "one action, taken once"
+        );
+
+        // In front, its `true` is a redraw.
+        assert!(app.poll_async());
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The fake adapter: stdio DAP, `Content-Length:` framing, every
+    /// request answered with success. `configurationDone` starts a thread
+    /// that sends the `stopped` event once the test creates `<dir>/go`
+    /// (the test decides when the breakpoint hits, never the clock). It
+    /// writes its pid to `<dir>/pid` so the test can see it exit.
+    #[cfg(feature = "tab-http")]
+    const FAKE_DAP: &str = r#"
+import json, os, sys, threading, time
+
+DIR = os.path.dirname(os.path.abspath(__file__))
+inp = sys.stdin.buffer
+out = sys.stdout.buffer
+lock = threading.Lock()
+seq = [0]
+
+def send(msg):
+    with lock:
+        seq[0] += 1
+        msg["seq"] = seq[0]
+        body = json.dumps(msg).encode()
+        out.write(b"Content-Length: %d\r\n\r\n" % len(body))
+        out.write(body)
+        out.flush()
+
+def respond(req, body=None):
+    send({"type": "response", "request_seq": req["seq"], "success": True,
+          "command": req["command"], "body": body if body is not None else {}})
+
+def event(name, body=None):
+    send({"type": "event", "event": name, "body": body if body is not None else {}})
+
+def read():
+    length = None
+    while True:
+        line = inp.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1])
+    if length is None:
+        return None
+    return json.loads(inp.read(length))
+
+def stop_when_told():
+    go = os.path.join(DIR, "go")
+    deadline = time.time() + 60
+    while not os.path.exists(go) and time.time() < deadline:
+        time.sleep(0.02)
+    event("stopped", {"reason": "breakpoint", "threadId": 1, "allThreadsStopped": True})
+
+with open(os.path.join(DIR, "pid"), "w") as f:
+    f.write(str(os.getpid()))
+
+program = None
+bp_line = 1
+while True:
+    req = read()
+    if req is None:
+        break
+    if req.get("type") != "request":
+        continue
+    cmd = req.get("command")
+    args = req.get("arguments") or {}
+    if cmd == "initialize":
+        respond(req, {})
+        event("initialized")
+    elif cmd == "launch":
+        program = args.get("program")
+        respond(req)
+    elif cmd == "setBreakpoints":
+        lines = args.get("lines") or [b.get("line") for b in args.get("breakpoints", [])]
+        if lines:
+            bp_line = lines[0]
+        program = (args.get("source") or {}).get("path") or program
+        respond(req, {"breakpoints": [{"verified": True, "line": l} for l in lines]})
+    elif cmd == "configurationDone":
+        respond(req)
+        threading.Thread(target=stop_when_told, daemon=True).start()
+    elif cmd == "threads":
+        respond(req, {"threads": [{"id": 1, "name": "main"}]})
+    elif cmd == "stackTrace":
+        respond(req, {"stackFrames": [{"id": 1, "name": "main", "line": bp_line,
+                                        "column": 1, "source": {"path": program}}],
+                      "totalFrames": 1})
+    elif cmd == "scopes":
+        respond(req, {"scopes": [{"name": "Locals", "variablesReference": 1,
+                                  "expensive": False}]})
+    elif cmd == "variables":
+        respond(req, {"variables": [{"name": "x", "value": "42", "variablesReference": 0}]})
+    elif cmd in ("disconnect", "terminate"):
+        respond(req)
+        break
+    else:
+        respond(req)
+"#;
+
+    #[cfg(feature = "tab-http")]
+    fn have_python() -> bool {
+        std::process::Command::new("python3")
+            .arg("-c")
+            .arg("pass")
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Isolated `Services` whose `debug` document is `debug` (saved before
+    /// the hub loads, so no reload touches the process-wide overlay).
+    #[cfg(feature = "tab-http")]
+    fn services_with_debug(debug: &str) -> Arc<Services> {
+        let rt = runtime();
+        let dir = crate::search::test_dir("debug-store");
+        let db =
+            Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite"));
+        let kv: Arc<dyn KvStore> = db.clone();
+        let vec: Arc<dyn VectorStore> = db;
+        kludge_storage::ConfigStore::new(kv.clone())
+            .save(kludge_storage::doc::DEBUG, debug)
+            .expect("debug document");
+        Arc::new(
+            Services::new(
+                Arc::new(LspManager::new(rt.clone())),
+                kv.clone(),
+                vec,
+                rt,
+                ConfigHub::with_config(kv, Config::default()),
+            )
+            .expect("services"),
+        )
+    }
+
+    #[cfg(feature = "tab-http")]
+    fn screen(app: &mut App) -> String {
+        let buf = snapshot(app, 160, 50);
+        (0..buf.area.height)
+            .map(|y| {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                row.trim_end().to_string() + "\n"
+            })
+            .collect()
+    }
+
+    /// Poll the session (and, when `actions`, perform what its tabs post)
+    /// until `done`; 60 s is a hang catcher only.
+    #[cfg(feature = "tab-http")]
+    fn wait_for(app: &mut App, actions: bool, what: &str, done: impl Fn(&mut App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            app.poll_async();
+            if actions {
+                app.perform_pending_actions(&mut NoTty).unwrap();
+            }
+            if done(app) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never saw {what}:\n{}",
+                screen(app)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// End to end against a real adapter process (a Python 3 fake DAP
+    /// adapter over stdio; prints `skipped: no python3` and returns when
+    /// `python3` is not on `PATH`): a breakpoint set and launched in the
+    /// editor, the HTTP tab brought forward, the breakpoint hits - the
+    /// Editor comes forward by itself with the stop and the variables
+    /// shown; `S-F5` ends the session and the adapter process exits.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn a_breakpoint_hit_in_the_editor_brings_it_forward_from_the_http_tab() {
+        if !have_python() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let started = Instant::now();
+        let dir = crate::search::test_dir("debug-flow");
+        let program = dir.join("app.py");
+        std::fs::write(&program, "x = 42\nprint(x)\n").unwrap();
+        let adapter = dir.join("fake_dap.py");
+        std::fs::write(&adapter, FAKE_DAP).unwrap();
+        let debug = format!(
+            "trace = true\ntrace_path = {trace:?}\n\n[[launch]]\nname = \"fake\"\n\
+             adapter = \"fake\"\nprogram = {program:?}\nadapter_command = \"python3\"\n\
+             adapter_args = [{adapter:?}]\n",
+            trace = dir.join("dap.log").display().to_string(),
+            program = program.display().to_string(),
+            adapter = adapter.display().to_string(),
+        );
+        let mut app = test_app(services_with_debug(&debug), dir.clone());
+
+        // The file in the Editor (its `IndexProject` dropped: no index
+        // run in a test), a breakpoint on line 2, F5 -> the picker ->
+        // Enter on `fake`.
+        app.perform_action(TabAction::OpenInEditorTab(program.clone()), &mut NoTty)
+            .unwrap();
+        let ed = app.roles[&TabRole::Editor];
+        assert_eq!(app.active, ed);
+        while let Some(a) = app.tab_mut(ed).take_pending_action() {
+            assert!(
+                matches!(a, TabAction::IndexProject(_)),
+                "only the index request"
+            );
+        }
+        press(&mut app, KeyCode::Char('j'), NONE);
+        press(&mut app, KeyCode::F(9), NONE);
+        press(&mut app, KeyCode::F(5), NONE);
+        press(&mut app, KeyCode::Enter, NONE);
+        wait_for(&mut app, false, "debug | running", |app| {
+            screen(app).contains("debug | running")
+        });
+        let pid: i32 = std::fs::read_to_string(dir.join("pid"))
+            .expect("the adapter wrote its pid")
+            .trim()
+            .parse()
+            .unwrap();
+
+        // The HTTP tab in front; then the breakpoint hits.
+        app.activate_named("HTTP");
+        assert_eq!(app.tabs[app.active].name(), "HTTP");
+        std::fs::write(dir.join("go"), "").unwrap();
+        wait_for(&mut app, true, "the Editor in front", |app| {
+            app.active == ed
+        });
+        let s = screen(&mut app);
+        assert!(s.contains("stopped (Breakpoint"), "{s}");
+        wait_for(&mut app, true, "x = 42", |app| {
+            screen(app).contains("x = 42")
+        });
+
+        // S-F5 ends the session; the adapter process goes away.
+        press(&mut app, KeyCode::F(5), KeyModifiers::SHIFT);
+        wait_for(&mut app, true, "the adapter to exit", |_| {
+            // SAFETY: signal 0 only checks the pid exists (ours, from
+            // the adapter's own pid file); it sends nothing.
+            unsafe { libc::kill(pid, 0) != 0 }
+        });
+        assert!(screen(&mut app).contains("debug | idle"));
+        eprintln!(
+            "debug flow: python adapter ran end to end in {} ms",
+            started.elapsed().as_millis()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

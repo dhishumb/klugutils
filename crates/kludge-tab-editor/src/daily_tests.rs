@@ -760,3 +760,46 @@ fn the_double_leader_is_the_tab_group() {
     keys(&mut f.tab, "  g");
     assert!(matches!(f.tab.take_pending_action(), Some(TabAction::ActivateTab(n)) if n == "git"));
 }
+
+fn stop() -> DapEvent {
+    DapEvent::Stopped {
+        reason: StoppedReason::Breakpoint,
+        thread_id: 1,
+        file: None,
+        line: None,
+    }
+}
+
+/// A debugger stop asks the shell to bring the Editor forward (the
+/// shell takes actions from every built tab, so this reaches the user
+/// from the HTTP tab); the single action slot keeps an action already
+/// pending instead of overwriting it.
+#[test]
+fn a_stop_posts_activate_tab() {
+    let mut f = fixture("dap-stop", None);
+    f.tab.apply_dap_event(stop());
+    assert!(
+        matches!(f.tab.take_pending_action(), Some(TabAction::ActivateTab(n)) if n == "Editor"),
+        "a stop posts ActivateTab(Editor)"
+    );
+    assert!(f.tab.take_pending_action().is_none());
+
+    // An action already pending (a key's `OpenInEditorTab`) is kept.
+    let path = f.dir.join("a.rs");
+    f.tab.pending_action = Some(TabAction::OpenInEditorTab(path.clone()));
+    f.tab.apply_dap_event(stop());
+    assert!(
+        matches!(f.tab.take_pending_action(), Some(TabAction::OpenInEditorTab(p)) if p == path),
+        "the pending action survives the stop"
+    );
+    assert!(f.tab.take_pending_action().is_none());
+
+    // The `?` modal says so.
+    let help = f.tab.help_sections();
+    assert!(
+        help.iter()
+            .flat_map(|s| s.bindings.iter())
+            .any(|(_, d)| d.contains("brings the Editor forward from any tab")),
+        "the debug help names the stop"
+    );
+}

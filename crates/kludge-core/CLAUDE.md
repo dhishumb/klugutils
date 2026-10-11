@@ -132,9 +132,10 @@ temp copy). The Settings tab (`kludge-tab-settings`, registered in
 `App::new_session` behind `tab-settings`) gets `DocSchema { validate:
 config_hub::validate, default_text: config_hub::default_text }`,
 saves through its own `ConfigStore` over `Services::kv` and posts
-`TabAction::ConfigChanged`. `App::perform_action` is the one place a
-`TabAction` is performed (`App::run` calls it for the active tab's
-pending action; tests drive it with a no-tty `Frontend`).
+`TabAction::ConfigChanged`. `App::perform_action` (`perform_action_from`)
+is the one place a `TabAction` is performed (`App::run` calls
+`perform_pending_actions`, which takes every built tab's pending action;
+tests drive both with a no-tty `Frontend`).
 
 CLI commands open the store directly (`open_store`, which also does
 the first-start work when no server is running) and write through the
@@ -433,9 +434,9 @@ build: the constructors that need it for settings `new` doesn't take
 `[cloud] allow_writes`) call it themselves, and the editor / Git take
 the config in `new` - their `config_changed` sets a "config reloaded"
 status and Git's re-walks `[git] repos`, which a fresh tab must not do.
-`poll` runs for the active (always built) tab; `checkpoint`,
-`config_changed`, `profile_changed`, `shed_caches`, `open_buffers` and
-the profile notes run over built tabs only (`built_mut`). A slot
+`poll`, `checkpoint`, `config_changed`, `profile_changed`,
+`shed_caches`, `open_buffers` and the profile notes run over built tabs
+only (`built_mut`). A slot
 `Deref`s to its tab and panics if unbuilt - only the active slot or one
 just passed through `ensure_built` may be dereferenced; `name()` /
 `role()` / `key()` answer from the spec. `App::built_tabs` feeds
@@ -448,6 +449,36 @@ group builds Git, `OpenInEditorTab` from Files, `OpenTab`, a probe slot
 built after a reload / profile switch that got neither hook while
 unbuilt, the status row, the keymap's `tab.git`), measurement
 `diet_tests::measure_fresh_session` (`#[ignore]`).
+
+**Every built tab polls; actions come from any built tab.**
+`App::poll_tabs` (from `poll_async`) calls `Tab::poll` on every built
+tab, in front or not, so a debugger stop, an HTTP response, a Git
+op or a vault sync merges while another tab is in front (before 4.1
+only the tab in front was polled: a breakpoint hit stayed in the
+editor's channel until you switched back). Only the front tab's answer
+decides the redraw - an idle editor with a live debug session answers
+`true` every loop and must not keep the HTTP tab repainting at 10 Hz.
+A tab whose `poll` starts work that only makes sense while shown opts
+out with `Tab::polls_in_background() -> false`: the Cloud tab (its
+automatic login, `[aws]` discovery and listing; test
+`cloud_login_tests::a_second_session_reuses_the_stored_login`). A
+background tab reaches the user by posting a `TabAction`:
+`App::perform_pending_actions(fe)` (called by `run` every loop; tests
+call it with a no-tty frontend) takes one action per built tab, the
+front tab first, then the rest in tab order, and performs it through
+`perform_action_from(from, ..)` - a `SuspendAndRun`'s `after_resume`
+and an `FzfSelect`'s pick go back to the tab that posted it. The
+editor posts `ActivateTab("Editor")` on every DAP `Stopped` (only into
+an empty action slot), so a breakpoint hit while you are in the HTTP
+tab brings the Editor forward. Tests: `debug_flow_tests::
+a_tab_polls_while_another_is_in_front` (a probe behind the editor:
+polled, no redraw, its action performed) and
+`a_breakpoint_hit_in_the_editor_brings_it_forward_from_the_http_tab`
+(a Python fake DAP adapter over stdio, written to the test's temp dir:
+F9 + F5 in the editor, the HTTP tab in front, the stop - gated on a
+file the test creates - brings the Editor forward with `x = 42` in the
+variables, `S-F5` and the adapter process exits; prints `skipped: no
+python3` without one).
 
 Positions are the configured order's, and only digits / `<leader> N` /
 `:tab N` (`TabAction::SwitchTab`) / `Tab` cycling use them. Every other
