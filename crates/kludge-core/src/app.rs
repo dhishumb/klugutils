@@ -3999,6 +3999,103 @@ mod search_tests {
         }
     }
 
+    /// Process CPU time (user + system) so far.
+    fn cpu_time() -> Duration {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        let tv = |t: libc::timeval| {
+            Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+        };
+        tv(ru.ru_utime) + tv(ru.ru_stime)
+    }
+
+    /// Not a gate: the idle cost of polling every built tab (4.1.0),
+    /// measured two ways on this repo. (1) `poll_async` alone, 20k calls
+    /// per configuration, ns each. (2) The real session loop idle for
+    /// 10 s after one key, process CPU time as a share of wall time.
+    /// Three configurations: the start tab only (one built tab), every
+    /// tab built with the HTTP tab in front, and every tab built with a
+    /// file open in the Editor in front. Run alone:
+    /// `cargo test -p kludge-core --release -- --ignored --exact
+    /// app::search_tests::measure_idle_cpu_with_every_tab_built --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_idle_cpu_with_every_tab_built() {
+        let root = std::env::var("KLUDGE_BENCH_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        for (label, build_all, front, file) in [
+            ("start tab only", false, None, None),
+            ("every tab built, HTTP in front", true, Some("HTTP"), None),
+            ("start tab only, Editor + Cargo.toml (no LSP)", false, Some("Editor"), Some("Cargo.toml")),
+            ("every tab built, Editor + Cargo.toml (no LSP)", true, Some("Editor"), Some("Cargo.toml")),
+            (
+                "every tab built, Editor + app.rs (rust-analyzer)",
+                true,
+                Some("Editor"),
+                Some("crates/kludge-core/src/app.rs"),
+            ),
+        ] {
+            let mut app = test_app(test_services(), root.clone());
+            if build_all {
+                for i in 0..app.tabs.len() {
+                    app.set_active(i);
+                }
+            }
+            if let Some(file) = file {
+                app.perform_action(TabAction::OpenInEditorTab(root.join(file)), &mut NoTtyFe)
+                    .unwrap();
+            }
+            if let Some(name) = front {
+                app.activate_named(name);
+            }
+            let built = app.tabs.iter().filter(|s| s.is_built()).count();
+            // Let the build-time work (indexing, LSP start, walks) land.
+            let settle = Instant::now();
+            while app.poll_async() && settle.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            // (1) poll_async alone.
+            let n = 20_000u32;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                app.poll_async();
+            }
+            let per_poll = t0.elapsed() / n;
+
+            // (2) the real loop, idle 10 s after one key at 100 ms.
+            let script = vec![(Duration::from_millis(100), KeyCode::Char('k'))];
+            let mut fe = CountingFrontend::new(script, Duration::from_secs(10));
+            let cpu0 = cpu_time();
+            let wall0 = Instant::now();
+            app.run(&mut fe).unwrap();
+            let cpu = cpu_time() - cpu0;
+            let wall = wall0.elapsed();
+            let quiet = fe.draws.iter().filter(|t| **t >= Duration::from_secs(3)).count();
+            eprintln!(
+                "{label}: built={built} poll_async={per_poll:?} loop_cpu={cpu:?} over {wall:?} \
+                 = {:.2}% cpu, draws={} draws_in_quiet_7s={quiet}",
+                100.0 * cpu.as_secs_f64() / wall.as_secs_f64(),
+                fe.draws.len(),
+            );
+        }
+    }
+
+    struct NoTtyFe;
+
+    impl Frontend for NoTtyFe {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
     struct CountingFrontend {
         term: ratatui::Terminal<ratatui::backend::TestBackend>,
         script: std::collections::VecDeque<(Duration, KeyCode)>,

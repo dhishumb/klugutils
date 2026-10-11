@@ -6,6 +6,28 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.1.1] — 2026-10-11
+
+**4.1.1** (patch): the idle cost of 4.1.0's background polling,
+measured.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.1.1 && ./scripts/install.sh --upgrade
+&& kludge server restart`. No behaviour change.
+
+### Changed
+
+- `measure_idle_cpu_with_every_tab_built` (kludge-core, ignored): the
+  session loop idle for 10 s in five configurations, process CPU time
+  and redraw count. On this repo, release build: one built tab 0.25 %
+  CPU and 83 ns per poll; every tab built with HTTP in front 0.29 %
+  and 185 ns - the six background tabs cost about 100 ns a loop and no
+  redraws. A file open in the Editor measures 2-3 % with a redraw every
+  loop: that is the project index job the open starts (the chat pane
+  reports it as activity until it finishes), present before 4.1.0 and
+  over once the project is indexed; not the polling.
+
 ## [4.1.0] — 2026-10-11
 
 **4.1.0** (minor): a debugger stop reaches you from any tab; every

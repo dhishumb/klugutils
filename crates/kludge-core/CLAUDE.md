@@ -1024,6 +1024,13 @@ drive a `SearchModal` over isolated services with a fake embedder for
 the empty states, `i`, `F6`, `F7`, tokens on a monorepo fixture (Files
 and Text with both `rg` and in-process) and exclusions. `measure_idle_redraws_with_the_modal_open`
 (`#[ignore]`) runs the real session loop against a counting frontend.
+`measure_idle_cpu_with_every_tab_built` (`#[ignore]`, run alone in
+`--release`) is the idle-cost measurement for background polling: five
+configurations (one tab; every tab built with HTTP or the Editor in
+front; with and without a file open), `poll_async` ns per call and the
+process CPU share (`getrusage`) over 10 s of the real loop. Its 4.1.1
+numbers are in the CHANGELOG; a file open in a project shows the index
+job's redraws, not idle cost.
 
 ## The uniform leader (`App::leader`)
 
