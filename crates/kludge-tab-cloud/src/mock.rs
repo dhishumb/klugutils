@@ -12,9 +12,8 @@ use crate::Backends;
 use crate::auth::{BoxFut, CloudEnv};
 use crate::aws::{Access, CloudResult};
 use crate::dynamo::{self, ItemsPage, QuerySpec, TableDesc, TableStore, TablesPage};
-use crate::elasticache::{self, AwsCache, CacheUser, ElastiCache, Page};
 use crate::filter_expr::{self, Compiled};
-use crate::hub::AwsLists;
+use crate::hub::ValkeyOnce;
 use crate::s3::{Bucket, ListPage, ObjectMeta, ObjectStore, S3Object};
 use crate::valkey::{KvBrowser, Pairs, ScanPage, Scored, StreamEntry, glob};
 use crate::vault::VaultHub;
@@ -1014,11 +1013,8 @@ pub struct Mocks {
     /// The Vault token cache every `backends()` shares (the fake Vault
     /// is real HTTP on loopback: [`vault_fake`]).
     pub vault: Arc<VaultHub>,
-    /// ElastiCache: empty by default (the `[aws]` section lists nothing
-    /// discovered); [`MockElastiCache::sample`] has three caches.
-    pub ec: Arc<MockElastiCache>,
-    /// The discovered lists every `backends()` shares.
-    pub aws: Arc<AwsLists>,
+    /// The once-per-process flag every `backends()` shares (one "process").
+    pub once: Arc<ValkeyOnce>,
     /// Lambda + Logs: [`MockLambda::sample`] by default.
     pub lambda: Arc<MockLambda>,
 }
@@ -1031,8 +1027,7 @@ impl Mocks {
             s3: Arc::new(MockS3::sample()),
             ddb: Arc::new(MockDynamo::sample()),
             vault: Arc::default(),
-            ec: Arc::default(),
-            aws: Arc::default(),
+            once: Arc::default(),
             lambda: Arc::new(MockLambda::sample()),
         }
     }
@@ -1048,8 +1043,7 @@ impl Mocks {
             s3: Arc::new(MockS3::sample()),
             ddb: Arc::new(ddb),
             vault: Arc::default(),
-            ec: Arc::default(),
-            aws: Arc::default(),
+            once: Arc::default(),
             lambda: Arc::new(MockLambda::sample()),
         }
     }
@@ -1062,8 +1056,7 @@ impl Mocks {
             ddb: self.ddb.clone(),
             lists: Arc::default(),
             vault: self.vault.clone(),
-            ec: self.ec.clone(),
-            aws: self.aws.clone(),
+            once: self.once.clone(),
             lambda: self.lambda.clone(),
         }
     }
@@ -1459,8 +1452,7 @@ pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
         s3: Arc::new(MockS3::sample()),
         ddb: Arc::new(ddb),
         vault: Arc::default(),
-        ec: Arc::default(),
-        aws: Arc::default(),
+        once: Arc::default(),
         lambda: Arc::new(crate::mock::MockLambda::sample()),
     }
 }
@@ -1484,188 +1476,6 @@ impl Down {
     fn fail<'a, T: Send + 'a>(&self, call: &str) -> BoxFut<'a, CloudResult<T>> {
         log(&self.calls, call.to_string());
         ready(Err(self.msg.clone()))
-    }
-}
-
-impl ElastiCache for Down {
-    fn serverless_caches<'a>(
-        &'a self,
-        _: &'a Access,
-        _: Option<&'a str>,
-    ) -> BoxFut<'a, CloudResult<Page<AwsCache>>> {
-        self.fail(elasticache::SERVERLESS)
-    }
-    fn replication_groups<'a>(
-        &'a self,
-        _: &'a Access,
-        _: Option<&'a str>,
-    ) -> BoxFut<'a, CloudResult<Page<AwsCache>>> {
-        self.fail(elasticache::GROUPS)
-    }
-    fn users<'a>(
-        &'a self,
-        _: &'a Access,
-        _: Option<&'a str>,
-    ) -> BoxFut<'a, CloudResult<Page<CacheUser>>> {
-        self.fail(elasticache::USERS)
-    }
-}
-
-/// ElastiCache in memory: the caches and users it describes, paged
-/// like the real API (`page` records a page, `next` = the offset), the
-/// actions it refuses (`deny`: an `AccessDenied` 403 line), and every
-/// call (`<Action> <marker or ->`).
-#[derive(Default)]
-pub struct MockElastiCache {
-    pub serverless: Vec<AwsCache>,
-    pub groups: Vec<AwsCache>,
-    pub users: Vec<CacheUser>,
-    /// Records per page (`0`: the real API's sizes).
-    pub page: usize,
-    pub deny: Vec<&'static str>,
-    /// Every call fails with this (offline).
-    pub down: Mutex<Option<String>>,
-    pub calls: Mutex<Vec<String>>,
-}
-
-/// A sample serverless cache, replication group or user.
-pub fn ec_serverless(name: &str, group: &str) -> AwsCache {
-    AwsCache {
-        name: name.into(),
-        host: format!("{name}-x1y2z3.serverless.use1.cache.amazonaws.com"),
-        port: 6379,
-        serverless: true,
-        engine: "valkey".into(),
-        status: "available".into(),
-        user_groups: vec![group.into()],
-        transit_encryption: true,
-        ..AwsCache::default()
-    }
-}
-
-/// See [`ec_serverless`]: cluster mode = the configuration endpoint.
-pub fn ec_group(id: &str, cluster: bool, group: &str) -> AwsCache {
-    AwsCache {
-        name: id.into(),
-        host: if cluster {
-            format!("clustercfg.{id}.abc123.use1.cache.amazonaws.com")
-        } else {
-            format!("master.{id}.abc123.use1.cache.amazonaws.com")
-        },
-        port: 6379,
-        serverless: false,
-        engine: "valkey".into(),
-        status: "available".into(),
-        user_groups: vec![group.into()],
-        cluster_mode: cluster,
-        transit_encryption: true,
-        ..AwsCache::default()
-    }
-}
-
-/// See [`ec_serverless`].
-pub fn ec_user(name: &str, auth: &str, groups: &[&str]) -> CacheUser {
-    CacheUser {
-        id: name.into(),
-        name: name.into(),
-        auth: auth.into(),
-        status: "active".into(),
-        groups: groups.iter().map(|g| g.to_string()).collect(),
-    }
-}
-
-impl MockElastiCache {
-    /// `sess` (serverless, group `g-sess`), `orders` (cluster mode,
-    /// `g-orders`), `legacy` (one shard, `g-none`); users `app` (IAM, in
-    /// `g-sess` and `g-orders`), `ops` (password, `g-sess`), `svc` (IAM,
-    /// no group).
-    pub fn sample() -> Self {
-        Self {
-            serverless: vec![ec_serverless("sess", "g-sess")],
-            groups: vec![
-                ec_group("orders", true, "g-orders"),
-                ec_group("legacy", false, "g-none"),
-            ],
-            users: vec![
-                ec_user("app", "iam", &["g-sess", "g-orders"]),
-                ec_user("ops", "password", &["g-sess"]),
-                ec_user("svc", "iam", &[]),
-            ],
-            ..Self::default()
-        }
-    }
-
-    fn page_of<'a, T: Clone + Send + 'a>(
-        &self,
-        action: &'static str,
-        all: &[T],
-        size: usize,
-        next: Option<&str>,
-    ) -> BoxFut<'a, CloudResult<Page<T>>> {
-        log(&self.calls, format!("{action} {}", next.unwrap_or("-")));
-        if let Some(e) = self.down.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            return ready(Err(e));
-        }
-        if self.deny.contains(&action) {
-            return ready(Err(format!(
-                "elasticache 403 {action}: AccessDenied: User: arn:aws:sts::111111111111:assumed-role/reader/me is not authorized to perform: elasticache:{action} (request id mock-1)"
-            )));
-        }
-        let size = if self.page == 0 { size } else { self.page };
-        let from: usize = next.and_then(|n| n.parse().ok()).unwrap_or(0);
-        let items: Vec<T> = all.iter().skip(from).take(size).cloned().collect();
-        let to = from + items.len();
-        let next = (to < all.len()).then(|| to.to_string());
-        ready(Ok(Page { items, next }))
-    }
-
-    /// The calls made so far.
-    pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Every call fails with `msg` from now on (`None`: back up).
-    pub fn set_down(&self, msg: Option<&str>) {
-        *self.down.lock().unwrap_or_else(|e| e.into_inner()) = msg.map(str::to_string);
-    }
-}
-
-impl ElastiCache for MockElastiCache {
-    fn serverless_caches<'a>(
-        &'a self,
-        _: &'a Access,
-        next: Option<&'a str>,
-    ) -> BoxFut<'a, CloudResult<Page<AwsCache>>> {
-        self.page_of(
-            elasticache::SERVERLESS,
-            &self.serverless,
-            elasticache::SERVERLESS_PAGE,
-            next,
-        )
-    }
-    fn replication_groups<'a>(
-        &'a self,
-        _: &'a Access,
-        next: Option<&'a str>,
-    ) -> BoxFut<'a, CloudResult<Page<AwsCache>>> {
-        self.page_of(
-            elasticache::GROUPS,
-            &self.groups,
-            elasticache::RECORDS_PAGE,
-            next,
-        )
-    }
-    fn users<'a>(
-        &'a self,
-        _: &'a Access,
-        next: Option<&'a str>,
-    ) -> BoxFut<'a, CloudResult<Page<CacheUser>>> {
-        self.page_of(
-            elasticache::USERS,
-            &self.users,
-            elasticache::RECORDS_PAGE,
-            next,
-        )
     }
 }
 

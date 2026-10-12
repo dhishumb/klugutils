@@ -146,7 +146,7 @@ fn three_views_render_with_mocks() {
     // namespaces from the keys seen; the middle: type + TTL.
     assert!(
         s.contains("connections 1  namespa")
-            && s.contains("[aws]  0")
+            && s.contains("[aws]  none")
             && s.contains("[manual]  1")
             && s.contains("@ profile  VALKEY_U")
             && s.contains("  user:  2")
@@ -333,7 +333,7 @@ fn not_configured_names_the_keys() {
     assert!(
         s.contains("Valkey: not configured")
             && s.contains("n  add one: [aws] into the profile's ELASTICACHE_CACHES")
-            && s.contains("[aws]     ElastiCache caches list themselves here")
+            && s.contains("[aws]     ElastiCache caches named in ELASTICACHE_CACHES")
             && s.contains("[manual]  user and password typed")
             && s.contains("alias, host, port, user, password")
             && !s.contains("redis://")
@@ -2275,8 +2275,7 @@ fn a_refused_configured_resource_names_the_permission() {
         ddb: ddb_down.clone(),
         lists: Default::default(),
         vault: Default::default(),
-        ec: Arc::new(crate::mock::MockElastiCache::default()),
-        aws: Default::default(),
+        once: Default::default(),
         lambda: Arc::new(crate::mock::MockLambda::default()),
     };
     let env = configured_env("dev").with_overrides(
@@ -2726,8 +2725,7 @@ mod hub;
 /// The Vault view against the fake Vault on loopback.
 mod vault;
 
-/// The Valkey view's `[aws]` section: ElastiCache discovery and the
-/// profile's `ELASTICACHE_CACHES`.
+/// The Valkey view's `[aws]` section: the profile's `ELASTICACHE_CACHES`.
 mod aws;
 
 /// The Lambda view over `MockLambda` (plan `cloud-lambda-view.md`).

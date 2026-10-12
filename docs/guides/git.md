@@ -256,7 +256,12 @@ repo root is the file's section header on the right, pinned at the
 top while you're in that file; too wide for the column, the
 directories are cut from the left (`.../src/review/render.rs`) and the
 file name is kept whole. The right column is one scrolling document with a section
-per file:
+per file. It opens with **only the file you are on expanded** (the
+first one, or the Status file you pressed `Enter` on); every other file
+is its `[+] path  +a -d` header until you go to it - `Enter` / `l` on
+the list, `]f` / `[f`, `m` - which opens it. A file you leave stays as
+it is (`zc` closes it, `zM` all of them, `zR` opens every file). `R`
+keeps each file's state; a file new to the list starts collapsed.
 
 ```
 >[-] src/app.rs  +12 -3
@@ -296,15 +301,15 @@ viewed marks, search — works the same either way.
 | Key | Action |
 | --- | ------ |
 | `j` / `k` | Next / previous row |
-| `J` / `K` | Next / previous hunk (crosses into the next file) |
-| `]f` / `[f` | Next / previous file (the file list follows) |
+| `J` / `K` | Next / previous hunk (crosses into the next expanded file; collapsed ones are skipped) |
+| `]f` / `[f` | Next / previous file, expanded (the file list follows) |
 | `g` / `G`, `PgUp` / `PgDn` | Top / bottom, page |
 | `zc` / `zo` / `za` | Collapse / expand / toggle this file |
 | `zM` / `zR` | Collapse / expand every file |
 | `x` | On a `... unchanged lines` row: 20 more lines above and below |
 | `X` | Unfold everything in this file |
 | `/`, `n` / `N` | Search; next / previous match |
-| `v` | Mark the file viewed and jump to the next unviewed one |
+| `m` | Mark the file viewed and jump to the next unviewed one, expanded |
 | `o` | Open the file in the Editor at this line |
 | `y` | Yank the line |
 | `s` / `u` | Stage the hunk (unstaged review) / unstage it (staged review) |
@@ -312,8 +317,8 @@ viewed marks, search — works the same either way.
 | `d`, `V` then `d` | Discard the hunk / the selected lines from the work tree (unstaged review; y/N; the index is untouched) |
 | `t` | Unified / side by side (remembered for the session) |
 | `h` / `l` | File list / diff; in split, scroll both halves sideways (`h` at the left edge goes to the list) |
-| `j` / `k`, `Enter`, `v`, `c` (file list) | Move, jump to the file, toggle viewed, collapse |
-| `R` | Re-list and re-diff |
+| `j` / `k`, `Enter`, `m`, `c` (file list) | Move, jump to the file (expanding it), toggle viewed, collapse |
+| `R` | Re-list and re-diff (each file keeps its collapsed / expanded state) |
 | `q` / `Esc` | Close |
 
 Viewed marks are saved per repo and review (the PR number, the commit,
@@ -321,8 +326,9 @@ the stash, staged / unstaged), so a PR you come back to tomorrow shows
 what's left.
 
 Large reviews stay fast: one `git diff --numstat` call lists every
-file, and only the files on screen (plus the one you opened and its
-neighbours) are diffed. A diff that takes longer than 200 ms shows
+file, and only the expanded files on screen (plus the one you opened
+and its neighbours) are diffed; a collapsed file is diffed when it
+opens. A diff that takes longer than 200 ms shows
 `... diffing` until it lands.
 
 ### Reviewing a PR

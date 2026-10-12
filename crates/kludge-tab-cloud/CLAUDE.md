@@ -25,8 +25,8 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `views/lambda.rs` | `LambdaView`: `Section` (`ALL`, `label`), `Part::{Loading, Ready, Note, Failed}`, `Open` (the function's parts, `env`, `revealed` / `all`), `open_function` (five jobs), `show` / `redraw`, `section_json`, `detail_for`, `detail_key` (`v V Y`), `yank`, `leave_env`, `merge_part`, `set_log_lines` |
 | `mock/lambda.rs` | `MockLambda` (`sample`: `orders-api` with env (`LAMBDA_SECRET`) / tags / versions / alias / policy / 300 recent log lines, `thumbnailer` an image with no policy and no log group, `nightly-report` with 50 two-hour-old lines; `many(n)`; `page` / `log_page` sizes, `deny`, `set_down`, `calls()`), `lambda_config`, `lambda_env`, `LAMBDA_FN` / `LAMBDA_IMAGE_FN` / `LAMBDA_QUIET_FN`; re-exported from `mock`, `Mocks::lambda` |
 | `vault.rs` | HashiCorp Vault: `VaultConfig::from_env` (`None` without `VAULT_ADDRESS`), `PROFILE_KEYS`, `derive_role` / `role_from_arn`, `sts_url`, `login_request` -> `LoginRequest { path, body, sts_url, sts_headers, signed }`, `Token` (redacted `Debug`; `fresh_at` / `alive_at` / `left`), `lease_text`, `VaultError { status, text }` (`plain`, `forbidden`), `SecretData` (keys-only `Debug`), `value_text`, `versions_of`, `VaultHub` (the token cache + clients: `token(cfg, a, fresh)`, `list`, `read`, `metadata`, `logins` / `renewals` / `held`, `with_clock`); tests in `vault/tests.rs` |
-| `hub.rs` | `CloudHub` (server-wide: `creds()`, `backends()`, `valkey()` pool, `vault()` (the Vault token cache, `Backends::vault`), `http()`; `new(kv)`, `with_parts`, `with_pool`), `ListCache` (`get` / `put` / `invalidate` by `profile_print(env)` + region + service, `LIST_TTL` 60 s), `Listed::{Buckets, Tables}`; the ElastiCache discovery: `AwsLists` (`Backends::aws`: `key(profile, print, endpoint, region)`, `peek` (memory) / `load` (memory, else `cloud/valkey_aws`) / `put` / `persist` / `generation`, `pick` / `set_pick` (the prompt's IAM user, memory only), `take_conversion` (once per process); `with_store(kv)`), `AwsListed { at, caches, users }` (`age`, `stale`, `to_json` / `from_json`), `AWS_LIST_TTL` 24 h |
-| `elasticache.rs` | ElastiCache discovery: `AwsCache` / `CacheUser` / `Page` / `Discovery` (`all_denied`, `problems`, `summary`), `parse_serverless` / `parse_replication_groups` / `parse_users` / `parse_error` / `error_line` / `denied_code`, `request` (the Query API GET), the `ElastiCache` trait + `RealElastiCache`, `discover` (every page, `PAGE_MAX` 20); the profile key: `PROFILE_KEY` (`ELASTICACHE_CACHES`), `CacheEntry` (`parse`, `text`, `endpoint`, `serverless`, `cache_name`, `cache`), `derive_name`, `parse_entries` / `entries_value`, `stored_entries` / `set_stored_entries` (an `EnvProfile`'s), `profile_caches(env)` (own, `shared`'s); the rows: `Origin::{Discovered, Profile, Shared}`, `AwsRow` (`id` = `aws:<name>`, `shown`), `merge`, `pick_user`, `iam_users`, `to_conn`, `AWS_ID` / `is_aws_id`; tests in `elasticache/tests.rs` (fixtures, signing, a loopback fake Query API) |
+| `hub.rs` | `CloudHub` (server-wide: `creds()`, `backends()`, `valkey()` pool, `vault()` (the Vault token cache, `Backends::vault`), `http()`; `new(kv)`, `with_parts`, `with_pool`), `ListCache` (`get` / `put` / `invalidate` by `profile_print(env)` + region + service, `LIST_TTL` 60 s), `Listed::{Buckets, Tables}`; `ValkeyOnce` (`Backends::once`: `take`, true once per process - the typed `[aws]` rows' conversion and the obsolete `cloud/valkey_aws` clearing) |
+| `elasticache.rs` | ElastiCache caches named in the profile (no ElastiCache call): `PROFILE_KEY` (`ELASTICACHE_CACHES`), `CacheEntry` (`parse`, `text`, `endpoint`, `serverless`, `cache_name`), `derive_name`, `parse_entries` / `entries_value`, `stored_entries` / `set_stored_entries` (an `EnvProfile`'s), `profile_caches(env)` (own, `shared`'s); the rows: `Origin::{Profile, Shared}`, `AwsRow { id, origin, entry }` (`id` = `aws:<name>`, `shown`), `merge(own, shared)`, `to_conn`, `AWS_ID` / `is_aws_id`; tests in `elasticache/tests.rs` |
 | `auth/mod.rs` | `CloudEnv` (profile vars: `env` part, then `http`; `with_shared` / `shared_get` / `own`: the `shared` profile's `SHARED_KEYS` - `VALKEY_USER` a fallback of `get`, `ELASTICACHE_CACHES` added to the active one's), `Creds` (redacted `Debug`), `CredInfo`, `AuthError`, `CredentialSource`, `source_for`, `CredCache` |
 | `auth/sigv4.rs` | `pub use kludge_sigv4::*` - the `kludge-sigv4` crate (shared with the HTTP tab's AWS SigV4 auth; the test vectors live there): `hmac_sha256`, `uri_encode`, `AmzTime`, `sign` (header form), `presign` (query form), `elasticache_token` |
 | `auth/static_keys.rs` | `StaticKeys` |
@@ -35,7 +35,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/command.rs` | `CommandExchange`: runs `CLOUD_LOGIN_CMD` (credential-process contract), `expand`, `shell_quote`, `parse_output`, RFC3339 helpers |
 | `auth/ping.rs` | `PingSamlExchange` (`CLOUD_LOGIN_URL`): `PingSession` (`go`: manual redirects + `Jar`; `saml_response`: the page loop), the hand-rolled HTML reader (`parse_forms` -> `Form` / `Input`, `page_title`, `visible_text`, `decode_entities`), `resolve`, `form_encode`, `sts_endpoint`; tests in `auth/ping/tests.rs` (loopback fake Ping + STS) |
 | `auth/saml.rs` | `decode_assertion` (base64), `parse_assertion` -> `Assertion { roles: Vec<SamlRole>, session_duration }`, `pick_role`, `duration_seconds`, `sts_body`, `parse_sts`, `assume_role_with_saml` (unsigned POST) |
-| `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / ElastiCache (the three describes, counts; all refused = a skip) / Valkey read-only (`run_with(.., conns, ValkeyPick)`; `ELASTICACHE_CACHES` entries are `aws:<name>` targets), `Report::render` / `exit_code` |
+| `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only (`run_with(.., conns, ValkeyPick)`; `ELASTICACHE_CACHES` entries are `aws:<name>` targets), `Report::render` / `exit_code` |
 | `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db, cache, serverless }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()`, the one-time conversion: `convert_aws_rows(conns, envs)` -> `Conversion` (`note`), `CONVERTED_MARKER` |
 | `aws.rs` | `Access` (env + creds for one call; `region()`, `region_for(service)`), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
 | `scoped.rs` | Resource-scoped browsing: `split_names`, `bucket_name`, `configured_buckets` / `configured_tables`, `prefix_account` / `prefix_buckets`, `is_access_denied`, `hint`, `list_buckets` / `list_tables` (what the `S3Buckets` / `DdbTables` jobs run) |
@@ -51,7 +51,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `window.rs` | `Pane` (windowed list; lowercased `hay` per row; incremental live filter; `only` restriction; `Prompt` row; `footer` on the bottom border), `sanitize`, `border` |
 | `detail.rs` | `Detail`: the response viewer over `kludge_buffer::json_view` (`JsonDoc` + `DocView`), meta line, raw form (`r`), `.` path filter thread, S3 `Ranged` reads, a Valkey `KvTable` (`cell`, `TABLE_HEAD`, `CELL_MAX`; `.` row filter, `Enter` zoom, `m` -> `DetailAct::MoreKv`); `DetailAct` |
 | `export.rs` | `ExportSpec`, `Format`, `run` (create_new / overwrite, cancel, progress), CSV / JSON lines writers, `ExportForm` (path + choices chooser), `Pending`, `resolve`, `file_name` |
-| `mock.rs` | Adapt: `adapt_mocks(n, readme)` (n providers over the five `alpha-adapt-*` tables + their hashes `adaptv2:dev:<name>`, `adaptv2:dev:not-a-provider`, `config:flag`, users `a000001`..`a000003` / `a000005`; the health cases on the first six), `adapt_env`, `adapt_provider`, `adapt_key`, `adapt_user`, `adapt_jwt`, `adapt_table(role)`, `to_item` / `to_av`, `ADAPT_DEPLOYMENT` / `ADAPT_NS` / `ADAPT_NOT_A_PROVIDER`; `MockDynamo::query` honours `ProjectionExpression`, `get_item` logs `GetItem <table> <key>`; `MockKv` logs `TYPE` / `HGETALL` / `HGET`. `MockKv` (`get_delay`; `typed()` adds a stream and 450-element collections; ranges honoured) / `MockS3` / `MockDynamo` (`add_table`, `add_described`, `bodies()`: every `Scan` / `Query` body; a filtered scan and a query evaluated with `filter_expr::matches`, sorted by the sort key, `ScanIndexForward` honoured), `orders_fixture` (a `DescribeTable` with two GSIs and an LSI + 250 items), call logs, `Mocks` (`sample`, `typed`), `configured_env`, `Down`, `MemStore` (an in-memory `KvStore`), `login_script` / `script_runs` (a counting `CLOUD_LOGIN_CMD`), `MockElastiCache` (`Mocks::ec`, empty by default; `sample()`: `sess` serverless / `orders` cluster mode / `legacy`, users `app` (IAM) / `ops` (password) / `svc` (IAM, no group); paged like the API or by `page`, `deny` actions, `set_down`, `calls()`), `ec_serverless` / `ec_group` / `ec_user`, `Mocks::aws` (the shared `AwsLists`) - not `cfg(test)`: kludge-core's tests and glyph guard use them |
+| `mock.rs` | Adapt: `adapt_mocks(n, readme)` (n providers over the five `alpha-adapt-*` tables + their hashes `adaptv2:dev:<name>`, `adaptv2:dev:not-a-provider`, `config:flag`, users `a000001`..`a000003` / `a000005`; the health cases on the first six), `adapt_env`, `adapt_provider`, `adapt_key`, `adapt_user`, `adapt_jwt`, `adapt_table(role)`, `to_item` / `to_av`, `ADAPT_DEPLOYMENT` / `ADAPT_NS` / `ADAPT_NOT_A_PROVIDER`; `MockDynamo::query` honours `ProjectionExpression`, `get_item` logs `GetItem <table> <key>`; `MockKv` logs `TYPE` / `HGETALL` / `HGET`. `MockKv` (`get_delay`; `typed()` adds a stream and 450-element collections; ranges honoured) / `MockS3` / `MockDynamo` (`add_table`, `add_described`, `bodies()`: every `Scan` / `Query` body; a filtered scan and a query evaluated with `filter_expr::matches`, sorted by the sort key, `ScanIndexForward` honoured), `orders_fixture` (a `DescribeTable` with two GSIs and an LSI + 250 items), call logs, `Mocks` (`sample`, `typed`), `configured_env`, `Down`, `MemStore` (an in-memory `KvStore`), `login_script` / `script_runs` (a counting `CLOUD_LOGIN_CMD`), `Mocks::once` (the shared `ValkeyOnce`: one "process" per `Mocks`) - not `cfg(test)`: kludge-core's tests and glyph guard use them |
 
 ## Credentials
 
@@ -431,9 +431,9 @@ only when the profile really sets one (`CloudEnv::get` reads an empty
 value as unset) - (`entries` lists it first; `resolve(env, conns,
 "profile")` is the env as is).
 
-**Since the ElastiCache discovery (v3.32) the stored rows are
-`[manual]` ones**; the `[aws]` section is discovery + the profile's
-`ELASTICACHE_CACHES` (see "ElastiCache discovery" below). What follows
+**Since v3.32 the stored rows are `[manual]` ones**; the `[aws]`
+section is the profile's `ELASTICACHE_CACHES` (see "ElastiCache caches
+are named in the profile" below). What follows
 about stored `aws` rows is how such a row still reads and connects
 until the one-time conversion removes it (`convert_aws_rows`), and what
 `ValkeyConn` with `ConnAuth::Aws` + `iam` still is: the connection an
@@ -522,67 +522,49 @@ export form take the first line; otherwise the focused pane's prompt
 (filter / value search), else the detail's filter or search line
 (`Detail::paste`).
 
-## ElastiCache discovery (`elasticache.rs`, the `[aws]` section)
+## ElastiCache caches are named in the profile (`elasticache.rs`, the `[aws]` section)
 
-Plan: `docs/plans/valkey-aws-discovery.md` (+ three addenda: keep a
-path for denied roles -> `ELASTICACHE_CACHES`; no typed category). One
-source per kind: **`[aws]`** = what the active profile's credentials
-can describe + the profile's `ELASTICACHE_CACHES` (+ `shared`'s);
-**`[manual]`** = the `cloud/valkey` rows.
+One source per kind: **`[aws]`** = the active profile's
+`ELASTICACHE_CACHES` + the `shared` profile's; **`[manual]`** = the
+`cloud/valkey` rows. **Nothing calls ElastiCache.** The `Describe*`
+discovery (v3.32: `DescribeServerlessCaches` /
+`DescribeReplicationGroups` / `DescribeUsers`, the `cloud/valkey_aws`
+cache, the IAM-user prompt) was removed: the accounts it was for never
+allow `elasticache:Describe*`. The rule is S3's / DynamoDB's / Lambda's
+with the listing call gone: the profile names the caches, as
+`S3_BUCKETS` / `DYNAMODB_TABLES` / `LAMBDA_FUNCTIONS` name theirs.
 
-- **Calls** (`ElastiCache` trait, `RealElastiCache`, `MockElastiCache`):
-  `DescribeServerlessCaches` (`MaxResults` 50, `NextToken`),
-  `DescribeReplicationGroups` (`MaxRecords` 100, `Marker`; endpoint =
-  `ConfigurationEndpoint`, else the first node group's
-  `PrimaryEndpoint`), `DescribeUsers` (`MaxRecords` 100, `Marker`;
-  `Authentication/Type`, `UserGroupIds`) - GETs on the Query API
-  (`Action`, `Version=2015-02-02`) signed for `elasticache` in
-  `region_for("elasticache")` (= the credentials' / profile's region),
-  `ELASTICACHE_ENDPOINT` overriding the host (a profile key). XML via
-  roxmltree; errors `elasticache <status> <Action>: <Code>: <Message>
-  (request id <id>)`. `discover` reads every page (`PAGE_MAX` 20 each);
-  `denied_code` (`AccessDenied`, `AccessDeniedException`,
-  `UnauthorizedOperation`, `NotAuthorized`, any 403) records a refused
-  call in `Discovery::denied` instead of failing; any other error is the
-  discovery's. Note the plan said "paginated with `Marker`":
-  `DescribeServerlessCaches` pages with `NextToken` (the API's), the
-  other two with `Marker`.
-- **The list** (`AwsLists` in `Backends::aws`, the hub's): per
-  `key(profile, CredCache print, ELASTICACHE_ENDPOINT, region)` (hashed:
-  no value in it) in memory for every session and in `cloud/valkey_aws`
-  (`AwsListed::to_json`, written on a thread) - the only cloud data
-  stored. Per session (`CloudTab::aws`, `AwsSection`): `poll_aws`
-  (from `poll`, while the Valkey view is in front) takes the hub's copy
-  (no I/O), else reads the store on a `kludge-cloud-valkey` thread,
-  then starts a discovery (credentials through the shared `CredCache`,
-  on the runtime; not while logging in / a failed login holds) when
-  there is no list, it is `stale` (24 h, `AWS_LIST_TTL`) or `R` in the
-  left pane asked (`force`); a hub `generation` move (another session's
-  discovery) is taken on the next poll. All cache describes refused ->
-  `denied` (the cached list, if any, stays); an error -> `failed` (and
-  the status row); a partial refusal -> `problems`.
-- **Rows** (`sync_valkey_rows`): `elasticache::merge(discovered, own,
-  shared)` - one per endpoint (`host:port` lowercase), discovered >
-  profile > shared, ids `aws:<name>` (`aws:<name>@<host>` on a name
+- **The key** `ELASTICACHE_CACHES` (not seeded; not in `PROFILE_KEYS`,
+  so an entry edit does not reset the views): split like `S3_BUCKETS`
+  (`scoped::split_names`), `[name=]host[:port]` each (`CacheEntry::parse`;
+  port 6379 by default), `rediss://` / `redis://` and a trailing `/`
+  dropped, bad entries skipped, an endpoint once. Serverless when the
+  host has `.serverless.`. The IAM token's cache name is `name`, else
+  `derive_name`: serverless = the label before `.serverless.` without
+  its `-<id>`; `clustercfg.` / `master.` / `replica.` + `<name>`; else
+  the first label. The `shared` profile's `ELASTICACHE_CACHES` and
+  `VALKEY_USER` reach every profile (`CloudEnv::with_shared`, loaded
+  with the active profile in `load_env`; `kludge cloud check` too).
+- **Rows** (`sync_valkey_rows`, on every profile load / connection read
+  / connect): `elasticache::merge(own, shared)` - one per endpoint (the
+  profile's wins), ids `aws:<name>` (`aws:<name>@<host>` on a name
   clash) - spliced after the implicit `profile` entry as `ConnEntry {
   auth: Aws }` rows (`AwsRow::shown`: `host:port  serverless|cluster
-  engine  status`, or `(profile)` / `(shared)`; the view strips `aws:`
-  from the name). The `[aws]` header (`aws_header`, the view's
-  `set_conns_with`): `[aws]  N` plus `discovering...` / `discovery failed
-  - R retries` / the partial refusals / `(cached <age>)` (a list older
-  than a minute, or after a failure); all refused: `[aws] discovery
-  denied: <code> - n adds one` (the sections show even with no row).
-  With rows (or denied) the "No Valkey connection yet" screen is not
+  (profile)|(shared)`; the view strips `aws:` from the name). The header
+  is `[aws]  N`; with no `[aws]` row (and the sections shown: some
+  connection is listed) `AWS_NONE` = `[aws]  none` - the pane is 24
+  cells at 120 columns, so the key and the entry format are named by
+  the "No Valkey connection yet" screen and `?` (`set_conns_with`).
+  `R` in the left pane re-reads the connections and the profile
+  (`env_wanted`). With rows the "No Valkey connection yet" screen is not
   shown; it explains both sections.
 - **Connect** (`connect` -> `aws_conn` -> `to_conn(row, user).apply`):
-  IAM, TLS, `cache` = the row's name (a profile entry's `name=`, else
-  `derive_name`), `serverless` from the source (discovery's API / the
-  host's `.serverless.`). User (`pick_user`): `VALKEY_USER` (`get`, so
-  `shared`'s when the active profile has none) > the prompt's earlier
-  pick (`AwsLists::pick`, by profile + endpoint, memory only) > the first
-  IAM user (`DescribeUsers`) of the cache's user groups (a profile entry
-  has none) > the prompt (`Mode::AwsUser`: a choice of `iam_users`, or a
-  text field when none is known; submit = `set_pick` + connect).
+  IAM, TLS, `cache` = the entry's `cache_name`, `serverless` from the
+  host. **The user**: an entry has no user field, so it is the
+  profile's `VALKEY_USER` (`CloudEnv::get`: the active profile's, else
+  `shared`'s); none -> the connect fails with `aws cache <name>: no IAM
+  user - set VALKEY_USER in the profile (or in shared)` on the status
+  row. There is no pick prompt.
 - **Edits** (the same `ConnForm`; `sync_conn_form` in aws disables
   user / password / timeout / TLS (on) / IAM (on) / cache name /
   serverless with notes): `n` with the section `aws` -> `submit_entry`:
@@ -590,41 +572,31 @@ can describe + the profile's `ELASTICACHE_CACHES` (+ `shared`'s);
   active profile's `ELASTICACHE_CACHES` through `EnvStore`
   (`write_profile`, a std thread; a repeated endpoint refused; the
   http-part copy dropped so the env one is read) - no store row; the
-  profile generation moves, `poll` reloads it. `e` on a profile /
-  shared row -> `entry_form` (section disabled, `old` = the row id;
-  writes the row's profile), `d` -> `Mode::EntryDelete` (`y`). On a
-  discovered row `e` / `d` say `DISCOVERED_READ_ONLY`. The `[manual]`
-  form is unchanged.
-- **The profile key** `ELASTICACHE_CACHES` (not seeded; not in
-  `PROFILE_KEYS`, so an entry edit does not reset the views): split
-  like `S3_BUCKETS` (`scoped::split_names`), `[name=]host[:port]`,
-  `rediss://` / `redis://` and a trailing `/` dropped, bad entries
-  skipped, an endpoint once. `derive_name`: serverless = the label
-  before `.serverless.` without its `-<id>`; `clustercfg.` / `master.` /
-  `replica.` + `<name>`; else the first label. The `shared` profile's
-  `ELASTICACHE_CACHES` and `VALKEY_USER` reach every profile
-  (`CloudEnv::with_shared`, loaded with the active profile in
-  `load_env`; `kludge cloud check` too).
-- **The one-time conversion** (`connections::convert_aws_rows`, run on
-  the first connection read of a process whose tab has a profile store -
-  `AwsLists::take_conversion` - and by `kludge cloud valkey` with no
-  server running): unless the `valkey_aws_converted_v1` row is in
-  `cloud/valkey`, every stored `aws` row: IAM -> an entry of `shared`'s
-  `ELASTICACHE_CACHES` (`name=` = its `cache` when that differs from
-  `derive_name(host)`; endpoints deduplicated; `shared` made when
-  missing), the first user -> `shared`'s `VALKEY_USER` when unset in
-  either part (others dropped, named in the note); password -> a
-  `[manual]` row, TLS on, same alias. Then the IAM rows are removed and
-  the marker written; with no `aws` row nothing is written. The note
-  `valkey: converted N aws connection(s) into ELASTICACHE_CACHES
+  profile generation moves, `poll` reloads it. `e` on a row ->
+  `entry_form` (section disabled, `old` = the row id; writes the row's
+  profile), `d` -> `Mode::EntryDelete` (`y`). The `[manual]` form is
+  unchanged.
+- **Once per process** (`hub::ValkeyOnce`, `Backends::once`, taken on
+  the first connection read of a process whose tab has a connection
+  store; also `kludge cloud valkey` with no server running for the
+  conversion): `ConnStore::clear_obsolete_aws_lists` empties
+  `cloud/valkey_aws` when it has rows (best effort), and - with a
+  profile store - **the one-time conversion**
+  (`connections::convert_aws_rows`): unless the `valkey_aws_converted_v1`
+  row is in `cloud/valkey`, every stored `aws` row: IAM -> an entry of
+  `shared`'s `ELASTICACHE_CACHES` (`name=` = its `cache` when that
+  differs from `derive_name(host)`; endpoints deduplicated; `shared`
+  made when missing), the first user -> `shared`'s `VALKEY_USER` when
+  unset in either part (others dropped, named in the note); password ->
+  a `[manual]` row, TLS on, same alias. Then the IAM rows are removed
+  and the marker written; with no `aws` row nothing is written. The
+  note `valkey: converted N aws connection(s) into ELASTICACHE_CACHES
   (shared), M into [manual]` goes to the status row once.
-- **`kludge cloud check`**: an `elasticache` line after `dynamodb`
-  (`elasticache_status`): `Discovery::summary` counts; all refused =
-  `skip: elasticache:Describe* denied: <code> (ELASTICACHE_CACHES lists
-  N caches)`; another error fails. Valkey targets add the profile's
-  entries (`aws:<name>`; `--valkey <cache name>`; the default when
-  nothing else), signed as `VALKEY_USER` or the discovery's first IAM
-  user of the groups (`aws_env`).
+- **`kludge cloud check`**: no `elasticache` line. Valkey targets add
+  the profile's entries (`aws:<name>`; `--valkey <cache name>`; the
+  default when nothing else), signed as `VALKEY_USER` (`aws_env`; none
+  -> `fail: aws cache <name>: no IAM user - set VALKEY_USER in the
+  profile`).
 - **CLI** (`kludge-core`'s `cloud_cmd.rs`): `add --aws --iam` writes
   `<name>=host:port` (`--cache` = the name; `name=` dropped when it is
   the derived one) to the active profile's `ELASTICACHE_CACHES` (+
@@ -633,24 +605,18 @@ can describe + the profile's `ELASTICACHE_CACHES` (+ `shared`'s);
   `[manual]` TLS row; `list` appends the profile's entries; `rm` falls
   back to the active profile's entry of that cache name.
 
-Tests: `elasticache::tests::*` (fixtures for the three describes with
-paging; the request's `Action` / `Version` / page size / marker and the
-`elasticache` scope; error lines and `denied_code`; `CacheEntry` in
-every form; `derive_name` for both shapes; `merge` with all three
-sources; `pick_user` order; cache name + serverless reaching
-`elasticache_token`; `real_client_pages_and_counts_round_trips` over a
-loopback fake: 50 caches + 12 users in 3 round trips, `Marker` /
-`NextToken` followed, refusals recorded, another error surfacing),
-`connections::tests::typed_aws_rows_convert_once`, `tests::aws::*` (the
-list renders from the mock and connects - token cache name / serverless,
-`VALKEY_USER` / first IAM user / prompt; `R`; the cached list from the
-store offline with `(cached 3h)`, stale -> asked; refused -> the header
-and the profile rows; a partial refusal; the merged list with
-`(profile)` / `(shared)`; `n` / `e` / `d` writing the profile key; the
-conversion on the first read; `measure_open_with_a_cached_list`),
-`check::tests::the_elasticache_line_counts_and_says_a_refusal`,
+Tests: `elasticache::tests::*` (`CacheEntry` in every form,
+`derive_name` for both shapes, `the_merged_list_has_the_profile_and_shared`,
+cache name + serverless reaching `elasticache_token`),
+`connections::tests::typed_aws_rows_convert_once`, `tests::aws::*`
+(`the_aws_section_lists_the_profile_names_and_makes_no_requests` - two
+profile entries + one `shared` = three tagged rows, no call on any mock
+through polls and `R`, the user rule; `no_names_shows_the_hint`;
+`n_e_d_in_aws_edit_the_profile_key`; `typed_aws_rows_convert_on_the_first_read`
+- incl. the `cloud/valkey_aws` row cleared), `tests::three_views_render_with_mocks`
+(the empty header), `check::tests::elasticache_caches_are_valkey_targets`,
 kludge-core's `cloud_cmd::tests::valkey_cli_converts_typed_aws_rows_once`
-and the reworked `valkey_*` CLI tests.
+and the `valkey_*` CLI tests.
 
 ## The Adapt view (`adapt.rs`, `views/adapt.rs`)
 
@@ -1089,10 +1055,9 @@ lists exactly its keys, `h`, `/`), the glyph guard's
 
 ## The CloudHub (`hub.rs`): shared per server
 
-(Also the ElastiCache discovery's `AwsLists`, in `Backends::aws`: the
-discovered `[aws]` list per profile + credentials + region, the
-prompt's IAM-user picks, the once-per-process conversion flag - see
-"ElastiCache discovery".)
+(Also `ValkeyOnce`, in `Backends::once`: the once-per-process flag of
+the typed-row conversion and the obsolete `cloud/valkey_aws` clearing -
+see "ElastiCache caches are named in the profile".)
 
 One `Arc<CloudHub>` per process (`kludge-core`'s `Services::cloud`,
 built in `Services::with_embed` - server and standalone; no I/O, no

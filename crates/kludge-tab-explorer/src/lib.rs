@@ -1596,10 +1596,21 @@ impl Tab for ExplorerTab {
                 })
                 .collect()
         };
+        // ` +hidden` must survive a narrow pane: the path gives way to it
+        // (the border and the title's two spaces take 4 cells).
+        let cwd_title = if self.show_hidden {
+            const MARK: &str = " +hidden";
+            let room = (cols[1].width as usize)
+                .saturating_sub(4 + MARK.len())
+                .min(40);
+            format!("{}{MARK}", short_title_max(Some(&self.cwd), room))
+        } else {
+            short_title(Some(&self.cwd))
+        };
         render_listing(
             frame,
             cols[1],
-            &short_title(Some(&self.cwd)),
+            &cwd_title,
             &self.entries,
             (!self.entries.is_empty()).then_some(self.cursor),
             !editing,
@@ -1721,6 +1732,7 @@ impl Tab for ExplorerTab {
                 ("Enter/l", "open in Editor"),
                 ("f", "filter"),
                 ("s/S", "sort/reverse"),
+                (".", "hidden"),
                 ("m", "mark"),
                 ("dd/D", "trash"),
                 ("X", "delete for good"),
@@ -2017,6 +2029,8 @@ impl Tab for ExplorerTab {
             KeyCode::Char('.') => {
                 self.show_hidden = !self.show_hidden;
                 self.refresh();
+                let state = if self.show_hidden { "shown" } else { "hidden" };
+                self.set_status(format!("hidden files: {state}"), StatusKind::Info);
             }
             KeyCode::Char('R') => self.refresh(),
             KeyCode::Char('m') => self.toggle_mark(),
@@ -2376,13 +2390,18 @@ fn clipboard_label(paths: &[PathBuf]) -> String {
 }
 
 fn short_title(path: Option<&Path>) -> String {
+    short_title_max(path, 40)
+}
+
+fn short_title_max(path: Option<&Path>, max: usize) -> String {
     match path {
         Some(p) => {
             // ASCII `...` (see the editor's `short_path`); cut on chars.
             let s = p.display().to_string();
             let n = s.chars().count();
-            if n > 40 {
-                format!("...{}", s.chars().skip(n - 37).collect::<String>())
+            if n > max {
+                let keep = max.saturating_sub(3);
+                format!("...{}", s.chars().skip(n - keep).collect::<String>())
             } else {
                 s
             }
@@ -3341,6 +3360,11 @@ const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "sort / reverse",
         "Cycle the sort name / modified / size / extension; reverse it (dirs stay first; the title shows it)",
     ),
+    (
+        ".",
+        "hidden (.)",
+        "Show / hide dotfiles and dot-directories (hidden files)",
+    ),
     ("gg / G", "top / bottom", "First / last entry"),
     ("g.", "repo root", "Go to the root of the git repo this directory is in"),
     ("gh", "home", "Go to your home directory"),
@@ -3415,7 +3439,6 @@ const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
         "grep",
         "Fuzzy text grep through fzf (<leader> f / F3 is the project-wide file finder)",
     ),
-    (".", "hidden", "Show / hide hidden files"),
     ("u", "clear marks", "Clear every mark"),
 ];
 
@@ -3812,6 +3835,27 @@ mod pass_tests {
         keys(&mut f.tab, "s");
         f.tab.config_changed(&Arc::new(cfg));
         assert_eq!(f.tab.sort, SortKey::Extension);
+    }
+
+    /// `.` toggles hidden entries, says so on the status line and marks
+    /// the current-directory pane's title with ` +hidden` while on.
+    #[test]
+    fn dot_toggles_hidden_with_a_status_and_title_marker() {
+        let mut f = fx("hidden", &[(".secret", "s"), ("plain.txt", "p")]);
+        assert_eq!(names(&f.tab), vec!["plain.txt"]);
+        assert!(!screen(&mut f.tab).contains(" +hidden"));
+        keys(&mut f.tab, ".");
+        assert!(
+            names(&f.tab).contains(&".secret".to_string()),
+            "{:?}",
+            names(&f.tab)
+        );
+        assert_eq!(status(&f.tab), "hidden files: shown");
+        assert!(screen(&mut f.tab).contains(" +hidden"));
+        keys(&mut f.tab, ".");
+        assert_eq!(names(&f.tab), vec!["plain.txt"]);
+        assert_eq!(status(&f.tab), "hidden files: hidden");
+        assert!(!screen(&mut f.tab).contains(" +hidden"));
     }
 
     fn settle_bookmarks(tab: &mut ExplorerTab, want: impl Fn(&bookmarks::Marks) -> bool) {

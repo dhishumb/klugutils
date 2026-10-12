@@ -139,7 +139,20 @@ first that is (`a/x`); a top-level file is `(repo root)`. A name too
 long for the row is tail-shortened with `...`, and the hint gets what's
 left. Right: every file as a **section** — `[-] full/path  +a -d`
 header (`[+]` collapsed), then its rows: `old new marker text`,
-unchanged regions folded to `... N unchanged lines`. The header shows
+unchanged regions folded to `... N unchanged lines`. **The review opens
+with every section collapsed except the one the list cursor starts on**
+(the first file, or `select_path`: the Status file `Enter` was pressed
+on) - `apply_listing`. A jump opens the file it lands on (`expand`):
+`Enter` / `l` / `Right` on the list, `]f` / `[f` (`jump_file`), `m`
+(`mark_viewed_and_advance`); the file left behind stays as it is. `R`
+keeps the fold state by path (`open_review` hands the old review's
+`fold_state()` to the new one's `keep_folds` when the target id is the
+same) and collapses files new to the list. `queue_visible` skips
+collapsed sections (a header needs no diff: the counts are numstat's),
+so a collapsed file is diffed when it opens. Tests:
+`review::tests::the_review_opens_with_only_the_selected_file_expanded`,
+`jumping_to_a_file_expands_it`, `zr_still_expands_all`,
+`a_reload_keeps_the_fold_state_by_path`. The header shows
 the full path from the repo root; too wide, `render::fit_path` cuts
 directories from the left at a `/` behind `...` and keeps the file
 name whole. The top row of the diff column is always the header of
@@ -246,8 +259,9 @@ Everything runs on the tab's worker and comes back as `GitOutcome`s
 and each section's `generation`, so stale ones are dropped.
 
 - Opening fetches the listing, then diffs the selected file plus one
-  before and two after; after that, whatever is on screen once the
-  in-flight batch lands (`ReviewUi::refresh_visible`). A diff still
+  before and two after; after that, whatever expanded file is on
+  screen once the in-flight batch lands (`ReviewUi::refresh_visible`;
+  a collapsed header asks for nothing). A diff still
   pending after 200 ms shows `... diffing` (`tick` asks for that one
   redraw).
 - Diffs arrive uncoloured first; a second worker pass highlights each
@@ -287,23 +301,23 @@ write it just queued.
 | --- | ------ |
 | `j` / `k` | Row (file list or diff) |
 | `h j k l w b e W B E 0 ^ $ { } %` | The diff is a read-only vim viewer (`ReviewUi` implements `ViewLines` over the global rows; `keys: ViewerKeys` for the column / counts / `g` `y` `z`): a column cursor in unified (a reversed cell; `v` shades), counts |
-| `J` / `K` | Next / previous hunk (crosses files) |
-| `]f` / `[f` | Next / previous file; the list follows |
+| `J` / `K` | Next / previous hunk (crosses files; skips collapsed ones) |
+| `]f` / `[f` | Next / previous file, expanded; the list follows |
 | `gg` / `G`, `PgUp` / `PgDn`, `zz` | Top / bottom, page, centre |
 | `zc` / `zo` / `za` | Collapse / expand / toggle the current file |
 | `zM` / `zR` | Collapse / expand every file |
 | `x` / `X` | More context on a fold / no folds in this file |
 | `/` / `?`, `n` / `N` | Search the diff forward / back |
-| `m` | Mark viewed, jump to the next unviewed file (`v` / `m` toggle in the list; `v` is the viewer's select in the diff) |
+| `m` | Mark viewed, jump to the next unviewed file and expand it (`v` / `m` toggle in the list; `v` is the viewer's select in the diff) |
 | `o` | Open in the Editor at the new-side line (`TabAction::OpenAt`) |
 | `v` / `V`, `y`, `yy`, `Y` | Select chars / rows and yank them (the cursor back at the start); the line; the whole review |
 | `s` / `u`, `V` (or `v`) | Stage / unstage the hunk or the selected lines |
 | `d`, `V` then `d` | Discard the hunk / lines from the work tree (unstaged review, `y/N`) |
-| `h` (column 0) / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it |
+| `h` (column 0) / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it and expands it |
 | `t` | Unified / side by side (remembered for the session; unified under a 120-col diff pane) |
 | `h` / `l` (split) | Scroll both halves sideways; `h` at column 0 goes to the file list |
 | `c` (list) | Collapse / expand that file |
-| `R` | Re-list and re-diff (a PR review: request changes, below) |
+| `R` | Re-list and re-diff, keeping each file's fold state by path (a PR review: request changes, below) |
 | `c` / `s` (PR review) | New inline comment / suggestion on the cursor row or the `V` selection |
 | `d` (PR review) | Drop the draft comment on this row |
 | `A` / `R` / `C` (PR review, list or diff) | Submit the review: approve / request changes / comment |

@@ -226,8 +226,8 @@ pub struct ValkeyView {
     ns_rows: Vec<LeftRow>,
     /// The connections listed first on the left (`set_conns`).
     conns: Vec<ConnEntry>,
-    /// The `[aws]` header's text when it says more than the count
-    /// (discovery running, denied, failed, the list's age).
+    /// The `[aws]` header's text when it says more than the count (an
+    /// empty section: where its rows come from).
     aws_header: Option<String>,
     /// The connection this session uses (`@`), when one is.
     pub connected: Option<String>,
@@ -337,7 +337,7 @@ impl ValkeyView {
         connected: Option<String>,
         aws_header: Option<String>,
     ) {
-        // The first rows to pick from (also when discovery brings them
+        // The first rows to pick from (also when a profile load brings them
         // after the namespaces of no connection were drawn).
         let first = self.conns.is_empty() && (self.ns_rows.is_empty() || !self.base.loaded);
         self.conns = entries;
@@ -392,8 +392,8 @@ impl ValkeyView {
         let mut rows = Vec::new();
         let mut keys = Vec::new();
         // Two sections, both always listed once there is anything (or the
-        // `[aws]` header has something to say: a refused discovery): the
-        // legacy `profile` entry sits under the one its keys imply.
+        // `[aws]` header has something to say): the legacy `profile` entry
+        // sits under the one its keys imply.
         if !self.conns.is_empty() || self.aws_header.is_some() {
             for sec in ConnAuth::SECTIONS {
                 let here: Vec<&ConnEntry> = self.conns.iter().filter(|c| c.auth == sec).collect();

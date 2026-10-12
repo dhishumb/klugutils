@@ -15,10 +15,10 @@ pub const CLOUD_CREDS_TABLE: &str = "cloud/creds";
 /// password, so the table is masked too.
 pub const CLOUD_VALKEY_TABLE: &str = "cloud/valkey";
 
-/// The Cloud tab's ElastiCache discovery cache: one row per (profile,
-/// credential-inputs fingerprint, region) - the serverless caches,
-/// replication groups and users the `Describe*` calls listed, with the
-/// time they were listed (24 h). No secret: names, endpoints, flags.
+/// Obsolete: the removed ElastiCache discovery's cache (one row per
+/// profile, credential inputs and region; names, endpoints, flags - no
+/// secret). Nothing writes it; the Cloud tab clears its rows once per
+/// process (`ConnStore::clear_obsolete_aws_lists`).
 pub const CLOUD_VALKEY_AWS_TABLE: &str = "cloud/valkey_aws";
 
 /// The HTTP tab's request history (key = the send's time in

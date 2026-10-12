@@ -82,8 +82,7 @@ fn kv(keys: &[&str]) -> Mocks {
         s3: Arc::new(MockS3::sample()),
         ddb: Arc::new(crate::mock::MockDynamo::sample()),
         vault: Arc::default(),
-        ec: Arc::default(),
-        aws: Arc::default(),
+        once: Arc::default(),
         lambda: Arc::new(crate::mock::MockLambda::sample()),
     }
 }

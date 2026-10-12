@@ -754,13 +754,13 @@ mod tests {
             "credentials  ok    static (no expiry)",
             "s3           ok    ListBuckets: 2 buckets",
             "dynamodb     ok    ListTables: 2 tables",
-            "elasticache  ok    DescribeServerlessCaches: 0, DescribeReplicationGroups: 0, DescribeUsers: 0 (0 iam)",
             "valkey       ok    PING: PONG, valkey 8.0.0",
             "lambda       ok    ListFunctions: 3 functions",
             "result: ok",
         ] {
             assert!(text.contains(want), "{want}:\n{text}");
         }
+        assert!(!text.contains("elasticache"), "no describes:\n{text}");
         assert!(
             !text.contains("check-secret") && !text.contains("AKIACHECK"),
             "{text}"

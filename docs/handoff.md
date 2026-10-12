@@ -25,7 +25,8 @@ never leaves that machine - changes come home as prose; see
 - **Work clone**: no overlay files any more. Upgrade = `git fetch
   origin --tags && git checkout vX.Y.Z && ./scripts/install.sh
   --upgrade && kludge server restart`. OAuth presets, Adapt tables,
-  ElastiCache caches are all data in profiles / discovered.
+  ElastiCache caches are all data in profiles (`ELASTICACHE_CACHES`;
+  discovery was removed in 4.3.0).
 
 ## Unverified at work (needs the real environment - ask for these lines)
 
@@ -37,9 +38,8 @@ Each prints a value-free line; adapt the parser from it.
   `cloud check`; the role / mount / server-id header guesses.
 - Adapt rev 2: the five table suffixes, the user-store field names,
   `A` on a Valkey hash.
-- ElastiCache discovery (`elasticache:Describe*`) vs
-  `ELASTICACHE_CACHES` in the profile; the one-time conversion of typed
-  aws rows into the `shared` profile.
+- `ELASTICACHE_CACHES` in the profile (no discovery since 4.3.0); the
+  one-time conversion of typed aws rows into the `shared` profile.
 - DynamoDB query form and filter expressions; Lambda view; the
   resource-scoped S3 / Dynamo paths.
 - HTTP: Digest / NTLM / SigV4 against real servers; client certs;

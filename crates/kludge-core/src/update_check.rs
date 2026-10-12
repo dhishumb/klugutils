@@ -183,7 +183,9 @@ impl Default for UpdateCheck {
 }
 
 impl UpdateCheck {
-    /// A check that runs (the default outside tests).
+    /// A check that runs: what `Default` builds outside tests, for the
+    /// tests that drive a real check against a local remote.
+    #[cfg(test)]
     pub fn live() -> Self {
         Self {
             state: Mutex::new(State::default()),
@@ -271,11 +273,13 @@ impl UpdateCheck {
     }
 
     /// A check is in flight (tests).
+    #[cfg(test)]
     pub fn running(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).running
     }
 
     /// Checks started (tests).
+    #[cfg(test)]
     pub fn started(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).started
     }

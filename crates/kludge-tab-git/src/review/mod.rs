@@ -11,7 +11,11 @@ pub mod model;
 pub mod render;
 pub mod viewed;
 
-use std::{collections::HashSet, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use crate::ops::pr::{Anchor, DraftComment, ReviewEvent, Side as CSide};
 
@@ -181,6 +185,10 @@ pub struct ReviewUi {
     last_search: Option<(String, bool)>,
     pub message: Option<String>,
     select_path: Option<String>,
+    /// A reload's fold state by path (`collapsed`), applied to the files
+    /// still listed; `None` on a first open (every file but the selected
+    /// one starts collapsed).
+    pub keep_folds: Option<HashMap<String, bool>>,
     /// Section indices to fetch next, drained by the tab.
     wanted: Vec<usize>,
     /// The user's choice (`t`): side by side. The tab carries it into
@@ -229,6 +237,7 @@ impl ReviewUi {
             last_search: None,
             message: None,
             select_path,
+            keep_folds: None,
             wanted: Vec::new(),
             split: false,
             diff_width: 0,
@@ -486,8 +495,20 @@ impl ReviewUi {
         self.hscroll = (self.hscroll + HSCROLL_STEP).min(max);
     }
 
-    /// Install the file list. Queues the selected file and its
-    /// neighbours (one before, two after) for diffing.
+    /// Every file's fold state by path (`true` = collapsed): what a
+    /// reload keeps ([`ReviewUi::keep_folds`]).
+    pub fn fold_state(&self) -> HashMap<String, bool> {
+        self.doc
+            .sections
+            .iter()
+            .map(|s| (s.entry.path.clone(), s.collapsed))
+            .collect()
+    }
+
+    /// Install the file list. Every file starts collapsed but the
+    /// selected one (a reload keeps the fold state of the files still
+    /// listed). Queues the selected file and its neighbours (one before,
+    /// two after) for diffing.
     pub fn apply_listing(&mut self, listing: Listing) {
         if let Some((base, head)) = listing.range
             && let ReviewTarget::Range {
@@ -508,14 +529,24 @@ impl ReviewUi {
             .map(|s| s.entry.path.as_str())
             .collect();
         self.list_hints = render::name_hints(&paths);
-        self.doc.set_split(self.split_active());
-        self.index_drafts();
-        self.phase = Phase::Ready;
         let sel = self
             .select_path
             .take()
             .and_then(|p| self.doc.sections.iter().position(|s| s.entry.path == p))
             .unwrap_or(0);
+        // Only the file the list starts on is open; the others are their
+        // headers until a jump opens them. A reload keeps what it can.
+        let keep = self.keep_folds.take();
+        for (i, s) in self.doc.sections.iter_mut().enumerate() {
+            s.collapsed = match keep.as_ref().and_then(|k| k.get(&s.entry.path)) {
+                Some(&c) => c,
+                None => i != sel,
+            };
+            s.relayout();
+        }
+        self.doc.set_split(self.split_active());
+        self.index_drafts();
+        self.phase = Phase::Ready;
         self.list_cursor = sel;
         self.cursor = (sel, 0);
         self.scroll = (sel, 0);
@@ -655,7 +686,10 @@ impl ReviewUi {
             let Some((sec, _)) = self.doc.locate(g) else {
                 break;
             };
-            if self.doc.sections[sec].wants_diff() && !self.wanted.contains(&sec) {
+            // A collapsed file is its header (numstat counts, no diff):
+            // it is fetched when it opens.
+            let s = &self.doc.sections[sec];
+            if !s.collapsed && s.wants_diff() && !self.wanted.contains(&sec) {
                 self.wanted.push(sec);
             }
             g = self.doc.start_of(sec + 1);
@@ -842,6 +876,14 @@ impl ReviewUi {
         self.message = Some(format!("not found: {q}"));
     }
 
+    /// Open file `i` when it is collapsed (a jump lands on it); the file
+    /// left behind stays as it is.
+    fn expand(&mut self, i: usize) {
+        if self.doc.sections.get(i).is_some_and(|s| s.collapsed) {
+            self.set_collapsed(Some(i), Some(false));
+        }
+    }
+
     fn jump_file(&mut self, delta: i32) {
         let n = self.doc.sections.len();
         if n == 0 {
@@ -849,6 +891,7 @@ impl ReviewUi {
         }
         let cur = self.cursor.0 as i32;
         let target = (cur + delta).clamp(0, n as i32 - 1) as usize;
+        self.expand(target);
         let g = self.doc.start_of(target);
         self.list_cursor = target;
         self.set_cursor_g(g);
@@ -1085,6 +1128,7 @@ impl ReviewUi {
             .find(|&i| !self.viewed.contains(&self.doc.sections[i].entry.path));
         match next {
             Some(i) => {
+                self.expand(i);
                 let g = self.doc.start_of(i);
                 self.list_cursor = i;
                 self.set_cursor_g(g);
@@ -1163,6 +1207,7 @@ impl ReviewUi {
             KeyCode::Char('G') | KeyCode::End => self.list_cursor = n.saturating_sub(1),
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right if n > 0 => {
                 self.focus = Focus::Diff;
+                self.expand(self.list_cursor);
                 let g = self.doc.start_of(self.list_cursor);
                 self.set_cursor_g(g);
                 self.set_scroll_g(g);
@@ -1456,8 +1501,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "h j k l w b e W B E 0 ^ $ { } %",
         "vim motions over the diff (read-only, a column cursor; counts: 3j)",
     ),
-    ("J / K", "Next / previous hunk"),
-    ("] f / [ f", "Next / previous file (the file list follows)"),
+    (
+        "J / K",
+        "Next / previous hunk (collapsed files are skipped)",
+    ),
+    (
+        "] f / [ f",
+        "Next / previous file, expanded (the file list follows)",
+    ),
     (
         "gg / G, PgUp / PgDn, zz",
         "Top / bottom, page up / down, centre",
@@ -1478,7 +1529,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "m",
-        "Mark the file viewed and jump to the next unviewed one (v / m toggle it in the list)",
+        "Mark the file viewed and jump to the next unviewed one, expanded (v / m toggle it in the list)",
     ),
     ("o", "Open the file in the Editor at this line"),
     (
@@ -1499,7 +1550,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "h (column 0) / l, Enter",
-        "File list / diff; Enter or l on a file jumps to it",
+        "File list / diff; Enter or l on a file jumps to it and expands it",
     ),
     ("c (list)", "Collapse / expand that file"),
     (
@@ -1510,7 +1561,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "h / l (split)",
         "Scroll both halves left / right; `h` at the left edge goes to the file list",
     ),
-    ("R", "Re-list and re-diff (a PR review: request changes)"),
+    (
+        "R",
+        "Re-list and re-diff, each file keeping its fold state (a PR review: request changes)",
+    ),
     (
         "c / s (PR)",
         "New inline comment / suggestion on this line or the V selection (a draft until A / R / C; `send: now` posts it alone)",
@@ -1588,6 +1642,9 @@ mod tests {
     #[test]
     fn the_review_diff_is_a_vim_viewer() {
         let mut ui = ready();
+        // Every file open (`zR`): the search crosses them.
+        ui.handle_key(&key('z'));
+        ui.handle_key(&key('R'));
         let row = |ui: &ReviewUi| ui.row_text(ui.cursor_g()).unwrap_or_default();
         // `/changed`: the first change, `?` back from the second.
         for c in "/changed".chars() {
@@ -1655,12 +1712,133 @@ mod tests {
     #[test]
     fn sticky_header_names_the_file_at_the_top() {
         let mut ui = ready();
+        ui.handle_key(&key('z'));
+        ui.handle_key(&key('R'));
         ui.viewport = 10;
         let b = ui.doc.start_of(1);
         ui.set_cursor_g(b + 15);
         assert_eq!(ui.sticky_section(), Some(1));
         ui.set_cursor_g(0);
         assert_eq!(ui.sticky_section(), Some(0));
+    }
+
+    fn collapsed(ui: &ReviewUi) -> Vec<bool> {
+        ui.doc.sections.iter().map(|s| s.collapsed).collect()
+    }
+
+    /// The review opens on one file: the selected one expanded, the
+    /// others their `[+]` headers - in the doc and on screen (no row of
+    /// file 2 between its header and file 3's). Opened on a file (a
+    /// Status `Enter`), that file is the open one.
+    #[test]
+    fn the_review_opens_with_only_the_selected_file_expanded() {
+        let mut ui = ready();
+        assert_eq!(collapsed(&ui), [false, true, true]);
+        let a = ui.doc.sections[0].rows();
+        assert!(a > 1, "file 1's header and rows");
+        assert_eq!(ui.doc.sections[1].rows(), 1);
+        assert_eq!(ui.doc.sections[2].rows(), 1);
+        assert_eq!(ui.doc.total(), a + 2);
+        assert!(matches!(
+            ui.doc.row(ui.doc.start_of(1)).map(|r| r.kind),
+            Some(RowKind::Header)
+        ));
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| render::render(&mut ui, f, f.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let at = |needle: &str| {
+            rows.iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle}:\n{}", rows.join("\n")))
+        };
+        let (ya, yb, yc) = (at("[-] a.rs"), at("[+] b.rs"), at("[+] c.rs"));
+        assert!(yb > ya + 1, "file 1's rows under its header");
+        assert_eq!(yc, yb + 1, "no row of file 2:\n{}", rows.join("\n"));
+        assert!(rows[ya + 1..yb].iter().any(|r| r.contains("changed 20")));
+
+        let mut ui = ReviewUi::new(
+            ReviewTarget::Worktree { staged: false },
+            1,
+            Some("b.rs".into()),
+        );
+        ui.apply_listing(Listing {
+            files: vec![entry("a.rs"), entry("b.rs"), entry("c.rs")],
+            viewed: None,
+            range: None,
+        });
+        assert_eq!(collapsed(&ui), [true, false, true]);
+        assert_eq!((ui.current_section(), ui.list_cursor), (1, 1));
+    }
+
+    /// `Enter` on the list, `]f` and `m` open the file they land on; the
+    /// one left behind stays open; `J` still skips collapsed files.
+    #[test]
+    fn jumping_to_a_file_expands_it() {
+        let mut ui = ready();
+        ui.handle_key(&key('h'));
+        assert_eq!(ui.focus, Focus::List);
+        ui.handle_key(&key('j'));
+        ui.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(ui.current_section(), 1);
+        assert_eq!(collapsed(&ui), [false, false, true], "file 1 stays open");
+        ui.handle_key(&key(']'));
+        ui.handle_key(&key('f'));
+        assert_eq!((ui.current_section(), ui.list_cursor), (2, 2));
+        assert_eq!(collapsed(&ui), [false, false, false]);
+        // All collapsed, then `m`: the next unviewed file (wrapping to
+        // the first) opens.
+        ui.handle_key(&key('z'));
+        ui.handle_key(&key('M'));
+        assert_eq!(collapsed(&ui), [true, true, true]);
+        assert_eq!(ui.handle_key(&key('m')), vec![Cmd::SaveViewed]);
+        assert_eq!(ui.current_section(), 0);
+        assert_eq!(collapsed(&ui), [false, true, true]);
+        // `J` walks file 1's hunks and stops: the rest are collapsed.
+        for _ in 0..6 {
+            ui.handle_key(&key('J'));
+        }
+        assert_eq!(ui.current_section(), 0, "collapsed files are skipped");
+    }
+
+    /// `zR` still opens every file; `zM` closes them.
+    #[test]
+    fn zr_still_expands_all() {
+        let mut ui = ready();
+        ui.handle_key(&key('z'));
+        ui.handle_key(&key('R'));
+        assert_eq!(collapsed(&ui), [false, false, false]);
+        assert!(ui.doc.sections.iter().all(|s| s.rows() > 1));
+        ui.handle_key(&key('z'));
+        ui.handle_key(&key('M'));
+        assert!(ui.doc.sections.iter().all(|s| s.rows() == 1));
+    }
+
+    /// A reload (`R`) keeps each listed file's fold state by path; a new
+    /// file starts collapsed.
+    #[test]
+    fn a_reload_keeps_the_fold_state_by_path() {
+        let mut ui = ready();
+        ui.handle_key(&key(']'));
+        ui.handle_key(&key('f'));
+        ui.handle_key(&key('['));
+        ui.handle_key(&key('f'));
+        assert_eq!(collapsed(&ui), [false, false, true]);
+        let mut again = ReviewUi::new(
+            ReviewTarget::Worktree { staged: false },
+            2,
+            Some("a.rs".into()),
+        );
+        again.keep_folds = Some(ui.fold_state());
+        again.apply_listing(Listing {
+            files: vec![entry("a.rs"), entry("b.rs"), entry("c.rs"), entry("d.rs")],
+            viewed: None,
+            range: None,
+        });
+        assert_eq!(collapsed(&again), [false, false, true, true]);
     }
 
     // 7. Keys.

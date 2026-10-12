@@ -31,7 +31,7 @@ focused one.
 | `gh`          | Your home directory                                   |
 | `-`           | Back to the previous directory                        |
 | `L`           | Follow the symlink under the cursor to its target     |
-| `.`           | Toggle hidden files                                   |
+| `.`           | Show / hide dotfiles and dot-directories (hidden files); the status line says which, and the middle pane's title ends in ` +hidden` while they are shown |
 | `R`           | Refresh listing                                       |
 
 `~` stays the shell's system popup, so home is `gh` (yazi's key).
@@ -49,6 +49,10 @@ The listing's bottom border shows the sort and the filter:
 `[size rev]  f:rs 3/40`. `[files] sort` is the starting sort; a reload
 changes it only when the setting does. The old `f` (fzf file jump) is
 gone - `<leader> f` / `F3` is the project-wide finder.
+
+Hidden entries (a name starting with `.`) are off by default; `.`
+shows them. While they are shown the current directory's title reads
+`<path> +hidden` (the path is shortened to keep the marker in view).
 
 ## Bookmarks
 

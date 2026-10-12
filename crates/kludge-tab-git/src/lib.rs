@@ -3133,8 +3133,12 @@ impl GitTab {
         let mut ui = ReviewUi::new(target.clone(), token, select);
         ui.split = self.review_split;
         if let Some(old) = &self.review {
-            // A reload keeps the column width, so split applies at once.
+            // A reload keeps the column width, so split applies at once,
+            // and the fold state of the files still listed.
             ui.diff_width = old.diff_width;
+            if old.target.id() == target.id() {
+                ui.keep_folds = Some(old.fold_state());
+            }
         }
         let cached = self
             .viewed_mem
@@ -11455,6 +11459,14 @@ mod review_tab_tests {
         };
         assert_eq!(requested(&t), 3, "the selection and its neighbours only");
         let _ = screen(&mut t);
+        // Only the first file is open: the collapsed headers on screen
+        // ask for nothing.
+        assert!(wait(&mut t, 5, |t| t.in_flight == 0));
+        let _ = screen(&mut t);
+        assert_eq!(requested(&t), 3, "collapsed files are not diffed");
+        // Every file open (`zR`): what is on screen is diffed.
+        press(&mut t, 'z');
+        press(&mut t, 'R');
         assert!(wait(&mut t, 5, |t| t.in_flight == 0 && requested(t) > 3));
         let _ = screen(&mut t);
         let n = requested(&t);

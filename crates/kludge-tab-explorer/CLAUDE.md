@@ -23,7 +23,7 @@ listing for directories).
 | `'` / `'{a-z}` | List the bookmarks (preview pane) / jump |
 | `z`            | Size of the entry or the marked ones, on a worker; `Esc` stops |
 | `L`            | Follow the symlink under the cursor     |
-| `.`            | Toggle hidden files                     |
+| `.`            | Show / hide dotfiles and dot-directories (`show_hidden`): status `hidden files: shown` / `hidden`, and the middle pane's title ends in ` +hidden` while on (`short_title_max` shortens the path to keep it in view). Its Here row sits after `f` / `s` |
 | `R`            | Re-read directory                       |
 | `E`            | Alias for `Enter` — open in kludge Editor tab |
 | `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
@@ -110,6 +110,7 @@ Tests (`pass_tests`): `marked_dd_trashes_all_and_lists_the_count`,
 KV), `dash_home_and_repo_root`,
 `z_counts_sizes_on_a_worker_and_esc_cancels`,
 `symlinks_show_at_and_target_and_l_follows`, `help_lists_every_new_key`,
+`dot_toggles_hidden_with_a_status_and_title_marker`,
 `probe_filter_10k_entries`; `trash::tests`, `bulk::tests`; the glyph
 guard's `files:filter`, `files:bookmarks`, `files:delete-forever`,
 `files:trash-prompt`, `files:bulk-rename`.

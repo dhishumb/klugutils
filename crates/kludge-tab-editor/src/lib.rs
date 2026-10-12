@@ -4706,11 +4706,6 @@ fn project_root_for_detail(path: &Path) -> ProjectRootDetail {
     }
 }
 
-#[cfg(test)]
-fn project_root_for(path: &Path) -> PathBuf {
-    project_root_for_detail(path).root
-}
-
 /// Auto-workspace key for a project root. Uses the full absolute
 /// path as the KV key (stable, collision-free across projects with
 /// the same basename). The display name shown to the user in

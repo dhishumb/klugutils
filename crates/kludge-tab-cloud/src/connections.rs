@@ -47,7 +47,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kludge_storage::{CLOUD_VALKEY_TABLE, KvHandle, is_valid_profile_name};
+use kludge_storage::{CLOUD_VALKEY_AWS_TABLE, CLOUD_VALKEY_TABLE, KvHandle, is_valid_profile_name};
 use serde_json::{Value, json};
 
 use crate::auth::CloudEnv;
@@ -780,6 +780,17 @@ impl ConnStore {
     /// Wrap `kv`; the table is created on the first write.
     pub fn new(kv: KvHandle) -> Self {
         Self { kv }
+    }
+
+    /// Remove the rows of `cloud/valkey_aws`, the removed ElastiCache
+    /// discovery's cache, when it has any. Returns whether it had. Sync:
+    /// a std thread.
+    pub fn clear_obsolete_aws_lists(&self) -> Result<bool, String> {
+        if self.kv.len(CLOUD_VALKEY_AWS_TABLE)? == 0 {
+            return Ok(false);
+        }
+        self.kv.clear(CLOUD_VALKEY_AWS_TABLE)?;
+        Ok(true)
     }
 
     /// Every stored connection, by name. Rows that don't parse are skipped.

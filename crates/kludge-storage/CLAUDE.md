@@ -327,19 +327,14 @@ Tables are owned by the tab that uses them:
   A connection may hold a password, so the table is in `MASKED_TABLES`
   (the DB view's `e` still shows the real row: it is the editor); this
   crate owns only the name (`CLOUD_VALKEY_TABLE`). Since v3.32 it holds
-  `[manual]` rows only (AWS caches come from ElastiCache discovery and
-  the profile key `ELASTICACHE_CACHES`) plus the one-time conversion
+  `[manual]` rows only (AWS caches come from the profile key
+  `ELASTICACHE_CACHES`) plus the one-time conversion
   marker row `valkey_aws_converted_v1` (`{"marker": 1}`; not a
   connection, skipped by `ConnStore::list`).
-- `cloud/valkey_aws` (the Cloud tab's ElastiCache discovery cache,
-  `kludge_tab_cloud::hub::AwsLists`): one JSON row per `list|<profile>|
-  <credential-inputs hash>|<region>`, value `{v: 1, at (unix s), caches:
-  [{name, host, port, serverless, engine, status, user_groups,
-  cluster_mode, auth_token, transit_encryption}], users: [{id, name,
-  auth, status, groups}]}` - what `DescribeServerlessCaches` /
-  `DescribeReplicationGroups` / `DescribeUsers` listed, reused for 24 h
-  and shown (with its age) when a refresh fails. No secret, so not
-  masked; dropping it only costs one discovery. This crate owns only the
+- `cloud/valkey_aws` (obsolete: the removed ElastiCache discovery's
+  cache - names, endpoints, flags, no secret). Nothing writes it; the
+  Cloud tab clears its rows once per process on its first connection
+  read (`ConnStore::clear_obsolete_aws_lists`). This crate owns only the
   name (`CLOUD_VALKEY_AWS_TABLE`).
 - `cloud/creds` (the Cloud tab's `CredStore`, `kludge_tab_cloud::auth::store`):
   one JSON row per profile, key = the profile name, value `{v, profile,

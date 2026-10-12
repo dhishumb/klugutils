@@ -6,6 +6,63 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.3.0] — 2026-10-12
+
+**4.3.0** (minor): ElastiCache discovery removed (the `[aws]` section is
+`ELASTICACHE_CACHES`), the Git review opens one file at a time, the
+Files hidden-file toggle is findable, zero build warnings.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.3.0 && ./scripts/install.sh --upgrade
+&& kludge server restart`. No store change (the obsolete
+`cloud/valkey_aws` rows are cleared on the first connection read). If a
+profile relied on discovery, name the caches in its `ELASTICACHE_CACHES`
+(`[name=]host[:port]`, comma separated) and the IAM user in
+`VALKEY_USER`.
+
+### Removed
+
+- ElastiCache discovery: the Valkey view's `[aws]` section no longer
+  calls `DescribeServerlessCaches` / `DescribeReplicationGroups` /
+  `DescribeUsers` (the accounts it was for never allow
+  `elasticache:Describe*`). Gone with it: the `cloud/valkey_aws` cache
+  (its rows are cleared once on the first connection read), the
+  IAM-user pick prompt, the read-only discovered rows, the
+  `ELASTICACHE_ENDPOINT` profile key and the `elasticache` line of
+  `kludge cloud check`.
+
+### Changed
+
+- The Valkey view's `[aws]` section is the profile's
+  `ELASTICACHE_CACHES` (`[name=]host[:port]`, comma separated) plus the
+  `shared` profile's, as `S3_BUCKETS` / `DYNAMODB_TABLES` /
+  `LAMBDA_FUNCTIONS` name theirs. The header is `[aws]  N` (or `[aws]
+  none`; the no-connection screen and `?` name the key and the entry
+  format). `Enter` signs the IAM token as `VALKEY_USER`
+  (the profile's, else `shared`'s) and says so when neither is set; `R`
+  re-reads the profile.
+- The Git review opens with only the selected file expanded (the first
+  one, or the Status file it was opened on); the others are their
+  `[+]` headers. Going to a file - `Enter` / `l` on the list, `]f` /
+  `[f`, `m` - expands it, the file left behind stays as it is; `R`
+  keeps each file's fold state, `zR` still opens all. A collapsed file
+  is diffed when it opens.
+
+### Fixed
+
+- Files: `.` (show / hide hidden files) was hard to find. It now says
+  `hidden files: shown` / `hidden` on the status line, the current
+  directory's title ends in ` +hidden` while they are shown, its `?`
+  Here row sits right after filter / sort ("Show / hide dotfiles and
+  dot-directories (hidden files)"), and it is in the tab's most-used
+  keys.
+- Every compiler warning in the workspace build is gone (test-only
+  items in the update checker, an unused helper in the editor), and
+  the release gate now counts warnings: a non-zero count stops it. The
+  macOS linker's `__eh_frame` note on dev builds is the 3.x migrator's
+  debug info and goes with it in the next minor.
+
 ## [4.2.0] — 2026-10-11
 
 **4.2.0** (minor): the launch picker reads `.vscode/launch.json`.

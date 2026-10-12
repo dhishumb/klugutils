@@ -282,8 +282,7 @@ mod tests {
             ddb: ddb.clone(),
             lists: Default::default(),
             vault: Default::default(),
-            ec: Arc::new(crate::mock::MockElastiCache::default()),
-            aws: Default::default(),
+            once: Default::default(),
             lambda: Arc::new(crate::mock::MockLambda::default()),
         };
         let a = Access {
@@ -327,8 +326,7 @@ mod tests {
                     ddb: d.clone(),
                     lists: Default::default(),
                     vault: Default::default(),
-                    ec: Arc::new(crate::mock::MockElastiCache::default()),
-                    aws: Default::default(),
+                    once: Default::default(),
                     lambda: Arc::new(crate::mock::MockLambda::default()),
                 },
                 d,

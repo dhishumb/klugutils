@@ -68,7 +68,6 @@ pub const PROFILE_KEYS: &[&str] = &[
     "VALKEY_TLS",
     "S3_ENDPOINT",
     "DYNAMODB_ENDPOINT",
-    "ELASTICACHE_ENDPOINT",
     "S3_BUCKETS",
     "AWS_S3_BUCKET_PREFIXES",
     "AWS_S3_ACCOUNT",
