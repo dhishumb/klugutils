@@ -758,16 +758,17 @@ them, generalised. Check these before claiming daemon code works.
   --no-default-features -p kludge-core` covers the slim-build matrix
   (no addon tabs); add that before touching feature gating.
 - **Zero compiler warnings at check-in.** `cargo build --workspace
-  --all-targets 2>&1 | grep '^warning: ' | grep -vc 'linker stderr'`
+  --all-targets 2>&1 | grep '^warning: ' | grep -Evc 'linker stderr|generated [0-9]+ warning'`
   must print 0 (dev and release) before a release commit; a non-zero
   count stops the chain like a failed test. Test-only items get
-  `#[cfg(test)]`, dead code is removed, never allowed. The one line the
-  count excludes is the macOS linker's `__eh_frame section too large`
-  note on the dev-profile `kludge` binary and the `kludge-storage` test
-  binary: the `lance-migrate` dependency's debug info, not a compiler
-  warning; it leaves with the migrator (the release build prints
-  nothing). A builder brief says "zero warnings in the crates you
-  touch".
+  `#[cfg(test)]`, dead code is removed, never allowed. What the count
+  excludes is the macOS linker's `__eh_frame section too large` note on
+  the dev-profile `kludge` binary and the `kludge-storage` test binary
+  (the `lance-migrate` dependency's debug info, not a compiler warning;
+  it leaves with the migrator - the release build prints nothing) and
+  the per-crate `generated N warning(s)` summary lines, which only
+  restate warnings already counted by their own `warning: <message>`
+  line. A builder brief says "zero warnings in the crates you touch".
 
 [Ratatui]: https://ratatui.rs
 [SQLite]: https://sqlite.org

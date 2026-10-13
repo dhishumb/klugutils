@@ -506,7 +506,14 @@ project's interpreter (settings, `$VIRTUAL_ENV`, `.venv`, `venv`,
 pyenv - see the dap guide). Node: the debuggee's `node` / `npm` come
 from the session's child env `PATH`, so an `.nvmrc` project sets `PATH`
 in its profile's `[env]`. `kludge debug vscode [dir]` prints the same
-conversion as `[[launch]]` TOML. Tests: `dap_picker_tests`.
+conversion as `[[launch]]` TOML. `F5` while a launch is initializing or
+a session is running (a stop still continues) puts a status line up
+instead of returning silently: a session outlives its terminal, so a
+stuck launch would otherwise make every later `F5` look dead. The
+terminal may keep F5 (VS Code's integrated terminal: Start Debugging);
+`<leader> D c` is the same launch. Tests: `dap_picker_tests`,
+kludge-core's `f5_empty_state_tests` (through the shell: a workspace,
+no buffer, the picker opens and stays open across idle loops).
 
 **A stop brings the Editor forward.** DAP events drain in `Tab::poll`
 (`drain_dap_events`), which the shell runs for every built tab, in

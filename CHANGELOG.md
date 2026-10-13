@@ -6,6 +6,36 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.3.1] — 2026-10-12
+
+**4.3.1** (patch): `F5` says why it did nothing; the empty-editor
+launch flow has a shell-level test; the guide names the one case the
+picker cannot open (the terminal keeps the key).
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.3.1 && ./scripts/install.sh --upgrade
+&& kludge server restart`. No store change.
+
+### Fixed
+
+- `F5` while a debug launch is still initializing or a session is
+  running was a silent no-op; it now puts `dap: a launch is still
+  initializing - S-F5 (or <leader> D s) stops it` (or `a debug session
+  is running`) on the status line. A session outlives its terminal, so
+  a launch stuck since yesterday made every later `F5` look dead.
+
+### Added
+
+- `app::f5_empty_state_tests`: the owner's daily shape through the
+  shell - a workspace restored, no buffer open, the project's
+  `.vscode/launch.json` with `module` entries - `F5` opens the picker
+  with the imported rows and it stays open across idle loops.
+- `docs/guides/editor.md`: when `F5` only "flashes", the terminal
+  kept the key (VS Code's integrated terminal binds F5 to Start
+  Debugging; some multiplexers too); `<leader> D c` opens the same
+  picker, and `kludge debug vscode` prints what it would list.
+
 ## [4.3.0] — 2026-10-12
 
 **4.3.0** (minor): ElastiCache discovery removed (the `[aws]` section is

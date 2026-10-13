@@ -226,6 +226,17 @@ entry with the same name as a document entry is left to the document.
 `compounds` are skipped - the footer counts them and `?` in the picker
 lists each with the reason.
 
+**If `F5` only flashes and nothing opens**, the key never reached
+kludge: the terminal kept it. VS Code's integrated terminal binds F5 to
+Start Debugging (unset it in VS Code with
+`"terminal.integrated.commandsToSkipShell": ["-workbench.action.debug.start"]`,
+or turn on `terminal.integrated.sendKeybindingsToShell`); check your
+multiplexer's bindings too. `<leader> D c` (`Space D c` in normal mode,
+or with no buffer open) opens the same picker, and `kludge debug vscode
+[dir]` prints what it would list. While a launch is still initializing
+or a session runs, `F5` says so on the status line; `S-F5` (or `<leader>
+D s`) ends it.
+
 The VS Code type picks the adapter: `debugpy` / `python` -> debugpy,
 `node` / `pwa-node` -> js-debug, `go` -> delve, `lldb` (CodeLLDB) ->
 codelldb, `lldb-dap` / `cppdbg` -> lldb-dap. Keys kludge does not know

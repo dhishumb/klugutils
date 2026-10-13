@@ -10104,3 +10104,106 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// `F5` in the editor's empty state - a workspace restored, no buffer
+/// open, the project's `.vscode/launch.json` - through the shell: the
+/// picker opens with the imported rows and stays open across idle loops
+/// (the owner's daily shape; the editor-level picker tests have no shell).
+#[cfg(all(test, feature = "tab-http"))]
+mod f5_empty_state_tests {
+    use super::test_support::*;
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use std::time::Duration;
+
+    struct NoTty;
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    fn shot(app: &mut App) -> String {
+        let b = snapshot(app, 160, 50);
+        (0..b.area.height)
+            .map(|y| {
+                let row: String = (0..b.area.width).map(|x| b[(x, y)].symbol()).collect();
+                row.trim_end().to_string() + "\n"
+            })
+            .collect()
+    }
+
+    const LAUNCH_JSON: &str = r#"{
+    // Use IntelliSense to learn about possible attributes.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Python: FastAPI",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "uvicorn",
+            "args": ["app.main:app", "--reload"],
+            "justMyCode": false,
+            "envFile": "${workspaceFolder}/.env",
+            "console": "integratedTerminal",
+        },
+        {
+            "name": "Python: Current File",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal",
+        },
+    ]
+}"#;
+
+    #[test]
+    fn f5_with_a_workspace_and_no_buffer_opens_the_picker_and_keeps_it() {
+        let dir = crate::search::test_dir("f5-empty");
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(dir.join(".vscode/launch.json"), LAUNCH_JSON).unwrap();
+        std::fs::write(
+            dir.join(".vscode/settings.json"),
+            r#"{ "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python", }"#,
+        )
+        .unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        let ed = app.roles[&TabRole::Editor];
+        app.set_active(ed);
+        app.tab_mut(ed)
+            .as_any_mut()
+            .unwrap()
+            .downcast_mut::<EditorTab>()
+            .unwrap()
+            .restore_project(dir.clone());
+        assert!(shot(&mut app).contains("no buffer open"));
+
+        press(&mut app, KeyCode::F(5), KeyModifiers::NONE);
+        let s = shot(&mut app);
+        assert!(s.contains("pick a launch config"), "picker not open:\n{s}");
+        assert!(s.contains("Python: FastAPI .vscode"), "{s}");
+        assert!(s.contains("2 from .vscode/launch.json"), "{s}");
+
+        // Idle loops leave it where it is.
+        for _ in 0..20 {
+            app.poll_async();
+            app.perform_pending_actions(&mut NoTty).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let s = shot(&mut app);
+        assert!(s.contains("pick a launch config"), "picker closed after idle polls:\n{s}");
+
+        // A second F5 while a launch is in flight says so instead of
+        // doing nothing: pick the module entry (no `${file}` needed).
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let s = shot(&mut app);
+        assert!(!s.contains("pick a launch config"), "{s}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

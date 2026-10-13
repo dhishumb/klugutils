@@ -5507,8 +5507,18 @@ impl EditorTab {
             }
             return;
         }
-        // If we're already running (or initializing), this is a no-op.
+        // Already running (or still initializing): say so - a silent
+        // no-op reads as a dead key, and a session outlives its
+        // terminal, so a launch stuck since yesterday is still here.
         if !matches!(self.dap_state, DapState::Idle) {
+            let what = match self.dap_state {
+                DapState::Initializing => "a launch is still initializing",
+                _ => "a debug session is running",
+            };
+            self.set_status(
+                format!("dap: {what} - S-F5 (or <leader> D s) stops it"),
+                StatusKind::Info,
+            );
             return;
         }
         let Some(dap) = self.dap.clone() else {
