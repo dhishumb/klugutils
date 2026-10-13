@@ -1,4 +1,4 @@
-//! The profile picker (`<leader> P`, the palette's "Set app profile..." /
+//! The profile picker (`<leader> p`, the palette's "Set app profile..." /
 //! "Set HTTP profile..."): a small list of every profile, `@` on this
 //! session's app profile, `Enter` picks, `Esc` cancels.
 //!

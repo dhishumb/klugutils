@@ -68,7 +68,7 @@ pub enum Action {
     /// End this session for good — not just detach. Asks for
     /// confirmation in the palette first. Bound as `"session.end"`.
     EndSession,
-    /// Open the profile picker (`<leader> P`): pick this session's app
+    /// Open the profile picker (`<leader> p`): pick this session's app
     /// profile. Bound as `"profile.pick"`.
     ProfilePick,
     /// Open the session switcher (`<leader> <leader> <leader>`). Bound as
@@ -200,7 +200,7 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 # Not remappable here, but built in: `<leader> 1..9` jumps to tab N,
 # `<leader> <leader> e/g/h/c/n/s/f` brings a tab forward by letter,
 # `<leader> c` / `<leader> s` cycle chat / terminal, `<leader> ?` help,
-# `<leader> P` the profile picker.
+# `<leader> p` the profile picker.
 
 # ── Common additions (uncomment / edit to enable) ──
 #

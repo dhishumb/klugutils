@@ -162,7 +162,7 @@ digit or `<leader>` + digit.
 ### The which-key sheet
 
 Press a chord prefix — `<leader>` (Space by default), or one of the
-editor's `<leader> w` / `<leader> D` / `<leader> t` groups, or `z` in
+editor's `<leader> w` / `<leader> d` / `<leader> t` groups, or `z` in
 an editor buffer (folds and scrolling) — and pause.
 After 300 ms a sheet opens over the bottom of the tab listing every key
 that means something from there, `key → what it does`, with keys that

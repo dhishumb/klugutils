@@ -1579,7 +1579,7 @@ repos = []
 leader        = "space"
 # "absolute" (default), "relative", "off".
 line_numbers  = "absolute"
-# Idle delay before a pending chord prefix (<leader>, <leader> D, ...)
+# Idle delay before a pending chord prefix (<leader>, <leader> d, ...)
 # opens the which-key sheet over the bottom of the tab. 0 = open at once.
 which_key_delay_ms = 300
 # Reading aids. The background tints below (cursor line, trailing

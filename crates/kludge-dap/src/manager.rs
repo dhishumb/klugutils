@@ -66,7 +66,7 @@ pub enum DapEvent {
     /// Adapter announced its exception-breakpoint filters in the
     /// `initialize` response (`body.exceptionBreakpointFilters`).
     /// The editor stashes the list + initial `default` state and
-    /// exposes the toggle UI under `<leader> D x`. Empty list means
+    /// exposes the toggle UI under `<leader> d x`. Empty list means
     /// the adapter doesn't support exception breakpoints — the
     /// editor surfaces that as "no exception filters" in the popup
     /// instead of crashing.

@@ -48,7 +48,7 @@ agent currently streaming.
 | `!resume [id]`                   | live     | Pick up an in-flight coder run after a restart (defaults to the newest record with `status = "in_flight"`). |
 | `!plan-deps`                     | live     | Dump the current plan's parallelism-eligible step groups (target-file overlap analysis). |
 | `!ship <path…>` / `!ship --modified` / `!ship --staged` / `!ship --since <ref>` / `!ship --last <N>` | live | Specialised test+format pass over one or more files. Either pass explicit paths or one git-range flag — flag forms resolve via `git diff --name-only` / `git log --name-only`, dedupe to existing files, cap at 20. Resolves a per-repo `ProjectProfile` (heuristic-first; LLM-derived fallback is the seam for opt-in), hands the coder loop a structured utterance naming the test / format / pre-commit commands. Editor `<leader> t s` chord wires the single-file variant. |
-| `!ship --commit [<path…> \| --modified]` / `!ship --pr [...]` | live | Hand the files (none: every modified tracked file) to the Git tab's **ship pipeline** instead: tests -> format -> pre-commit -> stage -> commit (-> push -> PR with `--pr`), stopping before every write. Posts `TabAction::ShipPipeline` from the view - no git under the chat lock. The other range flags are refused with these. Editor `<leader> t S` / the Git tab's `W` open the same pipeline. |
+| `!ship --commit [<path…> \| --modified]` / `!ship --pr [...]` | live | Hand the files (none: every modified tracked file) to the Git tab's **ship pipeline** instead: tests -> format -> pre-commit -> stage -> commit (-> push -> PR with `--pr`), stopping before every write. Posts `TabAction::ShipPipeline` from the view - no git under the chat lock. The other range flags are refused with these. Editor `<leader> t p` / the Git tab's `W` open the same pipeline. |
 
 ## `!ship` (test + format workflow)
 
@@ -143,7 +143,7 @@ session's profile env, as visible rows: `tests` -> `format` ->
 A failed `tests` stops it; every write stops for you first (stage and
 push y/N, the commit and PR editors on the agent's draft - `[coder.ship]
 draft_agent`, else the default agent). See the Git guide's "Ship
-pipeline" section for the keys. The editor's `<leader> t S` and the Git
+pipeline" section for the keys. The editor's `<leader> t p` and the Git
 tab's `W` open the same pipeline (all the way to the PR) without
 running it; `<leader> t s` keeps its meaning (one file, the agent
 writes tests and formats).

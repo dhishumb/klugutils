@@ -343,7 +343,7 @@ pub enum TabAction {
     /// by the Cloud tab's "not configured" screens (`e`). A build without
     /// that tab ignores it.
     OpenTabAt { name: String, target: String },
-    /// Open the shell's profile picker (`<leader> p` / `<leader> P`), for
+    /// Open the shell's profile picker (`<leader> p`), for
     /// the editor, which owns the leader while a buffer is open.
     OpenProfilePicker,
     /// Open the shell's session switcher (`<leader> <leader> <leader>`):
@@ -359,7 +359,7 @@ pub enum TabAction {
     /// stage -> commit -> push -> PR) over `files` (empty: every modified
     /// tracked file, `--modified`), stopping after `through`. `run` starts
     /// the steps at once (`!ship --commit|--pr`); without it the pipeline
-    /// view just opens (`<leader> t S`). Routed by role to
+    /// view just opens (`<leader> t p`). Routed by role to
     /// [`TabRole::Git`], which comes forward; a build without it ignores it.
     ShipPipeline {
         files: Vec<PathBuf>,

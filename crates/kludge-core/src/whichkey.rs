@@ -4,7 +4,7 @@
 //!
 //! doom's rule: a pending prefix opens the sheet after an idle delay, so
 //! a practised `<leader> t s` never sees it and a pause at any level
-//! does. Once open it stays open while you walk deeper (`<leader> D`
+//! does. Once open it stays open while you walk deeper (`<leader> d`
 //! then `b`), and closes the moment the prefix resolves — a chord
 //! completes, or Esc backs out. `pin` is the `keys` action: open now,
 //! stay until something resolves.

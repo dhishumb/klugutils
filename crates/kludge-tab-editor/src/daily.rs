@@ -201,13 +201,21 @@ impl EditorTab {
                     b.request_document_symbols();
                 }
             }
-            KeyCode::Char('S') => {
+            // `w` workspace symbols (was `S`; no capital bindings).
+            KeyCode::Char('w') => {
                 if let Some(b) = self.active_buffer_mut() {
                     let q = b.word_under_cursor();
                     b.request_workspace_symbols(&q);
                 }
             }
-            KeyCode::Char('d') => self.open_diagnostics_picker(),
+            // `d` go to definition (was `<leader> d`, now the debug
+            // group); the diagnostics list moved to `l`.
+            KeyCode::Char('d') => {
+                if let Some(b) = self.active_buffer_mut() {
+                    b.request_definition();
+                }
+            }
+            KeyCode::Char('l') => self.open_diagnostics_picker(),
             // Pass 2: inlay hints / diagnostic text toggles, the float,
             // the project's recent files.
             KeyCode::Char('h') => {
@@ -229,7 +237,7 @@ impl EditorTab {
             KeyCode::Char('m') => self.open_recent_picker(),
             KeyCode::Esc => self.set_status("lsp chord cancelled".into(), StatusKind::Info),
             other => self.set_status(
-                format!("lsp chord: unknown key {other:?} - try n/r/f/s/S/d/h/v/e/m"),
+                format!("lsp chord: unknown key {other:?} - try n/r/d/f/s/w/l/h/v/e/m"),
                 StatusKind::Error,
             ),
         }
@@ -372,7 +380,7 @@ impl EditorTab {
         self.picker = Some(Picker::new("references (12)", items));
     }
 
-    /// `<leader> r d`: every open buffer's diagnostics in one picker.
+    /// `<leader> r l`: every open buffer's diagnostics in one picker.
     pub(crate) fn open_diagnostics_picker(&mut self) {
         let root = self.current_project_root.clone();
         let mut items = Vec::new();

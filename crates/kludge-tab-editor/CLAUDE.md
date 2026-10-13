@@ -32,7 +32,7 @@ highlighted.
 | `:bdl` / `:bdr` / `:bdo`  | Close all buffers to the left / right / except active |
 | Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
 | `K` (normal)              | LSP hover at the cursor                 |
-| `<leader> d` (normal)     | LSP go-to-definition                    |
+| `<leader> r d` (normal)   | LSP go-to-definition                    |
 | `<leader> a` (normal)     | LSP code-actions popup                  |
 | `<leader> i` (normal)     | Focus the chat input (since `i` is captured as insert mode) |
 | `Up` / `Down` (popup open)| Navigate completion / code-actions popup |
@@ -76,7 +76,7 @@ search-backward motion.
 | `:only`                   | Close all panes except the active one   |
 | `<leader> h/j/k/l`        | Geometric pane focus (leader = `space` by default; configurable) |
 | `<leader> Tab` / `<leader> S-Tab` | Depth-first cycle through **panes** (works in maximized too) |
-| `<leader> n` / `<leader> N` | Same as above (next / previous pane; `<leader> p` is the profile picker, as in every tab) |
+| `<leader> n` / `<leader> b` | Same as above (next / previous pane; `<leader> p` is the profile picker, as in every tab) |
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
 | `<leader> z`              | Toggle maximize the active pane         |
 | `<leader> 1..9`           | Jump to top-level kludge tab N. Editor state (open buffers, splits, explorer, workspace) is kept — switching back returns you exactly where you were. |
@@ -202,8 +202,9 @@ leader.
 | `<leader> r n` | Rename: `rename_prompt` (status line, prefilled with `Buffer::word_under_cursor`), `Enter` -> `Buffer::request_rename` |
 | `<leader> r r` / `gr` | References -> the location picker (`lsp_ui::Picker`) |
 | `<leader> r f` | Format (`Buffer::request_format`; applied in the buffer, one undo) |
-| `<leader> r s` / `<leader> r S` | Document / workspace symbols picker |
-| `<leader> r d` | Diagnostics of every open buffer in the picker |
+| `<leader> r d` | Go to definition (was `<leader> d`, which is the debug group now) |
+| `<leader> r s` / `<leader> r w` | Document / workspace symbols picker |
+| `<leader> r l` | Diagnostics of every open buffer in the picker |
 | `<leader> v` | Visual block (`Buffer::start_block`) |
 | `<leader> [` / `<leader> ]` | Jump list back / forward |
 
@@ -244,12 +245,12 @@ leader.
 | --- | --- |
 | `]c` / `[c` | Next / previous git hunk, wrapping (`Buffer::set_hunk_rows`, the grammar's `Command::HunkJump`) |
 | `<leader> g s` / `g r` / `g p` | Stage the hunk under the cursor / reset it to the index (asks `y` / `n`: `Confirm::ResetHunk`, one undo step through `edit_path`) / preview it in the popup |
-| `<leader> g b` / `g B` | Blame the line on the status line (`author  date  summary  sha`) / toggle the cursor line's blame as end-of-line text (`Buffer::set_eol_note`) |
+| `<leader> g b` / `g l` | Blame the line on the status line (`author  date  summary  sha`) / toggle the cursor line's blame as end-of-line text (`Buffer::set_eol_note`) |
 | `<leader> r h` / `r v` / `r e` / `r m` | Toggle inlay hints / the diagnostic text, the line's diagnostics float, this project's recent files |
 | `gl` | The diagnostics float (`Buffer::take_diag_float_request` after the key) |
 | `<leader> ,` | Buffer picker, last used first (`mru`, kept by `track_mru` in `poll`) |
 | `<leader> =` / `<leader> -` | `Buffer::increment(+/-n)`; a count typed before the leader is stashed (`pending_count`, `Buffer::take_count`) |
-| `<leader> t c` / `t C` | Auto comments (the function / type at the cursor or the selection / the whole file) through the tab's `OneShotAgent`; the reply's diff in the popup, `y` applies (one undo, refused when the buffer moved since), `n` discards |
+| `<leader> t c` / `t f` | Auto comments (the function / type at the cursor or the selection / the whole file) through the tab's `OneShotAgent`; the reply's diff in the popup, `y` applies (one undo, refused when the buffer moved since), `n` discards |
 | `<leader> t a` / `t t` (visual) | `TabAction::AttachToChat` / `TabAction::SendToTerminal` with `Buffer::selection_text`; the leader arms in visual mode (`is_visual_settled`) |
 | `a` / `r` / `d` / `y` (file tree) | New file or directory / rename (`Buffer::retarget` for open buffers, the shared doc moves, LSP close + open) / delete (`trash` on `PATH`, else remove; its buffers close: `close_buffer_at`) / copy the path (`tree_prompt`, drawn on the status line) |
 | `:colorscheme <name>` | `kludge_buffer::syntax::theme_named`, every buffer `set_theme` |
@@ -295,10 +296,11 @@ leader.
 - Here tables: `EDITOR_POPUP_HERE`, `EDITOR_TREE_PROMPT_HERE`, new rows
   in `EDITOR_NORMAL_HERE` / `EDITOR_VISUAL_HERE` / `EDITOR_INSERT_HERE`
   (snippet `Tab`) / `EDITOR_EXPLORER_HERE`; `LEADER_TREE` has `,` `=`
-  `-` `g s/r/p/b/B` `r h/v/e/m` `t c/C/a/t`, `LEADER_GROUPS` `g` (the
-  level is `leader_g_pending`). `t S` is left free (the ship pipeline).
+  `-` `g s/r/p/b/l` `r h/v/e/m` `t c/f/a/t/p`, `LEADER_GROUPS` `g` (the
+  level is `leader_g_pending`). `t p` is the ship pipeline through a PR
+  (`TabAction::ShipPipeline`, was `t S`).
 - Tests: `pass2_tests` (git signs / `]c` / stage / reset / blame /
-  `g B` against a fixture repo, the worker thread's name; no repo -> no
+  `g l` against a fixture repo, the worker thread's name; no repo -> no
   signs; inlay hints + diagnostic text + the float against a fake
   Python server; the buffer picker and recent files across `:wsave` /
   `:wload`; file tree create / rename / delete with buffers following;
@@ -371,7 +373,7 @@ tree elsewhere.
 | `l` / `o` / `Enter` | Open file (in active pane), or expand dir |
 | `h`                 | Collapse dir, or move to parent         |
 | `g` / `G`           | Top / bottom of tree                    |
-| `R`                 | Refresh tree from disk                  |
+| `u`                 | Refresh tree from disk (was `R`; `r` is rename) |
 | `.`                 | Toggle hidden files                     |
 | `a`                 | New file in the selected directory (trailing `/`: a directory); a file opens |
 | `r`                 | Rename; open buffers of the file (or under a renamed directory) follow |
@@ -482,7 +484,7 @@ LSP-integration details live in
 session lifecycle / launch config / vscode-js-debug parent-child
 flow live in [`crates/kludge-dap/CLAUDE.md`](../kludge-dap/CLAUDE.md).
 
-Editor-side debug bindings (`<leader> D <action>` chord, F-keys,
+Editor-side debug bindings (`<leader> d <action>` chord, F-keys,
 breakpoint toggle, etc.) live in this tab's source; check
 `lib.rs::handle_leader_key` and `handle_leader_d_key`.
 
@@ -511,7 +513,7 @@ a session is running (a stop still continues) puts a status line up
 instead of returning silently: a session outlives its terminal, so a
 stuck launch would otherwise make every later `F5` look dead. The
 terminal may keep F5 (VS Code's integrated terminal: Start Debugging);
-`<leader> D c` is the same launch. Tests: `dap_picker_tests`,
+`<leader> d c` is the same launch (`dap_picker_tests::debug_chord_is_lowercase_d`). Tests: `dap_picker_tests`,
 kludge-core's `f5_empty_state_tests` (through the shell: a workspace,
 no buffer, the picker opens and stays open across idle loops).
 
@@ -541,20 +543,21 @@ visual block, the explorer sidebar
 no buffer open (`EDITOR_EMPTY_HERE`), else the active buffer's mode -
 insert (`EDITOR_INSERT_HERE`), visual (`EDITOR_VISUAL_HERE`), `/` search
 (`EDITOR_SEARCH_HERE`), normal (`EDITOR_NORMAL_HERE`: `i/a/o`, `v/V`,
-`:w`/`:q`, `u`/`U`, `/ n N`, `dd yy p`, folds, `<leader> d a f / e
-h/j/k/l P 1..9`, the debug F-keys, `<leader> ?`). Titles `Here:
+`:w`/`:q`, `u`/`U`, `/ n N`, `dd yy p`, folds, `<leader> r d a f / e
+h/j/k/l p 1..9`, the debug F-keys, `<leader> ?`). Titles `Here:
 <state>`.
 
 **The uniform leader.** `handle_leader_key` / `handle_leader_key_explorer`
 first ask `kludge_tab_api::GlobalChord::of_code(code)`: the global chords
-(`f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`) post the same `TabAction` the
+(`f` `/` `c` `s` `i` `p` `?` `1`..`9`) post the same `TabAction` the
 shell performs in every other tab (`GlobalChord::action`), so `<leader>
-p` / `<leader> P` open the shell's profile picker here too
+p` opens the shell's profile picker here too
 (`TabAction::OpenProfilePicker`) - the previous pane moved from
-`<leader> p` to `<leader> N` (`<leader> w` was the plan's choice, but `w`
-is the workspace group: `w n` / `w p`). Both trees list every global
+`<leader> p` to `<leader> N` and then, with no capital bindings, to
+`<leader> b` (`<leader> w` was the plan's choice, but `w` is the
+workspace group: `w n` / `w p`). Both trees list every global
 chord (`the_global_chords_are_on_both_editor_trees`); the explorer
 sidebar's sheet now has them too. The DAP exception-filter picker
 toggles with `t` / `Enter` (was `Space` / `Enter`). The editor owns its
 leader, so `Tab::allows_leader` stays `false`. Test:
-`daily_tests::leader_p_is_the_picker_and_capital_n_the_previous_pane`.
+`daily_tests::leader_p_is_the_picker_and_b_the_previous_pane`.

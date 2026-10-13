@@ -2,7 +2,7 @@
 //!
 //! Every tab answers the same chords after the leader (`Space` by
 //! default): `f` / `/` search, `c` / `s` cycle chat / terminal, `i`
-//! focus chat, `p` / `P` the profile picker, `?` help, `1`..`9` a tab,
+//! focus chat, `p` the profile picker, `?` help, `1`..`9` a tab,
 //! and the leader again opens the tab group: `<leader> <leader> e`
 //! Editor, `g` Git, `h` HTTP, `c` Cloud, `n` Notes, `s` Settings, `f`
 //! Files ([`TAB_LEADER_TREE`]); a third leader opens the session
@@ -34,7 +34,6 @@ pub const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
     ("f", "search files"),
     ("i", "focus chat"),
     ("p", "profile picker"),
-    ("P", "profile picker"),
     ("s", "cycle terminal"),
 ];
 
@@ -107,7 +106,8 @@ pub enum GlobalChord {
     CycleTerminal,
     /// `i` - focus the chat input.
     FocusChat,
-    /// `p` / `P` - the profile picker.
+    /// `p` - the profile picker. A shifted `P` is not a chord: kludge
+    /// binds no capital letters (`docs/plans/no-capital-keybinds.md`).
     ProfilePicker,
     /// `1`..`9` - top-level tab N (0-based here).
     Tab(usize),
@@ -120,7 +120,7 @@ pub enum GlobalChord {
 
 impl GlobalChord {
     /// The chord a key completes after the leader, if any. Only plain
-    /// keys (Shift allowed, for `?` / `P`).
+    /// keys (Shift allowed, for `?`).
     pub fn of(key: &KeyEvent) -> Option<Self> {
         if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return None;
@@ -138,7 +138,7 @@ impl GlobalChord {
             KeyCode::Char('c') => Self::CycleChat,
             KeyCode::Char('s') => Self::CycleTerminal,
             KeyCode::Char('i') => Self::FocusChat,
-            KeyCode::Char('p' | 'P') => Self::ProfilePicker,
+            KeyCode::Char('p') => Self::ProfilePicker,
             KeyCode::Char(c @ '1'..='9') => Self::Tab(c as usize - '1' as usize),
             _ => return None,
         })
@@ -380,30 +380,37 @@ mod tests {
             ('s', GlobalChord::CycleTerminal),
             ('i', GlobalChord::FocusChat),
             ('p', GlobalChord::ProfilePicker),
-            ('P', GlobalChord::ProfilePicker),
         ];
         for (c, want) in cases {
             let mut l = armed();
             assert_eq!(l.feed(&k(c)), LeaderOutcome::Global(want), "<leader> {c}");
             assert!(!l.is_pending(), "<leader> {c} resolves");
         }
-        // Shifted spellings (some terminals report `?` / `P` with SHIFT).
+        // Shifted spellings (some terminals report `?` with SHIFT).
         let mut l = armed();
-        let shifted = KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT);
-        assert_eq!(
-            l.feed(&shifted),
-            LeaderOutcome::Global(GlobalChord::ProfilePicker)
-        );
+        let shifted = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(l.feed(&shifted), LeaderOutcome::Global(GlobalChord::Help));
     }
 
     #[test]
-    fn p_and_capital_p_both_open_the_picker() {
-        for c in ['p', 'P'] {
-            assert!(matches!(
-                GlobalChord::of_code(KeyCode::Char(c)).map(GlobalChord::action),
-                Some(TabAction::OpenProfilePicker)
-            ));
-        }
+    fn p_opens_the_picker() {
+        assert!(matches!(
+            GlobalChord::of_code(KeyCode::Char('p')).map(GlobalChord::action),
+            Some(TabAction::OpenProfilePicker)
+        ));
+    }
+
+    /// kludge binds no capital letters: `<leader> P` was a second
+    /// spelling of the picker and is gone, so a shifted `P` replays the
+    /// leader like any other non-chord key.
+    #[test]
+    fn shifted_p_is_not_a_chord() {
+        assert_eq!(GlobalChord::of_code(KeyCode::Char('P')), None);
+        let shifted = KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT);
+        assert_eq!(GlobalChord::of(&shifted), None);
+        let mut l = armed();
+        assert_eq!(l.feed(&shifted), LeaderOutcome::Replay(k(' '), shifted));
+        assert!(!GLOBAL_LEADER_TREE.iter().any(|(c, _)| *c == "P"));
     }
 
     #[test]
@@ -592,7 +599,7 @@ mod tests {
             assert!(keys.contains(chord), "{chord} missing from {keys:?}");
         }
         // Every row resolves to a chord, and every chord key has a row.
-        for c in "?/cfispP123456789".chars() {
+        for c in "?/cfisp123456789".chars() {
             assert!(GlobalChord::of_code(KeyCode::Char(c)).is_some(), "{c}");
         }
         // The one prefix row is the tab group.

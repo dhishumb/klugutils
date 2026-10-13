@@ -223,7 +223,7 @@ pub fn build_entries(
         },
         PaletteEntry {
             label: "Set app profile...".into(),
-            hint: "pick this session's profile | <leader> P".into(),
+            hint: "pick this session's profile | <leader> p".into(),
             kind: PaletteKind::App(Action::ProfilePick),
         },
         PaletteEntry {

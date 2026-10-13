@@ -422,6 +422,21 @@ tab with `Esc` (twice from editor insert mode), then a digit or
 same way: `Esc` in normal mode on a clean buffer is `:q`; on a dirty
 one it stays open and says so (`kludge_buffer::esc_closes`).
 
+**No capital-letter bindings either.** A shifted letter mid-chord is a
+pain to type, so nothing kludge invents - a tab command, a popup key, a
+leader chord - is a capital. Lowercase letters, two-key lowercase chords,
+F-keys; if the lowercase letter is taken, pick another letter or make it
+a chord. Not kludge's to rename: vim's own vocabulary in a `Buffer` or a
+viewer (`G N V Y U W B E J P O A I C D S X`), the `G` = last row every
+list answers, and a courtesy alias beside its lowercase on the same arm
+(`y | Y`). The guard `key_scan::no_capital_bindings` (kludge-core) fails
+on a new one; the old ones sit in its `ALLOW` list as `vim` (stays) or
+`pending` (a remap still owed, retired tab by tab - the plan is
+`docs/plans/no-capital-keybinds.md`), and every entry must still match a
+line. The editor's chords were the first pass (v4.4.0: `<leader> d`
+is debug, `<leader> r d` definition, `<leader> b` previous pane, no
+`<leader> P`).
+
 vim's own Ctrl keys have bare-key equivalents in every vim-style box:
 `U` is redo (`Ctrl+R`), and `PgUp` / `PgDn` (or `zz`) stand in for
 `Ctrl+U` / `Ctrl+D`. New vim keys go in `kludge-buffer/src/vim.rs` or
@@ -457,13 +472,13 @@ input or inline terminal, and a zellij user deletes them.
 | `Esc`          | Defocus chat input → return to tab      |
 | `<leader> c`   | Cycle chat: collapsed → normal → maximized (alias: `\`) |
 | `<leader> s`   | Cycle inline terminal: hidden → normal → maximized (alias: `` ` ``) |
-| `<leader> p` / `<leader> P` | Profile picker: `@` on this session's app profile, `Enter` sets it, `Esc` cancels (the editor answers it too; its previous pane is `<leader> N`). Palette: "Set app profile..." everywhere, "Set HTTP profile..." (a pin) in the HTTP tab |
+| `<leader> p` | Profile picker: `@` on this session's app profile, `Enter` sets it, `Esc` cancels (the editor answers it too; its previous pane is `<leader> b`). Palette: "Set app profile..." everywhere, "Set HTTP profile..." (a pin) in the HTTP tab |
 | `!`            | Suspend to `$SHELL` (exit shell to return) |
 | `~`            | Toggle the system / process popup overlay |
 
 `<leader>` is the global chord prefix (`[editor] leader`, space by
 default), and **its chords mean the same thing in every tab**: `f` /
-`/` search, `c` / `s` cycle chat / terminal, `i` focus chat, `p` / `P`
+`/` search, `c` / `s` cycle chat / terminal, `i` focus chat, `p`
 the profile picker, `?` help, `1`..`9` tab N, and the leader again opens
 the tab group (`<leader> <leader> e g h c n s f`). One table and one
 state machine, `kludge_tab_api::leader` (`GLOBAL_LEADER_TREE`,

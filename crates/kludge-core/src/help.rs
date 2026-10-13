@@ -69,7 +69,7 @@ const KEY_GAP: usize = 2;
 /// still line their descriptions up at a readable column.
 const KEY_COL_MIN: usize = 8;
 
-/// ...and never grows past this, so one `<leader> o · <leader> D p`
+/// ...and never grows past this, so one `<leader> o · <leader> d p`
 /// can't push every description off the right edge.
 const KEY_COL_MAX: usize = 24;
 
@@ -692,7 +692,7 @@ impl HelpState {
     ///
     /// Measured per render rather than fixed: a category of `:w` / `dd`
     /// shouldn't indent its descriptions 18 columns, and a category
-    /// with `<leader> o · <leader> D p` in it needs more than 18 or the
+    /// with `<leader> o · <leader> d p` in it needs more than 18 or the
     /// columns stop lining up on exactly that row.
     fn key_column_width(&self, rows: &[Row]) -> usize {
         rows.iter()
@@ -1249,7 +1249,7 @@ mod tests {
 
     #[test]
     fn key_column_width_adapts_and_truncates() {
-        let long = "<leader> o · <leader> D p";
+        let long = "<leader> o · <leader> d p";
         assert_eq!(long.chars().count(), 25, "the real binding this broke on");
         let mut s = state_from(vec![section(
             "Wide",

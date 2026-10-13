@@ -350,8 +350,8 @@ fn git_signs_hunks_stage_reset_and_blame() {
         Some(8),
         "an 8-char sha: {s}"
     );
-    // `<leader> g B`: the blame as text after the cursor line.
-    keys(&mut f.tab, " gB");
+    // `<leader> g l`: the blame as text after the cursor line.
+    keys(&mut f.tab, " gl");
     assert!(
         settle(&mut f.tab, |t| screen(&draw(t))
             .iter()
@@ -810,7 +810,7 @@ fn help_lists_every_pass_two_key() {
         "<leader> g r",
         "<leader> g p",
         "<leader> g b",
-        "<leader> g B",
+        "<leader> g l",
         "<leader> r h",
         "<leader> r v",
         "<leader> r e",
@@ -840,7 +840,7 @@ fn help_lists_every_pass_two_key() {
         "= / gq",
         "Tab / S-Tab",
         "<leader> t c",
-        "<leader> t C",
+        "<leader> t f",
         "<leader> t a",
         "<leader> t t",
     ] {
@@ -848,8 +848,8 @@ fn help_lists_every_pass_two_key() {
     }
     let leader: Vec<&str> = LEADER_TREE.iter().map(|(c, _)| *c).collect();
     for want in [
-        ",", "=", "-", "g s", "g r", "g p", "g b", "g B", "r h", "r v", "r e", "r m", "t c", "t C",
-        "t a", "t t",
+        ",", "=", "-", "g s", "g r", "g p", "g b", "g l", "r h", "r v", "r e", "r m", "t c", "t f",
+        "t a", "t t", "t p",
     ] {
         assert!(leader.contains(&want), "`{want}` missing from LEADER_TREE");
     }
@@ -857,6 +857,11 @@ fn help_lists_every_pass_two_key() {
     let sheet = leader_sheet(' ', false, &["g"]);
     assert_eq!(sheet.title, "Space g  git");
     assert_eq!(sheet.entries.len(), 5);
-    // `t S` stays free for the ship pipeline.
-    assert!(!leader.contains(&"t S"));
+    // No capital chords: `g B` / `t C` / `t S` became `g l` / `t f` / `t p`.
+    // (A one-letter token; `Tab` is a key name.)
+    let capital = |t: &str| t.len() == 1 && t.chars().all(|ch| ch.is_ascii_uppercase());
+    assert!(
+        leader.iter().all(|c| !c.split_whitespace().any(capital)),
+        "{leader:?}"
+    );
 }

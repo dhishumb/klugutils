@@ -39,12 +39,12 @@ the old bar back across the top (and drops the status row).
 | `Esc`          | Leave chat / terminal focus                         |
 | `<leader> c`   | Cycle chat pane: collapsed → normal → maximized (alias: `\`) |
 | `<leader> s`   | Cycle inline pty terminal: hidden → normal → maximized, state preserved (alias: `` ` ``) |
-| `<leader> p` / `<leader> P` | Profile picker: `@` = this terminal's app profile, `Enter` sets it, `Esc` cancels (also in an editor buffer; F4 > "Set app profile...", and in the HTTP tab "Set HTTP profile..." pins one for `{{KEY}}`) |
+| `<leader> p` | Profile picker: `@` = this terminal's app profile, `Enter` sets it, `Esc` cancels (also in an editor buffer; F4 > "Set app profile...", and in the HTTP tab "Set HTTP profile..." pins one for `{{KEY}}`) |
 | `!`            | Suspend kludge to `$SHELL`                          |
 | `~`            | Toggle the system / process popup                   |
 
 `<leader>` is the global chord prefix — `[editor] leader`, space by
-default — and its chords (`f` `/` `c` `s` `i` `p` `P` `?` `1`–`9`, and
+default — and its chords (`f` `/` `c` `s` `i` `p` `?` `1`–`9`, and
 the leader again for the tab group) mean the same in **every tab**: on a list, in the Git review, over a
 full-size Cloud detail or HTTP response, in the Settings history, and
 inside an editor buffer (normal mode). Only a text field, a form or a
@@ -424,7 +424,7 @@ included. Bare keys only.
 | ------------------------- | --------------------------------------- |
 | `:sp` / `:vsp` / `:only`  | Horiz / vert split / collapse to one    |
 | `<leader> h/j/k/l`        | Geometric pane focus                    |
-| `<leader> n` / `<leader> N` / `<leader> Tab` / `<leader> S-Tab` | Next / previous pane (`<leader> p` is the profile picker, as in every tab) |
+| `<leader> n` / `<leader> b` / `<leader> Tab` / `<leader> S-Tab` | Next / previous pane (`<leader> p` is the profile picker, as in every tab) |
 | `<leader> z`              | Toggle maximize active pane             |
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching divider     |
 | `<leader> e`              | Toggle the explorer sidebar             |
@@ -449,7 +449,7 @@ the index: `+` added, `~` changed, `_` lines deleted below.
 | `<leader> g r`   | Reset the hunk to the index (asks `y` / `n`; one undo step; `:w` writes it) |
 | `<leader> g p`   | Preview the hunk in a popup (a read-only viewer; `q` / `Esc` close) |
 | `<leader> g b`   | Blame the line on the status line: `author  date  summary  sha` |
-| `<leader> g B`   | Toggle the cursor line's blame as dim text after the line |
+| `<leader> g l`   | Toggle the cursor line's blame as dim text after the line |
 
 ### Selection, agent, files
 
@@ -458,7 +458,7 @@ the index: `+` added, `~` changed, `_` lines deleted below.
 | `<leader> t a` (visual)    | Queue the selection as context for the next chat turn |
 | `<leader> t t` (visual)    | Paste the selection into the inline terminal (opens it) |
 | `<leader> t c`             | The agent writes doc comments for the function / type at the cursor (or the selection); a diff popup: `y` applies (one undo), `n` discards |
-| `<leader> t C`             | The same for every undocumented public item in the file |
+| `<leader> t f`             | The same for every undocumented public item in the file |
 | `a` / `r` / `d` / `y` (file tree) | New file (trailing `/`: a directory) / rename (open buffers follow) / delete (asks; `trash` when on `PATH`; its buffers close) / copy the path |
 | `:colorscheme <name>`      | Syntax colours for the session (`dracula`, `github-dark`, `github-light`, `solarized-dark`, `solarized-light`, `gruvbox-dark`, a bat theme, a `.tmTheme`) |
 | `:set so=N` / `cuc` / `tt` / `bri` / `lsp` | Scrolloff / cursor column / trim on save / breakindent / a large file back to LSP + syntax (and `no...` forms) |
@@ -468,13 +468,14 @@ the index: `+` added, `~` changed, `_` lines deleted below.
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `<leader> t s` | Hand the active buffer's path to chat as `!ship <path>`. Resolves a per-repo `ProjectProfile` (heuristic-first detection of test / format / pre-commit commands) and drives the existing coder loop. See [`coder.md`](coder.md). |
+| `<leader> t p` | Open the Git tab's ship pipeline through a PR (the Git tab's `W`) |
 
 ### LSP
 
 | Key                          | Action                                       |
 | ---------------------------- | -------------------------------------------- |
 | `K` (normal)                 | Hover popup at the cursor                    |
-| `<leader> d` (normal)        | Go to definition (opens / focuses target)    |
+| `<leader> r d` (normal)      | Go to definition (opens / focuses target)    |
 | `<leader> a` (normal)        | Code-actions popup                           |
 | `Up` / `Down` (popup open)   | Navigate completion / code-actions popup     |
 | `Tab` / `S-Tab` (insert, completion popup open) | Same as Down / Up         |
@@ -484,8 +485,8 @@ the index: `+` added, `~` changed, `_` lines deleted below.
 | `<leader> r n`               | Rename the symbol (prompt prefilled; every file, unopened ones written) |
 | `<leader> r r` / `gr`        | References picker (type filters, `Enter` jumps) |
 | `<leader> r f`               | Format the buffer; `[editor] format_on_save = true \| ["rs"]` after `:w` |
-| `<leader> r s` / `<leader> r S` | Document / workspace symbols picker      |
-| `<leader> r d`               | Diagnostics of every open buffer             |
+| `<leader> r s` / `<leader> r w` | Document / workspace symbols picker      |
+| `<leader> r l`               | Diagnostics of every open buffer             |
 | `]d` / `[d`                  | Next / previous diagnostic, wrapping         |
 | `<leader> r e` / `gl`        | Every diagnostic on the line, in full, in a popup (a read-only viewer: `y` copies) |
 | `<leader> r v`               | Toggle the line's first diagnostic as dim text after it (`[editor] diagnostic_text`) |

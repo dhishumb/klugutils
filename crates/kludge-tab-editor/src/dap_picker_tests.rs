@@ -158,3 +158,34 @@ fn f5_with_only_launch_json_opens_the_picker() {
     let (msg, ..) = empty.tab.status.clone().expect("a status line");
     assert!(msg.contains("no .vscode/launch.json under"), "{msg}");
 }
+
+/// The debug group is `<leader> d` (was `D`; kludge binds no capital
+/// letters): the which-key level is titled `Space d  debug`, and `<leader>
+/// d c` with no buffer open is the same launch as `F5` - the picker. A
+/// shifted `D` after the leader arms nothing.
+#[test]
+fn debug_chord_is_lowercase_d() {
+    let mut fx = fixture("leader-d", DOC, LAUNCH_JSON);
+    press(&mut fx.tab, KeyCode::Char(' '));
+    press(&mut fx.tab, KeyCode::Char('D'));
+    assert!(
+        !fx.tab.leader_d_pending,
+        "<leader> D is not the debug group"
+    );
+    assert!(fx.tab.dap_picker.is_none());
+
+    press(&mut fx.tab, KeyCode::Char(' '));
+    press(&mut fx.tab, KeyCode::Char('d'));
+    assert!(fx.tab.leader_d_pending);
+    let sheet = fx.tab.which_key().expect("the debug level");
+    assert_eq!(sheet.level, "leader/d");
+    assert_eq!(sheet.title, "Space d  debug");
+    press(&mut fx.tab, KeyCode::Char('c'));
+    assert!(!fx.tab.leader_d_pending);
+    let picker = fx
+        .tab
+        .dap_picker
+        .as_ref()
+        .expect("<leader> d c opens the picker");
+    assert_eq!(picker.configs.len(), 2);
+}

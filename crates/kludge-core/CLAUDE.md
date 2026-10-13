@@ -93,7 +93,7 @@ Two consequences worth knowing:
   which `App::ship_pipeline` routes by role to the Git tab (brought
   forward, built if needed) - no `git` runs under the chat lock for
   those (plain `!ship` still resolves its range there). The editor's
-  `<leader> t S` posts the same action with `run: false`. Test:
+  `<leader> t p` posts the same action with `run: false`. Test:
   `app::ship_action_tests`.
 - `refresh_embeddings` builds its router with `EmbeddingsRouter::from_client`
   around the shared `EmbeddingClient`. Changing `[router.embeddings]` and
@@ -710,7 +710,7 @@ editor — which owns `<leader>` while a buffer is open — posts
 pure (no `Frame`) so the columns are unit-tested. The key column is
 sized from the rows actually on screen, clamped to `8..=24`, and an
 over-long key is truncated with `...` — a fixed 18 meant
-`<leader> o | <leader> D p` (25 chars) started its description at a
+`<leader> o | <leader> d p` (25 chars) started its description at a
 different column from every other row. Descriptions word-wrap into a
 hanging indent at the description column, capped at three visual lines
 (`wrap_spans` works on `(char, Style)` pairs so a fuzzy highlight
@@ -761,14 +761,16 @@ ollama down, model missing) silently leaves the modal fuzzy-only.
 | `Enter`              | search | Back to browse, query kept           |
 | `Esc`                | search | Clear the query, back to browse      |
 
-## Profile picker (`<leader> p` / `<leader> P`)
+## Profile picker (`<leader> p`)
 
 `crates/kludge-core/src/profile_picker.rs`, `App::profile_picker:
 Option<ProfilePicker>` — per session, like every overlay. Opened by the
-shell's `<leader> p` / `<leader> P` (`GlobalChord::ProfilePicker`;
-both in `GLOBAL_LEADER_TREE`), the editor's (it owns the leader in a
+shell's `<leader> p` (`GlobalChord::ProfilePicker`, in
+`GLOBAL_LEADER_TREE`; the shifted `P` spelling is gone - no capital
+bindings), the editor's (it owns the leader in a
 buffer and posts `TabAction::OpenProfilePicker` through
-`GlobalChord::of_code`; its previous pane moved from `p` to `N`; both
+`GlobalChord::of_code`; its previous pane moved from `p` to `N`, then
+`b`; both
 are in its `LEADER_TREE` and `EXPLORER_LEADER_TREE`), the palette's
 "Set app profile..." /
 `profile.pick` (`PickFor::App`) and "Set HTTP profile..."
@@ -1035,7 +1037,7 @@ job's redraws, not idle cost.
 ## The uniform leader (`App::leader`)
 
 `App::leader: kludge_tab_api::Leader` (per session) runs the global
-chords (`GLOBAL_LEADER_TREE`: `f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`,
+chords (`GLOBAL_LEADER_TREE`: `f` `/` `c` `s` `i` `p` `?` `1`..`9`,
 and the leader again for the tab group, `TAB_LEADER_TREE`: `e` `g` `h`
 `c` `n` `s` `f` -> `GlobalChord::GoTab(name)` -> `activate_named`; the
 group's sheet, level `leader/leader`, lists only the tabs this build
@@ -1070,11 +1072,11 @@ Three separate pieces, on purpose:
 - **The clock** — `WhichKey { delay, due, visible, pinned }` with
   `arm / clear / pin / tick / due`. A pending prefix arms it; when it
   runs out the sheet opens. Arming an *open* sheet is a no-op (walking
-  deeper only changes content), so `<leader> D b` typed fast never
+  deeper only changes content), so `<leader> d b` typed fast never
   flashes.
 - **The rows** — each tab that has chords declares a canonical
-  `&[(chord, desc)]` tree with whitespace-separated tokens (`"D b"`)
-  plus a group-name table (`("D", "debug")`). `which_key_rows` returns
+  `&[(chord, desc)]` tree with whitespace-separated tokens (`"d b"`)
+  plus a group-name table (`("d", "debug")`). `which_key_rows` returns
   one level: direct children as action rows, deeper chords folded into
   one `+name` prefix row, sorted doom's way. `?`'s help sections are
   prose and are deliberately *not* parsed for this.

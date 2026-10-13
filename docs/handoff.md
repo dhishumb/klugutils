@@ -55,8 +55,6 @@ Each prints a value-free line; adapt the parser from it.
 - `<leader> <leader> <leader>` (session switcher) does not open from
   inside an editor buffer (the editor owns the leader there); post
   `TabAction::OpenSessionSwitcher` from the editor's tree.
-- The editor's which-key sheet / help do not list `<leader> t S`
-  (ship pipeline) - add the row.
 - Notes never claims `Tab`; decide whether it should (the `b` key
   focuses the Links section meanwhile).
 - `ctrl+h = tab.http` in the default keymaps collides with terminals

@@ -162,7 +162,7 @@ pub struct App {
     /// The workspace search modal. `Some` while open; per session, like
     /// every other overlay — results answer "for whom?".
     search: Option<SearchModal>,
-    /// The profile picker (`<leader> P`, the palette's "Set app
+    /// The profile picker (`<leader> p`, the palette's "Set app
     /// profile..." / "Set HTTP profile..."). Per session.
     profile_picker: Option<ProfilePicker>,
     /// The session switcher (`<leader> <leader> <leader>`, the palette's
@@ -1735,7 +1735,7 @@ impl App {
     }
 
     /// `TabAction::ShipPipeline` (`!ship --commit|--pr`, the editor's
-    /// `<leader> t S`): the Git tab (by role) comes forward and starts or
+    /// `<leader> t p`): the Git tab (by role) comes forward and starts or
     /// reopens its pipeline.
     pub(crate) fn ship_pipeline(
         &mut self,
@@ -3189,7 +3189,7 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("<leader> f / F3", "Workspace search - Files mode (F3 works from anywhere)"),
                 ("<leader> /", "Workspace search - Text (grep) mode"),
                 (
-                    "<leader> p / P",
+                    "<leader> p",
                     "Profile picker: @ marks this session's app profile; Enter sets it (also F4 > Set app profile...)",
                 ),
             ],
@@ -3381,7 +3381,7 @@ mod which_key_tests {
         let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
         let mut keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["/", "1-9", "?", "P", "c", "f", "i", "p", "s"]);
+        assert_eq!(keys, vec!["/", "1-9", "?", "c", "f", "i", "p", "s"]);
         assert!(rows.iter().all(|e| !e.prefix));
     }
 
@@ -6084,10 +6084,10 @@ mod glyph_guard_tests {
         out.push(("help".into(), buf));
         app.help = None;
 
-        // The profile picker: `<leader> P`, `@` on this session's.
+        // The profile picker: `<leader> p`, `@` on this session's.
         press(&mut app, KeyCode::Char(' '), NONE);
-        press(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
-        assert!(app.profile_picker.is_some(), "<leader> P opens the picker");
+        press(&mut app, KeyCode::Char('p'), NONE);
+        assert!(app.profile_picker.is_some(), "<leader> p opens the picker");
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.profile_picker.as_ref().is_some_and(|p| p.loading()) && Instant::now() < deadline
         {
@@ -8314,15 +8314,20 @@ mod picker_tests {
         (test_app(services, dir.clone()), dir)
     }
 
-    /// `<leader> P` from a tab that doesn't capture input: the picker,
+    /// `<leader> p` from a tab that doesn't capture input: the picker,
     /// `@` on this session's profile, `Enter` sets the app profile (the
-    /// tab bar follows), `Esc` closes; it owns every key while up.
+    /// tab bar follows), `Esc` closes; it owns every key while up. A
+    /// shifted `P` is not a chord any more (no capital bindings).
     #[test]
     fn leader_p_picks_the_app_profile() {
         let (mut app, dir) = app_with_profiles("picker-leader");
         app.activate(app.roles[&TabRole::Explorer]);
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
+        assert!(app.profile_picker.is_none(), "<leader> P is not the picker");
+        assert!(!app.leader.is_pending());
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
         assert!(app.profile_picker.is_some());
         loaded(&mut app);
         let rows = app.profile_picker.as_ref().unwrap().rows();
@@ -8334,7 +8339,7 @@ mod picker_tests {
         assert_eq!(app.profile_active, "dev");
         assert!(!app.quit);
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
-        press(&mut app, KeyCode::Char('P'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
         loaded(&mut app);
         assert!(
             app.profile_picker
@@ -8354,7 +8359,7 @@ mod picker_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The editor owns the leader in a buffer: its `<leader> P` posts
+    /// The editor owns the leader in a buffer: its `<leader> p` posts
     /// `TabAction::OpenProfilePicker`, which opens the shell's picker.
     #[test]
     fn the_editor_chord_opens_the_picker() {
@@ -8366,7 +8371,7 @@ mod picker_tests {
         app.tab_mut(ed).open_path(&file);
         assert!(app.tab_mut(ed).captures_input());
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
-        press(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
         let action = app.tab_mut(ed)
             .take_pending_action()
             .expect("the editor posted it");
@@ -8737,8 +8742,8 @@ mod uniform_leader_tests {
         press(app, KeyCode::Char(c), NONE);
     }
 
-    /// Every global chord from `tab`: search (`f`, `/`), the picker (`p`
-    /// and `P`), help, chat focus / cycle, the terminal and `1`..`9`.
+    /// Every global chord from `tab`: search (`f`, `/`), the picker
+    /// (`p`), help, chat focus / cycle, the terminal and `1`..`9`.
     fn every_chord_works(app: &mut App) {
         let tab = app.active;
         chord(app, 'f');
@@ -8747,11 +8752,9 @@ mod uniform_leader_tests {
         chord(app, '/');
         assert_eq!(app.search.as_ref().map(|m| m.mode), Some(SearchMode::Text), "<leader> /");
         app.search = None;
-        for c in ['p', 'P'] {
-            chord(app, c);
-            assert!(app.profile_picker.is_some(), "<leader> {c}");
-            app.profile_picker = None;
-        }
+        chord(app, 'p');
+        assert!(app.profile_picker.is_some(), "<leader> p");
+        app.profile_picker = None;
         chord(app, '?');
         assert!(app.help.is_some(), "<leader> ?");
         app.help = None;
@@ -8799,12 +8802,12 @@ mod uniform_leader_tests {
     fn a_typing_tab_gets_space_and_the_chord_keys() {
         let (mut app, seen) = app_with_probe(true, false);
         chord(&mut app, 'f');
-        chord(&mut app, 'P');
+        chord(&mut app, 'p');
         assert!(app.search.is_none() && app.profile_picker.is_none());
         assert!(!app.leader.is_pending());
         assert_eq!(
             *seen.lock().unwrap(),
-            vec!["Char(' ')", "Char('f')", "Char(' ')", "Char('P')"]
+            vec!["Char(' ')", "Char('f')", "Char(' ')", "Char('p')"]
         );
     }
 
@@ -8870,14 +8873,14 @@ mod uniform_leader_tests {
             press(&mut app, KeyCode::Char(c), NONE);
         }
         assert!(app.tab_mut(http).captures_input(), "editing the URL");
-        for c in [' ', 'f', ' ', 'P', ' ', '2', ' ', 'c'] {
+        for c in [' ', 'f', ' ', 'p', ' ', '2', ' ', 'c'] {
             press(&mut app, KeyCode::Char(c), NONE);
         }
         assert!(app.search.is_none() && app.profile_picker.is_none());
         assert_eq!(app.active, http);
         assert!(!app.leader.is_pending());
         let ctx = app.tab_mut(http).chat_context().map(|c| c.summary).unwrap_or_default();
-        assert!(ctx.contains(" f P 2 c"), "typed into the URL: {ctx}");
+        assert!(ctx.contains(" f p 2 c"), "typed into the URL: {ctx}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8906,13 +8909,13 @@ mod uniform_leader_tests {
         }
         let has = |k: &str| all.iter().any(|(key, _)| key == k);
         let mut want = vec![
-            "<leader> p / P",
+            "<leader> p",
             "i / <leader> i",
             "<leader> <leader> e / g / h / c / n / s / f",
             "Space",
             "m",
             "M",
-            "<leader> n / N",
+            "<leader> n / b",
             "t / Left / Right",
         ];
         if cfg!(feature = "tab-http") {

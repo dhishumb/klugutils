@@ -404,7 +404,7 @@ c_comments_on_the_cursor_line_or_the_selection` /
 
 `W` (tab-wide, not the Preview where `W` is a motion; `S` stays "focus
 Status"), `TabAction::ShipPipeline` (`!ship --commit|--pr`, the
-editor's `<leader> t S`, through `Tab::ship_pipeline`) open a
+editor's `<leader> t p`, through `Tab::ship_pipeline`) open a
 full-tab view over the modified files or the given ones (made
 repo-relative; a file in another repo follows that repo first). Steps
 `ship::Step::ALL`: tests -> format -> pre-commit -> stage -> commit ->

@@ -82,7 +82,7 @@ box, so a box can't quietly lose one.
   after the line; `<leader> r v` toggles (`[editor] diagnostic_text =
   "eol" | "off"`). `gl` or `<leader> r e` shows every diagnostic of the
   line in full in a popup - a read-only viewer, so `V j y` copies a
-  message. `]d` / `[d` and the `<leader> r d` list are unchanged.
+  message. `]d` / `[d` and the `<leader> r l` list are unchanged.
 
 ## Git in the editor
 
@@ -100,7 +100,7 @@ untracked file: no signs, no error.
 | `<leader> g r` | Reset the hunk to the index's lines - asks `y` / `n`; one undo step; `:w` writes it. |
 | `<leader> g p` | The hunk as unified diff text in a popup. |
 | `<leader> g b` | Blame the line: `author  date  summary  sha` on the status line. |
-| `<leader> g B` | Toggle the cursor line's blame as dim text after it. |
+| `<leader> g l` | Toggle the cursor line's blame as dim text after it. |
 
 ## Buffers, recent files, the file tree
 
@@ -123,7 +123,7 @@ copies the path.
   the language's convention (`///` Rust, docstrings Python, JSDoc, Go
   comments), changing nothing else. The answer comes back as a diff in
   a popup: `y` applies it as one undo step, `n` discards it. `<leader>
-  t C` does every undocumented public item of the file. It never goes
+  t f` does every undocumented public item of the file. It never goes
   through the chat; no agent configured: the status line says so.
 - In visual mode, `<leader> t a` queues the selection as context for
   your next chat turn, and `<leader> t t` pastes it into the inline
@@ -182,8 +182,9 @@ panel and focus chat).
 | `<leader> r n` | Rename: the prompt starts with the symbol; the edit lands in every file - open buffers as one undo step each, files nobody has open written to disk. |
 | `<leader> r r`, `gr` | References in a picker: type to filter, `Up` / `Down`, `Enter` jumps. |
 | `<leader> r f` | Format the buffer (one undo step). `format_on_save` formats after `:w` and writes again. |
-| `<leader> r s`, `<leader> r S` | Document outline / workspace symbols (for the word under the cursor). |
-| `<leader> r d` | Every open buffer's diagnostics; `]d` / `[d` step through the current one, wrapping. |
+| `<leader> r d` | Go to definition (opens / focuses the target file). |
+| `<leader> r s`, `<leader> r w` | Document outline / workspace symbols (for the word under the cursor). |
+| `<leader> r l` | Every open buffer's diagnostics; `]d` / `[d` step through the current one, wrapping. |
 
 A server that doesn't offer a request says so on the status line
 (`LSP: this server has no rename`).
@@ -231,11 +232,11 @@ kludge: the terminal kept it. VS Code's integrated terminal binds F5 to
 Start Debugging (unset it in VS Code with
 `"terminal.integrated.commandsToSkipShell": ["-workbench.action.debug.start"]`,
 or turn on `terminal.integrated.sendKeybindingsToShell`); check your
-multiplexer's bindings too. `<leader> D c` (`Space D c` in normal mode,
+multiplexer's bindings too. `<leader> d c` (`Space d c` in normal mode,
 or with no buffer open) opens the same picker, and `kludge debug vscode
 [dir]` prints what it would list. While a launch is still initializing
 or a session runs, `F5` says so on the status line; `S-F5` (or `<leader>
-D s`) ends it.
+d s`) ends it.
 
 The VS Code type picks the adapter: `debugpy` / `python` -> debugpy,
 `node` / `pwa-node` -> js-debug, `go` -> delve, `lldb` (CodeLLDB) ->

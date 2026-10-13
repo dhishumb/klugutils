@@ -112,7 +112,7 @@ pub struct EditorTab {
     /// (or Esc / any other key cancels).
     leader_w_pending: bool,
     /// Two-stage chord state for the debugger. True after
-    /// `<leader> D`, awaiting the next key (`b` / `c` / `n` / `i` /
+    /// `<leader> d`, awaiting the next key (`b` / `c` / `n` / `i` /
     /// `o` / `s` / `r`). Used because F-key debug bindings collide
     /// with macOS Mission Control on F11 and aren't accessible
     /// inside zellij either; the leader chord works everywhere.
@@ -150,7 +150,8 @@ pub struct EditorTab {
     dap_threads: Vec<kludge_dap::Thread>,
     /// Index of the "active" thread for step ops. Defaults to
     /// whichever thread fired the most recent Stopped event;
-    /// `t` / `T` in the Stack pane cycle it and refresh the
+    /// `t` / `]` (next) and `[` (previous) in the Stack pane cycle it
+    /// and refresh the
     /// stack view.
     dap_thread_cursor: usize,
     /// Pending response for an in-flight `threads` request. Same
@@ -545,7 +546,7 @@ struct WatchPrompt {
 }
 
 /// Modal popup state for the exception-filter toggle UI. Opened
-/// via `<leader> D x`; lists every filter the adapter announced,
+/// via `<leader> d x`; lists every filter the adapter announced,
 /// with `t` / Enter toggling and `Esc` / `q` closing.
 #[derive(Clone, Debug)]
 struct ExceptionPicker {
@@ -2415,7 +2416,8 @@ impl Tab for EditorTab {
             self.leader_t_pending = false;
             match key.code {
                 KeyCode::Char('s') => self.emit_test_ship(),
-                KeyCode::Char('S') => {
+                // `p`: ship through a PR (was `S`; no capital bindings).
+                KeyCode::Char('p') => {
                     self.pending_action = Some(TabAction::ShipPipeline {
                         files: Vec::new(),
                         through: kludge_tab_api::ShipThrough::Pr,
@@ -2425,7 +2427,7 @@ impl Tab for EditorTab {
                 // Pass 2: the agent documents the code; the selection goes
                 // to the chat / the inline terminal.
                 KeyCode::Char('c') => self.comment_request(false),
-                KeyCode::Char('C') => self.comment_request(true),
+                KeyCode::Char('f') => self.comment_request(true),
                 KeyCode::Char('a') => self.send_selection(false),
                 KeyCode::Char('t') => self.send_selection(true),
                 KeyCode::Esc => self.set_status("test/ship cancelled".into(), StatusKind::Info),
@@ -2434,7 +2436,7 @@ impl Tab for EditorTab {
             return;
         }
 
-        // Two-stage debugger chord — `<leader> D` set this; now we
+        // Two-stage debugger chord — `<leader> d` set this; now we
         // expect one of the debug action keys. Mirrors VSCode F-key
         // bindings for users who can't reach F-keys (F11 is Mission
         // Control on macOS, F-keys are eaten by zellij in some
@@ -2526,7 +2528,7 @@ impl Tab for EditorTab {
                         self.dap_pane_max = !self.dap_pane_max;
                     } else {
                         self.set_status(
-                            "<space>Dz: focus a pane first with v or t".into(),
+                            "<space>dz: focus a pane first with v or t".into(),
                             StatusKind::Info,
                         );
                     }
@@ -2597,7 +2599,7 @@ impl Tab for EditorTab {
         }
 
         // Explorer-focused input dispatch — j/k cursor, l/Enter activate,
-        // h ascend, o expand-or-open, R refresh, . toggle hidden,
+        // h ascend, o expand-or-open, u refresh, . toggle hidden,
         // Shift+arrow resize, Esc unfocus.
         if self.explorer_focused {
             // Leader handling first so `<leader> l` returns focus to panes.
@@ -2653,7 +2655,7 @@ impl Tab for EditorTab {
         }
 
         // Buffer cycling — Tab / S-Tab — VS Code style. Pane cycling is
-        // `<leader> Tab` / `<leader> S-Tab` (or `<leader> n` / `<leader> N`).
+        // `<leader> Tab` / `<leader> S-Tab` (or `<leader> n` / `<leader> b`).
         if matches!(key.code, KeyCode::Tab) && key.modifiers.is_empty() && self.is_normal_mode() {
             self.cycle_buffer(1);
             return;
@@ -2874,7 +2876,7 @@ impl Tab for EditorTab {
                 ("j/k", "cursor"),
                 ("l/Enter", "open / expand"),
                 ("h", "collapse / parent"),
-                ("R", "refresh"),
+                ("u", "refresh"),
                 (".", "hidden"),
                 ("Sft+Left/Right", "resize"),
                 ("Esc", "leave explorer"),
@@ -2949,7 +2951,7 @@ impl Tab for EditorTab {
                     ("Tab / S-Tab", "Cycle leaves depth-first"),
                     ("Shift + Left/Right/Up/Down", "Resize nearest ancestor divider 5%"),
                     ("<leader> z", "Toggle maximize active pane"),
-                    ("<leader> n / N", "Next / previous pane (also <leader> Tab / S-Tab)"),
+                    ("<leader> n / b", "Next / previous pane (also <leader> Tab / S-Tab)"),
                 ],
             },
             HelpSection {
@@ -2983,6 +2985,7 @@ impl Tab for EditorTab {
                 title: "Editor - test + ship workflow",
                 bindings: vec![
                     ("<leader> t s", "Hand the active buffer's path off to chat as an agent-driven `add tests + format + pre-commit` pass. Reuses the !agent coder loop; Phase 2 will swap to a dedicated !ship command with a per-repo profile."),
+                    ("<leader> t p", "Open the Git tab's ship pipeline (tests, format, pre-commit, stage, commit, push, PR) over the modified files, stopping before every write"),
                 ],
             },
             HelpSection {
@@ -3183,8 +3186,9 @@ impl Tab for EditorTab {
                     ("<leader> r r / gr", "References in a picker (type to filter, Enter jumps)"),
                     ("<leader> r f", "Format the buffer (`[editor] format_on_save` after :w)"),
                     ("<leader> r s", "Document symbols (outline) picker"),
-                    ("<leader> r S", "Workspace symbols for the word under the cursor"),
-                    ("<leader> r d", "Diagnostics of every open buffer; Enter jumps"),
+                    ("<leader> r d", "Go to definition"),
+                    ("<leader> r w", "Workspace symbols for the word under the cursor"),
+                    ("<leader> r l", "Diagnostics of every open buffer (the list); Enter jumps"),
                     ("]d / [d", "Next / previous diagnostic in the buffer, wrapping"),
                 ],
             },
@@ -3200,7 +3204,7 @@ impl Tab for EditorTab {
                     ("<leader> g r", "Reset the hunk to the index (asks y / n; one undo step)"),
                     ("<leader> g p", "Preview the hunk in a popup (a read-only viewer)"),
                     ("<leader> g b", "Blame the line: author  date  summary  sha"),
-                    ("<leader> g B", "Toggle the cursor line's blame as text after the line"),
+                    ("<leader> g l", "Toggle the cursor line's blame as text after the line"),
                 ],
             },
             HelpSection {
@@ -3272,7 +3276,7 @@ impl Tab for EditorTab {
                         "<leader> t c",
                         "The agent writes doc comments for the function / type at the cursor (or the selection); a diff popup: y applies, n discards",
                     ),
-                    ("<leader> t C", "The same for every undocumented public item in the file"),
+                    ("<leader> t f", "The same for every undocumented public item in the file"),
                     ("<leader> t a (visual)", "Queue the selection as context for the next chat turn"),
                     ("<leader> t t (visual)", "Paste the selection into the inline terminal"),
                 ],
@@ -3317,7 +3321,7 @@ impl Tab for EditorTab {
                     ("l / o / Enter", "Open file (in active pane) or expand dir"),
                     ("h", "Collapse dir, or move to parent"),
                     (".", "Toggle hidden files"),
-                    ("R", "Refresh tree from disk"),
+                    ("u", "Refresh tree from disk"),
                     ("Shift + Left / Right", "Resize sidebar width"),
                 ],
             },
@@ -3346,18 +3350,18 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor - debug (F-keys, with <leader> D fallback)",
+                title: "Editor - debug (F-keys, with <leader> d fallback)",
                 bindings: vec![
-                    ("F9 | <leader> D b", "Toggle breakpoint at cursor line"),
+                    ("F9 | <leader> d b", "Toggle breakpoint at cursor line"),
                     (
-                        "F5 | <leader> D c (or Enter)",
+                        "F5 | <leader> d c (or Enter)",
                         "Open launch picker (the `debug` document, then .vscode/launch.json) / continue if stopped",
                     ),
-                    ("Shift+F5 | <leader> D s", "Stop debugging"),
-                    ("F10 | <leader> D n", "Step over (next)"),
-                    ("F11 | F8 | <leader> D i", "Step into  (F8 = alias when macOS eats F11)"),
-                    ("Shift+F11 | Shift+F8 | <leader> D o", "Step out"),
-                    ("<leader> o | <leader> D p", "Toggle debug-output panel (auto-opens on F5)"),
+                    ("Shift+F5 | <leader> d s", "Stop debugging"),
+                    ("F10 | <leader> d n", "Step over (next)"),
+                    ("F11 | F8 | <leader> d i", "Step into  (F8 = alias when macOS eats F11)"),
+                    ("Shift+F11 | Shift+F8 | <leader> d o", "Step out"),
+                    ("<leader> o | <leader> d p", "Toggle debug-output panel (auto-opens on F5)"),
                     (
                         "(breakpoint hit)",
                         "A breakpoint hit brings the Editor forward from any tab (the debug panel opens on the stop)",
@@ -3367,11 +3371,12 @@ impl Tab for EditorTab {
             HelpSection {
                 title: "Editor - debug pane focus + clipboard",
                 bindings: vec![
-                    ("<leader> D v", "Focus variables (Esc / q to leave)"),
-                    ("<leader> D t", "Focus trace output"),
-                    ("<leader> D z", "Toggle maximize / zoom focused pane"),
+                    ("<leader> d v", "Focus variables (Esc / q to leave)"),
+                    ("<leader> d t", "Focus trace output"),
+                    ("<leader> d z", "Toggle maximize / zoom focused pane"),
                     ("Tab (in focus)", "Swap between variables / trace"),
                     ("j / k / g / G", "Navigate when a pane is focused"),
+                    ("t / ] / [ (call stack)", "Next / next / previous thread (more than one thread)"),
                     ("y (variables)", "Copy `name = value` of selected row to clipboard"),
                     ("Y (variables)", "Copy entire variables list"),
                     ("y / Y (trace)", "Copy entire trace history to clipboard"),
@@ -3594,7 +3599,7 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("<leader> ,", "buffers", "Buffer picker, last used first"),
     (
-        "<leader> t c / t C",
+        "<leader> t c / t f",
         "comment",
         "The agent writes doc comments (the code at the cursor / the file); y applies",
     ),
@@ -3602,7 +3607,7 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "<leader> r",
         "lsp",
-        "n rename, r references, f format, s / S symbols, d diagnostics",
+        "n rename, r references, d definition, f format, s / w symbols, l diagnostics",
     ),
     (
         "<leader> [ / ]",
@@ -3611,7 +3616,7 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("<leader> v", "block", "Visual block mode (vim's Ctrl-V)"),
     (":s/a/b/g", "substitute", ":s :%s :'<,'>s :N,Ms; flags g c i"),
-    ("<leader> d", "definition", "Go to definition (LSP)"),
+    ("<leader> r d", "definition", "Go to definition (LSP)"),
     (
         "<leader> a",
         "code actions",
@@ -3629,11 +3634,11 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Focus the pane in that direction (:vsp / :sp split)",
     ),
     (
-        "<leader> p / P",
+        "<leader> p",
         "profile",
         "The profile picker: this session's app profile",
     ),
-    ("<leader> n / N", "next / prev pane", "Cycle the panes (also <leader> Tab / S-Tab)"),
+    ("<leader> n / b", "next / prev pane", "Cycle the panes (also <leader> Tab / S-Tab)"),
     ("<leader> 1..9", "tab N", "Jump to kludge tab N"),
     (
         "F5 F9 F10 F11",
@@ -3766,7 +3771,7 @@ const EDITOR_EMPTY_HERE: &[kludge_tab_api::HereKey] = &[
         "find file",
         "The workspace search modal, Files mode",
     ),
-    ("<leader> p / P", "profile", "The profile picker"),
+    ("<leader> p", "profile", "The profile picker"),
     (":", "command line", "Any ex command"),
 ];
 
@@ -3783,7 +3788,7 @@ const EDITOR_EXPLORER_HERE: &[kludge_tab_api::HereKey] = &[
         "Collapse the directory, or go to its parent",
     ),
     (".", "hidden", "Show / hide hidden files"),
-    ("R", "refresh", "Re-read the tree from disk"),
+    ("u", "refresh", "Re-read the tree from disk"),
     (
         "a",
         "new",
@@ -3834,11 +3839,9 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("p", "profile picker"),
     ("e", "toggle explorer sidebar"),
     ("z", "maximize active pane"),
-    ("d", "go to definition"),
     ("a", "code actions"),
     ("n", "next pane"),
-    ("N", "previous pane"),
-    ("P", "profile picker"),
+    ("b", "previous pane"),
     ("o", "toggle debug panel"),
     ("Tab", "next pane"),
     ("1-9", "jump to kludge tab"),
@@ -3846,25 +3849,26 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("w n", "next workspace"),
     ("w p", "previous workspace"),
     ("t s", "add tests + format"),
-    ("D b", "toggle breakpoint"),
-    ("D c", "continue / launch"),
-    ("D n", "step over"),
-    ("D i", "step into"),
-    ("D o", "step out"),
-    ("D s", "stop debugging"),
-    ("D p", "toggle debug panel"),
-    ("D v", "focus variables"),
-    ("D t", "focus trace output"),
-    ("D f", "focus call stack"),
-    ("D w", "focus watches"),
-    ("D x", "exception filters"),
-    ("D z", "zoom focused pane"),
+    ("d b", "toggle breakpoint"),
+    ("d c", "continue / launch"),
+    ("d n", "step over"),
+    ("d i", "step into"),
+    ("d o", "step out"),
+    ("d s", "stop debugging"),
+    ("d p", "toggle debug panel"),
+    ("d v", "focus variables"),
+    ("d t", "focus trace output"),
+    ("d f", "focus call stack"),
+    ("d w", "focus watches"),
+    ("d x", "exception filters"),
+    ("d z", "zoom focused pane"),
     ("r n", "rename symbol"),
     ("r r", "references"),
     ("r f", "format buffer"),
     ("r s", "document symbols"),
-    ("r S", "workspace symbols"),
-    ("r d", "diagnostics list"),
+    ("r w", "workspace symbols"),
+    ("r d", "go to definition"),
+    ("r l", "diagnostics list"),
     ("v", "visual block"),
     ("[", "jump back"),
     ("]", "jump forward"),
@@ -3877,13 +3881,14 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("g r", "reset hunk"),
     ("g p", "preview hunk"),
     ("g b", "blame line"),
-    ("g B", "toggle line blame"),
+    ("g l", "toggle line blame"),
     ("r h", "toggle inlay hints"),
     ("r v", "toggle diagnostic text"),
     ("r e", "line diagnostics float"),
     ("r m", "recent files"),
     ("t c", "comment code (agent)"),
-    ("t C", "comment file (agent)"),
+    ("t f", "comment file (agent)"),
+    ("t p", "ship through a PR"),
     ("t a", "selection to chat"),
     ("t t", "selection to terminal"),
 ];
@@ -3900,7 +3905,6 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
     ("s", "cycle inline terminal"),
     ("i", "focus chat input"),
     ("p", "profile picker"),
-    ("P", "profile picker"),
     ("1-9", "jump to kludge tab"),
     ("l", "leave explorer -> panes"),
     ("e", "toggle explorer sidebar"),
@@ -3909,7 +3913,7 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
 /// Group names for the two-stage chords, keyed by the prefix path.
 const LEADER_GROUPS: &[(&str, &str)] = &[
     ("w", "workspace"),
-    ("D", "debug"),
+    ("d", "debug"),
     ("t", "test"),
     ("r", "lsp"),
     ("m", "markdown"),
@@ -3919,7 +3923,7 @@ const LEADER_GROUPS: &[(&str, &str)] = &[
 impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
         let area = Rect::new(0, 0, 200, 60); // best-effort; resize-aware nav uses last frame's area
-        // The global chords (`f` `/` `c` `s` `i` `p` `P` `?` `1`..`9`) mean
+        // The global chords (`f` `/` `c` `s` `i` `p` `?` `1`..`9`) mean
         // what they mean in every tab: the shell runs them itself for tabs
         // that don't own the leader, so we post the same action back.
         if let Some(chord) = kludge_tab_api::GlobalChord::of_code(code) {
@@ -3939,8 +3943,8 @@ impl EditorTab {
                 self.dap_panel_open = !self.dap_panel_open;
                 true
             }
-            KeyCode::Char('D') => {
-                // Two-stage debugger chord: `<leader> D <action>`.
+            KeyCode::Char('d') => {
+                // Two-stage debugger chord: `<leader> d <action>`.
                 //   b = toggle Breakpoint        s = Stop debugging
                 //   c / ⏎ = Continue / launch    n = step over (Next)
                 //   i = step Into                o = step Out
@@ -3970,7 +3974,7 @@ impl EditorTab {
                 // `TabAction::RunChatCommand`.
                 self.leader_t_pending = true;
                 self.set_status(
-                    "test/ship: s = generate tests + format | Esc = cancel".into(),
+                    "test/ship: s tests + format | p ship via PR | c / f comment code / file | a / t selection to chat / terminal | Esc".into(),
                     StatusKind::Info,
                 );
                 true
@@ -4027,18 +4031,10 @@ impl EditorTab {
                 self.cycle_pane(1);
                 true
             }
-            // `N` (was `p`, which is the profile picker in every tab now).
-            KeyCode::BackTab | KeyCode::Char('N') => {
+            // `b` ("back"; was `N`, and `p` before that, which is the
+            // profile picker in every tab now).
+            KeyCode::BackTab | KeyCode::Char('b') => {
                 self.cycle_pane(-1);
-                true
-            }
-            // LSP go-to-definition (<leader> d). vim convention is `gd`,
-            // but `g` collides with edtui's gg motion; using the leader
-            // chord keeps it consistent with the rest of editor nav.
-            KeyCode::Char('d') => {
-                if let Some(buf) = self.active_buffer_mut() {
-                    buf.request_definition();
-                }
                 true
             }
             // LSP code actions (<leader> a) — popup of available actions
@@ -4054,7 +4050,7 @@ impl EditorTab {
             KeyCode::Char('r') => {
                 self.leader_r_pending = true;
                 self.set_status(
-                    "lsp: n rename | r references | f format | s symbols | S workspace symbols | d diagnostics | Esc"
+                    "lsp: n rename | r references | d definition | f format | s symbols | w workspace symbols | l diagnostics | Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -4097,7 +4093,7 @@ impl EditorTab {
             KeyCode::Char('g') => {
                 self.leader_g_pending = true;
                 self.set_status(
-                    "git: s stage hunk | r reset hunk | p preview hunk | b blame | B line blame | Esc"
+                    "git: s stage hunk | r reset hunk | p preview hunk | b blame | l line blame | Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -4186,7 +4182,8 @@ impl EditorTab {
                     self.explorer_focused = false;
                 }
             }
-            KeyCode::Char('R') => ex.refresh(),
+            // `u` ("update"; was `R` - `r` is rename, no capital bindings).
+            KeyCode::Char('u') => ex.refresh(),
             KeyCode::Char('.') => ex.toggle_hidden(),
             _ => {}
         }
@@ -5516,7 +5513,7 @@ impl EditorTab {
                 _ => "a debug session is running",
             };
             self.set_status(
-                format!("dap: {what} - S-F5 (or <leader> D s) stops it"),
+                format!("dap: {what} - S-F5 (or <leader> d s) stops it"),
                 StatusKind::Info,
             );
             return;
@@ -5940,7 +5937,7 @@ impl EditorTab {
                 "RUNNING".to_string(),
                 Color::LightGreen,
                 Color::Black,
-                "<space>Ds = stop | F9 (or <space>Db) to set breakpoint".to_string(),
+                "<space>ds = stop | F9 (or <space>db) to set breakpoint".to_string(),
             ),
             DapState::Stopped { reason, file, line, .. } => {
                 let loc = match (file, line) {
@@ -5957,7 +5954,7 @@ impl EditorTab {
                     format!("STOPPED ({reason:?}) {loc}").trim().to_string(),
                     Color::LightYellow,
                     Color::Black,
-                    "<space>Dn = next | <space>Di = into | <space>Do = out | <space>Dc = continue".to_string(),
+                    "<space>dn = next | <space>di = into | <space>do = out | <space>dc = continue".to_string(),
                 )
             }
         };
@@ -6036,16 +6033,17 @@ impl EditorTab {
             // can step up the call chain without losing the focused
             // view.
             _ if self.dap_pane_focus == DapPaneFocus::Stack => {
-                // `t`/`T` cycle the active thread (forward/back).
+                // `t` / `]` and `[` cycle the active thread (forward /
+                // back; `[` was `T` - no capital bindings).
                 // Refire stack-trace + variables for the new
                 // thread. Available regardless of frame state.
-                if matches!(key.code, KeyCode::Char('t')) && !self.dap_threads.is_empty() {
+                if matches!(key.code, KeyCode::Char('t' | ']')) && !self.dap_threads.is_empty() {
                     let n = self.dap_threads.len();
                     self.dap_thread_cursor = (self.dap_thread_cursor + 1) % n;
                     self.refire_thread_view();
                     return true;
                 }
-                if matches!(key.code, KeyCode::Char('T')) && !self.dap_threads.is_empty() {
+                if matches!(key.code, KeyCode::Char('[')) && !self.dap_threads.is_empty() {
                     let n = self.dap_threads.len();
                     self.dap_thread_cursor = (self.dap_thread_cursor + n - 1) % n;
                     self.refire_thread_view();
@@ -6558,7 +6556,7 @@ impl EditorTab {
         let title_text = format!(" Stack ({}){} ", self.dap_stack.len(), thread_label);
         let title = if focused {
             if self.dap_threads.len() > 1 {
-                format!("{title_text} | Enter select | t/T thread | Tab | Esc")
+                format!("{title_text} | Enter select | [ ] thread | Tab | Esc")
             } else {
                 format!("{title_text} | Enter select | Tab | Esc")
             }
@@ -7179,7 +7177,7 @@ impl EditorTab {
                 self.dap_threads_rx = None;
                 // Force the debug panel open on every stop so the
                 // variables are visible without the user having to
-                // remember <space>Dp.
+                // remember <space>dp.
                 self.dap_panel_open = true;
                 // Always fetch stack so we get the frame id for the
                 // scopes/variables follow-up. If the stopped event
@@ -7516,7 +7514,7 @@ fn leader_level(
     // Deepest pending flag wins: the two-stage chords are only ever set
     // by a key that already consumed the bare leader.
     if d_pending {
-        Some(&["D"])
+        Some(&["d"])
     } else if w_pending {
         Some(&["w"])
     } else if t_pending {
@@ -7619,11 +7617,15 @@ mod which_key_tests {
         assert_eq!(sheet.footer, "Esc  cancel");
         assert!(!sheet.pin);
         let ks = keys(&sheet);
-        for want in ["c", "s", "i", "D", "w", "t", "1-9", "h/j/k/l"] {
+        for want in ["c", "s", "i", "d", "w", "t", "b", "1-9", "h/j/k/l"] {
             assert!(ks.contains(&want), "missing `{want}` in {ks:?}");
         }
+        // No capital-letter chords (`D` `N` `P` were).
+        for gone in ["D", "N", "P"] {
+            assert!(!ks.contains(&gone), "`{gone}` still in {ks:?}");
+        }
         // Group keys are prefix rows, spelled doom's way.
-        let d = sheet.entries.iter().find(|e| e.key == "D").unwrap();
+        let d = sheet.entries.iter().find(|e| e.key == "d").unwrap();
         assert!(d.prefix && d.desc == "+debug", "{d:?}");
         let w = sheet.entries.iter().find(|e| e.key == "w").unwrap();
         assert!(w.prefix && w.desc == "+workspace", "{w:?}");
@@ -7636,10 +7638,10 @@ mod which_key_tests {
     #[test]
     fn debug_level_has_its_own_rows_and_title() {
         let path = leader_level(false, false, true, false).expect("debug level");
-        assert_eq!(path, ["D"]);
+        assert_eq!(path, ["d"]);
         let sheet = leader_sheet(' ', false, path);
-        assert_eq!(sheet.level, "leader/D");
-        assert_eq!(sheet.title, "Space D  debug");
+        assert_eq!(sheet.level, "leader/d");
+        assert_eq!(sheet.title, "Space d  debug");
         let ks = keys(&sheet);
         assert!(ks.contains(&"b"), "{ks:?}");
         assert!(ks.contains(&"z"), "{ks:?}");
@@ -7657,14 +7659,14 @@ mod which_key_tests {
         let sheet = leader_sheet(' ', false, leader_level(false, false, false, true).unwrap());
         assert_eq!(sheet.level, "leader/t");
         let ks = keys(&sheet);
-        for want in ["s", "c", "C", "a", "t"] {
+        for want in ["s", "c", "f", "p", "a", "t"] {
             assert!(ks.contains(&want), "`t {want}` missing from {ks:?}");
         }
     }
 
     #[test]
     fn the_level_goes_away_once_the_chord_resolves() {
-        // `<leader> D` is pending …
+        // `<leader> d` is pending …
         assert!(leader_level(false, false, true, false).is_some());
         // … and `b` clears every flag, so nothing is pending.
         assert!(leader_level(false, false, false, false).is_none());
@@ -7674,13 +7676,13 @@ mod which_key_tests {
     fn the_explorer_sidebar_shows_only_the_chords_it_handles() {
         let sheet = leader_sheet(' ', true, &[]);
         // Plus the global tab group (`<leader> <leader>`), spelled `Space`.
-        assert_eq!(keys(&sheet), vec!["/", "1-9", "?", "c", "e", "f", "i", "l", "p", "P", "s", "Space"]);
+        assert_eq!(keys(&sheet), vec!["/", "1-9", "?", "c", "e", "f", "i", "l", "p", "s", "Space"]);
     }
 
     #[test]
     fn a_non_space_leader_spells_itself() {
-        let sheet = leader_sheet(',', false, &["D"]);
-        assert_eq!(sheet.title, ", D  debug");
+        let sheet = leader_sheet(',', false, &["d"]);
+        assert_eq!(sheet.title, ", d  debug");
     }
 
     /// Plan test 12 (editor half): the search chords are on the sheet.
@@ -7702,7 +7704,7 @@ mod which_key_tests {
             .map(|(c, _)| c.split_whitespace().next().unwrap())
             .collect();
         for want in [
-            "c", "s", "i", "e", "z", "d", "a", "n", "N", "p", "P", "o", "f", "/", "Tab", "1-9",
+            "c", "s", "i", "e", "z", "d", "a", "n", "b", "p", "o", "f", "/", "Tab", "1-9",
             "h/j/k/l",
         ] {
             assert!(top.contains(&want), "`{want}` missing from LEADER_TREE");
@@ -7712,7 +7714,7 @@ mod which_key_tests {
 
     /// The global chords (`kludge_tab_api::GLOBAL_LEADER_TREE`) are on
     /// both of the editor's sheets, and `p` is the picker there too: the
-    /// previous pane moved to `N`.
+    /// previous pane moved to `b` (was `N`).
     #[test]
     fn the_global_chords_are_on_both_editor_trees() {
         for tree in [LEADER_TREE, EXPLORER_LEADER_TREE] {
@@ -7723,7 +7725,8 @@ mod which_key_tests {
         }
         let desc = |k: &str| LEADER_TREE.iter().find(|(c, _)| *c == k).map(|(_, d)| *d);
         assert_eq!(desc("p"), Some("profile picker"));
-        assert_eq!(desc("N"), Some("previous pane"));
+        assert_eq!(desc("b"), Some("previous pane"));
+        assert_eq!(desc("N"), None);
     }
 }
 

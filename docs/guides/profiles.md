@@ -36,7 +36,7 @@ another, so one window can talk to `dev` while the next talks to `prod`.
 - A new session starts on `[profiles] active` from the `config`
   document (`"local"` by default; see [config.md](config.md)). `[env]`
   is the old name of that table: still read, with a load warning.
-- **`<leader> p`** (or `<leader> P`) from any tab (also inside an editor buffer) opens the
+- **`<leader> p`** from any tab (also inside an editor buffer) opens the
   profile picker: `@` marks this session's profile, `Enter` makes the
   one under the cursor this session's, `Esc` cancels. The palette (`F4`)
   has it as "Set app profile..."; in the HTTP tab it also has "Set HTTP

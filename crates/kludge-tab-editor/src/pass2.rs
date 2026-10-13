@@ -2,7 +2,7 @@
 //! `gutter_git.rs`), the read-only viewer popup (hunk preview, the
 //! diagnostics float, the auto-comment diff), the buffer picker and the
 //! project's recent files, the file tree's edits (`a` `r` `d` `y`), the
-//! auto-comment agent (`<leader> t c` / `t C`) and sending a selection to
+//! auto-comment agent (`<leader> t c` / `t f`) and sending a selection to
 //! the chat or the inline terminal (`<leader> t a` / `t t`).
 //!
 //! Workers report in `Tab::poll` (`poll_pass2`); nothing here runs in
@@ -64,7 +64,7 @@ pub(crate) struct GitState {
     /// The thread the last diff ran on (the test's proof it isn't the
     /// session's).
     pub last_diff_thread: Option<String>,
-    /// `<leader> g B`: blame of the cursor line as end-of-line text.
+    /// `<leader> g l`: blame of the cursor line as end-of-line text.
     pub blame_eol: bool,
     /// The `(path, row)` the end-of-line blame shows / was asked for.
     pub blame_at: Option<(PathBuf, usize)>,
@@ -512,7 +512,7 @@ impl EditorTab {
                 self.git_refresh(i);
             }
         }
-        // `<leader> g B`: the cursor line's blame, after the cursor rests.
+        // `<leader> g l`: the cursor line's blame, after the cursor rests.
         if self.git.blame_eol
             && let Some(at) = self
                 .active_buffer()
@@ -601,7 +601,9 @@ impl EditorTab {
                 });
                 self.set_status("blame...".into(), StatusKind::Info);
             }
-            KeyCode::Char('B') => {
+            // `l` line blame as end-of-line text (was `B`; no capital
+            // bindings).
+            KeyCode::Char('l') => {
                 self.git.blame_eol = !self.git.blame_eol;
                 self.git.blame_at = None;
                 self.git.blame_due = Some(Instant::now());
@@ -615,7 +617,7 @@ impl EditorTab {
             }
             KeyCode::Esc => self.set_status("git chord cancelled".into(), StatusKind::Info),
             other => self.set_status(
-                format!("git chord: unknown key {other:?} - try s/r/p/b/B"),
+                format!("git chord: unknown key {other:?} - try s/r/p/b/l"),
                 StatusKind::Error,
             ),
         }
@@ -1060,7 +1062,7 @@ impl EditorTab {
     // -----------------------------------------------------------------
 
     /// `<leader> t c` (`whole = false`: the selection, or the function /
-    /// type under the cursor) and `<leader> t C` (the whole file).
+    /// type under the cursor) and `<leader> t f` (the whole file).
     pub(crate) fn comment_request(&mut self, whole: bool) {
         let Some(agent) = self.agent.clone() else {
             self.set_status(

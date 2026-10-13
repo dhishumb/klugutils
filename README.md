@@ -335,7 +335,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v4.3.1          # optional — pin to the latest tagged release
+git checkout v4.4.0          # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
@@ -539,7 +539,7 @@ The tab bar's `profile:<name>` is this terminal's active profile (see
 [Tab 6 — Settings](#tab-6--settings)): what `{{KEY}}` resolves from in
 the HTTP tab, and the environment (its `[env]` part) of what this
 terminal spawns. Each terminal has its own. Switch it from any tab with
-`<leader> p` (or `<leader> P`) — the **profile picker** (`@` marks the current one,
+`<leader> p` — the **profile picker** (`@` marks the current one,
 `Enter` sets it, `Esc` cancels) — or the palette's "Set app profile...";
 in the HTTP tab the palette also has "Set HTTP profile...", which pins a
 profile for `{{KEY}}` there only. Profile names are case-insensitive
@@ -738,7 +738,7 @@ buffer, or the explorer sidebar.
 | `<leader> w n` / `<leader> w p`      | Cycle workspaces                        |
 | `:grep [--root <dir>] <pattern>`     | Workspace search modal, Text mode, pre-filled (over `<dir>` when given) |
 | `K` (normal mode)                    | LSP hover at the cursor                 |
-| `<leader> d` (normal mode)           | LSP go-to-definition (opens / focuses target file, seeks cursor) |
+| `<leader> r d` (normal mode)         | LSP go-to-definition (opens / focuses target file, seeks cursor) |
 | `<leader> a` (normal mode)           | LSP code actions popup                  |
 | `Up` / `Down` (popup open)           | Move selection in completion / code-actions popup |
 | `Enter` (popup open)                 | Accept the selected item                |
@@ -820,7 +820,7 @@ prefix is replaced cleanly.
 response renders just above the cursor with a soft cyan border. Any
 keystroke dismisses it.
 
-**Go-to-definition** is `<leader> d` in normal mode. The target file
+**Go-to-definition** is `<leader> r d` in normal mode. The target file
 opens in the active pane (or the existing buffer is focused if it's
 already open) and the cursor seeks to the symbol. Cross-file jumps
 work the same way.

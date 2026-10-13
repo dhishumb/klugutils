@@ -1,7 +1,7 @@
 //! Git in the editor: the signs gutter (`+` added, `~` changed, `_`
 //! deleted below - ASCII), the hunks `]c` / `[c` walk, stage / reset /
 //! preview of the hunk under the cursor (`<leader> g s` / `g r` / `g p`)
-//! and the blame of a line (`<leader> g b`, `g B` as end-of-line text).
+//! and the blame of a line (`<leader> g b`, `g l` as end-of-line text).
 //!
 //! Like the Git tab, this shells out to `git` (never libgit2). Every git
 //! call runs on one worker thread per Editor tab (`kludge-editor-git`);
@@ -219,7 +219,7 @@ pub(crate) struct Blame {
 }
 
 impl Blame {
-    /// `author  date  summary  sha` (the status line, the `g B` text).
+    /// `author  date  summary  sha` (the status line, the `g l` text).
     pub(crate) fn line(&self) -> String {
         format!(
             "{}  {}  {}  {}",

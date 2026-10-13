@@ -117,7 +117,7 @@ expanded / `Length(1)` when collapsed, tab area = `Fill(1)`.
 Recursive splits, vim-style modal editing via `edtui`, syntect
 highlighting, line-number gutter, file-tree explorer sidebar, and a
 full LSP integration: diagnostics, completion (auto-trigger in insert
-mode), hover (`K`), go-to-definition (`<leader> d`), code actions
+mode), hover (`K`), go-to-definition (`<leader> r d`), code actions
 (`<leader> a`), signature help (auto on `(` / `,`). Per-pane modeline
 with mode badge / path / dirty marker / cursor / git branch / LSP
 counts. Workspaces (named buffer + split snapshots) persist in

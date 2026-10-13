@@ -365,7 +365,7 @@ view --web`) from the list, the detail, the threads and the PRs pane.
 
 "I'm done coding" as one flow: `W` anywhere in the Git tab (but the
 Preview, where it is a motion), `!ship --commit` / `!ship --pr` in chat,
-or `<leader> t S` in the editor.
+or `<leader> t p` in the editor.
 
 ```
  ship: kludge   modified files through the PR   test: just test (heuristic:Justfile) | ...

@@ -67,15 +67,15 @@ tab crates don't have to learn the whole app shell to compile.
   the Settings tab opens `profile:<name>`. Posted by the Cloud tab's
   "not configured" `e`. Default `open_target`: ignore.
 - **`TabAction::OpenProfilePicker`** — the shell's profile picker, for
-  the editor's `<leader> p` / `<leader> P` (it owns the leader in a
-  buffer).
+  the editor's `<leader> p` (it owns the leader in a buffer).
 - **`TabAction::OpenSessionSwitcher`** — the shell's session switcher
   (`GlobalChord::SessionSwitch`'s action). Nothing posts it yet: the
   editor's leader keeps the tab group on a third press; wiring its
   `<leader> <leader> <leader>` to this is the follow-up.
 - **`leader`** — the global `<leader>` chords, one table and one state
   machine for every tab. `GLOBAL_LEADER_TREE` (`?` `/` `1-9` `c` `f`
-  `i` `p` `P` `s`: the which-key rows), `TAB_LEADER_TREE` (the tab
+  `i` `p` `s`: the which-key rows; no shifted `P` - no capital
+  bindings), `TAB_LEADER_TREE` (the tab
   group after a second leader: `c` cloud, `e` editor, `f` files, `g`
   git, `h` http, `n` notes, `s` settings), `GlobalChord` (`of(&KeyEvent)`,
   `of_code(KeyCode)`, `of_tab_code(KeyCode)` -> `GoTab(name)`,

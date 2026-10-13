@@ -1,5 +1,5 @@
 //! The ship pipeline: "I am done coding" as one flow. `W` in the Git
-//! tab, `!ship --commit|--pr` in chat and `<leader> t S` in the editor
+//! tab, `!ship --commit|--pr` in chat and `<leader> t p` in the editor
 //! open it over the modified files (or the files it was started on).
 //!
 //! Steps `tests` -> `format` -> `pre-commit` -> `stage` -> `commit` ->

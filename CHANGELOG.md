@@ -6,6 +6,57 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.4.0] — 2026-10-12
+
+**4.4.0** (minor): no capital-letter keybindings, as a rule; the
+editor's chords go lowercase (`<leader> d` is debug); a source guard
+stops new ones and lists the old ones as a shrinking debt.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.4.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. No store change. Relearn in the
+editor: `<leader> d <x>` debug (was `D`), `<leader> r d` go to
+definition (was `<leader> d`), `<leader> r l` diagnostics list (was
+`r d`), `<leader> b` previous pane (was `N`), `<leader> r w` workspace
+symbols (was `r S`), `<leader> g l` toggle line blame (was `g B`),
+`<leader> t f` comment the file (was `t C`), `<leader> t p` ship
+through a PR (was `t S`, undocumented); the debug call stack's previous
+thread is `[` (was `T`, `]` is next too); the explorer sidebar's refresh
+is `u` (was `R`). `<leader> P` is gone - `<leader> p` is the profile
+picker in every tab. The other tabs' capitals are unchanged in this
+release.
+
+### Changed
+
+- **Rule: nothing kludge invents is a shifted letter** - a tab command,
+  a popup key, a leader chord. Lowercase letters, two-key lowercase
+  chords, F-keys. vim's own vocabulary in a buffer or a viewer (`G`,
+  `V`, `Y`, `N`, ...) and a courtesy alias beside its lowercase (`y |
+  Y`) are not kludge's to rename. Root `CLAUDE.md`, next to the
+  no-Alt/Ctrl rule; the plan and the remaining inventory are
+  `docs/plans/no-capital-keybinds.md`.
+- **The editor's chords are lowercase** - the table above. The
+  which-key sheet, the `?` help, the Here tables, the status hints,
+  the guides and the crate guides all say the new keys.
+
+### Added
+
+- **`key_scan::no_capital_bindings`** (kludge-core): reads every key
+  pattern in `crates/*/src` and fails on a capital letter, with
+  `file:line: text` and the rule. Exempt: `G` (last row), a line that
+  binds the same letter lowercase, and the `CAPITAL_ALLOW` list, each
+  entry tagged `vim` (stays) or `pending` (a remap still owed) and
+  each excusing exactly one line that must still exist
+  (`every_capital_allow_entry_still_matches_a_line`). The list holds
+  137 entries today: 4 `vim`, 133 `pending` (Git 49, HTTP 37, Files
+  11, Notes 11, Settings 8, the profile grid 6, Cloud 5, DB 4, the
+  shell 2); the editor owes none.
+- Tests: `debug_chord_is_lowercase_d` (`<leader> D` arms nothing;
+  `<leader> d c` with no buffer opens the launch picker),
+  `leader_r_d_requests_definition_and_r_l_lists_diagnostics`,
+  `shifted_p_is_not_a_chord`.
+
 ## [4.3.1] — 2026-10-12
 
 **4.3.1** (patch): `F5` says why it did nothing; the empty-editor

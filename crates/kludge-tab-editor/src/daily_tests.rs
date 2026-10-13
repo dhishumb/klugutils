@@ -421,7 +421,7 @@ fn formatting_symbols_and_format_on_save_filter() {
     key(&mut f.tab, KeyCode::Esc);
 
     f.tab.active_buffer_mut().unwrap().editor.cursor = edtui::Index2::new(0, 3);
-    keys(&mut f.tab, " rS");
+    keys(&mut f.tab, " rw");
     assert!(settle(&mut f.tab, |t| t.picker.is_some()));
     assert!(
         f.tab.picker.as_ref().unwrap().items[0]
@@ -492,7 +492,7 @@ fn diagnostics_list_and_bracket_d_wraps() {
     assert_eq!(f.tab.cursor(), Some((0, 3)), "]d wraps");
     keys(&mut f.tab, "[d");
     assert_eq!(f.tab.cursor(), Some((1, 0)), "[d wraps back");
-    keys(&mut f.tab, " rd");
+    keys(&mut f.tab, " rl");
     let p = f.tab.picker.as_ref().expect("diagnostics picker");
     assert_eq!(p.items.len(), 2);
     assert!(p.items[0].label.starts_with("E first"));
@@ -500,6 +500,45 @@ fn diagnostics_list_and_bracket_d_wraps() {
     key(&mut f.tab, KeyCode::Up);
     key(&mut f.tab, KeyCode::Enter);
     assert_eq!(f.tab.cursor(), Some((0, 3)));
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+/// Go to definition joined the lsp group (`<leader> r d`; `<leader> d` is
+/// the debug group now) and the diagnostics list moved to `r l`. No
+/// server: `r d` reaches the buffer's definition request (its "no LSP"
+/// line), `r l` the diagnostics list (its empty line), and neither opens
+/// the other.
+#[test]
+fn leader_r_d_requests_definition_and_r_l_lists_diagnostics() {
+    let mut f = fixture("r-d-r-l", None);
+    let a = f.dir.join("a.txt");
+    fs::write(&a, "one\n").unwrap();
+    f.tab.open_path(&a);
+    keys(&mut f.tab, " rd");
+    assert_eq!(
+        buf_status(&f.tab),
+        "no LSP for this buffer",
+        "r d: definition"
+    );
+    assert!(f.tab.picker.is_none());
+    assert!(
+        !f.tab
+            .status
+            .as_ref()
+            .is_some_and(|s| s.0.contains("diagnostics in")),
+        "r d is not the diagnostics list"
+    );
+    keys(&mut f.tab, " rl");
+    assert_eq!(
+        f.tab.status.as_ref().map(|s| s.0.as_str()),
+        Some("no diagnostics in open buffers"),
+        "r l: the diagnostics list"
+    );
+    // `<leader> d` alone is the debug group, not a definition request.
+    keys(&mut f.tab, " d");
+    assert!(f.tab.leader_d_pending);
+    key(&mut f.tab, KeyCode::Esc);
+    assert!(!f.tab.leader_d_pending);
     let _ = fs::remove_dir_all(&f.dir);
 }
 
@@ -646,8 +685,9 @@ fn help_lists_every_new_key() {
         "<leader> r r",
         "<leader> r f",
         "<leader> r s",
-        "<leader> r S",
+        "<leader> r w",
         "<leader> r d",
+        "<leader> r l",
         "<leader> [",
         "<leader> v",
         "auto_pairs",
@@ -656,43 +696,57 @@ fn help_lists_every_new_key() {
         assert!(all.contains(want), "`{want}` missing from the ? modal");
     }
     let leader: Vec<&str> = LEADER_TREE.iter().map(|(c, _)| *c).collect();
-    for want in ["r n", "r r", "r f", "r s", "r S", "r d", "v", "[", "]"] {
+    for want in [
+        "r n", "r r", "r f", "r s", "r w", "r d", "r l", "v", "[", "]",
+    ] {
         assert!(leader.contains(&want), "`{want}` missing from LEADER_TREE");
     }
     let sheet = leader_sheet(' ', false, &["r"]);
-    // n r f s S d, and pass 2's h v e m.
+    // n r f s w d l, and pass 2's h v e m.
     assert_eq!(
         sheet.entries.len(),
-        10,
+        11,
         "the which-key sheet lists the lsp group"
     );
 }
 
 // ---- uniform leader -------------------------------------------------------
 
-/// The uniform leader in a buffer: `<leader> p` / `P` post the profile
-/// picker, `<leader> N` is the previous pane (moved from `p`), `<leader>
-/// n` the next, and the global chords post their actions.
+/// The uniform leader in a buffer: `<leader> p` posts the profile
+/// picker (a shifted `P` does not: no capital bindings), `<leader> b` is
+/// the previous pane (was `N`, and `p` before that), `<leader> n` the
+/// next, and the global chords post their actions.
 #[test]
-fn leader_p_is_the_picker_and_capital_n_the_previous_pane() {
+fn leader_p_is_the_picker_and_b_the_previous_pane() {
     let mut f = fixture("uniform-leader", None);
     let a = f.dir.join("a.txt");
     fs::write(&a, "one\n").unwrap();
     f.tab.open_path(&a);
     f.tab.split_active(SplitDir::Vertical, None);
     let first = f.tab.active_leaf;
-    for c in ['p', 'P'] {
-        keys(&mut f.tab, " ");
-        key(&mut f.tab, KeyCode::Char(c));
-        assert!(
-            matches!(f.tab.take_pending_action(), Some(TabAction::OpenProfilePicker)),
-            "<leader> {c}"
-        );
-        assert_eq!(f.tab.active_leaf, first, "<leader> {c} moves no pane");
-    }
-    keys(&mut f.tab, " ");
-    key(&mut f.tab, KeyCode::Char('N'));
-    assert_ne!(f.tab.active_leaf, first, "<leader> N moved to the previous pane");
+    keys(&mut f.tab, " p");
+    assert!(
+        matches!(
+            f.tab.take_pending_action(),
+            Some(TabAction::OpenProfilePicker)
+        ),
+        "<leader> p"
+    );
+    assert_eq!(f.tab.active_leaf, first, "<leader> p moves no pane");
+    keys(&mut f.tab, " P");
+    assert!(
+        !matches!(
+            f.tab.take_pending_action(),
+            Some(TabAction::OpenProfilePicker)
+        ),
+        "<leader> P is not the picker any more"
+    );
+    assert_eq!(f.tab.active_leaf, first, "<leader> P moves no pane");
+    keys(&mut f.tab, " b");
+    assert_ne!(
+        f.tab.active_leaf, first,
+        "<leader> b moved to the previous pane"
+    );
     keys(&mut f.tab, " n");
     assert_eq!(f.tab.active_leaf, first, "<leader> n comes back");
     for c in ['f', '/', 'i', '2', 'c', 's', '?'] {
