@@ -84,8 +84,9 @@ fn launch_toml(c: &LaunchConfig) -> Result<String, String> {
 }
 
 /// `<dir>/.vscode/launch.json` as `[[launch]]` TOML: a header, a `#`
-/// line per skipped configuration, then each entry with its notes as
-/// comments above it. `Err` when the file is missing or does not parse.
+/// line per skipped configuration, then each entry with its notes (and,
+/// for debugpy, where its adapter is) as comments above it. `Err` when
+/// the file is missing or does not parse.
 pub fn vscode_text(dir: &Path) -> Result<String, String> {
     let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let file = root.join(".vscode").join("launch.json");
@@ -103,6 +104,9 @@ pub fn vscode_text(dir: &Path) -> Result<String, String> {
         out.push('\n');
         for (_, note) in imported.notes.iter().filter(|(n, _)| *n == c.name) {
             out.push_str(&format!("# {note}\n"));
+        }
+        if c.adapter == "debugpy" {
+            out.push_str(&format!("# debugpy: {}\n", kludge_dap::debugpy_note(c)));
         }
         out.push_str(&launch_toml(c)?);
     }
@@ -153,6 +157,8 @@ mod tests {
                 .any(|l| l.starts_with('#') && l.contains("preLaunchTask")),
             "{text}"
         );
+        // The Python entry says where its adapter comes from.
+        assert!(text.lines().any(|l| l.starts_with("# debugpy: ")), "{text}");
         // Round trip: the printed TOML parses to the converted configs.
         let parsed =
             kludge_dap::DebugConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));

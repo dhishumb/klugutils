@@ -495,22 +495,13 @@ impl DapManager {
         &self,
         launch: LaunchConfig,
     ) -> Result<(DapSession, std_mpsc::Receiver<DapEvent>), String> {
-        // Per-launch-config override wins over the built-in adapter
-        // table — lets users point at custom builds, npm-installed
-        // scripts (`adapter_command = "node"`, `adapter_args = [
-        // "<dapDebugServer.js>"]`), wrapper shims, etc.
-        let (adapter_program, adapter_args) = if let Some(cmd) =
-            launch.adapter_command.clone()
-        {
-            (
-                cmd,
-                launch.adapter_args.clone().unwrap_or_default(),
-            )
-        } else {
-            let prog = adapter_program(&launch.adapter)
-                .map_err(|e| format!("dap: {e}"))?;
-            (prog, adapter_args(&launch.adapter))
-        };
+        // A per-launch `adapter_command` wins over the built-in table
+        // (see `adapter_spawn`).
+        let AdapterSpawn {
+            program: adapter_program,
+            args: adapter_args,
+            note: adapter_note,
+        } = adapter_spawn(&launch).map_err(|e| format!("dap: {e}"))?;
         // `tokio::process::Command::spawn` panics without a runtime
         // context — it has to register the child's SIGCHLD handler
         // with the reactor. `DapManager::start` is invoked sync from
@@ -519,8 +510,11 @@ impl DapManager {
         // context alive only for `spawn_adapter`; the Child's IO
         // continues working afterwards because the runtime itself
         // outlives the manager.
+        let debugpy = adapter_note
+            .map(|n| format!(" debugpy={n}"))
+            .unwrap_or_default();
         self.trace.log_note(&format!(
-            "session start | adapter={} program={} args={:?} cwd={:?}",
+            "session start | adapter={} program={} args={:?} cwd={:?}{debugpy}",
             launch.adapter, launch.program, launch.args, launch.cwd
         ));
 
@@ -530,7 +524,6 @@ impl DapManager {
         let (event_tx_sync, event_rx_sync) = std_mpsc::channel::<DapEvent>();
 
         let rt = self.rt.clone();
-        let adapter_program = adapter_program.to_string();
         let trace_for_actor = trace.clone();
         // Defer everything to a task so the stdout/TCP wiring can
         // happen async. The sync caller just gets the receiver and
@@ -630,7 +623,9 @@ impl DapManager {
                     // command to the editor so it can suspend kludge,
                     // run the installer, then re-launch on success.
                     if is_missing {
-                        if let Some((prog, args)) = install_command(&adapter_name) {
+                        let path =
+                            session_var(&launch_for_actor.extra_env, "PATH").unwrap_or_default();
+                        if let Some((prog, args)) = install_command(&adapter_name, &path) {
                             let _ = event_tx_for_actor.send(DapEvent::AdapterMissing {
                                 adapter: adapter_name,
                                 install_program: prog,
@@ -777,16 +772,29 @@ fn adapter_transport(name: &str) -> AdapterTransport {
     }
 }
 
-/// Per-adapter spawn metadata.
+/// How to start one adapter process: what [`adapter_spawn`] resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdapterSpawn {
+    program: String,
+    args: Vec<String>,
+    /// Where the adapter was found (debugpy), for the trace log.
+    note: Option<String>,
+}
+
+/// The program `adapter_spawn` returns for debugpy when no copy is
+/// found: it ENOENTs on spawn, so the actor's missing-adapter branch
+/// posts the install hint and `AdapterMissing` (js-debug's pattern).
+/// Not a bare `debugpy`: debugpy 1.8 installs a `debugpy` console
+/// script (its server CLI, not the adapter) that may be on `$PATH`.
+const DEBUGPY_SENTINEL: &str = "debugpy (not installed)";
+
+/// Per-adapter spawn invocation for `launch`.
 ///
-/// Most adapters here are assumed to be on `$PATH`. Users with custom
-/// install locations can shim a wrapper script with the same name —
-/// keeping kludge's discovery story simple.
-///
-/// `debugpy` is the exception: we resolve to a *global* python that
-/// has debugpy importable so users don't have to `pip install debugpy`
-/// into every project venv they want to debug. See
-/// [`find_debugpy_python`] for the discovery order.
+/// A per-launch `adapter_command` (with `adapter_args`) wins over the
+/// built-in table - custom builds, npm-installed scripts (`adapter_command
+/// = "node"`, `adapter_args = ["<dapDebugServer.js>"]`), wrapper shims.
+/// Most adapters are assumed to be on `$PATH`; a user with a custom
+/// install location can shim a wrapper script with the same name.
 ///
 /// | adapter      | program / spawn                    | language(s)    |
 /// |--------------|------------------------------------|----------------|
@@ -794,42 +802,143 @@ fn adapter_transport(name: &str) -> AdapterTransport {
 /// | lldb-vscode  | `lldb-vscode` (stdio)              | predecessor of lldb-dap, older LLVM |
 /// | codelldb     | `codelldb --port 0` (stdio mode)   | Rust / C / C++ — separate install (vsix), rust-friendly formatters |
 /// | delve        | `dlv dap`                          | Go             |
-/// | debugpy      | `<global-py> -m debugpy.adapter`   | Python — discovered, not the project venv |
-/// | js-debug     | `js-debug` (vscode-js-debug shim)  | JS / TS / Node |
-fn adapter_program(name: &str) -> Result<String, String> {
-    match name {
-        "lldb-dap" => Ok(find_macos_dev_tool("lldb-dap").unwrap_or_else(|| "lldb-dap".into())),
-        "lldb-vscode" => {
-            Ok(find_macos_dev_tool("lldb-vscode").unwrap_or_else(|| "lldb-vscode".into()))
+/// | debugpy      | `<py> -m debugpy.adapter`, or `<py> <libs>/debugpy/adapter` for VS Code's copy | Python — see [`find_debugpy`] |
+/// | js-debug     | `node <dapDebugServer.js> 0`       | JS / TS / Node |
+fn adapter_spawn(launch: &LaunchConfig) -> Result<AdapterSpawn, String> {
+    if let Some(cmd) = launch.adapter_command.clone() {
+        return Ok(AdapterSpawn {
+            program: cmd,
+            args: launch.adapter_args.clone().unwrap_or_default(),
+            note: None,
+        });
+    }
+    let plain = |program: &str, args: &[&str]| AdapterSpawn {
+        program: program.to_string(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+        note: None,
+    };
+    let name = launch.adapter.as_str();
+    Ok(match name {
+        // lldb-dap / lldb-vscode run on stdio by default.
+        "lldb-dap" | "lldb-vscode" => AdapterSpawn {
+            program: find_macos_dev_tool(name).unwrap_or_else(|| name.into()),
+            args: Vec::new(),
+            note: None,
+        },
+        // codelldb's stdio-protocol mode. (Newer codelldb releases
+        // also accept --port=0, but stdio keeps us off TCP.)
+        "codelldb" => plain("codelldb", &["--port", "0"]),
+        "delve" => plain("dlv", &["dap"]),
+        "debugpy" => debugpy_spawn(launch),
+        // `js-debug` resolves to Microsoft's vscode-js-debug, a Node
+        // script with no top-level binary. When it is found we spawn
+        // `node <dapDebugServer.js> 0` (the `0` asks the OS for a free
+        // port; the server prints `Debug server listening at <port>` and
+        // `parse_listening_addr` picks it up). If absent, a sentinel
+        // that ENOENTs on spawn triggers the AdapterMissing ->
+        // auto-install -> retry flow; after the retry it is found.
+        "js-debug" => match find_vscode_js_debug() {
+            Some(path) => AdapterSpawn {
+                program: "node".into(),
+                args: vec![path, "0".into()],
+                note: None,
+            },
+            None => plain("@vscode/js-debug", &[]),
+        },
+        _ => return Err(format!("unknown adapter {name}")),
+    })
+}
+
+/// The debugpy spawn for `launch`, looked up with the session's env
+/// (`extra_env` over the process env) - or the ENOENT sentinel.
+fn debugpy_spawn(launch: &LaunchConfig) -> AdapterSpawn {
+    find_debugpy_for(launch).map_or_else(missing_debugpy_spawn, Debugpy::spawn)
+}
+
+fn missing_debugpy_spawn() -> AdapterSpawn {
+    AdapterSpawn {
+        program: DEBUGPY_SENTINEL.into(),
+        args: Vec::new(),
+        note: Some("not found".into()),
+    }
+}
+
+fn find_debugpy_for(launch: &LaunchConfig) -> Option<Debugpy> {
+    let env = &launch.extra_env;
+    let path = session_var(env, "PATH").unwrap_or_default();
+    let path_python = which_in(&path, "python3").map(|p| p.display().to_string());
+    // A relative interpreter path is the launch's (its cwd), never the
+    // server process's.
+    let launch_python = launch_python(launch).map(|p| match &launch.cwd {
+        Some(cwd) if p.contains('/') && !p.starts_with('/') => {
+            std::path::Path::new(cwd).join(p).display().to_string()
         }
-        "codelldb" => Ok("codelldb".into()),
-        "delve" => Ok("dlv".into()),
-        "debugpy" => find_debugpy_python().ok_or_else(|| {
-            "debugpy: no global install found. Pick one:\n  \
-             uv tool install debugpy        # uses ~/.local/share/uv/tools/debugpy\n  \
-             pipx install debugpy           # uses ~/.local/pipx/venvs/debugpy\n  \
-             python3 -m venv ~/.kludge/dap/python && \\\n      \
-                 ~/.kludge/dap/python/bin/pip install debugpy\n  \
-             # or set KLUDGE_DEBUGPY_PYTHON=/path/to/python"
-                .into()
-        }),
-        // `js-debug` resolves to Microsoft's vscode-js-debug, which
-        // is published as `@vscode/js-debug` on npm but ships no
-        // top-level binary — it's a Node script. Probe `npm root -g`
-        // for the package; if present we spawn `node <…/dapDebugServer.js>`
-        // (the args side is handled by `adapter_args`). If absent,
-        // return a sentinel that will ENOENT on spawn and trigger
-        // the AdapterMissing → auto-install (`npm install -g
-        // @vscode/js-debug`) → retry flow. After the retry,
-        // `find_vscode_js_debug` returns Some and we spawn for real.
-        "js-debug" => Ok(if find_vscode_js_debug().is_some() {
-            "node".into()
-        } else {
-            // Any path that doesn't exist — guaranteed ENOENT,
-            // surfaces the install flow.
-            "@vscode/js-debug".into()
-        }),
-        _ => Err(format!("unknown adapter {name}")),
+        _ => p.to_string(),
+    });
+    find_debugpy(
+        dirs::home_dir().as_deref(),
+        session_var(env, "KLUDGE_DEBUGPY_PYTHON").as_deref(),
+        launch_python.as_deref(),
+        path_python.as_deref(),
+    )
+}
+
+/// Where debugpy is for `launch` (`kludge debug vscode` prints it):
+/// the copy found, or what `F5` will install it with.
+pub fn debugpy_note(launch: &LaunchConfig) -> String {
+    match find_debugpy_for(launch) {
+        Some(d) => d.note,
+        None => {
+            let path = session_var(&launch.extra_env, "PATH").unwrap_or_default();
+            let with = match install_command("debugpy", &path) {
+                Some((prog, _)) if prog.ends_with("/uv") => "with uv",
+                Some((prog, _)) if prog.ends_with("/pipx") => "with pipx",
+                _ => "into ~/.kludge/dap/python",
+            };
+            format!("not found - F5 installs it {with}")
+        }
+    }
+}
+
+/// A session variable: the launching session's child env (an empty
+/// value unsets) over the process env.
+fn session_var(extra_env: &[(String, String)], key: &str) -> Option<String> {
+    match extra_env.iter().rev().find(|(k, _)| k == key) {
+        Some((_, v)) => (!v.is_empty()).then(|| v.clone()),
+        None => std::env::var(key).ok().filter(|v| !v.is_empty()),
+    }
+}
+
+/// The launch's own interpreter (`[launch.extra] python`, which the
+/// launch.json import sets to the project venv).
+fn launch_python(launch: &LaunchConfig) -> Option<&str> {
+    launch
+        .extra
+        .get("python")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// The first executable `name` in the `:`-separated `path`.
+fn which_in(path: &str, name: &str) -> Option<PathBuf> {
+    path.split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| std::path::Path::new(d).join(name))
+        .find(|p| is_executable(p))
+}
+
+fn is_executable(p: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
     }
 }
 
@@ -838,7 +947,15 @@ fn adapter_program(name: &str) -> Result<String, String> {
 fn install_hint(adapter: &str) -> Option<&'static str> {
     match adapter {
         "delve" => Some("go install github.com/go-delve/delve/cmd/dlv@latest"),
-        "debugpy" => Some("uv tool install debugpy   # (or `pipx install debugpy`)"),
+        "debugpy" => Some(
+            "one of (F5 runs uv, else pipx, else the venv):\n    \
+             uv tool install debugpy        # uses ~/.local/share/uv/tools/debugpy\n    \
+             pipx install debugpy           # uses ~/.local/pipx/venvs/debugpy\n    \
+             python3 -m venv ~/.kludge/dap/python && \\\n        \
+                 ~/.kludge/dap/python/bin/pip install debugpy\n    \
+             # or set KLUDGE_DEBUGPY_PYTHON=/path/to/python\n  \
+             VS Code's Python Debugger extension (ms-python.debugpy) also works",
+        ),
         "js-debug" => Some(
             "vscode-js-debug isn't published to npm - install it as a VSCode\n  \
              extension and point [[launch]].adapter_command at the unpacked\n  \
@@ -871,17 +988,15 @@ fn install_hint(adapter: &str) -> Option<&'static str> {
 /// CLI install path (codelldb, lldb-*, js-debug — vscode-js-debug
 /// is an npm package but ships no top-level binary) return `None`;
 /// users get the static `install_hint` text instead and configure
-/// `[[launch]].adapter_command` themselves.
-fn install_command(adapter: &str) -> Option<(String, Vec<String>)> {
+/// `[[launch]].adapter_command` themselves. `path` is the `$PATH` the
+/// install runs under (debugpy picks its installer by what is on it).
+fn install_command(adapter: &str, path: &str) -> Option<(String, Vec<String>)> {
     match adapter {
         "delve" => Some((
             "go".into(),
             vec!["install".into(), "github.com/go-delve/delve/cmd/dlv@latest".into()],
         )),
-        "debugpy" => Some((
-            "uv".into(),
-            vec!["tool".into(), "install".into(), "debugpy".into()],
-        )),
+        "debugpy" => Some(debugpy_install_command(path)),
         // vscode-js-debug isn't on npm. Microsoft does publish
         // pre-built tarballs on GitHub releases — `js-debug-dap-vX.Y
         // .Z.tar.gz` extracts to `js-debug/` with a ready-to-run
@@ -892,6 +1007,30 @@ fn install_command(adapter: &str) -> Option<(String, Vec<String>)> {
         "js-debug" => Some(js_debug_install_command()),
         _ => None,
     }
+}
+
+/// debugpy's installer, by what `path` has: `uv tool install debugpy`,
+/// else `pipx install debugpy`, else a venv at `~/.kludge/dap/python`.
+/// Each lands where [`find_debugpy`] looks, so the retry finds it.
+fn debugpy_install_command(path: &str) -> (String, Vec<String>) {
+    let strings = |args: &[&str]| args.iter().map(|a| a.to_string()).collect();
+    if let Some(uv) = which_in(path, "uv") {
+        return (
+            uv.display().to_string(),
+            strings(&["tool", "install", "debugpy"]),
+        );
+    }
+    if let Some(pipx) = which_in(path, "pipx") {
+        return (pipx.display().to_string(), strings(&["install", "debugpy"]));
+    }
+    (
+        "sh".into(),
+        strings(&[
+            "-c",
+            "python3 -m venv ~/.kludge/dap/python && \
+             ~/.kludge/dap/python/bin/python -m pip install debugpy",
+        ]),
+    )
 }
 
 /// Pinned vscode-js-debug version. Bump when a new release is out:
@@ -969,18 +1108,6 @@ fn find_vscode_js_debug() -> Option<String> {
     }
 }
 
-/// Find a global Python interpreter that has `debugpy` importable.
-/// Search order — first match wins:
-///
-///  1. `$KLUDGE_DEBUGPY_PYTHON` env override.
-///  2. `~/.kludge/dap/python/bin/python` — kludge-managed venv.
-///  3. `~/.local/pipx/venvs/debugpy/bin/python` — `pipx install debugpy`.
-///  4. `~/.local/share/uv/tools/debugpy/bin/python` — `uv tool install debugpy`.
-///
-/// We deliberately do *not* fall back to bare `python`/`python3` on
-/// `$PATH`: that's how you end up depending on a per-project pyenv
-/// having debugpy installed, which is exactly the friction this
-/// resolver is here to remove.
 /// Resolve a macOS Xcode / Command Line Tools binary (`lldb-dap`,
 /// `lldb-vscode`) that isn't always on the user's `$PATH`. Most
 /// macOS users have these installed under
@@ -1027,71 +1154,185 @@ fn find_macos_dev_tool(name: &str) -> Option<String> {
     None
 }
 
-fn find_debugpy_python() -> Option<String> {
-    let mut candidates: Vec<String> = Vec::new();
-    if let Ok(p) = std::env::var("KLUDGE_DEBUGPY_PYTHON") {
-        if !p.is_empty() {
-            candidates.push(p);
+/// A debugpy that imports: the interpreter that runs the adapter and,
+/// for VS Code's bundled copy, the `bundled/libs` it lives in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Debugpy {
+    python: String,
+    /// VS Code's `bundled/libs`: the adapter then runs by path from it
+    /// (`<python> <libs>/debugpy/adapter`), as VS Code runs it - no
+    /// `PYTHONPATH`, which the debuggee would inherit.
+    libs: Option<PathBuf>,
+    /// Where it was found, for the trace log and `kludge debug vscode`.
+    note: String,
+}
+
+impl Debugpy {
+    fn spawn(self) -> AdapterSpawn {
+        let args = match &self.libs {
+            Some(libs) => vec![libs.join("debugpy").join("adapter").display().to_string()],
+            None => vec!["-m".into(), "debugpy.adapter".into()],
+        };
+        AdapterSpawn {
+            program: self.python,
+            args,
+            note: Some(self.note),
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(
-            home.join(".kludge/dap/python/bin/python")
-                .display()
-                .to_string(),
-        );
-        candidates.push(
-            home.join(".local/pipx/venvs/debugpy/bin/python")
-                .display()
-                .to_string(),
-        );
-        candidates.push(
-            home.join(".local/share/uv/tools/debugpy/bin/python")
-                .display()
-                .to_string(),
-        );
-    }
-    candidates.into_iter().find(|p| python_has_debugpy(p))
 }
 
-/// Probe `python` by running `python -c "import debugpy"`. Returns
-/// false if the path doesn't exist, isn't executable, or the import
-/// fails. Stdout/stderr suppressed so the probe is silent.
-fn python_has_debugpy(python: &str) -> bool {
-    if !std::path::Path::new(python).exists() {
+/// The extension directories VS Code (and its forks) install into,
+/// under the home directory.
+const VSCODE_EXTENSION_DIRS: &[&str] = &[
+    ".vscode/extensions",
+    ".vscode-insiders/extensions",
+    ".vscode-server/extensions",
+    ".cursor/extensions",
+    ".vscode-oss/extensions",
+];
+
+/// Find a debugpy the way VS Code would have one. First hit wins, each
+/// probed with `import debugpy`:
+///
+///  1. `env_override` (`$KLUDGE_DEBUGPY_PYTHON`).
+///  2. `~/.kludge/dap/python/bin/python` - the kludge-managed venv.
+///  3. `~/.local/pipx/venvs/debugpy/bin/python` - `pipx install debugpy`.
+///  4. `~/.local/share/uv/tools/debugpy/bin/python` - `uv tool install debugpy`.
+///  5. `launch_python`, the launch's own interpreter (a project venv
+///     with debugpy as a dev dependency).
+///  6. VS Code's Python Debugger extension's bundled copy: the newest
+///     `ms-python.debugpy-*/bundled/libs` under [`VSCODE_EXTENSION_DIRS`],
+///     run with `launch_python`, else `path_python` (`python3` on `$PATH`).
+///
+/// Pure over its inputs (no env reads) so a test can hand it a temp home.
+fn find_debugpy(
+    home: Option<&std::path::Path>,
+    env_override: Option<&str>,
+    launch_python: Option<&str>,
+    path_python: Option<&str>,
+) -> Option<Debugpy> {
+    find_debugpy_with(
+        home,
+        env_override,
+        launch_python,
+        path_python,
+        &python_has_debugpy,
+    )
+}
+
+/// [`find_debugpy`] with the `import debugpy` probe injected
+/// (`probe(python, libs)`).
+fn find_debugpy_with(
+    home: Option<&std::path::Path>,
+    env_override: Option<&str>,
+    launch_python: Option<&str>,
+    path_python: Option<&str>,
+    probe: &dyn Fn(&str, Option<&std::path::Path>) -> bool,
+) -> Option<Debugpy> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(p) = env_override.filter(|p| !p.is_empty()) {
+        candidates.push((p.to_string(), format!("$KLUDGE_DEBUGPY_PYTHON ({p})")));
+    }
+    if let Some(home) = home {
+        for (rel, note) in [
+            (
+                ".kludge/dap/python/bin/python",
+                "the kludge venv (~/.kludge/dap/python)",
+            ),
+            (
+                ".local/pipx/venvs/debugpy/bin/python",
+                "pipx (~/.local/pipx/venvs/debugpy)",
+            ),
+            (
+                ".local/share/uv/tools/debugpy/bin/python",
+                "uv tool (~/.local/share/uv/tools/debugpy)",
+            ),
+        ] {
+            candidates.push((home.join(rel).display().to_string(), note.to_string()));
+        }
+    }
+    if let Some(p) = launch_python {
+        candidates.push((p.to_string(), format!("the launch's python ({p})")));
+    }
+    for (python, note) in candidates {
+        if probe(&python, None) {
+            return Some(Debugpy {
+                python,
+                libs: None,
+                note,
+            });
+        }
+    }
+    let (ext, libs) = newest_vscode_debugpy(home?)?;
+    let python = [launch_python, path_python]
+        .into_iter()
+        .flatten()
+        .find(|py| probe(py, Some(&libs)))?;
+    Some(Debugpy {
+        note: format!("VS Code's {ext} with {python}"),
+        python: python.to_string(),
+        libs: Some(libs),
+    })
+}
+
+/// The newest VS Code Python Debugger extension under `home`: its
+/// directory name and its `bundled/libs` (one with
+/// `debugpy/adapter/__main__.py`, so the adapter runs by path).
+fn newest_vscode_debugpy(home: &std::path::Path) -> Option<(String, PathBuf)> {
+    const PREFIX: &str = "ms-python.debugpy-";
+    let mut best: Option<(Vec<u64>, String, PathBuf)> = None;
+    for dir in VSCODE_EXTENSION_DIRS {
+        let Ok(entries) = std::fs::read_dir(home.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(PREFIX) else {
+                continue;
+            };
+            let libs = entry.path().join("bundled").join("libs");
+            if !libs.join("debugpy/adapter/__main__.py").is_file() {
+                continue;
+            }
+            let key = extension_version(rest);
+            if best.as_ref().is_none_or(|(k, n, _)| (&key, &name) > (k, n)) {
+                best = Some((key, name, libs));
+            }
+        }
+    }
+    best.map(|(_, name, libs)| (name, libs))
+}
+
+/// `2026.6.0-darwin-arm64` -> `[2026, 6, 0]`: the version before the
+/// first `-`, each `.` segment's leading digits (none -> 0), so a
+/// pre-release suffix or extra segments compare without a panic.
+fn extension_version(rest: &str) -> Vec<u64> {
+    let version = rest.split('-').next().unwrap_or("");
+    version
+        .split('.')
+        .map(|seg| {
+            let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Probe `python -c "import debugpy"` (with `PYTHONPATH=<libs>` for an
+/// extension's copy). False when the path doesn't exist, isn't
+/// executable, or the import fails. Silent.
+fn python_has_debugpy(python: &str, libs: Option<&std::path::Path>) -> bool {
+    if python.contains('/') && !std::path::Path::new(python).exists() {
         return false;
     }
-    std::process::Command::new(python)
-        .args(["-c", "import debugpy"])
+    let mut cmd = std::process::Command::new(python);
+    cmd.args(["-c", "import debugpy"])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn adapter_args(name: &str) -> Vec<String> {
-    match name {
-        // lldb-dap / lldb-vscode run on stdio by default.
-        "lldb-dap" | "lldb-vscode" => Vec::new(),
-        // codelldb's stdio-protocol mode. (Newer codelldb releases
-        // also accept --port=0, but stdio keeps us off TCP.)
-        "codelldb" => vec!["--port".into(), "0".into()],
-        "delve" => vec!["dap".into()],
-        "debugpy" => vec!["-m".into(), "debugpy.adapter".into()],
-        // See `adapter_program("js-debug")` — when @vscode/js-debug
-        // is present we spawn `node <dapDebugServer.js> 0`. The
-        // trailing `0` asks the OS for a free ephemeral port; the
-        // server prints `Debug server listening at <port>` and our
-        // `parse_listening_addr` picks it up. If the probe fails we
-        // return [] (the sentinel program path will ENOENT before
-        // args matter).
-        "js-debug" => match find_vscode_js_debug() {
-            Some(path) => vec![path, "0".into()],
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
+        .stderr(std::process::Stdio::null());
+    if let Some(libs) = libs {
+        cmd.env("PYTHONPATH", libs);
     }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------
@@ -2359,5 +2600,328 @@ mod launch_env_tests {
             Some(std::ffi::OsStr::new("dev-val"))
         );
         assert_eq!(envs[std::ffi::OsStr::new("UNSET_ME")], None, "removed");
+    }
+}
+
+#[cfg(test)]
+mod debugpy_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kludge-debugpy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// An extension directory with VS Code's layout: `bundled/libs/debugpy`
+    /// with an (empty) package and adapter entry point.
+    fn fake_extension(home: &Path, dir: &str, name: &str) -> PathBuf {
+        let libs = home.join(dir).join(name).join("bundled/libs");
+        touch(&libs.join("debugpy/__init__.py"));
+        touch(&libs.join("debugpy/adapter/__main__.py"));
+        libs
+    }
+
+    /// `python3` on this process's `$PATH` (read, never set).
+    fn real_python3() -> Option<String> {
+        let path = std::env::var("PATH").unwrap_or_default();
+        which_in(&path, "python3").map(|p| p.display().to_string())
+    }
+
+    #[test]
+    fn find_debugpy_prefers_the_newest_vscode_extension() {
+        let home = temp_home("newest");
+        let ext = ".vscode/extensions";
+        fake_extension(&home, ext, "ms-python.debugpy-2024.8.0-darwin-arm64");
+        let newest = fake_extension(&home, ext, "ms-python.debugpy-2026.6.0-darwin-arm64");
+        // Odd names compare without a panic and lose.
+        fake_extension(
+            &home,
+            ".cursor/extensions",
+            "ms-python.debugpy-2025.13.0-pre-release",
+        );
+        fake_extension(&home, ext, "ms-python.debugpy-x.y");
+        fake_extension(&home, ext, "ms-python.debugpy-2026.4.0.1-linux-x64");
+        // No adapter entry point: not a usable copy, however new.
+        touch(
+            &home
+                .join(ext)
+                .join("ms-python.debugpy-2099.1.0/bundled/libs/debugpy/__init__.py"),
+        );
+        let only_libs = |_: &str, libs: Option<&Path>| libs.is_some();
+        let found = find_debugpy_with(
+            Some(&home),
+            None,
+            None,
+            Some("/usr/bin/python3"),
+            &only_libs,
+        )
+        .expect("found");
+        assert_eq!(found.libs.as_deref(), Some(newest.as_path()));
+        assert_eq!(found.python, "/usr/bin/python3");
+        assert!(
+            found.note.contains("ms-python.debugpy-2026.6.0"),
+            "{}",
+            found.note
+        );
+        // The launch's interpreter runs it when it has one.
+        let found = find_debugpy_with(
+            Some(&home),
+            None,
+            Some("/venv/bin/python"),
+            Some("/usr/bin/python3"),
+            &only_libs,
+        )
+        .unwrap();
+        assert_eq!(found.python, "/venv/bin/python");
+        // Run by path, as VS Code runs it: no PYTHONPATH for the debuggee to inherit.
+        let spawn = found.spawn();
+        assert_eq!(spawn.program, "/venv/bin/python");
+        assert_eq!(
+            spawn.args,
+            vec![newest.join("debugpy/adapter").display().to_string()]
+        );
+        assert!(extension_version("2026.6.0-darwin-arm64") > extension_version("2024.8.0"));
+        assert!(extension_version("2026.10.0") > extension_version("2026.9.9"));
+        assert_eq!(
+            extension_version("2025.13.0-pre-release"),
+            vec![2025, 13, 0]
+        );
+        assert_eq!(extension_version("x.y"), vec![0, 0]);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn find_debugpy_prefers_the_kludge_venv_over_the_extension() {
+        let home = temp_home("venv");
+        fake_extension(
+            &home,
+            ".vscode/extensions",
+            "ms-python.debugpy-2026.6.0-darwin-arm64",
+        );
+        let venv = home
+            .join(".kludge/dap/python/bin/python")
+            .display()
+            .to_string();
+        let uv = home
+            .join(".local/share/uv/tools/debugpy/bin/python")
+            .display()
+            .to_string();
+        let all = |_: &str, _: Option<&Path>| true;
+        let found =
+            find_debugpy_with(Some(&home), None, Some("/venv/bin/python"), None, &all).unwrap();
+        assert_eq!(found.python, venv);
+        assert_eq!(found.libs, None);
+        assert_eq!(found.spawn().args, vec!["-m", "debugpy.adapter"]);
+        // The override beats everything; a miss falls through in order.
+        let found = find_debugpy_with(Some(&home), Some("/opt/py"), None, None, &all).unwrap();
+        assert_eq!(found.python, "/opt/py");
+        let not_venv = |py: &str, _: Option<&Path>| !py.contains(".kludge") && !py.contains("pipx");
+        let found = find_debugpy_with(Some(&home), None, None, None, &not_venv).unwrap();
+        assert_eq!(found.python, uv);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_debugpy_uses_the_launch_interpreter_when_it_imports_debugpy() {
+        let Some(python3) = real_python3() else {
+            eprintln!("skipped: no python3 on $PATH");
+            return;
+        };
+        let home = temp_home("launch");
+        // A project interpreter with debugpy importable: the real python3
+        // under a PYTHONPATH that carries a stub package.
+        let stub = home.join("stub");
+        touch(&stub.join("debugpy/__init__.py"));
+        let with = home.join("proj/.venv/bin/python");
+        executable(
+            &with,
+            &format!(
+                "#!/bin/sh\nPYTHONPATH={} exec {python3} \"$@\"\n",
+                stub.display()
+            ),
+        );
+        let without = home.join("bare/.venv/bin/python");
+        executable(
+            &without,
+            &format!("#!/bin/sh\nPYTHONPATH= exec {python3} -I \"$@\"\n"),
+        );
+        fake_extension(
+            &home,
+            ".vscode/extensions",
+            "ms-python.debugpy-2026.6.0-darwin-arm64",
+        );
+        let with = with.display().to_string();
+        let found = find_debugpy(Some(&home), None, Some(&with), Some(&python3)).unwrap();
+        assert_eq!(found.python, with);
+        assert_eq!(
+            found.libs, None,
+            "the launch's own debugpy, not the extension's"
+        );
+        assert!(found.note.contains("launch"), "{}", found.note);
+        // One without debugpy falls through to the extension (whose stub
+        // imports under PYTHONPATH=<libs>) and still runs it.
+        let without = without.display().to_string();
+        let found = find_debugpy(Some(&home), None, Some(&without), Some(&python3)).unwrap();
+        assert!(found.libs.is_some(), "{found:?}");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn missing_debugpy_is_the_enoent_sentinel() {
+        let home = temp_home("missing");
+        assert_eq!(find_debugpy(Some(&home), None, None, None), None);
+        assert_eq!(
+            find_debugpy(
+                Some(&home),
+                Some(""),
+                Some("/no/such/python"),
+                Some("/no/such/python3")
+            ),
+            None
+        );
+        let spawn = missing_debugpy_spawn();
+        let err = std::process::Command::new(&spawn.program)
+            .args(&spawn.args)
+            .output()
+            .expect_err("the sentinel must not spawn");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        // What the actor then posts: the three installs and VS Code's extension.
+        let hint = install_hint("debugpy").unwrap();
+        for want in [
+            "uv tool install debugpy",
+            "pipx install debugpy",
+            "~/.kludge/dap/python",
+            "ms-python.debugpy",
+        ] {
+            assert!(hint.contains(want), "{want}: {hint}");
+        }
+        // A launch's own adapter_command still wins over the table.
+        let launch = LaunchConfig {
+            name: "t".into(),
+            adapter: "debugpy".into(),
+            program: "main.py".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: HashMap::new(),
+            extra: HashMap::new(),
+            adapter_command: Some("/opt/my-debugpy".into()),
+            adapter_args: Some(vec!["--x".into()]),
+            pre_launch: None,
+            extra_env: Vec::new(),
+            source: Default::default(),
+        };
+        let spawn = adapter_spawn(&launch).unwrap();
+        assert_eq!(
+            (spawn.program.as_str(), spawn.args),
+            ("/opt/my-debugpy", vec!["--x".to_string()])
+        );
+        let mut unknown = launch;
+        unknown.adapter_command = None;
+        unknown.adapter = "nope".into();
+        assert!(adapter_spawn(&unknown).is_err());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_command_prefers_what_exists() {
+        let home = temp_home("install");
+        let (a, b, c) = (home.join("a"), home.join("b"), home.join("c"));
+        executable(&a.join("uv"), "#!/bin/sh\n");
+        executable(&b.join("pipx"), "#!/bin/sh\n");
+        // Not executable: not a uv.
+        touch(&c.join("uv"));
+        let join = |dirs: &[&PathBuf]| {
+            dirs.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(":")
+        };
+        let (prog, args) = install_command("debugpy", &join(&[&c, &b, &a])).unwrap();
+        assert_eq!(
+            prog,
+            a.join("uv").display().to_string(),
+            "uv over pipx, wherever it is"
+        );
+        assert_eq!(args, vec!["tool", "install", "debugpy"]);
+        let (prog, args) = install_command("debugpy", &join(&[&c, &b])).unwrap();
+        assert_eq!(prog, b.join("pipx").display().to_string(), "no uv: pipx");
+        assert_eq!(args, vec!["install", "debugpy"]);
+        let (prog, args) = install_command("debugpy", &join(&[&c])).unwrap();
+        assert_eq!(prog, "sh");
+        assert_eq!(args[0], "-c");
+        assert!(
+            args[1].starts_with("python3 -m venv ~/.kludge/dap/python && "),
+            "{}",
+            args[1]
+        );
+        assert!(
+            args[1].ends_with("/bin/python -m pip install debugpy"),
+            "{}",
+            args[1]
+        );
+        assert_eq!(install_command("delve", "").unwrap().0, "go");
+        assert_eq!(install_command("codelldb", &join(&[&a])), None);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// What this machine resolves for a launch.json import of a project
+    /// with a `.venv`, and how long the lookup takes. Run by hand:
+    /// `cargo test -p kludge-dap probe_this_machine -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn probe_this_machine() {
+        let root = temp_home("probe");
+        let python3 = real_python3().expect("python3");
+        std::fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&python3, root.join(".venv/bin/python")).unwrap();
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/launch.json"),
+            r#"{"configurations":[{"name":"py","type":"debugpy","request":"launch","program":"${file}"}]}"#,
+        )
+        .unwrap();
+        let launch = crate::vscode::import_launch_json(&root)
+            .unwrap()
+            .unwrap()
+            .configs
+            .remove(0);
+        let t = std::time::Instant::now();
+        let spawn = adapter_spawn(&launch).unwrap();
+        let took = t.elapsed();
+        eprintln!("launch python: {:?}", launch.extra.get("python"));
+        eprintln!(
+            "spawn: {} {:?}  note: {:?}  ({took:?})",
+            spawn.program, spawn.args, spawn.note
+        );
+        let home = dirs::home_dir().unwrap();
+        if let Some((ext, libs)) = newest_vscode_debugpy(&home) {
+            let t = std::time::Instant::now();
+            let ok = python_has_debugpy(&python3, Some(&libs));
+            eprintln!("extension (step 6): {ext} probe={ok} ({:?})", t.elapsed());
+        }
+        let t = std::time::Instant::now();
+        let none = find_debugpy(Some(&root), None, None, Some("/no/python3"));
+        eprintln!("nothing found: {none:?} ({:?})", t.elapsed());
+        std::fs::remove_dir_all(&root).ok();
     }
 }

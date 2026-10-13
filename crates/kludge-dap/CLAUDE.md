@@ -11,9 +11,12 @@ events.
 
 ## Adapter discovery
 
-`manager::adapter_program` maps the user-facing `adapter` string
-from `[[launch]]` entries to the binary spawn invocation. Bundled
-adapters:
+`manager::adapter_spawn(&LaunchConfig)` maps the user-facing
+`adapter` string from `[[launch]]` entries to the spawn invocation
+(`AdapterSpawn { program, args, note }`; a launch's own
+`adapter_command` / `adapter_args` win). `note` (where debugpy was
+found) goes to the trace log's `session start | ... debugpy=<note>`
+line. Bundled adapters:
 
 - `lldb-dap` → `lldb-dap` (Rust / C / C++) — resolved via
   `find_macos_dev_tool` which tries `which` → `xcrun -f` →
@@ -23,9 +26,36 @@ adapters:
 - `codelldb` → `codelldb --port 0` (Rust / C / C++; vsix install,
   rust-friendly formatters)
 - `delve` → `dlv dap` (Go, TCP transport)
-- `debugpy` → `<global-py> -m debugpy.adapter` (Python; resolved
-  via `find_debugpy_python` — kludge-managed venv → pipx → uv-tool —
-  to avoid per-project pyenv friction)
+- `debugpy` → `<py> -m debugpy.adapter`, or `<py>
+  <libs>/debugpy/adapter` for VS Code's bundled copy (Python).
+  `find_debugpy(home, env_override, launch_python, path_python)` is
+  pure over its inputs; first hit wins, each probed with `python -c
+  "import debugpy"`: 1. `$KLUDGE_DEBUGPY_PYTHON`; 2.
+  `~/.kludge/dap/python/bin/python`; 3.
+  `~/.local/pipx/venvs/debugpy/bin/python`; 4.
+  `~/.local/share/uv/tools/debugpy/bin/python`; 5. the launch's own
+  interpreter (`[launch.extra] python`, the launch.json import's
+  project venv); 6. the newest `ms-python.debugpy-*/bundled/libs`
+  (versions compared numerically; a `-pre-release` or extra segment is
+  fine) under `~/.vscode`, `~/.vscode-insiders`, `~/.vscode-server`,
+  `~/.cursor`, `~/.vscode-oss` (`/extensions`), run with the launch's
+  interpreter, else `python3` from `$PATH` (probed with
+  `PYTHONPATH=<libs>`). The extension's copy runs **by path**, as VS
+  Code runs it - no `PYTHONPATH` on the adapter, since debugpy's
+  launcher copies its env into the debuggee and the bundled `packaging`
+  would shadow the project's. `$PATH` / `$KLUDGE_DEBUGPY_PYTHON` are the
+  session's (`extra_env` over the process env). None found: the
+  sentinel program `debugpy (not installed)` ENOENTs on spawn (not a
+  bare `debugpy`: debugpy 1.8 installs a `debugpy` console script, its
+  server CLI), so the actor's missing-adapter branch posts the install
+  hint (uv / pipx / venv lines plus the VS Code extension) and
+  `AdapterMissing`; `install_command("debugpy", path)` picks `uv tool
+  install debugpy` when `uv` is on `path`, else `pipx install debugpy`,
+  else `sh -c "python3 -m venv ~/.kludge/dap/python && ... -m pip
+  install debugpy"` - each lands where steps 2-4 look, so the editor's
+  retry finds it. `debugpy_note(launch)` is the line `kludge debug
+  vscode` prints (`# debugpy: <where>` / `not found - F5 installs it
+  with uv`). Tests: `debugpy_tests`.
 - `js-debug` → `node <vscode-js-debug>/src/dapDebugServer.js 0`
   (JS / TS / Node; TCP transport, auto-installed via `curl + tar`
   from Microsoft's GitHub releases on first launch)
@@ -121,7 +151,7 @@ in `Imported::notes` (printed by `kludge debug vscode`, not shown by
 the picker).
 
 **Python interpreter** (the request's `python`; the adapter process
-stays on `find_debugpy_python`), set when the config has none or has
+is `find_debugpy`'s, above), set when the config has none or has
 `${command:python.interpreterPath}`, first found wins: `python` /
 `pythonPath` in the config; `.vscode/settings.json`
 `python.defaultInterpreterPath` (JSONC, `${workspaceFolder}`

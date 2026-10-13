@@ -556,6 +556,15 @@ to a snapshot taken before decorations existed.
   `Highlight` cannot change a symbol, so this needs a screen map:
   which source `(row, col)` each cell shows.
 
+**A whitespace glyph wins over a guide** (`paint_glyphs`). At a guide
+column a space that gets a glyph keeps its dot and takes the guide's
+colour (`ACTIVE_GUIDE_FG` on the cursor's block, else `GLYPH_FG`), so
+the dots count the spaces as VS Code's do; a tab keeps its arrow. The
+`│` is drawn only where no glyph applies: whitespace `none`, `trailing`
+/ `selection` outside their run, a blank line's guides past its end.
+Tests: `a_guide_column_keeps_its_dot_and_takes_the_guide_colour`,
+`guides_still_draw_where_no_glyph_applies`.
+
 **The screen map replicates edtui's layout, and a test proves it.**
 `ScreenMap::build` re-implements `wrap_spans`' greedy break rule
 (through `wrapmotion::display_segments`, shared with the display-row

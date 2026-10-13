@@ -407,6 +407,61 @@ fn indent_guides_active_block_is_brighter() {
     assert_eq!(buf[(2, 1)].fg, ACTIVE_GUIDE_FG);
 }
 
+/// With dots on (the default `boundary`), a guide column keeps its dot
+/// and takes the guide's colour, so every space is a dot - two for a
+/// two-space indent, as VS Code shows them.
+#[test]
+fn a_guide_column_keeps_its_dot_and_takes_the_guide_colour() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::Boundary;
+    let area = Rect::new(0, 0, 8, 3);
+    // Cursor on `  x`: indent 2, so the active guide is the one at col 0.
+    let (buf, _) = paint("a\n  x\n", Index2::new(1, 2), area, &o, true, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "..x     ");
+    assert_eq!(buf[(0, 1)].fg, ACTIVE_GUIDE_FG, "the active guide's dot");
+    assert_eq!(buf[(1, 1)].fg, GLYPH_FG);
+
+    // A deeper line: both guide columns are dots; the inactive one has
+    // the guide's ordinary colour, the active one the brighter.
+    let (buf, _) = paint("a\n    y\n", Index2::new(1, 4), area, &o, true, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "....y   ");
+    assert_eq!(buf[(0, 1)].fg, GLYPH_FG);
+    assert_eq!(buf[(2, 1)].fg, ACTIVE_GUIDE_FG);
+
+    // The unicode dot likewise.
+    o.unicode_glyphs = true;
+    let (buf, _) = paint("a\n  x\n", Index2::new(1, 2), area, &o, true, 2);
+    assert_eq!(buf[(0, 1)].symbol(), SPACE_GLYPH_UNICODE);
+    assert_eq!(buf[(0, 1)].fg, ACTIVE_GUIDE_FG);
+}
+
+/// The guide bar stays wherever no whitespace glyph applies: glyphs off,
+/// a `trailing` / `selection` mode outside its run, and a blank line's
+/// guides past its end.
+#[test]
+fn guides_still_draw_where_no_glyph_applies() {
+    let mut o = opts();
+    let area = Rect::new(0, 0, 8, 4);
+    o.whitespace = WhitespaceMode::None;
+    let (buf, _) = paint("a\n  x\n", Index2::new(0, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "\u{2502} x     ");
+
+    o.whitespace = WhitespaceMode::Trailing;
+    let (buf, _) = paint("a\n  x  \n", Index2::new(0, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "\u{2502} x..   ");
+
+    o.whitespace = WhitespaceMode::Selection;
+    let (buf, _) = paint("a\n  x\n", Index2::new(0, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "\u{2502} x     ");
+
+    // A blank line between indented lines has no spaces to dot: bars.
+    o.whitespace = WhitespaceMode::Boundary;
+    let (buf, _) = paint("  a\n\n    b\n", Index2::new(0, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 0), "..a     ");
+    assert_eq!(row_symbols(&buf, area, 1), "\u{2502} \u{2502}     ");
+    assert_eq!(row_symbols(&buf, area, 2), "....b   ");
+}
+
 #[test]
 fn indent_width_auto_detect() {
     assert_eq!(detect_indent_width(&Lines::from("a\n  b\n"), 4), 2);

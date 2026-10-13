@@ -1195,6 +1195,10 @@ fn selection_cols(state: &EditorState, row: usize, len: usize) -> Option<(usize,
 /// Only touches cells the map resolves, and only when the cell still
 /// holds the symbol the map predicts — if the map and edtui ever
 /// disagree, the pass skips rather than corrupting the pane.
+///
+/// At an indent-guide column the whitespace glyph wins: a space keeps
+/// its dot in the guide's colour (brighter on the active block), a tab
+/// its arrow; the guide `│` is drawn only where no glyph applies.
 pub fn paint_glyphs(
     buf: &mut CellBuffer,
     area: Rect,
@@ -1254,28 +1258,41 @@ pub fn paint_glyphs(
                 }
                 let visual = scratch.prefix.get(col).copied().unwrap_or(0);
                 let marked = scratch.marks.get(col).copied().unwrap_or(false);
-                // A guide replaces the `·` of a space, never the `→` of a
-                // tab: the tab is a real character, the guide is inferred.
-                // With whitespace glyphs off the guide takes the cell back,
-                // so tab-indented files still get guides.
+                // A whitespace glyph wins over a guide: a space keeps its
+                // dot and takes the guide's colour (so every space is a
+                // dot, as VS Code draws them, and the levels still read by
+                // colour), a tab keeps its arrow. The guide's bar is drawn
+                // only where no glyph applies - whitespace `none`, a
+                // `trailing` / `selection` run elsewhere - so tab-indented
+                // files with glyphs off still get guides.
                 let tab_arrow = ch == '\t' && marked;
                 let guide = opts.indent_guides && !tab_arrow && scratch.guides.contains(&visual);
                 if !guide && !marked {
                     continue;
                 }
-                let (glyph, fg) = if guide {
-                    (
-                        GUIDE_GLYPH,
-                        if active_guide == Some(visual) {
-                            ACTIVE_GUIDE_FG
-                        } else {
-                            GLYPH_FG
-                        },
-                    )
-                } else if ch == '\t' {
-                    (if opts.unicode_glyphs { TAB_GLYPH_UNICODE } else { TAB_GLYPH }, GLYPH_FG)
+                let guide_fg = if active_guide == Some(visual) {
+                    ACTIVE_GUIDE_FG
                 } else {
-                    (if opts.unicode_glyphs { SPACE_GLYPH_UNICODE } else { SPACE_GLYPH }, GLYPH_FG)
+                    GLYPH_FG
+                };
+                let (glyph, fg) = if !marked {
+                    (GUIDE_GLYPH, guide_fg)
+                } else if ch == '\t' {
+                    (
+                        if opts.unicode_glyphs {
+                            TAB_GLYPH_UNICODE
+                        } else {
+                            TAB_GLYPH
+                        },
+                        GLYPH_FG,
+                    )
+                } else {
+                    let dot = if opts.unicode_glyphs {
+                        SPACE_GLYPH_UNICODE
+                    } else {
+                        SPACE_GLYPH
+                    };
+                    (dot, if guide { guide_fg } else { GLYPH_FG })
                 };
                 let pos = Position::new(area.x + x as u16, sy);
                 let Some(cell) = buf.cell_mut(pos) else {

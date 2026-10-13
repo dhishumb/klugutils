@@ -151,6 +151,14 @@ copies the path.
   wrapped lines continuing at their indent (`[editor] breakindent`).
 - Language servers that sync incrementally get only the changed range
   per keystroke; the rest get the whole text, as before.
+- Whitespace shows as `.` (spaces) and `>` (tabs) in VS Code's
+  `renderWhitespace` modes (`[editor] render_whitespace`, `boundary` by
+  default), with indent guides (`[editor] indent_guides`). Where a guide
+  column falls on a dotted space the dot stays and takes the guide's
+  colour (brighter on the cursor's own block), so the dots count the
+  spaces as VS Code's do - two for a two-space indent. The guide `│`
+  shows only where no dot does: whitespace glyphs off, the `trailing` /
+  `selection` modes outside their run, a blank line inside a block.
 
 ## Registers and macros
 
@@ -251,9 +259,24 @@ is not run.
 first found: `python.defaultInterpreterPath` from
 `.vscode/settings.json`, `$VIRTUAL_ENV/bin/python`, the project's
 `.venv/bin/python`, `venv/bin/python`, then the pyenv version in
-`.python-version`. With none, debugpy's own interpreter runs it. The
-adapter itself always runs from kludge's debugpy install, so the
-project needs nothing extra. `envFile` is read too, under `env`.
+`.python-version`. With none, debugpy's own interpreter runs it.
+`envFile` is read too, under `env`.
+
+**Python: where debugpy comes from.** The adapter is looked up the way
+VS Code has one, first found: `$KLUDGE_DEBUGPY_PYTHON`, kludge's venv
+`~/.kludge/dap/python`, a `pipx install debugpy`, a `uv tool install
+debugpy`, the launch's own interpreter (a project venv with debugpy as
+a dev dependency), then the copy VS Code's Python Debugger extension
+(`ms-python.debugpy`) ships under `~/.vscode/extensions` (also
+`.vscode-insiders`, `.vscode-server`, `.cursor`, `.vscode-oss`; the
+newest version), run with the launch's interpreter or `python3`. So a
+machine with that extension needs no install. With none of them, `F5`
+lists the ways in the debug output and installs it at once - `uv tool
+install debugpy` when `uv` is on `PATH`, else `pipx install debugpy`,
+else a venv at `~/.kludge/dap/python` - and launches again when that
+succeeds.
+`kludge debug vscode` prints which copy each Python configuration gets
+(`# debugpy: ...`). The project itself needs nothing extra.
 
 **Node.** js-debug starts `node` / `npm` / `tsx` from the `PATH` the
 session gives what it spawns - your active profile's `[env]` part. For

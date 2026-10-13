@@ -6,6 +6,39 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.5.0] — 2026-10-13
+
+**4.5.0** (minor): Python debugging finds debugpy the way VS Code does
+(the extension's bundled copy counts) and installs it when nothing has
+it; whitespace dots count the spaces.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.5.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. No store change, no new keys. If
+`F5` on a Python launch finds no debugpy it suspends to the shell and
+runs `uv tool install debugpy` (or pipx, or a venv under
+`~/.kludge/dap/python`), then launches again.
+
+### Fixed
+
+- **debugpy is found the way VS Code finds it, and installed when it
+  isn't.** After `$KLUDGE_DEBUGPY_PYTHON`, kludge's venv, pipx and uv,
+  the editor's `F5` now tries the launch's own interpreter (a project
+  venv with debugpy) and then the copy VS Code's Python Debugger
+  extension (`ms-python.debugpy`) ships, newest version, run by path as
+  VS Code runs it. With none, the launch no longer stops at "couldn't
+  find debugpy": the debug output lists the installs and `F5` runs `uv
+  tool install debugpy` (else `pipx`, else a venv at
+  `~/.kludge/dap/python`) and launches again. `kludge debug vscode`
+  prints `# debugpy: <where>` per Python configuration.
+- **Whitespace dots count the spaces, as VS Code's do.** An indent
+  guide no longer replaces a space's `.`: with the default `boundary`
+  whitespace and guides on, a two-space indent shows `..`, not `│.`.
+  The guide column's dot takes the guide's colour (brighter on the
+  cursor's block); the `│` stays where no dot is drawn (whitespace
+  glyphs off, a blank line inside a block).
+
 ## [4.4.0] — 2026-10-12
 
 **4.4.0** (minor): no capital-letter keybindings, as a rule; the

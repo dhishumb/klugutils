@@ -23,7 +23,7 @@ pub use config::{
 };
 pub use manager::{
     BreakpointSpec, DapEvent, DapManager, DapSession, EvalResult, ExceptionFilter,
-    ResolvedBreakpoint, Scope, StackFrame, Thread, Variable,
+    ResolvedBreakpoint, Scope, StackFrame, Thread, Variable, debugpy_note,
 };
 pub use protocol::StoppedReason;
 pub use trace::DapTrace;

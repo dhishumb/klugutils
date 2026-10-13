@@ -326,7 +326,9 @@ editor and the Notes editor keep the plain look.
   `[editor] unicode_whitespace_glyphs = true` brings them back.
 - `│` indent guides in leading whitespace; a blank line inside a block
   carries the deeper neighbour's guides; the cursor's own block is
-  brighter.
+  brighter. A guide column on a dotted space keeps the dot in the
+  guide's colour (dots count spaces as in VS Code); the `│` shows where
+  no glyph does.
 - The cursor's row is banded across the full pane width (focused panes
   only).
 - Trailing whitespace gets a dark-red tint — except on the cursor row
