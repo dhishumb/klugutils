@@ -1,0 +1,198 @@
+//! Store a scanned [`Draft`] as a project with blank env skeletons, and
+//! rescan a stored project to pick up new apps.
+
+use std::path::Path;
+
+use crate::{
+    config::Config,
+    db::Db,
+    detect::{self, Draft},
+    envops,
+    model::{App, Project},
+};
+
+/// What onboarding wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnboardReport {
+    pub slug: String,
+    pub apps: usize,
+    /// Env rows written (keys × 4 envs, summed over apps).
+    pub env_rows: usize,
+    pub notes: Vec<String>,
+}
+
+/// Insert the draft as a new project (its root must not be stored yet)
+/// and seed all four envs of every app from its sample.
+pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)> {
+    if let Some(existing) = db.project_by_root(&draft.root)? {
+        anyhow::bail!(
+            "{} is already onboarded as `{}` (use rescan)",
+            draft.root.display(),
+            existing.slug
+        );
+    }
+    let slug = db.free_slug(&draft.root)?;
+    let mut project = Project {
+        id: None,
+        slug: slug.clone(),
+        name: draft.name,
+        root: draft.root,
+        apps: draft.apps,
+        added_at: String::new(),
+    };
+    db.insert_project(&mut project)?;
+    let mut report = OnboardReport {
+        slug,
+        apps: project.apps.len(),
+        env_rows: 0,
+        notes: draft.notes,
+    };
+    for app in &project.apps {
+        report.env_rows += seed_envs(db, &project.root, app)?;
+    }
+    Ok((project, report))
+}
+
+/// Create the four env skeletons for one app from its sample (no-op
+/// when it has none). Returns rows written.
+pub fn seed_envs(db: &Db, root: &Path, app: &App) -> anyhow::Result<usize> {
+    let Some(sample) = &app.sample else {
+        return Ok(0);
+    };
+    let text = std::fs::read_to_string(root.join(sample))?;
+    let counts = envops::resync(db, app, &text)?;
+    Ok(counts.added)
+}
+
+/// Scan a stored project again: apps that are new (by dir + kind +
+/// app_id) are added disabled, apps that vanished are reported, and
+/// every app with a sample is re-synced.
+pub fn rescan(db: &Db, cfg: &Config, project: &Project) -> anyhow::Result<OnboardReport> {
+    let draft = detect::scan(&project.root, cfg)?;
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project is not stored"))?;
+    let mut report = OnboardReport {
+        slug: project.slug.clone(),
+        apps: project.apps.len(),
+        env_rows: 0,
+        notes: draft.notes,
+    };
+    let same = |a: &App, b: &App| a.dir == b.dir && a.kind == b.kind && a.app_id == b.app_id;
+    for mut app in draft.apps {
+        if project.apps.iter().any(|have| same(have, &app)) {
+            continue;
+        }
+        app.enabled = false;
+        db.insert_app(pid, &mut app)?;
+        report.env_rows += seed_envs(db, &project.root, &app)?;
+        report.apps += 1;
+        report
+            .notes
+            .push(format!("{}: new app added (disabled)", app.app_id));
+    }
+    for have in &project.apps {
+        let still = detect::scan(&project.root, cfg)?
+            .apps
+            .iter()
+            .any(|a| same(a, have));
+        if !still {
+            report.notes.push(format!(
+                "{}: no longer detected at {} (kept; delete it if it is gone)",
+                have.app_id,
+                have.dir.display()
+            ));
+        }
+        report.env_rows += seed_envs(db, &project.root, have)?;
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{detect::fixture, model::EnvName};
+
+    #[test]
+    fn onboard_seeds_four_envs_per_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let cfg = Config::default();
+        let draft = detect::scan(&fixture("node-pnpm-mono"), &cfg).unwrap();
+        let (project, report) = onboard(&db, draft).unwrap();
+        assert_eq!(report.slug, "node-pnpm-mono");
+        assert_eq!(report.apps, 2);
+        // api: 4 keys, web: 1 key, × 4 envs
+        assert_eq!(report.env_rows, 20);
+        let api = &project.apps[0];
+        let local = db.env_list(api.id.unwrap(), EnvName::Local).unwrap();
+        let pairs: Vec<(&str, &str)> = local
+            .iter()
+            .map(|v| (v.key.as_str(), v.value.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("APP_PORT", "4000"),
+                ("DB_PORT", "5432"),
+                ("REDIS_URL", "redis://localhost:6379"),
+                ("JWT_SECRET", "")
+            ]
+        );
+        assert!(local[3].secret);
+        // Second onboarding of the same root is refused.
+        let draft = detect::scan(&fixture("node-pnpm-mono"), &cfg).unwrap();
+        assert!(
+            onboard(&db, draft)
+                .unwrap_err()
+                .to_string()
+                .contains("already")
+        );
+    }
+
+    #[test]
+    fn rescan_adds_new_apps_disabled_and_keeps_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let cfg = Config::default();
+        // Copy a fixture so we can add an app to it.
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("repo");
+        copy_dir(&fixture("node-single"), &root);
+        let draft = detect::scan(&root, &cfg).unwrap();
+        let (project, _) = onboard(&db, draft).unwrap();
+        let web = &project.apps[0];
+        db.env_set_value(web.id.unwrap(), EnvName::Qa, "PORT", "3999")
+            .unwrap();
+
+        std::fs::create_dir_all(root.join("e2e")).unwrap();
+        std::fs::write(root.join("e2e/locustfile.py"), "").unwrap();
+        let stored = db.get_project(&project.slug).unwrap().unwrap();
+        let report = rescan(&db, &cfg, &stored).unwrap();
+        assert_eq!(report.apps, 2);
+        assert!(report.notes.iter().any(|n| n.contains("new app added")));
+        let again = db.get_project(&project.slug).unwrap().unwrap();
+        let l = again.apps.iter().find(|a| a.app_id == "locust").unwrap();
+        assert!(!l.enabled);
+        assert_eq!(
+            db.env_get(web.id.unwrap(), EnvName::Qa, "PORT")
+                .unwrap()
+                .unwrap()
+                .value,
+            "3999"
+        );
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let p = e.path();
+            let dest = to.join(e.file_name());
+            if p.is_dir() {
+                copy_dir(&p, &dest);
+            } else {
+                std::fs::copy(&p, &dest).unwrap();
+            }
+        }
+    }
+}

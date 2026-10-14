@@ -1,0 +1,4 @@
+[project]
+name = "site"
+version = "0.1.0"
+dependencies = ["django>=5", "pytest-django>=4"]

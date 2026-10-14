@@ -13,6 +13,9 @@
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod detect;
 pub mod envfile;
+pub mod envops;
 pub mod model;
+pub mod onboard;
 pub mod tui;
