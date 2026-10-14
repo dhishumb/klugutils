@@ -43,7 +43,7 @@ mod lsp_ui;
 mod pass2;
 mod preview;
 use daily::{EDITOR_BLOCK_HERE, EDITOR_LSP_PICKER_HERE, EDITOR_RENAME_HERE, prep, same_line};
-use kludge_buffer::json_view::PaneKey;
+use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
 use lsp_ui::{PickItem, PickOutcome, Picker};
 use preview::{EDITOR_PREVIEW_HERE, MdPreview};
 
@@ -201,8 +201,22 @@ pub struct EditorTab {
     /// `dap_variables`). Only meaningful when `dap_pane_focus ==
     /// Variables`.
     dap_var_cursor: usize,
-    /// Vertical scroll offset into the trace output panel.
-    dap_output_scroll: usize,
+    /// The debug panel's Output pane: a read-only viewer over the
+    /// trace, appended to in `poll` (`sync_dap_output`).
+    dap_output: ViewerPane,
+    /// Trace lines already in `dap_output` (`DapTrace::lines_since`).
+    dap_trace_seen: u64,
+    /// The Output pane follows the tail: its cursor is on the last
+    /// line (or was never moved). `G` resumes it.
+    dap_output_follow: bool,
+    /// The panel's rows: `[editor] debug_panel_height`, then `=` / `-`
+    /// for this session.
+    dap_panel_height: u16,
+    /// The configured height last applied (a reload resets the session's
+    /// height only when the setting itself changed).
+    dap_panel_height_cfg: u16,
+    /// Rows the last frame had for buffers + panel (clamps `=`).
+    dap_body_rows: u16,
     /// Watch expressions, persisted to KV table `editor/watches`.
     /// Each entry is re-evaluated on every `Stopped` event (after
     /// the stack trace arrives so `frame_id` is known) plus once on
@@ -699,7 +713,12 @@ impl EditorTab {
             dap_pane_focus: DapPaneFocus::None,
             dap_pane_max: false,
             dap_var_cursor: 0,
-            dap_output_scroll: 0,
+            dap_output: ViewerPane::new(JsonDoc::empty("log")),
+            dap_trace_seen: 0,
+            dap_output_follow: true,
+            dap_panel_height: config.editor.debug_panel_height.max(DAP_PANEL_MIN_ROWS),
+            dap_panel_height_cfg: config.editor.debug_panel_height,
+            dap_body_rows: 0,
             dap_watches,
             dap_watches_rx: Vec::new(),
             dap_watch_cursor: 0,
@@ -2100,6 +2119,7 @@ impl Tab for EditorTab {
         let jumped = self.consume_pending_jumps();
         let lsp = self.poll_lsp_answers();
         self.drain_dap_events();
+        let output = self.sync_dap_output();
         let synced = self.sync_shared_docs();
         // LSP folding ranges: drained (and the debounced request fired)
         // here, never in `render`.
@@ -2121,6 +2141,7 @@ impl Tab for EditorTab {
         // shell skips its render, which is the whole point.
         jumped
             || lsp
+            || output
             || synced
             || folds
             || preview
@@ -2154,6 +2175,10 @@ impl Tab for EditorTab {
         self.theme = kludge_buffer::syntax::theme_named(&config.editor.theme).unwrap_or_default();
         self.git_signs = config.editor.git_signs;
         self.textwidth = config.editor.textwidth;
+        if config.editor.debug_panel_height != self.dap_panel_height_cfg {
+            self.dap_panel_height_cfg = config.editor.debug_panel_height;
+            self.dap_panel_height = self.dap_panel_height_cfg.max(DAP_PANEL_MIN_ROWS);
+        }
         let mut bufs = std::mem::take(&mut self.buffers);
         for b in bufs.iter_mut() {
             self.prep_buffer(b);
@@ -2224,6 +2249,10 @@ impl Tab for EditorTab {
         if show_dap_banner {
             constraints.push(Constraint::Length(1)); // banner
         }
+        // Buffer bar + buffers + panel share what the banner and the
+        // status line leave; the panel takes its height, clamped so the
+        // buffers keep four rows.
+        self.dap_body_rows = area.height.saturating_sub(1 + show_dap_banner as u16);
         if dap_panel_max {
             // No buffer bar / buffers — give everything to the panel.
             constraints.push(Constraint::Fill(1)); // panel
@@ -2231,7 +2260,8 @@ impl Tab for EditorTab {
             constraints.push(Constraint::Length(1)); // buffer bar
             constraints.push(Constraint::Fill(1)); // buffers
             if show_dap_panel {
-                constraints.push(Constraint::Length(12));
+                let rows = self.dap_panel_rows();
+                constraints.push(Constraint::Length(rows));
             }
         }
         constraints.push(Constraint::Length(1)); // status
@@ -2480,13 +2510,12 @@ impl Tab for EditorTab {
                     }
                 }
                 KeyCode::Char('t') => {
-                    // Focus the trace/output column.
+                    // Focus the debug output column.
                     if self.dap_pane_focus == DapPaneFocus::Output {
-                        self.dap_pane_focus = DapPaneFocus::None;
+                        self.dap_leave_panel();
                     } else {
                         self.dap_panel_open = true;
                         self.dap_pane_focus = DapPaneFocus::Output;
-                        self.dap_output_scroll = 0;
                     }
                 }
                 KeyCode::Char('f') => {
@@ -2860,7 +2889,9 @@ impl Tab for EditorTab {
                     self.dap_session = Some(session);
                     self.dap_events = Some(events);
                     self.dap_state = DapState::Initializing;
-                    self.dap_panel_open = true;
+                    if self.dap_open_panel_for_launch() {
+                        self.set_status(DAP_PANEL_ANNOUNCE.into(), StatusKind::Info);
+                    }
                     self.refresh_dap_state_labels();
                 }
                 Err(e) => {
@@ -3371,15 +3402,22 @@ impl Tab for EditorTab {
             HelpSection {
                 title: "Editor - debug pane focus + clipboard",
                 bindings: vec![
-                    ("<leader> d v", "Focus variables (Esc / q to leave)"),
-                    ("<leader> d t", "Focus trace output"),
-                    ("<leader> d z", "Toggle maximize / zoom focused pane"),
-                    ("Tab (in focus)", "Swap between variables / trace"),
-                    ("j / k / g / G", "Navigate when a pane is focused"),
+                    ("<leader> d t", "Focus the debug output (Esc / q to leave)"),
+                    ("<leader> d v", "Focus variables"),
+                    ("<leader> d f / <leader> d w", "Focus the call stack / watches"),
+                    ("<leader> d z | z / f (in focus)", "Toggle zoom: the focused pane fills the editor (f in the output)"),
+                    ("= / - (in focus)", "Grow / shrink the debug panel by 2 rows ([editor] debug_panel_height is where it starts)"),
+                    ("Tab (in focus)", "Next pane: Stack, Variables, Watches, Output (a narrow panel shows the focused one)"),
+                    (
+                        "vim keys (output)",
+                        "The output is a read-only vim view: h j k l w b e gg G, counts, / ? n N, v / V + y, yy, Y",
+                    ),
+                    ("G (output)", "Back to the tail: follows new output again (moving up stops following)"),
+                    ("j / k / g / G", "Navigate the stack / variables / watches"),
                     ("t / ] / [ (call stack)", "Next / next / previous thread (more than one thread)"),
                     ("y (variables)", "Copy `name = value` of selected row to clipboard"),
                     ("Y (variables)", "Copy entire variables list"),
-                    ("y / Y (trace)", "Copy entire trace history to clipboard"),
+                    ("Y (output)", "Copy the whole debug output"),
                 ],
             },
         ]
@@ -3478,6 +3516,17 @@ impl EditorTab {
     fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
         if self.dap_picker.is_some() || self.dap_exception_picker.is_some() {
             return ("Here: debug picker", EDITOR_PICKER_HERE);
+        }
+        if self.dap_panel_open && self.dap.is_some() && self.layout.is_some() {
+            match self.dap_pane_focus {
+                DapPaneFocus::Output => return ("Here: debug output", EDITOR_DAP_OUTPUT_HERE),
+                DapPaneFocus::Stack => return ("Here: debug call stack", EDITOR_DAP_STACK_HERE),
+                DapPaneFocus::Variables => {
+                    return ("Here: debug variables", EDITOR_DAP_VARIABLES_HERE);
+                }
+                DapPaneFocus::Watches => return ("Here: debug watches", EDITOR_DAP_WATCHES_HERE),
+                DapPaneFocus::None => {}
+            }
         }
         if self.popup.is_some() {
             return ("Here: popup", pass2::EDITOR_POPUP_HERE);
@@ -3810,6 +3859,147 @@ const EDITOR_EXPLORER_HERE: &[kludge_tab_api::HereKey] = &[
     ("<leader> e", "close", "Hide the sidebar"),
 ];
 
+/// The debug panel's Output pane (focused): the viewer vocabulary.
+const EDITOR_DAP_OUTPUT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "h j k l w b e 0 ^ $",
+        "move",
+        "Move through the debug output (counts work: 5j); PgUp / PgDn a page, zz centres",
+    ),
+    (
+        "gg / G",
+        "top / tail",
+        "First line / the tail - G follows new output again (moving up stops following)",
+    ),
+    (
+        "{ } %",
+        "jump",
+        "Previous / next blank line, the matching bracket",
+    ),
+    (
+        "/ ? n N",
+        "search",
+        "Search the output forward / backward; next / previous hit",
+    ),
+    (
+        "v / V then y",
+        "copy",
+        "Select characters / lines and copy them (the system clipboard; \"a names a register)",
+    ),
+    (
+        "yy / Y",
+        "copy line / all",
+        "Copy the line / the whole output",
+    ),
+    ("f", "zoom", "The pane fills the editor body (again: back)"),
+    (
+        "= / -",
+        "height",
+        "Grow / shrink the debug panel by 2 rows (this session)",
+    ),
+    (
+        "Tab",
+        "next pane",
+        "Focus the next pane: Stack, Variables, Watches, Output",
+    ),
+    (
+        "Esc / q",
+        "leave",
+        "Back to the buffer (Esc drops a selection or search first)",
+    ),
+    (
+        "<leader> o",
+        "hide",
+        "Hide the debug panel (<leader> d t focuses the output again)",
+    ),
+    (
+        "F5 F10 F11 S-F11",
+        "debug",
+        "Continue, step over / into / out - from the panel too",
+    ),
+];
+
+/// The debug panel's Stack pane (focused).
+const EDITOR_DAP_STACK_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k / g / G", "move", "Select a frame"),
+    (
+        "Enter",
+        "select",
+        "Show the frame: its source in the buffer, its variables in Variables",
+    ),
+    (
+        "t ] / [",
+        "thread",
+        "Next / previous thread (more than one)",
+    ),
+    ("z / f", "zoom", "The pane fills the editor body"),
+    (
+        "= / -",
+        "height",
+        "Grow / shrink the debug panel by 2 rows (this session)",
+    ),
+    (
+        "Tab",
+        "next pane",
+        "Focus the next pane: Variables, Watches, Output, Stack",
+    ),
+    ("Esc / q", "leave", "Back to the buffer"),
+    ("<leader> o", "hide", "Hide the debug panel"),
+];
+
+/// The debug panel's Variables pane (focused).
+const EDITOR_DAP_VARIABLES_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k / g / G", "move", "Select a variable"),
+    (
+        "y / Y",
+        "copy",
+        "Copy `name = value` of the row / every row",
+    ),
+    ("s", "scope", "Next scope (Locals, Globals, ...)"),
+    (
+        "z / f",
+        "zoom",
+        "The pane fills the editor body (long values)",
+    ),
+    (
+        "= / -",
+        "height",
+        "Grow / shrink the debug panel by 2 rows (this session)",
+    ),
+    (
+        "Tab",
+        "next pane",
+        "Focus the next pane: Watches, Output, Stack, Variables",
+    ),
+    ("Esc / q", "leave", "Back to the buffer"),
+    ("<leader> o", "hide", "Hide the debug panel"),
+];
+
+/// The debug panel's Watches pane (focused).
+const EDITOR_DAP_WATCHES_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k / g / G", "move", "Select a watch"),
+    (
+        "n / e / d",
+        "new / edit / delete",
+        "Add, change or remove a watch expression",
+    ),
+    ("y", "copy", "Copy `expr = value` of the row"),
+    ("Enter / Esc", "save / cancel", "In the expression prompt"),
+    ("z / f", "zoom", "The pane fills the editor body"),
+    (
+        "= / -",
+        "height",
+        "Grow / shrink the debug panel by 2 rows (this session)",
+    ),
+    (
+        "Tab",
+        "next pane",
+        "Focus the next pane: Output, Stack, Variables, Watches",
+    ),
+    ("Esc / q", "leave", "Back to the buffer"),
+    ("<leader> o", "hide", "Hide the debug panel"),
+];
+
 const EDITOR_PICKER_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "j / k",
@@ -3857,7 +4047,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("d s", "stop debugging"),
     ("d p", "toggle debug panel"),
     ("d v", "focus variables"),
-    ("d t", "focus trace output"),
+    ("d t", "focus debug output"),
     ("d f", "focus call stack"),
     ("d w", "focus watches"),
     ("d x", "exception filters"),
@@ -4944,31 +5134,63 @@ fn parse_grep_args(args: &str) -> (Option<String>, &str) {
 }
 
 
-/// Stylise one DAP trace line for the debug-output panel. Picks
-/// a per-prefix color so `>>` / `<<` / `!! stderr` / `!! note`
-/// each pop visually.
-fn dap_panel_line(raw: &str) -> Line<'static> {
-    // Format: `[HH:MM:SS.mmm] <prefix> <body>`. Split off the
-    // bracketed timestamp and route the rest.
-    let (timestamp, rest) = match raw.find("] ") {
-        Some(i) => (&raw[..=i], raw[i + 2..].to_string()),
-        None => ("", raw.to_string()),
-    };
-    let (style, body): (Style, String) = if let Some(rest) = rest.strip_prefix(">>") {
-        (Style::default().fg(Color::LightGreen), format!(">>{rest}"))
-    } else if let Some(rest) = rest.strip_prefix("<<") {
-        (Style::default().fg(Color::LightCyan), format!("<<{rest}"))
-    } else if let Some(rest) = rest.strip_prefix("!! stderr") {
-        (Style::default().fg(Color::LightRed), format!("!! stderr{rest}"))
-    } else if let Some(rest) = rest.strip_prefix("!! note") {
-        (Style::default().fg(Color::LightMagenta), format!("!! note{rest}"))
+/// The status line when a launch opens the debug panel: nothing about
+/// it is hidden.
+const DAP_PANEL_ANNOUNCE: &str = "debug panel: <leader> d t focuses the output (vim keys, / search, \
+     v y copy, f zoom, = - height), <leader> o hides it";
+
+/// Rows the debug panel never shrinks below.
+const DAP_PANEL_MIN_ROWS: u16 = 6;
+/// The Output pane trims its oldest lines past this many ...
+const DAP_OUTPUT_MAX_LINES: usize = 2000;
+/// ... down to this many.
+const DAP_OUTPUT_KEEP_LINES: usize = 1500;
+
+/// The debug panel's columns at a width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DapColumns {
+    /// Stack | Output | Watches | Variables (140 columns and up).
+    Four,
+    /// Output | the focused side pane (80 to 139).
+    Two,
+    /// The focused pane alone, Output when none (under 80).
+    One,
+}
+
+fn dap_panel_columns(width: u16) -> DapColumns {
+    match width {
+        140.. => DapColumns::Four,
+        80..=139 => DapColumns::Two,
+        _ => DapColumns::One,
+    }
+}
+
+/// Colour one DAP trace line for the Output pane: the timestamp dim,
+/// then a colour per prefix so `>>` / `<<` / `!! stderr` / `!! note`
+/// each pop visually. Byte ranges over `raw`, for the viewer's
+/// `body_lines_with`.
+fn dap_trace_segs(raw: &str) -> Vec<(usize, usize, Style)> {
+    // Format: `[HH:MM:SS.mmm] <prefix> <body>`.
+    let split = raw.find("] ").map_or(0, |i| i + 1);
+    let rest = &raw[split..];
+    let body = rest.strip_prefix(' ').unwrap_or(rest);
+    let style = if body.starts_with(">>") {
+        Style::default().fg(Color::LightGreen)
+    } else if body.starts_with("<<") {
+        Style::default().fg(Color::LightCyan)
+    } else if body.starts_with("!! stderr") {
+        Style::default().fg(Color::LightRed)
+    } else if body.starts_with("!! note") {
+        Style::default().fg(Color::LightMagenta)
     } else {
-        (Style::default().fg(Color::Gray), rest)
+        Style::default().fg(Color::Gray)
     };
-    Line::from(vec![
-        Span::styled(timestamp.to_string(), Style::default().fg(Color::DarkGray)),
-        Span::styled(body, style),
-    ])
+    let mut segs = Vec::with_capacity(2);
+    if split > 0 {
+        segs.push((0, split, Style::default().fg(Color::DarkGray)));
+    }
+    segs.push((split, raw.len(), style));
+    segs
 }
 
 fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
@@ -5627,12 +5849,16 @@ impl EditorTab {
                 self.dap_session = Some(session);
                 self.dap_events = Some(events);
                 self.dap_state = DapState::Initializing;
-                self.dap_panel_open = true;
+                let opened = self.dap_open_panel_for_launch();
                 self.refresh_dap_state_labels();
-                self.set_status(
-                    format!("dap: launching {} ({})", resolved.name, resolved.adapter),
-                    StatusKind::Info,
-                );
+                if opened {
+                    self.set_status(DAP_PANEL_ANNOUNCE.into(), StatusKind::Info);
+                } else {
+                    self.set_status(
+                        format!("dap: launching {} ({})", resolved.name, resolved.adapter),
+                        StatusKind::Info,
+                    );
+                }
             }
             Err(e) => {
                 self.set_status(format!("dap: {e}"), StatusKind::Error);
@@ -5999,29 +6225,61 @@ impl EditorTab {
         ) {
             return false;
         }
+        // A hidden panel holds no focus (`<leader> o` hid it).
+        if !self.dap_panel_open {
+            self.dap_pane_focus = DapPaneFocus::None;
+            self.dap_pane_max = false;
+            return false;
+        }
+        // The leader works from a focused pane, as from the markdown
+        // preview: `<leader> o` hides the panel, `<leader> d t` leaves it.
+        if self.leader_pending {
+            self.leader_pending = false;
+            let _ = self.handle_leader_key(key.code);
+            if !self.dap_panel_open {
+                self.dap_leave_panel();
+            }
+            return true;
+        }
+        let output_busy = self.dap_pane_focus == DapPaneFocus::Output && self.dap_output.busy();
+        if !output_busy {
+            match key.code {
+                KeyCode::Char(c)
+                    if c == self.leader_char && key.modifiers == KeyModifiers::NONE =>
+                {
+                    self.leader_pending = true;
+                    return true;
+                }
+                // `=` / `-`: the panel's height, 2 rows a press.
+                KeyCode::Char('=') => {
+                    self.dap_resize_panel(2);
+                    return true;
+                }
+                KeyCode::Char('-') => {
+                    self.dap_resize_panel(-2);
+                    return true;
+                }
+                // `f` zooms every pane; `z` too outside the Output pane,
+                // where it is the viewer's `zz` / `za` chord prefix.
+                KeyCode::Char('f') => {
+                    self.dap_pane_max = !self.dap_pane_max;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.dap_pane_focus == DapPaneFocus::Output {
+            return self.dap_output_key(key);
+        }
 
         match key.code {
-            KeyCode::Esc => {
-                self.dap_pane_focus = DapPaneFocus::None;
-                self.dap_pane_max = false;
-                true
-            }
-            KeyCode::Char('q') => {
-                // Same as Esc — vim-style "quit this view".
-                self.dap_pane_focus = DapPaneFocus::None;
-                self.dap_pane_max = false;
+            KeyCode::Esc | KeyCode::Char('q') => {
+                // `q` as Esc — vim-style "quit this view".
+                self.dap_leave_panel();
                 true
             }
             KeyCode::Tab => {
-                // Hop between panes without leaving focus mode.
-                // Order: Stack → Variables → Watches → Output → Stack.
-                self.dap_pane_focus = match self.dap_pane_focus {
-                    DapPaneFocus::Stack => DapPaneFocus::Variables,
-                    DapPaneFocus::Variables => DapPaneFocus::Watches,
-                    DapPaneFocus::Watches => DapPaneFocus::Output,
-                    DapPaneFocus::Output => DapPaneFocus::Stack,
-                    DapPaneFocus::None => DapPaneFocus::None,
-                };
+                self.dap_focus_next();
                 true
             }
             KeyCode::Char('z') => {
@@ -6154,42 +6412,6 @@ impl EditorTab {
                 }
                 true
             }
-            // Output-specific (scrolling + yank).
-            _ if self.dap_pane_focus == DapPaneFocus::Output => {
-                let total_lines = self
-                    .dap
-                    .as_ref()
-                    .map(|d| d.trace().recent_lines(2000).len())
-                    .unwrap_or(0);
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        if self.dap_output_scroll + 1 < total_lines {
-                            self.dap_output_scroll += 1;
-                        }
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.dap_output_scroll = self.dap_output_scroll.saturating_sub(1);
-                    }
-                    KeyCode::Char('g') | KeyCode::Home => self.dap_output_scroll = 0,
-                    KeyCode::Char('G') | KeyCode::End => {
-                        self.dap_output_scroll = total_lines.saturating_sub(1);
-                    }
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        // Yank all visible trace lines (entire ring,
-                        // capped) — clipboard gets the full debug
-                        // history, not just one row.
-                        if let Some(d) = self.dap.as_ref() {
-                            let lines = d.trace().recent_lines(2000);
-                            self.copy_to_clipboard(
-                                &lines.join("\n"),
-                                "debug output copied",
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-                true
-            }
             // Watches-specific (navigate / add / edit / delete / yank).
             // Prompt-mode is handled earlier (top of this function).
             _ if self.dap_pane_focus == DapPaneFocus::Watches => {
@@ -6248,6 +6470,138 @@ impl EditorTab {
             }
             _ => false,
         }
+    }
+
+    /// A key in the focused Output pane: the viewer vocabulary over the
+    /// trace (yanks into the registers); what it passes on, the pane's
+    /// own keys (`Esc` / `q` leave, `Tab` the next pane); the edit keys
+    /// are inert.
+    fn dap_output_key(&mut self, key: KeyEvent) -> bool {
+        let regs = self.registers.clone();
+        match self.dap_output.key(&key, &regs) {
+            PaneKey::Pass => match key.code {
+                KeyCode::Esc => {
+                    if self.dap_output.view.search.take().is_none() {
+                        self.dap_leave_panel();
+                    }
+                }
+                KeyCode::Char('q') => self.dap_leave_panel(),
+                KeyCode::Tab => self.dap_focus_next(),
+                _ => {}
+            },
+            PaneKey::Done => {}
+            PaneKey::Note(n) => self.set_status(n, StatusKind::Info),
+            PaneKey::Error(e) => self.set_status(e, StatusKind::Error),
+        }
+        if self.dap_pane_focus == DapPaneFocus::Output {
+            let last = self.dap_output.doc.lines().saturating_sub(1);
+            self.dap_output_follow = self.dap_output.view.cursor >= last;
+        }
+        true
+    }
+
+    /// Glyph-guard hook: the debug panel open with the Output pane
+    /// focused over the trace so far (the manager's start note at least).
+    pub fn show_sample_debug_panel(&mut self) {
+        self.sync_dap_output();
+        self.dap_panel_open = true;
+        self.dap_pane_focus = DapPaneFocus::Output;
+    }
+
+    /// A launch opens the debug panel; whether it was closed (the status
+    /// line then says how to reach it).
+    fn dap_open_panel_for_launch(&mut self) -> bool {
+        !std::mem::replace(&mut self.dap_panel_open, true)
+    }
+
+    /// Leave the debug panel's keys: back to the buffer, unzoomed; the
+    /// Output pane follows the tail again.
+    fn dap_leave_panel(&mut self) {
+        self.dap_pane_focus = DapPaneFocus::None;
+        self.dap_pane_max = false;
+        self.dap_output.view.clear_selection();
+        self.dap_output.view.keys.clear_pending();
+        self.dap_output.view.input = None;
+        self.dap_output_follow = true;
+        let doc = self.dap_output.doc.clone();
+        self.dap_output.view.to_end(&doc);
+    }
+
+    /// `Tab` in the panel: Stack -> Variables -> Watches -> Output -> Stack.
+    fn dap_focus_next(&mut self) {
+        self.dap_pane_focus = match self.dap_pane_focus {
+            DapPaneFocus::Stack => DapPaneFocus::Variables,
+            DapPaneFocus::Variables => DapPaneFocus::Watches,
+            DapPaneFocus::Watches => DapPaneFocus::Output,
+            DapPaneFocus::Output => DapPaneFocus::Stack,
+            DapPaneFocus::None => DapPaneFocus::None,
+        };
+    }
+
+    /// The panel's rows this frame: its height, at least
+    /// `DAP_PANEL_MIN_ROWS`, at most the body less four rows of buffers.
+    fn dap_panel_rows(&self) -> u16 {
+        let max = self.dap_body_rows.saturating_sub(4).max(DAP_PANEL_MIN_ROWS);
+        self.dap_panel_height.clamp(DAP_PANEL_MIN_ROWS, max)
+    }
+
+    /// `=` / `-`: grow / shrink the panel by `by` rows (this session).
+    fn dap_resize_panel(&mut self, by: i16) {
+        let rows = self.dap_panel_rows() as i16 + by;
+        self.dap_panel_height = rows.max(DAP_PANEL_MIN_ROWS as i16) as u16;
+        self.dap_panel_height = self.dap_panel_rows();
+        self.set_status(
+            format!("debug panel: {} rows", self.dap_panel_height),
+            StatusKind::Info,
+        );
+    }
+
+    /// Bring the trace's new lines into the Output pane (from `poll`,
+    /// never `render`). Appends what `DapTrace::lines_since` reports;
+    /// when the ring dropped lines this pane never saw (a burst bigger
+    /// than the ring between two polls), rebuilds from the ring and goes
+    /// to the tail. Keeps at most `DAP_OUTPUT_MAX_LINES`, trimming the
+    /// oldest when no selection / search / count is in progress.
+    fn sync_dap_output(&mut self) -> bool {
+        let Some(dap) = self.dap.as_ref() else {
+            return false;
+        };
+        let tail = dap.trace().lines_since(self.dap_trace_seen);
+        if tail.total == self.dap_trace_seen && !tail.dropped {
+            return false;
+        }
+        self.dap_trace_seen = tail.total;
+        let pane = &mut self.dap_output;
+        if tail.dropped {
+            *pane = ViewerPane::new(JsonDoc::plain(tail.lines.join("\n"), "log"));
+            self.dap_output_follow = true;
+        } else {
+            let doc = std::sync::Arc::make_mut(&mut pane.doc);
+            let mut add = String::new();
+            for line in &tail.lines {
+                if !(doc.text.is_empty() && add.is_empty()) {
+                    add.push('\n');
+                }
+                add.push_str(line);
+            }
+            doc.append(&add);
+        }
+        let quiet = !pane.busy() && !pane.view.selecting();
+        if pane.doc.lines() > DAP_OUTPUT_MAX_LINES && quiet {
+            let drop = pane.doc.lines() - DAP_OUTPUT_KEEP_LINES;
+            let start = pane.doc.starts[drop] as usize;
+            let kept = JsonDoc::plain(pane.doc.text[start..].to_string(), "log");
+            let (cursor, top, col) = (pane.view.cursor, pane.view.top, pane.view.keys.col);
+            *pane = ViewerPane::new(kept);
+            pane.view.cursor = cursor.saturating_sub(drop);
+            pane.view.top = top.saturating_sub(drop);
+            pane.view.keys.col = col;
+        }
+        if self.dap_output_follow && quiet {
+            let doc = pane.doc.clone();
+            pane.view.to_end(&doc);
+        }
+        true
     }
 
     /// A terminal paste: the watch prompt or the tab's `:` line take its
@@ -6382,83 +6736,115 @@ impl EditorTab {
         }
     }
 
-    fn render_dap_panel(&self, frame: &mut Frame, area: Rect) {
-        let Some(_dap) = self.dap.as_ref() else { return };
+    fn render_dap_panel(&mut self, frame: &mut Frame, area: Rect) {
+        if self.dap.is_none() {
+            return;
+        }
+        let focus = self.dap_pane_focus;
 
         // Maximize: one pane fills the whole area.
-        if self.dap_pane_max {
-            match self.dap_pane_focus {
-                DapPaneFocus::Stack => {
-                    self.render_dap_stack(frame, area, true);
-                    return;
-                }
-                DapPaneFocus::Variables => {
-                    self.render_dap_variables(frame, area, true);
-                    return;
-                }
-                DapPaneFocus::Watches => {
-                    self.render_dap_watches(frame, area, true);
-                    return;
-                }
-                DapPaneFocus::Output => {
-                    self.render_dap_trace(frame, area, true);
-                    return;
-                }
-                DapPaneFocus::None => {}
-            }
+        if self.dap_pane_max && focus != DapPaneFocus::None {
+            self.render_dap_pane(frame, area, focus, focus, false);
+            return;
         }
 
-        // Four-column layout: Stack | Trace | Watches | Variables.
-        // - Stack ~25 cols (frame names)
-        // - Variables ~30% of the rest, clamped [30, 60]
-        // - Watches ~22% of the rest, clamped [20, 50]
-        // - Trace fills the middle
-        // Layout stays stable across F10 step transitions so the
-        // user doesn't see a full-width trace stream flash through.
-        let total = area.width;
-        let stack_w = 28u16.min(total.saturating_sub(80));
-        let watches_w = {
-            let after_stack = total.saturating_sub(stack_w);
-            ((after_stack as u32 * 22 / 100) as u16)
-                .clamp(20, 50)
-                .min(after_stack.saturating_sub(50))
-        };
-        let vars_w = {
-            let after_stack = total.saturating_sub(stack_w);
-            ((after_stack as u32 * 3 / 10) as u16)
-                .clamp(35, 80)
-                .min(after_stack.saturating_sub(20))
-        };
-        let cols = Layout::horizontal([
-            Constraint::Length(stack_w),
-            Constraint::Fill(1),
-            Constraint::Length(watches_w),
-            Constraint::Length(vars_w),
-        ])
-        .split(area);
-
-        self.render_dap_stack(frame, cols[0], self.dap_pane_focus == DapPaneFocus::Stack);
-        self.render_dap_trace(frame, cols[1], self.dap_pane_focus == DapPaneFocus::Output);
-        self.render_dap_watches(frame, cols[2], self.dap_pane_focus == DapPaneFocus::Watches);
-        self.render_dap_variables(
-            frame,
-            cols[3],
-            self.dap_pane_focus == DapPaneFocus::Variables,
-        );
+        match dap_panel_columns(area.width) {
+            DapColumns::Four => {
+                // Stack | Output | Watches | Variables.
+                // - Stack ~25 cols (frame names)
+                // - Variables ~30% of the rest, clamped [30, 60]
+                // - Watches ~22% of the rest, clamped [20, 50]
+                // - Output fills the middle
+                // Layout stays stable across F10 step transitions so the
+                // user doesn't see a full-width trace stream flash through.
+                let total = area.width;
+                let stack_w = 28u16.min(total.saturating_sub(80));
+                let watches_w = {
+                    let after_stack = total.saturating_sub(stack_w);
+                    ((after_stack as u32 * 22 / 100) as u16)
+                        .clamp(20, 50)
+                        .min(after_stack.saturating_sub(50))
+                };
+                let vars_w = {
+                    let after_stack = total.saturating_sub(stack_w);
+                    ((after_stack as u32 * 3 / 10) as u16)
+                        .clamp(35, 80)
+                        .min(after_stack.saturating_sub(20))
+                };
+                let cols = Layout::horizontal([
+                    Constraint::Length(stack_w),
+                    Constraint::Fill(1),
+                    Constraint::Length(watches_w),
+                    Constraint::Length(vars_w),
+                ])
+                .split(area);
+                self.render_dap_pane(frame, cols[0], DapPaneFocus::Stack, focus, false);
+                self.render_dap_pane(frame, cols[1], DapPaneFocus::Output, focus, false);
+                self.render_dap_pane(frame, cols[2], DapPaneFocus::Watches, focus, false);
+                self.render_dap_pane(frame, cols[3], DapPaneFocus::Variables, focus, false);
+            }
+            DapColumns::Two => {
+                // Output | the focused side pane (Variables when none is):
+                // `Tab` walks the focus and so brings the others in.
+                let side = match focus {
+                    DapPaneFocus::Stack | DapPaneFocus::Watches | DapPaneFocus::Variables => focus,
+                    DapPaneFocus::Output | DapPaneFocus::None => DapPaneFocus::Variables,
+                };
+                let side_w = ((area.width as u32 * 40 / 100) as u16).clamp(30, 60);
+                let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(side_w)])
+                    .split(area);
+                self.render_dap_pane(frame, cols[0], DapPaneFocus::Output, focus, false);
+                self.render_dap_pane(frame, cols[1], side, focus, true);
+            }
+            DapColumns::One => {
+                let only = if focus == DapPaneFocus::None {
+                    DapPaneFocus::Output
+                } else {
+                    focus
+                };
+                self.render_dap_pane(frame, area, only, focus, false);
+            }
+        }
     }
 
-    fn render_dap_watches(&self, frame: &mut Frame, area: Rect, focused: bool) {
+    /// One pane of the debug panel; `two_col`: the side pane of the
+    /// two-column layout, whose title names `Tab`.
+    fn render_dap_pane(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        pane: DapPaneFocus,
+        focus: DapPaneFocus,
+        two_col: bool,
+    ) {
+        let focused = pane == focus;
+        let tail = if two_col && focus != DapPaneFocus::None {
+            " | Tab next pane "
+        } else {
+            ""
+        };
+        match pane {
+            DapPaneFocus::Stack => self.render_dap_stack(frame, area, focused, tail),
+            DapPaneFocus::Watches => self.render_dap_watches(frame, area, focused, tail),
+            DapPaneFocus::Variables => self.render_dap_variables(frame, area, focused, tail),
+            DapPaneFocus::Output | DapPaneFocus::None => {
+                self.render_dap_trace(frame, area, focused)
+            }
+        }
+    }
+
+    fn render_dap_watches(&self, frame: &mut Frame, area: Rect, focused: bool, tail: &str) {
         let title_text = format!(" Watches ({}) ", self.dap_watches.len());
         let title = if focused {
             if self.dap_watch_prompt.is_some() {
                 " Watches | type expression | Enter save | Esc cancel ".to_string()
             } else {
                 format!(
-                    "{title_text} | n new | e edit | d delete | y yank | Tab | Esc"
+                    "{title_text} | n new | e edit | d delete | y yank | = - height | Tab | Esc"
                 )
             }
         } else {
-            title_text
+            format!("{title_text}{tail}")
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -6535,7 +6921,7 @@ impl EditorTab {
         frame.render_stateful_widget(list, inner, &mut state);
     }
 
-    fn render_dap_stack(&self, frame: &mut Frame, area: Rect, focused: bool) {
+    fn render_dap_stack(&self, frame: &mut Frame, area: Rect, focused: bool, tail: &str) {
         // Title surfaces the active thread + count when there's
         // more than one. Keeps single-thread programs visually
         // unchanged.
@@ -6556,12 +6942,12 @@ impl EditorTab {
         let title_text = format!(" Stack ({}){} ", self.dap_stack.len(), thread_label);
         let title = if focused {
             if self.dap_threads.len() > 1 {
-                format!("{title_text} | Enter select | [ ] thread | Tab | Esc")
+                format!("{title_text} | Enter select | [ ] thread | = - height | Tab | Esc")
             } else {
-                format!("{title_text} | Enter select | Tab | Esc")
+                format!("{title_text} | Enter select | = - height | Tab | Esc")
             }
         } else {
-            title_text
+            format!("{title_text}{tail}")
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -6623,26 +7009,7 @@ impl EditorTab {
         frame.render_stateful_widget(list, inner, &mut state);
     }
 
-    fn render_dap_trace(&self, frame: &mut Frame, area: Rect, focused: bool) {
-        let Some(dap) = self.dap.as_ref() else { return };
-        let trace = dap.trace();
-        let cap = area.height.saturating_sub(2) as usize;
-        let all_lines = trace.recent_lines(2000);
-        let total = all_lines.len();
-        // When focused and the user has scrolled up, freeze the
-        // view at their scroll offset (counted from the bottom).
-        // When unfocused or at 0 offset, auto-follow the tail.
-        let take_offset = if focused && self.dap_output_scroll > 0 {
-            self.dap_output_scroll
-        } else {
-            0
-        };
-        let end = total.saturating_sub(take_offset);
-        let start = end.saturating_sub(cap.max(1));
-        let lines: Vec<Line> = all_lines[start..end]
-            .iter()
-            .map(|raw| dap_panel_line(raw))
-            .collect();
+    fn render_dap_trace(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         let title = self.dap_panel_title(focused);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -6650,14 +7017,17 @@ impl EditorTab {
             .border_style(self.dap_pane_border_style(focused));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let body = ratatui::text::Text::from(lines);
-        frame.render_widget(
-            Paragraph::new(body).wrap(Wrap { trim: false }),
+        // The trace was appended in `poll`; this only lays it out.
+        self.dap_output.render(
+            frame,
             inner,
+            focused,
+            false,
+            Some(&|_, text| dap_trace_segs(text)),
         );
     }
 
-    fn render_dap_variables(&self, frame: &mut Frame, area: Rect, focused: bool) {
+    fn render_dap_variables(&self, frame: &mut Frame, area: Rect, focused: bool, tail: &str) {
         let scope_label = self.dap_scope_name.as_deref().unwrap_or("Locals");
         let scope_count = self.dap_scopes.len();
         let title_text = if scope_count > 1 {
@@ -6672,9 +7042,9 @@ impl EditorTab {
         };
         let title = if focused {
             let scope_hint = if scope_count > 1 { " | s next scope" } else { "" };
-            format!("{title_text} | y copy | Y all{scope_hint} | z zoom | Esc")
+            format!("{title_text} | y copy | Y all{scope_hint} | z zoom | = - height | Tab | Esc")
         } else {
-            title_text
+            format!("{title_text}{tail}")
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -6766,13 +7136,16 @@ impl EditorTab {
             ),
         };
         if focused {
-            format!("{base} | j/k scroll | y copy | z zoom | Esc to close")
+            format!(
+                "{base} | {} | / search | v y copy | f zoom | = - height | Tab | q",
+                self.dap_output.view.mode_label()
+            )
         } else {
-            // Unfocused panels still need an obvious escape hatch.
+            // Unfocused panels still need an obvious way in and out.
             // Most users panic the first time the panel pops up,
-            // mistake it for a terminal, and can't find the key to
-            // close it. The title is on screen — put the key there.
-            format!("{base} | <space>o to close")
+            // mistake it for a terminal, and can't find the keys. The
+            // title is on screen - put them there.
+            format!("{base} | <leader> d t focus | <leader> o hide")
         }
     }
 
@@ -7919,3 +8292,6 @@ mod pass2_tests;
 
 #[cfg(test)]
 mod dap_picker_tests;
+
+#[cfg(test)]
+mod dap_panel_tests;

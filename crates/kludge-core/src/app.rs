@@ -5271,6 +5271,34 @@ mod glyph_guard_tests {
         }
         out.push(("editor:tree-prompt".into(), snapshot(&mut app, W, H)));
         press(&mut app, KeyCode::Esc, NONE);
+        // The debug panel with a trace line, the Output pane focused:
+        // two columns at this width, four at 200, one at 70.
+        if let Some(&ed) = app.roles.get(&TabRole::Editor) {
+            let tab = app.tab_mut(ed).as_any_mut().unwrap();
+            tab.downcast_mut::<EditorTab>()
+                .unwrap()
+                .show_sample_debug_panel();
+        }
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains("debug | idle | read-only"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("editor:debug-output".into(), buf));
+        out.push((
+            "editor:debug-output@200x40".into(),
+            snapshot(&mut app, 200, 40),
+        ));
+        out.push((
+            "editor:debug-output@70x40".into(),
+            snapshot(&mut app, 70, 40),
+        ));
+        press(&mut app, KeyCode::Tab, NONE);
+        out.push(("editor:debug-stack".into(), snapshot(&mut app, W, H)));
+        // `<leader> o` hides the panel (and gives the keys back).
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('o'), NONE);
         // `:preview` on the README: the rendered markdown split.
         app.open_at(OpenTarget {
             path: dir.join("README.md"),

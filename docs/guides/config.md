@@ -374,9 +374,11 @@ Auto-detected from project markers when `command` is empty:
 | `breakindent`         | bool     | `true`       | Wrapped lines continue at their indent (`:set nobri`) |
 | `cursor_column`       | bool     | `false`      | Band the cursor's column (`:set cuc`) |
 | `textwidth`           | int      | `80`         | `gq` reflows to this width |
+| `debug_panel_height`  | int      | `14`         | Rows the debug panel opens with (at least 6); `=` / `-` in a focused panel pane change it for the session |
 
 The background tints (cursor line `Indexed(236)`, trailing whitespace
-`Indexed(52)`, rulers `Indexed(235)`) are **picked for a dark
+`Indexed(52)`, rulers and indent guides `Indexed(235)`, the cursor's
+block's guide `Indexed(237)`) are **picked for a dark
 terminal**. On a light theme, set the ones you don't want to `false`;
 a `[editor.colors]` table is a follow-up, not shipped here.
 

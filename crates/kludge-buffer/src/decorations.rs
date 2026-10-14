@@ -35,6 +35,11 @@ const TRAILING_BG: Color = Color::Indexed(52);
 const RULER_BG: Color = Color::Indexed(235);
 const GLYPH_FG: Color = Color::DarkGray;
 const ACTIVE_GUIDE_FG: Color = Color::Gray;
+/// An indent guide is a shaded column: the ruler's shade under the cell,
+/// whatever glyph it holds (a dot, an arrow, or the bar where none).
+const GUIDE_BG: Color = Color::Indexed(235);
+/// The cursor's own block's guide, a step brighter.
+const ACTIVE_GUIDE_BG: Color = Color::Indexed(237);
 /// Bracket colours cycled by nesting depth.
 const BRACKET_COLORS: [Color; 3] = [Color::Yellow, Color::Magenta, Color::Cyan];
 const UNMATCHED_BRACKET: Color = Color::Red;
@@ -1196,9 +1201,11 @@ fn selection_cols(state: &EditorState, row: usize, len: usize) -> Option<(usize,
 /// holds the symbol the map predicts — if the map and edtui ever
 /// disagree, the pass skips rather than corrupting the pane.
 ///
-/// At an indent-guide column the whitespace glyph wins: a space keeps
-/// its dot in the guide's colour (brighter on the active block), a tab
-/// its arrow; the guide `│` is drawn only where no glyph applies.
+/// An indent guide is a shaded column under the dots: a guide cell gets
+/// `GUIDE_BG` (`ACTIVE_GUIDE_BG` on the cursor's block) when nothing else
+/// painted its background. Its glyph is the whitespace glyph when one
+/// applies (a dot, a tab's arrow, in `GLYPH_FG` like every glyph), else
+/// the guide `│`. The cursor band, painted after, wins on its row.
 pub fn paint_glyphs(
     buf: &mut CellBuffer,
     area: Rect,
@@ -1258,25 +1265,20 @@ pub fn paint_glyphs(
                 }
                 let visual = scratch.prefix.get(col).copied().unwrap_or(0);
                 let marked = scratch.marks.get(col).copied().unwrap_or(false);
-                // A whitespace glyph wins over a guide: a space keeps its
-                // dot and takes the guide's colour (so every space is a
-                // dot, as VS Code draws them, and the levels still read by
-                // colour), a tab keeps its arrow. The guide's bar is drawn
-                // only where no glyph applies - whitespace `none`, a
-                // `trailing` / `selection` run elsewhere - so tab-indented
-                // files with glyphs off still get guides.
-                let tab_arrow = ch == '\t' && marked;
-                let guide = opts.indent_guides && !tab_arrow && scratch.guides.contains(&visual);
+                // The guide is a background shade, so a whitespace glyph
+                // keeps its cell: a space keeps its dot (so every space is
+                // a dot, as VS Code draws them), a tab its arrow, both in
+                // the glyph colour. The guide's bar is drawn only where no
+                // glyph applies - whitespace `none`, a `trailing` /
+                // `selection` run elsewhere - so tab-indented files with
+                // glyphs off still get guides.
+                let guide = opts.indent_guides && scratch.guides.contains(&visual);
                 if !guide && !marked {
                     continue;
                 }
-                let guide_fg = if active_guide == Some(visual) {
-                    ACTIVE_GUIDE_FG
-                } else {
-                    GLYPH_FG
-                };
+                let active = active_guide == Some(visual);
                 let (glyph, fg) = if !marked {
-                    (GUIDE_GLYPH, guide_fg)
+                    (GUIDE_GLYPH, if active { ACTIVE_GUIDE_FG } else { GLYPH_FG })
                 } else if ch == '\t' {
                     (
                         if opts.unicode_glyphs {
@@ -1287,12 +1289,14 @@ pub fn paint_glyphs(
                         GLYPH_FG,
                     )
                 } else {
-                    let dot = if opts.unicode_glyphs {
-                        SPACE_GLYPH_UNICODE
-                    } else {
-                        SPACE_GLYPH
-                    };
-                    (dot, if guide { guide_fg } else { GLYPH_FG })
+                    (
+                        if opts.unicode_glyphs {
+                            SPACE_GLYPH_UNICODE
+                        } else {
+                            SPACE_GLYPH
+                        },
+                        GLYPH_FG,
+                    )
                 };
                 let pos = Position::new(area.x + x as u16, sy);
                 let Some(cell) = buf.cell_mut(pos) else {
@@ -1306,6 +1310,9 @@ pub fn paint_glyphs(
                 }
                 cell.set_symbol(glyph);
                 cell.fg = fg;
+                if guide && cell.bg == Color::Reset {
+                    cell.bg = guide_bg(active);
+                }
             }
         }
 
@@ -1330,22 +1337,23 @@ pub fn paint_glyphs(
                 if cell.symbol() != " " {
                     continue;
                 }
+                let active = active_guide == Some(g);
                 cell.set_symbol(GUIDE_GLYPH);
-                cell.fg = if active_guide == Some(g) {
-                    ACTIVE_GUIDE_FG
-                } else {
-                    GLYPH_FG
-                };
+                cell.fg = if active { ACTIVE_GUIDE_FG } else { GLYPH_FG };
+                if cell.bg == Color::Reset {
+                    cell.bg = guide_bg(active);
+                }
             }
         }
 
-        // Cursor line: a band across the whole pane, like VS Code.
+        // Cursor line: a band across the whole pane, like VS Code. It
+        // wins over the guide shade on its row.
         if opts.cursor_line && focused && srow.src_row == state.cursor.row {
             for x in 0..area.width {
                 let Some(cell) = buf.cell_mut(Position::new(area.x + x, sy)) else {
                     continue;
                 };
-                if cell.bg == Color::Reset {
+                if matches!(cell.bg, Color::Reset | GUIDE_BG | ACTIVE_GUIDE_BG) {
                     cell.bg = CURSOR_LINE_BG;
                 }
             }
@@ -1375,6 +1383,10 @@ pub fn paint_glyphs(
             }
         }
     }
+}
+
+fn guide_bg(active: bool) -> Color {
+    if active { ACTIVE_GUIDE_BG } else { GUIDE_BG }
 }
 
 /// Dim text drawn after a closed fold's header.

@@ -6,6 +6,63 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.6.0] — 2026-10-13
+
+**4.6.0** (minor): a debug panel you can read - the output is a full
+read-only vim viewer, the panel fits narrow terminals and resizes, and
+every key is on screen; indent guides are a shade under the dots.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.6.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. New `[editor] debug_panel_height`
+(14). In the debug panel: `<leader> d t` focuses the output, then the
+viewer keys (`/` search, `v` / `V` + `y` copy, `Y` all), `f` zooms, `=`
+/ `-` change the height, `Tab` cycles panes, `q` leaves; `<leader> o`
+hides it. `docs/plans/debugger-vs-vscode.md` is the feature-by-feature
+comparison with VS Code's debugger and the two slices that follow.
+
+### Fixed
+
+- **Indent guides are back as light shading, under the dots.** 4.5.0
+  let the whitespace dot win the guide column, so the dim guide bars
+  that shaded the indent region disappeared and indented code looked
+  like the rest. A guide is now a shaded column - the ruler's
+  `Indexed(235)` background, `Indexed(237)` on the cursor's own block -
+  under whatever the cell shows: the dots still count the spaces, and
+  the `│` stays only where no dot is drawn. The cursor band wins on its
+  row.
+
+### Changed
+
+- **The debug panel is readable.** Its Output pane is a read-only vim
+  view of the trace, like the HTTP response: `h j k l w b e`, `gg` /
+  `G`, counts, `PgUp` / `PgDn`, `/` `?` `n` `N`, `v` / `V` then `y`,
+  `yy`, `Y` for everything, with the colours per line kept. It follows
+  new output while the cursor is on the last line; move up and it stays
+  put, `G` follows again. New lines are appended in the poll, not
+  re-read every frame; the pane keeps the last 2000 lines (the trace's
+  in-memory ring is 500). `f` zooms it (`z` is the viewer's `zz` /
+  `za` prefix there; the other panes keep `z`), `y` is vim's operator
+  (`yy`) - `Y` copies the whole output, as `y` did before.
+- **The panel fits the terminal.** 140 columns and up: Stack | Output |
+  Watches | Variables as before; 80 to 139: the output and the focused
+  side pane (Variables when none), `Tab` brings the others in; under
+  80: the focused pane alone.
+- **Nothing about it is hidden.** A launch that opens the panel says on
+  the status line how to focus, read, copy, zoom, resize and hide it;
+  the titles name the keys (`<leader> d t focus | <leader> o hide`
+  unfocused); `?` (`F1` / `<leader> ?`) inside the panel opens on the
+  pane's keys (`Here: debug output` / `call stack` / `variables` /
+  `watches`). The leader works from a focused pane (`<leader> o` hides
+  the panel). `<leader> d t` is "focus debug output".
+
+### Added
+
+- **`[editor] debug_panel_height`** (14, at least 6): the rows the debug
+  panel opens with. **`=` / `-`** in a focused panel pane grow / shrink
+  it by 2 rows for the session (kept at 6 .. the body less 4).
+
 ## [4.5.0] — 2026-10-13
 
 **4.5.0** (minor): Python debugging finds debugpy the way VS Code does

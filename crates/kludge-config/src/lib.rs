@@ -486,7 +486,8 @@ pub struct EditorConfig {
     /// Whitespace glyphs: `"none"` / `"boundary"` (default) /
     /// `"trailing"` / `"selection"` / `"all"`.
     pub render_whitespace: String,
-    /// Draw `│` indent guides in leading whitespace.
+    /// Indent guides in leading whitespace: a shaded column under the
+    /// whitespace dots, a `│` where no dot is drawn.
     pub indent_guides: bool,
     /// Draw whitespace as `·` / `→` rather than ASCII `.` / `>`. Off by
     /// default: those are ambiguous-width and shift the pane border in
@@ -554,6 +555,9 @@ pub struct EditorConfig {
     /// `gq` reflows to this many columns (every editable buffer; the
     /// Editor reads it from here, the other hosts use the default 80).
     pub textwidth: usize,
+    /// Rows the debug panel opens with (at least 6). `=` / `-` in a
+    /// focused panel pane change it for the session.
+    pub debug_panel_height: u16,
 }
 
 /// `[editor] format_on_save`: off, on for every file, or on for the
@@ -627,6 +631,7 @@ impl Default for EditorConfig {
             breakindent: true,
             cursor_column: false,
             textwidth: 80,
+            debug_panel_height: 14,
         }
     }
 }
@@ -1587,7 +1592,8 @@ which_key_delay_ms = 300
 # terminal; on a light theme set the ones you don't want to false.
 # Whitespace glyphs: "none" | "boundary" | "trailing" | "selection" | "all".
 render_whitespace  = "boundary"
-# Draw `│` guides in leading whitespace.
+# Indent guides: a shaded column in leading whitespace, under the dots
+# (a `│` where no dot is drawn).
 indent_guides      = true
 # Whitespace as `·` / `→` instead of ASCII `.` / `>`. Prettier, but those
 # two are ambiguous-width: if your terminal gives them two cells the pane
@@ -1654,6 +1660,9 @@ breakindent        = true
 cursor_column      = false
 # gq (gqq, gqip, visual gq) reflows text to this width.
 textwidth          = 80
+# Rows the debug panel opens with (6 at least). = / - in a focused
+# panel pane grow / shrink it by 2 for the session.
+debug_panel_height = 14
 
 
 # Language servers (rust-analyzer, pyright, gopls, ...), one per
@@ -2479,6 +2488,7 @@ mod tests {
         assert_eq!((e.scrolloff, e.large_file_kb), (d.scrolloff, d.large_file_kb));
         assert_eq!(e.theme, d.theme);
         assert_eq!((d.textwidth, e.textwidth), (80, 80));
+        assert_eq!((d.debug_panel_height, e.debug_panel_height), (14, 14));
         let off: Config = toml::from_str("[editor]\ndiagnostic_text = \"off\"\n").unwrap();
         assert!(!off.editor.diagnostic_eol());
         let bad: Config = toml::from_str("[editor]\ndiagnostic_text = \"inline\"\n").unwrap();

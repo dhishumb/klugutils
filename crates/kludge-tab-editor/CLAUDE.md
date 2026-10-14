@@ -324,11 +324,12 @@ editor and the Notes editor keep the plain look.
   purpose: `·` / `→` are ambiguous-width and shifted the pane border on
   every indented row in terminals that draw them two cells wide.
   `[editor] unicode_whitespace_glyphs = true` brings them back.
-- `│` indent guides in leading whitespace; a blank line inside a block
-  carries the deeper neighbour's guides; the cursor's own block is
-  brighter. A guide column on a dotted space keeps the dot in the
-  guide's colour (dots count spaces as in VS Code); the `│` shows where
-  no glyph does.
+- Indent guides in leading whitespace: a guide is a shaded column under
+  the dots (`Indexed(235)`, the cursor's own block `Indexed(237)`); a
+  blank line inside a block carries the deeper neighbour's guides. The
+  dots keep counting the spaces as in VS Code; a `│` is drawn only where
+  no glyph is (whitespace glyphs off, a blank line). The cursor band
+  wins on its row.
 - The cursor's row is banded across the full pane width (focused panes
   only).
 - Trailing whitespace gets a dark-red tint — except on the cursor row
@@ -534,10 +535,47 @@ section and the normal-mode Here row say so. Tests:
 `debug_flow_tests::a_breakpoint_hit_in_the_editor_brings_it_forward_from_the_http_tab`
 (a real adapter process: a Python fake over stdio).
 
+**The debug panel** (`render_dap_panel`, below the buffers): height
+`[editor] debug_panel_height` (14), `=` / `-` in a focused pane +-2 rows
+for the session (`dap_resize_panel`, clamped 6 .. body - 4 by
+`dap_panel_rows`; a reload resets it only when the setting changed).
+Columns by the panel's width (`dap_panel_columns`): 140+ Stack | Output
+| Watches | Variables; 80..139 Output | the focused side pane
+(Variables when none; 40% clamped 30..60; its title says `Tab next pane`
+while a pane has the keys); under 80 the focused pane alone (Output when
+none). `<leader> d z` / `z` (`f` in the Output pane) zooms. **The
+Output pane is a stock viewer**: `dap_output: ViewerPane` over a
+`JsonDoc` of the trace, the whole read-only vocabulary (`dap_output_key`
+feeds it; yanks go to the tab's `registers`; `Esc` / `q` / `Tab` are
+what it passes back), the mode label in the title. `poll` ->
+`sync_dap_output` appends what `DapTrace::lines_since(dap_trace_seen)`
+reports - only the new lines, never in `render`; `dropped` (a burst
+bigger than the 500-line ring between two polls) rebuilds from the ring
+at the tail; past `DAP_OUTPUT_MAX_LINES` (2000) the oldest go (to 1500)
+when nothing is selected or half typed. It follows the tail while the
+cursor is on the last line (`dap_output_follow`): `k` stops it, `G`
+resumes it, leaving the panel resumes it. Per-line colours come through
+`ViewerPane::render`'s row painter (`dap_trace_segs`). `z` is the
+viewer's chord prefix (`zz`, `za`) and `y` its operator (`yy`), so the
+Output pane zooms on `f` and copies everything on `Y`. The leader works
+from every focused pane (`<leader> o` hides the panel and drops the
+focus). A launch that opens the panel says how to use it
+(`DAP_PANEL_ANNOUNCE`); the unfocused title says `<leader> d t focus |
+<leader> o hide`. Here: `EDITOR_DAP_OUTPUT_HERE` / `_STACK_` /
+`_VARIABLES_` / `_WATCHES_HERE`. Tests (`dap_panel_tests`):
+`the_output_pane_answers_the_viewer_vocabulary`,
+`a_burst_past_the_ring_rebuilds_the_output`,
+`narrow_terminals_get_fewer_columns`, `equals_and_minus_resize_the_panel`,
+`launch_announces_the_panel_keys`, `help_here_lists_the_debug_panel_keys`,
+`debug_output_append_and_render_cost` (PROBE); glyph screens
+`editor:debug-output` (also `@200x40`, `@70x40`), `editor:debug-stack`.
+
 ## The `?` Here section (`EditorTab::here`)
 
 `hint_row` / `help_here` from one `HereKey` table per state, first match
-wins: a debug picker (`EDITOR_PICKER_HERE`), the popup
+wins: a debug picker (`EDITOR_PICKER_HERE`), a focused debug panel pane
+(`EDITOR_DAP_*_HERE`, titles `Here: debug output` / `call stack` /
+`variables` / `watches`), the popup
 (`EDITOR_POPUP_HERE`), the file tree's prompt
 (`EDITOR_TREE_PROMPT_HERE`), the location picker, the rename prompt,
 visual block, the explorer sidebar

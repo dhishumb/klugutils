@@ -556,13 +556,17 @@ to a snapshot taken before decorations existed.
   `Highlight` cannot change a symbol, so this needs a screen map:
   which source `(row, col)` each cell shows.
 
-**A whitespace glyph wins over a guide** (`paint_glyphs`). At a guide
-column a space that gets a glyph keeps its dot and takes the guide's
-colour (`ACTIVE_GUIDE_FG` on the cursor's block, else `GLYPH_FG`), so
-the dots count the spaces as VS Code's do; a tab keeps its arrow. The
-`│` is drawn only where no glyph applies: whitespace `none`, `trailing`
-/ `selection` outside their run, a blank line's guides past its end.
-Tests: `a_guide_column_keeps_its_dot_and_takes_the_guide_colour`,
+**A guide is a shaded column under the dots** (`paint_glyphs`). A cell
+holds one glyph, so the guide is a background: at a guide column the
+cell gets `GUIDE_BG` (`Indexed(235)`, the ruler's shade;
+`ACTIVE_GUIDE_BG`, `Indexed(237)`, on the cursor's block) when nothing
+painted its background. The glyph stays the whitespace glyph - a space
+its dot, a tab its arrow, both `GLYPH_FG` - so the dots count the spaces
+as VS Code's do; the `│` is drawn only where no glyph applies:
+whitespace `none`, `trailing` / `selection` outside their run, a blank
+line's guides past its end (those are shaded too). The cursor band is
+painted after and wins on its row (it overwrites the two guide shades,
+not other tints). Tests: `a_guide_column_keeps_its_dot_on_the_guide_shade`,
 `guides_still_draw_where_no_glyph_applies`.
 
 **The screen map replicates edtui's layout, and a test proves it.**

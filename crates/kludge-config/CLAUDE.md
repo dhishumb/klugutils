@@ -75,7 +75,8 @@ no-op.
   a warning otherwise), `git_signs` (`true`), `scrolloff` (4),
   `trim_trailing` (`false`), `large_file_kb` (2048; 0 = never), `theme`
   (`"dracula"`), `editorconfig` (`true`), `breakindent` (`true`),
-  `cursor_column` (`false`), `textwidth` (80) - test
+  `cursor_column` (`false`), `textwidth` (80), `debug_panel_height`
+  (14; the editor clamps it to 6 at least) - test
   `editor_pass_two_defaults`. New keys
   go in `EditorConfig`, its `Default`, `DEFAULT_TOML`'s `[editor]`
   block, and `editor_decoration_defaults` — that test keeps the three

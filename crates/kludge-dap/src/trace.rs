@@ -32,9 +32,29 @@ const IN_MEMORY_RING_CAPACITY: usize = 500;
 pub struct DapTrace {
     inner: Arc<Mutex<Option<std::fs::File>>>,
     /// In-memory tail. Same lines we write to the file, capped at
-    /// `IN_MEMORY_RING_CAPACITY` entries. Read by the editor on
-    /// every render tick via [`DapTrace::recent_lines`].
-    memory: Arc<Mutex<VecDeque<String>>>,
+    /// `IN_MEMORY_RING_CAPACITY` entries. The editor reads what is new
+    /// through [`DapTrace::lines_since`].
+    memory: Arc<Mutex<Ring>>,
+}
+
+#[derive(Default)]
+struct Ring {
+    lines: VecDeque<String>,
+    /// Lines ever pushed (the ring holds the last `lines.len()` of them).
+    pushed: u64,
+}
+
+/// What [`DapTrace::lines_since`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TraceTail {
+    /// Lines ever logged: pass it back as the next call's `seen`.
+    pub total: u64,
+    /// The lines logged after `seen`, oldest first - or, when `dropped`,
+    /// the whole ring.
+    pub lines: Vec<String>,
+    /// Some lines after `seen` rolled off the ring before this read, so
+    /// `lines` is the whole ring: a reader rebuilds from it.
+    pub dropped: bool,
 }
 
 impl DapTrace {
@@ -56,14 +76,17 @@ impl DapTrace {
         };
         Self {
             inner: Arc::new(Mutex::new(file)),
-            memory: Arc::new(Mutex::new(VecDeque::with_capacity(IN_MEMORY_RING_CAPACITY))),
+            memory: Arc::new(Mutex::new(Ring {
+                lines: VecDeque::with_capacity(IN_MEMORY_RING_CAPACITY),
+                pushed: 0,
+            })),
         }
     }
 
     pub fn disabled() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
-            memory: Arc::new(Mutex::new(VecDeque::new())),
+            memory: Arc::new(Mutex::new(Ring::default())),
         }
     }
 
@@ -75,10 +98,33 @@ impl DapTrace {
     /// Returns up to `cap` lines. Cheap (clones strings); the
     /// editor calls this every render tick.
     pub fn recent_lines(&self, cap: usize) -> Vec<String> {
-        let Ok(g) = self.memory.lock() else { return Vec::new() };
-        let len = g.len();
+        let g = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        let len = g.lines.len();
         let start = len.saturating_sub(cap);
-        g.range(start..).cloned().collect()
+        g.lines.range(start..).cloned().collect()
+    }
+
+    /// The lines logged since a reader had seen `seen` of them (a
+    /// `total` from an earlier call; 0 at first). Clones only the new
+    /// lines, unless some were lost to the ring (`dropped`).
+    pub fn lines_since(&self, seen: u64) -> TraceTail {
+        let g = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        let total = g.pushed;
+        let held = g.lines.len() as u64;
+        let first_held = total - held;
+        if seen > total || seen < first_held {
+            return TraceTail {
+                total,
+                lines: g.lines.iter().cloned().collect(),
+                dropped: true,
+            };
+        }
+        let skip = (seen - first_held) as usize;
+        TraceTail {
+            total,
+            lines: g.lines.range(skip..).cloned().collect(),
+            dropped: false,
+        }
     }
 
     fn log_raw(&self, prefix: &str, body: &str) {
@@ -104,13 +150,13 @@ impl DapTrace {
         // In-memory ring — always tracked, even when the file path
         // is None. Lets the editor surface trace lines without
         // needing the on-disk file.
-        if let Ok(mut g) = self.memory.lock() {
-            for line in staged {
-                if g.len() >= IN_MEMORY_RING_CAPACITY {
-                    g.pop_front();
-                }
-                g.push_back(line);
+        let mut g = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        for line in staged {
+            if g.lines.len() >= IN_MEMORY_RING_CAPACITY {
+                g.lines.pop_front();
             }
+            g.lines.push_back(line);
+            g.pushed += 1;
         }
     }
 
@@ -152,4 +198,45 @@ fn iso_now() -> String {
     // short avoids cluttering every line. Time-of-day + epoch ms is
     // plenty for protocol-trace forensics.
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `lines_since` hands back only what is new, and says when the ring
+    /// lost lines the reader never saw.
+    #[test]
+    fn lines_since_reads_the_new_lines_and_flags_a_drop() {
+        let t = DapTrace::disabled();
+        let first = t.lines_since(0);
+        assert_eq!(
+            (first.total, first.lines.len(), first.dropped),
+            (0, 0, false)
+        );
+        t.log_note("a");
+        t.log_note("b");
+        let tail = t.lines_since(0);
+        assert_eq!(tail.total, 2);
+        assert!(!tail.dropped);
+        assert!(tail.lines[0].ends_with(" a") && tail.lines[1].ends_with(" b"));
+        t.log_note("c");
+        let tail = t.lines_since(2);
+        assert_eq!((tail.total, tail.lines.len(), tail.dropped), (3, 1, false));
+        assert!(tail.lines[0].ends_with(" c"));
+        assert!(t.lines_since(3).lines.is_empty());
+
+        // More than the ring holds since the reader looked: a drop, and
+        // the whole ring comes back.
+        for i in 0..=IN_MEMORY_RING_CAPACITY {
+            t.log_note(&format!("x{i}"));
+        }
+        let tail = t.lines_since(3);
+        assert!(tail.dropped);
+        assert_eq!(tail.lines.len(), IN_MEMORY_RING_CAPACITY);
+        assert_eq!(tail.total, 4 + IN_MEMORY_RING_CAPACITY as u64);
+        // A reader exactly at the ring's first line has lost nothing.
+        let at = tail.total - IN_MEMORY_RING_CAPACITY as u64;
+        assert!(!t.lines_since(at).dropped);
+    }
 }

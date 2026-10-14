@@ -153,10 +153,10 @@ copies the path.
   per keystroke; the rest get the whole text, as before.
 - Whitespace shows as `.` (spaces) and `>` (tabs) in VS Code's
   `renderWhitespace` modes (`[editor] render_whitespace`, `boundary` by
-  default), with indent guides (`[editor] indent_guides`). Where a guide
-  column falls on a dotted space the dot stays and takes the guide's
-  colour (brighter on the cursor's own block), so the dots count the
-  spaces as VS Code's do - two for a two-space indent. The guide `│`
+  default), with indent guides (`[editor] indent_guides`). A guide is a
+  shaded column under the dots - a light background down the indent
+  level, brighter on the cursor's own block - so the dots still count
+  the spaces as VS Code's do (two for a two-space indent). A guide `│`
   shows only where no dot does: whitespace glyphs off, the `trailing` /
   `selection` modes outside their run, a blank line inside a block.
 
@@ -286,3 +286,19 @@ profile.
 `kludge debug vscode [dir]` prints the converted configurations as
 `[[launch]]` TOML, with the skipped ones as `#` comments, to paste into
 the `debug` document and edit there.
+
+**Reading the output.** A launch opens the debug panel under the
+buffers, and the status line says how to use it. `<leader> d t` gives
+the Output pane the keys: it is a read-only vim view of the adapter
+traffic and the program's output - `h j k l w b e`, `gg` / `G`, counts,
+`PgUp` / `PgDn`, `/` `?` `n` `N` to search, `v` / `V` then `y` to copy a
+selection, `yy` a line, `Y` everything. It follows new output while the
+cursor is on the last line; move up and it stays where you are, `G`
+follows again. `f` zooms the pane to the whole editor body, `=` / `-`
+make the panel taller / shorter (`[editor] debug_panel_height` is where
+it starts, 14 rows), `Tab` walks Stack, Variables, Watches and Output,
+`Esc` / `q` give the keys back and `<leader> o` hides the panel. On a
+narrow terminal the panel shows fewer columns: under 140 the output
+and the focused side pane, under 80 only the focused pane - `Tab`
+brings the others in. `F1` or `<leader> ?` in the panel opens the key
+help on the pane's keys (`?` there is the backward search).
