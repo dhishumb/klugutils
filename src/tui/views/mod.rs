@@ -3,13 +3,15 @@
 
 pub mod browse;
 pub mod dashboard;
+pub mod debug;
 pub mod draft_review;
 pub mod env_grid;
 pub mod launch;
 pub mod lint;
 pub mod project_detail;
-pub mod projects;
+pub mod run;
 pub mod settings;
+pub mod sidebar;
 
 use ratatui::{
     Frame,
@@ -19,17 +21,25 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use crate::tui::{theme::Theme, workspace::Workspace};
+use crate::tui::{
+    app::{KeyOutcome, SuspendJob},
+    msg::Msg,
+    theme::Theme,
+    workspace::{Shared, Workspace},
+};
 
-/// Tab indices, in the order the host pushes the views.
-pub const PROJECTS: usize = 0;
-pub const PROJECT: usize = 1;
-pub const ENV: usize = 2;
-pub const LAUNCH: usize = 3;
-pub const RUN: usize = 4;
-pub const LINT: usize = 5;
-pub const SETTINGS: usize = 6;
-pub const LOGS: usize = 7;
+/// Tab indices, in the order the host pushes the views. The first
+/// four are project tabs (they carry the projects sidebar); the rest
+/// are global.
+pub const APPS: usize = 0;
+pub const ENV: usize = 1;
+pub const DEBUG: usize = 2;
+pub const RUN: usize = 3;
+pub const LINT: usize = 4;
+pub const SETTINGS: usize = 5;
+pub const LOGS: usize = 6;
+/// How many leading tabs are project tabs.
+pub const PROJECT_TABS: usize = 4;
 
 /// Draw the workspace notice on the last row of `area` (if any) and
 /// return the rest.
@@ -67,4 +77,29 @@ pub fn empty_hint(f: &mut Frame, area: Rect, text: &str, theme: &Theme) {
         .centered(),
         rect,
     );
+}
+
+/// Open the configured editor on the selected project's root: a
+/// terminal editor suspends the TUI, a GUI one is spawned detached.
+pub(crate) fn open_editor(ws: &Shared) -> KeyOutcome<Msg> {
+    let w = ws.borrow();
+    let Some(root) = w.project().map(|p| p.root.clone()) else {
+        return KeyOutcome::Consumed;
+    };
+    let argv = w.cfg.editor_argv(&root, &[]);
+    let terminal = w.cfg.editor.terminal;
+    drop(w);
+    if terminal {
+        let job: SuspendJob<Msg> = Box::new(move || Msg::EditorDone {
+            files: Vec::new(),
+            error: crate::debug::editor::run_foreground(&argv),
+        });
+        return KeyOutcome::Suspend(job);
+    }
+    let mut w = ws.borrow_mut();
+    match crate::debug::editor::open_detached(&argv) {
+        Ok(()) => w.notice(format!("opened {}", argv.join(" "))),
+        Err(e) => w.error(format!("editor: {e}")),
+    }
+    KeyOutcome::Consumed
 }

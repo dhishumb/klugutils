@@ -336,7 +336,7 @@ fn project_view_edits_fields() {
     // Enter goes to the env grid.
     assert!(matches!(
         v.on_key(code(KeyCode::Enter)),
-        KeyOutcome::Goto(2)
+        KeyOutcome::Goto(issei::tui::views::ENV)
     ));
 }
 
@@ -582,5 +582,190 @@ mod browse {
             }
         }
         assert!(seeded.unwrap().ends_with("fixtures/"));
+    }
+}
+
+mod layout {
+    use super::*;
+    use issei::tui::{
+        msg::ConfirmId,
+        views::{debug::DebugView, project_detail::ProjectView, run::RunTab, sidebar::ProjectTab},
+    };
+
+    /// node-single plus rust-ws onboarded; the Apps tab wrapped as the
+    /// primary project tab.
+    fn two_projects() -> (tempfile::TempDir, Shared, EventBus<Msg>, ProjectTab) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        for f in ["node-single", "rust-ws"] {
+            let draft = detect::scan(&fixture(f), &Config::default()).unwrap();
+            issei::onboard::onboard(&db, draft).unwrap();
+        }
+        let ws = Workspace::with_db(db).unwrap().shared();
+        let bus: EventBus<Msg> = EventBus::new();
+        let inner = Box::new(ProjectView::new(ws.clone(), bus.sender()));
+        let tab = ProjectTab::new(ws.clone(), bus.sender(), inner, true);
+        (dir, ws, bus, tab)
+    }
+
+    #[test]
+    fn sidebar_tree_moves_the_selection_and_shares_focus() {
+        let (_d, ws, _bus, mut tab) = two_projects();
+        let text = frame(&mut tab, 120, 24);
+        assert!(text.contains("▾ node-single"), "{text}");
+        assert!(text.contains("▸ rust-ws"), "{text}");
+        assert!(text.contains("    web"), "{text}");
+        assert!(text.contains("a add  d del  r rescan"), "{text}");
+        assert!(ws.borrow().side.focus);
+
+        // j: onto the app row; the content shows that app.
+        tab.on_key(key('j'));
+        assert!(ws.borrow().side.on_app);
+        assert_eq!(ws.borrow().app().unwrap().app_id, "web");
+        // j again: the next project; its apps unfold, the first is shown.
+        tab.on_key(key('j'));
+        assert_eq!(ws.borrow().project().unwrap().slug, "rust-ws");
+        assert!(!ws.borrow().side.on_app);
+        let text = frame(&mut tab, 120, 24);
+        assert!(text.contains("▾ rust-ws"), "{text}");
+        assert!(text.contains("rust-ws — "), "{text}");
+        // k: back to node-single, whose tree folds rust-ws.
+        tab.on_key(key('k'));
+        assert_eq!(ws.borrow().project().unwrap().slug, "node-single");
+
+        // Tab hands the keys to the content: j there moves the app row
+        // (same selection), J moves the field cursor instead of the tree.
+        tab.on_key(code(KeyCode::Tab));
+        assert!(!ws.borrow().side.focus);
+        let text = frame(&mut tab, 120, 24);
+        assert!(text.contains("Tab: projects"), "{text}");
+        assert!(tab.hints().iter().any(|(k, _)| *k == "Tab"));
+        tab.on_key(code(KeyCode::Tab));
+        assert!(ws.borrow().side.focus);
+
+        // d asks before removing; the confirmation removes.
+        assert!(matches!(tab.on_key(key('d')), KeyOutcome::Overlay(_)));
+        tab.on_msg(&Msg::Confirm(
+            ConfirmId::DeleteProject("node-single".into()),
+            true,
+        ));
+        assert_eq!(ws.borrow().projects.len(), 1);
+        assert_eq!(ws.borrow().project().unwrap().slug, "rust-ws");
+        // a opens the browser.
+        assert!(matches!(tab.on_key(key('a')), KeyOutcome::Overlay(_)));
+    }
+
+    #[test]
+    fn non_primary_tab_leaves_project_messages_alone() {
+        let (_d, ws, bus, _tab) = two_projects();
+        let inner = Box::new(ProjectView::new(ws.clone(), bus.sender()));
+        let mut tab = ProjectTab::new(ws.clone(), bus.sender(), inner, false);
+        tab.on_msg(&Msg::Confirm(
+            ConfirmId::DeleteProject("node-single".into()),
+            true,
+        ));
+        assert_eq!(ws.borrow().projects.len(), 2);
+    }
+
+    #[test]
+    fn debug_tab_edits_settings_and_app_fields_and_writes_launch_json() {
+        // A private copy of the fixture, so `w` writes nowhere shared.
+        let repo = tempfile::tempdir().unwrap();
+        let src = fixture("node-single");
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), repo.path().join(e.file_name())).unwrap();
+            }
+        }
+        let store = tempfile::tempdir().unwrap();
+        let db = Db::open(store.path()).unwrap();
+        let draft = detect::scan(repo.path(), &Config::default()).unwrap();
+        issei::onboard::onboard(&db, draft).unwrap();
+        let ws = Workspace::with_db(db).unwrap().shared();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = DebugView::new(ws.clone(), bus.sender());
+        let text = frame(&mut v, 130, 30);
+        assert!(text.contains("editor command"), "{text}");
+        assert!(text.contains("node debug port base"), "{text}");
+        assert!(text.contains("debug kind"), "{text}");
+        assert!(text.contains("launch.json"), "{text}");
+        assert!(text.contains("pr: web (local)"), "{text}");
+
+        // Enter on a bool setting posts the toggle; the Settings tab saves.
+        v.on_key(key('j'));
+        v.on_key(key('j'));
+        assert!(matches!(
+            v.on_key(code(KeyCode::Enter)),
+            KeyOutcome::Consumed
+        ));
+        let mut toggled = None;
+        while let Some(ev) = bus.try_recv() {
+            if let UiEvent::App(Msg::Prompt(PromptId::Setting(i), Some(val))) = ev {
+                toggled = Some((i, val));
+            }
+        }
+        let (i, val) = toggled.expect("a Setting message");
+        assert_eq!(val, "true");
+        let mut settings = SettingsView::new(ws.clone(), bus.sender());
+        settings.on_msg(&Msg::Prompt(PromptId::Setting(i), Some(val)));
+        assert!(ws.borrow().cfg.editor.open_on_debug);
+
+        // The app's debug kind is an app field: e opens a prompt.
+        for _ in 0..10 {
+            v.on_key(key('j'));
+        }
+        assert!(matches!(v.on_key(key('e')), KeyOutcome::Overlay(_)));
+
+        // 2 switches the preview env; w writes the file into the repo.
+        v.on_key(key('2'));
+        let text = frame(&mut v, 130, 30);
+        assert!(text.contains("pr: web (dev)"), "{text}");
+        v.on_key(key('w'));
+        let path = repo.path().join(".vscode/launch.json");
+        assert!(path.exists(), "{:?}", ws.borrow().notice);
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["configurations"][0]["name"], "pr: web (dev)");
+        let slug = ws.borrow().project().unwrap().slug.clone();
+        assert!(store.path().join(format!("launch/{slug}.json")).exists());
+    }
+
+    #[test]
+    fn run_tab_shows_the_picker_then_the_dashboard() {
+        use issei::launch::{RunEvent, RunState};
+        let (_d, ws) = workspace();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = RunTab::new(ws.clone(), bus.sender());
+        let text = frame(&mut v, 120, 20);
+        assert!(text.contains("[x] web"), "{text}");
+        assert!(text.contains("Enter runs pre-flight"), "{text}");
+
+        // A run appears (as the engine would report it).
+        ws.borrow_mut().run = Some(RunState::new(
+            "node-single".into(),
+            EnvName::Local,
+            issei::model::Mode::Run,
+            100,
+        ));
+        v.on_msg(&Msg::Run(RunEvent::Planned { apps: vec![] }));
+        let text = frame(&mut v, 120, 20);
+        assert!(!text.contains("Enter runs pre-flight"), "{text}");
+        assert!(v.quit_guard().is_some());
+        // n is refused while active; after the run ends it goes back.
+        v.on_key(key('n'));
+        let text = frame(&mut v, 120, 20);
+        assert!(!text.contains("Enter runs pre-flight"), "{text}");
+        v.on_msg(&Msg::Run(RunEvent::Stopped {
+            restored: 0,
+            errors: vec![],
+        }));
+        assert!(v.hints().iter().any(|(k, _)| *k == "n"));
+        v.on_key(key('n'));
+        let text = frame(&mut v, 120, 20);
+        assert!(text.contains("Enter runs pre-flight"), "{text}");
+        // Esc returns to the finished run.
+        v.on_key(code(KeyCode::Esc));
+        let text = frame(&mut v, 120, 20);
+        assert!(!text.contains("Enter runs pre-flight"), "{text}");
     }
 }

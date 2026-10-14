@@ -1,4 +1,4 @@
-//! View 5: the running set — one row per app, the selected app's
+//! The running set (shown by the Run tab once a run starts) — one row per app, the selected app's
 //! output (or everything merged) beside it.
 
 use std::collections::VecDeque;
@@ -16,7 +16,7 @@ use crate::{
     launch::{AppStatus, Phase, RunEvent},
     model::{AppRole, DebugKind, Mode},
     tui::{
-        app::{KeyOutcome, SuspendJob, View},
+        app::{KeyOutcome, View},
         event::{LogLine, UiSender},
         msg::{ConfirmId, Msg},
         theme::Theme,
@@ -46,29 +46,6 @@ impl DashboardView {
             merged: false,
             filter_edit: None,
         }
-    }
-
-    fn open_editor(&mut self) -> KeyOutcome<Msg> {
-        let ws = self.ws.borrow();
-        let Some(root) = ws.project().map(|p| p.root.clone()) else {
-            return KeyOutcome::Consumed;
-        };
-        let argv = ws.cfg.editor_argv(&root, &[]);
-        let terminal = ws.cfg.editor.terminal;
-        drop(ws);
-        if terminal {
-            let job: SuspendJob<Msg> = Box::new(move || Msg::EditorDone {
-                files: Vec::new(),
-                error: crate::debug::editor::run_foreground(&argv),
-            });
-            return KeyOutcome::Suspend(job);
-        }
-        let mut ws = self.ws.borrow_mut();
-        match crate::debug::editor::open_detached(&argv) {
-            Ok(()) => ws.notice(format!("opened {}", argv.join(" "))),
-            Err(e) => ws.error(format!("editor: {e}")),
-        }
-        KeyOutcome::Consumed
     }
 
     fn attach_hint(&self) -> String {
@@ -391,7 +368,7 @@ impl View<Msg> for DashboardView {
                 self.sel = 0;
                 self.tail.follow();
             }
-            KeyCode::Char('o') => return self.open_editor(),
+            KeyCode::Char('o') => return super::open_editor(&self.ws),
             KeyCode::Char('c') => {
                 let hint = self.attach_hint();
                 self.ws.borrow_mut().notice(hint);

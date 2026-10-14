@@ -28,6 +28,28 @@ pub struct Workspace {
     pub run: Option<crate::launch::RunState>,
     /// The last plan started, for `R` (relaunch).
     pub last_plan: Option<crate::launch::LaunchPlan>,
+    /// The projects sidebar, shared by every project tab.
+    pub side: SideState,
+}
+
+/// Where the keyboard is on a project tab and what the sidebar cursor
+/// sits on. The selection itself is `sel_project` / `sel_app`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SideState {
+    /// `true`: keys go to the sidebar; `false`: to the tab's content.
+    pub focus: bool,
+    /// The cursor is on an app row (of the selected project) rather
+    /// than on the project row.
+    pub on_app: bool,
+}
+
+impl Default for SideState {
+    fn default() -> Self {
+        Self {
+            focus: true,
+            on_app: false,
+        }
+    }
 }
 
 pub type Shared = Rc<RefCell<Workspace>>;
@@ -53,6 +75,7 @@ impl Workspace {
             engine: None,
             run: None,
             last_plan: None,
+            side: SideState::default(),
         };
         ws.reload()?;
         Ok(ws)

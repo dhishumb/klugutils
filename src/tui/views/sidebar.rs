@@ -1,0 +1,462 @@
+//! The projects sidebar every project tab carries, and the tab wrapper
+//! that draws it beside a content view.
+//!
+//! The sidebar is a tree: one row per project, the selected project
+//! expanded to its apps. Moving the cursor *is* selecting: the content
+//! on the right follows at once. `Tab` moves the keyboard between the
+//! sidebar and the content; the focus is shared by every project tab
+//! (`Workspace::side`), so switching tabs keeps it.
+//!
+//! One wrapper (the `primary`, the Apps tab) also owns the project
+//! bookkeeping messages: a finished scan opens the review, a confirmed
+//! delete runs, the crash-recovery answer restores. Every tab sees every
+//! message, so only one may act.
+
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, List, ListItem, ListState, Paragraph},
+};
+
+use crate::tui::{
+    app::{KeyOutcome, View},
+    event::{LogLine, UiSender},
+    msg::{ConfirmId, Msg, PromptId},
+    theme::Theme,
+    widgets::{Confirm, Prompt, plain},
+    workspace::Shared,
+};
+
+use super::{browse::BrowseView, draft_review::DraftReview};
+
+/// Width of the sidebar column.
+const SIDEBAR_WIDTH: u16 = 26;
+
+/// One row of the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Project(usize),
+    App(usize, usize),
+}
+
+pub struct ProjectTab {
+    ws: Shared,
+    tx: UiSender<Msg>,
+    inner: Box<dyn View<Msg>>,
+    primary: bool,
+    pending: Option<Box<dyn View<Msg>>>,
+    scanning: bool,
+}
+
+impl ProjectTab {
+    /// Wrap `inner`. Exactly one tab is `primary` (see the module doc).
+    pub fn new(ws: Shared, tx: UiSender<Msg>, inner: Box<dyn View<Msg>>, primary: bool) -> Self {
+        Self {
+            ws,
+            tx,
+            inner,
+            primary,
+            pending: None,
+            scanning: false,
+        }
+    }
+
+    /// The tree, top to bottom.
+    fn rows(&self) -> Vec<Row> {
+        let ws = self.ws.borrow();
+        let mut rows = Vec::new();
+        for (pi, p) in ws.projects.iter().enumerate() {
+            rows.push(Row::Project(pi));
+            if pi == ws.sel_project {
+                rows.extend((0..p.apps.len()).map(|ai| Row::App(pi, ai)));
+            }
+        }
+        rows
+    }
+
+    fn cursor(&self) -> Option<usize> {
+        let ws = self.ws.borrow();
+        let want = if ws.side.on_app {
+            Row::App(ws.sel_project, ws.sel_app)
+        } else {
+            Row::Project(ws.sel_project)
+        };
+        drop(ws);
+        self.rows().iter().position(|r| *r == want)
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let rows = self.rows();
+        if rows.is_empty() {
+            return;
+        }
+        let cur = self.cursor().unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, rows.len() as isize - 1) as usize;
+        let mut ws = self.ws.borrow_mut();
+        match rows[next] {
+            Row::Project(pi) => {
+                ws.select_project(pi);
+                ws.side.on_app = false;
+            }
+            Row::App(pi, ai) => {
+                ws.select_project(pi);
+                ws.select_app(ai);
+                ws.side.on_app = true;
+            }
+        }
+    }
+
+    fn start_scan(&mut self, path: String) {
+        let path = PathBuf::from(shellexpand_home(&path));
+        let cfg = self.ws.borrow().cfg.clone();
+        let tx = self.tx.clone();
+        self.scanning = true;
+        std::thread::spawn(move || {
+            let r = crate::detect::scan(&path, &cfg).map_err(|e| e.to_string());
+            tx.app(Msg::Scanned(r));
+        });
+    }
+
+    fn rescan(&mut self) {
+        let mut ws = self.ws.borrow_mut();
+        let Some(p) = ws.project().cloned() else {
+            return;
+        };
+        let cfg = ws.cfg.clone();
+        match crate::onboard::rescan(&ws.db, &cfg, &p) {
+            Ok(report) => {
+                for n in &report.notes {
+                    tracing::info!("{}: {n}", p.slug);
+                }
+                ws.notice(format!(
+                    "rescanned `{}`: {} app(s), {} env value(s) added",
+                    p.slug, report.apps, report.env_rows
+                ));
+                let _ = ws.reload();
+                drop(ws);
+                self.tx.app(Msg::Reload);
+            }
+            Err(e) => ws.error(e.to_string()),
+        }
+    }
+
+    fn sidebar_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Char('g') | KeyCode::Home => self.move_cursor(isize::MIN / 2),
+            KeyCode::Char('G') | KeyCode::End => self.move_cursor(isize::MAX / 2),
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                let mut ws = self.ws.borrow_mut();
+                if ws.project().is_some() {
+                    ws.side.focus = false;
+                }
+            }
+            KeyCode::Char('a') => {
+                return KeyOutcome::Overlay(Box::new(BrowseView::new(
+                    self.ws.clone(),
+                    self.tx.clone(),
+                )));
+            }
+            KeyCode::Char('d') => {
+                let Some(slug) = self.ws.borrow().project().map(|p| p.slug.clone()) else {
+                    return KeyOutcome::Consumed;
+                };
+                let tx = self.tx.clone();
+                let id = ConfirmId::DeleteProject(slug.clone());
+                return KeyOutcome::Overlay(Box::new(Confirm::new(
+                    "remove project",
+                    format!(
+                        "Remove `{slug}` and its env values from the store? The repo is not touched."
+                    ),
+                    true,
+                    tx,
+                    move |yes| Some(Msg::Confirm(id.clone(), yes)),
+                )));
+            }
+            KeyCode::Char('r') => self.rescan(),
+            _ => return KeyOutcome::Pass,
+        }
+        KeyOutcome::Consumed
+    }
+
+    fn render_sidebar(&self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let ws = self.ws.borrow();
+        let focused = ws.side.focus;
+        let border = if focused { theme.accent } else { theme.muted };
+        let title = if self.scanning {
+            " projects (scanning…) "
+        } else {
+            " projects "
+        };
+        let block = Block::bordered()
+            .title(Span::styled(
+                title,
+                Style::default().fg(border).add_modifier(if focused {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            ))
+            .border_style(Style::default().fg(border));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if ws.projects.is_empty() {
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "no projects",
+                        Style::default().fg(theme.muted),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "a  add a repo",
+                        Style::default().fg(theme.muted),
+                    )),
+                ]),
+                inner,
+            );
+            return;
+        }
+        let [list_area, foot] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+        let width = list_area.width as usize;
+        let items: Vec<ListItem> = self
+            .rows()
+            .iter()
+            .map(|r| match *r {
+                Row::Project(pi) => {
+                    let p = &ws.projects[pi];
+                    let open = pi == ws.sel_project;
+                    let count = format!("{}", p.apps.len());
+                    let name_w = width.saturating_sub(2 + count.len() + 1);
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            if open { "▾ " } else { "▸ " },
+                            Style::default().fg(theme.muted),
+                        ),
+                        Span::styled(
+                            format!(
+                                "{:<w$}",
+                                crate::tui::text::truncate(&p.slug, name_w),
+                                w = name_w
+                            ),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!(" {count}"), Style::default().fg(theme.muted)),
+                    ]))
+                }
+                Row::App(_, ai) => {
+                    let a = &ws.projects[ws.sel_project].apps[ai];
+                    let style = if a.enabled {
+                        Style::default()
+                    } else {
+                        Style::default().fg(theme.muted)
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(
+                            crate::tui::text::truncate(&a.app_id, width.saturating_sub(4)),
+                            style,
+                        ),
+                    ]))
+                }
+            })
+            .collect();
+        let highlight = if focused {
+            Style::default().bg(theme.selection)
+        } else {
+            Style::default().fg(theme.accent)
+        };
+        let mut st = ListState::default().with_selected(self.cursor());
+        f.render_stateful_widget(
+            List::new(items).highlight_style(highlight),
+            list_area,
+            &mut st,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if focused {
+                    "a add  d del  r rescan"
+                } else {
+                    "Tab: projects"
+                },
+                Style::default().fg(theme.muted),
+            ))),
+            foot,
+        );
+    }
+}
+
+/// `~` and `~/` → home.
+pub(crate) fn shellexpand_home(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return format!("{}{rest}", home.to_string_lossy());
+    }
+    p.to_string()
+}
+
+impl View<Msg> for ProjectTab {
+    fn title(&self) -> &str {
+        self.inner.title()
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.ws.borrow().side.focus {
+            return vec![
+                ("j/k", "project / app"),
+                ("Enter", "open"),
+                ("a", "add"),
+                ("d", "remove"),
+                ("r", "rescan"),
+                ("Tab", "content"),
+            ];
+        }
+        let mut h = self.inner.hints();
+        h.push(("Tab", "projects"));
+        h
+    }
+
+    fn captures_input(&self) -> bool {
+        !self.ws.borrow().side.focus && self.inner.captures_input()
+    }
+
+    fn take_overlay(&mut self) -> Option<Box<dyn View<Msg>>> {
+        self.pending.take().or_else(|| self.inner.take_overlay())
+    }
+
+    fn quit_guard(&self) -> Option<String> {
+        self.inner.quit_guard()
+    }
+
+    fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let [side, content] = Layout::horizontal([
+            Constraint::Length(SIDEBAR_WIDTH.min(area.width / 3)),
+            Constraint::Min(10),
+        ])
+        .areas(area);
+        self.render_sidebar(f, side, theme);
+        self.inner.render(f, content, theme);
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        // Tab always swaps focus, unless the content is typing.
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && !(self.inner.captures_input() && !self.ws.borrow().side.focus)
+        {
+            let mut ws = self.ws.borrow_mut();
+            ws.side.focus = !ws.side.focus;
+            return KeyOutcome::Consumed;
+        }
+        if self.ws.borrow().side.focus {
+            if !plain(&key) {
+                return KeyOutcome::Pass;
+            }
+            return self.sidebar_key(key);
+        }
+        self.inner.on_key(key)
+    }
+
+    fn on_paste(&mut self, s: &str) -> bool {
+        self.inner.on_paste(s)
+    }
+
+    fn on_log(&mut self, line: &LogLine) -> bool {
+        self.inner.on_log(line)
+    }
+
+    fn on_tick(&mut self) {
+        self.inner.on_tick();
+    }
+
+    fn poll(&mut self) -> bool {
+        self.inner.poll()
+    }
+
+    fn on_msg(&mut self, msg: &Msg) -> bool {
+        let inner = self.inner.on_msg(msg);
+        if !self.primary {
+            return inner;
+        }
+        let own = match msg {
+            Msg::Prompt(PromptId::AddProjectPath, Some(path)) if !path.trim().is_empty() => {
+                self.start_scan(path.trim().to_string());
+                true
+            }
+            Msg::AskPath(initial) => {
+                let tx = self.tx.clone();
+                self.pending = Some(Box::new(
+                    Prompt::new("add project: repo path", initial.clone(), tx, |v| {
+                        Some(Msg::Prompt(PromptId::AddProjectPath, v))
+                    })
+                    .hint("the repo root; apps and env samples are detected under it"),
+                ));
+                true
+            }
+            Msg::Scanned(result) => {
+                self.scanning = false;
+                match result {
+                    Ok(draft) if draft.apps.is_empty() => {
+                        self.ws.borrow_mut().error(format!(
+                            "no apps found under {} ({})",
+                            draft.root.display(),
+                            draft.notes.join("; ")
+                        ));
+                    }
+                    Ok(draft) => {
+                        self.pending = Some(Box::new(DraftReview::new(
+                            draft.clone(),
+                            self.ws.clone(),
+                            self.tx.clone(),
+                        )));
+                    }
+                    Err(e) => self.ws.borrow_mut().error(e.clone()),
+                }
+                true
+            }
+            Msg::Confirm(ConfirmId::DeleteProject(slug), true) => {
+                let mut ws = self.ws.borrow_mut();
+                match ws.db.delete_project(slug) {
+                    Ok(_) => ws.notice(format!("removed `{slug}`")),
+                    Err(e) => ws.error(e.to_string()),
+                }
+                let _ = ws.reload();
+                ws.side.on_app = false;
+                drop(ws);
+                self.tx.app(Msg::Reload);
+                true
+            }
+            Msg::Confirm(ConfirmId::RestoreBackups, true) => {
+                let mut ws = self.ws.borrow_mut();
+                match crate::launch::envwrite::restore_open_runs(&ws.db) {
+                    Ok((n, errors)) if errors.is_empty() => {
+                        ws.notice(format!("restored {n} .env file(s)"))
+                    }
+                    Ok((n, errors)) => {
+                        ws.error(format!("restored {n}; errors: {}", errors.join(", ")))
+                    }
+                    Err(e) => ws.error(e.to_string()),
+                }
+                true
+            }
+            Msg::Reload => {
+                // A removed project or app may leave the cursor past the end.
+                let mut ws = self.ws.borrow_mut();
+                if ws.app().is_none() {
+                    ws.side.on_app = false;
+                }
+                true
+            }
+            _ => false,
+        };
+        own || inner
+    }
+}

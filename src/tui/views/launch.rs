@@ -1,4 +1,5 @@
-//! View 4: pick apps, env and mode; pre-flight; start.
+//! The launch picker (the Run tab before a run): apps, env, mode;
+//! pre-flight; start.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -177,7 +178,7 @@ impl View<Msg> for LaunchView {
         let ws = self.ws.borrow();
         let area = with_notice(f, area, &ws, theme);
         let Some(p) = ws.project() else {
-            empty_hint(f, area, "no project selected — pick one in Projects", theme);
+            empty_hint(f, area, "no projects yet — press a to add one", theme);
             return;
         };
         let [left, right] =
@@ -219,7 +220,7 @@ impl View<Msg> for LaunchView {
                 .highlight_style(Style::default().bg(theme.selection))
                 .block(
                     Block::bordered()
-                        .title(format!(" {} — apps ", p.slug))
+                        .title(" pick apps ")
                         .border_style(Style::default().fg(theme.muted)),
                 ),
             left,

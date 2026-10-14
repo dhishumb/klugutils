@@ -59,7 +59,7 @@ impl DraftReview {
                 }
                 drop(ws);
                 self.tx.app(Msg::Reload);
-                KeyOutcome::Goto(super::PROJECT)
+                KeyOutcome::Goto(super::APPS)
             }
             Err(e) => {
                 ws.error(e.to_string());

@@ -6,8 +6,17 @@ One place for every project's `local` / `dev` / `qa` / `prod` env values,
 and a launcher that brings a set of apps up together or not at all.
 
 ```
- issei   1 projects   2 project   3 env   4 launch   5 run   6 lint   7 settings   8 logs
+ issei   1 apps   2 env   3 debug   4 run   │  5 lint   6 settings   7 logs
+┌ projects ────────┐┌ payments — apps ───────────────────────────────────────┐
+│▾ payments      2 ││    app      kind    role     dir       port       run  │
+│    api         │ ││on  api      python  service  api       PORT=8000  uv … │
+│    web         │ ││on  web      node    service  web       PORT=3000  npm …│
+│▸ billing       3 ││                                                        │
 ```
+
+The projects list is always on the left; the tabs on its right belong to
+the selected project (apps, env, debug, run). Lint, settings and logs are
+global.
 
 - **Onboard** a repo from inside the TUI: `a` opens a directory browser
   (it starts where you launched issei, or where you left it), each
@@ -45,11 +54,22 @@ See [INSTALL.md](INSTALL.md) for the tarball path and troubleshooting.
 cd ~/src && issei               # the TUI; an empty store opens the browser right here
 ```
 
-Everything is done from inside: `a` browses for a repo to add, the Project
-view edits commands, the Env grid holds the values, Launch and Run start
-and watch the apps, Lint checks hygiene, Settings holds the editor and
-timeouts. `?` shows the keys of the current view. Plain keys only, no
-Alt/Ctrl chords (except Ctrl-C to quit), so it works under zellij and tmux.
+Everything is done from inside. The projects list on the left is a tree
+(`j/k` walks projects and their apps, and the tabs follow the cursor);
+`a` there browses for a repo to add, `d` removes one, `r` rescans. `Tab`
+moves the keyboard between the list and the tab's content.
+
+| Tab | What |
+|---|---|
+| **1 apps** | the project's apps and the selected app's commands, port key, sample, role |
+| **2 env** | the selected app's keys × local / dev / qa / prod |
+| **3 debug** | editor, debug ports, the selected app's debugger fields, the `launch.json` entries (`w` writes them now) |
+| **4 run** | pick apps, env and mode; pre-flight; then the running set with its output |
+| **5 lint** | hygiene findings across every project; Enter jumps to the cell |
+| **6 settings** | everything else: timeouts, sample names, masking |
+
+`?` shows the keys of the current tab. Plain keys only, no Alt/Ctrl
+chords (except Ctrl-C to quit), so it works under zellij and tmux.
 
 The same things exist as subcommands for scripts and CI-less automation:
 
@@ -69,11 +89,12 @@ issei restore                   # put back .env files a crashed run left behind
    its environment as well (loaders that do not override existing vars
    see the same values).
 3. Services are probed on their port; tasks must exit 0. When everything
-   is up, the Run view says *all up*.
-4. The first failure, a `q`, or `x` in the Run view sends SIGTERM to every
+   is up, the Run tab says *all up*.
+4. The first failure, a `q`, or `x` in the Run tab sends SIGTERM to every
    group, SIGKILL after the grace period, then restores the `.env` files.
 
-Commands are detected per app kind and editable in the Project view.
+Commands are detected per app kind and editable on the Apps tab (debugger
+commands on the Debug tab).
 Placeholders: `{port}`, `{debug_port}`, `{env}`, `{app_dir}`, `{root}`,
 `{target_dir}`. A leading `KEY=value` token sets an environment variable,
 like `env`.
@@ -90,7 +111,9 @@ In debug mode issei starts:
 | Rust | `cargo build` then the dev binary | `lldb` attach by pid |
 
 Entries are named `pr: <app> (<env>)` plus a compound `pr: all (<env>)`;
-a later run replaces only those and keeps your own. The same file works
+a later run replaces only those and keeps your own. The Debug tab shows
+the entries and `w` writes them before any run (an lldb entry then asks
+the editor to pick the process), so the editor side is ready in advance. The same file works
 in neovim:
 
 ```lua

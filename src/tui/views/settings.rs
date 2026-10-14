@@ -25,19 +25,19 @@ use crate::{
 use super::with_notice;
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Text,
     Bool,
     Number,
     List,
 }
 
-struct Field {
-    label: &'static str,
-    kind: Kind,
-    help: &'static str,
-    get: fn(&Config) -> String,
-    set: fn(&mut Config, &str) -> Result<(), String>,
+pub(crate) struct Field {
+    pub(crate) label: &'static str,
+    pub(crate) kind: Kind,
+    pub(crate) help: &'static str,
+    pub(crate) get: fn(&Config) -> String,
+    pub(crate) set: fn(&mut Config, &str) -> Result<(), String>,
 }
 
 fn num<T: std::str::FromStr>(v: &str) -> Result<T, String>
@@ -47,11 +47,11 @@ where
     v.trim().parse().map_err(|e| format!("{e}"))
 }
 
-fn bool_of(v: &str) -> bool {
+pub(crate) fn bool_of(v: &str) -> bool {
     matches!(v.trim(), "true" | "yes" | "1" | "on")
 }
 
-const FIELDS: &[Field] = &[
+pub(crate) const FIELDS: &[Field] = &[
     Field {
         label: "editor command",
         kind: Kind::Text,
@@ -223,6 +223,15 @@ const FIELDS: &[Field] = &[
         },
     },
 ];
+
+/// The index of the setting labelled `label` (the Debug tab edits a
+/// few of them in place).
+pub(crate) fn field_index(label: &str) -> usize {
+    FIELDS
+        .iter()
+        .position(|f| f.label == label)
+        .unwrap_or_else(|| panic!("no setting labelled {label}"))
+}
 
 pub struct SettingsView {
     ws: Shared,

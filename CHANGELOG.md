@@ -5,8 +5,21 @@ All notable changes to issei are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Layout**: the projects list is a sidebar on every project tab (a
+  tree of projects and their apps; moving the cursor selects, `Tab`
+  swaps focus with the content). The tabs are now *apps, env, debug,
+  run* for the selected project, then *lint, settings, logs*. The old
+  Projects, Project, Launch and Run tabs are folded into these.
+- **Debug tab** (new): editor, debug ports, the selected app's debugger
+  fields and the `launch.json` entries in one place; `w` writes the
+  entries before any run (lldb entries use `${command:pickProcess}`
+  until a run supplies the pid).
+- **Run tab**: the launch picker until a run starts, then the dashboard;
+  `n` on a finished run returns to the picker.
+
 ### Added
-- **Project browser**: `a` in Projects opens a directory browser instead
+- **Project browser**: `a` in the projects sidebar opens a directory browser instead
   of a path prompt. It starts where issei was launched (or where you
   left it last time; *browser start dir* in Settings), tags each
   directory with what issei sees (`git node py rust locust`) and whether

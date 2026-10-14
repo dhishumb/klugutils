@@ -205,6 +205,9 @@ pub struct App<M> {
     backlog: bool,
     /// A job a view asked to run outside the TUI; the loop takes it.
     suspend: Option<SuspendJob<M>>,
+    /// Draw a divider in the tab bar after this many tabs (issei
+    /// addition: project tabs | global tabs).
+    tab_divider: Option<usize>,
 }
 
 /// Loop settings.
@@ -290,7 +293,14 @@ impl<M: Send + 'static> App<M> {
             quit: false,
             backlog: false,
             suspend: None,
+            tab_divider: None,
         }
+    }
+
+    /// Draw a divider in the tab bar after the first `n` tabs. (issei
+    /// addition.)
+    pub fn set_tab_divider(&mut self, n: usize) {
+        self.tab_divider = Some(n);
     }
 
     /// The job a view asked for with [`KeyOutcome::Suspend`], if any.
@@ -656,6 +666,9 @@ impl<M: Send + 'static> App<M> {
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         )];
         for (i, v) in self.views.iter().enumerate() {
+            if self.tab_divider == Some(i) {
+                spans.push(Span::styled("  │", Style::default().fg(t.muted)));
+            }
             let label = format!(" {} {} ", i + 1, v.title());
             let style = if i == self.active {
                 Style::default()

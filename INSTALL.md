@@ -64,10 +64,10 @@ issei runs the project's own tools; it installs nothing:
   originals back (the TUI offers the same on its next start). The
   originals sit beside them as `.env.issei.bak`.
 - **Pre-flight says a port is in use** — something else listens on it;
-  change the value in the Env grid or stop the other process.
+  change the value on the Env tab or stop the other process.
 - **Debug attach fails for a `vite` / `next` app** — the inspector went
   through `NODE_OPTIONS` and the package manager grabbed the port. Set a
-  direct debug command in the Project view (`e` on *debug*), e.g.
+  direct debug command on the Debug tab (`e` on *debug*), e.g.
   `node --inspect=127.0.0.1:{debug_port} node_modules/vite/bin/vite.js`.
 - **lldb attach refused on macOS** — allow Developer Tools access when
   prompted (or `DevToolsSecurity -enable`), or turn on *rust launch

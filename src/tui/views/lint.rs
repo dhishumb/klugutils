@@ -198,6 +198,7 @@ impl View<Msg> for LintView {
                     .position(|a| a.app_id == x.app_id)
                 {
                     ws.select_app(ai);
+                    ws.side.on_app = true;
                 }
                 ws.jump = Some((x.env.unwrap_or(crate::model::EnvName::Local), x.key.clone()));
                 return KeyOutcome::Goto(super::ENV);

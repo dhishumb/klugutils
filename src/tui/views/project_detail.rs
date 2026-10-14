@@ -1,4 +1,5 @@
-//! View 2: the selected project's apps and the selected app's commands.
+//! Apps tab: the selected project's apps and the selected app's
+//! commands (its debugger fields live on the Debug tab).
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -25,7 +26,7 @@ use super::{empty_hint, with_notice};
 
 /// The editable fields, in display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Field {
+pub(crate) enum Field {
     Name,
     Dir,
     Kind,
@@ -44,7 +45,9 @@ enum Field {
     RequiredKeys,
 }
 
-const FIELDS: [Field; 16] = [
+/// Every editable field; `PromptId::AppField(i)` indexes this. The
+/// Apps tab shows the first [`APP_FIELDS`], the Debug tab the rest.
+pub(crate) const FIELDS: [Field; 16] = [
     Field::Name,
     Field::Dir,
     Field::Kind,
@@ -56,15 +59,18 @@ const FIELDS: [Field; 16] = [
     Field::DefaultPort,
     Field::Run,
     Field::Test,
+    Field::RequiredKeys,
     Field::Debug,
     Field::DebugPre,
     Field::DebugKind,
     Field::DebugProgram,
-    Field::RequiredKeys,
 ];
 
+/// How many of [`FIELDS`] the Apps tab shows.
+pub(crate) const APP_FIELDS: usize = 12;
+
 impl Field {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Field::Name => "name",
             Field::Dir => "dir",
@@ -85,7 +91,7 @@ impl Field {
         }
     }
 
-    fn get(self, a: &App) -> String {
+    pub(crate) fn get(self, a: &App) -> String {
         match self {
             Field::Name => a.name.clone(),
             Field::Dir => a.dir.display().to_string(),
@@ -111,7 +117,7 @@ impl Field {
     }
 
     /// Apply a typed value; an error names what was wrong.
-    fn set(self, a: &mut App, v: &str) -> Result<(), String> {
+    pub(crate) fn set(self, a: &mut App, v: &str) -> Result<(), String> {
         let v = v.trim();
         let opt = |s: &str| (!s.is_empty()).then(|| s.to_string());
         match self {
@@ -153,7 +159,7 @@ impl Field {
         Ok(())
     }
 
-    fn hint(self) -> &'static str {
+    pub(crate) fn hint(self) -> &'static str {
         match self {
             Field::Kind => "node | python | rust | locust | custom",
             Field::Role => "service (opens a port) | task (exits 0)",
@@ -202,7 +208,7 @@ impl ProjectView {
 
 impl View<Msg> for ProjectView {
     fn title(&self) -> &str {
-        "project"
+        "apps"
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
@@ -210,11 +216,11 @@ impl View<Msg> for ProjectView {
             ("j/k", "app"),
             ("J/K", "field"),
             ("e", "edit field"),
-            ("Enter", "env grid"),
+            ("Enter", "env"),
             ("v", "service/task"),
             ("x", "enable"),
             ("s", "re-sync sample"),
-            ("l", "launch"),
+            ("l", "run"),
         ]
     }
 
@@ -222,7 +228,7 @@ impl View<Msg> for ProjectView {
         let ws = self.ws.borrow();
         let area = with_notice(f, area, &ws, theme);
         let Some(p) = ws.project() else {
-            empty_hint(f, area, "no project selected — pick one in Projects", theme);
+            empty_hint(f, area, "no projects yet — press a to add one", theme);
             return;
         };
         let apps_h = (p.apps.len() as u16 + 3).min(area.height / 2).max(4);
@@ -285,7 +291,7 @@ impl View<Msg> for ProjectView {
             .border_style(Style::default().fg(theme.muted));
         let inner = block.inner(bottom);
         f.render_widget(block, bottom);
-        let lines: Vec<Line> = FIELDS
+        let lines: Vec<Line> = FIELDS[..APP_FIELDS]
             .iter()
             .enumerate()
             .map(|(i, fld)| {
@@ -325,7 +331,7 @@ impl View<Msg> for ProjectView {
                 KeyOutcome::Consumed
             }
             KeyCode::Char('J') => {
-                self.field = (self.field + 1).min(FIELDS.len() - 1);
+                self.field = (self.field + 1).min(APP_FIELDS - 1);
                 KeyOutcome::Consumed
             }
             KeyCode::Char('K') => {
@@ -339,7 +345,7 @@ impl View<Msg> for ProjectView {
                     KeyOutcome::Consumed
                 }
             }
-            KeyCode::Char('l') => KeyOutcome::Goto(super::LAUNCH),
+            KeyCode::Char('l') => KeyOutcome::Goto(super::RUN),
             KeyCode::Char('v') => {
                 self.update_app(|a| {
                     a.role = match a.role {

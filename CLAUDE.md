@@ -28,7 +28,7 @@ subcommand) for the orchestrator tests; they need loopback TCP.
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
 | `launch/` | `plan` → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
 | `debug/` | `launch.json` attach entries (JSONC-tolerant merge), editor hook |
-| `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor), `workspace` (shared state), `msg`, `views/` |
+| `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the four project tabs (`project_detail`, `env_grid`, `debug`, `run` = `launch` + `dashboard`) around the projects tree; `lint`, `settings` and the log view are global |
 | `cli`, `fake` | subcommands; stand-in apps for tests |
 
 ## Architecture rules
@@ -46,6 +46,11 @@ subcommand) for the orchestrator tests; they need loopback TCP.
 - Nothing may write to stdout/stderr while the alternate screen is up.
   Log through `tracing`; `TuiLogLayer` routes it to the Logs view and
   `logs/issei.log` gets WARN+ (`ISSEI_LOG` overrides).
+- The projects sidebar (`views::sidebar::ProjectTab`) is the only place
+  that adds, removes or rescans projects, and only the *primary* wrapper
+  (the Apps tab) acts on those messages, since every tab sees every
+  message. Selection and focus live in `Workspace` (`sel_project`,
+  `sel_app`, `side`), never in a view.
 - Views never block: disk, network and child processes belong in an
   engine that posts a `Msg` back. Dialogs opened from a message handler
   go through `take_overlay`.

@@ -7,8 +7,8 @@ use crate::tui::{
     App, EventBus, RunOpts, Theme, TuiLogLayer,
     msg::Msg,
     views::{
-        dashboard::DashboardView, env_grid::EnvGridView, launch::LaunchView, lint::LintView,
-        project_detail::ProjectView, projects::ProjectsView, settings::SettingsView,
+        PROJECT_TABS, debug::DebugView, env_grid::EnvGridView, lint::LintView,
+        project_detail::ProjectView, run::RunTab, settings::SettingsView, sidebar::ProjectTab,
     },
     widgets::LogView,
     workspace::Workspace,
@@ -30,14 +30,31 @@ pub fn run_tui() -> anyhow::Result<()> {
         w.engine = Some(crate::tui::engine::Engine::start(tx.clone(), root)?);
     }
     let mut app = App::new(bus, Theme::default());
-    app.push_view(Box::new(ProjectsView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(ProjectView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(EnvGridView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(LaunchView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(DashboardView::new(ws.clone(), tx.clone())));
+    // Project tabs carry the projects sidebar; the Apps tab is the one
+    // that handles project bookkeeping messages (see `views::sidebar`).
+    let project_tab = |inner: Box<dyn crate::tui::View<Msg>>, primary: bool| {
+        Box::new(ProjectTab::new(ws.clone(), tx.clone(), inner, primary))
+    };
+    app.push_view(project_tab(
+        Box::new(ProjectView::new(ws.clone(), tx.clone())),
+        true,
+    ));
+    app.push_view(project_tab(
+        Box::new(EnvGridView::new(ws.clone(), tx.clone())),
+        false,
+    ));
+    app.push_view(project_tab(
+        Box::new(DebugView::new(ws.clone(), tx.clone())),
+        false,
+    ));
+    app.push_view(project_tab(
+        Box::new(RunTab::new(ws.clone(), tx.clone())),
+        false,
+    ));
     app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(LogView::new("logs")));
+    app.set_tab_divider(PROJECT_TABS);
     tracing::info!(
         "issei {} — store {}",
         env!("CARGO_PKG_VERSION"),
