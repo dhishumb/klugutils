@@ -15,9 +15,8 @@
 #
 # Single-platform only — builds for the host triple. A user on a
 # different OS / arch builds from source via `cargo build --release`
-# or runs this script on their own machine. Multi-platform automation
-# is a future GitHub Actions workflow; this script is the manual /
-# local path.
+# or runs this script on their own machine. There is no CI; this script
+# is the only release path.
 #
 # Usage:
 #   ./scripts/release.sh                # build + stage + tar; no upload

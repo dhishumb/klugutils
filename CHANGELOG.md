@@ -42,5 +42,4 @@ First usable version.
   sample names, masking, rust launch fallback.
 - Vendored ratatui shell from sono-tui with `Suspend`, `Goto`,
   `take_overlay` and `quit_guard` additions; `scripts/install.sh` /
-  `scripts/release.sh` in the kludge style; CI (fmt, clippy, tests on
-  macOS and Ubuntu).
+  `scripts/release.sh` in the kludge style.

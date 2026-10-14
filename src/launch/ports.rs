@@ -91,7 +91,14 @@ mod tests {
         assert!(!is_free(port));
         assert!(tcp_open(port, Duration::from_millis(200)));
         drop(l);
-        assert!(is_free(port));
+        // The kernel may hold the port briefly after close; give it a moment.
+        let freed = (0..40).any(|_| {
+            is_free(port) || {
+                std::thread::sleep(Duration::from_millis(50));
+                false
+            }
+        });
+        assert!(freed, "port {port} still busy after the listener closed");
         assert!(!tcp_open(port, Duration::from_millis(200)));
     }
 

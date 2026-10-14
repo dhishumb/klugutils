@@ -13,7 +13,8 @@ says what it does for users; the CHANGELOG says what changed.
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-Every change leaves this green. CI runs the same on macOS and Ubuntu.
+Every change leaves this green. There is no CI: the repo is private and
+teammates clone and build it, so run the loop locally before pushing.
 `cargo test` spawns real processes (the hidden `issei fake …`
 subcommand) for the orchestrator tests; they need loopback TCP.
 
