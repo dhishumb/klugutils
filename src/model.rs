@@ -1,1 +1,269 @@
 //! Domain types shared by the store, detection, launch and the views.
+//!
+//! Enums are stored in SQLite as their lowercase names (`Display` /
+//! `FromStr`), so renaming a variant is a migration.
+
+use std::{fmt, path::PathBuf, str::FromStr};
+
+use serde::{Deserialize, Serialize};
+
+/// The four environments every app has values for, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvName {
+    Local,
+    Dev,
+    Qa,
+    Prod,
+}
+
+impl EnvName {
+    pub const ALL: [EnvName; 4] = [EnvName::Local, EnvName::Dev, EnvName::Qa, EnvName::Prod];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvName::Local => "local",
+            EnvName::Dev => "dev",
+            EnvName::Qa => "qa",
+            EnvName::Prod => "prod",
+        }
+    }
+
+    /// `local.env`, the name used when exporting to disk.
+    pub fn file_name(self) -> String {
+        format!("{}.env", self.as_str())
+    }
+}
+
+/// What a detected app is built with; decides the default commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppKind {
+    Node,
+    Python,
+    Rust,
+    Locust,
+    Custom,
+}
+
+/// A service opens a port and stays up; a task runs to completion and
+/// counts as ready when it exits 0 (tests, headless locust).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppRole {
+    Service,
+    Task,
+}
+
+/// How a launch set is started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Run,
+    Debug,
+    Test,
+}
+
+/// Which debug adapter attaches to the app in `Mode::Debug`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DebugKind {
+    Node,
+    Debugpy,
+    Lldb,
+    None,
+}
+
+macro_rules! text_enum {
+    ($t:ty, [$($v:ident => $s:literal),* $(,)?]) => {
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self { $(Self::$v => $s,)* })
+            }
+        }
+        impl FromStr for $t {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Self, String> {
+                match s { $($s => Ok(Self::$v),)* _ => Err(format!("unknown {}: `{s}`", stringify!($t))) }
+            }
+        }
+    };
+}
+
+text_enum!(EnvName, [Local => "local", Dev => "dev", Qa => "qa", Prod => "prod"]);
+text_enum!(AppKind, [Node => "node", Python => "python", Rust => "rust", Locust => "locust", Custom => "custom"]);
+text_enum!(AppRole, [Service => "service", Task => "task"]);
+text_enum!(Mode, [Run => "run", Debug => "debug", Test => "test"]);
+text_enum!(DebugKind, [Node => "node", Debugpy => "debugpy", Lldb => "lldb", None => "none"]);
+
+/// A repo issei manages. `root` is absolute; apps are relative to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    /// Store row id; `None` before the first insert.
+    #[serde(default)]
+    pub id: Option<i64>,
+    pub slug: String,
+    pub name: String,
+    pub root: PathBuf,
+    pub apps: Vec<App>,
+    #[serde(default)]
+    pub added_at: String,
+}
+
+/// One launchable thing inside a project. A single-app repo has one
+/// app with `dir = "."`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct App {
+    /// Store row id; `None` before the first insert.
+    #[serde(default)]
+    pub id: Option<i64>,
+    /// Unique within the project; what commands and the CLI refer to.
+    pub app_id: String,
+    pub name: String,
+    /// Relative to the project root (`.` for the root itself).
+    pub dir: PathBuf,
+    pub kind: AppKind,
+    pub role: AppRole,
+    pub enabled: bool,
+    /// The env sample this app's keys came from, relative to root.
+    pub sample: Option<PathBuf>,
+    /// Where the chosen env is written at launch, relative to root.
+    pub env_target: PathBuf,
+    /// The env key that holds the service port.
+    pub port_key: Option<String>,
+    /// Used when the env leaves the port key blank.
+    pub default_port: Option<u16>,
+    /// argv with `{placeholders}` (see `launch::plan`).
+    pub run: Vec<String>,
+    pub test: Vec<String>,
+    pub debug: Vec<String>,
+    /// Must exit 0 before `debug` is spawned (e.g. `cargo build`).
+    pub debug_pre: Vec<String>,
+    pub debug_kind: DebugKind,
+    /// For lldb: the binary to attach to / launch.
+    pub debug_program: Option<String>,
+    /// Blank in the chosen env = pre-flight error.
+    pub required_keys: Vec<String>,
+}
+
+impl App {
+    /// A minimal custom app; detection fills the rest.
+    pub fn new(app_id: impl Into<String>, dir: impl Into<PathBuf>, kind: AppKind) -> Self {
+        let app_id = app_id.into();
+        let dir = dir.into();
+        let env_target = if dir.as_os_str() == "." {
+            PathBuf::from(".env")
+        } else {
+            dir.join(".env")
+        };
+        Self {
+            id: None,
+            name: app_id.clone(),
+            app_id,
+            dir,
+            kind,
+            role: AppRole::Service,
+            enabled: true,
+            sample: None,
+            env_target,
+            port_key: None,
+            default_port: None,
+            run: Vec::new(),
+            test: Vec::new(),
+            debug: Vec::new(),
+            debug_pre: Vec::new(),
+            debug_kind: DebugKind::None,
+            debug_program: None,
+            required_keys: Vec::new(),
+        }
+    }
+}
+
+/// One env value as stored: the key, its value for one env, where it
+/// sits in the file, and the comment block that preceded it in the
+/// sample (written back above it on export).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvVar {
+    pub key: String,
+    pub value: String,
+    pub position: i64,
+    pub comment: Option<String>,
+    pub secret: bool,
+    pub required: bool,
+}
+
+impl EnvVar {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let secret = crate::envfile::is_secret_key(&key);
+        Self {
+            key,
+            value: value.into(),
+            position: 0,
+            comment: None,
+            secret,
+            required: false,
+        }
+    }
+}
+
+/// A project's root directory name as a slug: lowercase, runs of
+/// non-alphanumerics collapsed to `-`, trimmed. Empty input gives
+/// `project`.
+pub fn slugify(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut dash = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() {
+        "project".into()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enums_round_trip_as_text() {
+        for e in EnvName::ALL {
+            assert_eq!(e.to_string().parse::<EnvName>().unwrap(), e);
+        }
+        assert_eq!("locust".parse::<AppKind>().unwrap(), AppKind::Locust);
+        assert_eq!("task".parse::<AppRole>().unwrap(), AppRole::Task);
+        assert_eq!("debug".parse::<Mode>().unwrap(), Mode::Debug);
+        assert_eq!("debugpy".parse::<DebugKind>().unwrap(), DebugKind::Debugpy);
+        assert!("nope".parse::<Mode>().is_err());
+        assert_eq!(EnvName::Qa.file_name(), "qa.env");
+    }
+
+    #[test]
+    fn slugify_collapses_and_trims() {
+        assert_eq!(slugify("My Repo!!"), "my-repo");
+        assert_eq!(slugify("@scope/pkg-name"), "scope-pkg-name");
+        assert_eq!(slugify("..."), "project");
+        assert_eq!(slugify("a__b"), "a-b");
+    }
+
+    #[test]
+    fn app_env_target_follows_dir() {
+        assert_eq!(
+            App::new("x", ".", AppKind::Node).env_target,
+            PathBuf::from(".env")
+        );
+        assert_eq!(
+            App::new("x", "services/api", AppKind::Node).env_target,
+            PathBuf::from("services/api/.env")
+        );
+    }
+}

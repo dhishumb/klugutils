@@ -1,1 +1,208 @@
-//! Settings (stored in the `settings` table; see `db::settings`).
+//! Settings. Stored in the `settings` table, one row per top-level
+//! field (JSON-encoded), so a field added later just takes its default.
+
+use serde::{Deserialize, Serialize};
+
+use crate::db::Db;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub editor: EditorConfig,
+    pub ports: PortConfig,
+    pub timeouts: TimeoutConfig,
+    /// Env sample file names, tried in order in each app dir.
+    pub sample_names: Vec<String>,
+    /// Per-app output ring kept by the Run view.
+    pub log_lines_per_app: usize,
+    /// Hide values of secret-looking keys in the grid.
+    pub mask_secrets: bool,
+    /// Also emit an lldb `launch` config (which carries env values).
+    pub rust_launch_fallback: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorConfig {
+    /// The editor executable, e.g. `code`, `nvim`, `kludge`.
+    pub command: String,
+    /// Arguments; `{root}` / `{file}` / `{files}` are expanded.
+    pub args: Vec<String>,
+    /// Open the editor on the project after a debug launch.
+    pub open_on_debug: bool,
+    /// A terminal editor: suspend the TUI while it runs.
+    pub terminal: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortConfig {
+    pub node_debug_base: u16,
+    pub python_debug_base: u16,
+    /// How many ports above each base are tried.
+    pub debug_span: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeoutConfig {
+    /// A service must open its port within this.
+    pub ready_secs: u64,
+    /// A task must exit within this; 0 = no limit.
+    pub task_secs: u64,
+    /// A `debug_pre` step (e.g. `cargo build`) must finish within this.
+    pub build_secs: u64,
+    /// SIGTERM → SIGKILL grace.
+    pub term_grace_secs: u64,
+    pub probe_interval_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            editor: EditorConfig::default(),
+            ports: PortConfig::default(),
+            timeouts: TimeoutConfig::default(),
+            sample_names: [
+                ".env.example",
+                ".env.sample",
+                "env.sample",
+                ".env.template",
+                ".env.dist",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            log_lines_per_app: 2000,
+            mask_secrets: true,
+            rust_launch_fallback: false,
+        }
+    }
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            command: std::env::var("VISUAL")
+                .or_else(|_| std::env::var("EDITOR"))
+                .unwrap_or_else(|_| "code".into()),
+            args: vec!["{files}".into()],
+            open_on_debug: false,
+            terminal: false,
+        }
+    }
+}
+
+impl Default for PortConfig {
+    fn default() -> Self {
+        Self {
+            node_debug_base: 9229,
+            python_debug_base: 5678,
+            debug_span: 100,
+        }
+    }
+}
+
+impl Default for TimeoutConfig {
+    fn default() -> Self {
+        Self {
+            ready_secs: 60,
+            task_secs: 0,
+            build_secs: 600,
+            term_grace_secs: 5,
+            probe_interval_ms: 250,
+        }
+    }
+}
+
+impl Config {
+    /// Defaults overlaid with whatever the `settings` table holds.
+    pub fn load(db: &Db) -> anyhow::Result<Self> {
+        let mut value = serde_json::to_value(Config::default())?;
+        let obj = value.as_object_mut().expect("config is an object");
+        for (k, v) in db.settings_all()? {
+            match serde_json::from_str::<serde_json::Value>(&v) {
+                Ok(parsed) => {
+                    obj.insert(k, parsed);
+                }
+                Err(e) => tracing::warn!("settings.{k} is not valid JSON ({e}); using default"),
+            }
+        }
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Write every top-level field.
+    pub fn save(&self, db: &Db) -> anyhow::Result<()> {
+        let value = serde_json::to_value(self)?;
+        let obj = value.as_object().expect("config is an object");
+        for (k, v) in obj {
+            db.settings_set(k, &serde_json::to_string(v)?)?;
+        }
+        Ok(())
+    }
+
+    /// The editor argv with placeholders expanded. `files` may be empty.
+    pub fn editor_argv(&self, root: &std::path::Path, files: &[std::path::PathBuf]) -> Vec<String> {
+        let mut argv = vec![self.editor.command.clone()];
+        let args = if self.editor.args.is_empty() {
+            vec!["{files}".to_string()]
+        } else {
+            self.editor.args.clone()
+        };
+        for a in args {
+            match a.as_str() {
+                "{files}" => argv.extend(files.iter().map(|f| f.display().to_string())),
+                "{file}" => {
+                    if let Some(f) = files.first() {
+                        argv.push(f.display().to_string());
+                    }
+                }
+                _ => argv.push(a.replace("{root}", &root.display().to_string())),
+            }
+        }
+        argv
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_through_the_store_and_fills_missing_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let loaded = Config::load(&db).unwrap();
+        assert_eq!(loaded.ports.node_debug_base, 9229);
+
+        let mut cfg = loaded.clone();
+        cfg.editor.command = "nvim".into();
+        cfg.editor.terminal = true;
+        cfg.timeouts.ready_secs = 5;
+        cfg.save(&db).unwrap();
+        // A stale / partial row still loads (missing fields default).
+        db.settings_set("ports", r#"{"node_debug_base": 9300}"#)
+            .unwrap();
+        let again = Config::load(&db).unwrap();
+        assert_eq!(again.editor.command, "nvim");
+        assert!(again.editor.terminal);
+        assert_eq!(again.timeouts.ready_secs, 5);
+        assert_eq!(again.ports.node_debug_base, 9300);
+        assert_eq!(again.ports.python_debug_base, 5678);
+    }
+
+    #[test]
+    fn editor_argv_expands_placeholders() {
+        let mut cfg = Config::default();
+        cfg.editor.command = "code".into();
+        cfg.editor.args = vec!["--goto".into(), "{files}".into(), "{root}".into()];
+        let argv = cfg.editor_argv(
+            std::path::Path::new("/r"),
+            &[
+                std::path::PathBuf::from("/r/a.env"),
+                std::path::PathBuf::from("/r/b.env"),
+            ],
+        );
+        assert_eq!(argv, vec!["code", "--goto", "/r/a.env", "/r/b.env", "/r"]);
+    }
+}

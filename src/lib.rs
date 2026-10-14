@@ -12,6 +12,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod db;
 pub mod envfile;
 pub mod model;
 pub mod tui;
