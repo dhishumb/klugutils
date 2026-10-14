@@ -1,6 +1,7 @@
 //! The screens. Each holds a clone of the shared [`Workspace`] handle
 //! and a `UiSender<Msg>` for dialogs; none blocks.
 
+pub mod browse;
 pub mod dashboard;
 pub mod draft_review;
 pub mod env_grid;

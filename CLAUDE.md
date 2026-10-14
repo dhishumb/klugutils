@@ -24,7 +24,7 @@ subcommand) for the orchestrator tests; they need loopback TCP.
 |---|---|
 | `envfile` | `.env` text: line-preserving `EnvDoc`, value grammar, secret-key rule. Import/export only. |
 | `db/` | the SQLite store: `user_version` migrations, projects/apps/env_vars/runs, settings, lock |
-| `detect/` | repo path → `Draft` (apps, commands, port key, sample). Pure filesystem. |
+| `detect/` | repo path → `Draft` (apps, commands, port key, sample); `browse` lists directories and repos for the TUI's picker. Pure filesystem. |
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
 | `launch/` | `plan` → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
 | `debug/` | `launch.json` attach entries (JSONC-tolerant merge), editor hook |

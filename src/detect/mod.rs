@@ -6,6 +6,7 @@
 //! The walk is shallow (depth ≤ 4) and skips build output, so a monorepo
 //! of a few dozen packages scans in milliseconds.
 
+pub mod browse;
 pub mod locust;
 pub mod node;
 pub mod ports;

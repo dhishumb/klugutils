@@ -444,3 +444,143 @@ fn launch_view_preflights_a_plan() {
     assert!(text.contains("debug"), "{text}");
     assert!(text.contains("[3 qa]"), "{text}");
 }
+
+mod browse {
+    use super::*;
+    use issei::tui::views::browse::BrowseView;
+    use std::time::{Duration, Instant};
+
+    /// Pump the bus into the view until `done` holds or 5 s pass.
+    fn wait_for(bus: &EventBus<Msg>, view: &mut dyn View<Msg>, done: impl Fn(&Msg) -> bool) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            while let Some(ev) = bus.try_recv() {
+                if let UiEvent::App(m) = ev {
+                    let hit = done(&m);
+                    view.on_msg(&m);
+                    if hit {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for the bus");
+    }
+
+    #[test]
+    fn lists_directories_with_tags_and_store_state() {
+        let (_d, ws) = workspace();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture(""));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("node-single/"), "{text}");
+        assert!(text.contains("rust-ws/"), "{text}");
+        assert!(text.contains("✓ node-single"), "{text}");
+        assert!(text.contains("pick a repo"), "{text}");
+
+        // Filter narrows the list; Enter keeps the filter.
+        v.on_key(key('/'));
+        type_str(&mut v, "rust");
+        v.on_key(code(KeyCode::Enter));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("rust-ws/"), "{text}");
+        assert!(!text.contains("node-single/"), "{text}");
+
+        // Enter onboards the selected repo through the Projects view's
+        // message and closes; the directory is remembered.
+        let out = v.on_key(code(KeyCode::Enter));
+        assert!(matches!(out, KeyOutcome::Close));
+        let mut posted = None;
+        while let Some(ev) = bus.try_recv() {
+            if let UiEvent::App(Msg::Prompt(PromptId::AddProjectPath, Some(p))) = ev {
+                posted = Some(p);
+            }
+        }
+        let posted = posted.expect("an AddProjectPath message");
+        assert!(posted.ends_with("rust-ws"), "{posted}");
+        let remembered = ws.borrow().cfg.browse_dir.clone();
+        assert!(remembered.ends_with("fixtures"), "{remembered}");
+        let saved = Config::load(&ws.borrow().db).unwrap();
+        assert_eq!(saved.browse_dir, remembered);
+    }
+
+    #[test]
+    fn enter_and_parent_walk_the_tree_and_a_stored_root_is_refused() {
+        let (_d, ws) = workspace();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture(""));
+        // Down to mixed-mono (entries are sorted: locust, mixed-mono, …).
+        v.on_key(key('j'));
+        v.on_key(key('l'));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("backend/"), "{text}");
+        assert!(text.contains("frontend/"), "{text}");
+        assert!(text.contains("mixed-mono"), "{text}");
+        // `.` adds the directory itself.
+        let out = v.on_key(key('.'));
+        assert!(matches!(out, KeyOutcome::Close));
+        let mut posted = None;
+        while let Some(ev) = bus.try_recv() {
+            if let UiEvent::App(Msg::Prompt(PromptId::AddProjectPath, Some(p))) = ev {
+                posted = Some(p);
+            }
+        }
+        assert!(posted.unwrap().ends_with("mixed-mono"));
+
+        // Back up lands on the directory we came from.
+        let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture("mixed-mono"));
+        v.on_key(key('h'));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("rust-ws/"), "{text}");
+        // The cursor sits on mixed-mono: Enter would add it, not locust.
+        v.on_key(key('k'));
+        v.on_key(key('k'));
+        v.on_key(key('j'));
+        // node-single is stored: Enter is refused with a message.
+        let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture(""));
+        v.on_key(key('/'));
+        type_str(&mut v, "node-single");
+        v.on_key(code(KeyCode::Enter));
+        let out = v.on_key(code(KeyCode::Enter));
+        assert!(matches!(out, KeyOutcome::Consumed));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("already stored"), "{text}");
+    }
+
+    #[test]
+    fn s_lists_every_repo_under_the_tree() {
+        let (_d, ws) = workspace();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture(""));
+        v.on_key(key('s'));
+        wait_for(&bus, &mut v, |m| matches!(m, Msg::Repos(..)));
+        let text = frame(&mut v, 120, 30);
+        assert!(text.contains("repos under here"), "{text}");
+        // mixed-mono has no .git and no root manifest, so its apps
+        // are listed one by one; a real monorepo stops at its .git.
+        assert!(text.contains("mixed-mono/backend/"), "{text}");
+        assert!(text.contains("py-django/"), "{text}");
+        assert!(text.contains("✓ node-single"), "{text}");
+        // `s` again, or `h`, returns to the plain listing.
+        v.on_key(key('h'));
+        let text = frame(&mut v, 120, 30);
+        assert!(text.contains("pick a repo"), "{text}");
+    }
+
+    #[test]
+    fn p_hands_over_to_the_typed_path_prompt() {
+        let (_d, ws) = workspace();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture(""));
+        let out = v.on_key(key('p'));
+        assert!(matches!(out, KeyOutcome::Close));
+        let mut seeded = None;
+        while let Some(ev) = bus.try_recv() {
+            if let UiEvent::App(Msg::AskPath(s)) = ev {
+                seeded = Some(s);
+            }
+        }
+        assert!(seeded.unwrap().ends_with("fixtures/"));
+    }
+}

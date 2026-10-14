@@ -3,6 +3,21 @@
 All notable changes to issei are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- **Project browser**: `a` in Projects opens a directory browser instead
+  of a path prompt. It starts where issei was launched (or where you
+  left it last time; *browser start dir* in Settings), tags each
+  directory with what issei sees (`git node py rust locust`) and whether
+  it is stored already, `s` lists every repo under the current tree,
+  `/` filters, Enter picks the selected repo, `.` the current one, `p`
+  still takes a typed path. An empty store opens the browser at start.
+
+### Changed
+- No CI: the repo is private and teammates clone and build, so the
+  GitHub Actions workflow is gone and the check loop runs locally.
+
 ## [0.1.0] — 2026-10-13
 
 First usable version.

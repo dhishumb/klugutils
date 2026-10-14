@@ -19,6 +19,9 @@ pub struct Config {
     pub mask_secrets: bool,
     /// Also emit an lldb `launch` config (which carries env values).
     pub rust_launch_fallback: bool,
+    /// Where the project browser (`a`) opens; empty = where issei was
+    /// started. Updated every time the browser closes.
+    pub browse_dir: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,6 +79,7 @@ impl Default for Config {
             log_lines_per_app: 2000,
             mask_secrets: true,
             rust_launch_fallback: false,
+            browse_dir: String::new(),
         }
     }
 }

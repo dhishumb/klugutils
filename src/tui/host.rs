@@ -43,6 +43,14 @@ pub fn run_tui() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         ws.borrow().db.root().display()
     );
+    // An empty store: open the browser so the first project is a few
+    // keys away.
+    if ws.borrow().projects.is_empty() {
+        app.push_overlay(Box::new(crate::tui::views::browse::BrowseView::new(
+            ws.clone(),
+            tx.clone(),
+        )));
+    }
     // A crashed run left `.env` files replaced: offer to put them back.
     if let Ok(open) = ws.borrow().db.runs_open()
         && !open.is_empty()

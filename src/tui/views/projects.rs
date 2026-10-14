@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-use super::{draft_review::DraftReview, empty_hint, with_notice};
+use super::{browse::BrowseView, draft_review::DraftReview, empty_hint, with_notice};
 
 pub struct ProjectsView {
     ws: Shared,
@@ -136,7 +136,7 @@ impl View<Msg> for ProjectsView {
             let text = if self.scanning {
                 "scanning…"
             } else {
-                "no projects yet — press a to add one by path"
+                "no projects yet — press a to browse for one"
             };
             empty_hint(f, area, text, theme);
             return;
@@ -163,13 +163,7 @@ impl View<Msg> for ProjectsView {
         }
         match key.code {
             KeyCode::Char('a') => {
-                let tx = self.tx.clone();
-                KeyOutcome::Overlay(Box::new(
-                    Prompt::new("add project: repo path", "", tx, |v| {
-                        Some(Msg::Prompt(PromptId::AddProjectPath, v))
-                    })
-                    .hint("the repo root; apps and env samples are detected under it"),
-                ))
+                KeyOutcome::Overlay(Box::new(BrowseView::new(self.ws.clone(), self.tx.clone())))
             }
             KeyCode::Enter => {
                 self.sync_selection();
@@ -233,6 +227,16 @@ impl View<Msg> for ProjectsView {
         match msg {
             Msg::Prompt(PromptId::AddProjectPath, Some(path)) if !path.trim().is_empty() => {
                 self.start_scan(path.trim().to_string());
+                true
+            }
+            Msg::AskPath(initial) => {
+                let tx = self.tx.clone();
+                self.pending = Some(Box::new(
+                    Prompt::new("add project: repo path", initial.clone(), tx, |v| {
+                        Some(Msg::Prompt(PromptId::AddProjectPath, v))
+                    })
+                    .hint("the repo root; apps and env samples are detected under it"),
+                ));
                 true
             }
             Msg::Scanned(result) => {

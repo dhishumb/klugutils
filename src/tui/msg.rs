@@ -3,12 +3,20 @@
 
 use std::path::PathBuf;
 
-use crate::{detect::Draft, model::EnvName};
+use crate::{
+    detect::{Draft, browse::Entry},
+    model::EnvName,
+};
 
 #[derive(Debug)]
 pub enum Msg {
     /// A background scan finished (from `a` in Projects or a rescan).
     Scanned(Result<Draft, String>),
+    /// The browser's repo walk under `root` finished.
+    Repos(PathBuf, Vec<Entry>),
+    /// The browser asks the Projects view to open its typed-path
+    /// prompt, seeded with this text.
+    AskPath(String),
     /// Store contents changed; views drop their caches.
     Reload,
     /// A [`crate::tui::widgets::Prompt`] closed: `None` = cancelled.

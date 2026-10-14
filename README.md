@@ -9,7 +9,11 @@ and a launcher that brings a set of apps up together or not at all.
  issei   1 projects   2 project   3 env   4 launch   5 run   6 lint   7 settings   8 logs
 ```
 
-- **Onboard** a repo by path. issei finds its apps (Node, Python/uv, Rust,
+- **Onboard** a repo from inside the TUI: `a` opens a directory browser
+  (it starts where you launched issei, or where you left it), each
+  directory shows what issei sees in it (`git node py rust locust`) and
+  whether it is stored already, `s` lists every repo under the current
+  tree, Enter picks one. issei finds its apps (Node, Python/uv, Rust,
   Locust; monorepos included) and their env samples, proposes run / test /
   debug commands and the port key, and seeds blank skeletons for all four
   envs. Nothing is written into the repo.
@@ -38,16 +42,23 @@ See [INSTALL.md](INSTALL.md) for the tarball path and troubleshooting.
 ## Quick start
 
 ```sh
-issei add ~/src/payments        # scan + store (or press `a` inside the TUI)
-issei                           # the TUI
+cd ~/src && issei               # the TUI; an empty store opens the browser right here
+```
+
+Everything is done from inside: `a` browses for a repo to add, the Project
+view edits commands, the Env grid holds the values, Launch and Run start
+and watch the apps, Lint checks hygiene, Settings holds the editor and
+timeouts. `?` shows the keys of the current view. Plain keys only, no
+Alt/Ctrl chords (except Ctrl-C to quit), so it works under zellij and tmux.
+
+The same things exist as subcommands for scripts and CI-less automation:
+
+```sh
+issei add ~/src/payments        # scan + store without the TUI
 issei lint                      # env hygiene across every project; exit 1 on errors
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything
 issei restore                   # put back .env files a crashed run left behind
 ```
-
-Inside the TUI: `?` shows the keys of the current view. Plain keys only,
-no Alt/Ctrl chords (except Ctrl-C to quit), so it works under zellij and
-tmux.
 
 ## How a launch works
 

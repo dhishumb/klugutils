@@ -212,6 +212,16 @@ const FIELDS: &[Field] = &[
             Ok(())
         },
     },
+    Field {
+        label: "browser start dir",
+        kind: Kind::Text,
+        help: "where `a` (add project) opens; empty = where issei was started. Remembered on close",
+        get: |c| c.browse_dir.clone(),
+        set: |c, v| {
+            c.browse_dir = v.trim().to_string();
+            Ok(())
+        },
+    },
 ];
 
 pub struct SettingsView {
