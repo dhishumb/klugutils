@@ -16,6 +16,7 @@ pub mod db;
 pub mod detect;
 pub mod envfile;
 pub mod envops;
+pub mod fake;
 pub mod launch;
 pub mod lint;
 pub mod model;

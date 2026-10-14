@@ -1,0 +1,410 @@
+//! The supervisor against the `fake` subcommand: all-or-nothing,
+//! teardown, `.env` restore, crash recovery.
+
+use std::{
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use issei::{
+    config::Config,
+    db::Db,
+    launch::{AppLaunch, LaunchPlan, ReadyCheck, RunEvent, spawn_supervisor},
+    model::{AppKind, AppRole, DebugKind, EnvName, Mode},
+};
+use tokio::sync::mpsc;
+
+fn bin() -> String {
+    env!("CARGO_BIN_EXE_issei").to_string()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) -> AppLaunch {
+    let mut argv = vec![bin(), "fake".into()];
+    argv.extend(args.iter().cloned());
+    AppLaunch {
+        app_id: id.into(),
+        kind: AppKind::Custom,
+        role,
+        pre: None,
+        argv,
+        cwd: dir.to_path_buf(),
+        env: Vec::new(),
+        env_target: dir.join(format!("{id}.env")),
+        env_text: format!("APP={id}\n"),
+        port,
+        debug_port: None,
+        ready: match (role, port) {
+            (AppRole::Service, Some(p)) => ReadyCheck::Tcp(p),
+            _ => ReadyCheck::Exit0,
+        },
+        debug_kind: DebugKind::None,
+        debug_program: None,
+        blank_required: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn listen(id: &str, port: u16, after_ms: u64, dir: &Path) -> AppLaunch {
+    app(
+        id,
+        AppRole::Service,
+        Some(port),
+        &[
+            "listen".into(),
+            port.to_string(),
+            "--after".into(),
+            after_ms.to_string(),
+        ],
+        dir,
+    )
+}
+
+fn exit(id: &str, code: i32, after_ms: u64, dir: &Path) -> AppLaunch {
+    app(
+        id,
+        AppRole::Task,
+        None,
+        &[
+            "exit".into(),
+            code.to_string(),
+            "--after".into(),
+            after_ms.to_string(),
+        ],
+        dir,
+    )
+}
+
+fn plan(apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
+    LaunchPlan {
+        project_slug: "t".into(),
+        project_id: None,
+        root: root.to_path_buf(),
+        env: EnvName::Local,
+        mode,
+        apps,
+    }
+}
+
+fn cfg(ready_secs: u64, grace: u64) -> Config {
+    let mut c = Config::default();
+    c.timeouts.ready_secs = ready_secs;
+    c.timeouts.term_grace_secs = grace;
+    c.timeouts.probe_interval_ms = 50;
+    c
+}
+
+/// Collect events until `until` matches (or 20 s pass).
+async fn collect(
+    rx: &mut mpsc::UnboundedReceiver<RunEvent>,
+    until: impl Fn(&RunEvent) -> bool,
+) -> Vec<RunEvent> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let stop = until(&ev);
+                out.push(ev);
+                if stop {
+                    return out;
+                }
+            }
+            _ => panic!("timed out waiting; got {out:?}"),
+        }
+    }
+}
+
+fn has(evs: &[RunEvent], f: impl Fn(&RunEvent) -> bool) -> bool {
+    evs.iter().any(f)
+}
+
+#[tokio::test]
+async fn two_services_come_up_and_stop_restores_env() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("a.env"), "ORIGINAL=yes\n").unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 2), tx);
+    let (pa, pb) = (free_port(), free_port());
+    sup.launch(plan(
+        vec![
+            listen("a", pa, 0, work.path()),
+            listen("b", pb, 200, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    ));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::EnvWritten { app_id, backed_up: true } if app_id == "a")
+    ));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::EnvWritten { app_id, backed_up: false } if app_id == "b")
+    ));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Ready { app_id } if app_id == "a")
+    ));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Ready { app_id } if app_id == "b")
+    ));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Output { line, .. } if line.contains("listening"))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.env")).unwrap(),
+        "APP=a\n"
+    );
+
+    sup.stop();
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Teardown { reason, .. } if reason == "stopped")
+    ));
+    assert_eq!(
+        evs.iter()
+            .filter(|e| matches!(e, RunEvent::Exited { .. }))
+            .count(),
+        2
+    );
+    assert!(
+        matches!(evs.last(), Some(RunEvent::Stopped { restored: 2, errors }) if errors.is_empty())
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.env")).unwrap(),
+        "ORIGINAL=yes\n"
+    );
+    assert!(!work.path().join("b.env").exists());
+    assert!(!work.path().join("a.env.issei.bak").exists());
+    // Ports are free again.
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, pa)).is_ok());
+    // The journal is closed.
+    let db = Db::open(store.path()).unwrap();
+    assert!(db.runs_open().unwrap().is_empty());
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failing_app_tears_everything_down() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 2), tx);
+    let pa = free_port();
+    sup.launch(plan(
+        vec![
+            listen("a", pa, 0, work.path()),
+            exit("bad", 1, 300, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    ));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(!has(&evs, |e| matches!(e, RunEvent::AllReady)));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Failed { app_id, .. } if app_id == "bad")
+    ));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Teardown { culprits, .. } if culprits == &vec!["bad".to_string()])
+    ));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Exited { app_id, .. } if app_id == "a")
+    ));
+    assert!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, pa)).is_ok(),
+        "listener killed"
+    );
+    assert!(!work.path().join("a.env").exists());
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn readiness_timeout_fails_the_run() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(1, 1), tx);
+    let pa = free_port();
+    sup.launch(plan(
+        vec![listen("slow", pa, 5000, work.path())],
+        work.path(),
+        Mode::Run,
+    ));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Failed { app_id, reason } if app_id == "slow" && reason.contains("port"))
+    ));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Teardown { reason, .. } if reason.contains("timeout"))
+    ));
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sigterm_ignorers_are_killed_within_grace() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
+    let mut stubborn = app(
+        "stubborn",
+        AppRole::Task,
+        None,
+        &["hang".into(), "--ignore-term".into()],
+        work.path(),
+    );
+    stubborn.ready = ReadyCheck::Exit0;
+    sup.launch(plan(vec![stubborn], work.path(), Mode::Run));
+    let _ = collect(
+        &mut rx,
+        |e| matches!(e, RunEvent::Output { line, .. } if line.contains("hanging")),
+    )
+    .await;
+    let t0 = std::time::Instant::now();
+    sup.stop();
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Exited { app_id, signal: Some(9), .. } if app_id == "stubborn")
+    ));
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_mode_tasks_done_or_failed() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
+    sup.launch(plan(
+        vec![
+            exit("t1", 0, 100, work.path()),
+            exit("t2", 0, 200, work.path()),
+        ],
+        work.path(),
+        Mode::Test,
+    ));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    assert_eq!(
+        evs.iter()
+            .filter(|e| matches!(e, RunEvent::Exited { code: Some(0), .. }))
+            .count(),
+        2
+    );
+    sup.stop();
+    let _ = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+
+    sup.launch(plan(
+        vec![exit("t3", 2, 100, work.path())],
+        work.path(),
+        Mode::Test,
+    ));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Failed { app_id, reason } if app_id == "t3" && reason.contains("code 2"))
+    ));
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_step_runs_first_and_its_failure_aborts() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
+    let pa = free_port();
+    let mut a = listen("a", pa, 0, work.path());
+    a.pre = Some(vec![
+        "sh".into(),
+        "-c".into(),
+        "echo building; exit 3".into(),
+    ]);
+    sup.launch(plan(vec![a], work.path(), Mode::Debug));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(has(&evs, |e| matches!(
+        e,
+        RunEvent::PreDone { ok: false, .. }
+    )));
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Output { line, .. } if line == "building")
+    ));
+    assert!(!has(&evs, |e| matches!(e, RunEvent::Spawned { .. })));
+    assert!(
+        !work.path().join("a.env").exists(),
+        "env restored after a failed pre-step"
+    );
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn grandchildren_die_with_the_group() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
+    let pa = free_port();
+    let mut a = listen("wrapped", pa, 0, work.path());
+    a.argv = vec![
+        "sh".into(),
+        "-c".into(),
+        format!("{} fake listen {pa} & wait", bin()),
+    ];
+    sup.launch(plan(vec![a], work.path(), Mode::Run));
+    let _ = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    sup.stop();
+    let _ = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, pa)).is_ok(),
+        "grandchild listener gone"
+    );
+    sup.shutdown().await.unwrap();
+}
+
+#[test]
+fn crash_recovery_restores_from_the_journal() {
+    // Simulate a crash: journal rows exist, files replaced, no end.
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join(".env");
+    std::fs::write(&target, "ORIGINAL=1\n").unwrap();
+    let b = issei::launch::envwrite::write_with_backup(&target, "RUN=1\n").unwrap();
+    let db = Db::open(store.path()).unwrap();
+    let run = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
+    db.run_add_backup(run, &b).unwrap();
+    drop(db);
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", store.path())
+        .arg("restore")
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains("restored 1"), "{text}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=1\n");
+    let db = Db::open(store.path()).unwrap();
+    assert!(db.runs_open().unwrap().is_empty());
+    let _ = PathBuf::new();
+}

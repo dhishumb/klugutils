@@ -32,6 +32,24 @@ pub enum Command {
     Remove { slug: String },
     /// Check env hygiene across every project (exit 1 on errors).
     Lint,
+    /// Launch a project's apps headlessly; Ctrl-C stops them all.
+    Launch {
+        slug: String,
+        #[arg(long, default_value = "local")]
+        env: crate::model::EnvName,
+        #[arg(long, default_value = "run")]
+        mode: crate::model::Mode,
+        /// Comma-separated app ids (default: every enabled app).
+        #[arg(long, value_delimiter = ',')]
+        apps: Vec<String>,
+        /// Start even when pre-flight reports warnings.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Put back `.env` files a crashed run left behind.
+    Restore,
+    #[command(hide = true, subcommand)]
+    Fake(crate::fake::Fake),
 }
 
 pub fn main() -> anyhow::Result<()> {
@@ -41,6 +59,15 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
         Some(Command::List) => list(),
         Some(Command::Lint) => lint(),
+        Some(Command::Launch {
+            slug,
+            env,
+            mode,
+            apps,
+            force,
+        }) => launch(&slug, env, mode, &apps, force),
+        Some(Command::Restore) => restore(),
+        Some(Command::Fake(f)) => crate::fake::run(f),
         Some(Command::Remove { slug }) => {
             let db = Db::open_default()?;
             if db.delete_project(&slug)? {
@@ -142,6 +169,113 @@ fn lint() -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn restore() -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let open = db.runs_open()?;
+    if open.is_empty() {
+        println!("nothing to restore");
+        return Ok(());
+    }
+    let mut restored = 0;
+    for run in open {
+        for b in &run.backups {
+            match crate::launch::envwrite::restore(b) {
+                Ok(()) => {
+                    restored += 1;
+                    println!("restored {}", b.target.display());
+                }
+                Err(e) => eprintln!("{}: {e}", b.target.display()),
+            }
+        }
+        db.run_end(run.run_id, "restored after crash")?;
+    }
+    println!("restored {restored} file(s)");
+    Ok(())
+}
+
+fn launch(
+    slug: &str,
+    env: crate::model::EnvName,
+    mode: crate::model::Mode,
+    apps: &[String],
+    force: bool,
+) -> anyhow::Result<()> {
+    use crate::launch::{RunEvent, Stream, plan, ports, preflight};
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    let project = db
+        .get_project(slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    let plan = plan::build(&db, &cfg, &project, env, mode, apps, &ports::is_free)?;
+    let findings = preflight::check(&plan, &ports::is_free);
+    for f in &findings {
+        println!(
+            "{:<5} {:<16} {}",
+            match f.level {
+                preflight::Level::Error => "error",
+                preflight::Level::Warn => "warn",
+            },
+            f.app_id.clone().unwrap_or_default(),
+            f.text
+        );
+    }
+    if preflight::has_errors(&findings) {
+        anyhow::bail!("pre-flight failed");
+    }
+    if !findings.is_empty() && !force {
+        anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
+    }
+    let root = db.root().to_path_buf();
+    drop(db);
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sup = crate::launch::spawn_supervisor(root, cfg, tx);
+        sup.launch(plan);
+        let mut failed = false;
+        let mut stopping = false;
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c(), if !stopping => {
+                    println!("issei: stopping…");
+                    stopping = true;
+                    sup.stop();
+                }
+                ev = rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    match &ev {
+                        RunEvent::Output { app_id, stream, line } => {
+                            let tag = match stream { Stream::Stdout => "│", Stream::Stderr => "┃" };
+                            println!("{app_id:<14}{tag} {line}");
+                        }
+                        RunEvent::Failed { app_id, reason } => {
+                            failed = true;
+                            println!("issei: {app_id}: FAILED: {reason}");
+                        }
+                        RunEvent::AllReady => {
+                            println!("issei: all apps are up (Ctrl-C stops them)");
+                            if mode == crate::model::Mode::Test {
+                                sup.stop();
+                                stopping = true;
+                            }
+                        }
+                        RunEvent::Stopped { restored, errors } => {
+                            println!("issei: stopped; {restored} .env file(s) restored{}", if errors.is_empty() { String::new() } else { format!("; errors: {}", errors.join(", ")) });
+                            break;
+                        }
+                        other => println!("issei: {other:?}"),
+                    }
+                }
+            }
+        }
+        let _ = sup.shutdown().await;
+        if failed {
+            std::process::exit(1);
+        }
+        Ok(())
+    })
 }
 
 fn tui_main() -> anyhow::Result<()> {

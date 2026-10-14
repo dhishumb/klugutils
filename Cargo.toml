@@ -24,7 +24,7 @@ crossterm = "0.29"
 unicode-width = "0.2"
 
 # Async + processes
-tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "io-util", "time", "net", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "io-util", "time", "net", "macros", "signal"] }
 nix = { version = "0.31", features = ["signal", "process", "hostname"] }
 
 # Store

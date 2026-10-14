@@ -1,0 +1,657 @@
+//! The supervisor: one tokio task that owns every child of a run.
+//!
+//! Start everything, wait for every service port and every task exit,
+//! tear it all down on the first failure (or on `Stop`), and put the
+//! `.env` files back. Every observable step is a [`RunEvent`] on the
+//! channel the caller gave us; the supervisor never touches the UI.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use nix::sys::signal::Signal;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    config::Config,
+    db::{Backup, Db},
+    model::{AppKind, AppRole},
+};
+
+use super::{AppLaunch, LaunchPlan, ReadyCheck, child, envwrite, ports};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// What the UI (or the headless runner) is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEvent {
+    Planned {
+        apps: Vec<AppSummary>,
+    },
+    EnvWritten {
+        app_id: String,
+        backed_up: bool,
+    },
+    PreStarted {
+        app_id: String,
+    },
+    PreDone {
+        app_id: String,
+        ok: bool,
+    },
+    Spawned {
+        app_id: String,
+        pid: u32,
+    },
+    Output {
+        app_id: String,
+        stream: Stream,
+        line: String,
+    },
+    Ready {
+        app_id: String,
+    },
+    /// A task finished with 0.
+    Done {
+        app_id: String,
+    },
+    Exited {
+        app_id: String,
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    Failed {
+        app_id: String,
+        reason: String,
+    },
+    /// Every service is up and every task has finished.
+    AllReady,
+    LaunchJsonWritten(PathBuf),
+    Teardown {
+        reason: String,
+        culprits: Vec<String>,
+    },
+    Stopped {
+        restored: usize,
+        errors: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppSummary {
+    pub app_id: String,
+    pub kind: AppKind,
+    pub role: AppRole,
+    pub port: Option<u16>,
+    pub debug_port: Option<u16>,
+    pub argv: Vec<String>,
+}
+
+pub enum Cmd {
+    Launch(LaunchPlan),
+    Stop,
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// The caller's handle.
+#[derive(Clone)]
+pub struct Supervisor {
+    tx: mpsc::UnboundedSender<Cmd>,
+}
+
+impl Supervisor {
+    pub fn launch(&self, plan: LaunchPlan) {
+        let _ = self.tx.send(Cmd::Launch(plan));
+    }
+
+    pub fn stop(&self) {
+        let _ = self.tx.send(Cmd::Stop);
+    }
+
+    /// Ask the supervisor to tear down and exit; resolves when done.
+    pub fn shutdown(&self) -> oneshot::Receiver<()> {
+        let (ack, rx) = oneshot::channel();
+        let _ = self.tx.send(Cmd::Shutdown(ack));
+        rx
+    }
+}
+
+/// Start the supervisor on the current runtime. `store_root` is where
+/// its own store connection (for the run journal) opens.
+pub fn spawn_supervisor(
+    store_root: PathBuf,
+    cfg: Config,
+    events: mpsc::UnboundedSender<RunEvent>,
+) -> Supervisor {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(run(rx, events, store_root, cfg));
+    Supervisor { tx }
+}
+
+/// Messages from the per-child tasks back to the supervisor.
+enum Internal {
+    Output(String, Stream, String),
+    Ready(String),
+    Timeout(String),
+    Exited(String, Option<i32>, Option<i32>),
+}
+
+struct Proc {
+    pid: u32,
+    exited: bool,
+}
+
+struct Running {
+    run_id: Option<i64>,
+    plan: LaunchPlan,
+    backups: Vec<Backup>,
+    procs: HashMap<String, Proc>,
+    ready: Vec<String>,
+    done: Vec<String>,
+    all_ready_sent: bool,
+    tearing_down: bool,
+}
+
+async fn run(
+    mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    events: mpsc::UnboundedSender<RunEvent>,
+    store_root: PathBuf,
+    cfg: Config,
+) {
+    let (itx, mut irx) = mpsc::unbounded_channel::<Internal>();
+    let mut current: Option<Running> = None;
+    let emit = |e: RunEvent| {
+        let _ = events.send(e);
+    };
+    loop {
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                None => {
+                    if let Some(r) = current.take() {
+                        teardown(r, "issei exited", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                    }
+                    return;
+                }
+                Some(Cmd::Launch(plan)) => {
+                    if current.is_some() {
+                        emit(RunEvent::Failed { app_id: String::new(), reason: "a run is already active".into() });
+                        continue;
+                    }
+                    let r = start(plan, &cfg, &store_root, &emit, &itx, &mut irx).await;
+                    match r {
+                        Ok(r) => current = Some(r),
+                        Err(r) => {
+                            // `start` already emitted the failure; tear down what it had.
+                            teardown(*r, "start failed", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                        }
+                    }
+                }
+                Some(Cmd::Stop) => {
+                    if let Some(r) = current.take() {
+                        teardown(r, "stopped", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                    }
+                }
+                Some(Cmd::Shutdown(ack)) => {
+                    if let Some(r) = current.take() {
+                        teardown(r, "issei exited", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                    }
+                    let _ = ack.send(());
+                    return;
+                }
+            },
+            Some(ev) = irx.recv() => {
+                let Some(r) = current.as_mut() else { continue };
+                if let Some((reason, culprits)) = handle(r, ev, &emit) {
+                    let r = current.take().unwrap();
+                    teardown(r, &reason, culprits, &cfg, &store_root, &emit, &mut irx).await;
+                }
+            }
+        }
+    }
+}
+
+/// Apply one internal event; `Some((reason, culprits))` means tear down.
+fn handle(
+    r: &mut Running,
+    ev: Internal,
+    emit: &(dyn Fn(RunEvent) + Sync),
+) -> Option<(String, Vec<String>)> {
+    match ev {
+        Internal::Output(app_id, stream, line) => {
+            emit(RunEvent::Output {
+                app_id,
+                stream,
+                line,
+            });
+            None
+        }
+        Internal::Ready(app_id) => {
+            if !r.ready.contains(&app_id) {
+                r.ready.push(app_id.clone());
+                emit(RunEvent::Ready { app_id });
+            }
+            check_all_ready(r, emit);
+            None
+        }
+        Internal::Timeout(app_id) => {
+            emit(RunEvent::Failed {
+                app_id: app_id.clone(),
+                reason: "did not open its port in time".into(),
+            });
+            Some(("readiness timeout".into(), vec![app_id]))
+        }
+        Internal::Exited(app_id, code, signal) => {
+            if let Some(p) = r.procs.get_mut(&app_id) {
+                p.exited = true;
+            }
+            emit(RunEvent::Exited {
+                app_id: app_id.clone(),
+                code,
+                signal,
+            });
+            if r.tearing_down {
+                return None;
+            }
+            let app = r.plan.apps.iter().find(|a| a.app_id == app_id);
+            match app.map(|a| a.ready) {
+                Some(ReadyCheck::Exit0) if code == Some(0) => {
+                    r.done.push(app_id);
+                    check_all_ready(r, emit);
+                    None
+                }
+                Some(ReadyCheck::Exit0) => {
+                    emit(RunEvent::Failed {
+                        app_id: app_id.clone(),
+                        reason: format!("exited with {}", describe(code, signal)),
+                    });
+                    Some(("task failed".into(), vec![app_id]))
+                }
+                _ => {
+                    emit(RunEvent::Failed {
+                        app_id: app_id.clone(),
+                        reason: format!("service exited ({})", describe(code, signal)),
+                    });
+                    Some(("service exited".into(), vec![app_id]))
+                }
+            }
+        }
+    }
+}
+
+fn describe(code: Option<i32>, signal: Option<i32>) -> String {
+    match (code, signal) {
+        (Some(c), _) => format!("code {c}"),
+        (None, Some(s)) => format!("signal {s}"),
+        _ => "unknown status".into(),
+    }
+}
+
+fn check_all_ready(r: &mut Running, emit: &(dyn Fn(RunEvent) + Sync)) {
+    if r.all_ready_sent {
+        return;
+    }
+    let all = r.plan.apps.iter().all(|a| match a.ready {
+        ReadyCheck::Tcp(_) => r.ready.contains(&a.app_id),
+        ReadyCheck::Exit0 => r.done.contains(&a.app_id),
+    });
+    if all {
+        r.all_ready_sent = true;
+        emit(RunEvent::AllReady);
+    }
+}
+
+/// Journal, write env files, run pre-steps, spawn everything. On a
+/// failure the partially built `Running` comes back as `Err` so the
+/// caller tears it down.
+async fn start(
+    plan: LaunchPlan,
+    cfg: &Config,
+    store_root: &Path,
+    emit: &(dyn Fn(RunEvent) + Sync),
+    itx: &mpsc::UnboundedSender<Internal>,
+    irx: &mut mpsc::UnboundedReceiver<Internal>,
+) -> Result<Running, Box<Running>> {
+    emit(RunEvent::Planned {
+        apps: plan
+            .apps
+            .iter()
+            .map(|a| AppSummary {
+                app_id: a.app_id.clone(),
+                kind: a.kind,
+                role: a.role,
+                port: a.port,
+                debug_port: a.debug_port,
+                argv: a.argv.clone(),
+            })
+            .collect(),
+    });
+    let db = Db::open(store_root).ok();
+    let run_id = db
+        .as_ref()
+        .and_then(|db| db.run_start(plan.project_id, plan.env, plan.mode).ok());
+    let mut r = Running {
+        run_id,
+        plan,
+        backups: Vec::new(),
+        procs: HashMap::new(),
+        ready: Vec::new(),
+        done: Vec::new(),
+        all_ready_sent: false,
+        tearing_down: false,
+    };
+
+    // 1. Env files (journal first).
+    for a in &r.plan.apps {
+        // Two apps sharing a target get one backup.
+        if r.backups.iter().any(|b| b.target == a.env_target) {
+            continue;
+        }
+        let planned = Backup {
+            target: a.env_target.clone(),
+            backup: a
+                .env_target
+                .exists()
+                .then(|| envwrite::backup_path(&a.env_target)),
+        };
+        if let (Some(db), Some(id)) = (&db, run_id) {
+            let _ = db.run_add_backup(id, &planned);
+        }
+        match envwrite::write_with_backup(&a.env_target, &a.env_text) {
+            Ok(b) => {
+                emit(RunEvent::EnvWritten {
+                    app_id: a.app_id.clone(),
+                    backed_up: b.backup.is_some(),
+                });
+                r.backups.push(b);
+            }
+            Err(e) => {
+                emit(RunEvent::Failed {
+                    app_id: a.app_id.clone(),
+                    reason: format!("write {}: {e}", a.env_target.display()),
+                });
+                return Err(Box::new(r));
+            }
+        }
+    }
+
+    // 2. Pre-steps, one at a time.
+    let build_timeout = Duration::from_secs(cfg.timeouts.build_secs.max(1));
+    for a in r.plan.apps.clone() {
+        let Some(pre) = &a.pre else { continue };
+        emit(RunEvent::PreStarted {
+            app_id: a.app_id.clone(),
+        });
+        let ok = run_pre(&a, pre, build_timeout, itx).await;
+        emit(RunEvent::PreDone {
+            app_id: a.app_id.clone(),
+            ok,
+        });
+        if !ok {
+            emit(RunEvent::Failed {
+                app_id: a.app_id.clone(),
+                reason: "pre-step failed".into(),
+            });
+            return Err(Box::new(r));
+        }
+        // Drain output produced by the pre-step so it reaches the UI in order.
+        while let Ok(ev) = irx.try_recv() {
+            if let Internal::Output(id, s, l) = ev {
+                emit(RunEvent::Output {
+                    app_id: id,
+                    stream: s,
+                    line: l,
+                });
+            }
+        }
+    }
+
+    // 3. Spawn everything.
+    let ready_timeout = Duration::from_secs(cfg.timeouts.ready_secs.max(1));
+    let task_timeout =
+        (cfg.timeouts.task_secs > 0).then(|| Duration::from_secs(cfg.timeouts.task_secs));
+    let interval = Duration::from_millis(cfg.timeouts.probe_interval_ms.max(20));
+    for a in r.plan.apps.clone() {
+        match child::spawn(&a.argv, &a.cwd, &a.env) {
+            Ok(mut ch) => {
+                let pid = ch.id().unwrap_or(0);
+                emit(RunEvent::Spawned {
+                    app_id: a.app_id.clone(),
+                    pid,
+                });
+                r.procs
+                    .insert(a.app_id.clone(), Proc { pid, exited: false });
+                if let Some(out) = ch.stdout.take() {
+                    let (tx, id) = (itx.clone(), a.app_id.clone());
+                    tokio::spawn(async move {
+                        child::read_lines(out, |l| {
+                            let _ = tx.send(Internal::Output(id.clone(), Stream::Stdout, l));
+                        })
+                        .await;
+                    });
+                }
+                if let Some(err) = ch.stderr.take() {
+                    let (tx, id) = (itx.clone(), a.app_id.clone());
+                    tokio::spawn(async move {
+                        child::read_lines(err, |l| {
+                            let _ = tx.send(Internal::Output(id.clone(), Stream::Stderr, l));
+                        })
+                        .await;
+                    });
+                }
+                // Waiter.
+                {
+                    let (tx, id) = (itx.clone(), a.app_id.clone());
+                    let deadline = match a.ready {
+                        ReadyCheck::Exit0 => task_timeout,
+                        ReadyCheck::Tcp(_) => None,
+                    };
+                    tokio::spawn(async move {
+                        let wait = ch.wait();
+                        let status = match deadline {
+                            Some(d) => match tokio::time::timeout(d, wait).await {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    let _ = tx.send(Internal::Timeout(id.clone()));
+                                    // Keep reaping so no zombie is left.
+                                    ch.wait().await
+                                }
+                            },
+                            None => wait.await,
+                        };
+                        use std::os::unix::process::ExitStatusExt;
+                        let (code, signal) = match status {
+                            Ok(s) => (s.code(), s.signal()),
+                            Err(_) => (None, None),
+                        };
+                        let _ = tx.send(Internal::Exited(id, code, signal));
+                    });
+                }
+                // Readiness probe.
+                if let ReadyCheck::Tcp(port) = a.ready {
+                    let (tx, id) = (itx.clone(), a.app_id.clone());
+                    tokio::spawn(async move {
+                        if ports::probe(port, ready_timeout, interval).await {
+                            let _ = tx.send(Internal::Ready(id));
+                        } else {
+                            let _ = tx.send(Internal::Timeout(id));
+                        }
+                    });
+                }
+            }
+            Err(e) => {
+                emit(RunEvent::Failed {
+                    app_id: a.app_id.clone(),
+                    reason: format!("spawn: {e}"),
+                });
+                return Err(Box::new(r));
+            }
+        }
+    }
+    Ok(r)
+}
+
+async fn run_pre(
+    a: &AppLaunch,
+    pre: &[String],
+    timeout: Duration,
+    itx: &mpsc::UnboundedSender<Internal>,
+) -> bool {
+    let mut ch = match child::spawn(pre, &a.cwd, &a.env) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = itx.send(Internal::Output(
+                a.app_id.clone(),
+                Stream::Stderr,
+                format!("pre: {e}"),
+            ));
+            return false;
+        }
+    };
+    let pid = ch.id().unwrap_or(0);
+    let out = ch.stdout.take();
+    let err = ch.stderr.take();
+    let (t1, id1) = (itx.clone(), a.app_id.clone());
+    let (t2, id2) = (itx.clone(), a.app_id.clone());
+    let readers = async {
+        tokio::join!(
+            async {
+                if let Some(o) = out {
+                    child::read_lines(o, |l| {
+                        let _ = t1.send(Internal::Output(id1.clone(), Stream::Stdout, l));
+                    })
+                    .await;
+                }
+            },
+            async {
+                if let Some(e) = err {
+                    child::read_lines(e, |l| {
+                        let _ = t2.send(Internal::Output(id2.clone(), Stream::Stderr, l));
+                    })
+                    .await;
+                }
+            }
+        );
+    };
+    match tokio::time::timeout(timeout, async {
+        let (status, _) = tokio::join!(ch.wait(), readers);
+        status
+    })
+    .await
+    {
+        Ok(Ok(s)) => s.success(),
+        Ok(Err(_)) => false,
+        Err(_) => {
+            child::signal_group(pid, Signal::SIGKILL);
+            let _ = ch.wait().await;
+            let _ = itx.send(Internal::Output(
+                a.app_id.clone(),
+                Stream::Stderr,
+                format!("pre-step timed out after {}s", timeout.as_secs()),
+            ));
+            false
+        }
+    }
+}
+
+async fn teardown(
+    mut r: Running,
+    reason: &str,
+    culprits: Vec<String>,
+    cfg: &Config,
+    store_root: &Path,
+    emit: &(dyn Fn(RunEvent) + Sync),
+    irx: &mut mpsc::UnboundedReceiver<Internal>,
+) {
+    r.tearing_down = true;
+    emit(RunEvent::Teardown {
+        reason: reason.into(),
+        culprits,
+    });
+    // SIGTERM every live group.
+    for p in r.procs.values() {
+        if !p.exited {
+            child::signal_group(p.pid, Signal::SIGTERM);
+        }
+    }
+    let grace = Duration::from_secs(cfg.timeouts.term_grace_secs.max(1));
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        // Consume exits (and output) while waiting.
+        while let Ok(ev) = irx.try_recv() {
+            match ev {
+                Internal::Exited(id, code, signal) => {
+                    if let Some(p) = r.procs.get_mut(&id) {
+                        p.exited = true;
+                    }
+                    emit(RunEvent::Exited {
+                        app_id: id,
+                        code,
+                        signal,
+                    });
+                }
+                Internal::Output(id, s, l) => emit(RunEvent::Output {
+                    app_id: id,
+                    stream: s,
+                    line: l,
+                }),
+                _ => {}
+            }
+        }
+        let live: Vec<u32> = r
+            .procs
+            .values()
+            .filter(|p| !p.exited || child::group_alive(p.pid))
+            .map(|p| p.pid)
+            .collect();
+        if live.is_empty() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            for pid in live {
+                child::signal_group(pid, Signal::SIGKILL);
+            }
+            // Give the waiters a moment to report.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            while let Ok(ev) = irx.try_recv() {
+                if let Internal::Exited(id, code, signal) = ev {
+                    if let Some(p) = r.procs.get_mut(&id) {
+                        p.exited = true;
+                    }
+                    emit(RunEvent::Exited {
+                        app_id: id,
+                        code,
+                        signal,
+                    });
+                }
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Restore env files.
+    let mut restored = 0;
+    let mut errors = Vec::new();
+    for b in &r.backups {
+        match envwrite::restore(b) {
+            Ok(()) => restored += 1,
+            Err(e) => errors.push(format!("{}: {e}", b.target.display())),
+        }
+    }
+    if let Some(id) = r.run_id
+        && let Ok(db) = Db::open(store_root)
+    {
+        let outcome = if errors.is_empty() {
+            reason.to_string()
+        } else {
+            format!("{reason} (restore errors)")
+        };
+        let _ = db.run_end(id, &outcome);
+    }
+    emit(RunEvent::Stopped { restored, errors });
+}
