@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use color_eyre::eyre::eyre;
-use kludge_dap::LaunchConfig;
+use kludge_dap::{LaunchConfig, LaunchRequest};
 use serde::Serialize;
 
 /// Run `kludge debug <args>`.
@@ -47,7 +47,12 @@ fn print_help() {
 struct Printed<'a> {
     name: &'a str,
     adapter: &'a str,
-    program: &'a str,
+    /// Written for an attach only (`launch` is the default).
+    #[serde(skip_serializing_if = "LaunchRequest::is_launch")]
+    request: LaunchRequest,
+    /// An attach has none: left out then (a launch keeps `program = ""`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    program: Option<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     args: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,7 +74,8 @@ fn launch_toml(c: &LaunchConfig) -> Result<String, String> {
     let printed = Printed {
         name: &c.name,
         adapter: &c.adapter,
-        program: &c.program,
+        request: c.request,
+        program: (c.request.is_launch() || !c.program.is_empty()).then_some(c.program.as_str()),
         args: &c.args,
         cwd: c.cwd.as_deref(),
         pre_launch: c.pre_launch.as_deref(),
@@ -137,7 +143,10 @@ mod tests {
                       "initCommands": ["settings set target.x 1"] },
                     { "name": "node", "type": "node", "request": "launch", "program": "${workspaceFolder}/index.js",
                       "skipFiles": ["<node_internals>/**"], "timeout": 2.5, "port": 9229 },
-                    { "name": "att", "type": "debugpy", "request": "attach" },
+                    { "name": "att", "type": "debugpy", "request": "attach",
+                      "connect": { "host": "localhost", "port": 5678 } },
+                    { "name": "pick", "type": "debugpy", "request": "attach",
+                      "processId": "${command:pickProcess}" },
                 ]
             }"#,
         )
@@ -146,12 +155,18 @@ mod tests {
         // The skipped one is a comment, and so is a note.
         let skipped = text
             .lines()
-            .find(|l| l.contains("\"att\""))
+            .find(|l| l.contains("\"pick\""))
             .expect("skipped line");
         assert!(
-            skipped.starts_with("# skipped") && skipped.contains("attach"),
+            skipped.starts_with("# skipped") && skipped.contains("pickProcess"),
             "{text}"
         );
+        // The attach entry says so (and has no program); a launch entry
+        // has no `request` line.
+        assert_eq!(text.matches("request = \"attach\"").count(), 1, "{text}");
+        assert_eq!(text.matches("request =").count(), 1, "{text}");
+        let att = &text[text.find("name = \"att\"").unwrap()..];
+        assert!(!att.contains("program"), "{text}");
         assert!(
             text.lines()
                 .any(|l| l.starts_with('#') && l.contains("preLaunchTask")),
@@ -167,10 +182,11 @@ mod tests {
             .unwrap()
             .unwrap()
             .configs;
-        assert_eq!(parsed.launch.len(), 3, "{text}");
+        assert_eq!(parsed.launch.len(), 4, "{text}");
         for (got, want) in parsed.launch.iter().zip(&want) {
             assert_eq!(got.name, want.name);
             assert_eq!(got.adapter, want.adapter);
+            assert_eq!(got.request, want.request);
             assert_eq!(got.program, want.program);
             assert_eq!(got.args, want.args);
             assert_eq!(got.cwd, want.cwd);

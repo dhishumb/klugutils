@@ -208,12 +208,21 @@ impl EditorTab {
             );
             return;
         };
-        if self.dap_watches.iter().any(|w| w.expr == expr) {
+        if self.dap_push_watch(expr.clone()) {
+            self.set_status(format!("dap: watching {expr}"), StatusKind::Info);
+        } else {
             self.set_status(format!("dap: already watching {expr}"), StatusKind::Info);
-            return;
+        }
+    }
+
+    /// `expr` as a new watch, saved and (when stopped) evaluated now;
+    /// false when it is watched already.
+    pub(crate) fn dap_push_watch(&mut self, expr: String) -> bool {
+        if self.dap_watches.iter().any(|w| w.expr == expr) {
+            return false;
         }
         self.dap_watches.push(WatchExpr {
-            expr: expr.clone(),
+            expr,
             value: None,
             ty: None,
             error: None,
@@ -223,7 +232,7 @@ impl EditorTab {
         if matches!(self.dap_state, DapState::Stopped { .. }) {
             self.refire_watches(self.current_frame_id().unwrap_or(0));
         }
-        self.set_status(format!("dap: watching {expr}"), StatusKind::Info);
+        true
     }
 
     /// The Output pane's lines are the trace's: a note there is a line

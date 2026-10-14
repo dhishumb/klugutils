@@ -7,11 +7,12 @@
 //!
 //! The conversion is pure ([`convert`]); [`import_launch_json`] adds the
 //! one file read. The file is JSONC (comments, trailing commas), parsed
-//! by an in-crate stripper in front of `serde_json`. Only `request:
-//! "launch"` configurations convert - the actor sends `launch` only - and
-//! the VS Code `type` picks the adapter ([`adapter_for`]). Keys kludge
-//! does not map pass through `extra` to the DAP `launch` request
-//! verbatim, which is what VS Code sends too.
+//! by an in-crate stripper in front of `serde_json`. `request: "launch"`
+//! and `"attach"` configurations convert (the config's
+//! [`crate::LaunchRequest`] is the request the actor sends); the VS Code
+//! `type` picks the adapter ([`adapter_for`]). Keys kludge does not map
+//! pass through `extra` to the DAP `launch` / `attach` request verbatim,
+//! which is what VS Code sends too.
 //!
 //! Variables only the import can know (`${workspaceFolder}` = the root,
 //! `${userHome}`, `${env:NAME}`, `${command:python.interpreterPath}`)
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::config::{LaunchConfig, LaunchSource};
+use crate::config::{LaunchConfig, LaunchRequest, LaunchSource};
 
 /// What a `launch.json` converted to.
 #[derive(Debug, Clone, Default)]
@@ -173,11 +174,21 @@ fn convert_one(
         .get("request")
         .and_then(Value::as_str)
         .unwrap_or("launch");
-    match request {
-        "launch" => {}
-        "attach" => return Err("attach is not supported yet; use a launch configuration".into()),
+    let request = match request {
+        "launch" => LaunchRequest::Launch,
+        "attach" => LaunchRequest::Attach,
         other => return Err(format!("request `{other}` is not supported")),
+    };
+    // VS Code asks for the process in a list; kludge has none.
+    let picks = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.starts_with("${command:") && v.to_lowercase().contains("pick"))
+    };
+    if request == LaunchRequest::Attach && (picks("processId") || picks("pid")) {
+        return Err("pickProcess is not supported; set processId to a pid".into());
     }
+    let launch = request == LaunchRequest::Launch;
     let ty = obj
         .get("type")
         .and_then(Value::as_str)
@@ -287,7 +298,7 @@ fn convert_one(
     match adapter {
         "debugpy" => {
             let runs_other = obj.contains_key("module") || obj.contains_key("code");
-            if program.is_none() && !runs_other {
+            if program.is_none() && !runs_other && launch {
                 program = Some("${file}".into());
             }
         }
@@ -309,7 +320,7 @@ fn convert_one(
             if obj.get("mode").and_then(Value::as_str) == Some("auto") {
                 obj.insert("mode".into(), Value::String("debug".into()));
             }
-            if program.is_none() {
+            if program.is_none() && launch {
                 program = Some("${fileDirname}".into());
             }
             if obj.remove("dlvFlags").is_some() {
@@ -381,6 +392,7 @@ fn convert_one(
         name: name.to_string(),
         adapter: adapter.to_string(),
         program: program.unwrap_or_default(),
+        request,
         args,
         cwd,
         env,
@@ -932,9 +944,9 @@ mod tests {
     }
 
     #[test]
-    fn attach_compounds_and_unknown_types_are_skipped_with_a_reason() {
+    fn pick_process_compounds_and_unknown_types_are_skipped_with_a_reason() {
         let text = r#"{ "configurations": [
-            { "name": "attach", "type": "debugpy", "request": "attach", "connect": { "port": 5678 } },
+            { "name": "attach", "type": "debugpy", "request": "attach", "processId": "${command:pickProcess}" },
             { "name": "browser", "type": "chrome", "request": "launch", "url": "http://localhost" },
             { "name": "ok", "type": "go", "request": "launch", "program": "." },
         ], "compounds": [ { "name": "both", "configurations": ["ok", "attach"] } ] }"#;
@@ -947,13 +959,75 @@ mod tests {
                 .map(|(_, w)| w.clone())
                 .unwrap_or_else(|| panic!("{n} not skipped: {:?}", imp.skipped))
         };
-        assert!(why("attach").contains("attach is not supported yet"));
+        assert_eq!(
+            why("attach"),
+            "pickProcess is not supported; set processId to a pid"
+        );
         let b = why("browser");
         assert!(
             b.contains("type `chrome` has no kludge adapter") && b.contains("codelldb"),
             "{b}"
         );
         assert!(why("both").starts_with("compound"));
+    }
+
+    /// `request: "attach"` converts with `request = Attach`: debugpy
+    /// `connect` and `listen` pass through `extra`, no `program` default
+    /// (the launch default `${file}` is launch only); node's `port` too;
+    /// a `${command:pickProcess}` pid is skipped with the reason.
+    #[test]
+    fn attach_configs_convert() {
+        let text = r#"{ "configurations": [
+            { "name": "connect", "type": "debugpy", "request": "attach",
+              "connect": { "host": "localhost", "port": 5678 }, "justMyCode": false,
+              "pathMappings": [ { "localRoot": "${workspaceFolder}", "remoteRoot": "/app" } ] },
+            { "name": "listen", "type": "python", "request": "attach",
+              "listen": { "host": "0.0.0.0", "port": 5679 } },
+            { "name": "node", "type": "node", "request": "attach", "port": 9229 },
+            { "name": "go", "type": "go", "request": "attach", "mode": "local", "processId": 4242 },
+            { "name": "pick", "type": "node", "request": "attach", "pid": "${command:PickProcess}" },
+        ] }"#;
+        let imp = convert(text, Path::new("/r"), None, &no_env).unwrap();
+        let by = |n: &str| imp.configs.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(imp.configs.len(), 4, "{:?}", imp.skipped);
+        for c in &imp.configs {
+            assert_eq!(c.request, LaunchRequest::Attach, "{}", c.name);
+        }
+        let connect = by("connect");
+        assert_eq!(connect.adapter, "debugpy");
+        assert_eq!(connect.program, "", "no ${{file}} default for an attach");
+        let conn = connect.extra["connect"].as_table().unwrap();
+        assert_eq!(conn["host"], s("localhost"));
+        assert_eq!(conn["port"], toml::Value::Integer(5678));
+        assert_eq!(connect.extra["justMyCode"], toml::Value::Boolean(false));
+        let maps = connect.extra["pathMappings"].as_array().unwrap();
+        assert_eq!(maps[0]["localRoot"], s("/r"));
+        assert_eq!(maps[0]["remoteRoot"], s("/app"));
+        let listen = by("listen");
+        assert_eq!(listen.program, "");
+        assert_eq!(listen.extra["listen"]["port"], toml::Value::Integer(5679));
+        let node = by("node");
+        assert_eq!(node.adapter, "js-debug");
+        assert_eq!(node.extra["port"], toml::Value::Integer(9229));
+        assert_eq!(node.extra["type"], s("pwa-node"));
+        let go = by("go");
+        assert_eq!(go.program, "", "no ${{fileDirname}} default for an attach");
+        assert_eq!(go.extra["processId"], toml::Value::Integer(4242));
+        assert_eq!(
+            imp.skipped,
+            vec![(
+                "pick".to_string(),
+                "pickProcess is not supported; set processId to a pid".to_string()
+            )]
+        );
+        // A launch keeps its default and its request.
+        let launch = one(
+            r#"{"configurations":[{"name":"l","type":"debugpy","request":"launch"}]}"#,
+            Path::new("/r"),
+            None,
+        );
+        assert_eq!(launch.request, LaunchRequest::Launch);
+        assert_eq!(launch.program, "${file}");
     }
 
     #[test]
@@ -967,7 +1041,7 @@ mod tests {
             r#"{"configurations":[
                 {"name":"run","type":"debugpy","request":"launch","program":"b.py"},
                 {"name":"other","type":"debugpy","request":"launch","program":"c.py"},
-                {"name":"att","type":"debugpy","request":"attach"}
+                {"name":"att","type":"debugpy","request":"attach","processId":"${command:pickProcess}"}
             ]}"#,
             Path::new("/r"),
             None,

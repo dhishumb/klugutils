@@ -6,6 +6,71 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.8.0] — 2026-10-14
+
+**4.8.0** (minor): the second debugger slice from the VS Code comparison -
+variables expand into their children, a value can be set in place, and a
+`[[launch]]` entry (or a launch.json configuration) can attach to a
+running program.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.8.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. No store change, no new config key.
+In the Variables pane `l` / `Enter` expands a row with children and `h`
+collapses it (or goes to the parent), `c` sets the row's value when the
+adapter allows it, `a` makes it a watch. A `[[launch]]` entry with
+`request = "attach"` (debugpy `connect` / `listen` through
+`[launch.extra]`) attaches instead of launching; stopping such a session
+disconnects and leaves the program running. The launch.json import no
+longer skips `request: "attach"` configurations.
+
+### Added
+
+- **Expandable variables.** The debug panel's Variables pane is a tree:
+  `l` / `Enter` on a structured value (`+` in front) shows its children
+  indented below it (`-` in front; 200 at most, then a `... N more`
+  row), `Enter` on an open one or `h` closes it, `h` on a child goes to
+  its parent. A new stop, a scope switch (`s`) or another frame starts
+  it closed again. `a` adds the variable as a watch - the adapter's
+  `evaluateName` (`d['k1']`), else its name.
+- **Set a value: `c` in the Variables pane.** A prompt on the pane's
+  bottom row holds the value; `Enter` sends `setVariable`, the row shows
+  what the program now has (an open row closes: its children are
+  stale) and the watches are evaluated again; `Esc` cancels. An error is
+  the status line and an `!! error` line in the debug output. Adapters
+  without `supportsSetVariable` answer `c` with one status line (`dap:
+  this adapter cannot set variables`) and the title drops `c set`.
+- **Attach configurations.** A `[[launch]]` entry with `request =
+  "attach"` connects to a program that is already running (no `program`
+  needed); `pre_launch` still runs first:
+
+  ```toml
+  [[launch]]
+  name    = "uvicorn (attach)"
+  adapter = "debugpy"
+  request = "attach"            # default "launch"
+  [launch.extra]
+  connect = { host = "localhost", port = 5678 }
+  justMyCode = false
+  ```
+
+  (debugpy: `connect` to a program started with `python -m debugpy
+  --listen 5678 ...`, or `listen` for one started with `--connect`.)
+  **Stopping an attach session disconnects and leaves the program
+  running** (`terminateDebuggee: false`, VS Code's default); a launch
+  still ends its program. `<leader> d r` disconnects and attaches again.
+  The panel reads `attaching...` until the adapter is up, and the F5
+  picker tags the row `attach`.
+
+### Changed
+
+- The `.vscode/launch.json` import converts `"request": "attach"`
+  configurations (with no `program` default) instead of skipping them;
+  only an attach that asks VS Code to pick the process
+  (`${command:pickProcess}`) is still skipped, with the reason. `kludge
+  debug vscode` prints `request = "attach"` on those entries.
+
 ## [4.7.0] — 2026-10-13
 
 **4.7.0** (minor): the first debugger slice from the VS Code comparison -

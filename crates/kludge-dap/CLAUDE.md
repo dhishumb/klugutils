@@ -69,10 +69,28 @@ it; `DEFAULT_DEBUG_TOML` is the built-in, all-comments default;
 isolated daemons). A reload swaps a live manager's launches via
 `DapManager::set_config`; `config()` returns a snapshot, so a running
 session is unaffected. `[[launch]]` entries with `name` /
-`adapter` / `program` / `args` / `cwd` / `env` / `pre_launch`, plus
-a nested `[launch.extra]` table whose keys flow through verbatim
-to the DAP launch request's arguments (e.g. codelldb's `sourceMap`,
-debugpy's `stopOnEntry`).
+`adapter` / `request` / `program` / `args` / `cwd` / `env` /
+`pre_launch`, plus a nested `[launch.extra]` table whose keys flow
+through verbatim to the DAP launch request's arguments (e.g. codelldb's
+`sourceMap`, debugpy's `stopOnEntry`, an attach's `connect`).
+
+**`request`** (`LaunchConfig::request: LaunchRequest`, `launch` |
+`attach`, lowercase; `#[serde(default, skip_serializing_if =
+"LaunchRequest::is_launch")]`, so a launch entry serializes as before)
+is the DAP request the session starts with: `launch_args` writes it in
+`"request"`, the actor's bootstrap (`next_after_initialize`) and
+`DapCommand::Launch` send `request.command()`. The rest of the body is
+built as for a launch (adapters ignore what does not apply). `program`
+is `#[serde(default)]` (an attach has none; empty is left out of the
+request). **Stopping an attach must not kill the program**: `run_actor`
+keeps `attach` (the bootstrap config's kind, not a js-debug child's
+reverse-request) and passes it to `handle_command`, whose
+`DapCommand::Terminate` sends `disconnect { terminateDebuggee: !attach
+}` - `false` for an attach (VS Code's default), `true` for a launch.
+`pre_launch` runs for both. `DEFAULT_DEBUG_TOML` carries a commented
+debugpy attach example (`connect = { host, port }`). Tests:
+`config::tests::the_attach_example_parses_and_launch_is_not_written`,
+`launch_env_tests::attach_request_is_sent_as_attach`.
 
 `pre_launch` is a shell command run via `sh -c` in the launch's
 `cwd` before the adapter spawns — e.g. `cargo build --package
@@ -122,10 +140,19 @@ the imported ones whose name no entry has (a duplicate goes to
 | `lldb` (CodeLLDB) | `codelldb` |
 | `lldb-dap`, `lldb-vscode`, `cppdbg`, `cppvsdbg` | `lldb-dap` |
 
-**Skipped**, each with a reason the picker's `?` shows: `request:
-"attach"` (the actor sends `launch` only), any other type (`chrome`,
-`msedge`, ...: "has no kludge adapter"), every `compounds` entry, and a
-name a document entry already has.
+**Attach** configurations convert with `request = Attach` (the same
+type table); debugpy gets no `program` default (`${file}` is launch
+only), nor delve (`${fileDirname}`); `connect`, `listen`, `processId`,
+`port`, `pathMappings`, `justMyCode` pass through `extra`. `kludge
+debug vscode` prints `request = "attach"` on them (and no `program`).
+
+**Skipped**, each with a reason the picker's `?` shows: an attach whose
+`processId` / `pid` is a `${command:...pick...}` (`${command:pickProcess}`,
+`PickProcess`, ...: "pickProcess is not supported; set processId to a
+pid" - kludge has no process list), a `request` other than `launch` /
+`attach`, any other type (`chrome`, `msedge`, ...: "has no kludge
+adapter"), every `compounds` entry, and a name a document entry already
+has.
 
 **Mapped**: `name`, `program`, `args` (a string is split on
 whitespace), `cwd`, `env` (values stringified, `null` dropped),
@@ -169,14 +196,14 @@ empty), `${pathSeparator}` / `${/}` -> `/`,
 `LaunchVars` at launch; `${input:x}` is never resolved.
 
 Tests: `vscode::tests` (JSONC, the venv order, each type, skips,
-merge, variables, the file read), `config::tests::relative_file_and_ext_variables`,
+merge, variables, the file read, `attach_configs_convert`), `config::tests::relative_file_and_ext_variables`,
 `launch_env_tests::launch_args_omits_an_empty_program`.
 
 ## Lifecycle
 
-initialize → launch → wait for `initialized` event → flush every
-persisted breakpoint via `setBreakpoints` → send
-`configurationDone` → program runs. The editor reacts to `Stopped`
+initialize → launch (or attach: the config's `request`) → wait for
+`initialized` event → flush every persisted breakpoint via
+`setBreakpoints` → send `configurationDone` → program runs. The editor reacts to `Stopped`
 events by capturing `thread_id` for step ops and (when the adapter
 doesn't embed source/line in the event) requesting a `stackTrace`
 to find where to seek the active buffer.
@@ -196,6 +223,18 @@ spawned task like every request) and forwards the answer as
 `DapTrace::log_error` writes `!! error  ` lines - errors kludge shows
 the user (a failed evaluation, an exception's text). Tests:
 `exception_info_tests`.
+
+**Capabilities, `setVariable`, `evaluateName`.** Right after
+`DapEvent::ExceptionFilters` the actor sends `DapEvent::Capabilities {
+set_variable }` - the `initialize` response's `supportsSetVariable`
+(per connection, like the filters: a js-debug child sends its own).
+`DapSession::set_variable(container, name, value)` ->
+`DapCommand::SetVariable` -> `setVariable { variablesReference, name,
+value }`, answered as a `Variable` (`parse_set_variable`: the response's
+`value` / `type` / `variablesReference`, the name kept) or the
+adapter's message. `Variable::evaluate_name` is the `variables`
+answer's `evaluateName` (empty is `None`) - what the editor's `a`
+watches.
 
 ## vscode-js-debug parent / child sessions
 

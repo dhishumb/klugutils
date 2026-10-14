@@ -14,12 +14,12 @@
 //!       `request_seq`)
 //!     * incoming events (forwarded to the editor on `event_tx`).
 //!
-//! Only a handful of DAP messages matter for the v1 step-debugger
-//! flow: `initialize`, `launch`, `setBreakpoints`,
+//! Only a handful of DAP messages matter for the step-debugger
+//! flow: `initialize`, `launch` / `attach`, `setBreakpoints`,
 //! `configurationDone`, `continue`, `next`, `stepIn`, `stepOut`,
-//! `pause`, `disconnect`, plus the `stopped` / `continued` /
-//! `terminated` / `exited` / `output` events. Everything else is
-//! ignored.
+//! `pause`, `disconnect`, `variables`, `setVariable`, `evaluate`, plus
+//! the `stopped` / `continued` / `terminated` / `exited` / `output`
+//! events. Everything else is ignored.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,7 +31,7 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use crate::config::{DebugConfig, LaunchConfig};
+use crate::config::{DebugConfig, LaunchConfig, LaunchRequest};
 use crate::protocol::{Message, StoppedReason, initialize_args};
 use crate::server::{self, AdapterIo};
 
@@ -84,6 +84,12 @@ pub enum DapEvent {
     /// editor surfaces that as "no exception filters" in the popup
     /// instead of crashing.
     ExceptionFilters(Vec<ExceptionFilter>),
+    /// What the adapter's `initialize` response says it can do, sent
+    /// right after `ExceptionFilters`. `set_variable` is
+    /// `supportsSetVariable` (the Variables pane's `c`).
+    Capabilities {
+        set_variable: bool,
+    },
     /// The adapter binary wasn't on PATH at spawn time. Carries a
     /// shell command the editor can run to install it. The editor's
     /// expected flow: suspend kludge, run the install command, then
@@ -197,6 +203,15 @@ enum DapCommand {
         variables_reference: i64,
         result_tx: oneshot::Sender<Result<Vec<Variable>, String>>,
     },
+    /// DAP `setVariable`: give `name` in the container
+    /// `variables_reference` a new `value`; the answer is the variable
+    /// as the adapter now shows it.
+    SetVariable {
+        variables_reference: i64,
+        name: String,
+        value: String,
+        result_tx: oneshot::Sender<Result<Variable, String>>,
+    },
     /// Evaluate `expression` in the context of `frame_id` (use 0
     /// when no frame is active — adapter dependent). `context` is
     /// usually `"watch"` for the watches pane or `"hover"` /
@@ -244,15 +259,17 @@ pub struct Scope {
 }
 
 /// One variable in a scope (or a child of a structured variable).
-/// `variables_reference > 0` means this variable has children we
-/// could expand by sending another `Variables` request — v1 doesn't
-/// expand; the user sees the flat top-level list.
+/// `variables_reference > 0` means it has children, fetched with
+/// another `Variables` request (the Variables pane's `l`).
+/// `evaluate_name` is the DAP `evaluateName`: an expression for it
+/// (`d['k1']`), what a watch on it evaluates.
 #[derive(Debug, Clone)]
 pub struct Variable {
     pub name: String,
     pub value: String,
     pub ty: Option<String>,
     pub variables_reference: i64,
+    pub evaluate_name: Option<String>,
 }
 
 /// One frame in a stopped thread's stack trace. We strip everything
@@ -372,6 +389,32 @@ impl DapSession {
         });
         self.rt.spawn(async move {
             let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
+    }
+
+    /// `setVariable`: `name` in the container `variables_reference` (a
+    /// scope's or a variable's reference) set to `value`. The answer
+    /// is the variable as the adapter now shows it (`name` kept).
+    pub fn set_variable(
+        &self,
+        variables_reference: i64,
+        name: String,
+        value: String,
+    ) -> std_mpsc::Receiver<Result<Variable, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DapCommand::SetVariable {
+            variables_reference,
+            name,
+            value,
+            result_tx,
+        });
+        self.rt.spawn(async move {
+            let result = result_rx
+                .await
+                .unwrap_or_else(|_| Err("dap: dropped".into()));
             let _ = sync_tx.send(result);
         });
         sync_rx
@@ -1365,6 +1408,17 @@ struct ActorState {
     supports_exception_info: bool,
 }
 
+impl ActorState {
+    fn new() -> Self {
+        Self {
+            seq: 1,
+            pending: HashMap::new(),
+            handshake: HandshakePhase::SentInitialize,
+            supports_exception_info: false,
+        }
+    }
+}
+
 /// Stable identifier for one DAP session (TCP/stdio connection).
 type SessionId = usize;
 
@@ -1444,12 +1498,9 @@ async fn run_actor(
 
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ActorInternal>();
 
-    let mut state = std::sync::Arc::new(AsyncMutex::new(ActorState {
-        seq: 1,
-        pending: HashMap::new(),
-        handshake: HandshakePhase::SentInitialize,
-        supports_exception_info: false,
-    }));
+    let mut state = std::sync::Arc::new(AsyncMutex::new(ActorState::new()));
+    // An attach session's stop must leave the program running.
+    let attach = launch.request == LaunchRequest::Attach;
 
     // ---- handshake kick-off ----
     //
@@ -1479,18 +1530,18 @@ async fn run_actor(
     }
     trace.log_note("initialize sent, awaiting response via main loop");
     // What to send after the next `initialize` response. Initially
-    // the bootstrap launch; gets overwritten when a child session
-    // boots from a `startDebugging` reverse-request (`attach` with
-    // the supplied `configuration`).
+    // the config's own request (`launch` or `attach`); gets overwritten
+    // when a child session boots from a `startDebugging`
+    // reverse-request (`attach` with the supplied `configuration`).
     let mut next_after_initialize: Option<(String, Value)> =
-        Some(("launch".to_string(), launch_args(&launch)));
+        Some((launch.request.command().to_string(), launch_args(&launch)));
 
     // ---- main loop ----
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                if !handle_command(cmd, &state, &mut io.writer, &event_tx, &trace).await {
+                if !handle_command(cmd, &state, &mut io.writer, &event_tx, &trace, attach).await {
                     break;
                 }
             }
@@ -1519,12 +1570,7 @@ async fn run_actor(
                         };
                         // Park: move current state/writer/next out.
                         let parked_writer = std::mem::replace(&mut io.writer, writer);
-                        let fresh_state = Arc::new(AsyncMutex::new(ActorState {
-                            seq: 1,
-                            pending: HashMap::new(),
-                            handshake: HandshakePhase::SentInitialize,
-                            supports_exception_info: false,
-                        }));
+                        let fresh_state = Arc::new(AsyncMutex::new(ActorState::new()));
                         let parked_state = std::mem::replace(&mut state, fresh_state);
                         let parked_next =
                             std::mem::replace(&mut next_after_initialize, None);
@@ -1722,6 +1768,11 @@ async fn run_actor(
                             ));
                         }
                         let _ = event_tx.send(DapEvent::ExceptionFilters(filters));
+                        let set_variable = body
+                            .get("supportsSetVariable")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let _ = event_tx.send(DapEvent::Capabilities { set_variable });
                         if let Some((req_cmd, req_args)) = next_after_initialize.take() {
                             trace.log_note(&format!(
                                 "initialize response received; sending {req_cmd}"
@@ -1921,11 +1972,12 @@ async fn handle_command(
     writer: &mut server::DapWriter,
     event_tx: &std_mpsc::Sender<DapEvent>,
     trace: &crate::trace::DapTrace,
+    attach: bool,
 ) -> bool {
     match cmd {
         DapCommand::Launch { config, result_tx } => {
             let args = launch_args(&config);
-            match send_request(state, writer, "launch", args, trace).await {
+            match send_request(state, writer, config.request.command(), args, trace).await {
                 Ok(_) => {
                     let _ = result_tx.send(Ok(()));
                 }
@@ -2116,6 +2168,42 @@ async fn handle_command(
                 }
             });
         }
+        DapCommand::SetVariable {
+            variables_reference,
+            name,
+            value,
+            result_tx,
+        } => {
+            let args = serde_json::json!({
+                "variablesReference": variables_reference,
+                "name": name,
+                "value": value,
+            });
+            let rx = match register_and_send(state, writer, "setVariable", args, trace).await {
+                Ok(rx) => rx,
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                    return true;
+                }
+            };
+            tokio::spawn(async move {
+                let response = rx
+                    .await
+                    .map_err(|_| "dap: setVariable response dropped".to_string());
+                let _ = result_tx.send(match response {
+                    Ok(Message::Response {
+                        body,
+                        success: true,
+                        ..
+                    }) => Ok(parse_set_variable(name, &body)),
+                    Ok(Message::Response { message, .. }) => {
+                        Err(message.unwrap_or_else(|| "setVariable failed".into()))
+                    }
+                    Ok(_) => Err("setVariable: unexpected message".into()),
+                    Err(e) => Err(e),
+                });
+            });
+        }
         DapCommand::Evaluate { expression, frame_id, context, result_tx } => {
             // `frameId` is omitted when 0 — DAP spec says some
             // adapters interpret 0 as "no frame" rather than the
@@ -2213,7 +2301,9 @@ async fn handle_command(
             let _ = send_request(state, writer, "setExceptionBreakpoints", args, trace).await;
         }
         DapCommand::Terminate => {
-            let _ = send_request(state, writer, "disconnect", serde_json::json!({ "terminateDebuggee": true }), trace).await;
+            // An attach leaves the program running (VS Code's default).
+            let args = serde_json::json!({ "terminateDebuggee": !attach });
+            let _ = send_request(state, writer, "disconnect", args, trace).await;
             let _ = event_tx.send(DapEvent::Terminated);
             return false;
         }
@@ -2306,10 +2396,29 @@ fn parse_variables(body: &Value) -> Vec<Variable> {
                         .get("variablesReference")
                         .and_then(|x| x.as_i64())
                         .unwrap_or(0),
+                    evaluate_name: event_text(v.get("evaluateName")),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A `setVariable` response body as the variable `name` now is.
+fn parse_set_variable(name: String, body: &Value) -> Variable {
+    Variable {
+        name,
+        value: body
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        ty: body.get("type").and_then(Value::as_str).map(String::from),
+        variables_reference: body
+            .get("variablesReference")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        evaluate_name: None,
+    }
 }
 
 /// A non-empty string field of an event / response body.
@@ -2457,7 +2566,10 @@ async fn handle_incoming(
 fn launch_args(cfg: &LaunchConfig) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("type".into(), Value::String(cfg.adapter.clone()));
-    obj.insert("request".into(), Value::String("launch".into()));
+    obj.insert(
+        "request".into(),
+        Value::String(cfg.request.command().into()),
+    );
     obj.insert("name".into(), Value::String(cfg.name.clone()));
     // An empty program is left out: debugpy's `module` / `code` and
     // js-debug's `runtimeExecutable` launches run without one, and
@@ -2648,6 +2760,7 @@ mod launch_env_tests {
                 ("SHARED".into(), "from-profile".into()),
                 ("UNSET_ME".into(), String::new()),
             ],
+            request: Default::default(),
             source: Default::default(),
         }
     }
@@ -2679,6 +2792,29 @@ mod launch_env_tests {
         let args = launch_args(&module);
         assert!(args.get("program").is_none(), "{args}");
         assert_eq!(args["module"], "pkg.cli");
+    }
+
+    /// An attach config's request says `attach` (the actor sends that
+    /// command too: `next_after_initialize` / `DapCommand::Launch` use
+    /// `request.command()`); the rest of the body is built as for a launch.
+    #[test]
+    fn attach_request_is_sent_as_attach() {
+        assert_eq!(launch_args(&cfg())["request"], "launch");
+        let mut attach = cfg();
+        attach.request = LaunchRequest::Attach;
+        attach.program.clear();
+        attach.extra.insert(
+            "connect".into(),
+            toml::Value::Table(toml::map::Map::from_iter([(
+                "port".to_string(),
+                toml::Value::Integer(5678),
+            )])),
+        );
+        let args = launch_args(&attach);
+        assert_eq!(args["request"], "attach");
+        assert_eq!(attach.request.command(), "attach");
+        assert!(args.get("program").is_none(), "{args}");
+        assert_eq!(args["connect"]["port"], 5678);
     }
 
     /// The adapter process gets it too: a value overrides, empty unsets.
@@ -3002,6 +3138,7 @@ mod debugpy_tests {
             adapter_args: Some(vec!["--x".into()]),
             pre_launch: None,
             extra_env: Vec::new(),
+            request: Default::default(),
             source: Default::default(),
         };
         let spawn = adapter_spawn(&launch).unwrap();

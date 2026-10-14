@@ -75,6 +75,7 @@ const LAUNCH_JSON: &str = r#"{
     "configurations": [
         { "name": "py: file", "type": "debugpy", "request": "launch", "program": "${file}" },
         { "name": "py: attach", "type": "debugpy", "request": "attach", "connect": { "port": 5678 } },
+        { "name": "py: pick", "type": "debugpy", "request": "attach", "processId": "${command:pickProcess}" },
     ]
 }"#;
 
@@ -92,7 +93,8 @@ fn f5_lists_the_document_entries_then_launch_json() {
         rows,
         vec![
             ("doc: run", LaunchSource::Document),
-            ("py: file", LaunchSource::VsCode)
+            ("py: file", LaunchSource::VsCode),
+            ("py: attach", LaunchSource::VsCode)
         ]
     );
     assert_eq!(picker.skipped.len(), 1);
@@ -108,6 +110,13 @@ fn f5_lists_the_document_entries_then_launch_json() {
         .find(|r| r.contains("py: file"))
         .expect("imported row");
     assert!(py_row.contains("py: file .vscode"), "{py_row}");
+    // An attach row says so, before the source tag.
+    let attach_row = shown
+        .iter()
+        .find(|r| r.contains("py: attach"))
+        .expect("attach row");
+    assert!(attach_row.contains("py: attach attach .vscode"), "{attach_row}");
+    assert!(!py_row.contains(" attach"), "{py_row}");
     assert!(!doc_row.contains(".vscode"), "{doc_row}");
     // The adapter column stays aligned across tagged and untagged rows.
     assert_eq!(
@@ -116,7 +125,7 @@ fn f5_lists_the_document_entries_then_launch_json() {
         "{doc_row}\n{py_row}"
     );
     assert!(
-        text.contains("1 from .vscode/launch.json, 1 skipped (? why)"),
+        text.contains("2 from .vscode/launch.json, 1 skipped (? why)"),
         "{text}"
     );
     assert_ascii(&shown);
@@ -126,7 +135,7 @@ fn f5_lists_the_document_entries_then_launch_json() {
     let shown = screen(&mut fx.tab);
     let text = shown.join("\n");
     assert!(
-        text.contains("py: attach") && text.contains("attach is not supported yet"),
+        text.contains("py: pick") && text.contains("pickProcess is not supported"),
         "{text}"
     );
     assert!(!text.contains("doc: run"), "{text}");
@@ -143,7 +152,7 @@ fn f5_with_only_launch_json_opens_the_picker() {
     let mut fx = fixture("only", "trace = false\n", LAUNCH_JSON);
     press(&mut fx.tab, KeyCode::F(5));
     let picker = fx.tab.dap_picker.as_ref().expect("the picker opens");
-    assert_eq!(picker.configs.len(), 1);
+    assert_eq!(picker.configs.len(), 2);
     assert!(!picker.show_skipped);
     assert!(
         !matches!(fx.tab.status, Some((_, StatusKind::Error, ..))),
@@ -187,5 +196,5 @@ fn debug_chord_is_lowercase_d() {
         .dap_picker
         .as_ref()
         .expect("<leader> d c opens the picker");
-    assert_eq!(picker.configs.len(), 2);
+    assert_eq!(picker.configs.len(), 3);
 }

@@ -569,7 +569,7 @@ focus). A launch that opens the panel says how to use it
 `launch_announces_the_panel_keys`, `help_here_lists_the_debug_panel_keys`,
 `debug_output_append_and_render_cost` (PROBE); glyph screens
 `editor:debug-output` (also `@200x40`, `@70x40`), `editor:debug-stack`,
-`editor:debug-repl`.
+`editor:debug-repl`, `editor:debug-variables`.
 
 **While stopped (slice A, `dap_actions.rs`).** `<leader> d e`
 (`dap_eval_at_cursor`): the visual selection (`Buffer::selection_text`,
@@ -614,6 +614,55 @@ without one): `evaluate_at_cursor_shows_the_value`,
 `an_exception_stop_names_the_exception`,
 `run_to_cursor_sets_a_one_shot_breakpoint_and_clears_it`,
 `the_leader_tree_lists_the_new_keys`, `help_here_lists_repl`.
+
+**While stopped (slice B, `dap_vars.rs`).** The Variables pane is a
+tree: `dap_var_rows: Vec<VarRow { var, depth, container, expanded, more
+}>` (`container` = the `variablesReference` the row came from - the
+scope's for depth 0, the parent's below; `more` = a `... N more` tail,
+not a variable). The scope's answer (`dap_variables_rx: (ref, rx)`)
+lands flat through `dap_vars_set_flat` (cursor clamped); a scope switch
+(`s`), a new stop, `Continued`, a frame change (Stack `Enter`), a thread
+switch and the session's end go through `dap_vars_clear` (rows, the
+children requests, the pending sets and the prompt). `dap_variables_key`:
+`l` / `Enter` on an expandable, closed row (`variables_reference > 0`)
+sends `variables(ref)` into `dap_var_children_rx` (the same ref pending
+is not sent twice); `poll_dap_vars` (in `poll`, after `poll_dap_evals`)
+inserts the answer after the row at `depth + 1`, past
+`VAR_CHILDREN_MAX` (200) one tail row. `Enter` on an open row and `h`
+collapse it (`dap_var_collapse`: every following deeper row goes);
+`h` on a closed child moves to its parent; at depth 0 nothing. Drawn
+(`render_dap_variables`, moved here) as `depth * 2` spaces, `+ ` / `- `
+/ two spaces, then `name :type = value` cut to the width; `y` copies
+`name = value`, `Y` every row with its indent. `a` (`dap_var_watch`)
+adds `Variable::evaluate_name`, else the name, through
+`dap_push_watch` (shared with `d a`; status `watch added: <expr>`). `c`
+(`dap_var_edit_start`) needs a stop and `dap_caps.set_variable` (from
+`DapEvent::Capabilities`, reset per launch; without it `dap: this
+adapter cannot set variables`), opens `dap_var_edit: VarEditPrompt {
+buf, cursor, row }` on the pane's bottom row (prefilled with the value;
+it owns every key but the debug F-keys: text, `Left` / `Right` / `Home`
+/ `End`, `Backspace` / `Delete`, a paste's first line; `Enter` sends
+`set_variable(container, name, value)` into `dap_var_set_rx`, `Esc`
+cancels). The answer (`dap_var_set_landed`, found again by container +
+name) collapses an open row, takes the value / type / reference,
+re-evaluates the watches (`refire_watches`) and says `<name> = <value>`;
+an error is `<name>: <message>` (Error) and an `!! error   set <name> ->
+<message>` line. The focused title: `... | l expand | h collapse | c set
+| a watch | y copy | Y all | ...` (`c set` only with the capability),
+`| type value | Enter set | Esc cancel` while the prompt is up. An
+attach launch (`dap_attaching`: `dap_last_launch.request`) reads
+`debug | attaching...` in the panel title and `attaching...` in the
+Variables / Stack placeholders while initializing (F5 then: `dap: still
+attaching`); the F5 picker tags its row ` attach` (before ` .vscode`).
+Here: `dap_vars::EDITOR_DAP_VARIABLES_HERE` (`l / Enter`, `h`, `c`,
+`a`). Tests (`dap_slice_b_tests`, a Python fake adapter; `skipped: no
+python3` without one): `expand_a_variable_fetches_its_children_and_h_collapses`,
+`a_large_child_list_is_capped`, `a_scope_switch_rebuilds_the_list_flat`,
+`set_value_updates_the_row_and_the_watches`,
+`set_value_needs_adapter_support`, `a_variable_row_becomes_a_watch`,
+`an_attach_config_sends_attach_and_stop_disconnects_without_killing`,
+`help_here_lists_expand_set_and_watch`; glyph screen
+`editor:debug-variables` (also `@200x40`; `show_sample_debug_variables`).
 
 ## The `?` Here section (`EditorTab::here`)
 

@@ -230,10 +230,11 @@ configurations, so a project you debugged in VS Code works without
 copying anything. The project is the editor's project root, else the
 nearest folder above the open file with a `.vscode` directory, else the
 directory you started kludge in. Imported rows are tagged `.vscode`; an
-entry with the same name as a document entry is left to the document.
-`attach` configurations, browser types (`chrome`, `msedge`) and
-`compounds` are skipped - the footer counts them and `?` in the picker
-lists each with the reason.
+entry with the same name as a document entry is left to the document;
+an attach configuration is tagged `attach`. Browser types (`chrome`,
+`msedge`), `compounds` and an attach that asks VS Code to pick the
+process (`${command:pickProcess}`) are skipped - the footer counts them
+and `?` in the picker lists each with the reason.
 
 **If `F5` only flashes and nothing opens**, the key never reached
 kludge: the terminal kept it. VS Code's integrated terminal binds F5 to
@@ -320,3 +321,45 @@ append to the output, `Up` / `Down` walk this session's last 50 lines,
 exception stop names the exception in the panel title and the output,
 with the adapter's `exceptionInfo` (id, description, stack) when it
 has one.
+
+**Variables.** The Variables pane (`<leader> d v`) is a tree: a
+structured value (a dict, a list, an object) has a `+` in front, `l` or
+`Enter` opens it - its children indented below, `-` in front, 200 at
+most and then a `... N more` row - `Enter` again or `h` closes it, and
+`h` on a child goes to its parent. `s` shows the next scope; a new stop,
+a step or another frame in the Stack pane starts the tree closed again.
+`c` sets the selected variable's value: a prompt on the pane's bottom
+row holds the current value, `Enter` sends it to the adapter (the row
+shows what the program now has, the watches are evaluated again), `Esc`
+cancels. Adapters that cannot set values (the pane title has no `c set`
+then) say so on the status line. `a` adds the variable to Watches -
+the expression the adapter gives for it (`d['k1']` for a dict entry),
+else its name. `y` copies `name = value`, `Y` every row shown.
+
+**Attaching to a running program.** A `[[launch]]` entry with `request
+= "attach"` connects to a program that is already running instead of
+starting one; it needs no `program`:
+
+```toml
+[[launch]]
+name    = "uvicorn (attach)"
+adapter = "debugpy"
+request = "attach"            # default "launch"
+[launch.extra]
+connect = { host = "localhost", port = 5678 }
+justMyCode = false
+```
+
+debugpy attaches two ways. With `connect`, the program listens and
+kludge connects: start it with `python -m debugpy --listen 5678 app.py`
+(or call `debugpy.listen(5678)` in it), then pick the entry. With
+`listen = { host = "localhost", port = 5678 }`, kludge's debugpy waits
+and the program connects: start it with `python -m debugpy --connect
+localhost:5678 app.py` after picking the entry - the panel reads
+`attaching...` until it does. `processId`, `pathMappings` (a program in
+a container) and `justMyCode` go in `[launch.extra]` too, as in
+launch.json. `pre_launch` runs first, as for a launch (to start the
+server, say). Stopping an attach session (`S-F5`, `<leader> d s`)
+disconnects and leaves the program running; `<leader> d r` disconnects
+and attaches again. A launch.json `"request": "attach"` configuration
+is imported the same way.

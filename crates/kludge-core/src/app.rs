@@ -5308,6 +5308,28 @@ mod glyph_guard_tests {
         press(&mut app, KeyCode::Esc, NONE);
         press(&mut app, KeyCode::Tab, NONE);
         out.push(("editor:debug-stack".into(), snapshot(&mut app, W, H)));
+        // The Variables pane: an expanded dict, a nested one, a `... N
+        // more` tail, and the `c` prompt open on a row.
+        if let Some(&ed) = app.roles.get(&TabRole::Editor) {
+            let tab = app.tab_mut(ed).as_any_mut().unwrap();
+            tab.downcast_mut::<EditorTab>()
+                .unwrap()
+                .show_sample_debug_variables();
+        }
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains("- d :dict")
+                && screen_text(&buf).contains("... 3 more")
+                && screen_text(&buf).contains(" set x  7"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("editor:debug-variables".into(), buf));
+        out.push((
+            "editor:debug-variables@200x40".into(),
+            snapshot(&mut app, 200, 40),
+        ));
+        press(&mut app, KeyCode::Esc, NONE);
         // `<leader> o` hides the panel (and gives the keys back).
         press(&mut app, KeyCode::Char(' '), NONE);
         press(&mut app, KeyCode::Char('o'), NONE);

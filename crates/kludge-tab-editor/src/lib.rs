@@ -39,6 +39,7 @@ use kludge_buffer::{
 
 mod daily;
 mod dap_actions;
+mod dap_vars;
 mod gutter_git;
 mod lsp_ui;
 mod pass2;
@@ -53,8 +54,8 @@ type JumpLoc = (PathBuf, usize, usize);
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_dap::{
-    DapEvent, DapManager, DapSession, LaunchConfig, LaunchSource, LaunchVars, Scope, StoppedReason,
-    Variable,
+    DapEvent, DapManager, DapSession, LaunchConfig, LaunchRequest, LaunchSource, LaunchVars, Scope,
+    StoppedReason, Variable,
 };
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
@@ -138,11 +139,19 @@ pub struct EditorTab {
     /// Sticky receivers for the in-flight scopes / variables
     /// requests that follow `Stopped`. Drained in `drain_dap_events`.
     dap_scopes_rx: Option<std_mpsc::Receiver<Result<Vec<Scope>, String>>>,
-    dap_variables_rx: Option<std_mpsc::Receiver<Result<Vec<Variable>, String>>>,
-    /// Current variables for the active (frame, scope) pair.
-    /// Rendered in the right half of the debug panel when the
-    /// program is stopped.
-    dap_variables: Vec<Variable>,
+    /// The scope's `variablesReference` with its request.
+    dap_variables_rx: Option<(i64, dap_vars::VarsRx)>,
+    /// The Variables pane's rows for the active (frame, scope) pair: the
+    /// scope's members, expanded ones followed by their children.
+    dap_var_rows: Vec<dap_vars::VarRow>,
+    /// `l` / `Enter`: children requests in flight, by reference.
+    dap_var_children_rx: Vec<(i64, dap_vars::VarsRx)>,
+    /// `c`: the value prompt, while open.
+    dap_var_edit: Option<dap_vars::VarEditPrompt>,
+    /// `setVariable` answers in flight: (container, name, rx).
+    dap_var_set_rx: Vec<(i64, String, dap_vars::SetRx)>,
+    /// What this session's adapter can do (`DapEvent::Capabilities`).
+    dap_caps: dap_vars::DapCaps,
     dap_scope_name: Option<String>,
     /// Currently-tracked threads from the most recent `threads`
     /// response. Refreshed after every Stopped event. Empty until
@@ -199,7 +208,7 @@ pub struct EditorTab {
     /// have long string values that need horizontal room.
     dap_pane_max: bool,
     /// Cursor inside the variables panel (row index into
-    /// `dap_variables`). Only meaningful when `dap_pane_focus ==
+    /// `dap_var_rows`). Only meaningful when `dap_pane_focus ==
     /// Variables`.
     dap_var_cursor: usize,
     /// The debug panel's Output pane: a read-only viewer over the
@@ -723,7 +732,11 @@ impl EditorTab {
             dap_stack_rx: None,
             dap_scopes_rx: None,
             dap_variables_rx: None,
-            dap_variables: Vec::new(),
+            dap_var_rows: Vec::new(),
+            dap_var_children_rx: Vec::new(),
+            dap_var_edit: None,
+            dap_var_set_rx: Vec::new(),
+            dap_caps: dap_vars::DapCaps::default(),
             dap_scope_name: None,
             dap_stack: Vec::new(),
             dap_stack_cursor: 0,
@@ -2151,7 +2164,7 @@ impl Tab for EditorTab {
         let jumped = self.consume_pending_jumps();
         let lsp = self.poll_lsp_answers();
         self.drain_dap_events();
-        let evals = self.poll_dap_evals();
+        let evals = self.poll_dap_evals() | self.poll_dap_vars();
         let output = self.sync_dap_output();
         let synced = self.sync_shared_docs();
         // LSP folding ranges: drained (and the debounced request fired)
@@ -3472,8 +3485,24 @@ impl Tab for EditorTab {
                     ),
                     ("j / k / g / G", "Navigate the stack / variables / watches"),
                     ("t / ] / [ (call stack)", "Next / next / previous thread (more than one thread)"),
+                    (
+                        "l / Enter (variables)",
+                        "Expand a structured variable: its children indented below (200 at most, then `... N more`); Enter on an open one collapses it",
+                    ),
+                    (
+                        "h (variables)",
+                        "Collapse the open variable, else go to its parent",
+                    ),
+                    (
+                        "c (variables)",
+                        "Set the variable's value: a prompt on the pane's bottom row, Enter sets (setVariable; the watches refresh), Esc cancels - adapters that support it",
+                    ),
+                    (
+                        "a (variables)",
+                        "Watch the variable (its evaluateName, else its name)",
+                    ),
                     ("y (variables)", "Copy `name = value` of selected row to clipboard"),
-                    ("Y (variables)", "Copy entire variables list"),
+                    ("Y (variables)", "Copy every shown variable row (indented)"),
                     ("Y (output)", "Copy the whole debug output"),
                 ],
             },
@@ -3582,7 +3611,7 @@ impl EditorTab {
                 DapPaneFocus::Output => return ("Here: debug output", EDITOR_DAP_OUTPUT_HERE),
                 DapPaneFocus::Stack => return ("Here: debug call stack", EDITOR_DAP_STACK_HERE),
                 DapPaneFocus::Variables => {
-                    return ("Here: debug variables", EDITOR_DAP_VARIABLES_HERE);
+                    return ("Here: debug variables", dap_vars::EDITOR_DAP_VARIABLES_HERE);
                 }
                 DapPaneFocus::Watches => return ("Here: debug watches", EDITOR_DAP_WATCHES_HERE),
                 DapPaneFocus::None => {}
@@ -4012,34 +4041,6 @@ const EDITOR_DAP_STACK_HERE: &[kludge_tab_api::HereKey] = &[
         "Tab",
         "next pane",
         "Focus the next pane: Variables, Watches, Output, Stack",
-    ),
-    ("Esc / q", "leave", "Back to the buffer"),
-    ("<leader> o", "hide", "Hide the debug panel"),
-];
-
-/// The debug panel's Variables pane (focused).
-const EDITOR_DAP_VARIABLES_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k / g / G", "move", "Select a variable"),
-    (
-        "y / Y",
-        "copy",
-        "Copy `name = value` of the row / every row",
-    ),
-    ("s", "scope", "Next scope (Locals, Globals, ...)"),
-    (
-        "z / f",
-        "zoom",
-        "The pane fills the editor body (long values)",
-    ),
-    (
-        "= / -",
-        "height",
-        "Grow / shrink the debug panel by 2 rows (this session)",
-    ),
-    (
-        "Tab",
-        "next pane",
-        "Focus the next pane: Watches, Output, Stack, Variables",
     ),
     ("Esc / q", "leave", "Back to the buffer"),
     ("<leader> o", "hide", "Hide the debug panel"),
@@ -5806,6 +5807,7 @@ impl EditorTab {
         // terminal, so a launch stuck since yesterday is still here.
         if !matches!(self.dap_state, DapState::Idle) {
             let what = match self.dap_state {
+                DapState::Initializing if self.dap_attaching() => "still attaching",
                 DapState::Initializing => "a launch is still initializing",
                 _ => "a debug session is running",
             };
@@ -5946,6 +5948,7 @@ impl EditorTab {
                 self.dap_session = Some(session);
                 self.dap_events = Some(events);
                 self.dap_session_gen += 1;
+                self.dap_caps = dap_vars::DapCaps::default();
                 self.dap_state = DapState::Initializing;
                 let opened = self.dap_open_panel_for_launch();
                 self.refresh_dap_state_labels();
@@ -6147,7 +6150,6 @@ impl EditorTab {
             Span::styled(file_label, Style::default().fg(Color::LightCyan)),
         ]);
 
-        const TAG: &str = " .vscode";
         let items: Vec<ListItem> = picker
             .configs
             .iter()
@@ -6159,13 +6161,15 @@ impl EditorTab {
                 } else {
                     "    ".into()
                 };
-                // An imported row carries ` .vscode` after its name, the
-                // name column keeping its width.
-                let tag = if c.source == LaunchSource::VsCode {
-                    TAG
-                } else {
-                    ""
-                };
+                // An attach row carries ` attach` after its name, an
+                // imported one ` .vscode`, the name column keeping its width.
+                let mut tag = String::new();
+                if c.request == LaunchRequest::Attach {
+                    tag.push_str(" attach");
+                }
+                if c.source == LaunchSource::VsCode {
+                    tag.push_str(" .vscode");
+                }
                 let pad = 22usize.saturating_sub(c.name.chars().count() + tag.len());
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{mark}{shortcut} "), Style::default().fg(Color::LightMagenta)),
@@ -6317,6 +6321,11 @@ impl EditorTab {
         ) {
             return false;
         }
+        // The Variables pane's `c` prompt owns the rest too.
+        if self.dap_pane_focus == DapPaneFocus::Variables && self.dap_var_edit.is_some() {
+            self.leader_pending = false;
+            return self.dap_var_edit_key(key);
+        }
         // The Output pane's `:` line owns the rest: the leader, `q` and
         // the digits are text in an expression.
         if self.dap_pane_focus == DapPaneFocus::Output && self.dap_repl.is_some() {
@@ -6440,81 +6449,19 @@ impl EditorTab {
                             }
                             // Fire a fresh scopes request for this
                             // frame; the response will overwrite
-                            // dap_scopes + dap_variables.
+                            // dap_scopes + dap_var_rows.
                             if let Some(s) = &self.dap_session {
                                 self.dap_scopes_rx = Some(s.scopes(frame_id));
                             }
-                            self.dap_variables.clear();
+                            self.dap_vars_clear();
                         }
                     }
                     _ => {}
                 }
                 true
             }
-            // Variables-specific
-            _ if self.dap_pane_focus == DapPaneFocus::Variables => {
-                // `s` cycles through scopes (Locals → Globals →
-                // Registers → …). Available even with no variables
-                // loaded yet, since the user may want to switch
-                // away from an "expensive" scope before it's
-                // resolved.
-                if matches!(key.code, KeyCode::Char('s')) && !self.dap_scopes.is_empty() {
-                    let n = self.dap_scopes.len();
-                    self.dap_scope_cursor = (self.dap_scope_cursor + 1) % n;
-                    // Clone the data out so the &mut self assignments
-                    // below don't fight the &self borrow of dap_scopes.
-                    let scope_info = self
-                        .dap_scopes
-                        .get(self.dap_scope_cursor)
-                        .map(|s| (s.name.clone(), s.variables_reference));
-                    if let Some((name, var_ref)) = scope_info {
-                        self.dap_scope_name = Some(name);
-                        if let Some(sess) = &self.dap_session {
-                            self.dap_variables_rx = Some(sess.variables(var_ref));
-                        }
-                        self.dap_variables.clear();
-                        self.dap_var_cursor = 0;
-                    }
-                    return true;
-                }
-                let n = self.dap_variables.len();
-                if n == 0 {
-                    return true;
-                }
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        self.dap_var_cursor = (self.dap_var_cursor + 1).min(n - 1);
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.dap_var_cursor = self.dap_var_cursor.saturating_sub(1);
-                    }
-                    KeyCode::Char('g') | KeyCode::Home => self.dap_var_cursor = 0,
-                    KeyCode::Char('G') | KeyCode::End => self.dap_var_cursor = n - 1,
-                    KeyCode::Char('y') => {
-                        if let Some(v) = self.dap_variables.get(self.dap_var_cursor) {
-                            let payload = format!(
-                                "{} = {}",
-                                v.name,
-                                v.value
-                            );
-                            self.copy_to_clipboard(&payload, "variable copied");
-                        }
-                    }
-                    KeyCode::Char('Y') => {
-                        // Yank the entire variables list as a
-                        // newline-separated block.
-                        let payload = self
-                            .dap_variables
-                            .iter()
-                            .map(|v| format!("{} = {}", v.name, v.value))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        self.copy_to_clipboard(&payload, "all variables copied");
-                    }
-                    _ => {}
-                }
-                true
-            }
+            // Variables-specific: the tree, `a` watch, `c` set (`dap_vars`).
+            _ if self.dap_pane_focus == DapPaneFocus::Variables => self.dap_variables_key(key),
             // Watches-specific (navigate / add / edit / delete / yank).
             // Prompt-mode is handled earlier (top of this function).
             _ if self.dap_pane_focus == DapPaneFocus::Watches => {
@@ -6621,6 +6568,7 @@ impl EditorTab {
     /// Output pane follows the tail again.
     fn dap_leave_panel(&mut self) {
         self.dap_repl = None;
+        self.dap_var_edit = None;
         self.dap_pane_focus = DapPaneFocus::None;
         self.dap_pane_max = false;
         self.dap_output.view.clear_selection();
@@ -6722,6 +6670,10 @@ impl EditorTab {
             && let Some(p) = self.dap_watch_prompt.as_mut()
         {
             p.buf.push_str(&kludge_tab_api::paste_line(text));
+            return;
+        }
+        if self.dap_pane_focus == DapPaneFocus::Variables && self.dap_var_edit.is_some() {
+            self.dap_var_edit_paste(text);
             return;
         }
         if let Some(cmd) = self.command.as_mut() {
@@ -7070,6 +7022,7 @@ impl EditorTab {
             let hint = match &self.dap_state {
                 DapState::Stopped { .. } => "fetching stack...",
                 DapState::Running => "running",
+                DapState::Initializing if self.dap_attaching() => "attaching...",
                 DapState::Initializing => "initializing...",
                 DapState::Idle => "(no session)",
             };
@@ -7151,106 +7104,10 @@ impl EditorTab {
         }
     }
 
-    fn render_dap_variables(&self, frame: &mut Frame, area: Rect, focused: bool, tail: &str) {
-        let scope_label = self.dap_scope_name.as_deref().unwrap_or("Locals");
-        let scope_count = self.dap_scopes.len();
-        let title_text = if scope_count > 1 {
-            format!(
-                " {scope_label} {}/{} ({}) ",
-                self.dap_scope_cursor + 1,
-                scope_count,
-                self.dap_variables.len(),
-            )
-        } else {
-            format!(" {scope_label} ({}) ", self.dap_variables.len())
-        };
-        let title = if focused {
-            let scope_hint = if scope_count > 1 { " | s next scope" } else { "" };
-            format!("{title_text} | y copy | Y all{scope_hint} | z zoom | = - height | Tab | Esc")
-        } else {
-            format!("{title_text}{tail}")
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(self.dap_pane_border_style(focused));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        // Placeholder for the empty case. Always shown — the layout
-        // never collapses the variables column anymore, so the
-        // panel still has a stable shape across F10/step boundaries.
-        if self.dap_variables.is_empty() {
-            let hint = match &self.dap_state {
-                DapState::Stopped { .. } => "fetching variables...",
-                DapState::Running => "running - F5 to continue, F10 to step",
-                DapState::Initializing => "initializing adapter...",
-                DapState::Idle => "(no session - F5 to launch)",
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
-                inner,
-            );
-            return;
-        }
-
-        let avail_w = inner.width as usize;
-        let items: Vec<ListItem> = self
-            .dap_variables
-            .iter()
-            .map(|v| {
-                let type_span = v
-                    .ty
-                    .as_deref()
-                    .map(|t| {
-                        Span::styled(
-                            format!(" :{t}"),
-                            Style::default().fg(Color::DarkGray),
-                        )
-                    })
-                    .unwrap_or_else(|| Span::raw(""));
-                // Truncate the value to the visible width minus the
-                // name + type + " = ". Cheap approximation.
-                let prefix_len = v.name.len()
-                    + v.ty.as_deref().map(|t| t.len() + 2).unwrap_or(0)
-                    + 3; // " = "
-                let max_val = avail_w.saturating_sub(prefix_len).max(8);
-                let over = v.value.chars().count() > max_val;
-                let keep = if over { max_val - 3 } else { max_val };
-                let value_compact: String = v.value.chars().take(keep).collect();
-                let value_suffix = if over { "..." } else { "" };
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        v.name.clone(),
-                        Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
-                    ),
-                    type_span,
-                    Span::raw(" "),
-                    Span::styled(
-                        format!("= {value_compact}{value_suffix}"),
-                        Style::default().fg(Color::Gray),
-                    ),
-                ]))
-            })
-            .collect();
-        let mut state = ListState::default();
-        if focused && !self.dap_variables.is_empty() {
-            state.select(Some(self.dap_var_cursor.min(self.dap_variables.len() - 1)));
-        }
-        let mut list = List::new(items);
-        if focused {
-            list = list.highlight_style(
-                Style::default()
-                    .bg(Color::Rgb(60, 60, 30))
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
-        frame.render_stateful_widget(list, inner, &mut state);
-    }
-
     fn dap_panel_title(&self, focused: bool) -> String {
         let base = match &self.dap_state {
             DapState::Idle => "debug | idle".to_string(),
+            DapState::Initializing if self.dap_attaching() => "debug | attaching...".to_string(),
             DapState::Initializing => "debug | initializing".to_string(),
             DapState::Running => "debug | running".to_string(),
             DapState::Stopped {
@@ -7347,7 +7204,7 @@ impl EditorTab {
         self.dap_stack_cursor = 0;
         self.dap_scopes.clear();
         self.dap_scope_cursor = 0;
-        self.dap_variables.clear();
+        self.dap_vars_clear();
         // Reflect the new active thread in dap_state so step ops
         // / status messages line up.
         if let DapState::Stopped { thread_id, .. } = &mut self.dap_state {
@@ -7585,8 +7442,8 @@ impl EditorTab {
                     if let Some(first) = self.dap_scopes.get(self.dap_scope_cursor) {
                         self.dap_scope_name = Some(first.name.clone());
                         if let Some(s) = &self.dap_session {
-                            self.dap_variables_rx =
-                                Some(s.variables(first.variables_reference));
+                            let r = first.variables_reference;
+                            self.dap_variables_rx = Some((r, s.variables(r)));
                         }
                     }
                 }
@@ -7597,14 +7454,12 @@ impl EditorTab {
             }
         }
         // Pending variables → store + render.
-        if let Some(rx) = self.dap_variables_rx.take() {
+        if let Some((r, rx)) = self.dap_variables_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(vars)) => {
-                    self.dap_variables = vars;
-                }
+                Ok(Ok(vars)) => self.dap_vars_set_flat(r, vars),
                 Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.dap_variables_rx = Some(rx);
+                    self.dap_variables_rx = Some((r, rx));
                 }
             }
         }
@@ -7709,7 +7564,7 @@ impl EditorTab {
                     line,
                     exception,
                 };
-                self.dap_variables.clear();
+                self.dap_vars_clear();
                 self.dap_scope_name = None;
                 self.dap_stack.clear();
                 self.dap_stack_cursor = 0;
@@ -7753,7 +7608,7 @@ impl EditorTab {
             }
             DapEvent::Continued => {
                 self.dap_state = DapState::Running;
-                self.dap_variables.clear();
+                self.dap_vars_clear();
                 self.dap_scope_name = None;
                 self.dap_stack.clear();
                 self.dap_stack_cursor = 0;
@@ -7784,7 +7639,7 @@ impl EditorTab {
                 self.dap_stack_rx = None;
                 self.dap_scopes_rx = None;
                 self.dap_variables_rx = None;
-                self.dap_variables.clear();
+                self.dap_vars_clear();
                 self.dap_scope_name = None;
                 self.dap_stack.clear();
                 self.dap_stack_cursor = 0;
@@ -7813,7 +7668,7 @@ impl EditorTab {
                 self.dap_stack_rx = None;
                 self.dap_scopes_rx = None;
                 self.dap_variables_rx = None;
-                self.dap_variables.clear();
+                self.dap_vars_clear();
                 self.dap_scope_name = None;
                 self.dap_stack.clear();
                 self.dap_stack_cursor = 0;
@@ -7868,6 +7723,9 @@ impl EditorTab {
                             .collect(),
                     );
                 }
+            }
+            DapEvent::Capabilities { set_variable } => {
+                self.dap_caps.set_variable = set_variable;
             }
             DapEvent::AdapterMissing {
                 adapter,
@@ -8475,3 +8333,6 @@ mod dap_panel_tests;
 
 #[cfg(test)]
 mod dap_slice_a_tests;
+
+#[cfg(test)]
+mod dap_slice_b_tests;

@@ -309,7 +309,7 @@ const CAPITAL_ALLOW: &[(&str, &str, &str)] = &[
     // kludge-tab-editor
     // Y: every variable (yank-all in the debug Variables pane)
     (
-        "kludge-tab-editor/src/lib.rs",
+        "kludge-tab-editor/src/dap_vars.rs",
         "KeyCode::Char('Y') => {",
         "vim",
     ),

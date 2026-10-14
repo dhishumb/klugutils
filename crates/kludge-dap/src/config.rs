@@ -78,7 +78,15 @@ fn expand_tilde(p: &str) -> PathBuf {
 pub struct LaunchConfig {
     pub name: String,
     pub adapter: String,
+    /// Empty for a launch that runs something else (debugpy's `module`)
+    /// and for an attach; left out of the request then.
+    #[serde(default)]
     pub program: String,
+    /// `launch` (the default, not written out) or `attach`: the request
+    /// the actor sends after `initialize`. An attach session's stop
+    /// disconnects without killing the program.
+    #[serde(default, skip_serializing_if = "LaunchRequest::is_launch")]
+    pub request: LaunchRequest,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -124,6 +132,32 @@ pub struct LaunchConfig {
     pub source: LaunchSource,
 }
 
+/// The DAP request a [`LaunchConfig`] starts its session with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchRequest {
+    /// Start the program under the debugger.
+    #[default]
+    Launch,
+    /// Connect to a program that is already running.
+    Attach,
+}
+
+impl LaunchRequest {
+    /// True for `Launch` (serde leaves the default out).
+    pub fn is_launch(&self) -> bool {
+        *self == LaunchRequest::Launch
+    }
+
+    /// The DAP command name: `launch` / `attach`.
+    pub fn command(self) -> &'static str {
+        match self {
+            LaunchRequest::Launch => "launch",
+            LaunchRequest::Attach => "attach",
+        }
+    }
+}
+
 /// Where a [`LaunchConfig`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LaunchSource {
@@ -151,6 +185,18 @@ pub const DEFAULT_DEBUG_TOML: &str = r#"# kludge debug launch configurations (th
 #
 # [launch.extra]
 # stopOnEntry = false
+#
+# Attach to a running program (here: started with
+# `python -m debugpy --listen 5678 app.py`). Stopping the session
+# disconnects; the program keeps running.
+#
+# [[launch]]
+# name    = "uvicorn (attach)"
+# adapter = "debugpy"
+# request = "attach"             # default "launch"
+# [launch.extra]
+# connect = { host = "localhost", port = 5678 }
+# justMyCode = false
 "#;
 
 impl DebugConfig {
@@ -408,6 +454,36 @@ mod tests {
         assert!(DebugConfig::parse("[[launch]]\nname = 1\n").is_err());
     }
 
+    /// The default document's commented attach example, uncommented,
+    /// is an attach with no program; a launch entry serializes without
+    /// a `request` key (so `kludge debug vscode` output is unchanged),
+    /// an attach with `request = "attach"`.
+    #[test]
+    fn the_attach_example_parses_and_launch_is_not_written() {
+        let start = DEFAULT_DEBUG_TOML
+            .find("# [[launch]]\n# name    = \"uvicorn")
+            .unwrap();
+        let example: String = DEFAULT_DEBUG_TOML[start..]
+            .lines()
+            .map(|l| l.strip_prefix("# ").unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let c = DebugConfig::parse(&example).unwrap_or_else(|e| panic!("{e}\n{example}"));
+        let a = &c.launch[0];
+        assert_eq!(a.request, LaunchRequest::Attach);
+        assert_eq!(a.program, "");
+        assert_eq!(a.extra["connect"]["port"], toml::Value::Integer(5678));
+        let text = toml::to_string(a).unwrap();
+        assert!(text.contains("request = \"attach\""), "{text}");
+        let mut l = a.clone();
+        l.request = LaunchRequest::Launch;
+        assert!(!toml::to_string(&l).unwrap().contains("request"));
+        assert!(
+            DebugConfig::parse("[[launch]]\nname = \"x\"\nadapter = \"a\"\nrequest = \"bogus\"\n")
+                .is_err()
+        );
+    }
+
     #[test]
     fn parses_minimal_config() {
         let raw = r#"
@@ -461,6 +537,7 @@ mod tests {
             adapter_args: None,
             pre_launch: None,
             extra_env: Vec::new(),
+            request: Default::default(),
             source: LaunchSource::Document,
         };
         let vars = LaunchVars::from_file_and_cwd(
@@ -536,6 +613,7 @@ mod tests {
             adapter_args: None,
             pre_launch: Some("cargo build --package ${cargoPackageName}".into()),
             extra_env: Vec::new(),
+            request: Default::default(),
             source: LaunchSource::Document,
         };
         let mut vars = LaunchVars::default();
@@ -595,6 +673,7 @@ mod tests {
             adapter_args: None,
             pre_launch: None,
             extra_env: Vec::new(),
+            request: Default::default(),
             source: LaunchSource::Document,
         };
         let vars = LaunchVars::from_file_and_cwd(
