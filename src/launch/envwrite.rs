@@ -60,6 +60,23 @@ pub fn restore(b: &Backup) -> std::io::Result<()> {
     }
 }
 
+/// Restore every backup of every run that never ended, and close those
+/// runs. Returns `(restored, errors)`.
+pub fn restore_open_runs(db: &crate::db::Db) -> anyhow::Result<(usize, Vec<String>)> {
+    let mut restored = 0;
+    let mut errors = Vec::new();
+    for run in db.runs_open()? {
+        for b in &run.backups {
+            match restore(b) {
+                Ok(()) => restored += 1,
+                Err(e) => errors.push(format!("{}: {e}", b.target.display())),
+            }
+        }
+        db.run_end(run.run_id, "restored after crash")?;
+    }
+    Ok((restored, errors))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

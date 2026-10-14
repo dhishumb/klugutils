@@ -67,7 +67,7 @@ impl RunState {
             phase: Phase::Starting,
             apps: Vec::new(),
             started: Instant::now(),
-            log_cap: log_cap.max(10),
+            log_cap: log_cap.max(1),
             launch_json: None,
             last_reason: None,
             stopped_after_failure: false,
@@ -218,5 +218,117 @@ impl RunState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::AppSummary;
+
+    fn state() -> RunState {
+        let mut s = RunState::new("p".into(), EnvName::Local, Mode::Run, 3);
+        s.apply(&RunEvent::Planned {
+            apps: vec![
+                AppSummary {
+                    app_id: "svc".into(),
+                    kind: AppKind::Node,
+                    role: AppRole::Service,
+                    port: Some(3000),
+                    debug_port: None,
+                    argv: vec!["x".into()],
+                },
+                AppSummary {
+                    app_id: "job".into(),
+                    kind: AppKind::Python,
+                    role: AppRole::Task,
+                    port: None,
+                    debug_port: None,
+                    argv: vec!["y".into()],
+                },
+            ],
+        });
+        s
+    }
+
+    #[test]
+    fn transitions_and_log_cap() {
+        let mut s = state();
+        assert_eq!(s.apps.len(), 2);
+        assert!(s.is_active());
+        s.apply(&RunEvent::Spawned {
+            app_id: "svc".into(),
+            pid: 7,
+        });
+        assert_eq!(s.apps[0].status, AppStatus::Starting);
+        assert_eq!(s.apps[0].pid, Some(7));
+        for i in 0..5 {
+            s.apply(&RunEvent::Output {
+                app_id: "svc".into(),
+                stream: Stream::Stdout,
+                line: format!("l{i}"),
+            });
+        }
+        assert_eq!(s.apps[0].logs.len(), 3, "ring capped");
+        assert_eq!(s.apps[0].logs.back().unwrap().text, "l4");
+        s.apply(&RunEvent::Ready {
+            app_id: "svc".into(),
+        });
+        assert_eq!(s.apps[0].status, AppStatus::Ready);
+        s.apply(&RunEvent::Exited {
+            app_id: "job".into(),
+            code: Some(0),
+            signal: None,
+        });
+        assert_eq!(s.apps[1].status, AppStatus::Done);
+        s.apply(&RunEvent::AllReady);
+        assert_eq!(s.phase, Phase::Ready);
+        s.apply(&RunEvent::Teardown {
+            reason: "stopped".into(),
+            culprits: vec![],
+        });
+        assert_eq!(s.phase, Phase::Stopping);
+        s.apply(&RunEvent::Exited {
+            app_id: "svc".into(),
+            code: None,
+            signal: Some(15),
+        });
+        assert!(matches!(s.apps[0].status, AppStatus::Exited(ref t) if t.contains("signal 15")));
+        s.apply(&RunEvent::Stopped {
+            restored: 1,
+            errors: vec![],
+        });
+        assert_eq!(s.phase, Phase::Stopped);
+        assert!(!s.is_active());
+    }
+
+    #[test]
+    fn failure_keeps_the_culprit_visible() {
+        let mut s = state();
+        s.apply(&RunEvent::Failed {
+            app_id: "job".into(),
+            reason: "exited with code 2".into(),
+        });
+        s.apply(&RunEvent::Exited {
+            app_id: "job".into(),
+            code: Some(2),
+            signal: None,
+        });
+        assert!(
+            matches!(s.apps[1].status, AppStatus::Failed(_)),
+            "Failed is not overwritten by Exited"
+        );
+        s.apply(&RunEvent::Teardown {
+            reason: "task failed".into(),
+            culprits: vec!["job".into()],
+        });
+        assert_eq!(s.phase, Phase::Failed(vec!["job".into()]));
+        s.apply(&RunEvent::Stopped {
+            restored: 0,
+            errors: vec![],
+        });
+        assert!(matches!(s.phase, Phase::Failed(_)));
+        assert!(!s.is_active());
+        assert!(s.last_reason.as_deref().unwrap().contains("restored"));
     }
 }

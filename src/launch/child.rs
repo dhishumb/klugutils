@@ -87,7 +87,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn spawn_streams_output_and_killpg_reaches_grandchildren() {
+    async fn spawn_streams_output_and_the_group_dies_like_in_teardown() {
         let argv: Vec<String> = ["sh", "-c", "echo out; echo err 1>&2; sleep 30 & wait"]
             .iter()
             .map(|s| s.to_string())
@@ -96,19 +96,31 @@ mod tests {
         let pid = child.id().unwrap();
         let out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();
-        // One line each: the pipes stay open while `sleep` runs, so EOF
-        // only comes once the group is gone.
         let mut out = BufReader::new(out).lines();
         let mut err = BufReader::new(err).lines();
         assert_eq!(out.next_line().await.unwrap().as_deref(), Some("out"));
         assert_eq!(err.next_line().await.unwrap().as_deref(), Some("err"));
         assert!(group_alive(pid));
+        // The supervisor's sequence: TERM the group, give it a moment,
+        // KILL whatever is left. The shell dies on TERM; a background
+        // `sleep` may or may not (bash sets it up to survive some
+        // signals), which is exactly why teardown escalates.
         assert!(signal_group(pid, Signal::SIGTERM));
         let status = child.wait().await.unwrap();
         assert!(!status.success());
-        // The sleep grandchild died with the group, so the pipes close.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if group_alive(pid) {
+            signal_group(pid, Signal::SIGKILL);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while group_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            !group_alive(pid),
+            "the grandchild is gone within the grace window"
+        );
+        // With every holder of the pipe gone, the reader sees EOF.
         assert_eq!(out.next_line().await.unwrap(), None);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(!group_alive(pid));
     }
 }

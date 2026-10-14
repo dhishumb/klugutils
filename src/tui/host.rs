@@ -24,6 +24,11 @@ pub fn run_tui() -> anyhow::Result<()> {
 
     let ws = Workspace::open()?.shared();
     let tx = bus.sender();
+    {
+        let mut w = ws.borrow_mut();
+        let root = w.db.root().to_path_buf();
+        w.engine = Some(crate::tui::engine::Engine::start(tx.clone(), root)?);
+    }
     let mut app = App::new(bus, Theme::default());
     app.push_view(Box::new(ProjectsView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(ProjectView::new(ws.clone(), tx.clone())));
@@ -38,6 +43,20 @@ pub fn run_tui() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         ws.borrow().db.root().display()
     );
+    // A crashed run left `.env` files replaced: offer to put them back.
+    if let Ok(open) = ws.borrow().db.runs_open()
+        && !open.is_empty()
+    {
+        let n: usize = open.iter().map(|r| r.backups.len()).sum();
+        let tx2 = tx.clone();
+        app.push_overlay(Box::new(crate::tui::widgets::Confirm::new(
+            "restore",
+            format!("A previous issei run did not finish: {n} .env file(s) are still replaced. Restore the originals now?"),
+            false,
+            tx2,
+            |yes| Some(crate::tui::msg::Msg::Confirm(crate::tui::msg::ConfirmId::RestoreBackups, yes)),
+        )));
+    }
     let result = crate::tui::run(
         app,
         RunOpts {
@@ -46,6 +65,14 @@ pub fn run_tui() -> anyhow::Result<()> {
             ..RunOpts::default()
         },
     );
+    // Stop anything still running and put every `.env` back before exit.
+    let (engine, grace) = {
+        let mut w = ws.borrow_mut();
+        (w.engine.take(), w.cfg.timeouts.term_grace_secs)
+    };
+    if let Some(e) = engine {
+        e.shutdown(std::time::Duration::from_secs(grace + 3));
+    }
     drop(ws);
     result
 }

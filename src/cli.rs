@@ -173,23 +173,13 @@ fn lint() -> anyhow::Result<()> {
 
 fn restore() -> anyhow::Result<()> {
     let db = Db::open_default()?;
-    let open = db.runs_open()?;
-    if open.is_empty() {
+    if db.runs_open()?.is_empty() {
         println!("nothing to restore");
         return Ok(());
     }
-    let mut restored = 0;
-    for run in open {
-        for b in &run.backups {
-            match crate::launch::envwrite::restore(b) {
-                Ok(()) => {
-                    restored += 1;
-                    println!("restored {}", b.target.display());
-                }
-                Err(e) => eprintln!("{}: {e}", b.target.display()),
-            }
-        }
-        db.run_end(run.run_id, "restored after crash")?;
+    let (restored, errors) = crate::launch::envwrite::restore_open_runs(&db)?;
+    for e in &errors {
+        eprintln!("{e}");
     }
     println!("restored {restored} file(s)");
     Ok(())
@@ -232,8 +222,8 @@ fn launch(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sup = crate::launch::spawn_supervisor(root, cfg, tx);
-        sup.launch(plan);
+        let sup = crate::launch::spawn_supervisor(root, tx);
+        sup.launch(plan, cfg);
         let mut failed = false;
         let mut stopping = false;
         loop {

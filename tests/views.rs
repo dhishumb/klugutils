@@ -339,3 +339,108 @@ fn project_view_edits_fields() {
         KeyOutcome::Goto(2)
     ));
 }
+
+#[test]
+fn dashboard_applies_run_events_and_guards_quit() {
+    use issei::launch::{AppSummary, RunEvent, RunState, Stream};
+    use issei::tui::views::dashboard::DashboardView;
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = DashboardView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 100, 12);
+    assert!(text.contains("nothing running"), "{text}");
+    assert!(v.quit_guard().is_none());
+
+    ws.borrow_mut().run = Some(RunState::new(
+        "node-single".into(),
+        EnvName::Local,
+        issei::model::Mode::Run,
+        100,
+    ));
+    v.on_msg(&Msg::Run(RunEvent::Planned {
+        apps: vec![AppSummary {
+            app_id: "web".into(),
+            kind: issei::model::AppKind::Node,
+            role: issei::model::AppRole::Service,
+            port: Some(3000),
+            debug_port: Some(9229),
+            argv: vec!["npm".into(), "run".into(), "dev".into()],
+        }],
+    }));
+    v.on_msg(&Msg::Run(RunEvent::Spawned {
+        app_id: "web".into(),
+        pid: 42,
+    }));
+    v.on_msg(&Msg::Run(RunEvent::Output {
+        app_id: "web".into(),
+        stream: Stream::Stdout,
+        line: "server listening".into(),
+    }));
+    v.on_msg(&Msg::Run(RunEvent::Ready {
+        app_id: "web".into(),
+    }));
+    v.on_msg(&Msg::Run(RunEvent::AllReady));
+    let text = frame(&mut v, 100, 12);
+    assert!(text.contains("web"), "{text}");
+    assert!(text.contains("pid 42"), "{text}");
+    assert!(text.contains("server listening"), "{text}");
+    assert!(text.contains("all up"), "{text}");
+    assert!(v.quit_guard().unwrap().contains("Stop 1"));
+    v.on_key(key('c'));
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("127.0.0.1:9229")
+    );
+
+    v.on_msg(&Msg::Run(RunEvent::Teardown {
+        reason: "stopped".into(),
+        culprits: vec![],
+    }));
+    v.on_msg(&Msg::Run(RunEvent::Stopped {
+        restored: 1,
+        errors: vec![],
+    }));
+    assert!(v.quit_guard().is_none());
+    // `x` with nothing active does nothing; `R` without an engine reports it.
+    assert!(matches!(v.on_key(key('x')), KeyOutcome::Consumed));
+    ws.borrow_mut().last_plan = None;
+    v.on_key(key('R'));
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("nothing to relaunch")
+    );
+}
+
+#[test]
+fn launch_view_preflights_a_plan() {
+    use issei::tui::views::launch::LaunchView;
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = LaunchView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 120, 20);
+    assert!(text.contains("[x] web"), "{text}");
+    // Pre-flight: `npm` may or may not exist on this machine; either way a
+    // plan line appears.
+    v.on_key(code(KeyCode::Enter));
+    let text = frame(&mut v, 120, 20);
+    assert!(text.contains("plan: 1 app(s), local run"), "{text}");
+    // No engine in tests: starting reports that rather than panicking.
+    v.on_key(key('!'));
+    let n = ws.borrow().notice.clone().unwrap_or_default();
+    assert!(
+        n.contains("engine") || n.contains("pre-flight has errors"),
+        "{n}"
+    );
+    // Mode cycles and env digits work.
+    v.on_key(key('m'));
+    v.on_key(key('3'));
+    let text = frame(&mut v, 120, 20);
+    assert!(text.contains("debug"), "{text}");
+    assert!(text.contains("[3 qa]"), "{text}");
+}

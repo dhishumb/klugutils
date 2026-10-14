@@ -22,6 +22,12 @@ pub struct Workspace {
     /// A cell the Env view should move to on its next render (set by
     /// Lint's Enter).
     pub jump: Option<(crate::model::EnvName, Option<String>)>,
+    /// The launch engine; `None` in tests that never launch.
+    pub engine: Option<crate::tui::engine::Engine>,
+    /// The current (or last) run, as the Run view shows it.
+    pub run: Option<crate::launch::RunState>,
+    /// The last plan started, for `R` (relaunch).
+    pub last_plan: Option<crate::launch::LaunchPlan>,
 }
 
 pub type Shared = Rc<RefCell<Workspace>>;
@@ -44,6 +50,9 @@ impl Workspace {
             sel_app: 0,
             notice: None,
             jump: None,
+            engine: None,
+            run: None,
+            last_plan: None,
         };
         ws.reload()?;
         Ok(ws)

@@ -269,6 +269,19 @@ impl View<Msg> for ProjectsView {
                 self.tx.app(Msg::Reload);
                 true
             }
+            Msg::Confirm(ConfirmId::RestoreBackups, true) => {
+                let mut ws = self.ws.borrow_mut();
+                match crate::launch::envwrite::restore_open_runs(&ws.db) {
+                    Ok((n, errors)) if errors.is_empty() => {
+                        ws.notice(format!("restored {n} .env file(s)"))
+                    }
+                    Ok((n, errors)) => {
+                        ws.error(format!("restored {n}; errors: {}", errors.join(", ")))
+                    }
+                    Err(e) => ws.error(e.to_string()),
+                }
+                true
+            }
             Msg::Reload => {
                 self.sync_selection();
                 true

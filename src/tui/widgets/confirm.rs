@@ -102,6 +102,11 @@ impl<M: 'static> Confirm<M> {
         )
     }
 
+    /// The quit prompt with a view's own wording (issei addition).
+    pub(crate) fn quit_prompt_with(body: impl Into<String>) -> Self {
+        Self::with("quit", body, true, OnAnswer::Quit)
+    }
+
     fn with(
         title: impl Into<String>,
         body: impl Into<String>,

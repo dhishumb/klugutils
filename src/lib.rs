@@ -13,6 +13,7 @@
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod debug;
 pub mod detect;
 pub mod envfile;
 pub mod envops;

@@ -167,6 +167,13 @@ pub trait View<M> {
     fn take_overlay(&mut self) -> Option<Box<dyn View<M>>> {
         None
     }
+
+    /// `Some(text)` while quitting should be confirmed with `text`
+    /// (e.g. apps are running). Asked of every view on `q` / Ctrl-C.
+    /// (issei addition.)
+    fn quit_guard(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,13 +597,22 @@ impl<M: Send + 'static> App<M> {
     /// `q` / Ctrl-C: quit, or ask first. A second request while the
     /// prompt is up quits.
     fn request_quit(&mut self) {
-        if !self.confirm_quit || self.top_kind() == Some(OverlayKind::QuitConfirm) {
+        if self.top_kind() == Some(OverlayKind::QuitConfirm) {
             self.quit = true;
             return;
         }
+        let guard = self.views.iter().find_map(|v| v.quit_guard());
+        if !self.confirm_quit && guard.is_none() {
+            self.quit = true;
+            return;
+        }
+        let view: Box<dyn View<M>> = match guard {
+            Some(body) => Box::new(Confirm::<M>::quit_prompt_with(body)),
+            None => Box::new(Confirm::<M>::quit_prompt()),
+        };
         self.overlays.push(Overlay {
             kind: OverlayKind::QuitConfirm,
-            view: Box::new(Confirm::<M>::quit_prompt()),
+            view,
         });
     }
 

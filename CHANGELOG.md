@@ -3,9 +3,44 @@
 All notable changes to issei are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.1.0] — 2026-10-13
+
+First usable version.
 
 ### Added
-- Scaffold: ratatui shell vendored from sono-tui with a `Suspend` outcome
-  for external editors, `scripts/install.sh` / `scripts/release.sh` in the
-  kludge style, CI workflow.
+- **Store**: one SQLite file (`~/.config/issei/issei.db`, `ISSEI_HOME`
+  override) holding settings, projects, apps, env values for
+  local/dev/qa/prod, the run journal and a single-instance lock. 0600 in
+  a 0700 directory.
+- **Onboarding** (`issei add <path>`, `a` in the TUI): detects Node
+  (npm/pnpm/yarn/bun, workspace containers skipped), Python/uv (console
+  scripts, FastAPI, Flask, Django, `main.py`, `[tool.issei]` overrides),
+  Rust (one app per binary, workspace target dir) and Locust apps; finds
+  env samples; picks the port key and default port; seeds four env
+  skeletons (secrets and placeholders blanked).
+- **Env grid**: keys × envs, in-place editing, new/delete key, copy
+  column, yank/paste, secret masking, filter, external editor round trip
+  (one env or all four), set one key across many apps, re-sync from the
+  sample.
+- **Lint** (`issei lint`, view 6): blanks (required = error), keys
+  missing in some envs, drift against the sample, duplicate ports per
+  env across projects, unparsable samples.
+- **Launch** (view 4, `issei launch`): plan with placeholder expansion,
+  pre-flight (ports distinct and free, required values, commands on
+  PATH, `.env.local` overrides, git-tracked `.env`), `.env` written with
+  backup and restored on stop, process-group children, readiness by TCP
+  probe or exit 0, all-or-nothing teardown with SIGTERM → SIGKILL,
+  crash-recovery journal (`issei restore`, offered on next start).
+- **Run view**: per-app status, output tails (per app or merged),
+  stop/relaunch, attach hints; quitting while apps run asks first and
+  always restores `.env` files.
+- **Debug mode**: `--inspect` / debugpy listeners with allocated ports,
+  Rust built then attached by pid, `.vscode/launch.json` attach entries
+  (`pr: …`) merged JSONC-tolerantly and copied to the store, optional
+  editor open.
+- **Settings view**: editor command/args, debug port bases, timeouts,
+  sample names, masking, rust launch fallback.
+- Vendored ratatui shell from sono-tui with `Suspend`, `Goto`,
+  `take_overlay` and `quit_guard` additions; `scripts/install.sh` /
+  `scripts/release.sh` in the kludge style; CI (fmt, clippy, tests on
+  macOS and Ubuntu).

@@ -133,16 +133,20 @@ async fn two_services_come_up_and_stop_restores_env() {
     let work = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("a.env"), "ORIGINAL=yes\n").unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 2), tx);
+    let c = cfg(10, 2);
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
     let (pa, pb) = (free_port(), free_port());
-    sup.launch(plan(
-        vec![
-            listen("a", pa, 0, work.path()),
-            listen("b", pb, 200, work.path()),
-        ],
-        work.path(),
-        Mode::Run,
-    ));
+    sup.launch(
+        plan(
+            vec![
+                listen("a", pa, 0, work.path()),
+                listen("b", pb, 200, work.path()),
+            ],
+            work.path(),
+            Mode::Run,
+        ),
+        c.clone(),
+    );
     let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
     assert!(has(
         &evs,
@@ -203,16 +207,20 @@ async fn a_failing_app_tears_everything_down() {
     let store = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 2), tx);
+    let c = cfg(10, 2);
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
     let pa = free_port();
-    sup.launch(plan(
-        vec![
-            listen("a", pa, 0, work.path()),
-            exit("bad", 1, 300, work.path()),
-        ],
-        work.path(),
-        Mode::Run,
-    ));
+    sup.launch(
+        plan(
+            vec![
+                listen("a", pa, 0, work.path()),
+                exit("bad", 1, 300, work.path()),
+            ],
+            work.path(),
+            Mode::Run,
+        ),
+        c.clone(),
+    );
     let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
     assert!(!has(&evs, |e| matches!(e, RunEvent::AllReady)));
     assert!(has(
@@ -240,13 +248,17 @@ async fn readiness_timeout_fails_the_run() {
     let store = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(1, 1), tx);
+    let c = cfg(1, 1);
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
     let pa = free_port();
-    sup.launch(plan(
-        vec![listen("slow", pa, 5000, work.path())],
-        work.path(),
-        Mode::Run,
-    ));
+    sup.launch(
+        plan(
+            vec![listen("slow", pa, 5000, work.path())],
+            work.path(),
+            Mode::Run,
+        ),
+        c.clone(),
+    );
     let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
     assert!(has(
         &evs,
@@ -264,7 +276,8 @@ async fn sigterm_ignorers_are_killed_within_grace() {
     let store = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
+    let c = cfg(10, 1);
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
     let mut stubborn = app(
         "stubborn",
         AppRole::Task,
@@ -273,7 +286,7 @@ async fn sigterm_ignorers_are_killed_within_grace() {
         work.path(),
     );
     stubborn.ready = ReadyCheck::Exit0;
-    sup.launch(plan(vec![stubborn], work.path(), Mode::Run));
+    sup.launch(plan(vec![stubborn], work.path(), Mode::Run), c.clone());
     let _ = collect(
         &mut rx,
         |e| matches!(e, RunEvent::Output { line, .. } if line.contains("hanging")),
@@ -295,15 +308,19 @@ async fn test_mode_tasks_done_or_failed() {
     let store = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
-    sup.launch(plan(
-        vec![
-            exit("t1", 0, 100, work.path()),
-            exit("t2", 0, 200, work.path()),
-        ],
-        work.path(),
-        Mode::Test,
-    ));
+    let c = cfg(10, 1);
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    sup.launch(
+        plan(
+            vec![
+                exit("t1", 0, 100, work.path()),
+                exit("t2", 0, 200, work.path()),
+            ],
+            work.path(),
+            Mode::Test,
+        ),
+        c.clone(),
+    );
     let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
     assert_eq!(
         evs.iter()
@@ -314,11 +331,14 @@ async fn test_mode_tasks_done_or_failed() {
     sup.stop();
     let _ = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
 
-    sup.launch(plan(
-        vec![exit("t3", 2, 100, work.path())],
-        work.path(),
-        Mode::Test,
-    ));
+    sup.launch(
+        plan(
+            vec![exit("t3", 2, 100, work.path())],
+            work.path(),
+            Mode::Test,
+        ),
+        c.clone(),
+    );
     let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
     assert!(has(
         &evs,
@@ -332,7 +352,8 @@ async fn pre_step_runs_first_and_its_failure_aborts() {
     let store = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
+    let c = cfg(10, 1);
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
     let pa = free_port();
     let mut a = listen("a", pa, 0, work.path());
     a.pre = Some(vec![
@@ -340,7 +361,7 @@ async fn pre_step_runs_first_and_its_failure_aborts() {
         "-c".into(),
         "echo building; exit 3".into(),
     ]);
-    sup.launch(plan(vec![a], work.path(), Mode::Debug));
+    sup.launch(plan(vec![a], work.path(), Mode::Debug), c.clone());
     let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
     assert!(has(&evs, |e| matches!(
         e,
@@ -363,7 +384,8 @@ async fn grandchildren_die_with_the_group() {
     let store = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sup = spawn_supervisor(store.path().to_path_buf(), cfg(10, 1), tx);
+    let c = cfg(10, 1);
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
     let pa = free_port();
     let mut a = listen("wrapped", pa, 0, work.path());
     a.argv = vec![
@@ -371,7 +393,7 @@ async fn grandchildren_die_with_the_group() {
         "-c".into(),
         format!("{} fake listen {pa} & wait", bin()),
     ];
-    sup.launch(plan(vec![a], work.path(), Mode::Run));
+    sup.launch(plan(vec![a], work.path(), Mode::Run), c.clone());
     let _ = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
     sup.stop();
     let _ = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;

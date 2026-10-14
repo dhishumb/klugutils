@@ -94,7 +94,7 @@ pub struct AppSummary {
 }
 
 pub enum Cmd {
-    Launch(LaunchPlan),
+    Launch(Box<(LaunchPlan, Config)>),
     Stop,
     Shutdown(oneshot::Sender<()>),
 }
@@ -106,8 +106,9 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    pub fn launch(&self, plan: LaunchPlan) {
-        let _ = self.tx.send(Cmd::Launch(plan));
+    /// Start a run with these settings (timeouts, debug options).
+    pub fn launch(&self, plan: LaunchPlan, cfg: Config) {
+        let _ = self.tx.send(Cmd::Launch(Box::new((plan, cfg))));
     }
 
     pub fn stop(&self) {
@@ -126,11 +127,10 @@ impl Supervisor {
 /// its own store connection (for the run journal) opens.
 pub fn spawn_supervisor(
     store_root: PathBuf,
-    cfg: Config,
     events: mpsc::UnboundedSender<RunEvent>,
 ) -> Supervisor {
     let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(run(rx, events, store_root, cfg));
+    tokio::spawn(run(rx, events, store_root));
     Supervisor { tx }
 }
 
@@ -149,6 +149,7 @@ struct Proc {
 
 struct Running {
     run_id: Option<i64>,
+    cfg: Config,
     plan: LaunchPlan,
     backups: Vec<Backup>,
     procs: HashMap<String, Proc>,
@@ -162,7 +163,6 @@ async fn run(
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     events: mpsc::UnboundedSender<RunEvent>,
     store_root: PathBuf,
-    cfg: Config,
 ) {
     let (itx, mut irx) = mpsc::unbounded_channel::<Internal>();
     let mut current: Option<Running> = None;
@@ -174,32 +174,33 @@ async fn run(
             cmd = cmds.recv() => match cmd {
                 None => {
                     if let Some(r) = current.take() {
-                        teardown(r, "issei exited", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                        teardown(r, "issei exited", Vec::new(), &store_root, &emit, &mut irx).await;
                     }
                     return;
                 }
-                Some(Cmd::Launch(plan)) => {
+                Some(Cmd::Launch(boxed)) => {
+                    let (plan, cfg) = *boxed;
                     if current.is_some() {
                         emit(RunEvent::Failed { app_id: String::new(), reason: "a run is already active".into() });
                         continue;
                     }
-                    let r = start(plan, &cfg, &store_root, &emit, &itx, &mut irx).await;
+                    let r = start(plan, cfg, &store_root, &emit, &itx, &mut irx).await;
                     match r {
                         Ok(r) => current = Some(r),
                         Err(r) => {
                             // `start` already emitted the failure; tear down what it had.
-                            teardown(*r, "start failed", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                            teardown(*r, "start failed", Vec::new(), &store_root, &emit, &mut irx).await;
                         }
                     }
                 }
                 Some(Cmd::Stop) => {
                     if let Some(r) = current.take() {
-                        teardown(r, "stopped", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                        teardown(r, "stopped", Vec::new(), &store_root, &emit, &mut irx).await;
                     }
                 }
                 Some(Cmd::Shutdown(ack)) => {
                     if let Some(r) = current.take() {
-                        teardown(r, "issei exited", Vec::new(), &cfg, &store_root, &emit, &mut irx).await;
+                        teardown(r, "issei exited", Vec::new(), &store_root, &emit, &mut irx).await;
                     }
                     let _ = ack.send(());
                     return;
@@ -209,7 +210,7 @@ async fn run(
                 let Some(r) = current.as_mut() else { continue };
                 if let Some((reason, culprits)) = handle(r, ev, &emit) {
                     let r = current.take().unwrap();
-                    teardown(r, &reason, culprits, &cfg, &store_root, &emit, &mut irx).await;
+                    teardown(r, &reason, culprits, &store_root, &emit, &mut irx).await;
                 }
             }
         }
@@ -311,7 +312,7 @@ fn check_all_ready(r: &mut Running, emit: &(dyn Fn(RunEvent) + Sync)) {
 /// caller tears it down.
 async fn start(
     plan: LaunchPlan,
-    cfg: &Config,
+    cfg: Config,
     store_root: &Path,
     emit: &(dyn Fn(RunEvent) + Sync),
     itx: &mpsc::UnboundedSender<Internal>,
@@ -337,6 +338,7 @@ async fn start(
         .and_then(|db| db.run_start(plan.project_id, plan.env, plan.mode).ok());
     let mut r = Running {
         run_id,
+        cfg,
         plan,
         backups: Vec::new(),
         procs: HashMap::new(),
@@ -381,6 +383,7 @@ async fn start(
     }
 
     // 2. Pre-steps, one at a time.
+    let cfg = r.cfg.clone();
     let build_timeout = Duration::from_secs(cfg.timeouts.build_secs.max(1));
     for a in r.plan.apps.clone() {
         let Some(pre) = &a.pre else { continue };
@@ -493,6 +496,20 @@ async fn start(
             }
         }
     }
+
+    // 4. Debug: attach configs now that every pid is known.
+    if r.plan.mode == crate::model::Mode::Debug {
+        let pids: HashMap<String, u32> = r.procs.iter().map(|(k, v)| (k.clone(), v.pid)).collect();
+        match crate::debug::launch_json::write(&r.plan, &pids, store_root, cfg.rust_launch_fallback)
+        {
+            Ok(path) => emit(RunEvent::LaunchJsonWritten(path)),
+            Err(e) => emit(RunEvent::Output {
+                app_id: String::new(),
+                stream: Stream::Stderr,
+                line: format!("launch.json: {e}"),
+            }),
+        }
+    }
     Ok(r)
 }
 
@@ -563,7 +580,6 @@ async fn teardown(
     mut r: Running,
     reason: &str,
     culprits: Vec<String>,
-    cfg: &Config,
     store_root: &Path,
     emit: &(dyn Fn(RunEvent) + Sync),
     irx: &mut mpsc::UnboundedReceiver<Internal>,
@@ -579,7 +595,7 @@ async fn teardown(
             child::signal_group(p.pid, Signal::SIGTERM);
         }
     }
-    let grace = Duration::from_secs(cfg.timeouts.term_grace_secs.max(1));
+    let grace = Duration::from_secs(r.cfg.timeouts.term_grace_secs.max(1));
     let deadline = tokio::time::Instant::now() + grace;
     loop {
         // Consume exits (and output) while waiting.

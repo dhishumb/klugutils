@@ -82,13 +82,25 @@ impl Default for Config {
 
 impl Default for EditorConfig {
     fn default() -> Self {
+        let command = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "code".into());
+        let base = command.rsplit('/').next().unwrap_or(&command).to_string();
+        // GUI editors return at once unless told to wait for the file.
+        let gui = matches!(
+            base.as_str(),
+            "code" | "cursor" | "windsurf" | "codium" | "zed"
+        );
+        let args = if gui {
+            vec!["--wait".into(), "{files}".into()]
+        } else {
+            vec!["{files}".into()]
+        };
         Self {
-            command: std::env::var("VISUAL")
-                .or_else(|_| std::env::var("EDITOR"))
-                .unwrap_or_else(|_| "code".into()),
-            args: vec!["{files}".into()],
+            command,
+            args,
             open_on_debug: false,
-            terminal: false,
+            terminal: !gui,
         }
     }
 }
