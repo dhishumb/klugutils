@@ -5,16 +5,22 @@
 pub mod confirm;
 pub mod help;
 pub mod kv_table;
+pub mod line_edit;
 pub mod list_detail;
 pub mod log_tail;
+pub mod picker;
+pub mod prompt;
 pub mod spinner;
 pub mod status_bar;
 
 pub use confirm::{Confirm, ConfirmOutcome};
 pub use help::Help;
 pub use kv_table::KvTable;
+pub use line_edit::LineEdit;
 pub use list_detail::{ListDetail, ListDetailState};
 pub use log_tail::{LogTail, LogTailState, LogView};
+pub use picker::Picker;
+pub use prompt::Prompt;
 pub use spinner::Spinner;
 pub use status_bar::StatusBar;
 

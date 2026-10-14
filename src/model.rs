@@ -230,9 +230,112 @@ pub fn slugify(name: &str) -> String {
     }
 }
 
+/// Split a command line the way a POSIX shell would for the simple
+/// cases: whitespace separates, `'...'` is literal, `"..."` allows `\"`
+/// and `\\`, a backslash escapes outside quotes. No expansion.
+pub fn shell_split(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_tok = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    cur.push(c);
+                }
+            }
+            '"' => {
+                in_tok = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                if n != '"' && n != '\\' {
+                                    cur.push('\\');
+                                }
+                                cur.push(n);
+                            }
+                        }
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                in_tok = true;
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_tok {
+                    out.push(std::mem::take(&mut cur));
+                    in_tok = false;
+                }
+            }
+            c => {
+                in_tok = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    out
+}
+
+/// The inverse of [`shell_split`] for display and editing: tokens with
+/// whitespace or quotes are double-quoted.
+pub fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|t| {
+            if t.is_empty()
+                || t.chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+            {
+                format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                t.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_split_join_round_trip() {
+        let argv = shell_split(
+            r#"uv run --with debugpy python -c "from a import b; b()" 'lit $x' esc\ aped"#,
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "uv",
+                "run",
+                "--with",
+                "debugpy",
+                "python",
+                "-c",
+                "from a import b; b()",
+                "lit $x",
+                "esc aped"
+            ]
+        );
+        let joined = shell_join(&argv);
+        assert_eq!(shell_split(&joined), argv);
+        assert_eq!(shell_split(""), Vec::<String>::new());
+        assert_eq!(shell_join(&["a".into(), "".into()]), "a \"\"");
+    }
 
     #[test]
     fn enums_round_trip_as_text() {

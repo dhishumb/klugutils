@@ -111,21 +111,5 @@ fn list() -> anyhow::Result<()> {
 }
 
 fn tui_main() -> anyhow::Result<()> {
-    use crate::tui::{App, EventBus, RunOpts, Theme, TuiLogLayer, widgets::LogView};
-    use tracing_subscriber::prelude::*;
-
-    let bus: EventBus<()> = EventBus::new();
-    tracing_subscriber::registry()
-        .with(TuiLogLayer::new(bus.sender()))
-        .init();
-    let mut app = App::new(bus, Theme::default());
-    app.push_view(Box::new(LogView::new("logs")));
-    tracing::info!("issei {} started", env!("CARGO_PKG_VERSION"));
-    crate::tui::run(
-        app,
-        RunOpts {
-            title: "issei",
-            ..RunOpts::default()
-        },
-    )
+    crate::tui::host::run_tui()
 }

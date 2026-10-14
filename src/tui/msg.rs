@@ -1,0 +1,73 @@
+//! Everything posted on the bus as an `App(Msg)`. Every view sees every
+//! message and handles the ones it owns.
+
+use std::path::PathBuf;
+
+use crate::{detect::Draft, model::EnvName};
+
+#[derive(Debug)]
+pub enum Msg {
+    /// A background scan finished (from `a` in Projects or a rescan).
+    Scanned(Result<Draft, String>),
+    /// Store contents changed; views drop their caches.
+    Reload,
+    /// A [`crate::tui::widgets::Prompt`] closed: `None` = cancelled.
+    Prompt(PromptId, Option<String>),
+    /// A [`crate::tui::widgets::Confirm`] answered.
+    Confirm(ConfirmId, bool),
+    /// A [`crate::tui::widgets::Picker`] closed with the chosen indices.
+    Picked(PickId, Option<Vec<usize>>),
+    /// The external editor returned; the files hold what it wrote.
+    EditorDone {
+        files: Vec<EditedFile>,
+        error: Option<String>,
+    },
+    /// Something happened in a running launch set (see `launch`).
+    Run(crate::launch::RunEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptId {
+    AddProjectPath,
+    /// Edit field `i` of the selected app (Project view).
+    AppField(usize),
+    NewKey,
+    CopyColumnTo,
+    SetAcrossKey,
+    SetAcrossValue {
+        key: String,
+    },
+    SetAcrossEnv {
+        key: String,
+        value: String,
+    },
+    /// Edit setting `i` (Settings view).
+    Setting(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmId {
+    DeleteProject(String),
+    DeleteKey(String),
+    StopRun,
+    RestoreBackups,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickId {
+    /// Which apps (indices into the picker's list of app row ids) get
+    /// `key = value` in `env`.
+    SetAcrossTargets {
+        key: String,
+        value: String,
+        env: EnvName,
+        app_row_ids: Vec<i64>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditedFile {
+    pub app_row_id: i64,
+    pub env: EnvName,
+    pub path: PathBuf,
+}

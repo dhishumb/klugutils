@@ -91,6 +91,9 @@ pub enum KeyOutcome<M> {
     /// Leave the alternate screen, run the job, come back and post its
     /// result. From an overlay, the overlay is closed first.
     Suspend(SuspendJob<M>),
+    /// Switch to view `i` (0-based). From an overlay, closes it first.
+    /// (issei addition.)
+    Goto(usize),
     /// Not used; let the next handler try.
     Pass,
     /// Quit the app now (no confirmation).
@@ -156,6 +159,13 @@ pub trait View<M> {
     /// reach the field. Ctrl-C still quits.
     fn captures_input(&self) -> bool {
         false
+    }
+
+    /// An overlay the view wants opened as a result of a message or a
+    /// poll (where no [`KeyOutcome`] can carry it). Asked after every
+    /// `on_msg` / `poll`. (issei addition.)
+    fn take_overlay(&mut self) -> Option<Box<dyn View<M>>> {
+        None
     }
 }
 
@@ -410,7 +420,40 @@ impl<M: Send + 'static> App<M> {
         for o in &mut self.overlays {
             draw |= o.view.poll();
         }
+        draw |= self.collect_overlays();
         draw
+    }
+
+    /// Open any overlay a view asked for through [`View::take_overlay`].
+    fn collect_overlays(&mut self) -> bool {
+        let mut opened = false;
+        let mut new = Vec::new();
+        for v in &mut self.views {
+            if let Some(o) = v.take_overlay() {
+                new.push(o);
+            }
+        }
+        for o in &mut self.overlays {
+            if let Some(n) = o.view.take_overlay() {
+                new.push(n);
+            }
+        }
+        for view in new {
+            self.overlays.push(Overlay {
+                kind: OverlayKind::Host,
+                view,
+            });
+            opened = true;
+        }
+        opened
+    }
+
+    /// Open an overlay from the host (e.g. a prompt at startup).
+    pub fn push_overlay(&mut self, view: Box<dyn View<M>>) {
+        self.overlays.push(Overlay {
+            kind: OverlayKind::Host,
+            view,
+        });
     }
 
     /// Overlays top-down, then the active view, then the other views
@@ -424,6 +467,7 @@ impl<M: Send + 'static> App<M> {
         for (i, v) in self.views.iter_mut().enumerate() {
             draw |= v.on_msg(m) && i == self.active;
         }
+        draw |= self.collect_overlays();
         draw
     }
 
@@ -527,6 +571,13 @@ impl<M: Send + 'static> App<M> {
                     self.overlays.pop();
                 }
                 self.suspend = Some(job);
+                true
+            }
+            KeyOutcome::Goto(i) => {
+                if from_overlay {
+                    self.overlays.pop();
+                }
+                self.select(i);
                 true
             }
         }
