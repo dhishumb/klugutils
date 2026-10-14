@@ -19,6 +19,9 @@ pub struct Workspace {
     pub sel_app: usize,
     /// One line the views show at the bottom until the next action.
     pub notice: Option<String>,
+    /// A cell the Env view should move to on its next render (set by
+    /// Lint's Enter).
+    pub jump: Option<(crate::model::EnvName, Option<String>)>,
 }
 
 pub type Shared = Rc<RefCell<Workspace>>;
@@ -40,6 +43,7 @@ impl Workspace {
             sel_project: 0,
             sel_app: 0,
             notice: None,
+            jump: None,
         };
         ws.reload()?;
         Ok(ws)

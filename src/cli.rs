@@ -30,6 +30,8 @@ pub enum Command {
     List,
     /// Remove a project from the store (the repo is untouched).
     Remove { slug: String },
+    /// Check env hygiene across every project (exit 1 on errors).
+    Lint,
 }
 
 pub fn main() -> anyhow::Result<()> {
@@ -38,6 +40,7 @@ pub fn main() -> anyhow::Result<()> {
         None => tui_main(),
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
         Some(Command::List) => list(),
+        Some(Command::Lint) => lint(),
         Some(Command::Remove { slug }) => {
             let db = Db::open_default()?;
             if db.delete_project(&slug)? {
@@ -106,6 +109,37 @@ fn list() -> anyhow::Result<()> {
                 if a.enabled { "" } else { "  [disabled]" }
             );
         }
+    }
+    Ok(())
+}
+
+fn lint() -> anyhow::Result<()> {
+    use crate::lint::Severity;
+    let db = Db::open_default()?;
+    let projects = db.list_projects()?;
+    let findings = crate::lint::lint(&db, &projects)?;
+    let mut errors = 0;
+    for f in &findings {
+        if f.severity == Severity::Error {
+            errors += 1;
+        }
+        println!(
+            "{:<5} {:<18} {}/{} {:<5} {:<24} {}",
+            match f.severity {
+                Severity::Error => "error",
+                Severity::Warn => "warn",
+            },
+            f.kind.label(),
+            f.project,
+            f.app_id,
+            f.env.map(|e| e.as_str()).unwrap_or("-"),
+            f.key.clone().unwrap_or_default(),
+            f.detail
+        );
+    }
+    println!("{} finding(s), {errors} error(s)", findings.len());
+    if errors > 0 {
+        std::process::exit(1);
     }
     Ok(())
 }

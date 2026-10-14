@@ -350,6 +350,14 @@ impl View<Msg> for EnvGridView {
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
         self.ensure_loaded();
+        if let Some((env, key)) = self.ws.borrow_mut().jump.take() {
+            self.col = EnvName::ALL.iter().position(|e| *e == env).unwrap_or(0);
+            if let Some(k) = key
+                && let Some(i) = self.keys.iter().position(|x| *x == k)
+            {
+                self.row = i;
+            }
+        }
         let ws = self.ws.borrow();
         let area = with_notice(f, area, &ws, theme);
         let Some(app) = ws.app() else {

@@ -104,6 +104,12 @@ impl<M> EventBus<M> {
     pub fn sender(&self) -> UiSender<M> {
         UiSender(self.tx.clone())
     }
+
+    /// Take the next event without waiting (tests; the headless loop).
+    /// (issei addition.)
+    pub fn try_recv(&self) -> Option<UiEvent<M>> {
+        self.rx.try_recv().ok()
+    }
 }
 
 impl<M> Default for EventBus<M> {
