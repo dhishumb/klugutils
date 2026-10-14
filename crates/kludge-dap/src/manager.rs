@@ -45,11 +45,24 @@ pub enum DapEvent {
     Initialized,
     /// Program paused. `file`/`line` may be empty if the adapter
     /// only reported a thread id (we fetch the stack lazily).
+    /// `description` / `text` are the `stopped` event's own fields
+    /// (an exception stop names the exception there).
     Stopped {
         reason: StoppedReason,
         thread_id: i64,
         file: Option<PathBuf>,
         line: Option<u32>,
+        description: Option<String>,
+        text: Option<String>,
+    },
+    /// The `exceptionInfo` answer for an exception stop, asked once per
+    /// such stop when the adapter's `initialize` said
+    /// `supportsExceptionInfoRequest`; it follows its `Stopped`.
+    /// `stack` is `details.stackTrace` as the adapter sent it.
+    ExceptionInfo {
+        id: String,
+        description: Option<String>,
+        stack: Option<String>,
     },
     Continued,
     Output {
@@ -1348,6 +1361,8 @@ struct ActorState {
     /// — that deadlocks because the reader puts the response on
     /// the inbox that nothing drains until the loop starts.
     handshake: HandshakePhase,
+    /// The `initialize` response's `supportsExceptionInfoRequest`.
+    supports_exception_info: bool,
 }
 
 /// Stable identifier for one DAP session (TCP/stdio connection).
@@ -1433,6 +1448,7 @@ async fn run_actor(
         seq: 1,
         pending: HashMap::new(),
         handshake: HandshakePhase::SentInitialize,
+        supports_exception_info: false,
     }));
 
     // ---- handshake kick-off ----
@@ -1507,6 +1523,7 @@ async fn run_actor(
                             seq: 1,
                             pending: HashMap::new(),
                             handshake: HandshakePhase::SentInitialize,
+                            supports_exception_info: false,
                         }));
                         let parked_state = std::mem::replace(&mut state, fresh_state);
                         let parked_next =
@@ -1628,7 +1645,12 @@ async fn run_actor(
                 // v1. Skip the active-session handshake routing
                 // below so we don't mis-attribute their state.
                 if from_parked {
+                    let ask = exception_stop_thread(&msg);
                     handle_incoming(msg, &state, &event_tx).await;
+                    if let Some(thread_id) = ask {
+                        request_exception_info(thread_id, &state, &mut io.writer, &event_tx, &trace)
+                            .await;
+                    }
                     continue;
                 }
                 // Reverse-requests come in on the adapter→client
@@ -1688,6 +1710,10 @@ async fn run_actor(
                         // / missing → empty Vec, which the editor
                         // surfaces as "this adapter has no exception
                         // filters."
+                        state.lock().await.supports_exception_info = body
+                            .get("supportsExceptionInfoRequest")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let filters = parse_exception_filters(body);
                         if !filters.is_empty() {
                             trace.log_note(&format!(
@@ -1736,7 +1762,12 @@ async fn run_actor(
                         state.lock().await.handshake = HandshakePhase::Initialized;
                     }
                 }
+                let ask = exception_stop_thread(&msg);
                 handle_incoming(msg, &state, &event_tx).await;
+                if let Some(thread_id) = ask {
+                    request_exception_info(thread_id, &state, &mut io.writer, &event_tx, &trace)
+                        .await;
+                }
             }
         }
     }
@@ -2281,6 +2312,65 @@ fn parse_variables(body: &Value) -> Vec<Variable> {
         .unwrap_or_default()
 }
 
+/// A non-empty string field of an event / response body.
+fn event_text(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+}
+
+/// The thread of an exception `stopped` event, for its `exceptionInfo`.
+fn exception_stop_thread(msg: &Message) -> Option<i64> {
+    let Message::Event { event, body, .. } = msg else {
+        return None;
+    };
+    if event != "stopped" || body.get("reason").and_then(Value::as_str) != Some("exception") {
+        return None;
+    }
+    Some(body.get("threadId").and_then(Value::as_i64).unwrap_or(0))
+}
+
+/// Ask for `exceptionInfo` on `thread_id` when the adapter supports it;
+/// the answer comes back as `DapEvent::ExceptionInfo`, after the stop.
+async fn request_exception_info(
+    thread_id: i64,
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    writer: &mut server::DapWriter,
+    event_tx: &std_mpsc::Sender<DapEvent>,
+    trace: &crate::trace::DapTrace,
+) {
+    if !state.lock().await.supports_exception_info {
+        return;
+    }
+    let args = serde_json::json!({ "threadId": thread_id });
+    // Awaited off the actor loop, which is what delivers the response.
+    let Ok(rx) = register_and_send(state, writer, "exceptionInfo", args, trace).await else {
+        return;
+    };
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        if let Ok(Message::Response {
+            body,
+            success: true,
+            ..
+        }) = rx.await
+            && let Some(info) = parse_exception_info(&body)
+        {
+            let _ = event_tx.send(info);
+        }
+    });
+}
+
+/// An `exceptionInfo` response body as a `DapEvent::ExceptionInfo`.
+fn parse_exception_info(body: &Value) -> Option<DapEvent> {
+    let id = event_text(body.get("exceptionId"))?;
+    Some(DapEvent::ExceptionInfo {
+        id,
+        description: event_text(body.get("description")),
+        stack: event_text(body.get("details").and_then(|d| d.get("stackTrace"))),
+    })
+}
+
 async fn handle_incoming(
     msg: Message,
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
@@ -2318,6 +2408,8 @@ async fn handle_incoming(
                     thread_id,
                     file: None,
                     line: None,
+                    description: event_text(body.get("description")),
+                    text: event_text(body.get("text")),
                 });
             }
             "continued" => {
@@ -2600,6 +2692,90 @@ mod launch_env_tests {
             Some(std::ffi::OsStr::new("dev-val"))
         );
         assert_eq!(envs[std::ffi::OsStr::new("UNSET_ME")], None, "removed");
+    }
+}
+
+#[cfg(test)]
+mod exception_info_tests {
+    use super::*;
+
+    fn stopped(body: Value) -> Message {
+        Message::Event {
+            seq: 1,
+            event: "stopped".into(),
+            body,
+        }
+    }
+
+    /// A `stopped` event's `description` / `text` reach the editor; an
+    /// exception stop names its thread for the `exceptionInfo` request,
+    /// any other stop none.
+    #[test]
+    fn a_stop_carries_its_text_and_an_exception_asks_for_info() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let state = Arc::new(AsyncMutex::new(ActorState {
+            seq: 1,
+            pending: HashMap::new(),
+            handshake: HandshakePhase::Initialized,
+            supports_exception_info: true,
+        }));
+        let (tx, rx) = std_mpsc::channel();
+        let msg = stopped(serde_json::json!({
+            "reason": "exception", "threadId": 7,
+            "description": "Exception raised", "text": "ValueError: bad",
+        }));
+        assert_eq!(exception_stop_thread(&msg), Some(7));
+        rt.block_on(handle_incoming(msg, &state, &tx));
+        match rx.try_recv().unwrap() {
+            DapEvent::Stopped {
+                reason,
+                thread_id,
+                description,
+                text,
+                ..
+            } => {
+                assert_eq!(reason, StoppedReason::Exception);
+                assert_eq!(thread_id, 7);
+                assert_eq!(description.as_deref(), Some("Exception raised"));
+                assert_eq!(text.as_deref(), Some("ValueError: bad"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let plain =
+            stopped(serde_json::json!({ "reason": "breakpoint", "threadId": 1, "text": "" }));
+        assert_eq!(exception_stop_thread(&plain), None);
+        rt.block_on(handle_incoming(plain, &state, &tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            DapEvent::Stopped {
+                description: None,
+                text: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn exception_info_parses_id_description_and_stack() {
+        let body = serde_json::json!({
+            "exceptionId": "ValueError", "description": "bad value", "breakMode": "always",
+            "details": { "stackTrace": "  File \"a.py\", line 3\n    raise ValueError" },
+        });
+        match parse_exception_info(&body) {
+            Some(DapEvent::ExceptionInfo {
+                id,
+                description,
+                stack,
+            }) => {
+                assert_eq!(id, "ValueError");
+                assert_eq!(description.as_deref(), Some("bad value"));
+                assert_eq!(stack.as_deref().map(|s| s.lines().count()), Some(2));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_exception_info(&serde_json::json!({})).is_none());
     }
 }
 

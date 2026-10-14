@@ -302,3 +302,21 @@ narrow terminal the panel shows fewer columns: under 140 the output
 and the focused side pane, under 80 only the focused pane - `Tab`
 brings the others in. `F1` or `<leader> ?` in the panel opens the key
 help on the pane's keys (`?` there is the backward search).
+
+**While stopped.** `<leader> d e` evaluates the expression at the
+cursor in the stopped frame - the visual selection if there is one,
+else the name under the cursor with its `.` / `->` chain (`self.user.name`
+from anywhere on it; `a[0].b` stops at the `[`) - and puts `expr = value
+(type)` on the status line; the full value goes to the output too, to
+read or yank there. `<leader> d a` adds the same expression as a watch.
+`<leader> d u` runs to the cursor: a one-shot breakpoint on the line
+(never saved, gone at the next stop), then continue. `<leader> d h`
+pauses a running program, `<leader> d r` restarts the session with the
+same launch config (the panel stays open; the output marks it `---
+restart ---`). In the focused output `:` opens a one-line REPL at the
+bottom: `Enter` evaluates (`repl` context), `> expr` and the value
+append to the output, `Up` / `Down` walk this session's last 50 lines,
+`Esc` closes it; F5 / F10 / F11 still step while it is open. An
+exception stop names the exception in the panel title and the output,
+with the adapter's `exceptionInfo` (id, description, stack) when it
+has one.

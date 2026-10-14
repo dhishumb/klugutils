@@ -14,6 +14,7 @@
 //! <<          inbound  (adapter → kludge)
 //! !! stderr   adapter's stderr (chunked by line)
 //! !! note     internal note (session start, kill, etc.)
+//! !! error    an error kludge shows the user (an evaluation, an exception)
 //! ```
 
 use std::collections::VecDeque;
@@ -162,6 +163,12 @@ impl DapTrace {
 
     pub fn log_note(&self, msg: &str) {
         self.log_raw("!! note   ", msg);
+    }
+
+    /// An error for the user's eyes in the Output pane (a failed
+    /// evaluation, an exception's text); coloured like stderr there.
+    pub fn log_error(&self, msg: &str) {
+        self.log_raw("!! error  ", msg);
     }
 
     pub fn log_stderr(&self, msg: &str) {

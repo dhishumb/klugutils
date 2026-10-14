@@ -5294,6 +5294,18 @@ mod glyph_guard_tests {
             "editor:debug-output@70x40".into(),
             snapshot(&mut app, 70, 40),
         ));
+        // The Output pane's `:` REPL line, an expression typed.
+        press(&mut app, KeyCode::Char(':'), NONE);
+        type_str(&mut app, "self.user");
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains("debug | idle | repl | Enter eval | Up Down history")
+                && screen_text(&buf).contains(">  self.user"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("editor:debug-repl".into(), buf));
+        press(&mut app, KeyCode::Esc, NONE);
         press(&mut app, KeyCode::Tab, NONE);
         out.push(("editor:debug-stack".into(), snapshot(&mut app, W, H)));
         // `<leader> o` hides the panel (and gives the keys back).

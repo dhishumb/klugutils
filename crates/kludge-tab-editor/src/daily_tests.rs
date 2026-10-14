@@ -821,6 +821,8 @@ fn stop() -> DapEvent {
         thread_id: 1,
         file: None,
         line: None,
+        description: None,
+        text: None,
     }
 }
 

@@ -181,6 +181,22 @@ events by capturing `thread_id` for step ops and (when the adapter
 doesn't embed source/line in the event) requesting a `stackTrace`
 to find where to seek the active buffer.
 
+**`Stopped` fields and `exceptionInfo`.** `DapEvent::Stopped` carries
+the `stopped` event's `description` / `text` (empty strings are
+`None`); the editor shows an exception stop's text in the panel title
+and the Output. The actor keeps the `initialize` response's
+`supportsExceptionInfoRequest` in `ActorState::supports_exception_info`
+(per connection, so a js-debug child has its own); on an exception
+`stopped` event it sends `exceptionInfo { threadId }` once
+(`request_exception_info`, after the `Stopped` went out; awaited on a
+spawned task like every request) and forwards the answer as
+`DapEvent::ExceptionInfo { id, description, stack }` (`stack` is
+`details.stackTrace` verbatim; no event when the request fails).
+`DapSession::pause()` sends `pause` (threadId 1, as `continue` does).
+`DapTrace::log_error` writes `!! error  ` lines - errors kludge shows
+the user (a failed evaluation, an exception's text). Tests:
+`exception_info_tests`.
+
 ## vscode-js-debug parent / child sessions
 
 vscode-js-debug uses a multi-session model: the initial TCP

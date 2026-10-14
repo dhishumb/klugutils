@@ -568,7 +568,52 @@ focus). A launch that opens the panel says how to use it
 `narrow_terminals_get_fewer_columns`, `equals_and_minus_resize_the_panel`,
 `launch_announces_the_panel_keys`, `help_here_lists_the_debug_panel_keys`,
 `debug_output_append_and_render_cost` (PROBE); glyph screens
-`editor:debug-output` (also `@200x40`, `@70x40`), `editor:debug-stack`.
+`editor:debug-output` (also `@200x40`, `@70x40`), `editor:debug-stack`,
+`editor:debug-repl`.
+
+**While stopped (slice A, `dap_actions.rs`).** `<leader> d e`
+(`dap_eval_at_cursor`): the visual selection (`Buffer::selection_text`,
+visual ends), else `dotted_chain_at` (pure: the identifier at / after
+the cursor joined over `.` / `->` both ways, `[` `(` end it) for py / js
+/ ts / rs / go / c / cpp buffers, else `word_under_cursor`; `evaluate(..,
+top frame, "hover")` into `dap_hover`, drained by `poll_dap_evals` in
+`poll`: status `expr = value  (type)` (`status_text`, cut to
+`last_width`), Info, plus the Output note `= expr -> value`; an error is
+`expr: message` (Error) and an `!! error` line (`DapTrace::log_error`,
+coloured like stderr by `dap_trace_segs`). The same expression pending
+is not sent twice. `d a` pushes it as a watch (`persist_watches`). The
+Output pane's `:` opens `dap_repl: ReplPrompt` (bottom row of the pane,
+`render_dap_repl`; it owns every key but the debug F-keys, so the
+leader / `q` / digits are text; title `... | repl | Enter eval | Up Down
+history | Esc`; Here `EDITOR_DAP_REPL_HERE`, title `Here: debug repl`):
+`Enter` logs `> expr` and sends `evaluate(.., "repl")` (the top frame
+when stopped, else none), answers append in order from `dap_repl_rx`;
+`Up` / `Down` walk `dap_repl_history` (50, per session; not `k` / `j`,
+which are text in an expression). `d h` (`dap_pause`): Running only,
+`dap: pausing...`, else `dap: nothing to pause`. `d r` (`dap_restart`):
+nothing remembered `dap: nothing to restart - F5 picks a launch`; with a
+session `terminate()` and `dap_restart_pending` - the events receiver is
+kept, and the Terminated / Exited arm's `dap_session_ended` relaunches
+`dap_last_launch` through `dap_launch_resolved` (the code F5's pick and
+the install-retry share); with none, at once. `dap_session_gen` (bumped
+per launch) makes `drain_dap_events` drop what the old session still
+had queued; a receiver gone with a restart pending counts as
+Terminated. An exception stop (`DapEvent::Stopped { description, text
+}`) logs `exception: <text - description>` and the title reads `stopped
+(exception: <40 chars>)` (`DapState::Stopped::exception`);
+`DapEvent::ExceptionInfo` appends `exception info: id: description` and
+the stack lines (and fills the title when the stop had no text). `d u`
+(`dap_run_to_cursor`): `dap_oneshot` joins the file's specs in
+`push_breakpoints_for` (never `breakpoints`, KV or the gutter), then
+`continue_()`; any `Stopped` takes it and flushes the file again,
+Terminated drops it; a line with a breakpoint just continues. Tests
+(`dap_slice_a_tests`, a Python fake adapter; `skipped: no python3`
+without one): `evaluate_at_cursor_shows_the_value`,
+`dotted_chain_under_cursor`, `repl_line_evaluates_and_keeps_history`,
+`pause_is_a_no_op_unless_running`, `restart_relaunches_the_last_config`,
+`an_exception_stop_names_the_exception`,
+`run_to_cursor_sets_a_one_shot_breakpoint_and_clears_it`,
+`the_leader_tree_lists_the_new_keys`, `help_here_lists_repl`.
 
 ## The `?` Here section (`EditorTab::here`)
 

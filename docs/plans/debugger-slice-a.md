@@ -113,3 +113,13 @@ prompt open.
 
 The usual four plus zero warnings. `CHANGELOG.md` `[Unreleased]`
 `### Added` (five bullets, one per item).
+
+## What shipped (v4.7.0)
+
+As designed, with one change: the REPL history walks on `Up` / `Down`,
+not `k` / `j` - the prompt is a plain text line and `k` / `j` are letters
+in an expression (`kwargs`). The chain helper applies to py / js / ts /
+rs / go / c / cpp buffers; others get the plain word. Editor notes in
+the output go through the trace (`DapTrace::log_error`, `!! ` lines in
+the stderr colour). A restart drops the old session's queued events
+(`dap_session_gen`). `pause` sends thread 1 (fine for debugpy).

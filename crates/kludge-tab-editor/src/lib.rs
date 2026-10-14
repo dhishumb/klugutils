@@ -38,6 +38,7 @@ use kludge_buffer::{
 };
 
 mod daily;
+mod dap_actions;
 mod gutter_git;
 mod lsp_ui;
 mod pass2;
@@ -235,6 +236,26 @@ pub struct EditorTab {
     /// no prompt is up. `editing` points at the existing entry to
     /// replace; None means "add new at the end."
     dap_watch_prompt: Option<WatchPrompt>,
+    /// `<leader> d e`: the expression being evaluated and its answer.
+    dap_hover: Option<(String, dap_actions::EvalRx)>,
+    /// The Output pane's `:` REPL line, while open.
+    dap_repl: Option<dap_actions::ReplPrompt>,
+    /// The REPL's lines, oldest first (this session, 50 at most).
+    dap_repl_history: Vec<String>,
+    /// REPL evaluations in flight, oldest first (answers append in order).
+    dap_repl_rx: Vec<(String, dap_actions::EvalRx)>,
+    /// `<leader> d r` ended the session: its Terminated / Exited launches
+    /// `dap_last_launch` again.
+    dap_restart_pending: bool,
+    /// `<leader> d u`: the run-to-cursor breakpoint (file, 1-based line) -
+    /// sent with the file's breakpoints, never persisted, gone at the
+    /// next stop.
+    dap_oneshot: Option<(PathBuf, u32)>,
+    /// Bumped by every launch, so events still queued from the session
+    /// before a restart are dropped.
+    dap_session_gen: u64,
+    /// The last frame's width (the status line's, for a long value).
+    last_width: u16,
     /// Exception-breakpoint filters announced by the adapter in
     /// `initialize`. Empty for adapters that don't support
     /// exception breakpoints (or before the first session starts).
@@ -598,6 +619,9 @@ enum DapState {
         thread_id: i64,
         file: Option<PathBuf>,
         line: Option<u32>,
+        /// An exception stop's text (the event's `text` / `description`,
+        /// else `exceptionInfo`'s), for the panel title.
+        exception: Option<String>,
     },
 }
 
@@ -723,6 +747,14 @@ impl EditorTab {
             dap_watches_rx: Vec::new(),
             dap_watch_cursor: 0,
             dap_watch_prompt: None,
+            dap_hover: None,
+            dap_repl: None,
+            dap_repl_history: Vec::new(),
+            dap_repl_rx: Vec::new(),
+            dap_restart_pending: false,
+            dap_oneshot: None,
+            dap_session_gen: 0,
+            last_width: 120,
             dap_threads: Vec::new(),
             dap_thread_cursor: 0,
             dap_threads_rx: None,
@@ -2119,6 +2151,7 @@ impl Tab for EditorTab {
         let jumped = self.consume_pending_jumps();
         let lsp = self.poll_lsp_answers();
         self.drain_dap_events();
+        let evals = self.poll_dap_evals();
         let output = self.sync_dap_output();
         let synced = self.sync_shared_docs();
         // LSP folding ranges: drained (and the debounced request fired)
@@ -2141,6 +2174,7 @@ impl Tab for EditorTab {
         // shell skips its render, which is the whole point.
         jumped
             || lsp
+            || evals
             || output
             || synced
             || folds
@@ -2191,6 +2225,7 @@ impl Tab for EditorTab {
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
+        self.last_width = area.width;
         // Async state (LSP jumps, DAP events, grep results, shared-doc
         // sync, workspace flush) is advanced in `poll`, which the shell
         // calls every loop iteration — not here — so it keeps working
@@ -2497,6 +2532,14 @@ impl Tab for EditorTab {
                 KeyCode::Char('i') => self.dap_step_in(),
                 KeyCode::Char('o') => self.dap_step_out(),
                 KeyCode::Char('s') => self.dap_terminate(),
+                // Slice A (`dap_actions.rs`): evaluate / watch the
+                // expression at the cursor, pause (halt), restart, run to
+                // cursor.
+                KeyCode::Char('e') => self.dap_eval_at_cursor(),
+                KeyCode::Char('a') => self.dap_watch_at_cursor(),
+                KeyCode::Char('h') => self.dap_pause(),
+                KeyCode::Char('r') => self.dap_restart(),
+                KeyCode::Char('u') => self.dap_run_to_cursor(),
                 KeyCode::Char('p') => self.dap_panel_open = !self.dap_panel_open,
                 KeyCode::Char('v') => {
                     // Focus the variables column (auto-opens the
@@ -2564,7 +2607,9 @@ impl Tab for EditorTab {
                 }
                 KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
                 other => self.set_status(
-                    format!("debug chord: unknown key {other:?} - try b/c/n/i/o/s/p/v/t/z"),
+                    format!(
+                        "debug chord: unknown key {other:?} - try b/c/n/i/o/s/e/a/h/r/u/p/v/t/z"
+                    ),
                     StatusKind::Error,
                 ),
             }
@@ -2879,24 +2924,15 @@ impl Tab for EditorTab {
                 );
                 return;
             };
-            let Some(dap) = self.dap.clone() else { return };
+            if self.dap.is_none() {
+                return;
+            }
             self.set_status(
                 format!("dap: retrying launch {} ({})", launch.name, launch.adapter),
                 StatusKind::Info,
             );
-            match dap.start(launch.clone()) {
-                Ok((session, events)) => {
-                    self.dap_session = Some(session);
-                    self.dap_events = Some(events);
-                    self.dap_state = DapState::Initializing;
-                    if self.dap_open_panel_for_launch() {
-                        self.set_status(DAP_PANEL_ANNOUNCE.into(), StatusKind::Info);
-                    }
-                    self.refresh_dap_state_labels();
-                }
-                Err(e) => {
-                    self.set_status(format!("dap: {e}"), StatusKind::Error);
-                }
+            if self.dap_launch_resolved(launch) == Some(true) {
+                self.set_status(DAP_PANEL_ANNOUNCE.into(), StatusKind::Info);
             }
         }
     }
@@ -3394,6 +3430,23 @@ impl Tab for EditorTab {
                     ("Shift+F11 | Shift+F8 | <leader> d o", "Step out"),
                     ("<leader> o | <leader> d p", "Toggle debug-output panel (auto-opens on F5)"),
                     (
+                        "<leader> d e",
+                        "Evaluate at the cursor (the visual selection, else the dotted name) in the stopped frame: the value on the status line and in the debug output",
+                    ),
+                    (
+                        "<leader> d a",
+                        "Watch the expression at the cursor (added to Watches, saved)",
+                    ),
+                    ("<leader> d h", "Pause (halt) the running program"),
+                    (
+                        "<leader> d r",
+                        "Restart: end the session and launch the same config again",
+                    ),
+                    (
+                        "<leader> d u",
+                        "Run to cursor: continue to the cursor line (a one-shot breakpoint, gone at the next stop)",
+                    ),
+                    (
                         "(breakpoint hit)",
                         "A breakpoint hit brings the Editor forward from any tab (the debug panel opens on the stop)",
                     ),
@@ -3413,6 +3466,10 @@ impl Tab for EditorTab {
                         "The output is a read-only vim view: h j k l w b e gg G, counts, / ? n N, v / V + y, yy, Y",
                     ),
                     ("G (output)", "Back to the tail: follows new output again (moving up stops following)"),
+                    (
+                        ": (output)",
+                        "REPL line: evaluate an expression in the stopped frame (repl context); Up / Down history, Esc closes",
+                    ),
                     ("j / k / g / G", "Navigate the stack / variables / watches"),
                     ("t / ] / [ (call stack)", "Next / next / previous thread (more than one thread)"),
                     ("y (variables)", "Copy `name = value` of selected row to clipboard"),
@@ -3519,6 +3576,9 @@ impl EditorTab {
         }
         if self.dap_panel_open && self.dap.is_some() && self.layout.is_some() {
             match self.dap_pane_focus {
+                DapPaneFocus::Output if self.dap_repl.is_some() => {
+                    return ("Here: debug repl", dap_actions::EDITOR_DAP_REPL_HERE);
+                }
                 DapPaneFocus::Output => return ("Here: debug output", EDITOR_DAP_OUTPUT_HERE),
                 DapPaneFocus::Stack => return ("Here: debug call stack", EDITOR_DAP_STACK_HERE),
                 DapPaneFocus::Variables => {
@@ -3693,6 +3753,11 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "F5 F9 F10 F11",
         "debug",
         "Launch / continue, breakpoint, step over, step into; a breakpoint hit brings the Editor forward from any tab",
+    ),
+    (
+        "<leader> d e a h r u",
+        "debug: eval / pause",
+        "Evaluate / watch the expression at the cursor (while stopped), pause, restart, run to cursor",
     ),
     (
         "<leader> ? / F1",
@@ -3891,6 +3956,11 @@ const EDITOR_DAP_OUTPUT_HERE: &[kludge_tab_api::HereKey] = &[
         "copy line / all",
         "Copy the line / the whole output",
     ),
+    (
+        ":",
+        "repl",
+        "A one-line prompt: Enter evaluates the expression (repl context, the stopped frame) and the value appends here; Up / Down history",
+    ),
     ("f", "zoom", "The pane fills the editor body (again: back)"),
     (
         "= / -",
@@ -4045,6 +4115,11 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("d i", "step into"),
     ("d o", "step out"),
     ("d s", "stop debugging"),
+    ("d e", "evaluate at cursor"),
+    ("d a", "watch expression at cursor"),
+    ("d h", "pause (halt)"),
+    ("d r", "restart session"),
+    ("d u", "run to cursor"),
     ("d p", "toggle debug panel"),
     ("d v", "focus variables"),
     ("d t", "focus debug output"),
@@ -4141,7 +4216,7 @@ impl EditorTab {
                 //   p = toggle output Panel      Esc = cancel
                 self.leader_d_pending = true;
                 self.set_status(
-                    "debug: b bp | c continue | n next | i in | o out | s stop | p panel | f frames | v vars | w watches | x exceptions | t trace | z zoom | Esc"
+                    "debug: b bp | c continue | n next | i in | o out | s stop | e eval | a watch | h pause | r restart | u run to | p panel | f frames | v vars | w watches | x exceptions | t trace | z zoom | Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -5178,7 +5253,7 @@ fn dap_trace_segs(raw: &str) -> Vec<(usize, usize, Style)> {
         Style::default().fg(Color::LightGreen)
     } else if body.starts_with("<<") {
         Style::default().fg(Color::LightCyan)
-    } else if body.starts_with("!! stderr") {
+    } else if body.starts_with("!! stderr") || body.starts_with("!! error") {
         Style::default().fg(Color::LightRed)
     } else if body.starts_with("!! note") {
         Style::default().fg(Color::LightMagenta)
@@ -5821,7 +5896,9 @@ impl EditorTab {
         let Some(cfg) = picker.configs.get(picker.cursor).cloned() else {
             return;
         };
-        let Some(dap) = self.dap.clone() else { return };
+        if self.dap.is_none() {
+            return;
+        }
         let file_path = self.active_buffer().map(|b| b.path.clone());
         let cwd = self.ctx.cwd_buf();
         let vars = LaunchVars::from_file_and_cwd(file_path.as_deref(), Some(cwd.as_path()));
@@ -5840,28 +5917,43 @@ impl EditorTab {
             );
             return;
         }
+        self.dap_launch_announced(resolved);
+    }
+
+    /// Launch `launch` and say so: how to use the panel when the launch
+    /// opened it, else `dap: launching <name> (<adapter>)`.
+    fn dap_launch_announced(&mut self, launch: LaunchConfig) {
+        let what = format!("dap: launching {} ({})", launch.name, launch.adapter);
+        match self.dap_launch_resolved(launch) {
+            Some(true) => self.set_status(DAP_PANEL_ANNOUNCE.into(), StatusKind::Info),
+            Some(false) => self.set_status(what, StatusKind::Info),
+            None => {}
+        }
+    }
+
+    /// Start a session for a resolved launch config (F5's pick, the
+    /// install-and-retry, `<leader> d r`): remembered as
+    /// `dap_last_launch`, the panel opened. `Some(opened)` - whether the
+    /// panel was closed - on success; the error on the status line.
+    fn dap_launch_resolved(&mut self, launch: LaunchConfig) -> Option<bool> {
+        let dap = self.dap.clone()?;
         // Remember the resolved config so the AdapterMissing /
-        // install-and-retry flow can re-launch it from after_resume
+        // install-and-retry flow (and a restart) can re-launch it
         // without the user touching F5 a second time.
-        self.dap_last_launch = Some(resolved.clone());
-        match dap.start(resolved.clone()) {
+        self.dap_last_launch = Some(launch.clone());
+        match dap.start(launch) {
             Ok((session, events)) => {
                 self.dap_session = Some(session);
                 self.dap_events = Some(events);
+                self.dap_session_gen += 1;
                 self.dap_state = DapState::Initializing;
                 let opened = self.dap_open_panel_for_launch();
                 self.refresh_dap_state_labels();
-                if opened {
-                    self.set_status(DAP_PANEL_ANNOUNCE.into(), StatusKind::Info);
-                } else {
-                    self.set_status(
-                        format!("dap: launching {} ({})", resolved.name, resolved.adapter),
-                        StatusKind::Info,
-                    );
-                }
+                Some(opened)
             }
             Err(e) => {
                 self.set_status(format!("dap: {e}"), StatusKind::Error);
+                None
             }
         }
     }
@@ -6225,6 +6317,12 @@ impl EditorTab {
         ) {
             return false;
         }
+        // The Output pane's `:` line owns the rest: the leader, `q` and
+        // the digits are text in an expression.
+        if self.dap_pane_focus == DapPaneFocus::Output && self.dap_repl.is_some() {
+            self.leader_pending = false;
+            return self.dap_repl_key(key);
+        }
         // A hidden panel holds no focus (`<leader> o` hid it).
         if !self.dap_panel_open {
             self.dap_pane_focus = DapPaneFocus::None;
@@ -6263,6 +6361,11 @@ impl EditorTab {
                 // where it is the viewer's `zz` / `za` chord prefix.
                 KeyCode::Char('f') => {
                     self.dap_pane_max = !self.dap_pane_max;
+                    return true;
+                }
+                // `:` in the Output pane: the REPL line.
+                KeyCode::Char(':') if self.dap_pane_focus == DapPaneFocus::Output => {
+                    self.dap_repl = Some(dap_actions::ReplPrompt::default());
                     return true;
                 }
                 _ => {}
@@ -6517,6 +6620,7 @@ impl EditorTab {
     /// Leave the debug panel's keys: back to the buffer, unzoomed; the
     /// Output pane follows the tail again.
     fn dap_leave_panel(&mut self) {
+        self.dap_repl = None;
         self.dap_pane_focus = DapPaneFocus::None;
         self.dap_pane_max = false;
         self.dap_output.view.clear_selection();
@@ -6608,6 +6712,12 @@ impl EditorTab {
     /// first line; otherwise the active buffer gets it (which inserts it
     /// in normal / insert mode). Pickers and the file tree ignore it.
     fn paste(&mut self, event: &Event, text: &str) {
+        if self.dap_pane_focus == DapPaneFocus::Output
+            && let Some(p) = self.dap_repl.as_mut()
+        {
+            p.buf.push_str(&kludge_tab_api::paste_line(text));
+            return;
+        }
         if self.dap_pane_focus == DapPaneFocus::Watches
             && let Some(p) = self.dap_watch_prompt.as_mut()
         {
@@ -7015,16 +7125,30 @@ impl EditorTab {
             .borders(Borders::ALL)
             .title(title)
             .border_style(self.dap_pane_border_style(focused));
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
         frame.render_widget(block, area);
+        // The `:` line takes the pane's bottom row (and the keys, so the
+        // viewer draws as unfocused; the line, drawn last, places the
+        // terminal cursor).
+        let repl = (focused && self.dap_repl.is_some() && inner.height > 1).then(|| {
+            inner.height -= 1;
+            Rect {
+                y: inner.y + inner.height,
+                height: 1,
+                ..inner
+            }
+        });
         // The trace was appended in `poll`; this only lays it out.
         self.dap_output.render(
             frame,
             inner,
-            focused,
+            focused && repl.is_none(),
             false,
             Some(&|_, text| dap_trace_segs(text)),
         );
+        if let Some(row) = repl {
+            self.render_dap_repl(frame, row);
+        }
     }
 
     fn render_dap_variables(&self, frame: &mut Frame, area: Rect, focused: bool, tail: &str) {
@@ -7129,13 +7253,24 @@ impl EditorTab {
             DapState::Idle => "debug | idle".to_string(),
             DapState::Initializing => "debug | initializing".to_string(),
             DapState::Running => "debug | running".to_string(),
+            DapState::Stopped {
+                exception: Some(x),
+                line,
+                ..
+            } => format!(
+                "debug | stopped (exception: {}{})",
+                dap_actions::title_text(x, 40),
+                line.map(|l| format!(" :{l}")).unwrap_or_default()
+            ),
             DapState::Stopped { reason, line, .. } => format!(
                 "debug | stopped ({:?}{})",
                 reason,
                 line.map(|l| format!(" :{l}")).unwrap_or_default()
             ),
         };
-        if focused {
+        if focused && self.dap_repl.is_some() {
+            format!("{base} | repl | Enter eval | Up Down history | Esc")
+        } else if focused {
             format!(
                 "{base} | {} | / search | v y copy | f zoom | = - height | Tab | q",
                 self.dap_output.view.mode_label()
@@ -7246,7 +7381,7 @@ impl EditorTab {
     }
 
     fn push_breakpoints_for(&mut self, path: &Path) {
-        let specs: Vec<kludge_dap::BreakpointSpec> = self
+        let mut specs: Vec<kludge_dap::BreakpointSpec> = self
             .breakpoints
             .get(path)
             .map(|m| {
@@ -7261,6 +7396,13 @@ impl EditorTab {
             })
             .unwrap_or_default();
         let lines: Vec<u32> = specs.iter().map(|s| s.line).collect();
+        // `<leader> d u`'s one-shot goes to the adapter, not the gutter.
+        if let Some((p, line)) = &self.dap_oneshot
+            && p == path
+            && !lines.contains(line)
+        {
+            specs.push(kludge_dap::BreakpointSpec::line_only(*line));
+        }
         // Mirror the per-file breakpoint set into any open buffer
         // pointing at the same path so the visual marker (full-line
         // red tint) updates in lockstep with toggling.
@@ -7468,11 +7610,31 @@ impl EditorTab {
         }
         let Some(rx) = self.dap_events.as_ref() else { return };
         let mut events = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            events.push(ev);
+        let mut gone = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    gone = true;
+                    break;
+                }
+            }
+        }
+        // A restart launches from inside this loop (Terminated / Exited):
+        // what the old session still had queued must not reach the new one.
+        let generation = self.dap_session_gen;
+        // `<leader> d r` waits for the old session's end; an actor that is
+        // gone without one is an end too.
+        let ended = |e: &DapEvent| matches!(e, DapEvent::Terminated | DapEvent::Exited(_));
+        if gone && self.dap_restart_pending && !events.iter().any(ended) {
+            events.push(DapEvent::Terminated);
         }
         let had_events = !events.is_empty();
         for ev in events {
+            if self.dap_session_gen != generation {
+                break;
+            }
             self.apply_dap_event(ev);
         }
         if had_events {
@@ -7532,12 +7694,20 @@ impl EditorTab {
                 thread_id,
                 file,
                 line,
+                description,
+                text,
             } => {
+                // `<leader> d u`'s one-shot is spent by any stop.
+                if let Some((path, _)) = self.dap_oneshot.take() {
+                    self.push_breakpoints_for(&path);
+                }
+                let exception = self.dap_note_exception(&reason, description, text);
                 self.dap_state = DapState::Stopped {
                     reason: reason.clone(),
                     thread_id,
                     file: file.clone(),
                     line,
+                    exception,
                 };
                 self.dap_variables.clear();
                 self.dap_scope_name = None;
@@ -7608,6 +7778,7 @@ impl EditorTab {
                 }
             }
             DapEvent::Terminated => {
+                let restarting = self.dap_restart_pending;
                 self.dap_session = None;
                 self.dap_events = None;
                 self.dap_stack_rx = None;
@@ -7631,9 +7802,10 @@ impl EditorTab {
                 // session "ended" because the spawn failed, but
                 // we're about to retry. Showing "terminated" would
                 // be confusing.
-                if !self.dap_retry_after_install {
+                if !self.dap_retry_after_install && !restarting {
                     self.set_status("dap: terminated".into(), StatusKind::Info);
                 }
+                self.dap_session_ended();
             }
             DapEvent::Exited(code) => {
                 self.dap_session = None;
@@ -7654,11 +7826,16 @@ impl EditorTab {
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
                 }
-                self.set_status(
-                    format!("dap: program exited ({code})"),
-                    StatusKind::Info,
-                );
+                if !self.dap_restart_pending {
+                    self.set_status(format!("dap: program exited ({code})"), StatusKind::Info);
+                }
+                self.dap_session_ended();
             }
+            DapEvent::ExceptionInfo {
+                id,
+                description,
+                stack,
+            } => self.dap_exception_info(id, description, stack),
             DapEvent::Output { category, text } => {
                 let trimmed = text.trim_end_matches('\n');
                 if !trimmed.is_empty() {
@@ -8295,3 +8472,6 @@ mod dap_picker_tests;
 
 #[cfg(test)]
 mod dap_panel_tests;
+
+#[cfg(test)]
+mod dap_slice_a_tests;

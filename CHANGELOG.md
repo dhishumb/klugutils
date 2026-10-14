@@ -6,6 +6,48 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.7.0] — 2026-10-13
+
+**4.7.0** (minor): the first debugger slice from the VS Code comparison -
+evaluate at the cursor, a REPL line in the output, pause and restart,
+exception text, run to cursor.
+
+### Upgrading
+
+`git fetch --tags && git checkout v4.7.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. No store change, no new config.
+While stopped: `<leader> d e` evaluates the word (or selection) under
+the cursor, `<leader> d a` makes it a watch, `<leader> d u` runs to the
+cursor line, `<leader> d r` restarts the session; `<leader> d h` pauses
+a running program. In the output pane `:` opens the REPL line (`Enter`
+evaluates, `Up` / `Down` history, `Esc`). An exception stop shows the
+exception's text in the title and the output.
+
+### Added
+
+- **Evaluate at the cursor: `<leader> d e`.** While stopped, the visual
+  selection (else the name under the cursor with its `.` / `->` chain,
+  `self.user.name`) is evaluated in the stopped frame: `expr = value
+  (type)` on the status line and the full value in the debug output.
+  `<leader> d a` adds the same expression as a watch.
+- **A REPL line in the debug output: `:`.** With the Output pane
+  focused, `:` opens a one-line prompt at its bottom; `Enter` evaluates
+  (`repl` context), `> expr` and the value (or the error) append to the
+  output, `Up` / `Down` walk the session's last 50 lines, `Esc` closes
+  it.
+- **Pause and restart: `<leader> d h`, `<leader> d r`.** `h` pauses a
+  running program (the stop arrives as any stop); `r` ends the session
+  and launches the same config again once the old one has ended, the
+  panel staying open.
+- **Exception stops name the exception.** The panel title reads
+  `stopped (exception: <text>)` and the output gets the event's text,
+  plus the adapter's `exceptionInfo` (id, description, stack trace)
+  when it supports one.
+- **Run to cursor: `<leader> d u`.** While stopped, a one-shot
+  breakpoint on the cursor line (never saved, not in the gutter), then
+  continue; the next stop removes it. On a line with a breakpoint it
+  just continues.
+
 ## [4.6.0] — 2026-10-13
 
 **4.6.0** (minor): a debug panel you can read - the output is a full
