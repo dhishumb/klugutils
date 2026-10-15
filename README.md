@@ -21,8 +21,9 @@ global.
 - **Onboard** a repo from inside the TUI: `a` opens a directory browser
   (it starts where you launched issei, or where you left it), each
   directory shows what issei sees in it (`git node py rust locust`) and
-  whether it is stored already, `s` lists every repo under the current
-  tree, Enter picks one. issei finds its apps (Node, Python/uv, Rust,
+  whether it is stored already, `..` or `h` goes up, `~` jumps home, `s`
+  lists every repo under the current tree, Enter picks one, `?` lists
+  the keys. issei finds its apps (Node, Python/uv, Rust,
   Locust; monorepos included) and their env samples, proposes run / test /
   debug commands and the port key, and seeds blank skeletons for all four
   envs. Nothing is written into the repo.

@@ -24,7 +24,7 @@ use crate::{
         msg::{Msg, PromptId},
         overlay,
         theme::Theme,
-        widgets::plain,
+        widgets::{Help, plain},
         workspace::Shared,
     },
 };
@@ -107,7 +107,19 @@ impl BrowseView {
                 self.error = Some(format!("{}: {e}", self.dir.display()));
             }
         }
-        self.cursor = 0;
+        self.cursor = usize::from(self.has_up());
+    }
+
+    /// Whether the listing starts with a `..` row: up a directory, or
+    /// back to the listing from the repo scan. Hidden while filtering.
+    fn has_up(&self) -> bool {
+        self.filter.is_empty() && (self.mode == ModeKind::Repos || self.dir.parent().is_some())
+    }
+
+    /// Rows on screen: the `..` row, then the entries that pass the
+    /// filter. The cursor indexes this.
+    fn row_count(&self) -> usize {
+        usize::from(self.has_up()) + self.visible().len()
     }
 
     fn go(&mut self, dir: PathBuf) {
@@ -128,8 +140,14 @@ impl BrowseView {
             .collect()
     }
 
+    /// The entry under the cursor; `None` on the `..` row.
     fn selected(&self) -> Option<&Entry> {
-        self.visible().get(self.cursor).map(|i| &self.entries[*i])
+        let i = self.cursor.checked_sub(usize::from(self.has_up()))?;
+        self.visible().get(i).map(|i| &self.entries[*i])
+    }
+
+    fn on_up_row(&self) -> bool {
+        self.has_up() && self.cursor == 0
     }
 
     /// `✓ slug` when the path is a stored root, `in slug` when under one.
@@ -205,7 +223,7 @@ impl BrowseView {
                 .iter()
                 .position(|i| self.entries[*i].path == from)
             {
-                self.cursor = i;
+                self.cursor = i + usize::from(self.has_up());
             }
         }
     }
@@ -233,13 +251,14 @@ impl View<Msg> for BrowseView {
             ("p", "type a path"),
             ("-", "hidden"),
             ("~", "home"),
+            ("?", "keys"),
             ("Esc", "close"),
         ]
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
         let w = (area.width * 9 / 10).clamp(40.min(area.width), 120);
-        let h = (self.entries.len() as u16 + 5).clamp(8.min(area.height), area.height);
+        let h = (self.row_count() as u16 + 5).clamp(8.min(area.height), area.height);
         let rect = overlay::centered(area, w, h);
         overlay::clear(f, rect, theme);
         let title = match self.mode {
@@ -287,9 +306,19 @@ impl View<Msg> for BrowseView {
         f.render_widget(Paragraph::new(Line::from(head_spans)), head);
 
         let visible = self.visible();
-        let items: Vec<ListItem> = visible
-            .iter()
-            .map(|i| {
+        let up = self.has_up().then(|| {
+            let what = match self.mode {
+                ModeKind::Dir => "up",
+                ModeKind::Repos => "back to the directory listing",
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:<32} ", "../"), Style::default()),
+                Span::styled(what, Style::default().fg(theme.muted)),
+            ]))
+        });
+        let items: Vec<ListItem> = up
+            .into_iter()
+            .chain(visible.iter().map(|i| {
                 let e = &self.entries[*i];
                 let (state, exact) = self.store_state(&e.path).unwrap_or_default();
                 let name_style = if e.tags.looks_like_repo() {
@@ -308,7 +337,7 @@ impl View<Msg> for BrowseView {
                         Style::default().fg(if exact { theme.ok } else { theme.muted }),
                     ),
                 ]))
-            })
+            }))
             .collect();
         if items.is_empty() {
             let text = match (&self.error, self.mode) {
@@ -343,7 +372,7 @@ impl View<Msg> for BrowseView {
                     .map(|(s, _)| format!("   this dir: {s}"))
                     .unwrap_or_default();
                 Span::styled(
-                    format!("Enter adds the selected repo, . adds this directory{this}"),
+                    format!("Enter add  . this dir  h up  ~ home  / filter  p path  ? keys{this}"),
                     Style::default().fg(theme.muted),
                 )
             }
@@ -372,11 +401,14 @@ impl View<Msg> for BrowseView {
             self.cursor = 0;
             return KeyOutcome::Consumed;
         }
-        let n = self.visible().len();
+        let n = self.row_count();
         match key.code {
             KeyCode::Esc => {
                 self.remember();
                 return KeyOutcome::Close;
+            }
+            KeyCode::Char('?') => {
+                return KeyOutcome::Overlay(Box::new(Help::new("keys: browse", self.hints())));
             }
             KeyCode::Char('j') | KeyCode::Down if n > 0 => {
                 self.cursor = (self.cursor + 1).min(n - 1)
@@ -387,14 +419,18 @@ impl View<Msg> for BrowseView {
             KeyCode::PageDown => self.cursor = (self.cursor + 10).min(n.saturating_sub(1)),
             KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(10),
             KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(e) = self.selected() {
+                if self.on_up_row() {
+                    self.parent();
+                } else if let Some(e) = self.selected() {
                     let p = e.path.clone();
                     self.go(p);
                 }
             }
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => self.parent(),
             KeyCode::Enter => {
-                if let Some(e) = self.selected() {
+                if self.on_up_row() {
+                    self.parent();
+                } else if let Some(e) = self.selected() {
                     let p = e.path.clone();
                     return self.onboard(p);
                 }
@@ -440,7 +476,7 @@ impl View<Msg> for BrowseView {
                 self.scanning = false;
                 self.mode = ModeKind::Repos;
                 self.entries = hits.clone();
-                self.cursor = 0;
+                self.cursor = 1;
                 self.error = None;
                 true
             }

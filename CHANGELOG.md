@@ -25,7 +25,9 @@ All notable changes to issei are recorded here. The format follows
   directory with what issei sees (`git node py rust locust`) and whether
   it is stored already, `s` lists every repo under the current tree,
   `/` filters, Enter picks the selected repo, `.` the current one, `p`
-  still takes a typed path. An empty store opens the browser at start.
+  still takes a typed path. A `..` row goes up (`h` and `~` as well) and
+  `?` lists the keys, since the status bar cannot fit them all in a
+  narrow terminal. An empty store opens the browser at start.
 
 ### Changed
 - No CI: the repo is private and teammates clone and build, so the

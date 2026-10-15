@@ -569,6 +569,32 @@ mod browse {
     }
 
     #[test]
+    fn dot_dot_row_goes_up_and_question_mark_lists_the_keys() {
+        let (_d, ws) = workspace();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture("mixed-mono"));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("../"), "{text}");
+        assert!(text.contains("h up"), "{text}");
+        // The cursor starts below `..`: Enter there would add backend,
+        // not go up. `g` then Enter on `..` goes up.
+        v.on_key(key('g'));
+        let out = v.on_key(code(KeyCode::Enter));
+        assert!(matches!(out, KeyOutcome::Consumed));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("rust-ws/"), "{text}");
+        assert!(text.contains("mixed-mono/"), "{text}");
+        // `?` opens the key list even though the browser captures input.
+        let out = v.on_key(key('?'));
+        let KeyOutcome::Overlay(mut help) = out else {
+            panic!("expected a help overlay");
+        };
+        let text = frame(help.as_mut(), 120, 24);
+        assert!(text.contains("enter / up"), "{text}");
+        assert!(text.contains("home"), "{text}");
+    }
+
+    #[test]
     fn p_hands_over_to_the_typed_path_prompt() {
         let (_d, ws) = workspace();
         let bus: EventBus<Msg> = EventBus::new();
