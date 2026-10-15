@@ -527,17 +527,22 @@ impl<M: Send + 'static> App<M> {
                 out => return self.apply(out, true),
             }
         }
+        // issei addition: the active view sees the key first and the
+        // shell's bindings (`q ? [ ] 1-9 Esc`) take what it passes, so a
+        // view may use a digit (an env column) without losing the tab
+        // keys elsewhere. A capturing view keeps every key.
         let capturing = self.focused().is_some_and(|v| v.captures_input());
-        if !capturing && let Some(draw) = self.global_key(key) {
-            return draw;
-        }
-        match self.views.get_mut(self.active) {
-            Some(v) => {
-                let out = v.on_key(key);
-                self.apply(out, false)
+        let out = match self.views.get_mut(self.active) {
+            Some(v) => v.on_key(key),
+            None => KeyOutcome::Pass,
+        };
+        if matches!(out, KeyOutcome::Pass) {
+            if !capturing && let Some(draw) = self.global_key(key) {
+                return draw;
             }
-            None => false,
+            return false;
         }
+        self.apply(out, false)
     }
 
     /// The shell's plain-key bindings; `None` = not one of ours.
@@ -1191,10 +1196,14 @@ mod tests {
         assert_eq!(app.active(), 2, "wraps");
         app.handle(key('2'));
         assert_eq!(app.active(), 1);
-        // A digit with no view behind it goes to the view.
+        // The view sees every key first (it passed `[`); a digit with
+        // no view behind it stays with the view.
         app.handle(key('7'));
         assert_eq!(app.active(), 1);
-        assert_eq!(seen_b.borrow().keys, vec![KeyCode::Char('7')]);
+        assert_eq!(
+            seen_b.borrow().keys,
+            vec![KeyCode::Char('['), KeyCode::Char('7')]
+        );
 
         // `?` toggles help; while it is up it has the keys.
         app.handle(key('?'));

@@ -8,7 +8,7 @@ use crate::{
     db::Db,
     detect::{self, Draft},
     envops,
-    model::{App, Project},
+    model::{App, EnvName, Project},
 };
 
 /// What onboarding wrote.
@@ -49,6 +49,26 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
     };
     for app in &project.apps {
         report.env_rows += seed_envs(db, &project.root, app)?;
+        // A filled-in .env already there is the developer's local env:
+        // take its values so nothing has to be typed twice.
+        let env_file = project.root.join(&app.env_target);
+        if let Some(id) = app.id
+            && env_file.is_file()
+        {
+            match envops::import_file(db, id, EnvName::Local, &env_file) {
+                Ok(c) => {
+                    report.env_rows += c.added;
+                    report.notes.push(format!(
+                        "{}: {} value(s) from {} imported into local ({} new key(s))",
+                        app.app_id,
+                        c.added + c.changed,
+                        app.env_target.display(),
+                        c.added
+                    ));
+                }
+                Err(e) => report.notes.push(format!("{}: {e}", app.app_id)),
+            }
+        }
     }
     Ok((project, report))
 }
@@ -148,6 +168,47 @@ mod tests {
                 .to_string()
                 .contains("already")
         );
+    }
+
+    #[test]
+    fn onboard_imports_an_existing_env_file_into_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("node-single");
+        copy_dir(&fixture("node-single"), &repo);
+        std::fs::write(
+            repo.join(".env"),
+            "PORT=3100\nAPI_KEY=sk-live\nEXTRA=1\nbad line\n",
+        )
+        .unwrap();
+        let db = Db::open(&tmp.path().join("store")).unwrap();
+        let draft = detect::scan(&repo, &Config::default()).unwrap();
+        let (project, report) = onboard(&db, draft).unwrap();
+        let app = &project.apps[0];
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("imported into local")),
+            "{:?}",
+            report.notes
+        );
+        let get = |env: EnvName, k: &str| {
+            db.env_get(app.id.unwrap(), env, k)
+                .unwrap()
+                .map(|v| v.value)
+        };
+        assert_eq!(get(EnvName::Local, "PORT").as_deref(), Some("3100"));
+        assert_eq!(get(EnvName::Local, "API_KEY").as_deref(), Some("sk-live"));
+        assert_eq!(get(EnvName::Local, "EXTRA").as_deref(), Some("1"));
+        // The sample's shape stays: NODE_ENV kept, nothing removed.
+        assert_eq!(
+            get(EnvName::Local, "NODE_ENV").as_deref(),
+            Some("development")
+        );
+        // Other envs are untouched.
+        assert_eq!(get(EnvName::Dev, "PORT").as_deref(), Some("3000"));
+        assert_eq!(get(EnvName::Dev, "API_KEY").as_deref(), Some(""));
+        assert_eq!(get(EnvName::Dev, "EXTRA"), None);
     }
 
     #[test]

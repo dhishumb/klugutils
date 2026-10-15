@@ -55,7 +55,9 @@ subcommand) for the orchestrator tests; they need loopback TCP.
   engine that posts a `Msg` back. Dialogs opened from a message handler
   go through `take_overlay`.
 - Keys: plain keys and function keys only. No Alt/Ctrl chords except
-  Ctrl-C (zellij and AeroSpace own them). `?` lists a view's keys.
+  Ctrl-C (zellij and AeroSpace own them). `?` lists a view's keys. The
+  active view sees a key before the shell (`q ? [ ] 1-9 Esc` take what
+  it passes), so return `Pass` for anything you do not handle.
 - The store is the only persistent state. `.env` text is produced only
   at launch and for the editor round trip; blank values are never
   exported (blank = unset, lint flags them).

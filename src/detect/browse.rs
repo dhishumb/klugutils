@@ -65,6 +65,8 @@ pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub tags: Tags,
+    /// `false` only for the files `list_files` adds.
+    pub is_dir: bool,
 }
 
 /// The subdirectories of `dir`, sorted case-insensitively. Hidden ones
@@ -82,9 +84,43 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         }
         let tags = probe(&path);
-        out.push(Entry { name, path, tags });
+        out.push(Entry {
+            name,
+            path,
+            tags,
+            is_dir: true,
+        });
     }
     out.sort_by_key(|e| e.name.to_lowercase());
+    Ok(out)
+}
+
+/// `list_dir` plus the plain files of `dir` (for picking a file to
+/// import): directories first, then files, each sorted. Hidden files
+/// are included when `show_hidden`; `.env*` files always are, since
+/// they are what this is for.
+pub fn list_files(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+    let mut out = list_dir(dir, show_hidden)?;
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let Ok(e) = e else { continue };
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') && !name.starts_with(".env") {
+            continue;
+        }
+        files.push(Entry {
+            name,
+            path,
+            tags: Tags::default(),
+            is_dir: false,
+        });
+    }
+    files.sort_by_key(|e| e.name.to_lowercase());
+    out.extend(files);
     Ok(out)
 }
 
@@ -132,7 +168,12 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>) {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .into_owned();
-            out.push(Entry { name, path, tags });
+            out.push(Entry {
+                name,
+                path,
+                tags,
+                is_dir: true,
+            });
         } else {
             walk(root, &path, depth + 1, out);
         }

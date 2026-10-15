@@ -21,7 +21,7 @@ use crate::{
     tui::{
         app::{KeyOutcome, View},
         event::UiSender,
-        msg::{Msg, PromptId},
+        msg::{FilePickId, Msg, PromptId},
         overlay,
         theme::Theme,
         widgets::{Help, plain},
@@ -39,6 +39,9 @@ enum ModeKind {
 pub struct BrowseView {
     ws: Shared,
     tx: UiSender<Msg>,
+    /// Set when picking a file (files are listed, Enter on one posts
+    /// `Msg::FilePicked`) rather than a repo.
+    pick: Option<FilePickId>,
     dir: PathBuf,
     mode: ModeKind,
     entries: Vec<Entry>,
@@ -59,6 +62,7 @@ impl BrowseView {
         let mut v = Self {
             ws,
             tx,
+            pick: None,
             dir,
             mode: ModeKind::Dir,
             entries: Vec::new(),
@@ -76,6 +80,16 @@ impl BrowseView {
     /// Open on `dir` (tests).
     pub fn at(ws: Shared, tx: UiSender<Msg>, dir: &Path) -> Self {
         let mut v = Self::new(ws, tx);
+        v.go(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+        v
+    }
+
+    /// Pick a file for `id`, starting in `dir` (hidden files shown, since
+    /// `.env*` is the point). The directory is not remembered.
+    pub fn pick_file(ws: Shared, tx: UiSender<Msg>, dir: &Path, id: FilePickId) -> Self {
+        let mut v = Self::new(ws, tx);
+        v.pick = Some(id);
+        v.show_hidden = true;
         v.go(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
         v
     }
@@ -100,7 +114,12 @@ impl BrowseView {
     fn read(&mut self) {
         self.mode = ModeKind::Dir;
         self.error = None;
-        match browse::list_dir(&self.dir, self.show_hidden) {
+        let listed = if self.pick.is_some() {
+            browse::list_files(&self.dir, self.show_hidden)
+        } else {
+            browse::list_dir(&self.dir, self.show_hidden)
+        };
+        match listed {
             Ok(entries) => self.entries = entries,
             Err(e) => {
                 self.entries.clear();
@@ -167,6 +186,9 @@ impl BrowseView {
     }
 
     fn remember(&self) {
+        if self.pick.is_some() {
+            return;
+        }
         let mut ws = self.ws.borrow_mut();
         let dir = self.dir.to_string_lossy().into_owned();
         if ws.cfg.browse_dir != dir {
@@ -242,6 +264,18 @@ impl View<Msg> for BrowseView {
         if self.filtering {
             return vec![("type", "filter"), ("Enter", "keep"), ("Esc", "clear")];
         }
+        if self.pick.is_some() {
+            return vec![
+                ("Enter", "pick file / enter dir"),
+                ("l/h", "enter / up"),
+                ("/", "filter"),
+                ("p", "type a path"),
+                ("-", "hidden"),
+                ("~", "home"),
+                ("?", "keys"),
+                ("Esc", "close"),
+            ];
+        }
         vec![
             ("Enter", "add selected"),
             ("l/h", "enter / up"),
@@ -261,9 +295,10 @@ impl View<Msg> for BrowseView {
         let h = (self.row_count() as u16 + 5).clamp(8.min(area.height), area.height);
         let rect = overlay::centered(area, w, h);
         overlay::clear(f, rect, theme);
-        let title = match self.mode {
-            ModeKind::Dir => " add project — pick a repo ",
-            ModeKind::Repos => " add project — repos under here ",
+        let title = match (self.pick, self.mode) {
+            (Some(FilePickId::ImportEnv(env)), _) => format!(" import into {env} — pick a file "),
+            (None, ModeKind::Dir) => " add project — pick a repo ".to_string(),
+            (None, ModeKind::Repos) => " add project — repos under here ".to_string(),
         };
         let block = Block::bordered()
             .title(Span::styled(
@@ -320,14 +355,24 @@ impl View<Msg> for BrowseView {
             .into_iter()
             .chain(visible.iter().map(|i| {
                 let e = &self.entries[*i];
-                let (state, exact) = self.store_state(&e.path).unwrap_or_default();
-                let name_style = if e.tags.looks_like_repo() {
-                    Style::default().add_modifier(Modifier::BOLD)
+                let (state, exact) = if e.is_dir {
+                    self.store_state(&e.path).unwrap_or_default()
                 } else {
-                    Style::default()
+                    Default::default()
+                };
+                let name_style =
+                    if e.tags.looks_like_repo() || (!e.is_dir && e.name.starts_with(".env")) {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                let shown = if e.is_dir {
+                    format!("{}/", e.name)
+                } else {
+                    e.name.clone()
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{:<32} ", format!("{}/", e.name)), name_style),
+                    Span::styled(format!("{shown:<32} "), name_style),
                     Span::styled(
                         format!("{:<20}", e.tags.labels().join(" ")),
                         Style::default().fg(theme.muted),
@@ -344,6 +389,7 @@ impl View<Msg> for BrowseView {
                 (Some(e), _) => e.clone(),
                 (None, ModeKind::Repos) => "no repos under here".to_string(),
                 (None, ModeKind::Dir) if !self.filter.is_empty() => "no match".to_string(),
+                (None, ModeKind::Dir) if self.pick.is_some() => "nothing here".to_string(),
                 (None, ModeKind::Dir) => "no subdirectories — . adds this one".to_string(),
             };
             f.render_widget(
@@ -366,6 +412,10 @@ impl View<Msg> for BrowseView {
             Some(e) if !self.entries.is_empty() => {
                 Span::styled(e.clone(), Style::default().fg(theme.error))
             }
+            _ if self.pick.is_some() => Span::styled(
+                "Enter pick  h up  ~ home  / filter  p path  - hidden  ? keys",
+                Style::default().fg(theme.muted),
+            ),
             _ => {
                 let this = self
                     .store_state(&self.dir)
@@ -421,7 +471,7 @@ impl View<Msg> for BrowseView {
             KeyCode::Char('l') | KeyCode::Right => {
                 if self.on_up_row() {
                     self.parent();
-                } else if let Some(e) = self.selected() {
+                } else if let Some(e) = self.selected().filter(|e| e.is_dir) {
                     let p = e.path.clone();
                     self.go(p);
                 }
@@ -432,14 +482,24 @@ impl View<Msg> for BrowseView {
                     self.parent();
                 } else if let Some(e) = self.selected() {
                     let p = e.path.clone();
-                    return self.onboard(p);
+                    return match self.pick {
+                        Some(id) if !e.is_dir => {
+                            self.tx.app(Msg::FilePicked(id, p));
+                            KeyOutcome::Close
+                        }
+                        Some(_) => {
+                            self.go(p);
+                            KeyOutcome::Consumed
+                        }
+                        None => self.onboard(p),
+                    };
                 }
             }
-            KeyCode::Char('.') => {
+            KeyCode::Char('.') if self.pick.is_none() => {
                 let p = self.dir.clone();
                 return self.onboard(p);
             }
-            KeyCode::Char('s') => match self.mode {
+            KeyCode::Char('s') if self.pick.is_none() => match self.mode {
                 ModeKind::Dir => self.scan_repos(),
                 ModeKind::Repos => self.read(),
             },
@@ -458,11 +518,14 @@ impl View<Msg> for BrowseView {
                 self.cursor = 0;
             }
             KeyCode::Char('p') => {
-                // Hand over to the Projects view's prompt so this
-                // overlay is not left under the review.
+                // Hand over to the owner's prompt so this overlay is
+                // not left under what follows.
                 self.remember();
-                self.tx
-                    .app(Msg::AskPath(format!("{}/", self.dir.display())));
+                let seed = format!("{}/", self.dir.display());
+                self.tx.app(match self.pick {
+                    Some(id) => Msg::AskFile(id, seed),
+                    None => Msg::AskPath(seed),
+                });
                 return KeyOutcome::Close;
             }
             _ => {}

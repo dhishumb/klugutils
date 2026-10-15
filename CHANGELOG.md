@@ -19,6 +19,12 @@ All notable changes to issei are recorded here. The format follows
   `n` on a finished run returns to the picker.
 
 ### Added
+- **Import**: onboarding takes a filled-in `.env` in the app directory as
+  the local env; `I` in the env grid merges any `.env`-style file into
+  the current column through the file browser (or a typed path);
+  `issei import <project> <app> --env <env> <file|->` does the same for
+  scripts. A merge adds keys, overwrites differing values, never removes
+  a key or blanks a value.
 - **Env grid**: `#` marks the current key secret (or not) in every env,
   for names the secret rule misses; a secret stays masked while editing
   until `*` reveals it.
@@ -33,6 +39,9 @@ All notable changes to issei are recorded here. The format follows
   narrow terminal. An empty store opens the browser at start.
 
 ### Fixed
+- Digit keys never reached a view: the shell switched tabs first, so the
+  env keys `1-4` on the Debug and Run tabs did nothing. The active view
+  now sees a key before the shell's own bindings.
 - The store directory stayed 0755 when the log directory was created
   first (a first TUI start); every store directory is now created or
   tightened to 0700 and the log file is 0600.

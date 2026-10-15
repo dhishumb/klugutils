@@ -26,10 +26,13 @@ global.
   the keys. issei finds its apps (Node, Python/uv, Rust,
   Locust; monorepos included) and their env samples, proposes run / test /
   debug commands and the port key, and seeds blank skeletons for all four
-  envs. Nothing is written into the repo.
+  envs. A filled-in `.env` already in the app directory becomes its
+  local env. Nothing is written into the repo.
 - **Edit** values in a grid (keys × envs), in your own editor, or one key
-  across many apps at once. Secrets (by key name, or `#` to mark one) are
-  masked until you press `*`, while editing too. Re-sync when the sample changes. Lint for
+  across many apps at once. `c` copies a column (dev → qa, then change
+  what differs); `I` imports a `.env`-style file from anywhere into the
+  current column, merging over what is there. Secrets (by key name, or
+  `#` to mark one) are masked until you press `*`, while editing too. Re-sync when the sample changes. Lint for
   blanks, drift between envs or against the sample, and duplicate ports.
 - **Launch** any set of apps with one env in run, debug or test mode.
   Pre-flight checks ports, required values and commands first. Every
@@ -77,6 +80,7 @@ The same things exist as subcommands for scripts and CI-less automation:
 
 ```sh
 issei add ~/src/payments        # scan + store without the TUI
+issei import payments api --env qa secrets.env   # merge a file (or `-` for stdin) into one env
 issei lint                      # env hygiene across every project; exit 1 on errors
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything
 issei restore                   # put back .env files a crashed run left behind

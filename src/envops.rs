@@ -154,6 +154,59 @@ pub fn import_text(
     Ok(counts)
 }
 
+/// Merge `.env` text into one env: keys in the text are added, values
+/// that differ are overwritten, keys not in the text are left alone
+/// (unlike [`import_text`], which mirrors an edited file). A blank
+/// value in the text never clears a stored one. For an existing `.env`
+/// at onboarding, a file from a secrets tool, or a teammate's copy.
+pub fn import_values(
+    db: &Db,
+    app_row_id: i64,
+    env: EnvName,
+    text: &str,
+) -> anyhow::Result<ImportCounts> {
+    let doc = EnvDoc::parse(text);
+    let mut counts = ImportCounts {
+        errors: doc.errors().len(),
+        ..Default::default()
+    };
+    let existing: BTreeMap<String, EnvVar> = db
+        .env_list(app_row_id, env)?
+        .into_iter()
+        .map(|v| (v.key.clone(), v))
+        .collect();
+    let mut next_pos = existing.values().map(|v| v.position).max().unwrap_or(-1) + 1;
+    for v in doc.to_vars() {
+        match existing.get(&v.key) {
+            None => {
+                let mut nv = v.clone();
+                nv.position = next_pos;
+                next_pos += 1;
+                db.env_upsert(app_row_id, env, &nv)?;
+                counts.added += 1;
+            }
+            Some(have) if !v.value.is_empty() && have.value != v.value => {
+                db.env_set_value(app_row_id, env, &v.key, &v.value)?;
+                counts.changed += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(counts)
+}
+
+/// [`import_values`] from a file on disk.
+pub fn import_file(
+    db: &Db,
+    app_row_id: i64,
+    env: EnvName,
+    path: &std::path::Path,
+) -> anyhow::Result<ImportCounts> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+    import_values(db, app_row_id, env, &text)
+}
+
 /// `.env` text for one env of an app, as the launcher writes it and the
 /// editor sees it.
 pub fn export_text(db: &Db, app_row_id: i64, env: EnvName) -> anyhow::Result<String> {
@@ -191,6 +244,31 @@ mod tests {
         ] {
             assert!(!is_placeholder(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn import_values_merges_without_removing_or_blanking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let draft = crate::detect::scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/node-single"),
+            &crate::config::Config::default(),
+        )
+        .unwrap();
+        let (project, _) = crate::onboard::onboard(&db, draft).unwrap();
+        let id = project.apps[0].id.unwrap();
+        let c = import_values(&db, id, EnvName::Qa, "PORT=\nAPI_KEY=k\nNEW=1\nNEW2=\n").unwrap();
+        assert_eq!((c.added, c.changed, c.removed, c.errors), (2, 1, 0, 0));
+        let get = |k: &str| db.env_get(id, EnvName::Qa, k).unwrap().unwrap();
+        assert_eq!(get("PORT").value, "3000", "a blank never clears a value");
+        assert_eq!(get("API_KEY").value, "k");
+        assert_eq!(get("NEW").value, "1");
+        assert_eq!(get("NEW2").value, "");
+        assert!(get("NEW").position > get("DATABASE_URL").position);
+        assert_eq!(db.env_list(id, EnvName::Qa).unwrap().len(), 6);
+        // Importing again changes nothing.
+        let c = import_values(&db, id, EnvName::Qa, "API_KEY=k\n").unwrap();
+        assert_eq!((c.added, c.changed), (0, 0));
     }
 
     #[test]

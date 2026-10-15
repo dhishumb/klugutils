@@ -10,7 +10,7 @@ use issei::{
     model::EnvName,
     tui::{
         EventBus, KeyOutcome, Theme, UiEvent, View,
-        msg::{Msg, PromptId},
+        msg::{FilePickId, Msg, PromptId},
         views::{env_grid::EnvGridView, project_detail::ProjectView, settings::SettingsView},
         workspace::{Shared, Workspace},
     },
@@ -148,6 +148,62 @@ fn env_grid_masks_secrets_and_edits_cells() {
             .value,
         "sk-123"
     );
+}
+
+#[test]
+fn env_grid_imports_a_picked_file_into_the_current_env() {
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = EnvGridView::new(ws.clone(), bus.sender());
+    frame(&mut v, 100, 12);
+    let app_id = ws.borrow().app().unwrap().id.unwrap();
+    let file = _d.path().join("from-vault.env");
+    std::fs::write(&file, "API_KEY=sk-qa\nFEATURE=on\n").unwrap();
+
+    // Column qa, `I` opens the file browser in the app's directory.
+    v.on_key(key('3'));
+    let KeyOutcome::Overlay(mut picker) = v.on_key(key('I')) else {
+        panic!("expected the file picker");
+    };
+    let text = frame(picker.as_mut(), 120, 24);
+    assert!(text.contains("import into qa"), "{text}");
+    assert!(text.contains(".env.example"), "{text}");
+    assert!(text.contains("package.json"), "{text}");
+    // `p` hands the typed path over; answered through the bus.
+    assert!(matches!(picker.on_key(key('p')), KeyOutcome::Close));
+    let mut seeded = None;
+    while let Some(ev) = bus.try_recv() {
+        if let UiEvent::App(m @ Msg::AskFile(..)) = ev {
+            seeded = Some(m);
+        }
+    }
+    assert!(v.on_msg(&seeded.expect("an AskFile message")));
+    assert!(v.take_overlay().is_some(), "the path prompt");
+    v.on_msg(&Msg::Prompt(
+        PromptId::ImportEnvPath(EnvName::Qa),
+        Some(file.display().to_string()),
+    ));
+    let get = |env: EnvName, k: &str| {
+        ws.borrow()
+            .db
+            .env_get(app_id, env, k)
+            .unwrap()
+            .map(|x| x.value)
+    };
+    assert_eq!(get(EnvName::Qa, "API_KEY").as_deref(), Some("sk-qa"));
+    assert_eq!(get(EnvName::Qa, "FEATURE").as_deref(), Some("on"));
+    assert_eq!(get(EnvName::Dev, "FEATURE"), None, "only qa was touched");
+    let text = frame(&mut v, 100, 12);
+    assert!(text.contains("FEATURE"), "{text}");
+    assert!(text.contains("imported into qa"), "{text}");
+
+    // A picked file goes the same way.
+    std::fs::write(&file, "FEATURE=off\n").unwrap();
+    v.on_msg(&Msg::FilePicked(
+        FilePickId::ImportEnv(EnvName::Qa),
+        file.clone(),
+    ));
+    assert_eq!(get(EnvName::Qa, "FEATURE").as_deref(), Some("off"));
 }
 
 #[test]

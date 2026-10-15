@@ -46,6 +46,14 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Merge a .env-style file (or stdin with `-`) into one env of an app.
+    Import {
+        slug: String,
+        app: String,
+        file: PathBuf,
+        #[arg(long, default_value = "local")]
+        env: crate::model::EnvName,
+    },
     /// Put back `.env` files a crashed run left behind.
     Restore,
     #[command(hide = true, subcommand)]
@@ -66,6 +74,12 @@ pub fn main() -> anyhow::Result<()> {
             apps,
             force,
         }) => launch(&slug, env, mode, &apps, force),
+        Some(Command::Import {
+            slug,
+            app,
+            file,
+            env,
+        }) => import(&slug, &app, &file, env),
         Some(Command::Restore) => restore(),
         Some(Command::Fake(f)) => crate::fake::run(f),
         Some(Command::Remove { slug }) => {
@@ -113,6 +127,38 @@ fn add(path: &std::path::Path, dry_run: bool) -> anyhow::Result<()> {
     println!(
         "stored as `{}`: {} app(s), {} env value(s) seeded",
         report.slug, report.apps, report.env_rows
+    );
+    Ok(())
+}
+
+fn import(
+    slug: &str,
+    app: &str,
+    file: &std::path::Path,
+    env: crate::model::EnvName,
+) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let project = db
+        .get_project(slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    let id = project
+        .apps
+        .iter()
+        .find(|a| a.app_id == app)
+        .and_then(|a| a.id)
+        .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
+    let text = if file.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        s
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", file.display()))?
+    };
+    let c = crate::envops::import_values(&db, id, env, &text)?;
+    println!(
+        "{slug}/{app} {env}: {} new key(s), {} value(s) changed, {} line(s) skipped",
+        c.added, c.changed, c.errors
     );
     Ok(())
 }

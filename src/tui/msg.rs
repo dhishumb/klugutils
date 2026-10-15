@@ -17,6 +17,11 @@ pub enum Msg {
     /// The browser asks the Projects view to open its typed-path
     /// prompt, seeded with this text.
     AskPath(String),
+    /// The file browser picked a file for `FilePickId`.
+    FilePicked(FilePickId, PathBuf),
+    /// The file browser asks the owner of `FilePickId` to open a typed
+    /// path prompt, seeded with this text.
+    AskFile(FilePickId, String),
     /// Store contents changed; views drop their caches.
     Reload,
     /// A [`crate::tui::widgets::Prompt`] closed: `None` = cancelled.
@@ -34,9 +39,18 @@ pub enum Msg {
     Run(crate::launch::RunEvent),
 }
 
+/// What a picked file is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilePickId {
+    /// Import the file's values into this env of the selected app.
+    ImportEnv(EnvName),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptId {
     AddProjectPath,
+    /// Typed path of a file to import into this env (Env grid).
+    ImportEnvPath(EnvName),
     /// Edit field `i` of the selected app (Project view).
     AppField(usize),
     NewKey,

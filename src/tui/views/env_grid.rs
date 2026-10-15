@@ -19,7 +19,7 @@ use crate::{
     tui::{
         app::{KeyOutcome, SuspendJob, View},
         event::UiSender,
-        msg::{ConfirmId, EditedFile, Msg, PickId, PromptId},
+        msg::{ConfirmId, EditedFile, FilePickId, Msg, PickId, PromptId},
         theme::Theme,
         widgets::{Confirm, LineEdit, Picker, Prompt, plain},
         workspace::Shared,
@@ -160,6 +160,29 @@ impl EnvGridView {
             }
             Err(e) => ws.error(e.to_string()),
         }
+    }
+
+    /// Merge a `.env`-style file into `env` of the selected app.
+    fn import_file(&mut self, env: EnvName, path: &std::path::Path) {
+        let mut ws = self.ws.borrow_mut();
+        let Some(id) = ws.app().and_then(|a| a.id) else {
+            return;
+        };
+        match envops::import_file(&ws.db, id, env, path) {
+            Ok(c) => ws.notice(format!(
+                "imported into {env}: {} new key(s), {} value(s) changed{}",
+                c.added,
+                c.changed,
+                if c.errors > 0 {
+                    format!(", {} line(s) skipped", c.errors)
+                } else {
+                    String::new()
+                }
+            )),
+            Err(e) => ws.error(e.to_string()),
+        }
+        drop(ws);
+        self.load();
     }
 
     fn set_cell(&mut self, value: &str) {
@@ -374,6 +397,7 @@ impl View<Msg> for EnvGridView {
             ("y/p", "yank/paste"),
             ("*", "reveal"),
             ("#", "mark secret"),
+            ("I", "import file"),
             ("E", "edit in editor"),
             ("A", "all 4 in editor"),
             ("S", "set across apps"),
@@ -666,6 +690,24 @@ impl View<Msg> for EnvGridView {
                     .hint("local | dev | qa | prod — every value of the current column is copied over"),
                 ));
             }
+            KeyCode::Char('I') => {
+                let ws = self.ws.borrow();
+                let Some(dir) = ws
+                    .project()
+                    .map(|p| p.root.clone())
+                    .zip(ws.app().map(|a| a.dir.clone()))
+                    .map(|(root, dir)| root.join(dir))
+                else {
+                    return KeyOutcome::Consumed;
+                };
+                drop(ws);
+                return KeyOutcome::Overlay(Box::new(super::browse::BrowseView::pick_file(
+                    self.ws.clone(),
+                    self.tx.clone(),
+                    &dir,
+                    FilePickId::ImportEnv(self.current_env()),
+                )));
+            }
             KeyCode::Char('E') => return self.edit_externally(&[self.current_env()]),
             KeyCode::Char('A') => return self.edit_externally(&EnvName::ALL),
             KeyCode::Char('S') => {
@@ -709,6 +751,29 @@ impl View<Msg> for EnvGridView {
         match msg {
             Msg::Reload => {
                 self.load();
+                true
+            }
+            Msg::FilePicked(FilePickId::ImportEnv(env), path) => {
+                self.import_file(*env, path);
+                true
+            }
+            Msg::AskFile(FilePickId::ImportEnv(env), seed) => {
+                let tx = self.tx.clone();
+                let env = *env;
+                self.pending = Some(Box::new(
+                    Prompt::new(
+                        format!("import into {env}: file"),
+                        seed.clone(),
+                        tx,
+                        move |v| Some(Msg::Prompt(PromptId::ImportEnvPath(env), v)),
+                    )
+                    .hint("a .env-style file; its values are merged into this env"),
+                ));
+                true
+            }
+            Msg::Prompt(PromptId::ImportEnvPath(env), Some(p)) => {
+                let p = super::sidebar::shellexpand_home(p.trim());
+                self.import_file(*env, std::path::Path::new(&p));
                 true
             }
             Msg::Prompt(PromptId::NewKey, Some(k)) => {
