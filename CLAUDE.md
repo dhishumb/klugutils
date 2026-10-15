@@ -10,13 +10,25 @@ says what it does for users; the CHANGELOG says what changed.
 ## Check loop
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+./scripts/check.sh          # fmt, clippy, test, ignore audit, fresh-clone build + test
+./scripts/check.sh --quick  # the same without the fresh clone
 ```
 
 Every change leaves this green. There is no CI: the repo is private and
-teammates clone and build it, so run the loop locally before pushing.
+teammates clone and build it, so the script is the gate. It also clones
+HEAD into a temp dir and builds and tests *that*, because only a clone
+proves every needed file is committed (`src/debug/` once vanished behind
+a `debug` ignore rule meant for build output). Enable it as the push
+gate once per clone:
+
+```sh
+git config core.hooksPath scripts/hooks
+```
+
 `cargo test` spawns real processes (the hidden `issei fake …`
 subcommand) for the orchestrator tests; they need loopback TCP.
+`.gitignore` rules for build output are anchored (`/target/`, `/debug/`);
+never add a bare name that could match a module or a fixture.
 
 ## Layout
 
@@ -30,6 +42,7 @@ subcommand) for the orchestrator tests; they need loopback TCP.
 | `debug/` | `launch.json` attach entries (JSONC-tolerant merge), editor hook |
 | `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the four project tabs (`project_detail`, `env_grid`, `debug`, `run` = `launch` + `dashboard`) around the projects tree; `lint`, `settings` and the log view are global |
 | `cli`, `fake` | subcommands; stand-in apps for tests |
+| `scripts/` | `install.sh`, `release.sh`, `check.sh` (the gate), `hooks/pre-push` |
 
 ## Architecture rules
 

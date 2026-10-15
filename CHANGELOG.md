@@ -39,6 +39,10 @@ All notable changes to issei are recorded here. The format follows
   narrow terminal. An empty store opens the browser at start.
 
 ### Fixed
+- `src/debug/` was never committed: the `debug` ignore rule meant for
+  Cargo output matched the module, so a fresh clone failed to build.
+  Build-output rules are anchored now, and `scripts/check.sh` (the
+  pre-push hook) audits ignored files and builds a fresh clone of HEAD.
 - Digit keys never reached a view: the shell switched tabs first, so the
   env keys `1-4` on the Debug and Run tabs did nothing. The active view
   now sees a key before the shell's own bindings.

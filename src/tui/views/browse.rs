@@ -206,7 +206,8 @@ impl BrowseView {
         if let Some((state, exact)) = self.store_state(&path)
             && exact
         {
-            self.error = Some(format!("{} is already stored ({state})", path.display()));
+            // Verdict first: a deep path would push it off the footer.
+            self.error = Some(format!("already stored ({state}): {}", path.display()));
             return KeyOutcome::Consumed;
         }
         self.remember();

@@ -151,7 +151,8 @@ directory out of backups you would not trust with your `.env` files.
 ## Development
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+./scripts/check.sh                          # fmt, clippy, tests, then a fresh clone of HEAD is built and tested
+git config core.hooksPath scripts/hooks     # once per clone: run it before every push
 ```
 
 See [CLAUDE.md](CLAUDE.md) for the architecture and conventions, and
