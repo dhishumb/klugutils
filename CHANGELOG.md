@@ -32,6 +32,11 @@ All notable changes to issei are recorded here. The format follows
   `?` lists the keys, since the status bar cannot fit them all in a
   narrow terminal. An empty store opens the browser at start.
 
+### Fixed
+- The store directory stayed 0755 when the log directory was created
+  first (a first TUI start); every store directory is now created or
+  tightened to 0700 and the log file is 0600.
+
 ### Changed
 - No CI: the repo is private and teammates clone and build, so the
   GitHub Actions workflow is gone and the check loop runs locally.

@@ -125,18 +125,32 @@ impl std::fmt::Debug for Db {
     }
 }
 
+/// Create `dir` (and its parents) owner-only, or tighten an existing
+/// one to 0700: every directory under the store goes through here, so
+/// whichever is created first (the log dir is, on a first start) the
+/// root never stays world-readable.
+pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
+    if !dir.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+    }
+    let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+    if mode != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 700 {}", dir.display()))?;
+    }
+    Ok(())
+}
+
 impl Db {
     /// Open (creating directory, file and schema as needed) the store
     /// under `root`. Idempotent; a newer schema than this binary knows
     /// is refused.
     pub fn open(root: &Path) -> anyhow::Result<Self> {
-        if !root.exists() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(root)
-                .with_context(|| format!("create {}", root.display()))?;
-        }
+        private_dir(root)?;
         let path = root.join("issei.db");
         let fresh = !path.exists();
         let conn = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
@@ -166,7 +180,7 @@ impl Db {
     /// Directory for generated launch configs (created on demand).
     pub fn launch_dir(&self) -> anyhow::Result<PathBuf> {
         let d = self.root.join("launch");
-        std::fs::create_dir_all(&d)?;
+        private_dir(&d)?;
         Ok(d)
     }
 
@@ -263,6 +277,20 @@ pub fn pid_alive(pid: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_tightens_a_world_readable_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("issei");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = Db::open(&root).unwrap();
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let launch = db.launch_dir().unwrap();
+        let mode = std::fs::metadata(&launch).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
 
     #[test]
     fn open_creates_private_store_and_migrates_once() {

@@ -3,7 +3,7 @@
 //! `Rc<RefCell<_>>`; background work never sees it (it gets clones of
 //! what it needs and posts results on the bus).
 
-use std::{cell::RefCell, os::unix::fs::DirBuilderExt, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use crate::{
     config::Config,
@@ -144,12 +144,7 @@ impl Workspace {
     /// trips.
     pub fn tmp_dir(&self) -> anyhow::Result<PathBuf> {
         let d = self.db.root().join("tmp");
-        if !d.exists() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&d)?;
-        }
+        crate::db::private_dir(&d)?;
         Ok(d)
     }
 }

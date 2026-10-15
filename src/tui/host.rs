@@ -1,6 +1,8 @@
 //! Build the app: open the workspace, install logging, push the views,
 //! run until quit.
 
+use std::os::unix::fs::OpenOptionsExt;
+
 use tracing_subscriber::prelude::*;
 
 use crate::tui::{
@@ -110,10 +112,11 @@ where
 {
     let root = crate::db::store_root().ok()?;
     let dir = root.join("logs");
-    std::fs::create_dir_all(&dir).ok()?;
+    crate::db::private_dir(&dir).ok()?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(dir.join("issei.log"))
         .ok()?;
     let filter = tracing_subscriber::EnvFilter::try_from_env("ISSEI_LOG")
