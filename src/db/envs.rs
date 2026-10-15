@@ -115,6 +115,20 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Mark `key` secret (masked in the grid) or not, in every env of
+    /// the app; how many rows changed.
+    pub fn env_set_secret(
+        &self,
+        app_row_id: i64,
+        key: &str,
+        secret: bool,
+    ) -> anyhow::Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE env_vars SET secret = ?3, updated_at = ?4 WHERE app_id = ?1 AND key = ?2",
+            params![app_row_id, key, secret as i64, now()],
+        )?)
+    }
+
     /// Remove `key` from every env of the app; how many rows went.
     pub fn env_remove_key(&self, app_row_id: i64, key: &str) -> anyhow::Result<usize> {
         Ok(self.conn.execute(

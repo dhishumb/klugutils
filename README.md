@@ -28,7 +28,8 @@ global.
   debug commands and the port key, and seeds blank skeletons for all four
   envs. Nothing is written into the repo.
 - **Edit** values in a grid (keys × envs), in your own editor, or one key
-  across many apps at once. Re-sync when the sample changes. Lint for
+  across many apps at once. Secrets (by key name, or `#` to mark one) are
+  masked until you press `*`, while editing too. Re-sync when the sample changes. Lint for
   blanks, drift between envs or against the sample, and duplicate ports.
 - **Launch** any set of apps with one env in run, debug or test mode.
   Pre-flight checks ports, required values and commands first. Every

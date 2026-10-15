@@ -129,6 +129,39 @@ impl EnvGridView {
         self.keys.get(row).and_then(|k| self.cells[col].get(k))
     }
 
+    /// Flip the secret flag of the current key in every env: for keys
+    /// the name rule misses (or catches wrongly).
+    fn toggle_secret(&mut self) {
+        let Some(key) = self.current_key().map(String::from) else {
+            return;
+        };
+        let Some(id) = self.app_row_id() else {
+            return;
+        };
+        let now = self
+            .cells
+            .iter()
+            .filter_map(|m| m.get(&key))
+            .any(|v| v.secret);
+        let secret = !now;
+        let mut ws = self.ws.borrow_mut();
+        match ws.db.env_set_secret(id, &key, secret) {
+            Ok(_) => {
+                for m in &mut self.cells {
+                    if let Some(v) = m.get_mut(&key) {
+                        v.secret = secret;
+                    }
+                }
+                ws.notice(if secret {
+                    format!("{key} is secret now: masked")
+                } else {
+                    format!("{key} is not secret: shown")
+                });
+            }
+            Err(e) => ws.error(e.to_string()),
+        }
+    }
+
     fn set_cell(&mut self, value: &str) {
         let Some(key) = self.current_key().map(String::from) else {
             return;
@@ -340,6 +373,7 @@ impl View<Msg> for EnvGridView {
             ("c", "copy column"),
             ("y/p", "yank/paste"),
             ("*", "reveal"),
+            ("#", "mark secret"),
             ("E", "edit in editor"),
             ("A", "all 4 in editor"),
             ("S", "set across apps"),
@@ -574,12 +608,15 @@ impl View<Msg> for EnvGridView {
                     .cloned()
                     .or_else(|| self.current_key().map(|k| EnvVar::new(k.to_string(), "")))
                 {
+                    // A secret stays masked while editing too; `*`
+                    // first to see it.
                     let mut e = LineEdit::new(v.value);
-                    e.masked = false;
+                    e.masked = v.secret && self.ws.borrow().cfg.mask_secrets && !self.reveal;
                     self.editing = Some(e);
                 }
             }
             KeyCode::Char('*') => self.reveal = !self.reveal,
+            KeyCode::Char('#') => self.toggle_secret(),
             KeyCode::Char('y') => {
                 if let Some(v) = self.cell(self.row, self.col) {
                     self.yanked = Some(v.value.clone());

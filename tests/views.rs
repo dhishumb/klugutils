@@ -105,6 +105,35 @@ fn env_grid_masks_secrets_and_edits_cells() {
     v.on_key(key('*'));
     let text = frame(&mut v, 100, 12);
     assert!(text.contains("sk-123"), "revealed: {text}");
+    v.on_key(key('*'));
+
+    // Editing a masked secret keeps it masked; after `*` it shows.
+    v.on_key(key('i'));
+    let text = frame(&mut v, 100, 12);
+    assert!(!text.contains("sk-123"), "masked while editing: {text}");
+    v.on_key(code(KeyCode::Esc));
+    v.on_key(key('*'));
+    v.on_key(key('i'));
+    let text = frame(&mut v, 100, 12);
+    assert!(text.contains("sk-123"), "revealed while editing: {text}");
+    v.on_key(code(KeyCode::Esc));
+    v.on_key(key('*'));
+
+    // `#` unmarks it: shown in the clear in every env, and stored so.
+    v.on_key(key('#'));
+    let text = frame(&mut v, 100, 12);
+    assert!(text.contains("sk-123"), "unmarked: {text}");
+    assert!(
+        !ws.borrow()
+            .db
+            .env_get(app_id, EnvName::Dev, "API_KEY")
+            .unwrap()
+            .unwrap()
+            .secret
+    );
+    v.on_key(key('#'));
+    let text = frame(&mut v, 100, 12);
+    assert!(text.contains("••••"), "marked again: {text}");
 
     // Yank it, paste into qa.
     v.on_key(key('y'));

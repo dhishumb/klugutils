@@ -19,6 +19,9 @@ All notable changes to issei are recorded here. The format follows
   `n` on a finished run returns to the picker.
 
 ### Added
+- **Env grid**: `#` marks the current key secret (or not) in every env,
+  for names the secret rule misses; a secret stays masked while editing
+  until `*` reveals it.
 - **Project browser**: `a` in the projects sidebar opens a directory browser instead
   of a path prompt. It starts where issei was launched (or where you
   left it last time; *browser start dir* in Settings), tags each
