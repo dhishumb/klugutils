@@ -1,0 +1,1410 @@
+//! The code index over local roots.
+//!
+//! Walks a root (gitignore-aware via the `ignore` crate), scans each
+//! text file's declarations ([`crate::symbols`]), cuts item-shaped
+//! chunks ([`crate::chunk`]), embeds each through the [`Embedder`], and
+//! persists them as rows in a vector table, their text in the full-text
+//! index `fts_kg_chunks`, the symbols in `kg/symbols` and the `uses`
+//! edges between them in `kg/edges` ([`crate::edges`]). Search is
+//! [`crate::hybrid`].
+//!
+//! Metadata (per-file `mtime` + chunk id list for incremental
+//! re-embed, plus the persisted directory snapshot) lives in a KV table.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use ignore::WalkBuilder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use kludge_config::CoderIndexConfig;
+use kludge_storage::{CODER_CHUNKS_TABLE, KG_CHUNKS_TEXT, KG_SYMBOLS_TABLE, KvStore, TextSearch};
+
+use crate::chunk::{chunk_file, embed_text};
+use crate::embedder::Embedder;
+use crate::symbols::{Symbol, SymbolKind, lang_of, scan};
+
+pub(crate) const CHUNKS_TREE: &str = CODER_CHUNKS_TABLE;
+const META_TREE: &str = "coder/index/meta";
+pub(crate) const SYMBOLS_TABLE: &str = KG_SYMBOLS_TABLE;
+/// Exact-name lookup rows: `n \0 name \0 repo \0 path \0 qualkey` and
+/// `q \0 qualname \0 repo \0 path \0 qualkey`, value the symbol's kind.
+pub(crate) const NAMES_TABLE: &str = "kg/names";
+pub(crate) const EDGES_TABLE: &str = "kg/edges";
+const KG_META_TABLE: &str = "kg/meta";
+
+/// The tables the index derives from the files it walks (the chunks
+/// vector table, its per-file metadata, the symbols, their name rows,
+/// the edges and the index's version): `!index` rebuilds them, so
+/// nothing edits their rows by hand (the DB view refuses to). The
+/// chunks table is first.
+pub const INDEX_TABLES: [&str; 6] = [
+    CHUNKS_TREE,
+    META_TREE,
+    SYMBOLS_TABLE,
+    NAMES_TABLE,
+    EDGES_TABLE,
+    KG_META_TABLE,
+];
+
+/// What `kg/meta`'s `index_version` holds for an index this build cut.
+/// An index without it (4.x: no symbols, no chunk text) is stale.
+pub const INDEX_VERSION: &str = "5";
+const INDEX_VERSION_KEY: &[u8] = b"index_version";
+/// A file's chunks are current when its meta carries this.
+const FILE_VERSION: u32 = 5;
+
+/// Pre-v3.16 single meta row, shared by every root — which made each
+/// `index_repo` sweep every *other* root's chunks as stale. Read once,
+/// for the root `dir_map` says it belongs to, and then superseded by
+/// the per-root [`repo_meta_key`].
+const LEGACY_REPO_META_KEY: &[u8] = b"repo_meta";
+const DIR_MAP_KEY: &[u8] = b"dir_map";
+/// Every root indexed so far (canonical strings, JSON list).
+const ROOTS_KEY: &[u8] = b"roots";
+
+fn repo_meta_key(root: &str) -> Vec<u8> {
+    format!("repo_meta:{root}").into_bytes()
+}
+
+fn root_version_key(root: &str) -> Vec<u8> {
+    format!("index_version:{root}").into_bytes()
+}
+
+/// Canonical form of a root, the form `repo_root` is stored in: symlinks
+/// resolved (`/var` -> `/private/var` on macOS), `.` / `..` and trailing
+/// slashes gone. A path that doesn't exist is still made absolute and
+/// normalised lexically, so it compares the same way. Does I/O.
+pub fn canonical_root(root: &Path) -> PathBuf {
+    if let Ok(c) = root.canonicalize() {
+        return c;
+    }
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(root)
+    };
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    // Resolve symlinks in the part that does exist.
+    let mut tail = Vec::new();
+    let mut head = out.as_path();
+    while let Some(parent) = head.parent() {
+        if let Ok(c) = head.canonicalize() {
+            let mut r = c;
+            r.extend(tail.iter().rev());
+            return r;
+        }
+        tail.push(head.file_name().map(PathBuf::from).unwrap_or_default());
+        head = parent;
+    }
+    out
+}
+
+/// Whether `path` is `root` or inside it, compared by path components
+/// (so `/r/a` is not under `/r/ab`). Both should be canonical.
+pub fn is_under(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// Whether an index over `indexed` has chunks for files under `root`:
+/// `root` is the indexed root, inside it, or contains it.
+pub fn root_covers(indexed: &Path, root: &Path) -> bool {
+    is_under(root, indexed) || is_under(indexed, root)
+}
+
+/// Progress of one `index_repo` run, reported after each file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexProgress {
+    /// Files looked at so far (embedded or skipped).
+    pub done: usize,
+    /// Files the walk found.
+    pub total: usize,
+}
+
+/// Widest vector search [`Index::search_where`] widens to.
+pub const MAX_FILTERED_FETCH: usize = 4_000;
+
+/// Payload columns stored alongside the embedding in the chunks vector
+/// table, as JSON.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ChunkPayload {
+    pub repo_root: String,
+    pub path: String,
+    pub chunk_idx: u32,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub content: String,
+    pub indexed_at: i64,
+    /// The qualname of the symbol the chunk is (part of); none for a
+    /// window and for every chunk a 4.x index cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl ChunkPayload {
+    pub(crate) fn into_hit(self, score: f32) -> Hit {
+        Hit {
+            repo_root: self.repo_root,
+            path: self.path,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            score,
+            snippet: self.content,
+            symbol: self.symbol,
+            kind: self.kind,
+            fused: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct RepoMeta {
+    /// Path → `(mtime_secs, mtime_nanos, indexed_chunks)`. Used for
+    /// incremental re-embed on subsequent `!index` runs.
+    files: BTreeMap<String, FileMeta>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct FileMeta {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    chunk_ids: Vec<String>,
+    /// [`FILE_VERSION`] when cut by this build; 0 (absent) from 4.x.
+    #[serde(default)]
+    v: u32,
+}
+
+/// What one `index_repo` run did.
+#[derive(Clone, Debug, Default)]
+pub struct IndexStats {
+    pub files_walked: usize,
+    pub files_indexed: usize,
+    pub files_skipped: usize,
+    pub chunks_added: usize,
+    pub chunks_removed: usize,
+    pub elapsed_ms: u128,
+    /// Total entries in the persisted directory map (every file the
+    /// walk surfaced — embedded, skipped-binary, skipped-too-big alike).
+    pub dir_map_files: usize,
+    /// Symbols written (the files indexed this run).
+    pub symbols: usize,
+    /// `uses` edges written (from the files indexed this run).
+    pub edges: usize,
+}
+
+/// Persisted directory snapshot, captured during `!index`. Decoupled
+/// from the chunk store so it can be served without scanning chunks.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DirMap {
+    /// Repo root that produced this map (canonicalised). Used as a
+    /// sanity check on the loader.
+    root: String,
+    /// Repo-relative paths, sorted.
+    files: Vec<String>,
+}
+
+/// One search result: a chunk.
+#[derive(Clone, Debug, Default)]
+pub struct Hit {
+    /// Repo root the chunk was indexed against, captured at
+    /// `!index` time. Combine with `path` to get an absolute path
+    /// (useful for filesystem operations like reading mtime or
+    /// opening the file).
+    pub repo_root: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// The cosine similarity (for display); 0 for a hit only the
+    /// full-text index found.
+    pub score: f32,
+    pub snippet: String,
+    /// The qualname of the symbol the chunk is (part of).
+    pub symbol: Option<String>,
+    /// That symbol's kind (`function`, `method`, ...).
+    pub kind: Option<String>,
+    /// The fused rank score hits are ordered by (reciprocal ranks of
+    /// the vector and the full-text lists, plus the exact-name boost).
+    pub fused: f32,
+}
+
+impl Hit {
+    /// The hit's file as an absolute path.
+    pub fn abs_path(&self) -> PathBuf {
+        Path::new(&self.repo_root).join(&self.path)
+    }
+
+    /// The root's last path component (`kludge` for `/src/kludge`).
+    pub fn repo_name(&self) -> &str {
+        Path::new(&self.repo_root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.repo_root)
+    }
+
+    /// `kind qualname` when the chunk is (part of) a symbol (an impl
+    /// block's qualname, `impl X for Y`, already says its kind).
+    pub fn symbol_label(&self) -> Option<String> {
+        let sym = self.symbol.as_deref().filter(|s| !s.is_empty())?;
+        Some(kind_label(self.kind.as_deref(), sym))
+    }
+
+    /// `path:start-end`.
+    pub fn location(&self) -> String {
+        format!("{}:{}-{}", self.path, self.start_line, self.end_line)
+    }
+
+    /// What a list row shows: `kind qualname  path:start-end` for a
+    /// symbol's chunk, else `path:start-end`.
+    pub fn row_label(&self) -> String {
+        match self.symbol_label() {
+            Some(l) => format!("{l}  {}", self.location()),
+            None => self.location(),
+        }
+    }
+}
+
+/// `kind qualname` for display: just `qualname` when there is no kind or
+/// the qualname already starts with it (`impl Request`).
+pub fn kind_label(kind: Option<&str>, qualname: &str) -> String {
+    match kind.filter(|k| !k.is_empty()) {
+        Some(k) if !qualname.starts_with(&format!("{k} ")) => format!("{k} {qualname}"),
+        _ => qualname.to_string(),
+    }
+}
+
+/// The index: shared by every session of a server.
+pub struct Index {
+    pub(crate) kv: Arc<dyn KvStore>,
+    pub(crate) vec: Arc<dyn kludge_storage::VectorStore>,
+    pub(crate) embedder: Arc<dyn Embedder>,
+    cfg: CoderIndexConfig,
+    /// `[search] exclude`, applied to the walk with the root's
+    /// `.kludge/search-ignore`. Follows `!reload` via
+    /// [`Index::set_search_exclude`].
+    search_exclude: Mutex<Vec<String>>,
+    /// One lock per root: the background index, the file watcher, a
+    /// `!index` and the search modal's `i` can all ask for the same
+    /// root at once, and each run is a read-modify-write of its meta.
+    root_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Guards the [`ROOTS_KEY`] read-modify-write.
+    roots_lock: Mutex<()>,
+}
+
+impl Index {
+    /// An index over `kv` (metadata, symbols, edges; its
+    /// [`KvStore::text_search`] is the full-text side) and `vec` (the
+    /// chunk vectors), embedding through `embedder`.
+    pub fn new(
+        kv: Arc<dyn KvStore>,
+        vec: Arc<dyn kludge_storage::VectorStore>,
+        embedder: Arc<dyn Embedder>,
+        cfg: CoderIndexConfig,
+    ) -> Self {
+        Self {
+            kv,
+            vec,
+            embedder,
+            cfg,
+            search_exclude: Mutex::new(Vec::new()),
+            root_locks: Mutex::new(HashMap::new()),
+            roots_lock: Mutex::new(()),
+        }
+    }
+
+    /// Replace the `[search] exclude` patterns the walk honours.
+    pub fn set_search_exclude(&self, patterns: &[String]) {
+        *self
+            .search_exclude
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = patterns.to_vec();
+    }
+
+    /// The `[search] exclude` patterns in force.
+    pub fn search_exclude(&self) -> Vec<String> {
+        self.search_exclude
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The embedder this index embeds through.
+    pub fn embedder(&self) -> &Arc<dyn Embedder> {
+        &self.embedder
+    }
+
+    /// The store's full-text side, when it keeps one.
+    pub(crate) fn text(&self) -> Option<&dyn TextSearch> {
+        self.kv.text_search()
+    }
+
+    /// Every root indexed so far, canonical. Falls back to the root of
+    /// the persisted directory map for an index built before roots were
+    /// recorded.
+    pub fn indexed_roots(&self) -> Vec<PathBuf> {
+        let listed: Vec<String> = self
+            .kv
+            .get(META_TREE, ROOTS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if !listed.is_empty() {
+            return listed.into_iter().map(PathBuf::from).collect();
+        }
+        self.load_dir_map()
+            .filter(|m| !m.root.is_empty())
+            .map(|m| vec![PathBuf::from(m.root)])
+            .unwrap_or_default()
+    }
+
+    /// What "every root" means (`!index --all`): the indexed roots, then
+    /// `[coder.index] roots` not among them (`~/` expanded), canonical.
+    pub fn all_roots(&self) -> Vec<PathBuf> {
+        let mut out = self.indexed_roots();
+        for r in &self.cfg.roots {
+            let r = r.trim();
+            if r.is_empty() {
+                continue;
+            }
+            let p = match r.strip_prefix("~/") {
+                Some(rest) => std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|| PathBuf::from(r)),
+                None => PathBuf::from(r),
+            };
+            let c = canonical_root(&p);
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The indexed root whose chunks cover `root` (see [`root_covers`]),
+    /// if any. `root` must be canonical.
+    pub fn covering_root(&self, root: &Path) -> Option<PathBuf> {
+        if self.chunk_count() == 0 {
+            return None;
+        }
+        self.indexed_roots()
+            .into_iter()
+            .find(|r| root_covers(r, root))
+    }
+
+    /// Whether the stored index predates this build's (a 4.x index: no
+    /// symbols, no chunk text): search still answers, over the old
+    /// chunks, until `!index --reset` (or a run per root) re-cuts it.
+    pub fn needs_rebuild(&self) -> bool {
+        self.chunk_count() > 0 && self.meta(INDEX_VERSION_KEY).as_deref() != Some(INDEX_VERSION)
+    }
+
+    fn meta(&self, key: &[u8]) -> Option<String> {
+        let b = self.kv.get(KG_META_TABLE, key).ok().flatten()?;
+        String::from_utf8(b).ok()
+    }
+
+    /// After a root's run: its version, and the index's once every
+    /// indexed root has one.
+    fn record_version(&self, root: &str) -> Result<(), String> {
+        self.kv.put(
+            KG_META_TABLE,
+            &root_version_key(root),
+            INDEX_VERSION.as_bytes(),
+        )?;
+        let all = self.indexed_roots().iter().all(|r| {
+            self.meta(&root_version_key(&r.display().to_string()))
+                .as_deref()
+                == Some(INDEX_VERSION)
+        });
+        if all {
+            self.kv
+                .put(KG_META_TABLE, INDEX_VERSION_KEY, INDEX_VERSION.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn record_root(&self, root: &str) -> Result<(), String> {
+        let _g = self.roots_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots: Vec<String> = self
+            .kv
+            .get(META_TREE, ROOTS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if roots.iter().any(|r| r == root) {
+            return Ok(());
+        }
+        roots.push(root.to_string());
+        roots.sort();
+        let bytes = serde_json::to_vec(&roots).map_err(|e| e.to_string())?;
+        self.kv
+            .put(META_TREE, ROOTS_KEY, &bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    fn root_lock(&self, root: &str) -> Arc<Mutex<()>> {
+        self.root_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(root.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Stored chunk count.
+    pub fn chunk_count(&self) -> usize {
+        self.vec.count(CHUNKS_TREE).unwrap_or(0)
+    }
+
+    /// Walk `root`, embed and persist every changed file. Returns stats
+    /// describing what happened. Blocks on the embedder: workers only.
+    pub fn index_repo(&self, root: &Path) -> Result<IndexStats, String> {
+        self.index_repo_with_progress(root, &|_| {})
+    }
+
+    /// [`Index::index_repo`] on each of `roots` in order (each under its
+    /// own lock), `progress` told which root it is about: one result per
+    /// root, a failed root not stopping the next.
+    pub fn index_all(
+        &self,
+        roots: &[PathBuf],
+        progress: &dyn Fn(&Path, IndexProgress),
+    ) -> Vec<(PathBuf, Result<IndexStats, String>)> {
+        roots
+            .iter()
+            .map(|r| {
+                let canon = canonical_root(r);
+                let res = self.index_repo_with_progress(&canon, &|p| progress(&canon, p));
+                (canon, res)
+            })
+            .collect()
+    }
+
+    /// [`Index::index_repo`], calling `progress` after every file.
+    ///
+    /// Each root keeps its own meta, so indexing one root never touches
+    /// another's chunks; runs for the same root are serialised. A file
+    /// whose chunks an older build cut (no file version) is re-cut
+    /// whatever its mtime.
+    pub fn index_repo_with_progress(
+        &self,
+        root: &Path,
+        progress: &dyn Fn(IndexProgress),
+    ) -> Result<IndexStats, String> {
+        let start = std::time::Instant::now();
+        let root = canonical_root(root);
+        let repo_str = root.display().to_string();
+        let repo_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| repo_str.clone());
+        let lock = self.root_lock(&repo_str);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut repo_meta = self.load_repo_meta(&repo_str);
+        let excludes = crate::walk::Excludes::load(&root, &self.search_exclude());
+        let mut walker = WalkBuilder::new(&root);
+        walker
+            .git_ignore(self.cfg.respect_gitignore)
+            .git_exclude(self.cfg.respect_gitignore)
+            .git_global(self.cfg.respect_gitignore)
+            .hidden(false)
+            .follow_links(false);
+        if !excludes.is_empty() {
+            walker.filter_entry(move |e| {
+                let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                !excludes.is_excluded(e.path(), is_dir)
+            });
+        }
+
+        // Walk first, so progress has a denominator.
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for entry in walker.build() {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let abs = entry.path();
+            let Ok(rel) = abs.strip_prefix(&root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().into_owned();
+            files.push((abs.to_path_buf(), rel_str));
+        }
+        let total = files.len();
+        progress(IndexProgress { done: 0, total });
+
+        let mut stats = IndexStats::default();
+        let mut still_present: HashSet<String> = HashSet::new();
+        // Every file the walker surfaced (excluded ones included). Used
+        // to build the persisted directory map so the agent has a
+        // structural picture of the repo without iterating chunks.
+        let mut all_files: Vec<String> = Vec::new();
+        // The files cut this run, for the edges pass.
+        let mut changed: Vec<(PathBuf, String)> = Vec::new();
+
+        for (i, (abs, rel_str)) in files.into_iter().enumerate() {
+            if i > 0 {
+                progress(IndexProgress { done: i, total });
+            }
+            stats.files_walked += 1;
+            all_files.push(rel_str.clone());
+
+            if self.is_excluded(&rel_str) {
+                stats.files_skipped += 1;
+                continue;
+            }
+            let Ok(meta_fs) = std::fs::metadata(&abs) else {
+                stats.files_skipped += 1;
+                continue;
+            };
+            if meta_fs.len() > self.cfg.max_file_bytes {
+                stats.files_skipped += 1;
+                continue;
+            }
+
+            let (mtime_secs, mtime_nanos) = mtime_pair(&meta_fs);
+            let prev = repo_meta.files.get(&rel_str).cloned();
+            if let Some(p) = &prev
+                && p.mtime_secs == mtime_secs
+                && p.mtime_nanos == mtime_nanos
+                && p.v == FILE_VERSION
+            {
+                still_present.insert(rel_str.clone());
+                continue;
+            }
+
+            let Ok(bytes) = std::fs::read(&abs) else {
+                stats.files_skipped += 1;
+                continue;
+            };
+            if is_binary(&bytes) {
+                stats.files_skipped += 1;
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let symbols = lang_of(Path::new(&rel_str))
+                .map(|l| scan(&repo_str, &rel_str, &text, l))
+                .unwrap_or_default();
+            let chunks = chunk_file(&text, &symbols, &self.cfg);
+
+            // Drop previous chunks for this file before writing new ones
+            // (the store drops their text rows with them).
+            if let Some(p) = prev
+                && !p.chunk_ids.is_empty()
+            {
+                let _ = self.vec.delete(CHUNKS_TREE, &p.chunk_ids);
+                stats.chunks_removed += p.chunk_ids.len();
+            }
+            stats.symbols += self.write_symbols(&repo_str, &rel_str, &symbols)?;
+
+            let mut chunk_ids = Vec::with_capacity(chunks.len());
+            let mut rows: Vec<kludge_storage::VectorRow> = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let embed = match self
+                    .embedder
+                    .embed(&embed_text(&repo_name, &rel_str, chunk))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Keep what was embedded so far: the next run
+                        // resumes instead of starting over.
+                        let _ = self.store_repo_meta(&repo_str, &repo_meta);
+                        return Err(format!("embed failed for {rel_str}: {e}"));
+                    }
+                };
+                let id = chunk_id(&repo_str, &rel_str, idx as u32);
+                let payload = ChunkPayload {
+                    repo_root: repo_str.clone(),
+                    path: rel_str.clone(),
+                    chunk_idx: idx as u32,
+                    start_line: chunk.start,
+                    end_line: chunk.end,
+                    content: chunk.content.clone(),
+                    indexed_at: now_secs(),
+                    symbol: chunk.symbol.clone(),
+                    kind: chunk.kind.map(|k| k.as_str().to_string()),
+                };
+                let payload_json = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+                rows.push(kludge_storage::VectorRow {
+                    id: id.clone(),
+                    embedding: embed,
+                    payload: payload_json,
+                });
+                chunk_ids.push(id);
+            }
+            if !rows.is_empty() {
+                self.vec
+                    .upsert(CHUNKS_TREE, &rows)
+                    .map_err(|e| format!("vec upsert {rel_str}: {e}"))?;
+                stats.chunks_added += rows.len();
+            }
+            if let Some(ts) = self.text() {
+                for (id, chunk) in chunk_ids.iter().zip(&chunks) {
+                    ts.index(
+                        KG_CHUNKS_TEXT,
+                        id,
+                        &[
+                            ("path", rel_str.as_str()),
+                            ("symbol", chunk.symbol.as_deref().unwrap_or("")),
+                            ("content", chunk.content.as_str()),
+                        ],
+                    )
+                    .map_err(|e| format!("text index {rel_str}: {e}"))?;
+                }
+            }
+
+            repo_meta.files.insert(
+                rel_str.clone(),
+                FileMeta {
+                    mtime_secs,
+                    mtime_nanos,
+                    chunk_ids,
+                    v: FILE_VERSION,
+                },
+            );
+            still_present.insert(rel_str.clone());
+            changed.push((abs, rel_str));
+            stats.files_indexed += 1;
+        }
+        progress(IndexProgress { done: total, total });
+
+        // Drop chunks for files of *this root* that vanished from the
+        // walk (deleted, or newly excluded): their symbols and edges go
+        // with them.
+        let stale: Vec<String> = repo_meta
+            .files
+            .keys()
+            .filter(|k| !still_present.contains(*k))
+            .cloned()
+            .collect();
+        for s in stale {
+            if let Some(meta) = repo_meta.files.remove(&s) {
+                if !meta.chunk_ids.is_empty() {
+                    let _ = self.vec.delete(CHUNKS_TREE, &meta.chunk_ids);
+                    stats.chunks_removed += meta.chunk_ids.len();
+                }
+                self.write_symbols(&repo_str, &s, &[])?;
+                self.clear_edges_for_file(&repo_str, &s)?;
+            }
+        }
+
+        stats.edges = self.update_edges(&repo_str, &changed)?;
+
+        self.store_repo_meta(&repo_str, &repo_meta)?;
+        self.record_root(&repo_str)?;
+        self.record_version(&repo_str)?;
+        let _ = self.kv.flush();
+
+        all_files.sort();
+        all_files.dedup();
+        let dir_map = DirMap {
+            root: repo_str.clone(),
+            files: all_files,
+        };
+        stats.dir_map_files = dir_map.files.len();
+        self.store_dir_map(&dir_map)?;
+        stats.elapsed_ms = start.elapsed().as_millis();
+        Ok(stats)
+    }
+
+    /// Replace the symbols of `path` (in `repo`) with `symbols`: the
+    /// old rows (and their name rows) go first. Returns how many were
+    /// written.
+    fn write_symbols(&self, repo: &str, path: &str, symbols: &[Symbol]) -> Result<usize, String> {
+        let prefix = file_prefix(repo, path);
+        let old = self.kv.iter_prefix(SYMBOLS_TABLE, &prefix)?;
+        if !old.is_empty() {
+            let mut name_keys = Vec::new();
+            for (k, v) in &old {
+                let Ok(sym) = serde_json::from_slice::<Symbol>(v) else {
+                    continue;
+                };
+                let qualkey = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
+                name_keys.push(name_key(b'n', &sym.name, repo, path, &qualkey));
+                name_keys.push(name_key(b'q', &sym.qualname, repo, path, &qualkey));
+            }
+            self.kv.delete_many(NAMES_TABLE, &name_keys)?;
+            self.kv.delete_where_prefix(SYMBOLS_TABLE, &prefix)?;
+        }
+        if symbols.is_empty() {
+            return Ok(0);
+        }
+        let mut rows = Vec::with_capacity(symbols.len());
+        let mut names = Vec::with_capacity(symbols.len() * 2);
+        for (sym, qualkey) in symbols.iter().zip(qualkeys(symbols)) {
+            let v = serde_json::to_vec(sym).map_err(|e| e.to_string())?;
+            rows.push((symbol_key(repo, path, &qualkey), v));
+            let kind = sym.kind.as_str().as_bytes().to_vec();
+            names.push((
+                name_key(b'n', &sym.name, repo, path, &qualkey),
+                kind.clone(),
+            ));
+            names.push((name_key(b'q', &sym.qualname, repo, path, &qualkey), kind));
+        }
+        self.kv.put_many(SYMBOLS_TABLE, &rows)?;
+        self.kv.put_many(NAMES_TABLE, &names)?;
+        Ok(rows.len())
+    }
+
+    /// The symbols named `name_or_qual`: those whose qualname is exactly
+    /// it, else whose name is, else (full-text) whose name or qualname
+    /// starts with it. `path#name` narrows to files whose path ends with
+    /// `path`. `repo` (canonical) narrows to one root.
+    pub fn symbol(&self, repo: Option<&str>, name_or_qual: &str) -> Vec<Symbol> {
+        let (path, q) = match name_or_qual.split_once('#') {
+            Some((p, q)) => (Some(p.trim()), q.trim()),
+            None => (None, name_or_qual.trim()),
+        };
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let keep = |s: &Symbol| {
+            repo.is_none_or(|r| s.repo == r) && path.is_none_or(|p| s.path.ends_with(p))
+        };
+        for tag in [b'q', b'n'] {
+            let found: Vec<Symbol> = self
+                .named(tag, q, repo)
+                .into_iter()
+                .filter_map(|(_, s)| s)
+                .filter(keep)
+                .collect();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        let lower = q.to_lowercase();
+        let prefix_of = |s: &Symbol| {
+            s.name.to_lowercase().starts_with(&lower)
+                || s.qualname.to_lowercase().starts_with(&lower)
+        };
+        let mut out: Vec<Symbol> = match self.text() {
+            Some(ts) => ts
+                .search(SYMBOLS_TABLE, q, 200)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|h| kludge_storage::fts::id_key(&h.id))
+                .filter_map(|k| self.kv.get(SYMBOLS_TABLE, &k).ok().flatten())
+                .filter_map(|v| serde_json::from_slice::<Symbol>(&v).ok())
+                .filter(|s| keep(s) && prefix_of(s))
+                .collect(),
+            None => {
+                let prefix = repo
+                    .map(|r| format!("{r}\0").into_bytes())
+                    .unwrap_or_default();
+                self.kv
+                    .iter_prefix(SYMBOLS_TABLE, &prefix)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(_, v)| serde_json::from_slice::<Symbol>(&v).ok())
+                    .filter(|s| keep(s) && prefix_of(s))
+                    .collect()
+            }
+        };
+        out.truncate(50);
+        out
+    }
+
+    /// Exact name (`tag` `n`) or qualname (`q`) lookups: each match's
+    /// id `(repo, path, qualkey)`, kind and (read) row.
+    pub(crate) fn named(
+        &self,
+        tag: u8,
+        name: &str,
+        repo: Option<&str>,
+    ) -> Vec<((String, String, String), Option<Symbol>)> {
+        let mut prefix = vec![tag, 0];
+        prefix.extend_from_slice(name.as_bytes());
+        prefix.push(0);
+        if let Some(r) = repo {
+            prefix.extend_from_slice(r.as_bytes());
+            prefix.push(0);
+        }
+        self.kv
+            .iter_prefix(NAMES_TABLE, &prefix)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, _)| {
+                let mut parts = k.split(|b| *b == 0).skip(2);
+                let r = String::from_utf8(parts.next()?.to_vec()).ok()?;
+                let p = String::from_utf8(parts.next()?.to_vec()).ok()?;
+                let q = String::from_utf8(parts.next()?.to_vec()).ok()?;
+                let sym = self
+                    .kv
+                    .get(SYMBOLS_TABLE, &symbol_key(&r, &p, &q))
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_slice::<Symbol>(&v).ok());
+                Some(((r, p, q), sym))
+            })
+            .collect()
+    }
+
+    /// The symbols of `path` (repo-relative) in `repo` (canonical), in
+    /// order.
+    pub fn symbols_in(&self, repo: &str, path: &str) -> Vec<Symbol> {
+        let mut out: Vec<Symbol> = self
+            .kv
+            .iter_prefix(SYMBOLS_TABLE, &file_prefix(repo, path))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+            .collect();
+        out.sort_by_key(|s: &Symbol| (s.start, s.depth));
+        out
+    }
+
+    /// Remove every stored chunk and reset the meta, the symbols and the
+    /// edges. Used by `!index --reset`.
+    pub fn clear(&self) -> Result<(), String> {
+        self.vec.clear(CHUNKS_TREE)?;
+        for t in [
+            META_TREE,
+            SYMBOLS_TABLE,
+            NAMES_TABLE,
+            EDGES_TABLE,
+            KG_META_TABLE,
+        ] {
+            self.kv.clear(t)?;
+        }
+        self.kv.flush()?;
+        Ok(())
+    }
+
+    /// Pretty-printed directory tree built from the persisted dir map.
+    /// Returns a friendly placeholder when no index has been run yet so
+    /// callers can render it directly into a transcript.
+    pub fn directory_map_text(&self) -> String {
+        let map = match self.load_dir_map() {
+            Some(m) if !m.files.is_empty() => m,
+            _ => return String::from("(no index yet - run !index)"),
+        };
+        let mut out = String::new();
+        out.push_str(&map.root);
+        out.push('\n');
+        out.push_str(&render_tree(&map.files));
+        out
+    }
+
+    fn store_dir_map(&self, map: &DirMap) -> Result<(), String> {
+        let bytes = serde_json::to_vec(map).map_err(|e| e.to_string())?;
+        self.kv
+            .put(META_TREE, DIR_MAP_KEY, &bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn load_dir_map(&self) -> Option<DirMap> {
+        let bytes = self.kv.get(META_TREE, DIR_MAP_KEY).ok().flatten()?;
+        serde_json::from_slice::<DirMap>(&bytes).ok()
+    }
+
+    fn load_repo_meta(&self, root: &str) -> RepoMeta {
+        if let Ok(Some(b)) = self.kv.get(META_TREE, &repo_meta_key(root)) {
+            return serde_json::from_slice(&b).unwrap_or_default();
+        }
+        // An index from before per-root meta: its one meta row describes
+        // the root the directory map was last written for.
+        let legacy_is_ours = self.load_dir_map().is_some_and(|m| m.root == root);
+        if legacy_is_ours && let Ok(Some(b)) = self.kv.get(META_TREE, LEGACY_REPO_META_KEY) {
+            return serde_json::from_slice(&b).unwrap_or_default();
+        }
+        RepoMeta::default()
+    }
+
+    fn store_repo_meta(&self, root: &str, meta: &RepoMeta) -> Result<(), String> {
+        let bytes = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
+        self.kv
+            .put(META_TREE, &repo_meta_key(root), &bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn is_excluded(&self, rel: &str) -> bool {
+        self.cfg.exclude.iter().any(|pat| {
+            let pat = pat.trim_end_matches('/');
+            pat.is_empty()
+                || rel == pat
+                || rel.starts_with(&format!("{pat}/"))
+                || rel.contains(&format!("/{pat}/"))
+        })
+    }
+}
+
+/// `repo \0 path \0`: every key of a file's symbols starts with it.
+pub(crate) fn file_prefix(repo: &str, path: &str) -> Vec<u8> {
+    format!("{repo}\0{path}\0").into_bytes()
+}
+
+/// `repo \0 path \0 qualkey`: a symbol's row (and its id in an edge).
+pub(crate) fn symbol_key(repo: &str, path: &str, qualkey: &str) -> Vec<u8> {
+    format!("{repo}\0{path}\0{qualkey}").into_bytes()
+}
+
+fn name_key(tag: u8, name: &str, repo: &str, path: &str, qualkey: &str) -> Vec<u8> {
+    let mut k = vec![tag, 0];
+    k.extend_from_slice(format!("{name}\0{repo}\0{path}\0{qualkey}").as_bytes());
+    k
+}
+
+/// Each symbol's key part: its qualname, with `#2`, `#3`.. on a
+/// qualname the file repeats (two `impl Foo` blocks, a property's
+/// getter and setter), so no row overwrites another.
+pub(crate) fn qualkeys(symbols: &[Symbol]) -> Vec<String> {
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    symbols
+        .iter()
+        .map(|s| {
+            let n = seen.entry(s.qualname.as_str()).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                s.qualname.clone()
+            } else {
+                format!("{}#{n}", s.qualname)
+            }
+        })
+        .collect()
+}
+
+/// Whether `kind` names a definition the `uses` edges may point at (an
+/// impl block names its type; the type itself is the definition).
+pub(crate) fn is_target_kind(kind: &str) -> bool {
+    kind != SymbolKind::Impl.as_str()
+}
+
+fn chunk_id(repo: &str, path: &str, idx: u32) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(repo.as_bytes());
+    hasher.update(b"|");
+    hasher.update(path.as_bytes());
+    hasher.update(b"|");
+    hasher.update(idx.to_le_bytes());
+    let digest = hasher.finalize();
+    digest.iter().fold(String::with_capacity(64), |mut s, b| {
+        use std::fmt::Write;
+        let _ = write!(s, "{:02x}", b);
+        s
+    })
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn mtime_pair(meta: &std::fs::Metadata) -> (i64, u32) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok());
+    match mtime {
+        Some(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        None => (0, 0),
+    }
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|b| *b == 0)
+}
+
+/// Render a sorted list of relative paths as an ASCII directory tree.
+/// Uses `├──` / `└──` / `│   ` / `    ` glyphs so the result reads like
+/// a familiar `tree` output. Cheap O(n log n) and self-contained.
+fn render_tree(paths: &[String]) -> String {
+    #[derive(Default)]
+    struct Node {
+        children: BTreeMap<String, Node>,
+        is_file: bool,
+    }
+
+    let mut root = Node::default();
+    for p in paths {
+        let mut cur = &mut root;
+        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+        let last_idx = parts.len().saturating_sub(1);
+        for (i, part) in parts.iter().enumerate() {
+            cur = cur.children.entry((*part).to_string()).or_default();
+            if i == last_idx {
+                cur.is_file = true;
+            }
+        }
+    }
+
+    fn walk(node: &Node, prefix: &str, out: &mut String) {
+        let n = node.children.len();
+        for (i, (name, child)) in node.children.iter().enumerate() {
+            let is_last = i + 1 == n;
+            let connector = if is_last { "└── " } else { "├── " };
+            out.push_str(prefix);
+            out.push_str(connector);
+            out.push_str(name);
+            if !child.is_file && !child.children.is_empty() {
+                out.push('/');
+            }
+            out.push('\n');
+            if !child.children.is_empty() {
+                let next_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+                walk(child, &next_prefix, out);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    walk(&root, "", &mut out);
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::embedder::HashEmbedder;
+
+    pub(crate) fn tmp(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "kludge-index-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// An index over a fresh store, embedding with [`HashEmbedder`].
+    pub(crate) fn index() -> (Index, Arc<kludge_storage::SqliteStore>) {
+        let db =
+            Arc::new(kludge_storage::SqliteStore::open(tmp("store").join("kludge.db")).unwrap());
+        let ix = Index::new(
+            db.clone(),
+            db.clone(),
+            Arc::new(HashEmbedder),
+            CoderIndexConfig::default(),
+        );
+        (ix, db)
+    }
+
+    pub(crate) fn repo(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let d = tmp(tag);
+        write(&d, files);
+        d
+    }
+
+    /// Moves `p`'s mtime a second on, so an index run sees it changed
+    /// whatever the file system's timestamp granularity.
+    pub(crate) fn bump_mtime(p: &Path) {
+        let t =
+            std::fs::metadata(p).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    pub(crate) fn write(d: &Path, files: &[(&str, &str)]) {
+        for (p, body) in files {
+            let f = d.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::test_support::{bump_mtime, index, repo, write};
+    use super::*;
+
+    /// The semantic-search root cause: one meta row shared by every root
+    /// made indexing root B sweep all of root A's chunks as "stale".
+    #[test]
+    fn indexing_a_second_root_keeps_the_first_roots_chunks() {
+        let (ix, _db) = index();
+        let a = repo("a", &[("src/a.rs", "fn alpha() {}\n")]);
+        let b = repo("b", &[("src/b.rs", "fn beta() {}\n")]);
+        ix.index_repo(&a).unwrap();
+        let stats = ix.index_repo(&b).unwrap();
+        assert_eq!(stats.chunks_removed, 0, "B's run removed A's chunks");
+        let ca = canonical_root(&a);
+        let hits = ix
+            .search_where("alpha", 5, 5, &|h| is_under(&h.abs_path(), &ca))
+            .unwrap();
+        assert_eq!(hits.len(), 1, "A still has its chunk");
+        assert_eq!(hits[0].path, "src/a.rs");
+        // Re-indexing A is incremental: nothing embedded, nothing removed.
+        let again = ix.index_repo(&a).unwrap();
+        assert_eq!((again.files_indexed, again.chunks_removed), (0, 0));
+        let mut roots = ix.indexed_roots();
+        roots.sort();
+        let mut want = vec![ca.clone(), canonical_root(&b)];
+        want.sort();
+        assert_eq!(roots, want);
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn a_symlinked_or_sloppy_root_is_the_same_root() {
+        let (ix, _db) = index();
+        let real = repo("real", &[("m.rs", "fn m() {}\n")]);
+        let link = real.with_file_name(format!(
+            "{}-link",
+            real.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        ix.index_repo(&link).unwrap();
+        let canon = canonical_root(&real);
+        for asked in [
+            link.clone(),
+            PathBuf::from(format!("{}/", real.display())),
+            real.join("sub/.."),
+        ] {
+            assert_eq!(canonical_root(&asked), canon, "{asked:?}");
+            assert_eq!(
+                ix.covering_root(&canonical_root(&asked)),
+                Some(canon.clone())
+            );
+        }
+        // A subfolder of an indexed root is covered; a sibling is not.
+        assert!(root_covers(&canon, &canon.join("src")));
+        assert!(!root_covers(&canon, Path::new("/nowhere/else")));
+        assert!(!is_under(Path::new("/r/ab/x"), Path::new("/r/a")));
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_dir_all(real);
+    }
+
+    #[test]
+    fn search_exclude_and_the_repo_ignore_file_keep_files_out_of_the_index() {
+        let (ix, _db) = index();
+        ix.set_search_exclude(&["target/".into(), "*.lock".into()]);
+        let r = repo(
+            "ex",
+            &[
+                ("src/keep.rs", "fn keep() {}\n"),
+                ("target/debug/gen.rs", "fn gen() {}\n"),
+                ("Cargo.lock", "lock\n"),
+                ("vendor/v.rs", "fn v() {}\n"),
+                (".kludge/search-ignore", "vendor/\n"),
+            ],
+        );
+        let progress = std::sync::Mutex::new(Vec::new());
+        let stats = ix
+            .index_repo_with_progress(&r, &|p| {
+                progress.lock().unwrap_or_else(|e| e.into_inner()).push(p)
+            })
+            .unwrap();
+        let root = canonical_root(&r);
+        let all = ix.search_where("fn", 50, 50, &|_| true).unwrap();
+        let paths: Vec<&str> = all.iter().map(|h| h.path.as_str()).collect();
+        assert!(paths.contains(&"src/keep.rs"), "{paths:?}");
+        for gone in ["target/debug/gen.rs", "Cargo.lock", "vendor/v.rs"] {
+            assert!(!paths.contains(&gone), "{gone} indexed: {paths:?}");
+        }
+        assert!(all.iter().all(|h| is_under(&h.abs_path(), &root)));
+        // keep.rs + the ignore file itself.
+        assert_eq!(stats.files_walked, 2, "{stats:?}");
+        let p = progress.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(p.first(), Some(&IndexProgress { done: 0, total: 2 }));
+        assert_eq!(p.last(), Some(&IndexProgress { done: 2, total: 2 }));
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A store a 4.x build indexed (chunks, no `index_version`) is
+    /// stale; a run re-cuts every file of the root once (mtimes
+    /// unchanged) and writes the version.
+    #[test]
+    fn a_4x_index_needs_a_rebuild_and_one_run_re_cuts_it() {
+        let (ix, db) = index();
+        let r = repo("old", &[("a.py", "def load_user(uid):\n    return uid\n")]);
+        assert!(!ix.needs_rebuild(), "an empty index is not stale");
+        ix.index_repo(&r).unwrap();
+        assert!(!ix.needs_rebuild());
+        // Make it look like 4.x: no versions anywhere.
+        db.clear(KG_META_TABLE).unwrap();
+        let root = canonical_root(&r).display().to_string();
+        let mut meta: RepoMeta =
+            serde_json::from_slice(&db.get(META_TREE, &repo_meta_key(&root)).unwrap().unwrap())
+                .unwrap();
+        meta.files.values_mut().for_each(|f| f.v = 0);
+        db.put(
+            META_TREE,
+            &repo_meta_key(&root),
+            &serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        assert!(ix.needs_rebuild());
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 1, "re-cut although the mtime is the same");
+        assert!(!ix.needs_rebuild());
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 0, "and only once");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn index_all_runs_each_root_and_all_roots_adds_the_configured_ones() {
+        let (ix, _db) = index();
+        let a = repo("all-a", &[("a.py", "def alpha():\n    pass\n")]);
+        let b = repo("all-b", &[("b.go", "package b\n\nfunc Beta() {}\n")]);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let res = ix.index_all(&[a.clone(), b.clone()], &|root, p| {
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((root.to_path_buf(), p.done))
+        });
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].0, canonical_root(&a));
+        assert_eq!(res[1].0, canonical_root(&b));
+        let sa = res[0].1.as_ref().unwrap();
+        let sb = res[1].1.as_ref().unwrap();
+        assert_eq!((sa.files_indexed, sa.symbols), (1, 1));
+        assert_eq!((sb.files_indexed, sb.symbols), (1, 1));
+        assert!(
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|(r, _)| r == &canonical_root(&b))
+        );
+        assert_eq!(ix.symbol(None, "Beta")[0].path, "b.go");
+        // A configured root not indexed yet joins the list.
+        let c = super::test_support::tmp("all-c");
+        let mut cfg = CoderIndexConfig::default();
+        cfg.roots = vec![c.display().to_string(), String::new()];
+        let ix2 = Index::new(ix.kv.clone(), ix.vec.clone(), ix.embedder.clone(), cfg);
+        let all = ix2.all_roots();
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all[2], canonical_root(&c));
+        let _ = (std::fs::remove_dir_all(a), std::fs::remove_dir_all(b));
+        let _ = std::fs::remove_dir_all(c);
+    }
+
+    #[test]
+    fn symbols_are_stored_per_file_and_looked_up_exactly_then_by_prefix() {
+        let (ix, _db) = index();
+        let r = repo(
+            "sym",
+            &[
+                (
+                    "repo.py",
+                    "class UserRepo:\n    def find(self, uid):\n        return uid\n\n    def find_all(self):\n        return []\n",
+                ),
+                ("other.py", "def find():\n    pass\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        let root = canonical_root(&r).display().to_string();
+        let q = ix.symbol(None, "UserRepo.find");
+        assert_eq!(q.len(), 1);
+        assert_eq!((q[0].kind, q[0].start), (SymbolKind::Method, 2));
+        // An exact qualname wins over an exact name.
+        let quals = |q: &str| -> Vec<String> {
+            ix.symbol(Some(&root), q)
+                .into_iter()
+                .map(|s| s.qualname)
+                .collect()
+        };
+        assert_eq!(quals("find"), vec!["find".to_string()]);
+        // No qualname is `find_all`: the name is.
+        assert_eq!(quals("find_all"), vec!["UserRepo.find_all".to_string()]);
+        assert_eq!(ix.symbol(None, "other.py#find")[0].path, "other.py");
+        // No exact one: a prefix.
+        assert_eq!(ix.symbol(None, "find_a")[0].qualname, "UserRepo.find_all");
+        assert!(ix.symbol(Some("/elsewhere"), "find").is_empty());
+        let in_file = ix.symbols_in(&root, "repo.py");
+        assert_eq!(
+            in_file
+                .iter()
+                .map(|s| s.qualname.as_str())
+                .collect::<Vec<_>>(),
+            vec!["UserRepo", "UserRepo.find", "UserRepo.find_all"]
+        );
+        // A rewrite replaces the file's symbols; a delete drops them.
+        write(&r, &[("other.py", "def lookup():\n    pass\n")]);
+        bump_mtime(&r.join("other.py"));
+        ix.index_repo(&r).unwrap();
+        assert!(ix.symbol(None, "other.py#find").is_empty());
+        assert_eq!(ix.symbol(None, "lookup").len(), 1);
+        std::fs::remove_file(r.join("other.py")).unwrap();
+        ix.index_repo(&r).unwrap();
+        assert!(ix.symbol(None, "lookup").is_empty());
+        assert!(ix.symbols_in(&root, "other.py").is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// `!index --reset` empties every table the index owns.
+    #[test]
+    fn clear_empties_the_chunks_symbols_edges_and_text() {
+        let (ix, db) = index();
+        let r = repo(
+            "clr",
+            &[
+                ("a.py", "def load_user(uid):\n    return uid\n"),
+                ("b.py", "def main():\n    return load_user(1)\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        assert!(ix.chunk_count() > 0);
+        ix.clear().unwrap();
+        assert_eq!(ix.chunk_count(), 0);
+        for t in INDEX_TABLES {
+            assert_eq!(KvStore::len(db.as_ref(), t).unwrap_or(0), 0, "{t}");
+        }
+        let ts = db.text_search().unwrap();
+        assert!(
+            ts.search(KG_CHUNKS_TEXT, "load_user", 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(ts.search(SYMBOLS_TABLE, "load_user", 5).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+}
+
+#[cfg(test)]
+mod hit_label_tests {
+    use super::*;
+
+    /// List rows name the symbol first when the chunk has one.
+    #[test]
+    fn a_hit_labels_its_symbol_and_location() {
+        let mut h = Hit {
+            repo_root: "/src/api".into(),
+            path: "app/users.py".into(),
+            start_line: 10,
+            end_line: 24,
+            symbol: Some("UserRepo.find".into()),
+            kind: Some("method".into()),
+            ..Default::default()
+        };
+        assert_eq!(h.repo_name(), "api");
+        assert_eq!(h.symbol_label().as_deref(), Some("method UserRepo.find"));
+        assert_eq!(h.row_label(), "method UserRepo.find  app/users.py:10-24");
+        h.symbol = Some("impl Repo for UserRepo".into());
+        h.kind = Some("impl".into());
+        assert_eq!(h.symbol_label().as_deref(), Some("impl Repo for UserRepo"));
+        h.symbol = None;
+        assert_eq!(h.symbol_label(), None);
+        assert_eq!(h.row_label(), "app/users.py:10-24");
+    }
+}

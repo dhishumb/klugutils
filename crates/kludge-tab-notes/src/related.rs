@@ -46,6 +46,19 @@ pub(crate) enum Related {
     Failed(String),
 }
 
+/// A Related code row's text: `kind qualname  path:start-end` when the
+/// chunk is (part of) a symbol, else `path:start-end`.
+pub(crate) fn code_row(c: &CodeHit) -> String {
+    let loc = format!("{}:{}-{}", c.label, c.start_line, c.end_line);
+    match c.symbol.as_deref().filter(|s| !s.is_empty()) {
+        Some(sym) => format!(
+            "{}  {loc}",
+            kludge_agents::index::kind_label(c.kind.as_deref(), sym)
+        ),
+        None => loc,
+    }
+}
+
 /// Compute Related for note `id` (`text` = its title and body) on the
 /// blocking pool; the result arrives as `Msg::Related`.
 pub(crate) fn spawn(
@@ -105,6 +118,24 @@ pub(crate) fn compute(
 mod tests {
     use super::*;
     use crate::NotePayload;
+
+    /// A symbol's chunk names the symbol first; a window keeps today's
+    /// `path:start-end`.
+    #[test]
+    fn a_code_row_names_its_symbol() {
+        let mut c = CodeHit {
+            path: "/ws/app/users.py".into(),
+            label: "app/users.py".into(),
+            start_line: 10,
+            end_line: 24,
+            score: 0.7,
+            symbol: Some("UserRepo.find".into()),
+            kind: Some("method".into()),
+        };
+        assert_eq!(code_row(&c), "method UserRepo.find  app/users.py:10-24");
+        c.symbol = None;
+        assert_eq!(code_row(&c), "app/users.py:10-24");
+    }
 
     /// The measurement: one Related refresh (embed + two vector searches)
     /// over a real store holding 1,000 notes, the (fake) embedder

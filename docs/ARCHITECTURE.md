@@ -211,11 +211,15 @@ flowchart TB
         chatpane[ChatPane<br/>transcript + scroll<br/>!apply state machine<br/>!agent CoderRun + !resume]
     end
 
+    subgraph kg[kludge-kg]
+        index[index.rs + hybrid.rs<br/>symbols, item chunks,<br/>vec0 + FTS5 hybrid search, uses edges]
+    end
+
     subgraph agents[kludge-agents]
         manager[lib.rs<br/>AgentManager<br/>UserMsg / AgentEvent]
         acp[acp.rs / ollama.rs / echo.rs<br/>per-backend adapters]
         embeddings[embeddings.rs<br/>EmbeddingClient + router]
-        index[index.rs<br/>vec0 chunks + multi-hop]
+        kgemb[embeddings::KgEmbedder<br/>EmbeddingClient as kludge_kg::Embedder]
         plan[plan.rs<br/>Plan / PlanStep / extract_plan]
         router[router.rs<br/>rules + role tiebreak]
         coder[coder/<br/>Coder + decomposer + step_dag + prompts]
@@ -250,12 +254,20 @@ flowchart TB
     tabcrates --> storage
     tabcrates --> runtime
     agents --> runtime
+    agents --> kg
+    kgemb --> index
+    kg --> storage
 ```
 
-`Arc<Index>` is constructed once in `app.rs` and shared between the
-chat pane (writes via `!index`, reads for `!search` / `!agent` —
-including the multi-hop layer) and the DB tab (read-only browser
-+ vector search). sqlite-vec answers the cosine KNN exactly from the
+`Arc<Index>` (`kludge-kg`, re-exported as `kludge_agents::index`) is
+constructed once in `app.rs` over the store and a `KgEmbedder` (the
+shared `EmbeddingClient`), and shared between the chat pane (writes via
+`!index`, reads for `!search` / `!agent` / chat RAG), the search
+modal's Semantic / Ask, Notes' Related code, the DB view (read-only
+browser + vector search) and the server's `KgIndex` handler (`kludge kg
+index` with a server running). Search is hybrid: the vector list and
+the full-text list (`fts_kg_chunks`) fused by reciprocal rank, the
+chunks of a symbol the query names first. sqlite-vec answers the cosine KNN exactly from the
 file, so the "warm cache" concern from the old HNSW design is gone.
 
 ## Data flow: a key press
@@ -295,8 +307,9 @@ readers). The store exposes three trait surfaces — `KvStore` (binary
 key → binary value: rows of one `kv(tbl, key, value)` table),
 `VectorStore` (id + embedding + payload JSON: a sqlite-vec `vec0` table
 per vector table, exact cosine KNN) and `TextSearch` (FTS5 indexes the
-store keeps in step with `notes/items` and `http/history` +
-`http/history_body`). Schema and details: `crates/kludge-storage/CLAUDE.md`.
+store keeps in step with `notes/items`, `http/history` +
+`http/history_body` and `kg/symbols`, plus `fts_kg_chunks`, which the
+code index feeds itself). Schema and details: `crates/kludge-storage/CLAUDE.md`.
 
 4.0 replaced the LanceDB directory (`~/.kludge/lance/`) with this file:
 the first 4.0 start copies every table, verifies every row and 20
@@ -316,6 +329,10 @@ feature `lance-migrate`, default-on in 4.0.x only.
 | Chat          | `chat/transcripts`        | KV     | `!save <name>` snapshots                           |
 | Coder index   | `coder/index/chunks`      | vector | One row per chunk (id · embedding · payload_json)  |
 |               | `coder/index/meta`        | KV     | Per-file mtime + chunk-id list (incremental re-embed) and the `dir_map` snapshot captured during `!index` |
+|               | `kg/symbols`              | KV     | One row per declaration (`repo \0 path \0 qualname` -> JSON); full-text indexed (`fts_kg_symbols`) |
+|               | `kg/names`                | KV     | Exact name / qualname lookup rows for the hybrid search's name lift and `kludge kg symbol` |
+|               | `kg/edges`                | KV     | `uses` edges, both directions (`out` / `in` prefixes) |
+|               | `kg/meta`                 | KV     | The index version (`5`), overall and per root |
 | Coder runs    | `coder/runs`              | KV     | Persisted `PersistedRun` records (incl. in-flight resume payload) for `!runs` / `!resume` |
 | Notes         | `notes/items`             | vector | One row per note (title · body_md · tags · pinned · category · attachments); full-text indexed (`fts_notes`) |
 |               | `notes/images`            | KV     | Raw image bytes keyed by sha256 (referenced from `notes/items` via `kludge://image/<id>`) |

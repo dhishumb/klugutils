@@ -179,6 +179,48 @@ compacted) after `EnvStore::prepare`.
 next read: `R` in the Valkey connections, or the next connection-list
 read); passwords print masked. Test:
 `cloud_cmd::tests::valkey_connections_from_the_cli`, `valkey_cache_flag_and_the_scoped_check` (`--cache`, and `check` on `S3_BUCKETS` / `DYNAMODB_TABLES`).
+`kg_cmd.rs` is `kludge kg search <query> [--repo <root>] [--k n]
+[--json] | symbol <name|path#name> [--repo] [--json] | index
+[<path>|--all] [--reset] [--json] | roots [--json]` (5.0): `parse` (pure,
+paths resolved against the CLI's cwd and made canonical) -> `Out {
+stdout, notes, failed }` from `search_out` / `symbol_out` / `index_out`
+/ `roots_out` over an `Index` (tests build one over a temp store with
+`kludge_kg::HashEmbedder`). `search` / `symbol` / `roots` open the store
+directly (`open_index`: `cli_config` + `open_db` + a `KgEmbedder` over
+an `EmbeddingClient` from `[router.embeddings]` - the bundled model
+loads in the CLI process). `index` with a server running sends
+`ClientMsg::KgIndex { roots, reset }` (`client::kg_index`; the server's
+`kg_index` handler runs `kg_cmd::run_index` on the shared `Index` and
+pushes `kg: indexed N of M root(s) from the CLI`), else runs
+`run_index` here; `run_index` reads `all_roots()` before a reset empties
+the list. A stale (4.x) index adds `chat::STALE_INDEX_LINE` to the notes.
+Tests: `kg_cmd::tests` (`the_subcommands_parse`,
+`search_and_symbol_over_a_fixture_store`, `index_all_and_the_stale_line`),
+`server::tests::kg_index_runs_in_the_server_on_the_shared_index`,
+`db_cmd::tests::clear_index_empties_the_kg_tables` (`clear-index`
+covers `kg/*`: `INDEX_TABLES` and the `kg/` prefix).
+
+**Chat and the code index (5.0).** `!index [path|--all] [--reset]` runs
+on the blocking pool (`run_manual_index`, `ChatPane::manual_index_jobs`,
+drained in `tick` by `drain_manual_index_jobs`): one line per root with
+files / chunks / symbols / edges, the chunk total, and
+`STALE_INDEX_LINE` (`index from 4.x: run !index --reset (or kludge kg
+index --all)`) while `Index::needs_rebuild()`; `!search` pushes the same
+line first. `!search` rows are `search_row`: `score  repo/path:start-end
+kind qualname` (the snippet's first line for a window). Chat RAG
+(`rag_attachment`): `rank_for_rag` orders by the hit's fused score
+normalised to the best one, recency blended on top (never the cosine:
+a full-text-only hit has cosine 0), then `rag_body` adds chunks under
+`--- repo/path:start-end  kind qualname ---` headers until the next
+would pass `[chat] rag_budget_tokens` (`est_tokens` = chars / 3.5,
+rounded up); none fits -> no attachment. The search modal's
+`filter_to_root` sorts by fused, then cosine; its Semantic / Ask rows
+and the `!agent` retrieval lines use `Hit::row_label`. Tests:
+`chat::kg_chat_tests` (budget + symbol header, fused-then-recency order,
+the row format, `!index --all` / `!search` / the stale line through a
+real pane, RAG over an index leads with the named symbol),
+`search::semantic::tests::the_root_filter_keeps_the_hybrid_order`.
+
 `notes_cmd.rs` (feature `tab-notes`) is `kludge notes import <dir>
 [--category-from-path] [--dry-run]`: `kludge_tab_notes::import_dir` over
 a `NoteStore` on `config_cmd::open_db` with an `EmbeddingClient`

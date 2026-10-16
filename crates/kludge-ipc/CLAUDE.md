@@ -135,7 +135,14 @@ and the control messages (`EndSession`, `EndDetached`, `Status` →
 `SuspendAndRun` (`env`, applied by whichever process runs the op) to 8;
 `HttpImport` / `HttpImportOk` to 9; `DbOp` / `BundleImport` to 10;
 `SessionInfo.built_tabs` (lazily built tabs, `kludge server status`) to 11;
-`ClientMsg::Switch` / `ServerMsg::SwitchTo` (the session switcher) to 12.
+`ClientMsg::Switch` / `ServerMsg::SwitchTo` (the session switcher) to 12;
+`ClientMsg::KgIndex { roots, reset }` / `ServerMsg::KgIndexed(Vec<(PathBuf,
+Result<KgIndexStats, String>)>)` (`kludge kg index` against a running
+server: the server's shared code index runs it on the control
+connection's thread, empty `roots` = every root; `KgIndexStats` is a
+plain copy of the index's stats so this crate needs no index
+dependency; codec tests `control_messages_round_trip` (the request) and
+`welcome_carries_client_settings` (the reply)) to 14.
 
 ## Why the cell types are mirrored
 

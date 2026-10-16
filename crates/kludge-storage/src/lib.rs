@@ -43,6 +43,7 @@ pub use env_store::{
     normalize_profile_name, parse_dotenv, parse_sections, section_marker, template_base, to_dotenv,
     to_sectioned_dotenv,
 };
+pub use fts::{CODER_CHUNKS_TABLE, KG_CHUNKS_TEXT, KG_SYMBOLS_TABLE};
 pub use migrate::{MigrateOptions, OpenedStore, StorePaths, open, open_with};
 pub use sled_store::SledStore;
 pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_db_path};

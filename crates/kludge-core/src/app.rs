@@ -606,6 +606,7 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
 pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
     SearchDeps {
         index: s.index.clone(),
+        embed: s.embed.clone(),
         registry: s.agents_registry.clone(),
         config: s.config(),
         rt: s.rt.clone(),
@@ -673,16 +674,12 @@ impl Services {
         // The coder index is shared between the chat pane (which writes
         // it via !index and reads it for !search / !agent) and the DB
         // tab (read-only browser + vector search UI).
-        let index = Arc::new(
-            Index::open(
-                kv.clone(),
-                vec.clone(),
-                embed.clone(),
-                rt.clone(),
-                config.coder.index.clone(),
-            )
-            .map_err(|e| color_eyre::eyre::eyre!("open coder index: {e}"))?,
-        );
+        let index = Arc::new(Index::new(
+            kv.clone(),
+            vec.clone(),
+            kludge_agents::embeddings::KgEmbedder::shared(embed.clone(), rt.clone()),
+            config.coder.index.clone(),
+        ));
         index.set_search_exclude(&config.search.exclude);
         let sysmon = SysMonitor::spawn(&rt);
         let docs = kludge_buffer::new_shared_docs();
@@ -3864,6 +3861,7 @@ mod search_tests {
             end_line: 72,
             score: 0.9,
             snippet: "fn resolve_leader() {}".into(),
+            ..Default::default()
         }];
         m.ask.status = status;
     }

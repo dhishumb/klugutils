@@ -969,8 +969,14 @@ impl DbTab {
             self.detail = v.hits.get(v.cursor).map(|h| {
                 DetailView::new(
                     format!(
-                        "{}  ({}-{})  score {:.3}",
-                        h.path, h.start_line, h.end_line, h.score
+                        "{}{}  ({}-{})  score {:.3}",
+                        h.symbol_label()
+                            .map(|l| format!("{l}  "))
+                            .unwrap_or_default(),
+                        h.path,
+                        h.start_line,
+                        h.end_line,
+                        h.score
                     ),
                     h.snippet.clone(),
                 )
@@ -1192,20 +1198,7 @@ impl DbTab {
             let items: Vec<ListItem> = v
                 .hits
                 .iter()
-                .map(|h| {
-                    let line = Line::from(vec![
-                        Span::styled(
-                            format!("{:>5.2}  ", h.score),
-                            Style::default().fg(Color::LightYellow),
-                        ),
-                        Span::raw(h.path.clone()),
-                        Span::styled(
-                            format!(":{}-{}", h.start_line, h.end_line),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                    ]);
-                    ListItem::new(line)
-                })
+                .map(|h| ListItem::new(vector_row(h)))
                 .collect();
             let list = List::new(items).highlight_style(highlight(focused));
             let mut state = ListState::default();
@@ -1933,6 +1926,24 @@ fn highlight(focused: bool) -> Style {
 #[allow(dead_code)]
 fn _silence(_: Duration) {}
 
+/// One vector-search result row: `score  kind qualname  path:start-end`
+/// (the symbol only when the chunk has one).
+fn vector_row(h: &Hit) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!("{:>5.2}  ", h.score),
+        Style::default().fg(Color::LightYellow),
+    )];
+    if let Some(l) = h.symbol_label() {
+        spans.push(Span::raw(format!("{l}  ")));
+    }
+    spans.push(Span::raw(h.path.clone()));
+    spans.push(Span::styled(
+        format!(":{}-{}", h.start_line, h.end_line),
+        Style::default().fg(Color::DarkGray),
+    ));
+    Line::from(spans)
+}
+
 #[cfg(test)]
 mod poll_tests {
     use super::*;
@@ -2004,16 +2015,12 @@ mod poll_tests {
         let embedder = Arc::new(EmbeddingClient::new(
             kludge_config::EmbeddingsConfig::default(),
         ));
-        let index = Arc::new(
-            Index::open(
-                kv.clone(),
-                Arc::new(FakeVec),
-                embedder,
-                rt.handle().clone(),
-                kludge_config::CoderIndexConfig::default(),
-            )
-            .unwrap(),
-        );
+        let index = Arc::new(Index::new(
+            kv.clone(),
+            Arc::new(FakeVec),
+            kludge_agents::embeddings::KgEmbedder::shared(embedder, rt.handle().clone()),
+            kludge_config::CoderIndexConfig::default(),
+        ));
         let mut t = DbTab::new(kv, index, rt.handle().clone());
         t.entries.tree_name = "t".into();
         t
@@ -2292,16 +2299,12 @@ mod write_tests {
         let embedder = Arc::new(EmbeddingClient::new(
             kludge_config::EmbeddingsConfig::default(),
         ));
-        let index = Arc::new(
-            Index::open(
-                dynkv.clone(),
-                Arc::new(NoVec),
-                embedder,
-                rt.handle().clone(),
-                kludge_config::CoderIndexConfig::default(),
-            )
-            .unwrap(),
-        );
+        let index = Arc::new(Index::new(
+            dynkv.clone(),
+            Arc::new(NoVec),
+            kludge_agents::embeddings::KgEmbedder::shared(embedder, rt.handle().clone()),
+            kludge_config::CoderIndexConfig::default(),
+        ));
         let mut t = f(DbTab::new(dynkv, index, rt.handle().clone()));
         settle(&mut t, |t| {
             t.trees.iter().all(|n| n.bytes.is_some()) && !t.entries.keys.is_empty()
@@ -3115,16 +3118,17 @@ mod text_tests {
         db.put("plain", b"zephyr-key", b"v").unwrap();
         db.put("plain", b"other", b"v").unwrap();
         let kv: Arc<dyn KvStore> = db.clone();
-        let index = Arc::new(
-            Index::open(
-                kv.clone(),
-                db.clone(),
-                Arc::new(EmbeddingClient::new(kludge_config::EmbeddingsConfig::default())),
+        let index = Arc::new(Index::new(
+            kv.clone(),
+            db.clone(),
+            kludge_agents::embeddings::KgEmbedder::shared(
+                Arc::new(EmbeddingClient::new(
+                    kludge_config::EmbeddingsConfig::default(),
+                )),
                 rt.handle().clone(),
-                kludge_config::CoderIndexConfig::default(),
-            )
-            .unwrap(),
-        );
+            ),
+            kludge_config::CoderIndexConfig::default(),
+        ));
         let mut t = DbTab::new(kv.clone(), index, rt.handle().clone());
         assert_eq!(kv.iter_keys(kludge_storage::NOTES_TABLE, 0, 10).unwrap().len(), 3);
         // The notes table, with only one row loaded so far.
@@ -3155,5 +3159,36 @@ mod text_tests {
         assert_eq!(t.filtered_entry_indices(), vec![0]);
         drop(t);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod vector_row_tests {
+    use super::*;
+
+    fn text(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// A vector hit's row names its symbol before the path; a window's
+    /// row is as before.
+    #[test]
+    fn a_vector_row_names_the_symbol() {
+        let mut h = Hit {
+            repo_root: "/src/api".into(),
+            path: "app/users.py".into(),
+            start_line: 10,
+            end_line: 24,
+            score: 0.5,
+            symbol: Some("UserRepo.find".into()),
+            kind: Some("method".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            text(&vector_row(&h)),
+            " 0.50  method UserRepo.find  app/users.py:10-24"
+        );
+        h.symbol = None;
+        assert_eq!(text(&vector_row(&h)), " 0.50  app/users.py:10-24");
     }
 }

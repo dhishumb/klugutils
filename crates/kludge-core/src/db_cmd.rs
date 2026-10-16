@@ -33,8 +33,9 @@ pub(crate) const PROTECTED: [&str; 2] = [DOCS_TABLE, ENV_PROFILES_TABLE];
 /// The HTTP tab's request log (keys: big-endian unix ms).
 const HTTP_HISTORY_TABLE: &str = "http/history";
 
-/// The coder index's tables are every table under this.
-const INDEX_PREFIX: &str = "coder/index/";
+/// The coder index's tables are every table under these (the chunks and
+/// their meta, the symbols, names, edges and version of 5.0).
+const INDEX_PREFIXES: [&str; 2] = ["coder/index/", "kg/"];
 
 /// Default `--keep` for `clear-history`.
 pub(crate) const HISTORY_KEEP_DEFAULT: usize = 5;
@@ -235,7 +236,10 @@ fn index_tables(kv: &dyn KvStore) -> Result<Vec<String>, String> {
     Ok(kv
         .tables()?
         .into_iter()
-        .filter(|t| t.starts_with(INDEX_PREFIX))
+        .filter(|t| {
+            kludge_agents::index::INDEX_TABLES.contains(&t.as_str())
+                || INDEX_PREFIXES.iter().any(|p| t.starts_with(p))
+        })
         .collect())
 }
 
@@ -743,5 +747,40 @@ mod tests {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");
         assert_eq!(human_bytes(3 * 1024 * 1024), "3.0 MiB");
+    }
+
+    /// `clear-index` empties the 5.0 tables too (`kg/*`), and the
+    /// full-text indexes over them go with them.
+    #[test]
+    fn clear_index_empties_the_kg_tables() {
+        let dir = crate::search::test_dir("db-clear-kg");
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let ix = kludge_agents::index::Index::new(
+            db.clone(),
+            db.clone(),
+            Arc::new(kludge_kg::HashEmbedder),
+            Default::default(),
+        );
+        let root = crate::search::test_dir("db-clear-kg-repo");
+        std::fs::write(
+            root.join("a.py"),
+            "def load_user(uid):\n    return uid\n\n\ndef main():\n    return load_user(1)\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("b.py"), "from a import load_user\nload_user(2)\n").unwrap();
+        ix.index_repo(&root).unwrap();
+        let kv: Arc<dyn KvStore> = db.clone();
+        assert!(kv.len("kg/symbols").unwrap() > 0);
+        let lines = perform(kv.as_ref(), &DbOp::ClearIndex).unwrap();
+        for t in kludge_agents::index::INDEX_TABLES {
+            assert_eq!(kv.len(t).unwrap_or(0), 0, "{t}: {lines:?}");
+        }
+        assert!(
+            lines.iter().any(|l| l.starts_with("`kg/symbols`: cleared")),
+            "{lines:?}"
+        );
+        let ts = kv.text_search().unwrap();
+        assert!(ts.search("kg/symbols", "load_user", 5).unwrap().is_empty());
+        assert!(ts.search("kg/chunks", "load_user", 5).unwrap().is_empty());
     }
 }

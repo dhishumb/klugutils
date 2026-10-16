@@ -94,7 +94,10 @@ as one edit (it is not undone separately by `u`).
 Under the detail, the **Links** section lists every line elsewhere that
 links to this note - `Alpha  L12: see [[Beta]] ...` - and then
 **Related**: the 8 notes and the 8 code chunks (from the coder index,
-`!index`) nearest this note by embedding, with their similarity.
+`!index`) nearest this note by embedding, with their similarity. A
+code row names the symbol the chunk is (part of) - `method
+UserRepo.find  app/users.py:10-24` - and reads `path:start-end` for a
+chunk that is no symbol (a markdown or config window).
 `b` (from the list) focuses it; `j` / `k`
 move, `Enter` opens (a backlink: the source note with the cursor on the
 linking line; a related note: selected in the list; a code chunk: the

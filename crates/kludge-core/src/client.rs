@@ -185,6 +185,18 @@ pub fn db_op(op: kludge_ipc::DbOp) -> color_eyre::Result<Vec<String>> {
     }
 }
 
+/// Index code roots with the running server's shared index (`roots`
+/// absolute; empty = every root). Returns one result per root.
+pub fn kg_index(
+    roots: Vec<PathBuf>,
+    reset: bool,
+) -> color_eyre::Result<Vec<(PathBuf, Result<kludge_ipc::KgIndexStats, String>)>> {
+    match control(ClientMsg::KgIndex { roots, reset })? {
+        ServerMsg::KgIndexed(runs) => Ok(runs),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Import a collection into the HTTP store through the running server.
 /// Returns the summary line and the notes.
 #[cfg(feature = "tab-http")]
@@ -423,6 +435,7 @@ fn paint_loop(
                 | Ok(ServerMsg::EnvPutOk { .. })
                 | Ok(ServerMsg::BundleImportOk { .. })
                 | Ok(ServerMsg::DbOpOk { .. })
+                | Ok(ServerMsg::KgIndexed(_))
                 | Ok(ServerMsg::HttpImportOk { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.

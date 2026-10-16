@@ -15,6 +15,7 @@ bundled-embeddings = ["dep:fastembed", "dep:ort", "dep:rayon"]
 
 [dependencies]
 kludge-config  = { path = "../kludge-config" }
+kludge-kg      = { path = "../kludge-kg" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }
 
@@ -23,7 +24,6 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.149"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 sha2 = "0.10"
-ignore = "0.4"
 # In-process ONNX embedder. Only pulled in when `bundled-embeddings`
 # is enabled — the ORT native lib bloats the build by ~50MB.
 fastembed = { version = "4", optional = true }

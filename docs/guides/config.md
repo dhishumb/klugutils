@@ -172,9 +172,17 @@ work.toml` (or `kludge init` with a profile name).
 | `plan_temperature`   | float  | `0.2`          | Suggested temperature when extracting plans (advisory)  |
 | `broadcast_strategy` | string | `"first-good"` | `"first-good"` · `"vote"` · `"none"`                    |
 | `broadcast_threshold`| float  | `0.5`          | Minimum plan confidence for first-good                  |
+| `rag_top_k`          | int    | `3`            | Code-index chunks attached to a `help` agent's turn (0 = no RAG); 5 before 5.0 |
+| `rag_budget_tokens`  | int    | `2000`         | Cap on that attachment in estimated tokens (chars / 3.5, headers included): it stops before the chunk that would pass it; `0` = no cap. New in 5.0 |
+| `rag_recency_weight` | float  | `0.25`         | How much a recently modified file is lifted, blended on top of the hybrid (fused) rank |
+| `rag_recency_half_life_days` | float | `14.0` | Half-life of that boost; `0` turns it off |
 
 `max_tokens` and `plan_temperature` are forwarded to the agent shim
 when the protocol supports them; they're intentionally generic.
+
+`rag_top_k` and `rag_budget_tokens` are sized for an 8k-token agent
+window (ollama's common default): three item-shaped chunks and room for
+the question and the answer. See [indexing.md](indexing.md#rag-for-chat-turns).
 
 ## `[router]`
 
@@ -296,8 +304,12 @@ roles, test runner, iteration limits). All wired today. See
 | -------------- | ------ | ------- | ----------------------------------------------------- |
 | `enabled`      | bool   | `true`  | Master gate for `!agent` / `!index` / `!search`       |
 | `auto_index`   | bool   | `true`  | `!agent` kicks off `!index` if no index exists yet    |
-| `top_k`        | int    | `8`     | Retrieval count for the decomposer                    |
-| `step_top_k`   | int    | `4`     | Focused retrieval per step                            |
+| `top_k`        | int    | `6`     | Retrieval count for the decomposer and `!search` (8 before 5.0) |
+| `step_top_k`   | int    | `3`     | Focused retrieval per step (4 before 5.0)             |
+| `multihop_retrieval` | bool | `true` | Read and ignored since 5.0: every search is hybrid |
+
+`top_k` / `step_top_k` keep the planner and step prompts inside an
+8k-token window now that a chunk is a whole declaration.
 
 ### `[coder.roles]`
 
@@ -318,6 +330,9 @@ Each role falls back to the chat default routing if unset.
 | `respect_gitignore` | bool     | `true`                                                              | Honor `.gitignore` during the walk |
 | `max_file_bytes`    | int      | `1000000`                                                           | Skip files larger than this |
 | `exclude`           | array    | `["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]` | Path prefixes to skip |
+| `max_dir_map_lines` | int      | `150`                                                               | Directory-tree lines in the `!agent` planner prompt (`0` = all; `0` before 5.0, which let a big repo's tree fill an 8k window) |
+| `max_dir_map_chat_lines` | int | `1000`                                                              | Lines `!tree` prints (`0` = all) |
+| `roots`             | array    | `[]`                                                                | Roots `!index --all` / `kludge kg index --all` cover besides the indexed ones (absolute, `~/` allowed). New in 5.0 |
 
 The embedding model is read from `[router.embeddings]` (default
 `nomic-embed-text`); see [indexing.md](indexing.md).

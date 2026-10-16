@@ -128,7 +128,7 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
 
     if !input.hits.is_empty() {
         out.push_str(&format!(
-            "[retrieved context - top {} match(es) by cosine similarity]\n",
+            "[retrieved context - top {} match(es), hybrid search]\n",
             input.hits.len()
         ));
         for h in input.hits {
@@ -138,10 +138,7 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
                 .take(input.max_lines_per_hit.max(1))
                 .collect::<Vec<_>>()
                 .join("\n");
-            out.push_str(&format!(
-                "\n--- {} :: {}-{} (score {:.2}) ---\n",
-                h.path, h.start_line, h.end_line, h.score
-            ));
+            out.push_str(&hit_header(h));
             out.push_str(&body);
             if body.ends_with('\n') {
                 // already terminated
@@ -249,7 +246,7 @@ pub fn build_step_prompt(input: &StepPromptInputs<'_>) -> String {
 
     if !input.hits.is_empty() {
         out.push_str(&format!(
-            "[focused context - top {} match(es) by cosine similarity]\n",
+            "[focused context - top {} match(es), hybrid search]\n",
             input.hits.len()
         ));
         for h in input.hits {
@@ -259,10 +256,7 @@ pub fn build_step_prompt(input: &StepPromptInputs<'_>) -> String {
                 .take(input.max_lines_per_hit.max(1))
                 .collect::<Vec<_>>()
                 .join("\n");
-            out.push_str(&format!(
-                "\n--- {} :: {}-{} (score {:.2}) ---\n",
-                h.path, h.start_line, h.end_line, h.score
-            ));
+            out.push_str(&hit_header(h));
             out.push_str(&body);
             if !body.ends_with('\n') {
                 out.push('\n');
@@ -493,4 +487,17 @@ fn extract_block(body: &str, open: &str, close: &str) -> Option<CoderPlan> {
     let close_rel = lower[after..].find(close)?;
     let raw = body.get(after..after + close_rel)?.trim();
     serde_json::from_str::<CoderPlan>(raw).ok()
+}
+
+/// A retrieved chunk's header line: `--- path :: start-end  kind
+/// qualname (score s) ---`, the symbol only when the chunk has one.
+fn hit_header(h: &Hit) -> String {
+    let sym = h
+        .symbol_label()
+        .map(|l| format!("  {l}"))
+        .unwrap_or_default();
+    format!(
+        "\n--- {} :: {}-{}{sym} (score {:.2}) ---\n",
+        h.path, h.start_line, h.end_line, h.score
+    )
 }

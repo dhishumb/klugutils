@@ -761,12 +761,8 @@ pub struct CoderConfig {
     pub auto_index: bool,
     pub top_k: usize,
     pub step_top_k: usize,
-    /// Multi-hop retrieval: after the first vector search, extract
-    /// symbol names from the top hits, re-embed `<query> <symbol …>`,
-    /// search again, and merge. Cost is one extra embed + search per
-    /// retrieval (~100–300ms locally with nomic-embed-text). Wins
-    /// most on oblique questions ("fix the dispatcher bug" → finds
-    /// `Dispatcher`, then its call sites).
+    /// Parsed and ignored since 5.0 (the hybrid search covers what the
+    /// symbol-mining second hop did); kept so old configs still load.
     pub multihop_retrieval: bool,
     pub roles: CoderRoles,
     pub index: CoderIndexConfig,
@@ -841,6 +837,9 @@ pub struct CoderIndexConfig {
     /// to `!tree` in chat. `0` means no cap. Independent from the
     /// planner cap above.
     pub max_dir_map_chat_lines: usize,
+    /// Roots `!index --all` / `kludge kg index --all` cover besides the
+    /// ones already indexed (absolute, `~/` allowed). Empty by default.
+    pub roots: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -881,6 +880,11 @@ pub struct ChatConfig {
     /// a file's recency score is 0.5; after 2× it's 0.25; etc.
     /// 0 disables the recency boost regardless of `rag_recency_weight`.
     pub rag_recency_half_life_days: f32,
+    /// Cap on the RAG attachment, in estimated tokens (`chars / 3.5`,
+    /// the header lines included): the chunk that would pass it, and
+    /// every one after, is left out. `0` = no cap. Sized for an 8k
+    /// window with room for the question and the answer.
+    pub rag_budget_tokens: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1116,9 +1120,10 @@ impl Default for ChatConfig {
             plan_temperature: 0.2,
             broadcast_strategy: "first-good".into(),
             broadcast_threshold: 0.5,
-            rag_top_k: 5,
+            rag_top_k: 3,
             rag_recency_weight: 0.25,
             rag_recency_half_life_days: 14.0,
+            rag_budget_tokens: 2000,
         }
     }
 }
@@ -1274,8 +1279,8 @@ impl Default for CoderConfig {
         Self {
             enabled: true,
             auto_index: true,
-            top_k: 8,
-            step_top_k: 4,
+            top_k: 6,
+            step_top_k: 3,
             multihop_retrieval: true,
             roles: CoderRoles::default(),
             index: CoderIndexConfig::default(),
@@ -1304,12 +1309,13 @@ impl Default for CoderIndexConfig {
             ],
             respect_gitignore: true,
             max_file_bytes: 1_000_000,
-            // 0 = no cap. Default to "send everything" so big repos
-            // don't get a silently-truncated tree in the planner prompt.
-            max_dir_map_lines: 0,
+            // 150 lines: a big repo's whole tree would eat an 8k-token
+            // planner window on its own (0 = no cap).
+            max_dir_map_lines: 150,
             // For !tree we still want a sensible default cap so we
             // don't carpet-bomb the transcript on a 50k-file repo.
             max_dir_map_chat_lines: 1000,
+            roots: Vec::new(),
         }
     }
 }
@@ -1376,6 +1382,12 @@ plan_temperature = 0.2
 #   "none"       - show every response side by side (no merge)
 broadcast_strategy = "first-good"
 broadcast_threshold = 0.5
+# Code from the index attached to a `help` agent's turn (ollama): the
+# best `rag_top_k` chunks, cut off before the one that would pass
+# `rag_budget_tokens` (estimated as chars / 3.5, 0 = no cap). 3 and 2000
+# leave room for the question and the answer in an 8k-token window.
+rag_top_k         = 3
+rag_budget_tokens = 2000
 
 [router]
 mode     = "rules"            # "rules" | "embeddings"  (llm: tbd)
@@ -1529,8 +1541,13 @@ weight  = 0.1
 [coder]
 enabled    = true
 auto_index = true
-top_k      = 8
-step_top_k = 4
+# Chunks retrieved for the `!agent` planner (top_k) and per step
+# (step_top_k): 6 and 3 keep the prompt inside an 8k-token window.
+top_k      = 6
+step_top_k = 3
+# `multihop_retrieval` is still read and ignored since 5.0: every search
+# is hybrid (vectors + full text + the symbols a query names), which
+# covers what the second hop did.
 
 [coder.roles]
 # Each role falls back to the chat default if unset.
@@ -1544,6 +1561,12 @@ chunk_overlap     = 16
 respect_gitignore = true
 max_file_bytes    = 1000000
 exclude = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
+# Directory-tree lines in the `!agent` planner prompt (0 = no cap): a
+# big repo's whole tree would fill an 8k-token window on its own.
+max_dir_map_lines = 150
+# Roots `!index --all` covers besides the ones already indexed:
+# roots = ["~/src/api", "~/src/web"]
+roots = []
 
 [coder.test]
 # Auto-detected from project markers when empty:
@@ -2380,6 +2403,27 @@ mod tests {
         assert_eq!(out.timeout_ms, 1000, "zero local timeout → keep base");
         assert!(out.extra_headers.contains_key("X-Base"));
         assert!(out.extra_headers.contains_key("X-Local"));
+    }
+
+    /// The retrieval defaults fit an 8k-token agent window (5.0), in the
+    /// built-in config and in the `DEFAULT_TOML` text alike.
+    #[test]
+    fn retrieval_defaults_fit_an_8k_window() {
+        let parsed: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        for (what, cfg) in [("default", Config::default()), ("DEFAULT_TOML", parsed)] {
+            assert_eq!(cfg.chat.rag_top_k, 3, "{what}");
+            assert_eq!(cfg.chat.rag_budget_tokens, 2000, "{what}");
+            assert_eq!(cfg.coder.top_k, 6, "{what}");
+            assert_eq!(cfg.coder.step_top_k, 3, "{what}");
+            assert_eq!(cfg.coder.index.max_dir_map_lines, 150, "{what}");
+            assert!(cfg.coder.index.roots.is_empty(), "{what}");
+        }
+        let cfg: Config = toml::from_str(
+            "[chat]\nrag_budget_tokens = 0\n[coder.index]\nroots = [\"~/src/api\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.chat.rag_budget_tokens, 0);
+        assert_eq!(cfg.coder.index.roots, vec!["~/src/api".to_string()]);
     }
 
     /// DEFAULT_TOML is written to disk on first launch. A regression here

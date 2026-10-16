@@ -156,6 +156,10 @@ pub struct CodeHit {
     pub start_line: u32,
     pub end_line: u32,
     pub score: f32,
+    /// The qualname of the symbol the chunk is (part of), when it is.
+    pub symbol: Option<String>,
+    /// That symbol's kind (`function`, `method`, ...).
+    pub kind: Option<String>,
 }
 
 /// The code side of links and Related: which files exist, where a
@@ -284,6 +288,8 @@ impl CodeLookup for WorkspaceCode {
                     start_line: p.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
                     end_line: p.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
                     score: 1.0 - h.distance,
+                    symbol: p.get("symbol").and_then(|v| v.as_str()).map(str::to_string),
+                    kind: p.get("kind").and_then(|v| v.as_str()).map(str::to_string),
                 })
             })
             .collect()

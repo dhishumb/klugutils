@@ -7,14 +7,20 @@ All persistence flows through three traits:
   `chat/transcripts`, `editor/workspaces`, `editor/breakpoints`,
   `coder/index/meta`). `text_search()` hands out the backend's
   `TextSearch` when it keeps one (`None` for test fakes: callers fall
-  back to a substring match).
+  back to a substring match). Since 5.0 (the code index): `iter_prefix`
+  (every row whose key starts with a prefix, in key order: one range
+  query in `SqliteStore`), `put_many` / `delete_many` (one transaction
+  for a batch); the trait's defaults loop over `iter` / `put` /
+  `delete_row`, so a fake store needs nothing new.
 - **`VectorStore`** — `ensure_vector_table(name, dim)` + `upsert` /
   `delete` / `search(embedding, k)` / `list` / `count` / `clear`. A row
   is `(id, embedding: Vec<f32>, payload: JSON)`; `SearchHit::distance`
   is the cosine distance (`1 - cos`).
 - **`TextSearch`** — `search(table, query, limit) -> Vec<TextHit { id,
   rank, snippet }>` (BM25, best first; every word of the query must
-  match, each also as a prefix; matched words in `[ ]`), plus `index` /
+  match, each also as a prefix; matched words in `[ ]`), `search_any`
+  (5.0: a row matching *any* word is a hit, BM25-ranked - the code
+  index's full-text list; defaults to `search`), plus `index` /
   `unindex` / `text_tables`. `table` names the *indexed* table.
 
 The backend is **`SqliteStore`** (`sqlite_store.rs`): one file,
@@ -51,6 +57,8 @@ vec_<name> USING vec0(embedding float[DIM] distance_metric=cosine)
 fts_rows(rid INTEGER PRIMARY KEY, fts TEXT, id TEXT, UNIQUE(fts, id))
 fts_notes USING fts5(id UNINDEXED, title, body, tags, category, tokenize='porter unicode61')
 fts_http_history USING fts5(id UNINDEXED, method, url, status, body, tokenize='porter unicode61')
+fts_kg_symbols USING fts5(id UNINDEXED, name, qualname, signature, kind, repo, tokenize='porter unicode61')
+fts_kg_chunks USING fts5(id UNINDEXED, path, symbol, content, tokenize='porter unicode61')
 ```
 
 - **KV.** `iter` / `iter_keys` are in key order (`ORDER BY key`: BLOB
@@ -81,7 +89,21 @@ fts_http_history USING fts5(id UNINDEXED, method, url, status, body, tokenize='p
   never syntax; nothing searchable left = no results). BM25 weights:
   notes title 10, tags 4, category 2, body 1; history URL 4, method /
   status 2, body 1. A store whose `meta.fts_version` differs from
-  `FTS_VERSION` rebuilds the indexes from their tables on open.
+  `FTS_VERSION` (`2` since 5.0) rebuilds the *derived* indexes from
+  their tables on open.
+- **The code index's two (5.0).** `fts_kg_symbols` is derived like the
+  others: a `kg/symbols` put indexes the symbol JSON's `name`,
+  `qualname`, `signature`, `kind`, `repo` (weights 10 / 6 / 2 / 1 / 1;
+  the id is the key as hex), a delete / clear / drop unindexes.
+  `fts_kg_chunks` is **fed**: chunks live in the vector table
+  `coder/index/chunks`, whose payload the store does not pick apart, so
+  the index run calls `TextSearch::index("kg/chunks", chunk id, [path,
+  symbol, content])` (weights path 2, symbol 8, content 1; `kg/chunks` is
+  `KG_CHUNKS_TEXT`, a name only - no table holds rows under it), and the
+  store drops a chunk's text row in the transaction that deletes, clears
+  or drops its vector row (`fts::on_vec_delete` / `on_clear`), so no
+  writer leaves one behind. A rebuild (`derived: false`) leaves it
+  alone.
 
 ## Connections and durability
 
@@ -311,7 +333,12 @@ Tables are owned by the tab that uses them:
   emptied by `remove_legacy_http_envs`
 - `chat/transcripts`
 - `editor/workspaces`, `editor/breakpoints`
-- `coder/index/chunks` (vector), `coder/index/meta`
+- `coder/index/chunks` (vector), `coder/index/meta`, and since 5.0
+  `kg/symbols` (one row per declaration, full-text indexed), `kg/names`
+  (exact name / qualname lookup rows), `kg/edges` (`uses` edges, both
+  directions) and `kg/meta` (the index version) - all owned by
+  `kludge-kg`'s `Index`, listed in its `INDEX_TABLES`; `kludge db
+  clear-index` empties them all
 - `notes/items` (vector, full-text indexed; the name is `NOTES_TABLE`
   here so the DB view can refuse to edit its rows without depending on
   the Notes crate)
@@ -357,7 +384,10 @@ Tables are owned by the tab that uses them:
 
 - `notes/items` and `http/history` (+ `http/history_body`) are also
   full-text indexed (`fts_notes`, `fts_http_history`; the names are
-  `NOTES_TABLE`, `HTTP_HISTORY_TABLE`, `HTTP_HISTORY_BODY_TABLE`).
+  `NOTES_TABLE`, `HTTP_HISTORY_TABLE`, `HTTP_HISTORY_BODY_TABLE`), as are
+  `kg/symbols` (`fts_kg_symbols`, `KG_SYMBOLS_TABLE`) and the chunks of
+  `coder/index/chunks` (`fts_kg_chunks`, fed; `KG_CHUNKS_TEXT`,
+  `CODER_CHUNKS_TABLE`).
 
 The DB tab discovers these via `KvStore::tables()` so anything new
 shows up automatically.

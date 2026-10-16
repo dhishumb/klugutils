@@ -1,7 +1,9 @@
-# kludge-agents — chat router + ACP/ollama/coder index
+# kludge-agents — chat router + ACP/ollama + the embedder
 
-ACP / ollama / echo / copilot / aider router + `EmbeddingClient` +
-the coder `Index` (RAG over local repo).
+ACP / ollama / echo / copilot / aider router + `EmbeddingClient` (and
+`KgEmbedder`, its face for the code index) + the coder layer. The
+coder `Index` (RAG over local repos) lives in `kludge-kg` since 5.0 and
+is re-exported here.
 
 ## Routing
 
@@ -71,42 +73,31 @@ stays delegated to the configured ACP agents.
 
 - Plan: `docs/CODER.md`
 - User guides: `docs/guides/{coder,indexing,rules}.md`
-- Status: Phase A (RAG indexing) is shipping. Phases B–F queued.
-- Vector store: sqlite-vec (a `vec0` table, exact cosine KNN; 4.0
-  replaced LanceDB). `Index` no longer maintains its own HNSW —
-  `search()` delegates to `VectorStore::search` (cosine distance) on
-  the `coder/index/chunks` table; `search_where` widens to
-  `MAX_FILTERED_FETCH` (4000, under vec0's 4096 cap). Chunks are
-  stored as vector rows: id (sha256-derived) + embedding (`f32`s) +
-  payload JSON (path / line range / snippet / repo_root / indexed_at).
-- **Roots.** `repo_root` is stored canonical (`index::canonical_root`:
-  symlinks resolved — `/var` → `/private/var` — `.` / `..` / trailing
-  slashes gone; a missing path normalised lexically), and every
-  comparison is by path components (`is_under`, `root_covers`), never
-  string equality. Each root keeps its own meta row
-  (`repo_meta:<root>` in `coder/index/meta`) and the list of indexed
-  roots (`roots`), so `index_repo(B)` never sweeps root A's chunks — the
-  pre-fix shared `repo_meta` row did exactly that and is now read once,
-  only by the root `dir_map` says it belonged to. Runs for one root are
-  serialised (`root_locks`); `covering_root(root)` answers "is anything
-  indexed here?" for the search modal's `no index` state.
-- **`index_repo_with_progress(root, &|IndexProgress { done, total }|)`**
-  walks first (so there is a denominator), then reports after every
-  file — the search modal's `i` drives its footer with it. An embed
-  failure mid-run stores the meta gathered so far, so the next run
-  resumes.
-- **`search_where(query, want, fetch, accept)`**: one embed, then the
-  vector search widens ×4 per round (to `MAX_FILTERED_FETCH` = 4000)
-  until `want` hits pass `accept` or the table runs out — the root /
-  include-filter / exclusion filter of Semantic and Ask.
-- **Exclusions** (`walk.rs`, `Excludes`): `[search] exclude` patterns
-  (`Index::set_search_exclude`, set by kludge-core at startup and on
-  reload) plus the root's `.kludge/search-ignore`, gitignore syntax,
-  compiled into one `Gitignore` at the walk root and applied in the
-  index walk's `filter_entry`. A newly excluded file's chunks are swept
-  as stale on the next run. The search modal's Files / Text walkers use
-  the same type.
-- `EmbeddingClient::unavailable_reason()` — the disabled backend's
+- **The index moved to `kludge-kg` in 5.0** (`index.rs`, `walk.rs`, `git
+  mv`, history kept), with the symbol scanner, item-shaped chunks,
+  hybrid search and `uses` edges - see `crates/kludge-kg/CLAUDE.md`.
+  This crate re-exports it under the old paths (`pub use
+  kludge_kg::index; pub use kludge_kg::index::Index; pub use
+  kludge_kg::walk;`), so `kludge_agents::index::{Index, Hit,
+  INDEX_TABLES, canonical_root, ...}` and `kludge_agents::walk::Excludes`
+  still resolve.
+- **The embedder boundary.** `kludge-kg` cannot depend on this crate, so
+  it takes an `Arc<dyn kludge_kg::Embedder>` (`embed` /
+  `embed_if_resident` / `is_resident` / `unavailable_reason`, blocking).
+  `embeddings::KgEmbedder { client: Arc<EmbeddingClient>, rt: Handle }`
+  implements it by `block_on` through the runtime handle
+  (`KgEmbedder::shared(client, rt)` is what `Index::new` takes);
+  callers that want `EmbeddingClient` methods (`is_loading`, the help
+  modal's corpus) take the client from `Services`, not from
+  `Index::embedder()`.
+- **Multi-hop retrieval is gone.** `search_multihop` is an alias of
+  `search` (the hybrid search's exact-name lift covers what the
+  symbol-mining second hop did); `[coder] multihop_retrieval` is parsed
+  and ignored. The `!agent` call sites still call `search_multihop`.
+- The decomposer's retrieved-context headers (`coder/decomposer.rs`,
+  `hit_header`) read `--- path :: start-end  kind qualname (score s)
+  ---`, the symbol only when the chunk has one.
+- `EmbeddingClient::unavailable_reason()` - the disabled backend's
   message or the lazy model's failed load (`LazyModel::failure`), for
   "embeddings unavailable: ..." lines.
 
@@ -115,28 +106,6 @@ stays delegated to the configured ACP agents.
 Tabs may surface a `ChatContext` (in `kludge-tab-api`) summarizing
 their current state; chat queries about "this URL" / "this entry"
 get the relevant payload as an `Attachment`.
-
-## Multi-hop retrieval (`Index::search_multihop`)
-
-`!agent` retrieval calls go through `search_multihop` (when
-`[coder] multihop_retrieval = true`, default) instead of plain
-`search`. Flow:
-
-1. First-hop vector search on the original query.
-2. Mine declared symbols (`fn` / `struct` / `enum` / `trait` /
-   `type` / `impl` / `def` / `class` / `function` names plus
-   CamelCase type identifiers) from the top hits, filtering out
-   generic noise (`Vec`, `Option`, `Result`, `String`, …).
-3. Re-embed `<original query> <symbol …>` (cap 6 symbols) and run
-   a second search.
-4. Merge: dedupe by (path, line range), keep the better score on
-   collisions, re-rank, truncate to `2 × top_k`.
-
-Falls back to first-hop result if extraction yields no symbols or
-the second hop errors. Plain `Index::search` is unchanged — only
-the two `!agent` callsites in `chat.rs` opt in (decomposer kickoff
-+ per-step retrieval). Other consumers (`!search`, RAG-augmented
-help in `pick_targets`, the DB tab) continue to use single-hop.
 
 ## Lazy in-process model (`embeddings/lazy.rs`)
 
@@ -164,14 +133,10 @@ Tests use `EmbeddingClient::with_fake_model(delay, idle)`.
 RAG for a chat turn is `rag_attachment` inside `prepare_turn` (chat.rs),
 off the chat lock; it is no longer part of `pick_targets`.
 
-## Phase 5b — RAG-augmented ollama prompts (queued)
+## RAG for chat turns (shipped)
 
-Goal: when an ollama-routed prompt arrives, query
-`Index::search(prompt, top_k)` for the top-K nearest chunks in
-`coder/index/chunks` and inject them into the system prompt as
-additional grounded context. Makes ollama answers about the
-kludge codebase actually code-aware instead of generic.
-
-Investigation start: `ollama.rs` (agent impl), `index.rs`
-(search API), and the call site in `kludge-core::chat::pick_targets`
-→ agent dispatch.
+`kludge-core::chat::rag_attachment` (in `prepare_turn`, on a worker):
+the best `[chat] rag_top_k` (3) hybrid hits for a `help`-role turn,
+recency-blended on top of the fused rank, as one attachment cut to
+`[chat] rag_budget_tokens` (2000, chars / 3.5). See
+`docs/guides/indexing.md`.

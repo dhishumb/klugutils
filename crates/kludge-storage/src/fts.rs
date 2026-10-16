@@ -6,9 +6,19 @@
 //! - `fts_http_history(id UNINDEXED, method, url, status, body)` over the
 //!   HTTP tab's `http/history` (method / URL / status from the entry's
 //!   JSON) and `http/history_body` (the kept response body), both keyed
-//!   by the same 8-byte key, here as hex.
+//!   by the same 8-byte key, here as hex;
+//! - `fts_kg_symbols(id UNINDEXED, name, qualname, signature, kind, repo)`
+//!   over the code index's `kg/symbols` KV table (the row's JSON; the id
+//!   is the key as hex);
+//! - `fts_kg_chunks(id UNINDEXED, path, symbol, content)`, the code
+//!   index's chunk text. Chunks live in the vector table
+//!   `coder/index/chunks`, whose payload carries no fields the store
+//!   could index by itself, so the index run *feeds* this one
+//!   (`TextSearch::index("kg/chunks", chunk id, ..)`); the store only
+//!   drops a row when its chunk goes (a vector delete / clear / drop of
+//!   `coder/index/chunks`), so no writer can leave one behind.
 //!
-//! Both use `tokenize='porter unicode61'`. The store calls the `on_*`
+//! All use `tokenize='porter unicode61'`. The store calls the `on_*`
 //! hooks inside the same transaction as the write they follow, so an
 //! index is never out of step with its table whoever writes it (the tab,
 //! the CLI, the vault sync, the DB browser, the migrator). `fts_rows`
@@ -20,6 +30,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::cloud_creds::{HTTP_HISTORY_BODY_TABLE, HTTP_HISTORY_TABLE, NOTES_TABLE};
 use crate::traits::{StorageResult, TextHit};
 
+/// The code index's symbols (KV; key `repo \0 path \0 qualname`, value
+/// the symbol's JSON): full-text indexed as `fts_kg_symbols`.
+pub const KG_SYMBOLS_TABLE: &str = "kg/symbols";
+/// The name the chunk text index (`fts_kg_chunks`) is addressed by in
+/// [`crate::TextSearch`]; no table holds rows under it.
+pub const KG_CHUNKS_TEXT: &str = "kg/chunks";
+/// The code index's chunk vectors; a chunk's text row in
+/// [`KG_CHUNKS_TEXT`] goes when its vector row does.
+pub const CODER_CHUNKS_TABLE: &str = "coder/index/chunks";
+
 /// One full-text index: the table it follows, its FTS5 table, its
 /// columns (after `id`) and their BM25 weights (`id` first, 0).
 pub(crate) struct Spec {
@@ -27,6 +47,9 @@ pub(crate) struct Spec {
     pub fts: &'static str,
     pub cols: &'static [&'static str],
     weights: &'static str,
+    /// Re-derived from its table by [`rebuild`]. `false` for an index a
+    /// caller feeds (`fts_kg_chunks`): a rebuild leaves it alone.
+    derived: bool,
 }
 
 pub(crate) const SPECS: &[Spec] = &[
@@ -36,18 +59,34 @@ pub(crate) const SPECS: &[Spec] = &[
         cols: &["title", "body", "tags", "category"],
         // A word in the title counts most, then tags, then category.
         weights: "0.0, 10.0, 1.0, 4.0, 2.0",
+        derived: true,
     },
     Spec {
         table: HTTP_HISTORY_TABLE,
         fts: "fts_http_history",
         cols: &["method", "url", "status", "body"],
         weights: "0.0, 2.0, 4.0, 2.0, 1.0",
+        derived: true,
+    },
+    Spec {
+        table: KG_SYMBOLS_TABLE,
+        fts: "fts_kg_symbols",
+        cols: &["name", "qualname", "signature", "kind", "repo"],
+        weights: "0.0, 10.0, 6.0, 2.0, 1.0, 1.0",
+        derived: true,
+    },
+    Spec {
+        table: KG_CHUNKS_TEXT,
+        fts: "fts_kg_chunks",
+        cols: &["path", "symbol", "content"],
+        weights: "0.0, 2.0, 8.0, 1.0",
+        derived: false,
     },
 ];
 
 /// Bumped when what the indexes hold changes; a store opened with an
 /// older value rebuilds them from their tables.
-pub(crate) const FTS_VERSION: &str = "1";
+pub(crate) const FTS_VERSION: &str = "2";
 
 /// The schema: the FTS5 tables and the id map.
 pub(crate) fn schema_sql() -> String {
@@ -93,13 +132,23 @@ pub fn id_key(id: &str) -> Option<Vec<u8>> {
 /// also as a prefix (`"word"*`), quoted so punctuation is never syntax.
 /// `None` when nothing searchable is left.
 pub fn fts_query(user: &str) -> Option<String> {
-    let words: Vec<String> = user
-        .split_whitespace()
+    let words = quoted_words(user);
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Like [`fts_query`], but any word may match (`"a"* OR "b"*`): BM25
+/// then ranks the rows that match more, and rarer, words first.
+pub fn fts_query_any(user: &str) -> Option<String> {
+    let words = quoted_words(user);
+    (!words.is_empty()).then(|| words.join(" OR "))
+}
+
+fn quoted_words(user: &str) -> Vec<String> {
+    user.split_whitespace()
         .map(|w| w.replace('"', ""))
         .filter(|w| w.chars().any(char::is_alphanumeric))
         .map(|w| format!("\"{w}\"*"))
-        .collect();
-    (!words.is_empty()).then(|| words.join(" "))
+        .collect()
 }
 
 fn rid_of(conn: &Connection, spec: &Spec, id: &str) -> rusqlite::Result<Option<i64>> {
@@ -221,14 +270,21 @@ pub(crate) fn stats(conn: &Connection, spec: &Spec) -> StorageResult<(usize, u64
     .map_err(|e| format!("fts {}: {e}", spec.fts))
 }
 
-/// Up to `limit` rows matching `query` (see [`fts_query`]), best first.
+/// Up to `limit` rows matching `query` (see [`fts_query`]; with `any`,
+/// [`fts_query_any`]), best first.
 pub(crate) fn search(
     conn: &Connection,
     spec: &Spec,
     query: &str,
     limit: usize,
+    any: bool,
 ) -> StorageResult<Vec<TextHit>> {
-    let Some(q) = fts_query(query) else {
+    let q = if any {
+        fts_query_any(query)
+    } else {
+        fts_query(query)
+    };
+    let Some(q) = q else {
         return Ok(Vec::new());
     };
     if limit == 0 {
@@ -280,6 +336,19 @@ fn note_fields(payload: &str) -> Option<[(&'static str, String); 4]> {
     ])
 }
 
+/// The symbol fields of a `kg/symbols` row.
+fn symbol_fields(value: &[u8]) -> [(&'static str, String); 5] {
+    let v: serde_json::Value = serde_json::from_slice(value).unwrap_or_default();
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    [
+        ("name", s("name")),
+        ("qualname", s("qualname")),
+        ("signature", s("signature")),
+        ("kind", s("kind")),
+        ("repo", s("repo")),
+    ]
+}
+
 /// After a vector row of `table` was written.
 pub(crate) fn on_vec_upsert(
     conn: &Connection,
@@ -287,6 +356,9 @@ pub(crate) fn on_vec_upsert(
     id: &str,
     payload: &str,
 ) -> StorageResult<()> {
+    if table != NOTES_TABLE {
+        return Ok(());
+    }
     let Some(spec) = spec_of(table) else {
         return Ok(());
     };
@@ -301,6 +373,9 @@ pub(crate) fn on_vec_upsert(
 
 /// After a vector row of `table` was deleted.
 pub(crate) fn on_vec_delete(conn: &Connection, table: &str, id: &str) -> StorageResult<()> {
+    if table == CODER_CHUNKS_TABLE {
+        return unindex(conn, spec_of(KG_CHUNKS_TEXT).expect("kg chunks spec"), id);
+    }
     match spec_of(table) {
         Some(spec) => unindex(conn, spec, id),
         None => Ok(()),
@@ -309,6 +384,9 @@ pub(crate) fn on_vec_delete(conn: &Connection, table: &str, id: &str) -> Storage
 
 /// After every row of `table` (KV or vector) went.
 pub(crate) fn on_clear(conn: &Connection, table: &str) -> StorageResult<()> {
+    if table == CODER_CHUNKS_TABLE {
+        return clear(conn, spec_of(KG_CHUNKS_TEXT).expect("kg chunks spec"));
+    }
     if let Some(spec) = spec_of(table) {
         return clear(conn, spec);
     }
@@ -347,6 +425,11 @@ pub(crate) fn on_kv_put(
         let spec = spec_of(HTTP_HISTORY_TABLE).expect("http spec");
         let body = String::from_utf8_lossy(value);
         index(conn, spec, &key_id(key), &[("body", &body)], true)
+    } else if table == KG_SYMBOLS_TABLE {
+        let spec = spec_of(KG_SYMBOLS_TABLE).expect("kg symbols spec");
+        let f = symbol_fields(value);
+        let fields: Vec<(&str, &str)> = f.iter().map(|(c, v)| (*c, v.as_str())).collect();
+        index(conn, spec, &key_id(key), &fields, true)
     } else {
         Ok(())
     }
@@ -354,8 +437,8 @@ pub(crate) fn on_kv_put(
 
 /// After a KV row was deleted.
 pub(crate) fn on_kv_delete(conn: &Connection, table: &str, key: &[u8]) -> StorageResult<()> {
-    if table == HTTP_HISTORY_TABLE {
-        unindex(conn, spec_of(table).expect("http spec"), &key_id(key))
+    if table == HTTP_HISTORY_TABLE || table == KG_SYMBOLS_TABLE {
+        unindex(conn, spec_of(table).expect("spec"), &key_id(key))
     } else if table == HTTP_HISTORY_BODY_TABLE {
         let spec = spec_of(HTTP_HISTORY_TABLE).expect("http spec");
         index(conn, spec, &key_id(key), &[("body", "")], false)
@@ -364,10 +447,10 @@ pub(crate) fn on_kv_delete(conn: &Connection, table: &str, key: &[u8]) -> Storag
     }
 }
 
-/// Re-derive every index from its table (a store whose indexes predate
-/// [`FTS_VERSION`]).
+/// Re-derive every derived index from its table (a store whose indexes
+/// predate [`FTS_VERSION`]). A fed one (`fts_kg_chunks`) is kept.
 pub(crate) fn rebuild(conn: &Connection) -> StorageResult<()> {
-    for s in SPECS {
+    for s in SPECS.iter().filter(|s| s.derived) {
         clear(conn, s)?;
     }
     let err = |e: rusqlite::Error| format!("fts rebuild: {e}");
@@ -384,7 +467,11 @@ pub(crate) fn rebuild(conn: &Connection) -> StorageResult<()> {
             on_vec_upsert(conn, NOTES_TABLE, &id, &payload)?;
         }
     }
-    for t in [HTTP_HISTORY_TABLE, HTTP_HISTORY_BODY_TABLE] {
+    for t in [
+        HTTP_HISTORY_TABLE,
+        HTTP_HISTORY_BODY_TABLE,
+        KG_SYMBOLS_TABLE,
+    ] {
         let mut stmt = conn
             .prepare("SELECT key, value FROM kv WHERE tbl = ?1 ORDER BY key")
             .map_err(err)?;
@@ -413,6 +500,11 @@ mod tests {
         );
         assert_eq!(fts_query("  - ** "), None);
         assert_eq!(fts_query(""), None);
+        assert_eq!(
+            fts_query_any("load user"),
+            Some("\"load\"* OR \"user\"*".into())
+        );
+        assert_eq!(fts_query_any(" - "), None);
     }
 
     #[test]

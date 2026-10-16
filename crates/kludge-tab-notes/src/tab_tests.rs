@@ -166,6 +166,8 @@ impl CodeLookup for FakeCode {
             start_line: 10,
             end_line: 40,
             score: 0.71,
+            symbol: None,
+            kind: None,
         }]
     }
 }

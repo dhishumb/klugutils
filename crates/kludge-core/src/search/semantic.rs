@@ -59,7 +59,9 @@ pub fn should_fire(
 }
 
 /// Keep the hits whose file is under `root` (canonical) and passes
-/// `accept`, best first, at most `limit`. Compared by path components,
+/// `accept`, best first (the hybrid search's fused score, then the
+/// cosine: a hit only the full-text side found has cosine 0 and must not
+/// sink below the vector-only ones), at most `limit`. Compared by path components,
 /// so a symlinked, `/private`-prefixed or trailing-slash root matches
 /// the canonical `repo_root` the index stored, and a subfolder of an
 /// indexed repo keeps that subfolder's hits.
@@ -74,9 +76,14 @@ pub fn filter_to_root(
         .filter(|h| is_under(&h.abs_path(), root) && accept(h))
         .collect();
     out.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+        b.fused
+            .partial_cmp(&a.fused)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
     });
     out.truncate(limit);
     out
@@ -190,6 +197,7 @@ mod tests {
             end_line: 2,
             score,
             snippet: String::new(),
+            ..Default::default()
         }
     }
 
@@ -269,5 +277,20 @@ mod tests {
             h.path.ends_with("7.rs")
         });
         assert!(kept.iter().all(|h| h.path.ends_with("7.rs")) && !kept.is_empty());
+    }
+
+    /// The hybrid order survives the root filter: a full-text-only hit
+    /// (cosine 0) with the better fused score stays above a vector hit.
+    #[test]
+    fn the_root_filter_keeps_the_hybrid_order() {
+        let mut text_only = hit("/r/mine", "named.rs", 0.0);
+        text_only.fused = 1.02;
+        let mut vector = hit("/r/mine", "near.rs", 0.9);
+        vector.fused = 0.016;
+        let kept = filter_to_root(vec![vector, text_only], Path::new("/r/mine"), SHOW, &|_| {
+            true
+        });
+        assert_eq!(kept[0].path, "named.rs");
+        assert_eq!(kept[1].path, "near.rs");
     }
 }

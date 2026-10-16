@@ -60,6 +60,7 @@ kludge-tab-notes    = { path = "../kludge-tab-notes", optional = true }
 kludge-tab-settings = { path = "../kludge-tab-settings", optional = true }
 kludge-tab-cloud    = { path = "../kludge-tab-cloud", optional = true }
 kludge-agents       = { path = "../kludge-agents", default-features = false }
+kludge-kg           = { path = "../kludge-kg" }
 kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = true }
 
 # External

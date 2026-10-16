@@ -615,6 +615,19 @@ fn table_drop(c: &Connection, table: &str) -> StorageResult<()> {
     Ok(())
 }
 
+/// The smallest byte string greater than every string starting with
+/// `prefix` (`None` when there is none: empty, or all `0xff`).
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut u = prefix.to_vec();
+    while let Some(last) = u.pop() {
+        if last < 0xff {
+            u.push(last + 1);
+            return Some(u);
+        }
+    }
+    None
+}
+
 fn clamp(n: usize) -> i64 {
     n.min(i64::MAX as usize) as i64
 }
@@ -835,6 +848,64 @@ impl KvStore for SqliteStore {
 
     fn drop_table(&self, table: &str) -> StorageResult<()> {
         self.write(|c| table_drop(c, table))
+    }
+
+    fn iter_prefix(&self, table: &str, prefix: &[u8]) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.read(|c| {
+            if vec_info(c, table)?.is_some() {
+                let mut stmt = c
+                    .prepare_cached(
+                        "SELECT CAST(id AS BLOB), CAST(payload AS BLOB) FROM vec_meta
+                         WHERE tbl = ?1 ORDER BY rid",
+                    )
+                    .map_err(sql_err("iter_prefix"))?;
+                let rows = stmt
+                    .query_map([table], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?)))
+                    .map_err(sql_err("iter_prefix"))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    let (k, v) = r.map_err(sql_err("iter_prefix"))?;
+                    if k.starts_with(prefix) {
+                        out.push((k, v));
+                    }
+                }
+                return Ok(out);
+            }
+            // A key range, so the primary key answers it: every key
+            // starting with `prefix` is >= it and < its successor.
+            let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+            let rows: rusqlite::Result<Vec<(Vec<u8>, Vec<u8>)>> = match prefix_successor(prefix) {
+                Some(upper) => c
+                    .prepare_cached(
+                        "SELECT key, value FROM kv WHERE tbl = ?1 AND key >= ?2 AND key < ?3
+                         ORDER BY key",
+                    )
+                    .and_then(|mut s| s.query_map(params![table, prefix, upper], row)?.collect()),
+                None => c
+                    .prepare_cached(
+                        "SELECT key, value FROM kv WHERE tbl = ?1 AND key >= ?2 ORDER BY key",
+                    )
+                    .and_then(|mut s| s.query_map(params![table, prefix], row)?.collect()),
+            };
+            rows.map_err(sql_err("iter_prefix"))
+        })
+    }
+
+    fn put_many(&self, table: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> StorageResult<()> {
+        SqliteStore::put_many(self, table, rows)
+    }
+
+    fn delete_many(&self, table: &str, keys: &[Vec<u8>]) -> StorageResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        self.write(|c| {
+            let mut n = 0;
+            for k in keys {
+                n += kv_delete(c, table, k)?;
+            }
+            Ok(n)
+        })
     }
 
     /// Hand the free pages back to the file system
@@ -1088,7 +1159,12 @@ impl TextSearch for SqliteStore {
 
     fn search(&self, table: &str, query: &str, limit: usize) -> StorageResult<Vec<TextHit>> {
         let spec = fts::spec_of(table).ok_or_else(|| format!("no text index on `{table}`"))?;
-        self.read(|c| fts::search(c, spec, query, limit))
+        self.read(|c| fts::search(c, spec, query, limit, false))
+    }
+
+    fn search_any(&self, table: &str, query: &str, limit: usize) -> StorageResult<Vec<TextHit>> {
+        let spec = fts::spec_of(table).ok_or_else(|| format!("no text index on `{table}`"))?;
+        self.read(|c| fts::search(c, spec, query, limit, true))
     }
 }
 

@@ -239,6 +239,10 @@ pub struct ChatPane {
     /// auto-attach results to the next chat turn — these are
     /// system-status events, not user-curated context.
     index_jobs: Vec<IndexJob>,
+    /// `!index` runs (one or every root, `--reset` first), on the
+    /// blocking pool: an index run embeds every changed file, so it
+    /// must never hold the chat lock. Reported to the shared transcript.
+    manual_index_jobs: Vec<std::sync::mpsc::Receiver<ManualIndexDone>>,
     /// Project roots we've already kicked off (or finished) an
     /// index for in this session. Prevents repeated re-walks when
     /// the user opens many files in the same project.
@@ -350,6 +354,20 @@ enum IndexJobResult {
     Ok(kludge_agents::index::IndexStats),
     Err(String),
 }
+
+/// What one `!index` run did: the reset (when asked), one result per
+/// root, the chunk total after, and whether the index is still one a
+/// 4.x build cut.
+struct ManualIndexDone {
+    reset: Option<Result<(), String>>,
+    runs: Vec<(PathBuf, Result<kludge_agents::index::IndexStats, String>)>,
+    total_chunks: usize,
+    stale: bool,
+}
+
+/// Shown on `!search` / `!index` while the stored index predates 5.0.
+pub(crate) const STALE_INDEX_LINE: &str =
+    "index from 4.x: run !index --reset (or kludge kg index --all)";
 
 struct ApplyState {
     plan: Plan,
@@ -647,6 +665,7 @@ impl ChatPane {
             apply: None,
             kv,
             index_jobs: Vec::new(),
+            manual_index_jobs: Vec::new(),
             indexed_projects: HashSet::new(),
             file_watchers: HashMap::new(),
             step_retrieval: None,
@@ -753,6 +772,7 @@ impl ChatPane {
             || self.apply.is_some()
             || self.coder_run.is_some()
             || !self.index_jobs.is_empty()
+            || !self.manual_index_jobs.is_empty()
             || self.embed.is_loading()
     }
 
@@ -776,6 +796,7 @@ impl ChatPane {
         self.drain_process_snapshot(view);
         self.drain_step_retrieval();
         self.drain_index_jobs();
+        self.drain_manual_index_jobs();
         self.drain_timeouts();
         self.drain_coder_test();
     }
@@ -1866,8 +1887,11 @@ impl ChatPane {
             ("transcripts", "list saved transcripts"),
             ("cancel", "cancel any in-flight LLM / coder run"),
             ("clear", "clear visible transcript (history kept)"),
-            ("index", "build / refresh the coder vector index"),
-            ("search", "vector-search the coder index"),
+            (
+                "index",
+                "build / refresh the code index (--all: every root)",
+            ),
+            ("search", "hybrid-search the code index (symbols first)"),
             ("tree", "show the project tree the coder sees"),
             ("rules", "show / reload [[lints]] rules"),
             ("lint", "run the lint rules over a path"),
@@ -2484,42 +2508,68 @@ impl ChatPane {
         }
     }
 
+    /// `!index [path|--all] [--reset]`: on the blocking pool (the run
+    /// embeds every changed file), reported from `tick`.
     fn cmd_index(&mut self, rest: &[&str], view: &ChatView) {
-        let reset = rest.iter().any(|s| *s == "--reset");
-        let path: PathBuf = rest
-            .iter()
-            .find(|s| !s.starts_with("--"))
-            .map(|s| PathBuf::from(s))
-            .unwrap_or_else(|| view.ctx.cwd_buf());
-        if reset {
-            match self.index.clear() {
-                Ok(()) => self.transcript.push(Entry::System("index reset".into())),
-                Err(e) => {
-                    self.transcript
-                        .push(Entry::Error(format!("index reset failed: {e}")));
-                    return;
-                }
-            }
+        let reset = rest.contains(&"--reset");
+        let all = rest.contains(&"--all");
+        let roots: Vec<PathBuf> = if all {
+            self.index.all_roots()
+        } else {
+            vec![
+                rest.iter()
+                    .find(|s| !s.starts_with("--"))
+                    .map(|s| view.ctx.cwd_buf().join(s))
+                    .unwrap_or_else(|| view.ctx.cwd_buf()),
+            ]
+        };
+        if roots.is_empty() {
+            self.transcript.push(Entry::System(
+                "nothing to index: no root indexed yet and no [coder.index] roots".into(),
+            ));
+            return;
         }
-        self.transcript
-            .push(Entry::System(format!("indexing {} ...", path.display())));
-        match self.index.index_repo(&path) {
-            Ok(stats) => {
-                self.transcript.push(Entry::System(format!(
-                    "indexed {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} total | dir map: {} entries | {} ms",
-                    stats.files_indexed,
-                    stats.files_skipped,
-                    stats.files_walked,
-                    stats.chunks_added,
-                    stats.chunks_removed,
-                    self.index.chunk_count(),
-                    stats.dir_map_files,
-                    stats.elapsed_ms,
-                )));
+        let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+        self.transcript.push(Entry::System(format!(
+            "indexing {}{} ...",
+            names.join(", "),
+            if reset { " (index reset first)" } else { "" }
+        )));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let index = self.index.clone();
+        self.agents.rt().spawn_blocking(move || {
+            let _ = tx.send(run_manual_index(&index, &roots, reset));
+        });
+        self.manual_index_jobs.push(rx);
+    }
+
+    fn drain_manual_index_jobs(&mut self) {
+        if self.manual_index_jobs.is_empty() {
+            return;
+        }
+        let mut done = Vec::new();
+        self.manual_index_jobs.retain(|rx| match rx.try_recv() {
+            Ok(d) => {
+                done.push(Ok(d));
+                false
             }
-            Err(e) => self
-                .transcript
-                .push(Entry::Error(format!("index failed: {e}"))),
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                done.push(Err("index task dropped".to_string()));
+                false
+            }
+        });
+        for d in done {
+            match d {
+                Ok(d) => {
+                    for e in manual_index_lines(&d) {
+                        self.transcript.push(e);
+                    }
+                }
+                Err(e) => self
+                    .transcript
+                    .push(Entry::Error(format!("index failed: {e}"))),
+            }
         }
     }
 
@@ -2548,6 +2598,9 @@ impl ChatPane {
             return;
         }
         let q = rest.join(" ");
+        if self.index.needs_rebuild() {
+            self.transcript.push(Entry::System(STALE_INDEX_LINE.into()));
+        }
         let top_k = self.config.coder.top_k;
         // `Index::search` embeds the query through a blocking wrapper
         // (`embed_blocking`), which is a network or ONNX round-trip.
@@ -2596,19 +2649,8 @@ impl ChatPane {
                 Ok(hits) => {
                     self.transcript
                         .push(Entry::System(format!("{} hit(s) for `{q}`:", hits.len())));
-                    for h in hits {
-                        let preview: String = h
-                            .snippet
-                            .split('\n')
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(120)
-                            .collect();
-                        self.transcript.push(Entry::System(format!(
-                            "  {:.2}  {}:{}-{}  {}",
-                            h.score, h.path, h.start_line, h.end_line, preview
-                        )));
+                    for h in &hits {
+                        self.transcript.push(Entry::System(search_row(h)));
                     }
                 }
                 Err(e) => self
@@ -3030,8 +3072,9 @@ impl ChatPane {
                 .push(Entry::System(format!("  retrieval | {} hit(s):", hits.len())));
             for h in &hits {
                 self.transcript.push(Entry::System(format!(
-                    "    {:.2}  {}:{}-{}",
-                    h.score, h.path, h.start_line, h.end_line
+                    "    {:.2}  {}",
+                    h.score,
+                    h.row_label()
                 )));
             }
         }
@@ -4442,8 +4485,8 @@ impl ChatPane {
             "!transcripts         list saved transcripts",
             "!cancel              send session/cancel to every live agent session",
             "!clear               clear the chat transcript (sessions stay live)",
-            "!index [path] [--reset]  walk the repo, embed text files, persist for !search",
-            "!search <query>      cosine search the index, top-k snippets",
+            "!index [path|--all] [--reset]  index a root (--all: every indexed + [coder.index] roots)",
+            "!search <query>      hybrid search the index (vectors, full text, symbol names)",
             "!tree                show the directory map captured by the last !index",
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
@@ -6065,9 +6108,11 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
     }
 }
 
-/// RAG context for `text`: vector-search hits from the coder index,
-/// recency-blended, as one attachment. `None` when nothing matched or
-/// the search failed. Blocks on the embed — workers only.
+/// RAG context for `text`: the code index's hybrid hits (best first,
+/// recency-blended), cut to `[chat] rag_budget_tokens`, as one
+/// attachment. `None` when nothing matched, the search failed or not
+/// even the first chunk fits the budget. Blocks on the embed - workers
+/// only.
 fn rag_attachment(index: &Index, config: &Config, text: &str) -> Option<Attachment> {
     let top_k = config.chat.rag_top_k;
     if top_k == 0 || text.trim().is_empty() {
@@ -6077,46 +6122,174 @@ fn rag_attachment(index: &Index, config: &Config, text: &str) -> Option<Attachme
         Ok(h) if !h.is_empty() => h,
         _ => return None,
     };
-    // Recency boost: blend cosine score with a half-life decay
-    // over file mtime. `repo_root` is the indexed root captured
-    // at `!index` time; `path` is repo-relative.
     let weight = config.chat.rag_recency_weight.clamp(0.0, 1.0);
     let half_life = config.chat.rag_recency_half_life_days;
+    let ranked = rank_for_rag(hits, weight, &|h| {
+        if half_life > 0.0 {
+            file_recency_score(&h.abs_path(), half_life)
+        } else {
+            0.0
+        }
+    });
+    rag_body(text, &ranked, config.chat.rag_budget_tokens)
+}
+
+/// `hits` (in the index's hybrid order) re-ranked with the recency
+/// boost: `(1 - weight) * fused' + weight * recency(h)`, where `fused'`
+/// is the fused score over the list's best (so 1.0 for the top hit).
+/// The fused score, not the cosine: a hit only the full-text side found
+/// has cosine 0, and an exact-name hit must stay first. Stable, so with
+/// no weight the hybrid order is kept as it came.
+fn rank_for_rag(
+    hits: Vec<kludge_agents::index::Hit>,
+    weight: f32,
+    recency: &dyn Fn(&kludge_agents::index::Hit) -> f32,
+) -> Vec<kludge_agents::index::Hit> {
+    let best = hits.iter().map(|h| h.fused).fold(0.0f32, f32::max);
     let mut scored: Vec<(f32, kludge_agents::index::Hit)> = hits
         .into_iter()
         .map(|h| {
-            let blended = if weight > 0.0 && half_life > 0.0 {
-                let recency =
-                    file_recency_score(&PathBuf::from(&h.repo_root).join(&h.path), half_life);
-                // Linear blend: (1−w) × cosine + w × recency
-                (1.0 - weight) * h.score + weight * recency
+            let base = if best > 0.0 { h.fused / best } else { h.score };
+            let blended = if weight > 0.0 {
+                (1.0 - weight) * base + weight * recency(&h)
             } else {
-                h.score
+                base
             };
             (blended, h)
         })
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().map(|(_, h)| h).collect()
+}
 
-    let mut body = String::with_capacity(1024);
-    body.push_str(
-        "Relevant kludge source chunks (vector search results, most-similar first). \
-         Use these to ground answers about the codebase in actual code.\n\n",
+/// Estimated tokens in `s`: `chars / 3.5`, rounded up.
+fn est_tokens(s: &str) -> usize {
+    (s.chars().count() * 2).div_ceil(7)
+}
+
+/// The header line of a chunk in the RAG attachment:
+/// `--- repo/path:start-end  kind qualname ---`.
+fn rag_header(h: &kludge_agents::index::Hit) -> String {
+    match h.symbol_label() {
+        Some(l) => format!("--- {}/{}  {l} ---", h.repo_name(), h.location()),
+        None => format!("--- {}/{} ---", h.repo_name(), h.location()),
+    }
+}
+
+/// The RAG attachment over `ranked`: chunks in order until the next
+/// would take the body past `budget` estimated tokens (0 = no cap).
+fn rag_body(text: &str, ranked: &[kludge_agents::index::Hit], budget: usize) -> Option<Attachment> {
+    let mut body = String::from(
+        "Relevant source chunks from the code index (vectors, full text and the \
+         symbols the question names; best first). Use these to ground answers \
+         about the codebase in actual code.\n\n",
     );
-    for (rank_score, hit) in &scored {
-        body.push_str(&format!(
-            "--- {}:{}-{} (score {:.3}) ---\n",
-            hit.path, hit.start_line, hit.end_line, rank_score
-        ));
-        body.push_str(&hit.snippet);
-        if !body.ends_with('\n') {
-            body.push('\n');
+    let mut used = 0;
+    for hit in ranked {
+        let mut piece = rag_header(hit);
+        piece.push('\n');
+        piece.push_str(&hit.snippet);
+        if !piece.ends_with('\n') {
+            piece.push('\n');
         }
-        body.push('\n');
+        piece.push('\n');
+        if budget > 0 && est_tokens(&body) + est_tokens(&piece) > budget {
+            break;
+        }
+        body.push_str(&piece);
+        used += 1;
+    }
+    if used == 0 {
+        return None;
     }
     let preview: String = text.chars().take(60).collect();
-    let label = format!("RAG ({} hits for: {})", scored.len(), preview);
+    let label = if used < ranked.len() {
+        format!(
+            "RAG ({used} of {} hits, {budget}-token budget, for: {preview})",
+            ranked.len()
+        )
+    } else {
+        format!("RAG ({used} hits for: {preview})")
+    };
     Some(Attachment::Text { label, body })
+}
+
+/// One `!search` result row: `score  repo/path:start-end  kind qualname`,
+/// the snippet's first line in place of the symbol when the chunk has
+/// none.
+pub(crate) fn search_row(h: &kludge_agents::index::Hit) -> String {
+    let tail = h.symbol_label().unwrap_or_else(|| {
+        h.snippet
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect()
+    });
+    format!(
+        "  {:.2}  {}/{}  {tail}",
+        h.score,
+        h.repo_name(),
+        h.location()
+    )
+}
+
+/// The `!index` run itself (blocking: a worker): the reset when asked,
+/// then each root in order.
+fn run_manual_index(index: &Index, roots: &[PathBuf], reset: bool) -> ManualIndexDone {
+    let reset = reset.then(|| index.clear());
+    let runs = if matches!(reset, Some(Err(_))) {
+        Vec::new()
+    } else {
+        index.index_all(roots, &|_, _| {})
+    };
+    ManualIndexDone {
+        reset,
+        runs,
+        total_chunks: index.chunk_count(),
+        stale: index.needs_rebuild(),
+    }
+}
+
+/// The transcript lines for a finished `!index` run.
+fn manual_index_lines(d: &ManualIndexDone) -> Vec<Entry> {
+    let mut out = Vec::new();
+    match &d.reset {
+        Some(Ok(())) => out.push(Entry::System("index reset".into())),
+        Some(Err(e)) => {
+            out.push(Entry::Error(format!("index reset failed: {e}")));
+            return out;
+        }
+        None => {}
+    }
+    for (root, res) in &d.runs {
+        out.push(match res {
+            Ok(st) => Entry::System(format!(
+                "indexed {}: {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} symbol(s), {} edge(s) | dir map: {} entries | {} ms",
+                root.display(),
+                st.files_indexed,
+                st.files_skipped,
+                st.files_walked,
+                st.chunks_added,
+                st.chunks_removed,
+                st.symbols,
+                st.edges,
+                st.dir_map_files,
+                st.elapsed_ms,
+            )),
+            Err(e) => Entry::Error(format!("index failed for {}: {e}", root.display())),
+        });
+    }
+    out.push(Entry::System(format!(
+        "{} chunk(s) in the index",
+        d.total_chunks
+    )));
+    if d.stale {
+        out.push(Entry::System(STALE_INDEX_LINE.into()));
+    }
+    out
 }
 
 /// Recency score in `[0.0, 1.0]` for a file given its current
@@ -6297,6 +6470,221 @@ mod child_env_tests {
         assert_eq!(
             run(session_sh("echo ${KLUDGE_CODER_T-none}", None, &[])),
             "none"
+        );
+    }
+}
+
+#[cfg(test)]
+mod kg_chat_tests {
+    use super::*;
+    use kludge_agents::index::Hit;
+    use std::time::{Duration, Instant};
+
+    fn hit(path: &str, symbol: Option<(&str, &str)>, snippet: &str, score: f32, fused: f32) -> Hit {
+        Hit {
+            repo_root: "/src/api".into(),
+            path: path.into(),
+            start_line: 1,
+            end_line: 3,
+            score,
+            snippet: snippet.into(),
+            symbol: symbol.map(|(_, q)| q.to_string()),
+            kind: symbol.map(|(k, _)| k.to_string()),
+            fused,
+        }
+    }
+
+    fn body_of(a: &Attachment) -> (&str, &str) {
+        match a {
+            Attachment::Text { label, body } => (label, body),
+            _ => panic!("not text"),
+        }
+    }
+
+    /// The attachment stops before the chunk that would pass the budget
+    /// (headers counted), names the symbol in the header, and `0` is no
+    /// cap.
+    #[test]
+    fn rag_attachment_stops_at_the_budget_and_names_the_symbol() {
+        let chunk = "x".repeat(700); // 200 tokens
+        let ranked = vec![
+            hit(
+                "users.py",
+                Some(("method", "UserRepo.find")),
+                &chunk,
+                0.8,
+                1.0,
+            ),
+            hit("notes.md", None, &chunk, 0.7, 0.5),
+            hit("main.py", Some(("function", "main")), &chunk, 0.6, 0.4),
+        ];
+        let (label, body) = {
+            let a = rag_body("find a user", &ranked, 500).unwrap();
+            let (l, b) = body_of(&a);
+            (l.to_string(), b.to_string())
+        };
+        assert!(
+            body.contains("--- api/users.py:1-3  method UserRepo.find ---\n"),
+            "{body}"
+        );
+        assert!(body.contains("--- api/notes.md:1-3 ---\n"), "{body}");
+        assert!(!body.contains("main.py"), "the third would pass 500 tokens");
+        assert!(est_tokens(&body) <= 500);
+        assert_eq!(
+            label,
+            "RAG (2 of 3 hits, 500-token budget, for: find a user)"
+        );
+        let a = rag_body("q", &ranked, 0).unwrap();
+        assert!(
+            body_of(&a)
+                .1
+                .contains("--- api/main.py:1-3  function main ---")
+        );
+        assert_eq!(body_of(&a).0, "RAG (3 hits for: q)");
+        // Not even the first fits: no attachment.
+        assert!(rag_body("q", &ranked, 100).is_none());
+        assert_eq!(est_tokens("abcdefg"), 2);
+    }
+
+    /// The RAG order is the hybrid one: a full-text-only hit (cosine 0)
+    /// with the best fused score stays first, recency only re-ranks on
+    /// top of fused.
+    #[test]
+    fn rag_ranks_by_fused_then_recency() {
+        let hits = vec![
+            hit("named.py", Some(("function", "load_user")), "", 0.0, 1.03),
+            hit("near.py", None, "", 0.9, 0.032),
+            hit("far.py", None, "", 0.8, 0.016),
+        ];
+        let order = |v: Vec<Hit>| v.into_iter().map(|h| h.path).collect::<Vec<_>>();
+        assert_eq!(
+            order(rank_for_rag(hits.clone(), 0.0, &|_| 0.0)),
+            vec!["named.py", "near.py", "far.py"]
+        );
+        // A fresh far.py overtakes near.py, never the named hit.
+        let fresh = |h: &Hit| if h.path == "far.py" { 1.0 } else { 0.0 };
+        assert_eq!(
+            order(rank_for_rag(hits, 0.25, &fresh)),
+            vec!["named.py", "far.py", "near.py"]
+        );
+    }
+
+    #[test]
+    fn a_search_row_shows_the_repo_the_range_and_the_symbol() {
+        let h = hit(
+            "users.py",
+            Some(("method", "UserRepo.find")),
+            "def find():",
+            0.53,
+            1.0,
+        );
+        assert_eq!(
+            search_row(&h),
+            "  0.53  api/users.py:1-3  method UserRepo.find"
+        );
+        let h = hit("notes.md", None, "  # Users\nmore", 0.4, 0.5);
+        assert_eq!(search_row(&h), "  0.40  api/notes.md:1-3  # Users");
+    }
+
+    fn services(cfg: Config) -> Arc<crate::app::Services> {
+        crate::app::test_support::test_services_with_embed(
+            cfg,
+            Arc::new(kludge_agents::embeddings::EmbeddingClient::with_fake_model(
+                Duration::ZERO,
+                Duration::ZERO,
+            )),
+        )
+    }
+
+    fn repo(tag: &str) -> PathBuf {
+        let r = crate::search::test_dir(tag);
+        std::fs::write(r.join("a.py"), "def load_user(uid):\n    return uid\n").unwrap();
+        kludge_agents::index::canonical_root(&r)
+    }
+
+    /// Tick the shared pane until `needle` is in its transcript.
+    fn wait_for(s: &crate::app::Services, view: &mut ChatView, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut chat = s.chat.lock().unwrap_or_else(|e| e.into_inner());
+            chat.tick(view);
+            if chat.transcript_contains(needle) {
+                return;
+            }
+            drop(chat);
+            assert!(Instant::now() < deadline, "never saw `{needle}`");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `!index --all` covers the indexed root and `[coder.index] roots`
+    /// on a worker; `!search` rows name the symbol; a 4.x index gets the
+    /// rebuild line.
+    #[test]
+    fn index_all_search_rows_and_the_stale_line() {
+        let a = repo("chat-kg-a");
+        let b = repo("chat-kg-b");
+        let mut cfg = Config::default();
+        cfg.coder.index.roots = vec![b.display().to_string()];
+        let s = services(cfg);
+        s.index.index_repo(&a).unwrap();
+        let mut view = ChatView::new(SessionCtx::new(a.clone(), "sh".into()), None);
+        s.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external("index --all", &mut view);
+        wait_for(&s, &mut view, "chunk(s) in the index");
+        {
+            let chat = s.chat.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(chat.transcript_contains(&format!("indexed {}: 0 file(s)", a.display())));
+            assert!(chat.transcript_contains(&format!("indexed {}: 1 file(s)", b.display())));
+            assert!(!chat.transcript_contains(STALE_INDEX_LINE));
+        }
+        let name = a.file_name().unwrap().to_str().unwrap().to_string();
+        s.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external("search load_user", &mut view);
+        wait_for(
+            &s,
+            &mut view,
+            &format!("  {name}/a.py:1-2  function load_user"),
+        );
+
+        // A 4.x index: the rebuild line on `!search`.
+        s.kv.delete("kg/meta", b"index_version").unwrap();
+        assert!(s.index.needs_rebuild());
+        s.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external("search load_user", &mut view);
+        assert!(
+            s.chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .transcript_contains(STALE_INDEX_LINE)
+        );
+    }
+
+    /// `rag_attachment` over a real index: the definition the question
+    /// names leads, under its symbol header.
+    #[test]
+    fn rag_attachment_over_the_index_leads_with_the_named_symbol() {
+        let a = repo("chat-kg-rag");
+        std::fs::write(
+            a.join("b.py"),
+            "def render(page):\n    return page\n\n\ndef other():\n    return 2\n",
+        )
+        .unwrap();
+        let s = services(Config::default());
+        s.index.index_repo(&a).unwrap();
+        let att =
+            rag_attachment(&s.index, &Config::default(), "where is load_user defined").unwrap();
+        let (_, body) = body_of(&att);
+        let first = body.lines().find(|l| l.starts_with("--- ")).unwrap();
+        assert!(
+            first.ends_with("/a.py:1-2  function load_user ---"),
+            "{first}"
         );
     }
 }

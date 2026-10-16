@@ -125,9 +125,12 @@ glyph guard's `db:delete-confirm` / `db:drop-name-form` states in
 
 `v` overlays a `vector>` prompt in the Entries column. Type a
 query; `Enter` runs `Index::search(query, top_k)` on the tokio
-runtime (default `top_k = 10`) and switches to a results list
-ranked by cosine score. Each hit shows `score · path:start-end`;
-the Detail pane shows the chunk's snippet plus its score. `M`
+runtime (default `top_k = 10`) and switches to a results list in
+the index's hybrid order (vectors + full text + exact symbol names,
+5.0). Each hit shows `score  kind qualname  path:start-end` (`score
+path:start-end` for a chunk that is no symbol; `vector_row`, test
+`vector_row_tests::a_vector_row_names_the_symbol`); the Detail pane's
+title names the symbol too, its body is the chunk's snippet. `M`
 doubles K and re-runs (10 → 20 → 40 …, capped at 200). `Enter`
 resolves the hit's relative `path` to absolute via the chunks
 tree's recorded `repo_root` and emits `OpenInEditorTab` so the chat
@@ -177,7 +180,8 @@ JSON (it parses) opens pretty-printed by `kludge_buffer::json::pretty`
 `not editable: <why>` on the status line: not text (`not text (N
 bytes)`); a whole table (`refused_table`, checked before any row):
 `kludge_agents::index::INDEX_TABLES` (`coder/index/chunks`,
-`coder/index/meta`: `derived from files: re-run !index`),
+`coder/index/meta` and the 5.0 `kg/symbols`, `kg/names`, `kg/edges`,
+`kg/meta`: `derived from files: re-run !index`),
 `kludge_storage::NOTES_TABLE` (`edit in the Notes view (1)`: the Notes
 view keeps the embedding in step), `cloud/creds` (secret temporary
 credentials); `cloud/valkey` without a writer (the Cloud tab not

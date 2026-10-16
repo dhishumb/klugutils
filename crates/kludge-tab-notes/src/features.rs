@@ -354,7 +354,7 @@ impl NotesTab {
                     vec![
                         Span::raw("  "),
                         Span::styled(
-                            format!("{}:{}-{}", c.label, c.start_line, c.end_line),
+                            crate::related::code_row(c),
                             Style::default().fg(Color::LightGreen),
                         ),
                         Span::styled(format!("  {}", pct(c.score)), dim),

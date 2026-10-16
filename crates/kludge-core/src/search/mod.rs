@@ -501,7 +501,7 @@ impl SearchModal {
         if self.parsed.text.trim().chars().count() < semantic::MIN_CHARS {
             return Some("type 3+ characters for a semantic search".into());
         }
-        let loading = self.deps.index.embedder().is_loading();
+        let loading = self.deps.embed.is_loading();
         if self.sem.rx.is_some() && loading {
             return Some(kludge_agents::embeddings::LOADING_STATUS.into());
         }
@@ -1411,16 +1411,12 @@ mod tests {
         let embed = std::sync::Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
             cfg.router.embeddings.clone(),
         ));
-        let index = std::sync::Arc::new(
-            kludge_agents::index::Index::open(
-                db.clone(),
-                db,
-                embed,
-                rt.handle().clone(),
-                cfg.coder.index.clone(),
-            )
-            .unwrap(),
-        );
+        let index = std::sync::Arc::new(kludge_agents::index::Index::new(
+            db.clone(),
+            db,
+            kludge_agents::embeddings::KgEmbedder::shared(embed, rt.handle().clone()),
+            cfg.coder.index.clone(),
+        ));
         eprintln!(
             "semantic backend={:?} chunks={}",
             cfg.router.embeddings.backend,
@@ -1680,6 +1676,7 @@ mod tests {
             end_line: 9,
             score: 0.5,
             snippet: String::new(),
+            ..Default::default()
         }];
         match m.handle_key(key(KeyCode::Enter)) {
             SearchKeyOutcome::Open(t) => {

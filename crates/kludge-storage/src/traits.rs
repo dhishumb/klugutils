@@ -94,6 +94,35 @@ pub trait KvStore: Send + Sync {
         Ok(keys.len())
     }
 
+    /// Every (key, value) of `table` whose key starts with `prefix`, in
+    /// key order.
+    fn iter_prefix(&self, table: &str, prefix: &[u8]) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .iter(table, 0, usize::MAX)?
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .collect())
+    }
+
+    /// Write many rows of `table` (one transaction where the backend has
+    /// them).
+    fn put_many(&self, table: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> StorageResult<()> {
+        for (k, v) in rows {
+            self.put(table, k, v)?;
+        }
+        Ok(())
+    }
+
+    /// Delete the rows `keys` of `table` (one transaction where the
+    /// backend has them). Returns the number deleted.
+    fn delete_many(&self, table: &str, keys: &[Vec<u8>]) -> StorageResult<usize> {
+        let mut n = 0;
+        for k in keys {
+            n += self.delete_row(table, k)?;
+        }
+        Ok(n)
+    }
+
     /// Remove `table` entirely (its rows and its registration). Callers
     /// guard the tables that hold the user's config.
     fn drop_table(&self, table: &str) -> StorageResult<()> {
@@ -244,4 +273,11 @@ pub trait TextSearch: Send + Sync {
     /// Up to `limit` rows matching every word of `query` (each word also
     /// as a prefix), best first. An empty query matches nothing.
     fn search(&self, table: &str, query: &str, limit: usize) -> StorageResult<Vec<TextHit>>;
+
+    /// Like [`TextSearch::search`], but a row matching *any* word of
+    /// `query` is a hit, ranked by BM25 (the rows matching more, and
+    /// rarer, words first). Defaults to `search`.
+    fn search_any(&self, table: &str, query: &str, limit: usize) -> StorageResult<Vec<TextHit>> {
+        self.search(table, query, limit)
+    }
 }

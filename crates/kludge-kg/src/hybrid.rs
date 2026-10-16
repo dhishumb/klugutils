@@ -1,0 +1,414 @@
+//! Hybrid search: the vector list (cosine) and the full-text list
+//! (`fts_kg_chunks`, BM25 over path / symbol / content) fused by
+//! reciprocal rank, then the chunks of a symbol the query names exactly
+//! lifted to the top.
+
+use std::collections::{HashMap, HashSet};
+
+use kludge_storage::KG_CHUNKS_TEXT;
+
+use crate::index::{CHUNKS_TREE, ChunkPayload, Hit, Index, MAX_FILTERED_FETCH};
+
+/// The `k` in reciprocal-rank fusion: `1 / (K + rank)`.
+const RRF_K: f32 = 60.0;
+/// Added to the fused score of a chunk tagged with a symbol the query
+/// names exactly: it outranks any fusion score (at most 2 / 61).
+const NAME_BOOST: f32 = 1.0;
+/// Names looked up per query, at most.
+const MAX_NAMED: usize = 8;
+
+/// Words a query is full of that say nothing about code.
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do",
+    "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its",
+    "me", "my", "no", "not", "of", "on", "or", "our", "should", "so", "some", "such", "than",
+    "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "to", "too",
+    "up", "us", "was", "we", "were", "what", "when", "where", "which", "while", "who", "why",
+    "will", "with", "would", "you", "your", "all", "any", "about", "also", "just", "only", "very",
+    "here", "show", "find", "get", "code", "file", "files", "use", "used", "using", "make", "work",
+    "works", "does", "done",
+];
+
+fn is_stop(w: &str) -> bool {
+    STOP_WORDS.contains(&w.to_lowercase().as_str())
+}
+
+/// The words of `query` worth a full-text match (stop words and single
+/// letters dropped), space-joined.
+fn text_terms(query: &str) -> String {
+    query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| w.chars().count() >= 2 && !is_stop(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The identifiers `query` names (`[A-Za-z_][A-Za-z0-9_.]*`, three
+/// characters or more, not a stop word), in order, once each.
+fn identifiers(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
+        let t = raw.trim_matches('.');
+        let ok = t.len() >= 3
+            && t.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && !is_stop(t);
+        if ok && !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+        if out.len() >= MAX_NAMED {
+            break;
+        }
+    }
+    out
+}
+
+/// A hit with its chunk id.
+type Cand = (String, Hit);
+
+impl Index {
+    /// The `top_k` best chunks for `query`: vector and full-text lists
+    /// fused (see the module doc). Blocks on the embed: workers only.
+    pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<Hit>, String> {
+        self.search_where(query, top_k, top_k * 4, &|_| true)
+    }
+
+    /// The same as [`Index::search`]: the vector + full-text + exact-name
+    /// search covers what the symbol-mining second hop did (kept for the
+    /// `!agent` callers; `[coder] multihop_retrieval` is ignored).
+    pub fn search_multihop(&self, query: &str, top_k: usize) -> Result<Vec<Hit>, String> {
+        self.search(query, top_k)
+    }
+
+    /// Up to `want` hits that pass `accept` (a root / path filter), best
+    /// first. Embeds once; both lists are filtered (each widening, x4
+    /// per round up to [`MAX_FILTERED_FETCH`], until it holds
+    /// `max(4 * want, fetch)` accepted hits or the table runs out) - so a
+    /// small root in a store holding several big ones still fills its
+    /// page.
+    pub fn search_where(
+        &self,
+        query: &str,
+        want: usize,
+        fetch: usize,
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Result<Vec<Hit>, String> {
+        if want == 0 {
+            return Ok(Vec::new());
+        }
+        let q = self.embedder.embed(query)?;
+        let pool = (want * 4).max(fetch).max(1);
+        let vec = self.vector_candidates(&q, pool, fetch.max(want), accept)?;
+        let text = self.text_candidates(query, pool, accept);
+        let named = self.named_chunks(query, &vec, &text, accept);
+        Ok(fuse(vec, text, named, want))
+    }
+
+    /// Up to `pool` vector hits that pass `accept`, nearest first; the
+    /// first round fetches `first`.
+    pub(crate) fn vector_candidates(
+        &self,
+        q: &[f32],
+        pool: usize,
+        first: usize,
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Result<Vec<Cand>, String> {
+        let mut k = first.max(pool).min(MAX_FILTERED_FETCH);
+        loop {
+            let raw = self
+                .vec
+                .search(CHUNKS_TREE, q, k)
+                .map_err(|e| format!("vec search: {e}"))?;
+            let got = raw.len();
+            let kept: Vec<Cand> = raw
+                .into_iter()
+                .filter_map(|h| {
+                    let p = serde_json::from_value::<ChunkPayload>(h.payload).ok()?;
+                    Some((h.id, p.into_hit(1.0 - h.distance)))
+                })
+                .filter(|(_, h)| accept(h))
+                .take(pool)
+                .collect();
+            if kept.len() >= pool || got < k || k >= MAX_FILTERED_FETCH {
+                return Ok(kept);
+            }
+            k = (k * 4).min(MAX_FILTERED_FETCH);
+        }
+    }
+
+    /// Up to `pool` full-text hits that pass `accept`, best first (empty
+    /// without a full-text index, or with nothing worth matching).
+    fn text_candidates(
+        &self,
+        query: &str,
+        pool: usize,
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Vec<Cand> {
+        let Some(ts) = self.text() else {
+            return Vec::new();
+        };
+        let terms = text_terms(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let mut limit = pool.min(MAX_FILTERED_FETCH);
+        loop {
+            let hits = ts
+                .search_any(KG_CHUNKS_TEXT, &terms, limit)
+                .unwrap_or_default();
+            let got = hits.len();
+            let kept: Vec<Cand> = hits
+                .into_iter()
+                .filter_map(|t| self.chunk_hit(&t.id))
+                .filter(|(_, h)| accept(h))
+                .take(pool)
+                .collect();
+            if kept.len() >= pool || got < limit || limit >= MAX_FILTERED_FETCH {
+                return kept;
+            }
+            limit = (limit * 4).min(MAX_FILTERED_FETCH);
+        }
+    }
+
+    fn chunk_hit(&self, id: &str) -> Option<Cand> {
+        let v = self.kv.get(CHUNKS_TREE, id.as_bytes()).ok().flatten()?;
+        let p = serde_json::from_slice::<ChunkPayload>(&v).ok()?;
+        Some((id.to_string(), p.into_hit(0.0)))
+    }
+
+    /// The `(repo, path, qualname)` of every symbol a query identifier
+    /// names exactly (qualname first, else name), and the accepted
+    /// chunks tagged with one of them that neither list holds.
+    fn named_chunks(
+        &self,
+        query: &str,
+        vec: &[Cand],
+        text: &[Cand],
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Named {
+        let mut named = Named::default();
+        for tok in identifiers(query) {
+            let mut found = self.named(b'q', &tok, None);
+            if found.is_empty() {
+                found = self.named(b'n', &tok, None);
+            }
+            for (_, sym) in found {
+                if let Some(s) = sym {
+                    named.symbols.insert((s.repo, s.path, s.qualname));
+                }
+            }
+        }
+        if named.symbols.is_empty() {
+            return named;
+        }
+        let have: HashSet<&str> = vec.iter().chain(text).map(|(id, _)| id.as_str()).collect();
+        let tagged = |h: &Hit| {
+            h.symbol.as_ref().is_some_and(|q| {
+                named
+                    .symbols
+                    .contains(&(h.repo_root.clone(), h.path.clone(), q.clone()))
+            })
+        };
+        let covered: HashSet<(String, String, String)> = vec
+            .iter()
+            .chain(text)
+            .filter(|(_, h)| tagged(h))
+            .filter_map(|(_, h)| Some((h.repo_root.clone(), h.path.clone(), h.symbol.clone()?)))
+            .collect();
+        let Some(ts) = self.text() else {
+            return named;
+        };
+        let mut extra = Vec::new();
+        for key in named.symbols.iter().filter(|k| !covered.contains(*k)) {
+            for t in ts.search(KG_CHUNKS_TEXT, &key.2, 50).unwrap_or_default() {
+                if have.contains(t.id.as_str()) || extra.iter().any(|(id, _): &Cand| *id == t.id) {
+                    continue;
+                }
+                if let Some((id, h)) = self.chunk_hit(&t.id)
+                    && h.repo_root == key.0
+                    && h.path == key.1
+                    && h.symbol.as_deref() == Some(key.2.as_str())
+                    && accept(&h)
+                {
+                    extra.push((id, h));
+                }
+            }
+        }
+        named.extra = extra;
+        named
+    }
+}
+
+#[derive(Default)]
+struct Named {
+    symbols: HashSet<(String, String, String)>,
+    /// Their chunks neither list found.
+    extra: Vec<Cand>,
+}
+
+/// Reciprocal-rank fusion of the two lists, the named symbols' chunks
+/// lifted, best `want` first (ties by cosine).
+fn fuse(vec: Vec<Cand>, text: Vec<Cand>, named: Named, want: usize) -> Vec<Hit> {
+    let mut by_id: HashMap<String, Hit> = HashMap::new();
+    // The named chunks no list found rank by their name alone.
+    for (list, ranked) in [(vec, true), (text, true), (named.extra, false)] {
+        for (rank, (id, h)) in list.into_iter().enumerate() {
+            let score = h.score;
+            let e = by_id.entry(id).or_insert(Hit { fused: 0.0, ..h });
+            if ranked {
+                e.fused += 1.0 / (RRF_K + rank as f32 + 1.0);
+            }
+            e.score = e.score.max(score);
+        }
+    }
+    let mut out: Vec<Hit> = by_id.into_values().collect();
+    for h in &mut out {
+        let lifted = h.symbol.as_ref().is_some_and(|q| {
+            named
+                .symbols
+                .contains(&(h.repo_root.clone(), h.path.clone(), q.clone()))
+        });
+        if lifted {
+            h.fused += NAME_BOOST;
+        }
+    }
+    out.sort_by(|a, b| {
+        b.fused
+            .partial_cmp(&a.fused)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then_with(|| a.path.cmp(&b.path))
+            .then(a.start_line.cmp(&b.start_line))
+    });
+    out.truncate(want);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::canonical_root;
+    use crate::index::test_support::{index, repo};
+
+    #[test]
+    fn query_words_and_identifiers() {
+        assert_eq!(text_terms("where is the user loaded?"), "user loaded");
+        assert_eq!(
+            identifiers("why does UserRepo.find call load_user and x"),
+            vec!["UserRepo.find", "call", "load_user"]
+        );
+        assert!(identifiers("1abc").is_empty());
+    }
+
+    /// Six chunks share most query words with the fake embedder, so
+    /// the vector list ranks `lookup_account` after them; the query names
+    /// it, and it comes first.
+    #[test]
+    fn a_query_naming_a_symbol_puts_its_chunk_first() {
+        let (ix, _db) = index();
+        let words = "fetch the user record now please and then stop when it is done";
+        let filler = format!("    return '{words}'\n");
+        let mut files: Vec<(String, String)> = (0..6)
+            .map(|i| (format!("f{i}.py"), format!("def f{i}():\n{filler}")))
+            .collect();
+        files.push((
+            "e.py".into(),
+            "def lookup_account(n):\n    return n\n".into(),
+        ));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let r = repo("named", &refs);
+        ix.index_repo(&r).unwrap();
+        let q = format!("{words} lookup_account");
+        let q = q.as_str();
+        // The vector list alone: lookup_account is fourth or later.
+        let qv = ix.embedder.embed(q).unwrap();
+        let vec_only = ix.vector_candidates(&qv, 20, 20, &|_| true).unwrap();
+        let pos = vec_only
+            .iter()
+            .position(|(_, h)| h.symbol.as_deref() == Some("lookup_account"));
+        assert!(
+            pos.is_none_or(|p| p >= 3),
+            "the fake must rank it low: {pos:?}"
+        );
+        let hits = ix.search(q, 3).unwrap();
+        assert_eq!(
+            hits[0].symbol.as_deref(),
+            Some("lookup_account"),
+            "{hits:?}"
+        );
+        assert_eq!(hits[0].kind.as_deref(), Some("function"));
+        assert!(hits[0].fused > 1.0);
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A word only the full-text index finds: every chunk's embedded
+    /// header says `function`, so the vector list is full of near ties
+    /// and the long chunk holding the rare word ranks low in it; the
+    /// full-text list puts it first, and it reaches the top k.
+    #[test]
+    fn a_term_only_full_text_finds_reaches_the_top_k() {
+        let (ix, _db) = index();
+        let mut files: Vec<(String, String)> = (0..30)
+            .map(|i| (format!("f{i}.py"), format!("def f{i}():\n    return {i}\n")))
+            .collect();
+        let words: String = (0..60).map(|i| format!(" w{i}")).collect();
+        files.push((
+            "zz.py".into(),
+            format!("def unrelated():\n    x = 'kafkaesque{words}'\n    return x\n"),
+        ));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let r = repo("ftsonly", &refs);
+        ix.index_repo(&r).unwrap();
+        let q = "function kafkaesque";
+        let qv = ix.embedder.embed(q).unwrap();
+        let vec_only = ix.vector_candidates(&qv, 5, 5, &|_| true).unwrap();
+        assert!(
+            vec_only.iter().all(|(_, h)| h.path != "zz.py"),
+            "{vec_only:?}"
+        );
+        let hits = ix.search(q, 5).unwrap();
+        assert!(hits.iter().any(|h| h.path == "zz.py"), "{hits:?}");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// The root filter applies to both lists and to the named chunks.
+    #[test]
+    fn the_repo_filter_applies_to_both_lists() {
+        let (ix, _db) = index();
+        let a = repo(
+            "fa",
+            &[("a.py", "def load_user(uid):\n    return 'kafkaesque'\n")],
+        );
+        let b = repo(
+            "fb",
+            &[("b.py", "def load_user(uid):\n    return 'kafkaesque'\n")],
+        );
+        ix.index_repo(&a).unwrap();
+        ix.index_repo(&b).unwrap();
+        let ca = canonical_root(&a);
+        let hits = ix
+            .search_where("load_user kafkaesque", 5, 5, &|h| {
+                h.abs_path().starts_with(&ca)
+            })
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter().all(|h| h.abs_path().starts_with(&ca)),
+            "{hits:?}"
+        );
+        let both = ix.search("load_user kafkaesque", 5).unwrap();
+        assert_eq!(both.len(), 2);
+        let _ = (std::fs::remove_dir_all(a), std::fs::remove_dir_all(b));
+    }
+}

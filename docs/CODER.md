@@ -10,7 +10,7 @@ nice-to-haves remain.
 
 | Slice                                  | Status         | Surface area                                       |
 | -------------------------------------- | -------------- | -------------------------------------------------- |
-| Phase A — RAG indexing                 | ✅ done        | `!index` / `!search`, the store's `coder/index/*`  |
+| Phase A — RAG indexing                 | ✅ done (hybrid, 5.0) | `!index` / `!search` / `kludge kg`: symbols, item-shaped chunks, hybrid search (vectors + full text + exact symbol names), `uses` edges - the `kludge-kg` crate, the store's `coder/index/*` and `kg/*` |
 | Phase A.5 — vector search              | ✅ done (sqlite-vec, 4.0) | Exact cosine KNN in a `vec0` table (LanceDB's ANN in v1-v3). The `instant-distance` HNSW from the v0 era is gone. |
 | Phase B — Rules layer                  | ✅ done        | `rules.toml` (user + project), `!rules`, `!lint`   |
 | Phase C — Coder scaffolding            | ✅ done        | `Coder { roles, test cmd resolution }`             |
@@ -19,7 +19,7 @@ nice-to-haves remain.
 | Phase E v2 polish                      | ✅ done        | auto test cmd + retry, reviewer pass, `!skip`      |
 | Phase F — Documentation                | ✅ done        | this doc + `guides/coder.md` / `indexing.md` / `rules.md` |
 | Store swap                             | ✅ done (v1, 4.0) | Single embedded store backs KV + vector tables (+ full text since 4.0: SQLite) |
-| RAG 8/5 — Multi-hop retrieval          | ✅ done        | Symbol mining + re-embed + merge; opt-out via `[coder] multihop_retrieval` |
+| RAG 8/5 — Multi-hop retrieval          | superseded (5.0) | The hybrid search's exact-name lift covers it; `search_multihop` is an alias of `search` and `[coder] multihop_retrieval` is ignored |
 | Coder 12/2 — Resumable runs            | ✅ done        | `coder/runs` checkpoints; `!resume [id]`           |
 | Coder 12/5 — AST-based lints (Rust)    | ✅ done        | `ast = "rust/unwrap-call"` / `"rust/panic-macro"`; tree-sitter for other langs queued |
 | Coder 12/6 — Concurrent step execution | ◐ partial     | DAG analysis + `!plan-deps` shipped; actual concurrent dispatch deferred (needs multi-stream agents) |
@@ -91,15 +91,20 @@ behind the same `VectorStore` trait is one file.
 
 ## Phases
 
-### Phase A — RAG indexing  · DONE
-- `kludge-agents/src/index.rs` walks the repo (gitignore-aware via
-  the `ignore` crate), chunks text files into overlapping windows,
-  embeds each chunk via the shared `EmbeddingClient`, and upserts
-  into the `coder/index/chunks` vector table (id + embedding +
-  payload JSON) and `coder/index/meta` KV table
-  (mtime + chunk-id list + persisted directory map).
-- Chat commands: `!index [path] [--reset]`, `!search <query>`,
-  `!tree`.
+### Phase A — RAG indexing  · DONE (hybrid since 5.0)
+- `kludge-kg` (`index.rs`; it lived in `kludge-agents` until 5.0,
+  which still re-exports it) walks the repo (gitignore-aware via
+  the `ignore` crate), scans each file's symbols, cuts one chunk per
+  declaration (windows for what no symbol covers), embeds each through
+  the `Embedder` trait (kludge-agents' `KgEmbedder` over the shared
+  `EmbeddingClient`), and upserts into the `coder/index/chunks` vector
+  table, the `fts_kg_chunks` full-text index, `kg/symbols` / `kg/names`
+  / `kg/edges` and `coder/index/meta` (mtime + chunk-id list +
+  persisted directory map).
+- Search is hybrid: vector and full-text lists fused by reciprocal
+  rank, the chunks of a symbol the query names lifted first.
+- Chat commands: `!index [path|--all] [--reset]`, `!search <query>`,
+  `!tree`; CLI `kludge kg search | symbol | index | roots`.
 - See [`guides/indexing.md`](guides/indexing.md).
 
 ### Phase A.5 — vector search  · DONE (sqlite-vec since 4.0)

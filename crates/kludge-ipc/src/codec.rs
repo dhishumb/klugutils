@@ -166,6 +166,22 @@ mod tests {
             ServerMsg::DbOpOk {
                 lines: vec!["dropped `t` (3 rows)".into()],
             },
+            ServerMsg::KgIndexed(vec![
+                (
+                    "/src/api".into(),
+                    Ok(crate::proto::KgIndexStats {
+                        files_walked: 12,
+                        files_indexed: 10,
+                        files_skipped: 2,
+                        chunks_added: 40,
+                        chunks_removed: 1,
+                        symbols: 33,
+                        edges: 17,
+                        elapsed_ms: 250,
+                    }),
+                ),
+                ("/src/gone".into(), Err("walk: no such directory".into())),
+            ]),
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -218,6 +234,14 @@ mod tests {
             }),
             ClientMsg::DbOp(crate::proto::DbOp::ClearIndex),
             ClientMsg::DbOp(crate::proto::DbOp::Vacuum),
+            ClientMsg::KgIndex {
+                roots: vec!["/src/api".into(), "/src/web".into()],
+                reset: true,
+            },
+            ClientMsg::KgIndex {
+                roots: Vec::new(),
+                reset: false,
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();

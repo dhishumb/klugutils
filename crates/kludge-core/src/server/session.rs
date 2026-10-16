@@ -510,6 +510,7 @@ impl WireFrontend {
                 | ClientMsg::EnvPut { .. }
                 | ClientMsg::BundleImport { .. }
                 | ClientMsg::DbOp(_)
+                | ClientMsg::KgIndex { .. }
                 | ClientMsg::HttpImport { .. },
             ) => None,
         }

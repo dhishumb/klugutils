@@ -118,6 +118,8 @@ impl Drop for AskJob {
 #[derive(Clone)]
 pub struct AskDeps {
     pub index: Arc<Index>,
+    /// The client the index embeds through (its model state).
+    pub embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
     pub registry: Arc<AgentRegistry>,
     pub config: Arc<Config>,
     pub rt: tokio::runtime::Handle,
@@ -465,6 +467,7 @@ mod tests {
                 .map(|l| format!("line {l}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            ..Default::default()
         }
     }
 

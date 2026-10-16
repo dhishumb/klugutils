@@ -222,7 +222,7 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
         }
         SearchMode::Semantic => {
             let count = format!("{} hits", m.sem_hits().len());
-            let timing = if m.sem.rx.is_some() && m.deps.index.embedder().is_loading() {
+            let timing = if m.sem.rx.is_some() && m.deps.embed.is_loading() {
                 format!("{} {}", spin(), kludge_agents::embeddings::LOADING_STATUS)
             } else if m.sem.rx.is_some() {
                 format!("{} embedding", spin())
@@ -435,10 +435,7 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                             Style::default().fg(Color::Yellow),
                         ),
                         Span::styled(
-                            fit(
-                                &format!("{}:{}-{}", h.path, h.start_line, h.end_line),
-                                w.saturating_sub(5),
-                            ),
+                            fit(&h.row_label(), w.saturating_sub(5)),
                             Style::default().fg(ACCENT),
                         ),
                     ])
@@ -471,10 +468,7 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                     Line::from(vec![
                         Span::styled(format!("[{}] ", i + 1), Style::default().fg(Color::Yellow)),
                         Span::styled(
-                            fit(
-                                &format!("{}:{}-{}", h.path, h.start_line, h.end_line),
-                                w.saturating_sub(5),
-                            ),
+                            fit(&h.row_label(), w.saturating_sub(5)),
                             Style::default().fg(ACCENT),
                         ),
                     ])

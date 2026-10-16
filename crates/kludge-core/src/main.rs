@@ -21,6 +21,7 @@ mod key_scan;
 mod http_cmd;
 mod init;
 mod keymaps;
+mod kg_cmd;
 mod migrate;
 mod models_cmd;
 #[cfg(feature = "tab-notes")]
@@ -71,6 +72,10 @@ fn main() -> color_eyre::Result<()> {
         Some("config") => return config_cmd::run(&args[1..]),
         Some("db") => return db_cmd::run(&args[1..]),
         Some("debug") => return debug_cmd::run(&args[1..]),
+        Some("kg") => {
+            let runtime = Runtime::spawn();
+            return kg_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
         Some(word @ ("profile" | "env")) => return profile_cmd::run(&args[1..], word),
         #[cfg(feature = "tab-http")]
@@ -258,6 +263,10 @@ fn print_help() {
              kludge profile <cmd>          list | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
              kludge db <cmd>               list | delete | drop | compact | clear-history | clear-index | vacuum.\n  \
              kludge debug vscode [dir]     Print .vscode/launch.json as [[launch]] TOML for the `debug` document.\n  \
+             kludge kg search <query> [--repo <root>] [--k n] [--json]  Hybrid search of the code index.\n  \
+             kludge kg symbol <name|path#name> [--repo <root>] [--json]  Where a symbol is declared.\n  \
+             kludge kg index [<path>|--all] [--reset] [--json]  Index code roots (through the server when one runs).\n  \
+             kludge kg roots               The roots `kg index --all` covers.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{HTTP_HISTORY_BODY_TABLE, HTTP_HISTORY_TABLE, NOTES_TABLE};
+use crate::{
+    CODER_CHUNKS_TABLE, HTTP_HISTORY_BODY_TABLE, HTTP_HISTORY_TABLE, KG_CHUNKS_TEXT,
+    KG_SYMBOLS_TABLE, NOTES_TABLE,
+};
 
 pub(crate) fn tmp_db(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -597,5 +600,113 @@ fn probe_latency() {
         "vec0 cosine, 10k x {dim}: insert {ins:.0} ms total | top-10 median {s50:.2} ms p99 {s99:.2} ms | top-4000 median {w50:.2} ms | file {} KiB",
         s.size_on_disk() / 1024
     );
+    cleanup(&s);
+}
+
+/// `kg/symbols` rows are indexed by the store itself (name, qualname,
+/// signature, kind, repo) and leave the index with their row.
+#[test]
+fn kg_symbols_are_indexed_on_put_and_unindexed_on_delete() {
+    let s = store("kg-sym");
+    let key = b"/r\0src/repo.py\0UserRepo.find".to_vec();
+    let row = serde_json::json!({
+        "repo": "/r", "path": "src/repo.py", "name": "find",
+        "qualname": "UserRepo.find", "kind": "method",
+        "signature": "def find(self, user_id)",
+    });
+    KvStore::put(&s, KG_SYMBOLS_TABLE, &key, row.to_string().as_bytes()).unwrap();
+    let ts = s.text_search().unwrap();
+    let hits = ts.search(KG_SYMBOLS_TABLE, "userrepo", 5).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(crate::fts::id_key(&hits[0].id).unwrap(), key);
+    assert_eq!(ts.search(KG_SYMBOLS_TABLE, "user_id", 5).unwrap().len(), 1);
+    KvStore::delete(&s, KG_SYMBOLS_TABLE, &key).unwrap();
+    assert!(ts.search(KG_SYMBOLS_TABLE, "find", 5).unwrap().is_empty());
+    KvStore::put(&s, KG_SYMBOLS_TABLE, &key, row.to_string().as_bytes()).unwrap();
+    KvStore::clear(&s, KG_SYMBOLS_TABLE).unwrap();
+    assert!(ts.search(KG_SYMBOLS_TABLE, "find", 5).unwrap().is_empty());
+    cleanup(&s);
+}
+
+/// The chunk text index is fed by its caller, but a chunk's row goes
+/// with its vector (a delete, a clear) and a rebuild keeps the rest.
+#[test]
+fn kg_chunk_text_is_fed_and_follows_the_chunk_vectors() {
+    let s = store("kg-chunks");
+    let up = |id: &str| {
+        <SqliteStore as VectorStore>::upsert(
+            &s,
+            CODER_CHUNKS_TABLE,
+            &[VectorRow {
+                id: id.into(),
+                embedding: vec![1.0, 0.0],
+                payload: serde_json::json!({ "path": "a.py" }),
+            }],
+        )
+        .unwrap();
+    };
+    up("c1");
+    up("c2");
+    let ts = s.text_search().unwrap();
+    assert!(ts.text_tables().contains(&KG_CHUNKS_TEXT));
+    ts.index(
+        KG_CHUNKS_TEXT,
+        "c1",
+        &[
+            ("path", "a.py"),
+            ("symbol", "load_user"),
+            ("content", "def load_user(): pass"),
+        ],
+    )
+    .unwrap();
+    ts.index(
+        KG_CHUNKS_TEXT,
+        "c2",
+        &[("path", "a.py"), ("symbol", ""), ("content", "import os")],
+    )
+    .unwrap();
+    assert_eq!(ts.search(KG_CHUNKS_TEXT, "load_user", 5).unwrap().len(), 1);
+    // Either word: both rows, the one with both words first.
+    let any = ts.search_any(KG_CHUNKS_TEXT, "load os", 5).unwrap();
+    assert_eq!(any.len(), 2);
+    assert!(ts.search(KG_CHUNKS_TEXT, "load os", 5).unwrap().is_empty());
+    // A rebuild re-derives the derived indexes and keeps this one.
+    s.rebuild_text_indexes().unwrap();
+    assert_eq!(ts.search(KG_CHUNKS_TEXT, "load_user", 5).unwrap().len(), 1);
+    <SqliteStore as VectorStore>::delete(&s, CODER_CHUNKS_TABLE, &["c1".to_string()]).unwrap();
+    assert!(
+        ts.search(KG_CHUNKS_TEXT, "load_user", 5)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(ts.search(KG_CHUNKS_TEXT, "import", 5).unwrap().len(), 1);
+    <SqliteStore as VectorStore>::clear(&s, CODER_CHUNKS_TABLE).unwrap();
+    assert!(ts.search(KG_CHUNKS_TEXT, "import", 5).unwrap().is_empty());
+    cleanup(&s);
+}
+
+/// `iter_prefix` is a key range; `put_many` / `delete_many` batch.
+#[test]
+fn prefix_iteration_and_batched_writes() {
+    let s = store("prefix");
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = [&b"a\0x"[..], b"a\0y", b"a\xff", b"ab", b"b", b"\xff\xff"]
+        .iter()
+        .map(|k| (k.to_vec(), b"v".to_vec()))
+        .collect();
+    KvStore::put_many(&s, "t", &rows).unwrap();
+    let keys = |p: &[u8]| -> Vec<Vec<u8>> {
+        KvStore::iter_prefix(&s, "t", p)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    assert_eq!(keys(b"a\0"), vec![b"a\0x".to_vec(), b"a\0y".to_vec()]);
+    assert_eq!(keys(b"a").len(), 4);
+    assert_eq!(keys(b"\xff"), vec![b"\xff\xff".to_vec()]);
+    assert_eq!(keys(b"").len(), 6);
+    let n = KvStore::delete_many(&s, "t", &[b"a\0x".to_vec(), b"nope".to_vec()]).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(KvStore::len(&s, "t").unwrap(), 5);
     cleanup(&s);
 }

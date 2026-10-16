@@ -6,6 +6,88 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.0] — 2026-10-15
+
+**5.0.0** (major): the first knowledge-graph slice. The code index gains
+symbols, item-shaped chunks, hybrid search and `uses` edges in a new
+`kludge-kg` crate, a `kludge kg` command line, and defaults sized for an
+8k-token agent window. The debugger line continues on `release/4.8`
+(4.8.x) and merges forward.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.0.0 && ./scripts/install.sh
+--upgrade && kludge server restart`, then **once** `!index --reset` in
+the chat (or `kludge kg index --all`) to re-cut the index - a few
+minutes on the bundled model for repos of a few MB. No store migration;
+the new tables appear on first use. Settings: `[chat] rag_top_k` 3 and
+`rag_budget_tokens` 2000, `[coder] top_k` 6 / `step_top_k` 3,
+`[coder.index] max_dir_map_lines` 150 are the new defaults for keys you
+never set. Debugger fixes ship from `release/4.8` as 4.8.x.
+
+**Breaking.** The code index is cut and searched differently, so an
+index built by 4.x is **rebuilt once**: run `!index --reset` in the chat
+or `kludge kg index --all` (until then `!search`, `!index` and `kludge
+kg` say `index from 4.x: run !index --reset (or kludge kg index
+--all)`, and search answers over the old windows). The index moved from
+`kludge-agents` to the new `kludge-kg` crate; `kludge_agents::index` /
+`kludge_agents::walk` still re-export it, but `Index::new` now takes an
+`Arc<dyn kludge_kg::Embedder>` (`kludge_agents::embeddings::KgEmbedder`)
+instead of an `EmbeddingClient` and a runtime handle. `[coder]
+multihop_retrieval` is still read and ignored: every search is hybrid.
+`PROTOCOL_VERSION` is 14 (`kludge server restart` after the upgrade).
+
+### Added
+
+- **Symbols and item-shaped chunks.** Indexing scans each file's
+  declarations (Python, TypeScript / JavaScript, Rust, Go, Groovy /
+  Jenkinsfile stages, shell, SQL) into `kg/symbols` (full-text indexed)
+  and cuts one chunk per declaration - a long class becomes a header
+  chunk plus one per method - with windows only for what no symbol
+  covers. The embedded text carries `repo/path | kind qualname
+  signature`.
+- **Hybrid search.** Vectors and the chunks' full text (`fts_kg_chunks`)
+  fused by reciprocal rank, and the chunks of a symbol the query names
+  exactly lifted to the top: on a generated 50k-line repo every one of
+  20 symbol-naming queries got its definition first, at a median 2.3 ms
+  a search. Used by `!search`, chat RAG, `!agent`, the search modal's
+  Semantic / Ask and the DB view.
+- **`uses` edges** between symbols (`kg/edges`, both directions), from
+  each changed file's identifiers; the read side (graph view,
+  neighbourhood retrieval) comes in later slices.
+- **`kludge kg`**: `search <query> [--repo <root>] [--k n] [--json]`,
+  `symbol <name|path#name> [--repo] [--json]`, `index [<path>|--all]
+  [--reset] [--json]` (through the running server, `ClientMsg::KgIndex`,
+  else in the CLI process) and `roots`.
+- **`[coder.index] roots`** (default `[]`): roots `!index --all` /
+  `kludge kg index --all` cover besides the indexed ones. `!index --all`
+  is new too.
+- **`[chat] rag_budget_tokens`** (default 2000, `0` = no cap): the chat's
+  RAG attachment stops before the chunk that would pass it (estimated
+  as characters / 3.5, headers included).
+
+### Changed
+
+- **Defaults for an 8k-token agent window**, now that a chunk is a whole
+  declaration: `[chat] rag_top_k` 5 -> 3, `[coder] top_k` 8 -> 6,
+  `step_top_k` 4 -> 3, `[coder.index] max_dir_map_lines` 0 (unlimited)
+  -> 150. A config document that sets them keeps its values.
+- **Rows show symbols.** `!search` reads `score  repo/path:start-end
+  kind qualname`; Notes' Related code, the DB view's vector results, the
+  search modal's Semantic / Ask lists and the `!agent` retrieval lines
+  read `kind qualname  path:start-end` (the old text for a chunk that is
+  no symbol). The RAG attachment's headers read `--- repo/path:start-end
+  kind qualname ---`.
+- **Hybrid order is kept.** The chat RAG ranks by the fused score with
+  the recency boost on top (it used to re-sort by cosine, which sank
+  full-text-only hits), and the search modal's root filter sorts by the
+  fused score.
+- `!index` runs on a worker instead of under the chat lock (every
+  attached terminal used to freeze for the run) and reports symbols and
+  edges; a relative `!index <path>` resolves against the session's
+  directory, not the server's.
+- `kludge db clear-index` also empties the `kg/*` tables.
+
 ## [4.8.0] — 2026-10-14
 
 **4.8.0** (minor): the second debugger slice from the VS Code comparison -

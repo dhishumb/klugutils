@@ -15,11 +15,14 @@ pub mod acp;
 pub mod coder;
 pub mod echo;
 pub mod embeddings;
-pub mod index;
 pub mod ollama;
 pub mod plan;
 pub mod router;
-pub mod walk;
+
+// The code index moved to `kludge-kg` (5.0); its old paths stay valid.
+pub use kludge_kg::index;
+pub use kludge_kg::index::Index;
+pub use kludge_kg::walk;
 
 /// Events streamed from an agent back to the chat pane.
 pub enum AgentEvent {

@@ -68,8 +68,8 @@ one chord. For batches, type the command directly in chat:
 Batch invocations dedupe to existing files under a single repo
 root (mixing repos errors out), cap at 20 entries (warn + truncate
 beyond), and run as one coder-loop with one structured utterance.
-The planner naturally per-file-decomposes via multi-hop
-retrieval. Token cost is one planner call regardless of the batch
+The planner naturally per-file-decomposes via the hybrid
+retrieval (the symbols the utterance names come first). Token cost is one planner call regardless of the batch
 size — fits the cheap-model envelope.
 
 **ProjectProfile** (`crates/kludge-agents/src/coder/profile.rs`)
@@ -178,15 +178,11 @@ llm_derive_profile = true   # (LLM dispatch lands in a follow-up)
 
 ## v2 polish details
 
-- **Multi-hop retrieval** (`[coder] multihop_retrieval`, default
-  `true`). After the first vector search, kludge mines declared
-  symbols (`fn` / `struct` / `enum` / `trait` / `type` / `impl` /
-  `def` / `class` / `function` names plus CamelCase types,
-  filtering generic noise like `Vec` / `Option` / `Result`),
-  re-embeds `<query> <symbol …>` (cap 6 symbols), and merges the
-  two result sets by `(path, line range)`. Catches the call sites
-  of types the original utterance didn't name explicitly. Set
-  the flag to `false` to fall back to single-hop.
+- **Hybrid retrieval** (5.0; it replaced multi-hop, and `[coder]
+  multihop_retrieval` is read and ignored). Every retrieval fuses the
+  vector list and the full-text list by reciprocal rank and lifts the
+  chunks of a symbol the utterance names exactly, over item-shaped
+  chunks (one per declaration). See [indexing.md](indexing.md#hybrid-search).
 - **Resumable runs.** State is checkpointed to `coder/runs` after
   the plan is parsed (`status = "in_flight"`, `current_phase =
   "awaiting_confirm"`) and again before each step's coder-agent
@@ -221,8 +217,8 @@ default file.
 [coder]
 enabled    = true
 auto_index = true       # !agent kicks off !index if no index yet
-top_k      = 8          # retrieval count for the decomposer
-step_top_k = 4          # focused retrieval per step
+top_k      = 6          # retrieval count for the decomposer (8 before 5.0)
+step_top_k = 3          # focused retrieval per step (4 before 5.0)
 
 [coder.roles]
 # Each role falls back to the chat default if unset.

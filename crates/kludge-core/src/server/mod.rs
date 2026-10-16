@@ -213,10 +213,38 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
                 reason: format!("db: {reason}"),
             },
         },
+        ClientMsg::KgIndex { roots, reset } => kg_index(services, roots, reset),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / BundleImport / DbOp / HttpImport)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / BundleImport / DbOp / KgIndex / HttpImport)"
                     .into(),
+        },
+    }
+}
+
+/// `ClientMsg::KgIndex`: `kludge kg index` on the server's shared index
+/// (its runtime's embedder, so a resident model is used), on this
+/// control connection's thread - never a session's or the chat lock.
+/// One line for the people looking when it is done.
+fn kg_index(services: &Services, roots: Vec<std::path::PathBuf>, reset: bool) -> ServerMsg {
+    match crate::kg_cmd::run_index(&services.index, &roots, reset) {
+        Ok(runs) => {
+            let ok = runs.iter().filter(|(_, r)| r.is_ok()).count();
+            let line = format!(
+                "kg: indexed {ok} of {} root(s) from the CLI{}",
+                runs.len(),
+                if reset { " (index reset first)" } else { "" }
+            );
+            eprintln!("kludge server: {line}");
+            services
+                .chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_system(line);
+            ServerMsg::KgIndexed(runs)
+        }
+        Err(reason) => ServerMsg::Refused {
+            reason: format!("kg index: {reason}"),
         },
     }
 }
@@ -1251,6 +1279,65 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(services.kv.len("scratch").unwrap(), 0);
+    }
+
+    /// `kludge kg index` against a running server: the shared index runs
+    /// it (the session-shared embedder), one result per root, `--all`
+    /// (no roots) covers the indexed ones, a chat line says so.
+    #[test]
+    fn kg_index_runs_in_the_server_on_the_shared_index() {
+        let services = crate::app::test_support::test_services_with_embed(
+            Default::default(),
+            Arc::new(kludge_agents::embeddings::EmbeddingClient::with_fake_model(
+                Duration::ZERO,
+                Duration::ZERO,
+            )),
+        );
+        let registry = Arc::new(Registry::new());
+        let root = crate::search::test_dir("kg-srv");
+        std::fs::write(root.join("a.py"), "def load_user(uid):\n    return uid\n").unwrap();
+        let canon = kludge_agents::index::canonical_root(&root);
+        let reply = handle_control(
+            ClientMsg::KgIndex {
+                roots: vec![canon.clone()],
+                reset: false,
+            },
+            &services,
+            &registry,
+        );
+        let ServerMsg::KgIndexed(runs) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, canon);
+        let st = runs[0].1.as_ref().unwrap();
+        assert_eq!((st.files_indexed, st.symbols), (1, 1), "{st:?}");
+        assert!(services.index.chunk_count() > 0);
+        assert_eq!(services.index.symbol(None, "load_user").len(), 1);
+        // No roots = every root; a reset first re-cuts it.
+        let ServerMsg::KgIndexed(runs) = handle_control(
+            ClientMsg::KgIndex {
+                roots: Vec::new(),
+                reset: true,
+            },
+            &services,
+            &registry,
+        ) else {
+            panic!()
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].1.as_ref().unwrap().files_indexed,
+            1,
+            "re-cut after the reset"
+        );
+        assert!(
+            services
+                .chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .transcript_contains("kg: indexed 1 of 1 root(s) from the CLI (index reset first)")
+        );
     }
 
     /// `kludge http import` against a running server: the collection row

@@ -582,3 +582,54 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
         dot / (na * nb)
     }
 }
+
+/// The code index's view of an [`EmbeddingClient`]: blocking embeds on
+/// `rt` (the index runs on workers, never on a runtime thread).
+pub struct KgEmbedder {
+    client: Arc<EmbeddingClient>,
+    rt: tokio::runtime::Handle,
+}
+
+impl KgEmbedder {
+    /// `client`, blocking through `rt`.
+    pub fn new(client: Arc<EmbeddingClient>, rt: tokio::runtime::Handle) -> Self {
+        Self { client, rt }
+    }
+
+    /// [`KgEmbedder::new`] as the trait object `kludge_kg::Index::new`
+    /// takes.
+    pub fn shared(
+        client: Arc<EmbeddingClient>,
+        rt: tokio::runtime::Handle,
+    ) -> Arc<dyn kludge_kg::Embedder> {
+        Arc::new(Self::new(client, rt))
+    }
+
+    /// The client underneath.
+    pub fn client(&self) -> &Arc<EmbeddingClient> {
+        &self.client
+    }
+}
+
+impl kludge_kg::Embedder for KgEmbedder {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+        let client = self.client.clone();
+        let text = text.to_string();
+        self.rt.block_on(async move { client.embed(&text).await })
+    }
+
+    fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+        let client = self.client.clone();
+        let text = text.to_string();
+        self.rt
+            .block_on(async move { client.embed_if_resident(&text).await })
+    }
+
+    fn is_resident(&self) -> bool {
+        self.client.is_resident()
+    }
+
+    fn unavailable_reason(&self) -> Option<String> {
+        self.client.unavailable_reason()
+    }
+}

@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -69,7 +69,8 @@ pub enum Attach {
     /// ([`ClientMsg::EndSession`] / [`ClientMsg::EndDetached`] /
     /// [`ClientMsg::Status`] / [`ClientMsg::ConfigPut`] /
     /// [`ClientMsg::EnvPut`] / [`ClientMsg::BundleImport`] /
-    /// [`ClientMsg::DbOp`]), read the reply, disconnect. Backs `kludge
+    /// [`ClientMsg::DbOp`] / [`ClientMsg::KgIndex`]), read the reply,
+    /// disconnect. Backs `kludge
     /// --end`, `--end-detached`, `kludge server status`, `kludge config
     /// import`, `kludge config bundle import`, `kludge profile import`
     /// and the writing `kludge db` commands against a running server.
@@ -181,6 +182,20 @@ pub enum DbOp {
     Vacuum,
 }
 
+/// What one root's `kludge kg index` run did (a plain copy of the code
+/// index's `IndexStats`, so this crate needs no index dependency).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KgIndexStats {
+    pub files_walked: u64,
+    pub files_indexed: u64,
+    pub files_skipped: u64,
+    pub chunks_added: u64,
+    pub chunks_removed: u64,
+    pub symbols: u64,
+    pub edges: u64,
+    pub elapsed_ms: u64,
+}
+
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -265,6 +280,18 @@ pub enum ClientMsg {
     /// A `kludge db` write ([`DbOp`], control connection only). Answered
     /// with [`ServerMsg::DbOpOk`] or `Refused { reason }`.
     DbOp(DbOp),
+    /// Index code roots with the server's shared index (control
+    /// connection only): `roots` absolute (resolved on the client), empty
+    /// for every root (`Index::all_roots`: the indexed ones and `[coder.index]
+    /// roots`); `reset` empties the index first. Runs on the server so its
+    /// resident embedding model is used and the store keeps one writer.
+    /// `kludge kg index` sends this when a server runs. Answered, after
+    /// the whole run, with [`ServerMsg::KgIndexed`] or `Refused { reason
+    /// }` (the reset failed).
+    KgIndex {
+        roots: Vec<PathBuf>,
+        reset: bool,
+    },
     /// Import a collection into the HTTP tab's store (control connection
     /// only): `path` (absolute, resolved on the client) is a Bruno folder,
     /// a Postman v2.1 export or an OpenAPI 3 file; `link` keeps a Bruno
@@ -361,6 +388,9 @@ pub enum ServerMsg {
     BundleImportOk { lines: Vec<String> },
     /// Reply to [`ClientMsg::DbOp`]: what was done, one line each.
     DbOpOk { lines: Vec<String> },
+    /// Reply to [`ClientMsg::KgIndex`]: one entry per root, in order,
+    /// the run's stats or why it failed.
+    KgIndexed(Vec<(PathBuf, Result<KgIndexStats, String>)>),
     /// Reply to [`ClientMsg::HttpImport`]: saved. `summary` is one line
     /// (`imported <name> (Bruno): 3 request(s), 2 folder(s)`), `lines`
     /// the profile merges and parser notes.

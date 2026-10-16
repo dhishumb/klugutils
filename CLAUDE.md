@@ -98,7 +98,7 @@ one consistent interface:
 | Error reporting      | `color-eyre` 0.6            |                                         |
 | Storage (KV + vec + text) | `rusqlite` 0.37 (`bundled`) | All persistence: one file, `~/.kludge/kludge.db` (WAL). KV tables are `tbl` values of one `kv(tbl, key, value)` table; see `crates/kludge-storage/CLAUDE.md` |
 | Vector search        | `sqlite-vec` 0.1.10-alpha.4, **vendored** in `vendor/sqlite-vec` | One `vec0` table per vector table (`distance_metric=cosine`, exact KNN). Vendored because the crates.io package misses two of its C files; built with DiskANN / rescore off |
-| Full-text search     | SQLite FTS5 (in the bundled SQLite) | `fts_notes` (Notes `/`, the DB view's `/` on `notes/items`), `fts_http_history` (HTTP history `/`, bodies included); kept in step by the store itself |
+| Full-text search     | SQLite FTS5 (in the bundled SQLite) | `fts_notes` (Notes `/`, the DB view's `/` on `notes/items`), `fts_http_history` (HTTP history `/`, bodies included), `fts_kg_symbols` (the code index's symbols); kept in step by the store itself. `fts_kg_chunks` (the code chunks' text, the full-text half of the hybrid search) is fed by the index run, dropped with its vector by the store |
 | 3.x store migrator   | `lancedb` 0.27 + `arrow` 57, feature `lance-migrate` | Read-only, first-start migration from `~/.kludge/lance/` (default-on in 4.0.x, gone in 4.1). Nothing else in the tree uses them |
 | HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama / openai-compat / azure-oauth chat + embeddings |
 | In-process embeddings | `fastembed` 4 (+ ORT)      | `[router.embeddings] backend = "bundled"` — air-gap-friendly. Behind feature `bundled-embeddings` (default-on), drop with `--no-default-features` |
@@ -141,7 +141,8 @@ kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inli
 kludge-lsp/              # async-lsp wrapper, server actor, lang registry
 kludge-dap/              # DAP client — protocol, framing, manager actor, config
 kludge-config/           # `config` document schema + parsing (text in, `Config` out)
-kludge-agents/           # ACP/ollama/echo/copilot/aider router + EmbeddingClient + coder Index
+kludge-agents/           # ACP/ollama/echo/copilot/aider router + EmbeddingClient (+ KgEmbedder) + the coder layer; re-exports kludge-kg's index
+kludge-kg/               # the code index: symbol scanner, item-shaped chunks, hybrid search (vectors + FTS5 + exact names), `uses` edges, `kludge kg`'s backend
 kludge-oauth/            # OAuth token presets: the preset table (the overlay file), profile-key resolution, cache key. Pure: no HTTP, no storage
 kludge-sigv4/            # AWS Signature Version 4 over sha2 (the Cloud tab's S3 / DynamoDB / ElastiCache IAM, the HTTP tab's SigV4 auth); only built with one of those two addons
 kludge-tab-explorer/     # core (files / yazi-style)
@@ -188,7 +189,9 @@ are touched:
 - [`kludge-storage`](crates/kludge-storage/CLAUDE.md) — KV/vector
   / full-text traits, the SQLite schema, the 3.x migration
 - [`kludge-agents`](crates/kludge-agents/CLAUDE.md) — router rules,
-  coder index, RAG (planned)
+  the embedder (`KgEmbedder`), the coder layer
+- [`kludge-kg`](crates/kludge-kg/CLAUDE.md) — the code index: symbols,
+  item chunks, hybrid search, `uses` edges, the `kg/*` tables
 - [`kludge-lsp`](crates/kludge-lsp/CLAUDE.md) — diagnostics,
   completion, hover, go-to-def, code actions, signature help
 - [`kludge-dap`](crates/kludge-dap/CLAUDE.md) — adapter discovery,
@@ -269,6 +272,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values; `stored, 54m left` when a stored set is used) and probe S3 ListBuckets / DynamoDB ListTables / Valkey PING + INFO server; exit 1 on a failure. Opens the store directly; a fresh login's set is stored in `cloud/creds`, nothing else written (feature `tab-cloud`) |
 | `kludge cloud logout [profile\|--all]` | Remove stored temporary cloud credentials (`cloud/creds`) of the profile (default: the active one) or every profile, then compact the table; through the server (`ClientMsg::DbOp`) when one runs, so sessions drop their in-memory copies |
 | `kludge notes import <dir> [--category-from-path] [--dry-run]` | A folder of markdown into the Notes tab (front matter, folder categories, relative images, `[[links]]` kept); a re-import updates, never duplicates; per-file report. Writes the store directly (feature `tab-notes`) |
+| `kludge kg search <query> [--repo <root>] [--k n] [--json]` / `symbol <name\|path#name>` / `index [<path>\|--all] [--reset]` / `roots` | The code index from the shell: hybrid search, where a symbol is declared, index roots (through the server when one runs, `ClientMsg::KgIndex`), what `--all` covers. `search` / `symbol` / `roots` read the store directly and embed in the CLI process |
 | `kludge debug vscode [dir]` | A project's `.vscode/launch.json` (default `.`) as `[[launch]]` TOML for the `debug` document - the same conversion the editor's `F5` picker runs - with the configurations it leaves out as `#` comments; exit 1 when the file is missing or does not parse. Reads only |
 | `kludge http import <path> [--link]` / `run <collection[/folder]> [--data f] [--env p] [--report out.xml\|.json] [--iterations n] [--delay ms] [--bail]` | Import a collection (Bruno / Postman / OpenAPI / Insomnia / HAR / curl; through the server when one runs) / run one headless like the HTTP tab's runner: a line per step, the JUnit or JSON report, exit 1 when a step failed; read-only (feature `tab-http`) |
 | `kludge migrate-lance [--from <dir>] [--to <file>] [--verify-only] [--force]` | Copy the 3.x store into `kludge.db` by hand (the first 4.0 start does it): every row compared after the copy, 20 vector searches per table; the old directory becomes `lance.bak-<time>/`. `kludge db restore-lance [<backup>]` puts a backup back (kludge.db moved aside, kept) so the next start migrates again; both refuse while a server runs |
@@ -643,8 +647,8 @@ them, generalised. Check these before claiming daemon code works.
   Welcome it already received.
 - **No blocking I/O under the chat lock — and know the list.** Today
   `!ship` (git) and `!file`/`!lint` (fs) still run under it and freeze
-  every attached terminal for their duration. `!search`, embeddings
-  routing, chat RAG and both `!agent` retrievals run on workers
+  every attached terminal for their duration. `!search`, `!index`
+  (5.0; it used to embed under the lock), embeddings routing, chat RAG and both `!agent` retrievals run on workers
   (`prepare_turn` / `spawn_retrieval`) and dispatch from `tick`. Code
   under the lock that needs an embedding calls
   `EmbeddingClient::begin_load()`, never `embed()`. Don't add to the

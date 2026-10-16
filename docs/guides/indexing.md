@@ -1,153 +1,277 @@
-# Repository indexing (`!index` / `!search`)
+# Repository indexing (`!index` / `!search` / `kludge kg`)
 
-kludge ships a small RAG index over the active repo so the coding-agent
-layer can pull in relevant code as context. Embedded chunks live in
-the `coder/index/chunks` vector table of the store (`~/.kludge/kludge.db`);
-the cosine search is sqlite-vec's exact KNN over that table (no
-separate HNSW blob to build or keep warm).
+kludge keeps a code index over the roots you index so the chat, the
+coding-agent layer, the search modal and the Notes tab can pull in the
+relevant code. Since 5.0 it is more than embedded windows: every file is
+scanned for its **symbols** (functions, methods, classes, structs,
+stages, tables...), cut into **item-shaped chunks** (one per
+declaration), searched by a **hybrid** of vectors, full text and exact
+symbol names, and linked by **`uses` edges** between symbols. The code
+lives in the `kludge-kg` crate; everything is rows in the one store
+(`~/.kludge/kludge.db`).
 
 ## Quick start
 
 ```sh
 ollama serve &
 ollama pull nomic-embed-text   # default embedding model
-cargo run                       # in your terminal, not the sandbox
-
-# inside kludge, focus chat (i):
-!index            # walks the repo from cwd; reports stats
-!search ChatPane  # top-k cosine hits printed to the transcript
+kludge kg index                # this directory (through the server if one runs)
+kludge kg search "where is load_user"
 ```
 
-If the very first `!index` hangs, ollama isn't running or the model
-isn't pulled. Watch the chat for `embed failed for <path>: …` errors.
+Or inside kludge, focus chat (`i`):
+
+```
+!index            # the session's cwd; reports files, chunks, symbols, edges
+!search ChatPane  # hybrid hits printed to the transcript
+```
+
+If the very first index hangs, ollama isn't running or the model isn't
+pulled. Watch the chat for `embed failed for <path>: ...` errors.
+
+### Upgrading from 4.x: rebuild once
+
+An index cut by 4.x has no symbols and no chunk text. It still answers
+(over the old windows), and `!search` / `!index` / `kludge kg` say
+`index from 4.x: run !index --reset (or kludge kg index --all)` until it
+is rebuilt. `!index` on a root re-cuts that root once whatever its file
+times; `kludge kg index --all` (or `!index --all`) does every root.
 
 ## Commands
 
-| Command                          | Effect                                                         |
-| -------------------------------- | -------------------------------------------------------------- |
-| `!index`                         | Walk the current working directory, embed changed files, capture a directory map, report stats. |
-| `!index <path>`                  | Walk an explicit path instead of cwd.                          |
-| `!index --reset`                 | Drop every stored chunk and meta, then walk + embed from scratch. |
-| `!search <query>`                | Top-`coder.top_k` cosine hits as `score path:start-end first-line`. |
-| `!tree`                          | Print the directory map captured by the last `!index`.         |
+| Command | Effect |
+| --- | --- |
+| `!index` | Index the session's cwd on a worker (the chat stays responsive), then report per root: files, chunks added / removed, symbols, edges. |
+| `!index <path>` | An explicit path instead (relative to the session's cwd). |
+| `!index --all` | Every root: the indexed ones, then `[coder.index] roots`. |
+| `!index --reset` | Empty the index first (chunks, meta, symbols, names, edges, the full-text rows), then index. |
+| `!search <query>` | Top `[coder] top_k` hybrid hits: `score  repo/path:start-end  kind qualname` (the chunk's first line when it is not a symbol). |
+| `!tree` | The directory map captured by the last index run. |
+| `kludge kg search <query> [--repo <root>] [--k n] [--json]` | The same search from the shell; `--repo` keeps one root's hits. |
+| `kludge kg symbol <name\|path#name> [--repo <root>] [--json]` | Where a symbol is declared: exact qualname, else exact name, else a prefix. `path#name` narrows to files ending in `path`. |
+| `kludge kg index [<path>\|--all] [--reset] [--json]` | Index from the shell. Through the running server when there is one (its shared index and resident model; `ClientMsg::KgIndex`), else in this process. Exit 1 when a root failed. |
+| `kludge kg roots [--json]` | What `--all` covers: each root, `indexed` or `configured, not indexed yet`. |
 
-`!index` is **incremental** — it tracks each file's mtime in the
-`coder/index/meta` KV table and only re-embeds changed files. Files
-that vanish between runs have their chunks dropped automatically.
+`search`, `symbol` and `roots` open the store directly (SQLite in WAL
+mode: they never wait on a running server) and embed in the CLI
+process from `[router.embeddings]` - the bundled model loads there,
+ollama is one request.
 
-## Directory map
+JSON shapes:
 
-Alongside the embedded chunks, every `!index` run captures a sorted
-list of every walked file (binaries / oversized files / excluded paths
-included — the goal is structural completeness, not retrieval). The
-map persists under the `dir_map` key in the `coder/index/meta` tree
-and feeds two consumers:
+- `search`: `[{repo, path, start, end, symbol, kind, score, snippet}]`
+  (`symbol` / `kind` null for a window).
+- `symbol`: `[{repo, path, name, qualname, kind, start, end, signature, doc, depth}]`.
+- `index`: `[{root, files_indexed, chunks_added, chunks_removed, symbols, edges, elapsed_ms}]`,
+  `{root, error}` for a root that failed.
+- `roots`: `[{root, indexed}]`.
 
-- **`!tree`** in chat — pretty-prints the captured map. Truncated by
-  `[coder.index] max_dir_map_chat_lines` (default 1000; 0 = unlimited).
-- **The planner prompt** in `!agent` runs — the planner sees the
-  layout under a `[repo layout — captured by !index]` section so it
-  can reason about file organization, not just embeddings. Capped by
-  `[coder.index] max_dir_map_lines` (default 0 = unlimited).
+Indexing is **incremental**: each file's mtime is kept in
+`coder/index/meta`, and only changed files are re-scanned and
+re-embedded. A deleted file's chunks, symbols and edges go with it.
+`kludge db clear-index` empties every index table (`coder/index/*` and
+`kg/*`).
 
-## What gets indexed
+## Symbols
 
-By default the walker:
+A line-oriented scanner per language (regexes, one pass, nested one
+level: a method under its class / impl / object) records each
+declaration's name, qualname (`UserRepo.find`; `impl X for Y` for an
+impl block; a repeated qualname in one file gets `#2`), kind, line range
+(its doc comment and decorators included), signature (the declaration
+up to `:` / `{` / `=`, at most 200 chars) and doc (at most 400 chars).
 
-- Respects `.gitignore` / `.git/info/exclude` / global gitignore (via
-  the `ignore` crate).
-- Skips binaries (NUL byte detection).
-- Skips files larger than `coder.index.max_file_bytes` (default 1 MB).
-- Skips paths matching `coder.index.exclude` (default: `target/`,
-  `node_modules/`, `.git/`, `dist/`, `build/`, `.kludge/`).
+| Language | Declarations |
+| --- | --- |
+| Python | `def` / `async def` (method under a class), `class`, module-level ALL_CAPS constants |
+| TypeScript / JavaScript | `function`, `class`, `interface`, `type X =`, `enum`, exported arrow / function constants, class methods (`async` / `static` / `get` / `set`), `module.exports.x =` |
+| Rust | `fn` (method under `impl`), `struct`, `enum`, `trait`, `impl X (for Y)`, `type`, `const` / `static`, `mod`, `macro_rules!` |
+| Go | `func (recv)? Name`, `type Name struct / interface / ...` |
+| Groovy / Jenkinsfile | `def name(`, `class`, `stage('name')` (nested stages one level) |
+| Shell | `name() {`, `function name` |
+| SQL | `create [or replace] table / view / function / procedure / index [if not exists] name` |
 
-The index is **per-repo**: each indexed chunk records its absolute
-repo_root, so running `!index` in a different repo doesn't clobber the
-previous one. They share the same store but live under
-different keys.
+Ends: brace languages match braces (strings and line comments skipped),
+Python by indentation, shell functions by the closing `}` at column 0,
+SQL statements by `;`; a symbol never runs past the next declaration at
+its depth.
 
-## Tuning
+## Chunks
 
-Everything sits under `[coder.index]` in the `config` document (`kludge config edit`):
+- One chunk per top-level symbol, its doc included.
+- A top-level symbol longer than `chunk_lines` (80) becomes a header
+  chunk (the declaration, its doc and whatever precedes its first
+  member) plus one chunk per member, each tagged with the member's
+  qualname; a member longer than `chunk_lines` splits into windows
+  (`chunk_overlap` lines shared), all tagged with it.
+- Lines no symbol covers (imports, module code, config files, markdown,
+  unknown languages) become windows as before.
+
+What is embedded carries a header - `repo/path | kind qualname
+signature` for a symbol's chunk, `repo/path | lines s-e` for a window -
+so a query that names the file or the symbol lands near it; the stored
+chunk text has no header. Each chunk's text is also in the full-text
+index `fts_kg_chunks` (path, symbol, content).
+
+## Hybrid search
+
+`Index::search(query, k)` (and `search_where`, which the search modal's
+Semantic / Ask views filter through):
+
+1. the vector list: cosine top `4k` (sqlite-vec's exact KNN);
+2. the full-text list: `fts_kg_chunks` top `4k` (BM25; symbol 8, path
+   2, content 1; `UserRepo.find` matches `UserRepo` and `find`);
+3. reciprocal-rank fusion (`1 / (60 + rank)` summed over both lists);
+4. the chunks of a symbol the query names exactly (an identifier of
+   three or more characters, looked up in `kg/symbols` by qualname or
+   name) get `+1.0`, so they come first;
+5. the best `k`. A hit carries `score` (the cosine, for display; 0 for a
+   hit only full text found), `fused` (what it is ordered by), `symbol`
+   and `kind`.
+
+Everything that lists hits keeps that order: the chat's RAG attachment
+blends recency on top of the fused score, not the cosine, and the search
+modal's root filter sorts by fused.
+
+`[coder] multihop_retrieval` is still read and ignored: the hybrid
+search covers what the old symbol-mining second hop did, and
+`search_multihop` is an alias of `search`.
+
+## `uses` edges
+
+After a run's files are scanned, every changed file's identifiers are
+matched against the symbols of the same repo by name (a name with
+several definitions is skipped; across repos only names unique in the
+whole index and six characters or longer). Each occurrence adds to a
+`uses` edge from the enclosing symbol (or the file) to the target,
+counted. Rows go both ways in `kg/edges` (`out` and `in` prefixes) so
+either direction is one prefix scan; a file's edges are replaced when it
+is re-indexed. Edges *into* a new symbol from files that did not change
+appear when those files next change. Nothing in 5.0 draws them yet; the
+graph view and the neighbourhood retriever (K2 / K3) read them.
+
+## Roots
+
+`[coder.index] roots` lists roots `--all` covers besides the indexed
+ones (absolute, `~/` allowed):
 
 ```toml
 [coder.index]
-chunk_lines            = 80      # window size in lines
-chunk_overlap          = 16      # overlap between adjacent windows
+roots = ["~/src/api", "~/src/web"]
+```
+
+A hit's `repo_root` is stored canonical (symlinks resolved), and every
+comparison is by path components, so a symlinked or subfolder root
+finds its chunks.
+
+## RAG for chat turns
+
+A turn routed to a `help` agent (ollama) gets the best `[chat]
+rag_top_k` (3) chunks as an attachment, best first, each under a header
+`--- repo/path:start-end  kind qualname ---`. The attachment stops before
+the chunk that would take it past `[chat] rag_budget_tokens` (2000,
+estimated as characters / 3.5, the headers included; `0` = no cap) - so
+a long class cannot crowd out the question in an 8k-token window. When
+not even the first chunk fits, no attachment is sent. `!norag <prompt>`
+skips it for one turn.
+
+## Directory map
+
+Every index run also captures a sorted list of every walked file
+(binaries / oversized files / excluded paths included). It persists
+under `dir_map` in `coder/index/meta` and feeds:
+
+- **`!tree`** in chat - capped by `[coder.index] max_dir_map_chat_lines`
+  (default 1000; 0 = unlimited).
+- **The `!agent` planner prompt** - capped by `[coder.index]
+  max_dir_map_lines` (default 150 since 5.0, so a big repo's tree does
+  not fill an 8k window on its own; 0 = unlimited).
+
+## What gets indexed
+
+The walker respects `.gitignore` / `.git/info/exclude` / the global
+gitignore, skips binaries (a NUL byte), files over
+`[coder.index] max_file_bytes` (1 MB), paths matching `[coder.index]
+exclude` (`target/`, `node_modules/`, `.git/`, `dist/`, `build/`,
+`.kludge/`), `[search] exclude` and the root's `.kludge/search-ignore`.
+
+## Tuning
+
+```toml
+[coder]
+top_k      = 6       # chunks for the !agent planner (and !search)
+step_top_k = 3       # chunks per !agent step
+
+[coder.index]
+chunk_lines            = 80
+chunk_overlap          = 16
 respect_gitignore      = true
 max_file_bytes         = 1000000
 exclude                = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
-# Cap on directory-map lines sent to the planner. 0 = unlimited (default).
-max_dir_map_lines      = 0
-# Cap on directory-map lines printed by !tree. 0 = unlimited.
+max_dir_map_lines      = 150
 max_dir_map_chat_lines = 1000
+roots                  = []
+
+[chat]
+rag_top_k         = 3
+rag_budget_tokens = 2000
 ```
 
-Smaller windows → more, finer-grained chunks (better local recall,
-slower index, more embedding calls). Bigger windows → coarser hits.
-The defaults are tuned for codebases; bump `chunk_lines` if you're
-indexing prose.
+## Where it lives in the store
 
-## Where it lives on disk
+| Table | What |
+| --- | --- |
+| `coder/index/chunks` (vector) | One row per chunk: id, embedding, payload (repo_root, path, line range, content, `symbol`, `kind`, indexed_at). Its text is in `fts_kg_chunks`. |
+| `coder/index/meta` (KV) | Per root: each file's mtime, chunk ids and cut version; the indexed roots; the directory map. |
+| `kg/symbols` (KV) | `repo \0 path \0 qualname` -> the symbol (JSON). Full-text indexed as `fts_kg_symbols` (name, qualname, signature, kind, repo). |
+| `kg/names` (KV) | Exact-name lookup rows: `n \0 name \0 repo \0 path \0 qualname` and `q \0 qualname \0 ...` -> the kind. |
+| `kg/edges` (KV) | `out \0 src \0 uses \0 dst` and `in \0 dst \0 uses \0 src` -> `{w, repo}`. |
+| `kg/meta` (KV) | `index_version` (`5`) and one per root. |
 
-| Table                              | What                                                  |
-| ---------------------------------- | ----------------------------------------------------- |
-| `coder/index/chunks` (vector)      | One row per chunk: id + embedding (FixedSizeList) + payload_json (path · line range · snippet · repo_root · indexed_at). |
-| `coder/index/meta` (KV)            | Per-file mtime + chunk-ID list (`repo_meta` key) and the persisted directory map (`dir_map` key). |
-
-Tables inside the same store used by the rest of kludge
-(`~/.kludge/kludge.db` by default; override with `KLUDGE_DB_PATH=…`).
-
-To poke at any of these from inside kludge without leaving the app,
-jump to **the DB view** (Notes tab, then `L`) — read-only store browser with inline
-vector search.
+The DB view (Notes tab, view `2`) browses all of them and runs a vector
+search over the chunks (`v`), rows showing `kind qualname  path:start-end`.
 
 ## Embedding model
 
-Reuses the `[router.embeddings]` config from the chat router, so
-indexing and routing share one Ollama client + model. Default is
-`nomic-embed-text`. Pull whichever model you prefer:
+Reuses `[router.embeddings]` (one client, one model for routing,
+indexing and search). Default `nomic-embed-text` on ollama:
 
 ```sh
 ollama pull nomic-embed-text     # 137M, fast, decent code recall
 ollama pull mxbai-embed-large    # 335M, better recall, slower
 ```
 
-If you change models, run `!index --reset` so dimensions match (cosine
-across mismatched dims is meaningless).
+After switching models run `!index --reset` (or `kludge kg index --all
+--reset`): cosine across mismatched dimensions is meaningless.
 
-## Performance notes
+## Performance
 
-- `!index` issues one HTTP call to ollama per chunk, sequentially. On a
-  ~500-file Rust repo expect 1–3 minutes for a full re-embed and
-  near-instant runs after that (mtime-driven).
-- `!search` is an exact cosine search in sqlite-vec — no separate
-  index build step is needed. Embeddings are upserted into the
-  `coder/index/chunks` table; measured at 10,000 chunks of 384
-  dimensions in a few milliseconds per query (see the 4.0 CHANGELOG).
-- Mixing embedding models corrupts the table (cosine across
-  mismatched dimensions is meaningless). Run `!index --reset` after
-  switching models so the table is rebuilt from scratch.
+Measured on a generated 50,680-line repo (250 files: 60% Python, 30%
+TypeScript, 10% Rust / Jenkinsfile / shell), with a fake embedder so the
+numbers are kludge's own cost:
 
-## Multi-hop retrieval
+| What | 5.0 |
+| --- | --- |
+| Symbol scan | 52-59 ms for 4,630 symbols |
+| Chunks | 4,880 (the 4.x windows: 890) |
+| Index run (scan, chunk, store, edges) | 1.4 s, 4,385 `uses` edges |
+| Re-index with nothing changed | 3-4 ms |
+| Hybrid search | median 2.3 ms (vector only: 0.45 ms) |
+| 20 queries naming a symbol | the definition first in every one |
 
-`!agent` runs go through `Index::search_multihop` (opt-out via
-`[coder] multihop_retrieval = false`). After the first vector
-search, kludge mines declared symbols from the top hits, re-embeds
-`<query> <symbol …>` (cap 6 symbols), and merges the two result
-sets by `(path, line range)` keeping the higher score on
-collisions. Plain `!search` stays single-hop. See
-[`coder.md`](coder.md) for details.
+With a real embedder the chunks are smaller, so each embed is cheaper:
+about 24 ms a chunk against 96 ms for the old windows, 5.5x the chunks
+- about 1.4x the old full-index time. Re-runs stay mtime-driven.
 
 ## What this enables
 
-The index is the foundation for the rest of the coding-agent layer:
+- The `!agent` decomposer and per-step coder retrieve with the hybrid
+  search (`top_k`, `step_top_k`).
+- Notes' Related section shows the code chunks nearest a note, named by
+  their symbol.
+- The search modal's Semantic and Ask views (`<leader> f`, `Tab`).
+- `kludge kg` for scripts and other tools.
 
-- The decomposer (Phase D) retrieves top-k relevant chunks before
-  asking the planner role to break down your utterance.
-- The per-step coder (Phase E) re-retrieves a focused set against the
-  step's intent + target files.
-- Anyone can point `!search` at it directly to find code without
-  leaving the chat.
-
-See [`docs/CODER.md`](../CODER.md) for the full plan.
+See [`docs/CODER.md`](../CODER.md) for the coder plan and
+`docs/plans/knowledge-graph-notes-and-code-rag.md` for where the graph
+goes next.

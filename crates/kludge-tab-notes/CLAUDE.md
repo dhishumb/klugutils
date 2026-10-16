@@ -123,8 +123,12 @@ thread on first use (hidden / `target` / `node_modules` / `dist` /
 `build` skipped, 20k cap), finds a symbol by reading the file
 (`find_symbol`: a declaration keyword then the name, else the first
 whole-word line), and gives Related the coder index's chunks
-(`INDEX_TABLES[0]`, searched with the note's embedding). The coder index
-has no symbol table, so "through the index's symbols" is the file scan.
+(`INDEX_TABLES[0]`, searched with the note's embedding; `CodeHit` carries
+the chunk's `symbol` / `kind` from its payload since 5.0, and the row
+reads `kind qualname  path:start-end` - `related::code_row`, test
+`related::tests::a_code_row_names_its_symbol` - else `path:start-end`).
+Code links still resolve by the file scan (`find_symbol`); the 5.0
+index's `kg/symbols` is not consulted for them yet.
 
 `f` from the list: the first link that resolves (else the first miss's
 message). From the detail, and `gf` (caught in `detail_view_key` while
