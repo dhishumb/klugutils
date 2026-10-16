@@ -239,7 +239,7 @@ impl View<Msg> for LaunchView {
         vec![
             ("Space", "check app / project"),
             ("a", "all / none"),
-            ("1-4", "env"),
+            ("e", "env"),
             ("m", "mode"),
             ("Enter", "pre-flight, then start"),
             ("!", "start despite warnings"),
@@ -334,19 +334,13 @@ impl View<Msg> for LaunchView {
         let mut lines = vec![
             Line::from(vec![
                 Span::styled("env   ", Style::default().fg(theme.muted)),
-                Span::from(
-                    EnvName::ALL
-                        .iter()
-                        .enumerate()
-                        .map(|(i, e)| {
-                            if *e == self.env {
-                                format!("[{} {}]", i + 1, e)
-                            } else {
-                                format!(" {} {} ", i + 1, e)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" "),
+                Span::styled(
+                    self.env.to_string(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  (e cycles local → dev → qa → prod)",
+                    Style::default().fg(theme.muted),
                 ),
             ]),
             Line::from(vec![
@@ -474,8 +468,12 @@ impl View<Msg> for LaunchView {
                 }
                 self.checked = None;
             }
-            KeyCode::Char(c @ '1'..='4') => {
-                self.env = EnvName::ALL[(c as u8 - b'1') as usize];
+            KeyCode::Char('e') => {
+                let i = EnvName::ALL
+                    .iter()
+                    .position(|e| *e == self.env)
+                    .unwrap_or(0);
+                self.env = EnvName::ALL[(i + 1) % EnvName::ALL.len()];
                 self.checked = None;
             }
             KeyCode::Char('m') => {

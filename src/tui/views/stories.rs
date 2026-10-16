@@ -579,7 +579,9 @@ impl View<Msg> for StoryTab {
             return self.sidebar_key(key);
         }
         let out = self.inner.on_key(key);
-        if matches!(out, KeyOutcome::Pass) && nav(&key) == Some(Nav::Left) {
+        if matches!(out, KeyOutcome::Pass)
+            && (nav(&key) == Some(Nav::Left) || key.code == KeyCode::Esc)
+        {
             self.ws.borrow_mut().wside.focus = true;
             return KeyOutcome::Consumed;
         }

@@ -21,6 +21,13 @@ All notable changes to issei are recorded here. The format follows
   project switch is gone (the list on the left does that); stories `r`
   fetches again (was `f`) and the story tab's `p` picks repos (was `r`).
   `?` on any tab lists what applies there.
+- **Tabs are flat**: nine tabs, `1`-`9`, visible and reachable from
+  anywhere (the env / work halves behind a backtick are gone; *story*
+  and *agent* are tabs 5 and 6). No view takes a digit any more: the
+  env grid's `1`-`4` column jump is gone (`h` / `l` move columns), the
+  Run tab's env is `e` and the Debug tab's env is a row Enter cycles.
+  Esc is "back" everywhere: it closes a popup, cancels an edit, and
+  otherwise returns to the projects or stories list.
 
 ### Added
 - **Launch across projects**: the Run tab lists every project's apps;
@@ -38,8 +45,8 @@ All notable changes to issei are recorded here. The format follows
   prod get the keys blank. The notice after storing names the apps
   whose `.env` was imported (it used to say "no env sample found" and
   import quietly).
-- **The work half** (`` ` `` or `0` switches halves): stories, feature
-  branches and a coding agent, next to the env store.
+- **The work tabs** (*story* and *agent*): stories, feature branches
+  and a coding agent, next to the env store.
   - *Stories*: `a` adds one by Jira key or issue URL and fetches it over
     the v2 REST API (Cloud API token or Data Center PAT in Settings); with
     no token the key and URL are stored and your editor opens to paste

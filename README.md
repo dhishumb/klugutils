@@ -9,7 +9,7 @@ feature branches, and a coding agent (over ACP) doing the story while
 you watch and steer.
 
 ```
- issei env work ▸  1 apps   2 env   3 debug   4 run   │  5 lint   6 settings   7 logs
+ issei   1 apps   2 env   3 debug   4 run   │  5 story   6 agent   │  7 lint   8 settings   9 logs
 ┌ projects ────────┐┌ payments — apps ───────────────────────────────────────┐
 │▾ payments      2 ││    app      kind    role     dir       port       run  │
 │    api         │ ││on  api      python  service  api       PORT=8000  uv … │
@@ -17,13 +17,13 @@ you watch and steer.
 │▸ billing       3 ││                                                        │
 ```
 
-The projects list is always on the left; the tabs on its right belong to
-the selected project (apps, env, debug, run). Lint, settings and logs are
-global. `` ` `` (or `0`) switches to the work half, where the stories list
-takes the left and the tabs are *story* and *agent*:
+Nine tabs, one digit each, always. On the first four the projects list
+is on the left and the tab belongs to the selected project (apps, env,
+debug, run). On *story* and *agent* the stories list takes the left.
+Lint, settings and logs are global.
 
 ```
- issei env work ▸  1 story   2 agent   │  3 lint   4 settings   5 logs
+ issei   1 apps   2 env   3 debug   4 run   │  5 story   6 agent   │  7 lint   8 settings   9 logs
 ┌ stories ────────┐┌ claude-code-acp — working…  turn 2 ┐┌ plan ──────────────────┐
 │◉ PAY-12  Add re…││you    sent PAY-12: the story, 2 re…││✓ read the handlers     │
 │○ PAY-15  Fix lo…││agent  I'll start with the API…     ││▸ add the refund route  │
@@ -63,7 +63,7 @@ takes the left and the tabs are *story* and *agent*:
   (Rust binaries are built with symbols and exposed by pid), and issei
   writes `attach` entries into `.vscode/launch.json`. VS Code and nvim-dap
   both read that file.
-- **Work a story** (the work half). `a` adds a story by Jira key or issue
+- **Work a story** (tabs 5 and 6). `a` adds a story by Jira key or issue
   URL and fetches it (an API token in Settings), or opens your editor to
   paste the text when there is no API; `n` writes one from scratch. `p`
   picks the repos it touches among your projects, or clones one by URL.
@@ -105,8 +105,9 @@ Everything is done from inside, with one set of keys everywhere:
 | `h` or ← | go back: out of a pane, then to the list (`Tab` toggles list / tab too) |
 | `g` `G`, Home End, `J` `K`, PgUp PgDn | top, bottom, a page |
 | `a` `e` `d` `r` | add, edit (or alias), delete (always asks), refresh (rescan, re-sync, re-fetch, relaunch) |
-| Space, Enter, Esc | toggle, open / do, back / cancel |
-| `1`-`9`, `[` `]`, `` ` `` | tabs, previous / next tab, the other half |
+| Space, Enter | toggle, open / do |
+| Esc | back: closes a popup, cancels an edit, else returns to the list on the left |
+| `1`-`9`, `[` `]` | the tab with that number (from anywhere), previous / next tab |
 | `?` `q` | the current tab's keys, quit |
 
 The projects list on the left is a tree of projects and their apps, and
@@ -117,17 +118,13 @@ gives the project an alias, `d` removes one, `r` rescans.
 |---|---|
 | **1 apps** | the project's apps (`Space` enables, `v` flips service / task, `r` re-syncs the sample) and, one `l` to the right, the selected app's fields (`Enter` edits) |
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
-| **3 debug** | editor, debug ports, the selected app's debugger fields, the `launch.json` entries (`w` writes them now) |
-| **4 run** | every project's apps: `Space` checks one or a whole project, `1`-`4` env, `m` mode, Enter pre-flights then starts; then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
-| **5 lint** | hygiene findings across every project; Enter jumps to the cell |
-| **6 settings** | everything else: timeouts, sample names, masking, and the work half's Jira / agent / git rules |
-
-In the work half (`` ` ``):
-
-| Tab | What |
-|---|---|
-| **1 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
-| **2 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
+| **3 debug** | editor, debug ports, the selected app's debugger fields, the `launch.json` entries and their env (Enter cycles it, `w` writes them now) |
+| **4 run** | every project's apps: `Space` checks one or a whole project, `e` env, `m` mode, Enter pre-flights then starts; then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
+| **5 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
+| **6 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
+| **7 lint** | hygiene findings across every project; Enter jumps to the cell |
+| **8 settings** | everything else: timeouts, sample names, masking, and the Jira / agent / git rules of the story tabs |
+| **9 logs** | issei's own log |
 
 `?` shows the keys of the current tab. Plain keys only, no Alt/Ctrl
 chords (except Ctrl-C to quit), so it works under zellij and tmux.

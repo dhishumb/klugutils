@@ -7,10 +7,9 @@ use tracing_subscriber::prelude::*;
 
 use crate::tui::{
     App, EventBus, RunOpts, Theme, TuiLogLayer,
-    app::TabGroup,
     msg::Msg,
     views::{
-        AGENT, PROJECT_TABS, STORY, agent::AgentView, debug::DebugView, env_grid::EnvGridView,
+        LINT, PROJECT_TABS, agent::AgentView, debug::DebugView, env_grid::EnvGridView,
         lint::LintView, project_detail::ProjectView, run::RunTab, settings::SettingsView,
         sidebar::ProjectTab, stories::StoryTab, story::StoryView,
     },
@@ -55,10 +54,7 @@ pub fn run_tui() -> anyhow::Result<()> {
         Box::new(RunTab::new(ws.clone(), tx.clone())),
         false,
     ));
-    app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(LogView::new("logs")));
-    // The work half: the stories sidebar around the story and the agent.
+    // The stories sidebar around the story and the agent.
     app.push_view(Box::new(StoryTab::new(
         ws.clone(),
         tx.clone(),
@@ -71,20 +67,10 @@ pub fn run_tui() -> anyhow::Result<()> {
         Box::new(AgentView::new(ws.clone(), tx.clone())),
         false,
     )));
-    app.set_tab_divider(PROJECT_TABS);
-    app.set_groups(
-        vec![
-            TabGroup {
-                name: "env",
-                views: (0..PROJECT_TABS).collect(),
-            },
-            TabGroup {
-                name: "work",
-                views: vec![STORY, AGENT],
-            },
-        ],
-        (PROJECT_TABS..STORY).collect(),
-    );
+    app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(LogView::new("logs")));
+    app.set_tab_dividers(&[PROJECT_TABS, LINT]);
     tracing::info!(
         "issei {} — store {}",
         env!("CARGO_PKG_VERSION"),

@@ -164,7 +164,8 @@ fn env_grid_imports_a_picked_file_into_the_current_env() {
     std::fs::write(&file, "API_KEY=sk-qa\nFEATURE=on\n").unwrap();
 
     // Column qa, `I` opens the file browser in the app's directory.
-    v.on_key(key('3'));
+    v.on_key(key('l'));
+    v.on_key(key('l'));
     let KeyOutcome::Overlay(mut picker) = v.on_key(key('I')) else {
         panic!("expected the file picker");
     };
@@ -246,7 +247,9 @@ fn env_grid_new_key_copy_column_and_delete() {
         .env_set_value(app_id, EnvName::Local, "NEW_KEY", "L")
         .unwrap();
     v.on_msg(&Msg::Reload);
-    v.on_key(key('1'));
+    v.on_key(key('h'));
+    v.on_key(key('h'));
+    v.on_key(key('h'));
     assert!(matches!(v.on_key(key('c')), KeyOutcome::Overlay(_)));
     v.on_msg(&Msg::Prompt(PromptId::CopyColumnTo, Some("prod".into())));
     assert_eq!(
@@ -537,12 +540,14 @@ fn launch_view_preflights_a_plan() {
         n.contains("engine") || n.contains("pre-flight has errors"),
         "{n}"
     );
-    // Mode cycles and env digits work.
+    // `m` cycles the mode, `e` the env; digits stay the tab keys.
     v.on_key(key('m'));
-    v.on_key(key('3'));
+    v.on_key(key('e'));
+    v.on_key(key('e'));
+    assert!(matches!(v.on_key(key('3')), KeyOutcome::Pass));
     let text = frame(&mut v, 120, 20);
     assert!(text.contains("debug"), "{text}");
-    assert!(text.contains("[3 qa]"), "{text}");
+    assert!(text.contains("env   qa"), "{text}");
 }
 
 mod browse {
@@ -898,14 +903,15 @@ mod layout {
         settings.on_msg(&Msg::Prompt(PromptId::Setting(i), Some(val)));
         assert!(ws.borrow().cfg.editor.open_on_debug);
 
-        // The app's debug kind is an app field: e opens a prompt.
-        for _ in 0..10 {
-            v.on_key(key('j'));
-        }
+        // The app's debug fields sit above the env row: e opens a prompt.
+        v.on_key(key('G'));
+        v.on_key(key('k'));
         assert!(matches!(v.on_key(key('e')), KeyOutcome::Overlay(_)));
 
-        // 2 switches the preview env; w writes the file into the repo.
-        v.on_key(key('2'));
+        // The env row (last editable) cycles on Enter; w writes the
+        // file into the repo.
+        v.on_key(key('G'));
+        v.on_key(code(KeyCode::Enter));
         let text = frame(&mut v, 130, 30);
         assert!(text.contains("pr: web (dev)"), "{text}");
         v.on_key(key('w'));

@@ -389,19 +389,19 @@ impl View<Msg> for EnvGridView {
             return vec![("Enter", "keep filter"), ("Esc", "clear")];
         }
         vec![
-            ("hjkl", "move"),
+            ("hjkl", "cell"),
             ("Enter", "edit"),
             ("a", "add key"),
             ("d", "delete key"),
+            ("*", "reveal"),
+            ("r", "re-sync sample"),
             ("c", "copy column"),
             ("y/p", "yank/paste"),
-            ("*", "reveal"),
             ("#", "mark secret"),
             ("I", "import file"),
             ("E", "this env in editor"),
             ("A", "all 4 in editor"),
             ("S", "set across apps"),
-            ("r", "re-sync sample"),
             ("/", "filter"),
         ]
     }
@@ -613,11 +613,6 @@ impl View<Msg> for EnvGridView {
             return KeyOutcome::Consumed;
         }
         match key.code {
-            KeyCode::Char('1'..='4') => {
-                if let KeyCode::Char(c) = key.code {
-                    self.col = (c as u8 - b'1') as usize;
-                }
-            }
             KeyCode::Char('i') | KeyCode::Enter => {
                 if let Some(v) = self
                     .cell(self.row, self.col)

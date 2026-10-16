@@ -56,9 +56,9 @@ never add a bare name that could match a module or a fixture.
   list_detail,log_tail,spinner,status_bar}}` are **vendored from
   sono-tui** (`~/source/rust/audio/crates/sono-tui`, MIT). Local edits are
   marked `issei addition` (`Suspend`, `Goto`, `take_overlay`,
-  `quit_guard`, `push_overlay`, `try_recv`, `take_suspend`, tab groups:
-  `set_groups` / `TabGroup`, backtick and `0` switch); keep them small
-  so upstream fixes can be re-copied.
+  `quit_guard`, `push_overlay`, `try_recv`, `take_suspend`,
+  `set_tab_dividers`); keep them small so upstream fixes can be
+  re-copied.
 - The UI loop is sync and single-threaded. Engines (the launch
   supervisor, detection threads) reach the UI **only** through
   `UiSender<Msg>`; views share `Rc<RefCell<Workspace>>` and never hand it
@@ -84,11 +84,13 @@ never add a bare name that could match a module or a fixture.
   Navigation is one vocabulary (`views::nav` / `Nav` / `step`): `hjkl`
   + arrows, `g G` Home End, `J K` PgUp PgDn; every list and pane uses
   it instead of its own bindings. Right / `l` goes in, Left / `h` goes
-  back; a view that has nothing to the left returns `Pass` on Left and
-  the sidebar wrapper takes the focus back. Letters are the same on
-  every tab: `a` add, `e` edit, `d` delete (always a Confirm), `r`
-  refresh, Space toggle; a new key must fit that or go in `?` with a
-  reason.
+  back; a view that has nothing to the left returns `Pass` on Left
+  (and on Esc) and the sidebar wrapper takes the focus back. The nine
+  tabs are flat and `1`-`9` always reach them: **no view consumes a
+  digit**, `[` `]` `?` `q` or Esc-with-nothing-open. Letters are the
+  same on every tab: `a` add, `e` edit, `d` delete (always a Confirm),
+  `r` refresh, Space toggle; a new key must fit that or go in `?` with
+  a reason.
 - The store is the only persistent state. `.env` text is produced only
   at launch and for the editor round trip; blank values are never
   exported (blank = unset, lint flags them).

@@ -35,12 +35,14 @@ use super::{
     with_notice,
 };
 
-/// A line of the tab; only `Setting` and `AppField` take the cursor.
+/// A line of the tab; `Setting`, `AppField` and `Env` take the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Header(&'static str),
     Setting(usize),
     AppField(usize),
+    /// The env the launch.json entries are for; Enter cycles it.
+    Env,
     Info(String),
     Blank,
 }
@@ -94,10 +96,10 @@ impl DebugView {
         if let Some(p) = ws.project() {
             rows.push(Row::Header("launch.json"));
             rows.push(Row::Info(format!(
-                "{}  (1-4 env: {},  w write now)",
-                p.root.join(".vscode/launch.json").display(),
-                self.env
+                "{}  (w writes it now)",
+                p.root.join(".vscode/launch.json").display()
             )));
+            rows.push(Row::Env);
             let mut names = Vec::new();
             for a in p.apps.iter().filter(|a| a.enabled) {
                 let what = match a.debug_kind {
@@ -133,7 +135,7 @@ impl DebugView {
     fn editable(&self) -> Vec<Row> {
         self.rows()
             .into_iter()
-            .filter(|r| matches!(r, Row::Setting(_) | Row::AppField(_)))
+            .filter(|r| matches!(r, Row::Setting(_) | Row::AppField(_) | Row::Env))
             .collect()
     }
 
@@ -142,6 +144,14 @@ impl DebugView {
             return KeyOutcome::Consumed;
         };
         match row {
+            Row::Env => {
+                let i = EnvName::ALL
+                    .iter()
+                    .position(|e| *e == self.env)
+                    .unwrap_or(0);
+                self.env = EnvName::ALL[(i + 1) % EnvName::ALL.len()];
+                KeyOutcome::Consumed
+            }
             Row::Setting(i) => {
                 let fld = &SETTING_LIST[i];
                 let current = (fld.get)(&self.ws.borrow().cfg);
@@ -235,7 +245,6 @@ impl View<Msg> for DebugView {
         vec![
             ("j/k", "move"),
             ("e / Enter", "edit / toggle"),
-            ("1-4", "env"),
             ("w", "write launch.json"),
             ("o", "open editor"),
         ]
@@ -293,6 +302,29 @@ impl View<Msg> for DebugView {
                         Span::styled(format!("  {}", fld.help), style.fg(theme.muted)),
                     ])
                 }
+                Row::Env => {
+                    let sel = edit_i == self.cursor;
+                    if sel {
+                        cursor_line = li;
+                    }
+                    edit_i += 1;
+                    let style = if sel {
+                        Style::default().bg(theme.selection)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(vec![
+                        Span::styled(format!("  {:>24}  ", "env"), style.fg(theme.muted)),
+                        Span::styled(
+                            format!("{:<28}", self.env),
+                            style.add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "  Enter cycles local → dev → qa → prod",
+                            style.fg(theme.muted),
+                        ),
+                    ])
+                }
                 Row::AppField(i) => {
                     let sel = edit_i == self.cursor;
                     if sel {
@@ -334,7 +366,6 @@ impl View<Msg> for DebugView {
         }
         match key.code {
             KeyCode::Char('e') | KeyCode::Enter => return self.edit(),
-            KeyCode::Char(c @ '1'..='4') => self.env = EnvName::ALL[(c as u8 - b'1') as usize],
             KeyCode::Char('w') => self.write_launch_json(),
             KeyCode::Char('o') => return open_editor(&self.ws),
             _ => return KeyOutcome::Pass,

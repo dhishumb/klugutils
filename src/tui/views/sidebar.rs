@@ -400,9 +400,11 @@ impl View<Msg> for ProjectTab {
             return self.sidebar_key(key);
         }
         let out = self.inner.on_key(key);
-        // A Left the content has no use for brings the keyboard back
-        // to the list.
-        if matches!(out, KeyOutcome::Pass) && nav(&key) == Some(Nav::Left) {
+        // A Left or an Esc the content has no use for brings the
+        // keyboard back to the list.
+        if matches!(out, KeyOutcome::Pass)
+            && (nav(&key) == Some(Nav::Left) || key.code == KeyCode::Esc)
+        {
             self.ws.borrow_mut().side.focus = true;
             return KeyOutcome::Consumed;
         }
