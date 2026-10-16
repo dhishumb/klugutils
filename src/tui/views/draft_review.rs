@@ -44,10 +44,16 @@ impl DraftReview {
         let mut ws = self.ws.borrow_mut();
         match crate::onboard::onboard(&ws.db, draft) {
             Ok((project, report)) => {
-                let msg = format!(
+                let mut msg = format!(
                     "stored `{}`: {} app(s), {} env value(s) seeded",
                     report.slug, report.apps, report.env_rows
                 );
+                if !report.imported.is_empty() {
+                    msg.push_str(&format!(
+                        "; .env imported as local for {}",
+                        report.imported.join(", ")
+                    ));
+                }
                 for n in &report.notes {
                     tracing::info!("{}: {n}", report.slug);
                 }

@@ -181,6 +181,8 @@ mod tests {
     fn app(id: &str, port: u16, argv: &[&str]) -> AppLaunch {
         AppLaunch {
             app_id: id.into(),
+            project_slug: "p".into(),
+            root: PathBuf::from("/repo"),
             kind: AppKind::Custom,
             role: AppRole::Service,
             pre: None,

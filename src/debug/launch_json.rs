@@ -32,7 +32,7 @@ pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallba
     let mut configs = Vec::new();
     let mut names = Vec::new();
     for a in &plan.apps {
-        let rel = a.cwd.strip_prefix(&plan.root).unwrap_or(&a.cwd);
+        let rel = a.cwd.strip_prefix(&a.root).unwrap_or(&a.cwd);
         let cwd = if rel.as_os_str().is_empty() {
             "${workspaceFolder}".to_string()
         } else {
@@ -155,29 +155,47 @@ pub fn merge_into(existing: Option<&str>, generated: &Value) -> Result<String, S
     serde_json::to_string_pretty(&base).map_err(|e| e.to_string())
 }
 
-/// Write the merged file into `<root>/.vscode/launch.json` and a copy
-/// under the store's `launch/<slug>.json`. Returns the repo path.
+/// Write the merged file into every project's `<root>/.vscode/launch.json`
+/// (a plan may span projects; each repo gets its own apps) and a copy
+/// under the store's `launch/<slug>.json`. Returns the first repo path.
 pub fn write(
     plan: &LaunchPlan,
     pids: &HashMap<String, u32>,
     store_root: &Path,
     rust_launch_fallback: bool,
 ) -> anyhow::Result<PathBuf> {
-    let generated = render(plan, pids, rust_launch_fallback);
-    let dir = plan.root.join(".vscode");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("launch.json");
-    let existing = std::fs::read_to_string(&path).ok();
-    let merged = merge_into(existing.as_deref(), &generated)
-        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    std::fs::write(&path, &merged)?;
     let copy_dir = store_root.join("launch");
     crate::db::private_dir(&copy_dir)?;
-    std::fs::write(
-        copy_dir.join(format!("{}.json", plan.project_slug)),
-        serde_json::to_string_pretty(&generated)?,
-    )?;
-    Ok(path)
+    let mut first = None;
+    for (slug, root) in plan.projects() {
+        let sub = LaunchPlan {
+            project_slug: slug.clone(),
+            project_id: None,
+            root: root.clone(),
+            env: plan.env,
+            mode: plan.mode,
+            apps: plan
+                .apps
+                .iter()
+                .filter(|a| a.project_slug == slug)
+                .cloned()
+                .collect(),
+        };
+        let generated = render(&sub, pids, rust_launch_fallback);
+        let dir = root.join(".vscode");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("launch.json");
+        let existing = std::fs::read_to_string(&path).ok();
+        let merged = merge_into(existing.as_deref(), &generated)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        std::fs::write(&path, &merged)?;
+        std::fs::write(
+            copy_dir.join(format!("{slug}.json")),
+            serde_json::to_string_pretty(&generated)?,
+        )?;
+        first.get_or_insert(path);
+    }
+    Ok(first.unwrap_or_else(|| plan.root.join(".vscode/launch.json")))
 }
 
 /// Parse JSONC text; an error names its line.
@@ -290,6 +308,8 @@ mod tests {
     fn app(id: &str, dir: &str, kind: DebugKind, debug_port: Option<u16>) -> AppLaunch {
         AppLaunch {
             app_id: id.into(),
+            project_slug: "p".into(),
+            root: PathBuf::from("/repo"),
             kind: AppKind::Custom,
             role: AppRole::Service,
             pre: None,
@@ -414,6 +434,7 @@ mod tests {
         p.root = repo.path().to_path_buf();
         for a in &mut p.apps {
             a.cwd = repo.path().join(a.cwd.strip_prefix("/repo").unwrap());
+            a.root = repo.path().to_path_buf();
         }
         let pids = HashMap::new();
         let path = write(&p, &pids, store.path(), false).unwrap();

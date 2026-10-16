@@ -3,8 +3,9 @@
 //!
 //! The sidebar is a tree: one row per project, the selected project
 //! expanded to its apps. Moving the cursor *is* selecting: the content
-//! on the right follows at once. `Tab` moves the keyboard between the
-//! sidebar and the content; the focus is shared by every project tab
+//! on the right follows at once. `l` / Right / Enter move the keyboard
+//! into the content, `h` / Left (passed up by the content) bring it
+//! back, and `Tab` toggles; the focus is shared by every project tab
 //! (`Workspace::side`), so switching tabs keeps it.
 //!
 //! One wrapper (the `primary`, the Apps tab) also owns the project
@@ -32,7 +33,7 @@ use crate::tui::{
     workspace::Shared,
 };
 
-use super::{browse::BrowseView, draft_review::DraftReview};
+use super::{Nav, browse::BrowseView, draft_review::DraftReview, nav, step};
 
 /// Width of the sidebar column.
 const SIDEBAR_WIDTH: u16 = 26;
@@ -146,16 +147,45 @@ impl ProjectTab {
     }
 
     fn sidebar_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        if let Some(nv) = nav(&key) {
+            match nv {
+                Nav::Right => {
+                    let mut ws = self.ws.borrow_mut();
+                    if ws.project().is_some() {
+                        ws.side.focus = false;
+                    }
+                }
+                // Left folds an app row back onto its project.
+                Nav::Left => self.ws.borrow_mut().side.on_app = false,
+                nv => {
+                    let n = self.rows().len();
+                    let cur = self.cursor().unwrap_or(0);
+                    if let Some(next) = step(cur, n, nv) {
+                        self.move_cursor(next as isize - cur as isize);
+                    }
+                }
+            }
+            return KeyOutcome::Consumed;
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Char('g') | KeyCode::Home => self.move_cursor(isize::MIN / 2),
-            KeyCode::Char('G') | KeyCode::End => self.move_cursor(isize::MAX / 2),
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Enter => {
                 let mut ws = self.ws.borrow_mut();
                 if ws.project().is_some() {
                     ws.side.focus = false;
                 }
+            }
+            KeyCode::Char('e') => {
+                let Some(slug) = self.ws.borrow().project().map(|p| p.slug.clone()) else {
+                    return KeyOutcome::Consumed;
+                };
+                let tx = self.tx.clone();
+                let id = PromptId::ProjectAlias(slug.clone());
+                return KeyOutcome::Overlay(Box::new(
+                    Prompt::new(format!("alias for `{slug}`"), slug, tx, move |v| {
+                        Some(Msg::Prompt(id.clone(), v))
+                    })
+                    .hint("the short name issei calls it everywhere: this list, stories, the CLI"),
+                ));
             }
             KeyCode::Char('a') => {
                 return KeyOutcome::Overlay(Box::new(BrowseView::new(
@@ -224,7 +254,7 @@ impl ProjectTab {
             return;
         }
         let [list_area, foot] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
         let width = list_area.width as usize;
         let items: Vec<ListItem> = self
             .rows()
@@ -279,17 +309,16 @@ impl ProjectTab {
             list_area,
             &mut st,
         );
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                if focused {
-                    "a add  d del  r rescan"
-                } else {
-                    "Tab: projects"
-                },
-                Style::default().fg(theme.muted),
-            ))),
-            foot,
-        );
+        let muted = Style::default().fg(theme.muted);
+        let lines = if focused {
+            vec![
+                Line::from(Span::styled("a add  e alias  d del", muted)),
+                Line::from(Span::styled("r rescan  l into the tab", muted)),
+            ]
+        } else {
+            vec![Line::from(Span::styled("h: projects", muted))]
+        };
+        f.render_widget(Paragraph::new(lines), foot);
     }
 }
 
@@ -313,15 +342,19 @@ impl View<Msg> for ProjectTab {
         if self.ws.borrow().side.focus {
             return vec![
                 ("j/k", "project / app"),
-                ("Enter", "open"),
+                ("l / Enter", "into the tab"),
                 ("a", "add"),
+                ("e", "alias"),
                 ("d", "remove"),
                 ("r", "rescan"),
-                ("Tab", "content"),
             ];
         }
         let mut h = self.inner.hints();
-        h.push(("Tab", "projects"));
+        if h.iter().any(|(k, _)| k.starts_with('h')) {
+            h.push(("Tab", "projects list"));
+        } else {
+            h.push(("h / Tab", "projects list"));
+        }
         h
     }
 
@@ -366,7 +399,14 @@ impl View<Msg> for ProjectTab {
             }
             return self.sidebar_key(key);
         }
-        self.inner.on_key(key)
+        let out = self.inner.on_key(key);
+        // A Left the content has no use for brings the keyboard back
+        // to the list.
+        if matches!(out, KeyOutcome::Pass) && nav(&key) == Some(Nav::Left) {
+            self.ws.borrow_mut().side.focus = true;
+            return KeyOutcome::Consumed;
+        }
+        out
     }
 
     fn on_paste(&mut self, s: &str) -> bool {
@@ -393,6 +433,22 @@ impl View<Msg> for ProjectTab {
         let own = match msg {
             Msg::Prompt(PromptId::AddProjectPath, Some(path)) if !path.trim().is_empty() => {
                 self.start_scan(path.trim().to_string());
+                true
+            }
+            Msg::Prompt(PromptId::ProjectAlias(slug), Some(alias)) => {
+                let mut ws = self.ws.borrow_mut();
+                match ws.db.rename_project(slug, alias) {
+                    Ok(new) => {
+                        ws.notice(format!("`{slug}` is now `{new}`"));
+                        let _ = ws.reload();
+                        if let Some(i) = ws.projects.iter().position(|p| p.slug == new) {
+                            ws.select_project(i);
+                        }
+                        drop(ws);
+                        self.tx.app(Msg::Reload);
+                    }
+                    Err(e) => ws.error(e.to_string()),
+                }
                 true
             }
             Msg::AskPath(initial) => {

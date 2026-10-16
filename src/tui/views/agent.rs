@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-use super::{empty_hint, story::start_agent, with_notice, wrap_words};
+use super::{Nav, PAGE, empty_hint, nav, story::start_agent, with_notice, wrap_words};
 
 const GUTTER: usize = 7;
 
@@ -371,7 +371,7 @@ impl View<Msg> for AgentView {
         } else {
             h.push(("s", "start agent"));
         }
-        h.push(("J/K", "scroll"));
+        h.push(("j/k", "scroll"));
         h
     }
 
@@ -411,6 +411,18 @@ impl View<Msg> for AgentView {
         }
         if !plain(&key) {
             return KeyOutcome::Pass;
+        }
+        if let Some(nv) = nav(&key) {
+            match nv {
+                Nav::Down => self.scroll_back = self.scroll_back.saturating_sub(1),
+                Nav::Up => self.scroll_back += 1,
+                Nav::PageDown => self.scroll_back = self.scroll_back.saturating_sub(PAGE),
+                Nav::PageUp => self.scroll_back += PAGE,
+                Nav::Bottom => self.scroll_back = 0,
+                Nav::Top => self.scroll_back = usize::MAX / 2,
+                Nav::Left | Nav::Right => return KeyOutcome::Pass,
+            }
+            return KeyOutcome::Consumed;
         }
         match key.code {
             KeyCode::Char('i') | KeyCode::Enter => {
@@ -459,11 +471,6 @@ impl View<Msg> for AgentView {
             KeyCode::Char('y') => self.answer(&["allow_once", "allow_always"]),
             KeyCode::Char('Y') => self.answer(&["allow_always", "allow_once"]),
             KeyCode::Char('n') => self.answer(&["reject_once", "reject_always"]),
-            KeyCode::Char('J') | KeyCode::PageDown => {
-                self.scroll_back = self.scroll_back.saturating_sub(5)
-            }
-            KeyCode::Char('K') | KeyCode::PageUp => self.scroll_back += 5,
-            KeyCode::Char('G') => self.scroll_back = 0,
             _ => return KeyOutcome::Pass,
         }
         KeyOutcome::Consumed

@@ -107,6 +107,51 @@ fn add_list_remove_round_trip() {
 }
 
 #[test]
+fn alias_renames_a_project_everywhere() {
+    let home = tempfile::tempdir().unwrap();
+    Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .arg("add")
+        .arg(fixture("node-single"))
+        .assert()
+        .success();
+    let out = Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["alias", "node-single", "Web App"])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains("node-single → web-app"), "{text}");
+    let out = Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .arg("list")
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.lines().any(|l| l.starts_with("web-app")), "{text}");
+    assert!(
+        !text.lines().any(|l| l.starts_with("node-single")),
+        "{text}"
+    );
+    // The old name is gone; an empty alias is refused.
+    Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["alias", "node-single", "x"])
+        .assert()
+        .failure();
+    Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["alias", "web-app", " "])
+        .assert()
+        .failure();
+}
+
+#[test]
 fn add_dry_run_stores_nothing() {
     let home = tempfile::tempdir().unwrap();
     Command::cargo_bin("issei")

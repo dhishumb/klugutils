@@ -32,6 +32,8 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
     argv.extend(args.iter().cloned());
     AppLaunch {
         app_id: id.into(),
+        project_slug: "p".into(),
+        root: PathBuf::from("/repo"),
         kind: AppKind::Custom,
         role,
         pre: None,

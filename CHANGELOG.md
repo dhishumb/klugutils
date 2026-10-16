@@ -5,7 +5,39 @@ All notable changes to issei are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Keys**: one vocabulary everywhere. `hjkl` and the arrows move in
+  every list, grid and pane; `l` / Right / Enter go in (the list into
+  the tab, the apps table into its fields pane, the run's app list into
+  its log), `h` / Left go back and finally to the projects or stories
+  list (`Tab` still toggles); `g` `G` Home End and `J` `K` PgUp PgDn
+  work in every list. Letters mean the same thing on every tab: `a`
+  add, `e` edit, `d` delete (asks), `r` refresh, Space toggle. Hence:
+  apps tab `Space` enables (was `x`), `r` re-syncs (was `s`), `l` is
+  the fields pane (`J`/`K` were) and the `l` = run shortcut is gone
+  (`4` is the Run tab); env grid `a` adds a key (was `n`), `d` deletes
+  (was `D`), `r` re-syncs (was `s`); run `r` relaunches (was `R`) and
+  `l` scrolls the log (`J`/`K` were); the launch picker's `J`/`K`
+  project switch is gone (the list on the left does that); stories `r`
+  fetches again (was `f`) and the story tab's `p` picks repos (was `r`).
+  `?` on any tab lists what applies there.
+
 ### Added
+- **Launch across projects**: the Run tab lists every project's apps;
+  Space checks an app or a whole project, and the checked apps of
+  several projects start as one set (ids `project/app`), share the
+  port checks and the debug-port pool, and go down together. Each
+  repo gets its own `launch.json` entries. `issei launch a b c` does
+  the same headlessly.
+- **Alias**: `e` in the projects list (or `issei alias <slug> <name>`)
+  renames a project; the new name is what the list, stories and the
+  CLI use.
+- **Onboarding without a sample**: a filled-in `.env` supplies the
+  keys (port key, default port) when the app has no sample; the review
+  says `.env is used instead`, local gets its values and dev / qa /
+  prod get the keys blank. The notice after storing names the apps
+  whose `.env` was imported (it used to say "no env sample found" and
+  import quietly).
 - **The work half** (`` ` `` or `0` switches halves): stories, feature
   branches and a coding agent, next to the env store.
   - *Stories*: `a` adds one by Jira key or issue URL and fetches it over

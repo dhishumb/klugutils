@@ -18,6 +18,8 @@ pub struct OnboardReport {
     pub apps: usize,
     /// Env rows written (keys × 4 envs, summed over apps).
     pub env_rows: usize,
+    /// Apps whose existing `.env` became their local env.
+    pub imported: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -45,6 +47,7 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
         slug,
         apps: project.apps.len(),
         env_rows: 0,
+        imported: Vec::new(),
         notes: draft.notes,
     };
     for app in &project.apps {
@@ -58,13 +61,30 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
             match envops::import_file(db, id, EnvName::Local, &env_file) {
                 Ok(c) => {
                     report.env_rows += c.added;
-                    report.notes.push(format!(
+                    report.imported.push(app.app_id.clone());
+                    let mut note = format!(
                         "{}: {} value(s) from {} imported into local ({} new key(s))",
                         app.app_id,
                         c.added + c.changed,
                         app.env_target.display(),
                         c.added
-                    ));
+                    );
+                    // Without a sample the other envs would stay empty:
+                    // give them the same keys, blank, so the grid lines
+                    // up and lint sees what is missing.
+                    if app.sample.is_none() {
+                        let text = std::fs::read_to_string(&env_file).unwrap_or_default();
+                        let mut vars = crate::envfile::EnvDoc::parse(&text).to_vars();
+                        vars.iter_mut().for_each(|v| v.value.clear());
+                        let blank = crate::envfile::render_vars(&vars);
+                        let c = envops::resync(db, app, &blank)?;
+                        report.env_rows += c.added;
+                        note.push_str(&format!(
+                            "; no sample, so dev / qa / prod got its {} key(s) blank",
+                            vars.len()
+                        ));
+                    }
+                    report.notes.push(note);
                 }
                 Err(e) => report.notes.push(format!("{}: {e}", app.app_id)),
             }
@@ -96,6 +116,7 @@ pub fn rescan(db: &Db, cfg: &Config, project: &Project) -> anyhow::Result<Onboar
         slug: project.slug.clone(),
         apps: project.apps.len(),
         env_rows: 0,
+        imported: Vec::new(),
         notes: draft.notes,
     };
     let same = |a: &App, b: &App| a.dir == b.dir && a.kind == b.kind && a.app_id == b.app_id;
@@ -209,6 +230,53 @@ mod tests {
         assert_eq!(get(EnvName::Dev, "PORT").as_deref(), Some("3000"));
         assert_eq!(get(EnvName::Dev, "API_KEY").as_deref(), Some(""));
         assert_eq!(get(EnvName::Dev, "EXTRA"), None);
+    }
+
+    #[test]
+    fn without_a_sample_the_env_file_supplies_the_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("node-single");
+        copy_dir(&fixture("node-single"), &repo);
+        std::fs::remove_file(repo.join(".env.example")).unwrap();
+        std::fs::write(
+            repo.join(".env"),
+            "# the port\nPORT=3100\nAPI_KEY=sk-live\nDB_URL=postgres://x\n",
+        )
+        .unwrap();
+        let db = Db::open(&tmp.path().join("store")).unwrap();
+        let draft = detect::scan(&repo, &Config::default()).unwrap();
+        assert!(
+            draft
+                .notes
+                .iter()
+                .any(|n| n.contains(".env is used instead")),
+            "{:?}",
+            draft.notes
+        );
+        let (project, report) = onboard(&db, draft).unwrap();
+        let app = &project.apps[0];
+        assert!(app.sample.is_none());
+        assert_eq!(app.port_key.as_deref(), Some("PORT"));
+        assert_eq!(app.default_port, Some(3100));
+        assert_eq!(report.imported, vec!["web"]);
+        let get = |env: EnvName, k: &str| {
+            db.env_get(app.id.unwrap(), env, k)
+                .unwrap()
+                .map(|v| v.value)
+        };
+        assert_eq!(get(EnvName::Local, "PORT").as_deref(), Some("3100"));
+        assert_eq!(get(EnvName::Local, "API_KEY").as_deref(), Some("sk-live"));
+        // The other envs have the same keys, all blank.
+        for env in [EnvName::Dev, EnvName::Qa, EnvName::Prod] {
+            assert_eq!(get(env, "PORT").as_deref(), Some(""), "{env}");
+            assert_eq!(get(env, "API_KEY").as_deref(), Some(""), "{env}");
+            assert_eq!(get(env, "DB_URL").as_deref(), Some(""), "{env}");
+        }
+        assert!(
+            report.notes.iter().any(|n| n.contains("blank")),
+            "{:?}",
+            report.notes
+        );
     }
 
     #[test]

@@ -1,5 +1,8 @@
-//! The launch picker (the Run tab before a run): apps, env, mode;
-//! pre-flight; start.
+//! The launch picker (the Run tab before a run): the apps of every
+//! project in one list, env, mode; pre-flight; start. Apps from several
+//! projects start as one set and go down as one.
+
+use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -12,7 +15,7 @@ use ratatui::{
 
 use crate::{
     launch::{LaunchPlan, RunState, plan, ports, preflight},
-    model::{EnvName, Mode},
+    model::{EnvName, Mode, Project},
     tui::{
         app::{KeyOutcome, View},
         event::UiSender,
@@ -23,15 +26,26 @@ use crate::{
     },
 };
 
-use super::{empty_hint, with_notice};
+use super::{Nav, empty_hint, nav, step, with_notice};
+
+/// One row of the picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Project(usize),
+    App(usize, usize),
+}
 
 pub struct LaunchView {
     ws: Shared,
     #[allow(dead_code)]
     tx: UiSender<Msg>,
-    /// Which project the selection belongs to.
-    for_slug: Option<String>,
-    selected: Vec<bool>,
+    /// `(project slug, app id)` pairs that are checked; keyed, so a
+    /// reload or a rename does not lose them.
+    selected: HashSet<(String, String)>,
+    /// The first sync checks the selected project's enabled apps.
+    seeded: bool,
+    /// The project the cursor last followed from the sidebar.
+    followed: Option<String>,
     cursor: usize,
     env: EnvName,
     mode: Mode,
@@ -43,8 +57,9 @@ impl LaunchView {
         Self {
             ws,
             tx,
-            for_slug: None,
-            selected: Vec::new(),
+            selected: HashSet::new(),
+            seeded: false,
+            followed: None,
             cursor: 0,
             env: EnvName::Local,
             mode: Mode::Run,
@@ -52,47 +67,106 @@ impl LaunchView {
         }
     }
 
-    /// Reset the selection when the project changed.
+    /// Every project with its apps, top to bottom.
+    fn rows(&self) -> Vec<Row> {
+        let ws = self.ws.borrow();
+        let mut rows = Vec::new();
+        for (pi, p) in ws.projects.iter().enumerate() {
+            rows.push(Row::Project(pi));
+            rows.extend((0..p.apps.len()).map(|ai| Row::App(pi, ai)));
+        }
+        rows
+    }
+
+    /// Seed the selection once, and follow the sidebar's project with
+    /// the cursor.
     fn sync(&mut self) {
         let ws = self.ws.borrow();
         let Some(p) = ws.project() else {
-            self.for_slug = None;
-            self.selected.clear();
             return;
         };
-        if self.for_slug.as_deref() != Some(&p.slug) || self.selected.len() != p.apps.len() {
-            self.for_slug = Some(p.slug.clone());
-            self.selected = p.apps.iter().map(|a| a.enabled).collect();
-            self.cursor = 0;
-            self.checked = None;
+        if !self.seeded {
+            self.seeded = true;
+            for a in p.apps.iter().filter(|a| a.enabled) {
+                self.selected.insert((p.slug.clone(), a.app_id.clone()));
+            }
+        }
+        if self.followed.as_deref() != Some(&p.slug) {
+            self.followed = Some(p.slug.clone());
+            let want = Row::Project(ws.sel_project);
+            drop(ws);
+            if let Some(i) = self.rows().iter().position(|r| *r == want) {
+                self.cursor = i;
+            }
         }
     }
 
-    fn app_ids(&self) -> Vec<String> {
+    fn is_on(&self, p: &Project, ai: usize) -> bool {
+        self.selected
+            .contains(&(p.slug.clone(), p.apps[ai].app_id.clone()))
+    }
+
+    fn set(&mut self, p: &Project, ai: usize, on: bool) {
+        let k = (p.slug.clone(), p.apps[ai].app_id.clone());
+        if on {
+            self.selected.insert(k);
+        } else {
+            self.selected.remove(&k);
+        }
+    }
+
+    fn toggle_row(&mut self, row: Row) {
         let ws = self.ws.borrow();
-        let Some(p) = ws.project() else {
-            return Vec::new();
-        };
-        p.apps
+        match row {
+            Row::App(pi, ai) => {
+                let p = ws.projects[pi].clone();
+                drop(ws);
+                let on = self.is_on(&p, ai);
+                self.set(&p, ai, !on);
+            }
+            Row::Project(pi) => {
+                let p = ws.projects[pi].clone();
+                drop(ws);
+                let all = (0..p.apps.len()).all(|ai| self.is_on(&p, ai));
+                for ai in 0..p.apps.len() {
+                    self.set(&p, ai, !all);
+                }
+            }
+        }
+        self.checked = None;
+    }
+
+    /// The checked apps per project, in project order (projects with
+    /// nothing checked left out).
+    fn selection(&self) -> Vec<(Project, Vec<String>)> {
+        let ws = self.ws.borrow();
+        ws.projects
             .iter()
-            .zip(&self.selected)
-            .filter(|(_, on)| **on)
-            .map(|(a, _)| a.app_id.clone())
+            .filter_map(|p| {
+                let ids: Vec<String> = p
+                    .apps
+                    .iter()
+                    .filter(|a| self.selected.contains(&(p.slug.clone(), a.app_id.clone())))
+                    .map(|a| a.app_id.clone())
+                    .collect();
+                (!ids.is_empty()).then(|| (p.clone(), ids))
+            })
             .collect()
     }
 
     fn preflight(&mut self) {
-        let ids = self.app_ids();
+        let selection = self.selection();
         let mut ws = self.ws.borrow_mut();
-        let Some(p) = ws.project().cloned() else {
-            return;
-        };
-        if ids.is_empty() {
-            ws.error("no apps selected");
+        if selection.is_empty() {
+            ws.error("no apps selected (Space checks one, or a whole project)");
             return;
         }
         let cfg = ws.cfg.clone();
-        match plan::build(&ws.db, &cfg, &p, self.env, self.mode, &ids, &ports::is_free) {
+        let sel: Vec<(&Project, &[String])> = selection
+            .iter()
+            .map(|(p, ids)| (p, ids.as_slice()))
+            .collect();
+        match plan::build_many(&ws.db, &cfg, &sel, self.env, self.mode, &ports::is_free) {
             Ok(plan) => {
                 let findings = preflight::check(&plan, &ports::is_free);
                 let errors = findings
@@ -163,12 +237,11 @@ impl View<Msg> for LaunchView {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("Space", "select"),
-            ("a", "all/none"),
+            ("Space", "check app / project"),
+            ("a", "all / none"),
             ("1-4", "env"),
             ("m", "mode"),
-            ("J/K", "project"),
-            ("Enter", "pre-flight / start"),
+            ("Enter", "pre-flight, then start"),
             ("!", "start despite warnings"),
         ]
     }
@@ -177,41 +250,72 @@ impl View<Msg> for LaunchView {
         self.sync();
         let ws = self.ws.borrow();
         let area = with_notice(f, area, &ws, theme);
-        let Some(p) = ws.project() else {
+        if ws.projects.is_empty() {
             empty_hint(f, area, "no projects yet — press a to add one", theme);
             return;
-        };
+        }
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
                 .areas(area);
-        let items: Vec<ListItem> = p
-            .apps
+        let items: Vec<ListItem> = self
+            .rows()
             .iter()
-            .zip(&self.selected)
-            .map(|(a, on)| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        if *on { "[x] " } else { "[ ] " },
-                        Style::default().fg(if *on { theme.ok } else { theme.muted }),
-                    ),
-                    Span::styled(
-                        format!("{:<18}", a.app_id),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{:<8}{:<8}", a.kind.to_string(), a.role.to_string()),
-                        Style::default().fg(theme.muted),
-                    ),
-                    Span::raw(match (&a.port_key, a.default_port) {
-                        (Some(k), Some(v)) => format!("{k}={v}"),
-                        (Some(k), None) => k.clone(),
-                        _ => String::new(),
-                    }),
-                    Span::styled(
-                        if a.enabled { "" } else { "  (disabled)" },
-                        Style::default().fg(theme.muted),
-                    ),
-                ]))
+            .map(|row| match *row {
+                Row::Project(pi) => {
+                    let p = &ws.projects[pi];
+                    let on = (0..p.apps.len()).filter(|ai| self.is_on(p, *ai)).count();
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            if on == p.apps.len() && on > 0 {
+                                "[x] "
+                            } else if on > 0 {
+                                "[-] "
+                            } else {
+                                "[ ] "
+                            },
+                            Style::default().fg(if on > 0 { theme.ok } else { theme.muted }),
+                        ),
+                        Span::styled(
+                            p.slug.clone(),
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  {on} of {}", p.apps.len()),
+                            Style::default().fg(theme.muted),
+                        ),
+                    ]))
+                }
+                Row::App(pi, ai) => {
+                    let p = &ws.projects[pi];
+                    let a = &p.apps[ai];
+                    let on = self.is_on(p, ai);
+                    ListItem::new(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            if on { "[x] " } else { "[ ] " },
+                            Style::default().fg(if on { theme.ok } else { theme.muted }),
+                        ),
+                        Span::styled(
+                            format!("{:<16}", a.app_id),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<8}{:<8}", a.kind.to_string(), a.role.to_string()),
+                            Style::default().fg(theme.muted),
+                        ),
+                        Span::raw(match (&a.port_key, a.default_port) {
+                            (Some(k), Some(v)) => format!("{k}={v}"),
+                            (Some(k), None) => k.clone(),
+                            _ => String::new(),
+                        }),
+                        Span::styled(
+                            if a.enabled { "" } else { "  (disabled)" },
+                            Style::default().fg(theme.muted),
+                        ),
+                    ]))
+                }
             })
             .collect();
         let mut st = ListState::default().with_selected(Some(self.cursor));
@@ -260,22 +364,29 @@ impl View<Msg> for LaunchView {
         ];
         match &self.checked {
             None => lines.push(Line::from(Span::styled(
-                "Enter runs pre-flight on the selected apps",
+                "Enter runs pre-flight on the checked apps",
                 Style::default().fg(theme.muted),
             ))),
             Some((plan, findings)) => {
+                let projects = plan.projects();
                 lines.push(Line::from(Span::styled(
                     format!(
-                        "plan: {} app(s), {} {}",
+                        "plan: {} app(s), {} {}{}",
                         plan.apps.len(),
                         plan.env,
-                        plan.mode
+                        plan.mode,
+                        if projects.len() > 1 {
+                            format!(" across {} projects", projects.len())
+                        } else {
+                            String::new()
+                        }
                     ),
                     Style::default().add_modifier(Modifier::BOLD),
                 )));
+                let id_w = plan.apps.iter().map(|a| a.app_id.len()).max().unwrap_or(0) + 2;
                 for a in &plan.apps {
                     lines.push(Line::from(vec![
-                        Span::styled(format!("  {:<16}", a.app_id), Style::default()),
+                        Span::styled(format!("  {:<id_w$}", a.app_id), Style::default()),
                         Span::styled(
                             format!(
                                 "{}{} ",
@@ -325,19 +436,42 @@ impl View<Msg> for LaunchView {
         if !plain(&key) {
             return KeyOutcome::Pass;
         }
-        let n = self.selected.len();
+        let rows = self.rows();
+        let n = rows.len();
+        if let Some(nv) = nav(&key) {
+            return match nv {
+                // Left leaves for the sidebar; Right has nothing to enter.
+                Nav::Left | Nav::Right => KeyOutcome::Pass,
+                nv => {
+                    if let Some(c) = step(self.cursor, n, nv) {
+                        self.cursor = c;
+                    }
+                    KeyOutcome::Consumed
+                }
+            };
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                self.cursor = (self.cursor + 1).min(n - 1)
-            }
-            KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Char(' ') if n > 0 => {
-                self.selected[self.cursor] = !self.selected[self.cursor];
-                self.checked = None;
+                let row = rows[self.cursor.min(n - 1)];
+                self.toggle_row(row);
             }
             KeyCode::Char('a') => {
-                let all = self.selected.iter().all(|s| *s);
-                self.selected.iter_mut().for_each(|s| *s = !all);
+                let ws = self.ws.borrow();
+                let all: Vec<(String, String)> = ws
+                    .projects
+                    .iter()
+                    .flat_map(|p| {
+                        p.apps
+                            .iter()
+                            .map(move |a| (p.slug.clone(), a.app_id.clone()))
+                    })
+                    .collect();
+                drop(ws);
+                if all.iter().all(|k| self.selected.contains(k)) {
+                    self.selected.clear();
+                } else {
+                    self.selected.extend(all);
+                }
                 self.checked = None;
             }
             KeyCode::Char(c @ '1'..='4') => {
@@ -351,16 +485,6 @@ impl View<Msg> for LaunchView {
                     Mode::Test => Mode::Run,
                 };
                 self.checked = None;
-            }
-            KeyCode::Char('J') => {
-                let mut ws = self.ws.borrow_mut();
-                let i = ws.sel_project + 1;
-                ws.select_project(i);
-            }
-            KeyCode::Char('K') => {
-                let mut ws = self.ws.borrow_mut();
-                let i = ws.sel_project.saturating_sub(1);
-                ws.select_project(i);
             }
             KeyCode::Enter => {
                 if self

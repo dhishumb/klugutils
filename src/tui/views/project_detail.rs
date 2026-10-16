@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-use super::{empty_hint, with_notice};
+use super::{Nav, empty_hint, nav, step, with_notice};
 
 /// The editable fields, in display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,11 +178,18 @@ pub struct ProjectView {
     ws: Shared,
     tx: UiSender<Msg>,
     field: usize,
+    /// `true`: the keyboard is on the fields pane (`l` from the table).
+    fields_pane: bool,
 }
 
 impl ProjectView {
     pub fn new(ws: Shared, tx: UiSender<Msg>) -> Self {
-        Self { ws, tx, field: 0 }
+        Self {
+            ws,
+            tx,
+            field: 0,
+            fields_pane: false,
+        }
     }
 
     fn update_app(&mut self, f: impl FnOnce(&mut App) -> Result<(), String>) {
@@ -212,15 +219,21 @@ impl View<Msg> for ProjectView {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.fields_pane {
+            return vec![
+                ("j/k", "field"),
+                ("e / Enter", "edit field"),
+                ("h", "back to the apps"),
+            ];
+        }
         vec![
             ("j/k", "app"),
-            ("J/K", "field"),
+            ("l", "its fields"),
+            ("Enter", "env grid"),
             ("e", "edit field"),
-            ("Enter", "env"),
-            ("v", "service/task"),
-            ("x", "enable"),
-            ("s", "re-sync sample"),
-            ("l", "run"),
+            ("Space", "enable / disable"),
+            ("v", "service / task"),
+            ("r", "re-sync sample"),
         ]
     }
 
@@ -274,7 +287,11 @@ impl View<Msg> for ProjectView {
             ],
         )
         .header(header)
-        .row_highlight_style(Style::default().bg(theme.selection))
+        .row_highlight_style(if self.fields_pane {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().bg(theme.selection)
+        })
         .block(
             Block::bordered()
                 .title(format!(" {} — {} ", p.slug, p.root.display()))
@@ -288,7 +305,11 @@ impl View<Msg> for ProjectView {
         };
         let block = Block::bordered()
             .title(format!(" {} ", a.app_id))
-            .border_style(Style::default().fg(theme.muted));
+            .border_style(Style::default().fg(if self.fields_pane {
+                theme.accent
+            } else {
+                theme.muted
+            }));
         let inner = block.inner(bottom);
         f.render_widget(block, bottom);
         let lines: Vec<Line> = FIELDS[..APP_FIELDS]
@@ -296,8 +317,10 @@ impl View<Msg> for ProjectView {
             .enumerate()
             .map(|(i, fld)| {
                 let sel = i == self.field;
-                let style = if sel {
+                let style = if sel && self.fields_pane {
                     Style::default().bg(theme.selection)
+                } else if sel {
+                    Style::default().fg(theme.accent)
                 } else {
                     Style::default()
                 };
@@ -317,35 +340,35 @@ impl View<Msg> for ProjectView {
         if !plain(&key) {
             return KeyOutcome::Pass;
         }
+        if let Some(nv) = nav(&key) {
+            match (nv, self.fields_pane) {
+                (Nav::Right, false) => self.fields_pane = self.ws.borrow().app().is_some(),
+                (Nav::Right, true) => {}
+                (Nav::Left, true) => self.fields_pane = false,
+                (Nav::Left, false) => return KeyOutcome::Pass,
+                (nv, true) => {
+                    if let Some(f) = step(self.field, APP_FIELDS, nv) {
+                        self.field = f;
+                    }
+                }
+                (nv, false) => {
+                    let mut ws = self.ws.borrow_mut();
+                    let n = ws.project().map(|p| p.apps.len()).unwrap_or(0);
+                    if let Some(i) = step(ws.sel_app, n, nv) {
+                        ws.select_app(i);
+                    }
+                }
+            }
+            return KeyOutcome::Consumed;
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                let mut ws = self.ws.borrow_mut();
-                let i = ws.sel_app + 1;
-                ws.select_app(i);
-                KeyOutcome::Consumed
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                let mut ws = self.ws.borrow_mut();
-                let i = ws.sel_app.saturating_sub(1);
-                ws.select_app(i);
-                KeyOutcome::Consumed
-            }
-            KeyCode::Char('J') => {
-                self.field = (self.field + 1).min(APP_FIELDS - 1);
-                KeyOutcome::Consumed
-            }
-            KeyCode::Char('K') => {
-                self.field = self.field.saturating_sub(1);
-                KeyOutcome::Consumed
-            }
-            KeyCode::Enter => {
+            KeyCode::Enter if !self.fields_pane => {
                 if self.ws.borrow().app().is_some() {
                     KeyOutcome::Goto(super::ENV)
                 } else {
                     KeyOutcome::Consumed
                 }
             }
-            KeyCode::Char('l') => KeyOutcome::Goto(super::RUN),
             KeyCode::Char('v') => {
                 self.update_app(|a| {
                     a.role = match a.role {
@@ -356,14 +379,14 @@ impl View<Msg> for ProjectView {
                 });
                 KeyOutcome::Consumed
             }
-            KeyCode::Char('x') => {
+            KeyCode::Char(' ') => {
                 self.update_app(|a| {
                     a.enabled = !a.enabled;
                     Ok(())
                 });
                 KeyOutcome::Consumed
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('r') => {
                 let mut ws = self.ws.borrow_mut();
                 let Some((root, app)) = ws.project().map(|p| p.root.clone()).zip(ws.app().cloned())
                 else {
@@ -391,7 +414,7 @@ impl View<Msg> for ProjectView {
                 self.tx.app(Msg::Reload);
                 KeyOutcome::Consumed
             }
-            KeyCode::Char('e') => {
+            KeyCode::Char('e') | KeyCode::Enter => {
                 let fld = FIELDS[self.field];
                 let Some(app) = self.ws.borrow().app().cloned() else {
                     return KeyOutcome::Consumed;

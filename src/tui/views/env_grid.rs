@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-use super::{empty_hint, with_notice};
+use super::{Nav, empty_hint, nav, step, with_notice};
 
 const MASK: &str = "••••••••";
 
@@ -390,18 +390,18 @@ impl View<Msg> for EnvGridView {
         }
         vec![
             ("hjkl", "move"),
-            ("i/Enter", "edit"),
-            ("n", "new key"),
-            ("D", "delete key"),
+            ("Enter", "edit"),
+            ("a", "add key"),
+            ("d", "delete key"),
             ("c", "copy column"),
             ("y/p", "yank/paste"),
             ("*", "reveal"),
             ("#", "mark secret"),
             ("I", "import file"),
-            ("E", "edit in editor"),
+            ("E", "this env in editor"),
             ("A", "all 4 in editor"),
             ("S", "set across apps"),
-            ("s", "re-sync"),
+            ("r", "re-sync sample"),
             ("/", "filter"),
         ]
     }
@@ -598,29 +598,21 @@ impl View<Msg> for EnvGridView {
         }
         let vis = self.visible_rows();
         let pos = vis.iter().position(|&r| r == self.row).unwrap_or(0);
+        if let Some(nv) = nav(&key) {
+            match nv {
+                // Left past the first column leaves for the sidebar.
+                Nav::Left if self.col == 0 => return KeyOutcome::Pass,
+                Nav::Left => self.col -= 1,
+                Nav::Right => self.col = (self.col + 1).min(3),
+                nv => {
+                    if let Some(&r) = step(pos, vis.len(), nv).and_then(|p| vis.get(p)) {
+                        self.row = r;
+                    }
+                }
+            }
+            return KeyOutcome::Consumed;
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                if let Some(&r) = vis.get(pos + 1) {
-                    self.row = r;
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if pos > 0 {
-                    self.row = vis[pos - 1];
-                }
-            }
-            KeyCode::Char('h') | KeyCode::Left => self.col = self.col.saturating_sub(1),
-            KeyCode::Char('l') | KeyCode::Right => self.col = (self.col + 1).min(3),
-            KeyCode::Char('g') => {
-                if let Some(&r) = vis.first() {
-                    self.row = r;
-                }
-            }
-            KeyCode::Char('G') => {
-                if let Some(&r) = vis.last() {
-                    self.row = r;
-                }
-            }
             KeyCode::Char('1'..='4') => {
                 if let KeyCode::Char(c) = key.code {
                     self.col = (c as u8 - b'1') as usize;
@@ -657,7 +649,7 @@ impl View<Msg> for EnvGridView {
                 self.filter_typing = true;
             }
             KeyCode::Esc if self.filter.is_some() => self.filter = None,
-            KeyCode::Char('n') => {
+            KeyCode::Char('a') => {
                 let tx = self.tx.clone();
                 return KeyOutcome::Overlay(Box::new(
                     Prompt::new("new key", "", tx, |v| {
@@ -666,7 +658,7 @@ impl View<Msg> for EnvGridView {
                     .hint("added blank to all four envs"),
                 ));
             }
-            KeyCode::Char('D') => {
+            KeyCode::Char('d') => {
                 let Some(k) = self.current_key().map(String::from) else {
                     return KeyOutcome::Consumed;
                 };
@@ -720,7 +712,7 @@ impl View<Msg> for EnvGridView {
                     .hint("then the value, the env, and which apps"),
                 ));
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('r') => {
                 let mut ws = self.ws.borrow_mut();
                 let Some((root, app)) = ws.project().map(|p| p.root.clone()).zip(ws.app().cloned())
                 else {

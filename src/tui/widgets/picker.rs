@@ -141,6 +141,22 @@ impl<M: 'static> View<M> for Picker<M> {
                 self.cursor = self.cursor.saturating_sub(1);
                 KeyOutcome::Consumed
             }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.cursor = 0;
+                KeyOutcome::Consumed
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.cursor = n.saturating_sub(1);
+                KeyOutcome::Consumed
+            }
+            KeyCode::Char('J') | KeyCode::PageDown => {
+                self.cursor = (self.cursor + 10).min(n.saturating_sub(1));
+                KeyOutcome::Consumed
+            }
+            KeyCode::Char('K') | KeyCode::PageUp => {
+                self.cursor = self.cursor.saturating_sub(10);
+                KeyOutcome::Consumed
+            }
             _ => KeyOutcome::Consumed,
         }
     }

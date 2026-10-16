@@ -43,8 +43,8 @@ never add a bare name that could match a module or a fixture.
 | `db/` | the SQLite store: `user_version` migrations, projects/apps/env_vars/runs, settings, lock |
 | `detect/` | repo path → `Draft` (apps, commands, port key, sample); `browse` lists directories and repos for the TUI's picker. Pure filesystem. |
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
-| `launch/` | `plan` → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
-| `debug/` | `launch.json` attach entries (JSONC-tolerant merge), editor hook |
+| `launch/` | `plan` (`build_many`: one plan may span projects, app ids then `slug/app`, each `AppLaunch` carries its project and root) → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
+| `debug/` | `launch.json` attach entries (JSONC-tolerant merge, one file per repo in the plan), editor hook |
 | `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the first message), `knowledge` (kludge's chunk index, lexical), `kludge` (its agent settings, read-only) |
 | `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, prepare, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the four project tabs (`project_detail`, `env_grid`, `debug`, `run` = `launch` + `dashboard`) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `lint`, `settings` and the log view are shared by both halves |
 | `cli`, `fake` | subcommands; stand-in apps for tests |
@@ -81,6 +81,14 @@ never add a bare name that could match a module or a fixture.
   Ctrl-C (zellij and AeroSpace own them). `?` lists a view's keys. The
   active view sees a key before the shell (`q ? [ ] 1-9 Esc` take what
   it passes), so return `Pass` for anything you do not handle.
+  Navigation is one vocabulary (`views::nav` / `Nav` / `step`): `hjkl`
+  + arrows, `g G` Home End, `J K` PgUp PgDn; every list and pane uses
+  it instead of its own bindings. Right / `l` goes in, Left / `h` goes
+  back; a view that has nothing to the left returns `Pass` on Left and
+  the sidebar wrapper takes the focus back. Letters are the same on
+  every tab: `a` add, `e` edit, `d` delete (always a Confirm), `r`
+  refresh, Space toggle; a new key must fit that or go in `?` with a
+  reason.
 - The store is the only persistent state. `.env` text is produced only
   at launch and for the editor round trip; blank values are never
   exported (blank = unset, lint flags them).

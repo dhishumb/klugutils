@@ -28,6 +28,8 @@ use crate::{
     work::{WorkEvent, jira},
 };
 
+use super::{Nav, nav, step};
+
 const SIDEBAR_WIDTH: u16 = 26;
 
 pub struct StoryTab {
@@ -64,12 +66,29 @@ impl StoryTab {
     }
 
     fn sidebar_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        if let Some(nv) = nav(&key) {
+            match nv {
+                Nav::Right => {
+                    let mut ws = self.ws.borrow_mut();
+                    if ws.story().is_some() {
+                        ws.wside.focus = false;
+                    }
+                }
+                Nav::Left => {}
+                nv => {
+                    let (cur, n) = {
+                        let ws = self.ws.borrow();
+                        (ws.sel_story, ws.stories.len())
+                    };
+                    if let Some(next) = step(cur, n, nv) {
+                        self.move_cursor(next as isize - cur as isize);
+                    }
+                }
+            }
+            return KeyOutcome::Consumed;
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Char('g') | KeyCode::Home => self.move_cursor(isize::MIN / 2),
-            KeyCode::Char('G') | KeyCode::End => self.move_cursor(isize::MAX / 2),
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Enter => {
                 let mut ws = self.ws.borrow_mut();
                 if ws.story().is_some() {
                     ws.wside.focus = false;
@@ -118,7 +137,7 @@ impl StoryTab {
                     move |yes| Some(Msg::Confirm(id.clone(), yes)),
                 )));
             }
-            KeyCode::Char('f') => fetch_selected(&self.ws),
+            KeyCode::Char('r') => fetch_selected(&self.ws),
             _ => return KeyOutcome::Pass,
         }
         KeyOutcome::Consumed
@@ -164,7 +183,7 @@ impl StoryTab {
             return;
         }
         let [list_area, foot] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
         let width = list_area.width as usize;
         let items: Vec<ListItem> = ws
             .stories
@@ -211,17 +230,16 @@ impl StoryTab {
             list_area,
             &mut st,
         );
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                if focused {
-                    "a add  n new  d del  f fetch"
-                } else {
-                    "Tab: stories"
-                },
-                Style::default().fg(theme.muted),
-            ))),
-            foot,
-        );
+        let muted = Style::default().fg(theme.muted);
+        let lines = if focused {
+            vec![
+                Line::from(Span::styled("a add  n new  d del", muted)),
+                Line::from(Span::styled("r fetch  l into the tab", muted)),
+            ]
+        } else {
+            vec![Line::from(Span::styled("h: stories", muted))]
+        };
+        f.render_widget(Paragraph::new(lines), foot);
     }
 
     /// `a` with a key or URL.
@@ -504,16 +522,19 @@ impl View<Msg> for StoryTab {
         if self.ws.borrow().wside.focus {
             return vec![
                 ("j/k", "story"),
-                ("Enter", "open"),
+                ("l / Enter", "into the tab"),
                 ("a", "add (Jira)"),
                 ("n", "new"),
                 ("d", "remove"),
-                ("f", "fetch again"),
-                ("Tab", "content"),
+                ("r", "fetch again"),
             ];
         }
         let mut h = self.inner.hints();
-        h.push(("Tab", "stories"));
+        if h.iter().any(|(k, _)| k.starts_with('h')) {
+            h.push(("Tab", "stories list"));
+        } else {
+            h.push(("h / Tab", "stories list"));
+        }
         h
     }
 
@@ -557,7 +578,12 @@ impl View<Msg> for StoryTab {
             }
             return self.sidebar_key(key);
         }
-        self.inner.on_key(key)
+        let out = self.inner.on_key(key);
+        if matches!(out, KeyOutcome::Pass) && nav(&key) == Some(Nav::Left) {
+            self.ws.borrow_mut().wside.focus = true;
+            return KeyOutcome::Consumed;
+        }
+        out
     }
 
     fn on_paste(&mut self, s: &str) -> bool {

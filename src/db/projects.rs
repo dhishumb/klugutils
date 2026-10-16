@@ -214,6 +214,29 @@ impl Db {
         }
     }
 
+    /// Give a project a new slug: the name it goes by everywhere (the
+    /// sidebar, the CLI, stories). Returns the slug as stored (slugified).
+    pub fn rename_project(&self, slug: &str, new: &str) -> anyhow::Result<String> {
+        if new.trim().is_empty() {
+            anyhow::bail!("the alias is empty");
+        }
+        let new = slugify(new);
+        if new == slug {
+            return Ok(new);
+        }
+        if self.get_project(&new)?.is_some() {
+            anyhow::bail!("`{new}` is already a project");
+        }
+        let n = self.conn.execute(
+            "UPDATE projects SET slug = ?2 WHERE slug = ?1",
+            params![slug, new],
+        )?;
+        if n == 0 {
+            anyhow::bail!("no project `{slug}`");
+        }
+        Ok(new)
+    }
+
     /// Remove a project, its apps and env values. `true` if it existed.
     pub fn delete_project(&self, slug: &str) -> anyhow::Result<bool> {
         Ok(self

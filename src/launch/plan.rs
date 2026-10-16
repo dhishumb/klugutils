@@ -25,7 +25,12 @@ pub enum ReadyCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLaunch {
+    /// Unique within the plan: `<slug>/<app>` when several projects
+    /// launch together, the bare app id otherwise.
     pub app_id: String,
+    /// The project the app belongs to, and its root.
+    pub project_slug: String,
+    pub root: PathBuf,
     pub kind: AppKind,
     pub role: AppRole,
     /// Must exit 0 before `argv` is started (e.g. `cargo build`).
@@ -50,8 +55,11 @@ pub struct AppLaunch {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
+    /// The project's slug, or `a+b+c` when several launch together.
     pub project_slug: String,
+    /// The project's row; `None` when the plan spans projects.
     pub project_id: Option<i64>,
+    /// The first project's root (every app carries its own).
     pub root: PathBuf,
     pub env: EnvName,
     pub mode: Mode,
@@ -63,11 +71,22 @@ impl LaunchPlan {
     pub fn services(&self) -> impl Iterator<Item = &AppLaunch> {
         self.apps.iter().filter(|a| a.role == AppRole::Service)
     }
+
+    /// The distinct projects in the plan, `(slug, root)`, in plan order.
+    pub fn projects(&self) -> Vec<(String, PathBuf)> {
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
+        for a in &self.apps {
+            if !out.iter().any(|(s, _)| *s == a.project_slug) {
+                out.push((a.project_slug.clone(), a.root.clone()));
+            }
+        }
+        out
+    }
 }
 
-/// Build the plan for `app_ids` (every enabled app when empty).
-/// `is_free` decides debug-port allocation; pass [`ports::is_free`]
-/// outside tests.
+/// Build the plan for one project's `app_ids` (every enabled app when
+/// empty). `is_free` decides debug-port allocation; pass
+/// [`ports::is_free`] outside tests.
 pub fn build(
     db: &Db,
     cfg: &Config,
@@ -77,30 +96,63 @@ pub fn build(
     app_ids: &[String],
     is_free: &dyn Fn(u16) -> bool,
 ) -> anyhow::Result<LaunchPlan> {
-    let selected: Vec<&App> = project
-        .apps
-        .iter()
-        .filter(|a| {
-            if app_ids.is_empty() {
-                a.enabled
-            } else {
-                app_ids.contains(&a.app_id)
-            }
-        })
-        .collect();
-    if selected.is_empty() {
+    build_many(db, cfg, &[(project, app_ids)], env, mode, is_free)
+}
+
+/// One plan for several projects at once: their apps start together,
+/// share the port checks and the debug-port pool, and go down together.
+/// App ids are prefixed `<slug>/` when there is more than one project.
+pub fn build_many(
+    db: &Db,
+    cfg: &Config,
+    selection: &[(&Project, &[String])],
+    env: EnvName,
+    mode: Mode,
+    is_free: &dyn Fn(u16) -> bool,
+) -> anyhow::Result<LaunchPlan> {
+    if selection.is_empty() {
         anyhow::bail!("no apps selected");
     }
-    for id in app_ids {
-        if !project.apps.iter().any(|a| a.app_id == *id) {
-            anyhow::bail!("no app `{id}` in {}", project.slug);
+    let multi = selection.len() > 1;
+    let mut launches = Vec::new();
+    for (project, app_ids) in selection {
+        let selected: Vec<&App> = project
+            .apps
+            .iter()
+            .filter(|a| {
+                if app_ids.is_empty() {
+                    a.enabled
+                } else {
+                    app_ids.contains(&a.app_id)
+                }
+            })
+            .collect();
+        if selected.is_empty() {
+            anyhow::bail!("no apps selected in {}", project.slug);
+        }
+        for id in app_ids.iter() {
+            if !project.apps.iter().any(|a| a.app_id == *id) {
+                anyhow::bail!("no app `{id}` in {}", project.slug);
+            }
+        }
+        for app in &selected {
+            let mut l = build_app(db, cfg, project, app, env, mode)?;
+            if multi {
+                l.app_id = format!("{}/{}", project.slug, l.app_id);
+            }
+            launches.push(l);
         }
     }
 
+    let first = selection[0].0;
     let mut plan = LaunchPlan {
-        project_slug: project.slug.clone(),
-        project_id: project.id,
-        root: project.root.clone(),
+        project_slug: selection
+            .iter()
+            .map(|(p, _)| p.slug.as_str())
+            .collect::<Vec<_>>()
+            .join("+"),
+        project_id: if multi { None } else { first.id },
+        root: first.root.clone(),
         env,
         mode,
         apps: Vec::new(),
@@ -108,13 +160,10 @@ pub fn build(
 
     // Service ports first, so debug ports avoid them.
     let mut taken: HashSet<u16> = HashSet::new();
-    let mut launches = Vec::new();
-    for app in &selected {
-        let l = build_app(db, cfg, project, app, env, mode)?;
+    for l in &launches {
         if let Some(p) = l.port {
             taken.insert(p);
         }
-        launches.push(l);
     }
     if mode == Mode::Debug {
         for l in &mut launches {
@@ -285,6 +334,8 @@ fn build_app(
     let _ = cfg;
     Ok(AppLaunch {
         app_id: app.app_id.clone(),
+        project_slug: project.slug.clone(),
+        root: project.root.clone(),
         kind: app.kind,
         role,
         pre,
@@ -339,6 +390,58 @@ mod tests {
         let (p, _) = onboard::onboard(&db, draft).unwrap();
         let p = db.get_project(&p.slug).unwrap().unwrap();
         (dir, db, p)
+    }
+
+    #[test]
+    fn several_projects_make_one_plan_with_prefixed_ids_and_distinct_debug_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let cfg = Config::default();
+        let mut projects = Vec::new();
+        for f in ["node-single", "node-pnpm-mono"] {
+            let draft = detect::scan(&detect::fixture(f), &cfg).unwrap();
+            let (p, _) = onboard::onboard(&db, draft).unwrap();
+            projects.push(db.get_project(&p.slug).unwrap().unwrap());
+        }
+        let none: Vec<String> = Vec::new();
+        let selection: Vec<(&Project, &[String])> =
+            projects.iter().map(|p| (p, &none[..])).collect();
+        let plan = build_many(&db, &cfg, &selection, EnvName::Local, Mode::Debug, &|_| {
+            true
+        })
+        .unwrap();
+        assert_eq!(plan.project_slug, "node-single+node-pnpm-mono");
+        assert!(plan.project_id.is_none());
+        let ids: Vec<&str> = plan.apps.iter().map(|a| a.app_id.as_str()).collect();
+        assert!(ids.contains(&"node-single/web"), "{ids:?}");
+        assert!(ids.iter().all(|i| i.contains('/')), "{ids:?}");
+        assert_eq!(plan.projects().len(), 2);
+        assert!(plan.apps.iter().all(|a| {
+            a.root
+                == projects
+                    .iter()
+                    .find(|p| p.slug == a.project_slug)
+                    .unwrap()
+                    .root
+        }));
+        let mut debug: Vec<u16> = plan.apps.iter().filter_map(|a| a.debug_port).collect();
+        let n = debug.len();
+        debug.sort();
+        debug.dedup();
+        assert_eq!(debug.len(), n, "debug ports are shared across the projects");
+        // One project is the same as before.
+        let single = build(
+            &db,
+            &cfg,
+            &projects[0],
+            EnvName::Local,
+            Mode::Run,
+            &[],
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(single.apps[0].app_id, "web");
+        assert_eq!(single.project_id, projects[0].id);
     }
 
     #[test]

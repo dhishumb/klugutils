@@ -71,6 +71,8 @@ pub const BUS_BUDGET: usize = 1024;
 
 /// Shell keys shown in the `?` overlay after the view's own.
 const GLOBAL_HINTS: &[(&str, &str)] = &[
+    ("hjkl / arrows", "move; h goes back, l goes in"),
+    ("g G J K", "top, bottom, page"),
     ("?", "help"),
     ("q", "quit"),
     ("[ ]", "prev/next view"),

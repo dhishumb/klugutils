@@ -30,16 +30,23 @@ pub enum Command {
     List,
     /// Remove a project from the store (the repo is untouched).
     Remove { slug: String },
+    /// Give a project a short name to go by everywhere (sidebar, CLI,
+    /// stories), e.g. `issei alias payments-service-backend pay`.
+    Alias { slug: String, alias: String },
     /// Check env hygiene across every project (exit 1 on errors).
     Lint,
-    /// Launch a project's apps headlessly; Ctrl-C stops them all.
+    /// Launch the apps of one or more projects headlessly, together;
+    /// Ctrl-C stops them all.
     Launch {
-        slug: String,
+        /// Project slugs; several start as one set.
+        #[arg(required = true)]
+        slugs: Vec<String>,
         #[arg(long, default_value = "local")]
         env: crate::model::EnvName,
         #[arg(long, default_value = "run")]
         mode: crate::model::Mode,
-        /// Comma-separated app ids (default: every enabled app).
+        /// Comma-separated app ids (default: every enabled app); one
+        /// project only.
         #[arg(long, value_delimiter = ',')]
         apps: Vec<String>,
         /// Start even when pre-flight reports warnings.
@@ -102,12 +109,12 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::List) => list(),
         Some(Command::Lint) => lint(),
         Some(Command::Launch {
-            slug,
+            slugs,
             env,
             mode,
             apps,
             force,
-        }) => launch(&slug, env, mode, &apps, force),
+        }) => launch(&slugs, env, mode, &apps, force),
         Some(Command::Import {
             slug,
             app,
@@ -123,6 +130,12 @@ pub fn main() -> anyhow::Result<()> {
             } else {
                 anyhow::bail!("no project `{slug}`");
             }
+            Ok(())
+        }
+        Some(Command::Alias { slug, alias }) => {
+            let db = Db::open_default()?;
+            let new = db.rename_project(&slug, &alias)?;
+            println!("{slug} → {new}");
             Ok(())
         }
     }
@@ -266,7 +279,7 @@ fn restore() -> anyhow::Result<()> {
 }
 
 fn launch(
-    slug: &str,
+    slugs: &[String],
     env: crate::model::EnvName,
     mode: crate::model::Mode,
     apps: &[String],
@@ -275,10 +288,19 @@ fn launch(
     use crate::launch::{RunEvent, Stream, plan, ports, preflight};
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
-    let project = db
-        .get_project(slug)?
-        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
-    let plan = plan::build(&db, &cfg, &project, env, mode, apps, &ports::is_free)?;
+    if slugs.len() > 1 && !apps.is_empty() {
+        anyhow::bail!("--apps picks within one project; name one slug");
+    }
+    let mut projects = Vec::new();
+    for slug in slugs {
+        projects.push(
+            db.get_project(slug)?
+                .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?,
+        );
+    }
+    let selection: Vec<(&crate::model::Project, &[String])> =
+        projects.iter().map(|p| (p, apps)).collect();
+    let plan = plan::build_many(&db, &cfg, &selection, env, mode, &ports::is_free)?;
     let findings = preflight::check(&plan, &ports::is_free);
     for f in &findings {
         println!(

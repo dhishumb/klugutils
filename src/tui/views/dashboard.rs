@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-use super::{empty_hint, with_notice};
+use super::{Nav, empty_hint, nav, step, with_notice};
 
 pub struct DashboardView {
     ws: Shared,
@@ -34,6 +34,8 @@ pub struct DashboardView {
     tail: LogTailState,
     merged: bool,
     filter_edit: Option<String>,
+    /// `true`: the keyboard scrolls the log (`l` from the app list).
+    log_pane: bool,
 }
 
 impl DashboardView {
@@ -45,6 +47,7 @@ impl DashboardView {
             tail: LogTailState::default(),
             merged: false,
             filter_edit: None,
+            log_pane: false,
         }
     }
 
@@ -124,14 +127,21 @@ impl View<Msg> for DashboardView {
         if self.filter_edit.is_some() {
             return vec![("Enter", "keep filter"), ("Esc", "clear")];
         }
+        if self.log_pane {
+            return vec![
+                ("j/k", "scroll"),
+                ("G", "follow"),
+                ("/", "filter"),
+                ("h", "back to the apps"),
+            ];
+        }
         vec![
             ("j/k", "app"),
-            ("J/K", "scroll"),
-            ("G", "follow"),
+            ("l", "its log"),
             ("/", "filter"),
             ("a", "merged"),
             ("x", "stop all"),
-            ("R", "relaunch"),
+            ("r", "relaunch"),
             ("o", "editor"),
             ("c", "attach info"),
         ]
@@ -239,7 +249,11 @@ impl View<Msg> for DashboardView {
         };
         let block = Block::bordered()
             .title(title)
-            .border_style(Style::default().fg(theme.muted));
+            .border_style(Style::default().fg(if self.log_pane {
+                theme.accent
+            } else {
+                theme.muted
+            }));
         let tail = LogTail::new(lines, *theme)
             .block(block)
             .show_target(self.merged);
@@ -298,31 +312,33 @@ impl View<Msg> for DashboardView {
             .as_ref()
             .map(|r| r.apps.len())
             .unwrap_or(0);
+        if let Some(nv) = nav(&key) {
+            match (nv, self.log_pane) {
+                (Nav::Right, false) => self.log_pane = true,
+                (Nav::Right, true) => {}
+                (Nav::Left, true) => self.log_pane = false,
+                (Nav::Left, false) => return KeyOutcome::Pass,
+                (nv, true) => {
+                    let code = match nv {
+                        Nav::Down => KeyCode::Down,
+                        Nav::Up => KeyCode::Up,
+                        Nav::PageDown => KeyCode::PageDown,
+                        Nav::PageUp => KeyCode::PageUp,
+                        Nav::Top => KeyCode::Home,
+                        _ => KeyCode::End,
+                    };
+                    self.tail.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+                (nv, false) => {
+                    if let Some(s) = step(self.sel, n, nv) {
+                        self.sel = s;
+                        self.tail.follow();
+                    }
+                }
+            }
+            return KeyOutcome::Consumed;
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                self.sel = (self.sel + 1).min(n - 1);
-                self.tail.follow();
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.sel = self.sel.saturating_sub(1);
-                self.tail.follow();
-            }
-            KeyCode::Char('J') => {
-                self.tail
-                    .on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-            }
-            KeyCode::Char('K') => {
-                self.tail
-                    .on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-            }
-            KeyCode::PageUp
-            | KeyCode::PageDown
-            | KeyCode::Char('G')
-            | KeyCode::Char('g')
-            | KeyCode::Home
-            | KeyCode::End => {
-                self.tail.on_key(key);
-            }
             KeyCode::Char('/') => {
                 self.filter_edit = Some(self.tail.filter().unwrap_or_default().to_string())
             }
@@ -341,7 +357,7 @@ impl View<Msg> for DashboardView {
                     |yes| Some(Msg::Confirm(ConfirmId::StopRun, yes)),
                 )));
             }
-            KeyCode::Char('R') => {
+            KeyCode::Char('r') => {
                 let mut ws = self.ws.borrow_mut();
                 if ws.run.as_ref().is_some_and(|r| r.is_active()) {
                     ws.error("still running — stop it first (x)");

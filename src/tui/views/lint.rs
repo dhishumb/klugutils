@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-use super::{empty_hint, with_notice};
+use super::{empty_hint, nav, step, with_notice};
 
 const KINDS: [Option<LintKind>; 8] = [
     None,
@@ -165,17 +165,18 @@ impl View<Msg> for LintView {
         }
         let vis = self.visible();
         let pos = vis.iter().position(|&i| i == self.cursor).unwrap_or(0);
+        if let Some(nv) = nav(&key) {
+            return match step(pos, vis.len(), nv) {
+                Some(p) => {
+                    if let Some(&i) = vis.get(p) {
+                        self.cursor = i;
+                    }
+                    KeyOutcome::Consumed
+                }
+                None => KeyOutcome::Pass,
+            };
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                if let Some(&i) = vis.get(pos + 1) {
-                    self.cursor = i;
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if pos > 0 {
-                    self.cursor = vis[pos - 1];
-                }
-            }
             KeyCode::Char('r') => self.run(),
             KeyCode::Char('f') => {
                 self.filter = (self.filter + 1) % KINDS.len();

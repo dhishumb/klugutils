@@ -16,6 +16,7 @@ pub mod sidebar;
 pub mod stories;
 pub mod story;
 
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -28,8 +29,60 @@ use crate::tui::{
     app::{KeyOutcome, SuspendJob},
     msg::Msg,
     theme::Theme,
+    widgets::plain,
     workspace::{Shared, Workspace},
 };
+
+/// The one navigation vocabulary every list, grid and pane answers:
+/// `hjkl` and the arrows, `g`/`G` and Home/End, `J`/`K` and PageDown /
+/// PageUp. Left goes back (a pane, then the sidebar), Right goes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    Up,
+    Down,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    PageUp,
+    PageDown,
+}
+
+/// Rows a page key moves.
+pub const PAGE: usize = 10;
+
+/// Which [`Nav`] `key` is, if any (plain keys only).
+pub fn nav(key: &KeyEvent) -> Option<Nav> {
+    if !plain(key) {
+        return None;
+    }
+    Some(match key.code {
+        KeyCode::Char('j') | KeyCode::Down => Nav::Down,
+        KeyCode::Char('k') | KeyCode::Up => Nav::Up,
+        KeyCode::Char('h') | KeyCode::Left => Nav::Left,
+        KeyCode::Char('l') | KeyCode::Right => Nav::Right,
+        KeyCode::Char('g') | KeyCode::Home => Nav::Top,
+        KeyCode::Char('G') | KeyCode::End => Nav::Bottom,
+        KeyCode::Char('K') | KeyCode::PageUp => Nav::PageUp,
+        KeyCode::Char('J') | KeyCode::PageDown => Nav::PageDown,
+        _ => return None,
+    })
+}
+
+/// Where a cursor over `n` rows lands after a vertical `nav`; `None`
+/// for Left / Right (the caller decides what those mean).
+pub fn step(cursor: usize, n: usize, nav: Nav) -> Option<usize> {
+    let last = n.saturating_sub(1);
+    Some(match nav {
+        Nav::Down => (cursor + 1).min(last),
+        Nav::Up => cursor.saturating_sub(1),
+        Nav::Top => 0,
+        Nav::Bottom => last,
+        Nav::PageDown => (cursor + PAGE).min(last),
+        Nav::PageUp => cursor.saturating_sub(PAGE),
+        Nav::Left | Nav::Right => return None,
+    })
+}
 
 /// Tab indices, in the order the host pushes the views. The first
 /// four are project tabs (they carry the projects sidebar); the rest

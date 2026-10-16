@@ -42,24 +42,30 @@ takes the left and the tabs are *story* and *agent*:
   Locust; monorepos included) and their env samples, proposes run / test /
   debug commands and the port key, and seeds blank skeletons for all four
   envs. A filled-in `.env` already in the app directory becomes its
-  local env. Nothing is written into the repo.
+  local env (and, when there is no sample at all, supplies the keys:
+  the review says so, and dev / qa / prod get them blank). Nothing is
+  written into the repo.
 - **Edit** values in a grid (keys × envs), in your own editor, or one key
   across many apps at once. `c` copies a column (dev → qa, then change
   what differs); `I` imports a `.env`-style file from anywhere into the
   current column, merging over what is there. Secrets (by key name, or
   `#` to mark one) are masked until you press `*`, while editing too. Re-sync when the sample changes. Lint for
   blanks, drift between envs or against the sample, and duplicate ports.
-- **Launch** any set of apps with one env in run, debug or test mode.
-  Pre-flight checks ports, required values and commands first. Every
-  service must open its port, every task must exit 0; if one fails,
-  everything is torn down and your original `.env` files are put back.
+- **Launch** any set of apps, from one project or several, with one
+  env in run, debug or test mode: the Run tab lists every project's
+  apps and Space checks an app or a whole project. Pre-flight checks
+  ports, required values and commands first. Every service must open
+  its port, every task must exit 0; if one fails, everything is torn
+  down and your original `.env` files are put back.
+- **Alias** a project (`e` in the projects list, or `issei alias`): the
+  short name issei calls it in the list, in stories and on the CLI.
 - **Debug** with any editor. Apps start with inspector / debugpy listeners
   (Rust binaries are built with symbols and exposed by pid), and issei
   writes `attach` entries into `.vscode/launch.json`. VS Code and nvim-dap
   both read that file.
 - **Work a story** (the work half). `a` adds a story by Jira key or issue
   URL and fetches it (an API token in Settings), or opens your editor to
-  paste the text when there is no API; `n` writes one from scratch. `r`
+  paste the text when there is no API; `n` writes one from scratch. `p`
   picks the repos it touches among your projects, or clones one by URL.
   `b` puts every repo on a feature branch cut from an up-to-date base
   (`feature/{key}-{slug}` by default; dirty trees are refused). `s`
@@ -90,17 +96,29 @@ See [INSTALL.md](INSTALL.md) for the tarball path and troubleshooting.
 cd ~/src && issei               # the TUI; an empty store opens the browser right here
 ```
 
-Everything is done from inside. The projects list on the left is a tree
-(`j/k` walks projects and their apps, and the tabs follow the cursor);
-`a` there browses for a repo to add, `d` removes one, `r` rescans. `Tab`
-moves the keyboard between the list and the tab's content.
+Everything is done from inside, with one set of keys everywhere:
+
+| Keys | |
+|---|---|
+| `j` `k` or ↓ ↑ | move in any list, grid or pane |
+| `l` or → or Enter | go in: from the list into the tab, from a table into its fields pane |
+| `h` or ← | go back: out of a pane, then to the list (`Tab` toggles list / tab too) |
+| `g` `G`, Home End, `J` `K`, PgUp PgDn | top, bottom, a page |
+| `a` `e` `d` `r` | add, edit (or alias), delete (always asks), refresh (rescan, re-sync, re-fetch, relaunch) |
+| Space, Enter, Esc | toggle, open / do, back / cancel |
+| `1`-`9`, `[` `]`, `` ` `` | tabs, previous / next tab, the other half |
+| `?` `q` | the current tab's keys, quit |
+
+The projects list on the left is a tree of projects and their apps, and
+the tabs follow the cursor; `a` there browses for a repo to add, `e`
+gives the project an alias, `d` removes one, `r` rescans.
 
 | Tab | What |
 |---|---|
-| **1 apps** | the project's apps and the selected app's commands, port key, sample, role |
-| **2 env** | the selected app's keys × local / dev / qa / prod |
+| **1 apps** | the project's apps (`Space` enables, `v` flips service / task, `r` re-syncs the sample) and, one `l` to the right, the selected app's fields (`Enter` edits) |
+| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
 | **3 debug** | editor, debug ports, the selected app's debugger fields, the `launch.json` entries (`w` writes them now) |
-| **4 run** | pick apps, env and mode; pre-flight; then the running set with its output |
+| **4 run** | every project's apps: `Space` checks one or a whole project, `1`-`4` env, `m` mode, Enter pre-flights then starts; then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
 | **5 lint** | hygiene findings across every project; Enter jumps to the cell |
 | **6 settings** | everything else: timeouts, sample names, masking, and the work half's Jira / agent / git rules |
 
@@ -108,7 +126,7 @@ In the work half (`` ` ``):
 
 | Tab | What |
 |---|---|
-| **1 story** | the selected story's text, state and repos with their branches; `r` repos, `b` branches, `s` start the agent, `e` edit the text, `f` fetch again, `x` done |
+| **1 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
 | **2 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 
 `?` shows the keys of the current tab. Plain keys only, no Alt/Ctrl
@@ -121,6 +139,8 @@ issei add ~/src/payments        # scan + store without the TUI
 issei import payments api --env qa secrets.env   # merge a file (or `-` for stdin) into one env
 issei lint                      # env hygiene across every project; exit 1 on errors
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything
+issei launch payments billing web --mode debug   # several projects as one set
+issei alias payments-service-backend pay         # the name it goes by from now on
 issei restore                   # put back .env files a crashed run left behind
 issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
 issei story prep PAY-12         # every repo onto its feature branch
@@ -129,7 +149,8 @@ issei story list | show PAY-12 | remove PAY-12
 
 ## How a launch works
 
-1. The chosen env is rendered as `.env` into each app's directory. An
+1. The chosen env is rendered as `.env` into each app's directory (apps
+   from several projects make one set; their ids read `project/app`). An
    existing `.env` is moved to `.env.issei.bak` first and the move is
    journaled in the store, so a crash can be undone (`issei restore`).
 2. Every app starts in its own process group with the env injected into
@@ -158,7 +179,8 @@ In debug mode issei starts:
 | Rust | `cargo build` then the dev binary | `lldb` attach by pid |
 
 Entries are named `pr: <app> (<env>)` plus a compound `pr: all (<env>)`;
-a later run replaces only those and keeps your own. The Debug tab shows
+a later run replaces only those and keeps your own. A set that spans
+projects writes each repo's own entries into its own `launch.json`. The Debug tab shows
 the entries and `w` writes them before any run (an lldb entry then asks
 the editor to pick the process), so the editor side is ready in advance. The same file works
 in neovim:

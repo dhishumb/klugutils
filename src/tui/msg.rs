@@ -57,6 +57,8 @@ pub enum FilePickId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptId {
     AddProjectPath,
+    /// A new slug for this project (the projects sidebar's `e`).
+    ProjectAlias(String),
     /// Typed path of a file to import into this env (Env grid).
     ImportEnvPath(EnvName),
     /// Edit field `i` of the selected app (Project view).

@@ -28,7 +28,7 @@ use crate::{
     work::{WorkEvent, acp::AgentSpec, git, knowledge, prompt, session::AgentState},
 };
 
-use super::{AGENT, empty_hint, stories::fetch_selected, with_notice};
+use super::{AGENT, Nav, PAGE, empty_hint, nav, stories::fetch_selected, with_notice};
 
 pub struct StoryView {
     ws: Shared,
@@ -409,11 +409,11 @@ impl View<Msg> for StoryView {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("r", "repos"),
+            ("p", "pick repos"),
             ("b", "branches"),
             ("s", "start agent"),
             ("e", "edit text"),
-            ("f", "fetch"),
+            ("r", "fetch again"),
             ("x", "done"),
             ("j/k", "scroll"),
         ]
@@ -573,10 +573,20 @@ impl View<Msg> for StoryView {
         if !plain(&key) {
             return KeyOutcome::Pass;
         }
+        if let Some(nv) = nav(&key) {
+            match nv {
+                Nav::Down => self.scroll = self.scroll.saturating_add(1),
+                Nav::Up => self.scroll = self.scroll.saturating_sub(1),
+                Nav::PageDown => self.scroll = self.scroll.saturating_add(PAGE as u16),
+                Nav::PageUp => self.scroll = self.scroll.saturating_sub(PAGE as u16),
+                Nav::Top => self.scroll = 0,
+                Nav::Bottom => {}
+                Nav::Left | Nav::Right => return KeyOutcome::Pass,
+            }
+            return KeyOutcome::Consumed;
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Char('r') => return self.pick_repos(),
+            KeyCode::Char('p') => return self.pick_repos(),
             KeyCode::Char('b') => self.prepare(),
             KeyCode::Char('s') => {
                 return match start_agent(&self.ws) {
@@ -595,7 +605,7 @@ impl View<Msg> for StoryView {
                     return KeyOutcome::Suspend(job);
                 }
             }
-            KeyCode::Char('f') => fetch_selected(&self.ws),
+            KeyCode::Char('r') => fetch_selected(&self.ws),
             KeyCode::Char('x') => self.toggle_done(),
             _ => return KeyOutcome::Pass,
         }

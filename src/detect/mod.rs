@@ -209,7 +209,21 @@ fn attach_sample(root: &Path, app: &mut App, cfg: &Config, notes: &mut Vec<Strin
         }
     }
     let Some(sample) = found else {
-        notes.push(format!("{}: no env sample found", app.app_id));
+        // No sample, but a filled-in `.env` is as good a list of keys:
+        // onboarding imports it as the local env and seeds the other
+        // envs with its keys, blank.
+        let env_file = root.join(&app.env_target);
+        if env_file.is_file() {
+            let text = std::fs::read_to_string(&env_file).unwrap_or_default();
+            keys_from_sample(app, &text);
+            notes.push(format!(
+                "{}: no env sample; {} is used instead (imported as local, its keys blank in dev / qa / prod)",
+                app.app_id,
+                app.env_target.display()
+            ));
+        } else {
+            notes.push(format!("{}: no env sample found", app.app_id));
+        }
         finish_role(app);
         return;
     };
@@ -227,7 +241,14 @@ fn attach_sample(root: &Path, app: &mut App, cfg: &Config, notes: &mut Vec<Strin
     }
     app.sample = Some(rel(root, &sample));
     let text = std::fs::read_to_string(&sample).unwrap_or_default();
-    let vars = EnvDoc::parse(&text).to_vars();
+    keys_from_sample(app, &text);
+    finish_role(app);
+}
+
+/// Port key, default port and required keys, read from sample (or
+/// `.env`) text.
+fn keys_from_sample(app: &mut App, text: &str) {
+    let vars = EnvDoc::parse(text).to_vars();
     let keys: Vec<&str> = vars.iter().map(|v| v.key.as_str()).collect();
     if app.port_key.is_none() {
         app.port_key = ports::port_key_from_keys(&keys);
@@ -247,7 +268,6 @@ fn attach_sample(root: &Path, app: &mut App, cfg: &Config, notes: &mut Vec<Strin
             .map(|v| v.key.clone()),
     );
     app.required_keys = required;
-    finish_role(app);
 }
 
 fn finish_role(app: &mut App) {

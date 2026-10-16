@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-use super::with_notice;
+use super::{nav, step, with_notice};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -468,15 +468,16 @@ impl View<Msg> for SettingsView {
         if !plain(&key) {
             return KeyOutcome::Pass;
         }
+        if let Some(nv) = nav(&key) {
+            return match step(self.cursor, FIELDS.len(), nv) {
+                Some(c) => {
+                    self.cursor = c;
+                    KeyOutcome::Consumed
+                }
+                None => KeyOutcome::Pass,
+            };
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.cursor = (self.cursor + 1).min(FIELDS.len() - 1);
-                KeyOutcome::Consumed
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.cursor = self.cursor.saturating_sub(1);
-                KeyOutcome::Consumed
-            }
             KeyCode::Char('e') | KeyCode::Enter => {
                 let fld = &FIELDS[self.cursor];
                 let current = (fld.get)(&self.ws.borrow().cfg);

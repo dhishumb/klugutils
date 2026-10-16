@@ -217,8 +217,8 @@ fn env_grid_new_key_copy_column_and_delete() {
     frame(&mut v, 100, 12);
     let app_id = ws.borrow().app().unwrap().id.unwrap();
 
-    // `n` opens a prompt; we answer it through the bus like the overlay would.
-    assert!(matches!(v.on_key(key('n')), KeyOutcome::Overlay(_)));
+    // `a` opens a prompt; we answer it through the bus like the overlay would.
+    assert!(matches!(v.on_key(key('a')), KeyOutcome::Overlay(_)));
     v.on_msg(&Msg::Prompt(PromptId::NewKey, Some("NEW_KEY".into())));
     for env in EnvName::ALL {
         assert!(
@@ -402,13 +402,25 @@ fn project_view_edits_fields() {
     // Toggle role and enabled.
     v.on_key(key('v'));
     assert_eq!(ws.borrow().app().unwrap().role, issei::model::AppRole::Task);
-    v.on_key(key('x'));
+    v.on_key(key(' '));
     assert!(!ws.borrow().app().unwrap().enabled);
-    // Edit the run field (index 9) through the prompt.
+    // `l` moves onto the fields pane; j walks it; Enter edits the run
+    // field (index 9) through the prompt.
+    assert!(
+        matches!(v.on_key(key('h')), KeyOutcome::Pass),
+        "h leaves for the sidebar"
+    );
+    v.on_key(key('l'));
+    assert!(v.hints().iter().any(|(k, _)| *k == "h"));
     for _ in 0..9 {
-        v.on_key(key('J'));
+        v.on_key(key('j'));
     }
-    assert!(matches!(v.on_key(key('e')), KeyOutcome::Overlay(_)));
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Overlay(_)
+    ));
+    // h goes back to the table, where Enter opens the env grid.
+    v.on_key(key('h'));
     v.on_msg(&Msg::Prompt(
         PromptId::AppField(9),
         Some("pnpm dev --port \"3 1\"".into()),
@@ -495,7 +507,7 @@ fn dashboard_applies_run_events_and_guards_quit() {
     // `x` with nothing active does nothing; `R` without an engine reports it.
     assert!(matches!(v.on_key(key('x')), KeyOutcome::Consumed));
     ws.borrow_mut().last_plan = None;
-    v.on_key(key('R'));
+    v.on_key(key('r'));
     assert!(
         ws.borrow()
             .notice
@@ -729,7 +741,8 @@ mod layout {
         assert!(text.contains("▾ node-single"), "{text}");
         assert!(text.contains("▸ rust-ws"), "{text}");
         assert!(text.contains("    web"), "{text}");
-        assert!(text.contains("a add  d del  r rescan"), "{text}");
+        assert!(text.contains("a add  e alias  d del"), "{text}");
+        assert!(text.contains("r rescan"), "{text}");
         assert!(ws.borrow().side.focus);
 
         // j: onto the app row; the content shows that app.
@@ -747,15 +760,43 @@ mod layout {
         tab.on_key(key('k'));
         assert_eq!(ws.borrow().project().unwrap().slug, "node-single");
 
-        // Tab hands the keys to the content: j there moves the app row
-        // (same selection), J moves the field cursor instead of the tree.
-        tab.on_key(code(KeyCode::Tab));
+        // l hands the keys to the content; h there (unused by the Apps
+        // table) brings them back; Tab toggles too.
+        tab.on_key(key('l'));
         assert!(!ws.borrow().side.focus);
         let text = frame(&mut tab, 120, 24);
-        assert!(text.contains("Tab: projects"), "{text}");
-        assert!(tab.hints().iter().any(|(k, _)| *k == "Tab"));
-        tab.on_key(code(KeyCode::Tab));
+        assert!(text.contains("h: projects"), "{text}");
+        assert!(tab.hints().iter().any(|(k, _)| *k == "h / Tab"));
+        tab.on_key(key('h'));
         assert!(ws.borrow().side.focus);
+        tab.on_key(code(KeyCode::Tab));
+        assert!(!ws.borrow().side.focus);
+        tab.on_key(code(KeyCode::Left));
+        assert!(ws.borrow().side.focus);
+        // On an app row, h folds back onto the project row.
+        tab.on_key(key('j'));
+        assert!(ws.borrow().side.on_app);
+        tab.on_key(key('h'));
+        assert!(!ws.borrow().side.on_app);
+        assert!(ws.borrow().side.focus);
+
+        // e renames the project (its alias everywhere).
+        assert!(matches!(tab.on_key(key('e')), KeyOutcome::Overlay(_)));
+        tab.on_msg(&Msg::Prompt(
+            PromptId::ProjectAlias("node-single".into()),
+            Some("Web App".into()),
+        ));
+        assert_eq!(ws.borrow().project().unwrap().slug, "web-app");
+        tab.on_msg(&Msg::Prompt(
+            PromptId::ProjectAlias("web-app".into()),
+            Some("rust-ws".into()),
+        ));
+        assert!(ws.borrow().notice.as_deref().unwrap().contains("already"));
+        tab.on_msg(&Msg::Prompt(
+            PromptId::ProjectAlias("web-app".into()),
+            Some("node-single".into()),
+        ));
+        assert_eq!(ws.borrow().project().unwrap().slug, "node-single");
 
         // d asks before removing; the confirmation removes.
         assert!(matches!(tab.on_key(key('d')), KeyOutcome::Overlay(_)));
@@ -767,6 +808,39 @@ mod layout {
         assert_eq!(ws.borrow().project().unwrap().slug, "rust-ws");
         // a opens the browser.
         assert!(matches!(tab.on_key(key('a')), KeyOutcome::Overlay(_)));
+    }
+
+    #[test]
+    fn launch_picker_checks_apps_across_projects_into_one_plan() {
+        use issei::tui::views::launch::LaunchView;
+        let (_d, ws, bus, _tab) = two_projects();
+        let mut v = LaunchView::new(ws.clone(), bus.sender());
+        let text = frame(&mut v, 120, 24);
+        // Every project is listed; only the selected one starts checked.
+        assert!(text.contains("node-single"), "{text}");
+        assert!(text.contains("rust-ws"), "{text}");
+        assert!(text.contains("[x] web"), "{text}");
+        assert!(text.contains("[ ] rust-ws"), "{text}");
+        // Down to the rust-ws header; Space checks all of its apps.
+        v.on_key(key('j'));
+        v.on_key(key('j'));
+        v.on_key(key(' '));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("[x] rust-ws"), "{text}");
+        // Enter: one plan across both, ids prefixed by project.
+        v.on_key(code(KeyCode::Enter));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("across 2 projects"), "{text}");
+        assert!(text.contains("node-single/web"), "{text}");
+        assert!(text.contains("rust-ws/"), "{text}");
+        // The sidebar's project moves the cursor, not the selection.
+        ws.borrow_mut().select_project(1);
+        v.on_key(key(' '));
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("[ ] rust-ws"), "{text}");
+        assert!(text.contains("[x] web"), "{text}");
+        // h leaves for the sidebar.
+        assert!(matches!(v.on_key(key('h')), KeyOutcome::Pass));
     }
 
     #[test]
@@ -935,7 +1009,7 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
 
     // Content: `r` opens the repo picker; the pick is stored.
     ws.borrow_mut().wside.focus = false;
-    assert!(matches!(tab.on_key(key('r')), KeyOutcome::Overlay(_)));
+    assert!(matches!(tab.on_key(key('p')), KeyOutcome::Overlay(_)));
     let pid = ws.borrow().projects[0].id.unwrap();
     let sid = story.id.unwrap();
     tab.on_msg(&Msg::Picked(

@@ -234,11 +234,10 @@ impl View<Msg> for DebugView {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("j/k", "move"),
-            ("e/Enter", "edit / toggle"),
+            ("e / Enter", "edit / toggle"),
             ("1-4", "env"),
             ("w", "write launch.json"),
             ("o", "open editor"),
-            ("l", "run"),
         ]
     }
 
@@ -324,16 +323,20 @@ impl View<Msg> for DebugView {
             return KeyOutcome::Pass;
         }
         let n = self.editable().len();
+        if let Some(nv) = super::nav(&key) {
+            return match super::step(self.cursor, n, nv) {
+                Some(c) => {
+                    self.cursor = c;
+                    KeyOutcome::Consumed
+                }
+                None => KeyOutcome::Pass,
+            };
+        }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                self.cursor = (self.cursor + 1).min(n - 1);
-            }
-            KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Char('e') | KeyCode::Enter => return self.edit(),
             KeyCode::Char(c @ '1'..='4') => self.env = EnvName::ALL[(c as u8 - b'1') as usize],
             KeyCode::Char('w') => self.write_launch_json(),
             KeyCode::Char('o') => return open_editor(&self.ws),
-            KeyCode::Char('l') => return KeyOutcome::Goto(super::RUN),
             _ => return KeyOutcome::Pass,
         }
         KeyOutcome::Consumed
