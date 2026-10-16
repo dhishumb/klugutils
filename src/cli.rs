@@ -78,10 +78,10 @@ pub enum StoryCmd {
         #[arg(long, value_delimiter = ',')]
         repos: Vec<String>,
     },
+    /// List stored stories with their state, repos and branches.
     List,
-    Show {
-        key: String,
-    },
+    /// Print a story: text, state, repos, branches, transcript size.
+    Show { key: String },
     /// Put every repo of the story on its feature branch.
     Prep {
         key: String,
@@ -89,9 +89,8 @@ pub enum StoryCmd {
         #[arg(long)]
         base: Option<String>,
     },
-    Remove {
-        key: String,
-    },
+    /// Remove a story and its transcript (repos and branches are untouched).
+    Remove { key: String },
 }
 
 pub fn main() -> anyhow::Result<()> {
