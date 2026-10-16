@@ -237,7 +237,7 @@ impl EditorTab {
 
     /// The Output pane's lines are the trace's: a note there is a line
     /// in the pane (and in the trace file, when one is kept).
-    fn dap_trace(&self) -> Option<kludge_dap::DapTrace> {
+    pub(crate) fn dap_trace(&self) -> Option<kludge_dap::DapTrace> {
         self.dap.as_ref().map(|d| d.trace())
     }
 
@@ -271,11 +271,11 @@ impl EditorTab {
             if let Some(t) = self.dap_trace() {
                 match r {
                     Ok(v) if v.value.is_empty() => {}
-                    Ok(v) => t.log_note(&v.value),
+                    Ok(v) => t.log_value(&v.value),
                     Err(e) => t.log_error(&e),
                 }
             }
-            self.dap_output_follow = true;
+            self.dap_follow_tail();
             landed = true;
         }
         landed
@@ -382,7 +382,7 @@ impl EditorTab {
         if let Some(t) = &trace {
             t.log_note(&format!("> {expr}"));
         }
-        self.dap_output_follow = true;
+        self.dap_follow_tail();
         let Some(session) = self.dap_session.as_ref() else {
             if let Some(t) = &trace {
                 t.log_error("repl: no debug session - F5 launches one");

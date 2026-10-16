@@ -6,6 +6,91 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.1] — 2026-10-16
+
+**5.0.1** (patch): the first day on the debugger at work, folded back
+in. The debug Output pane is a console you can read, with the raw
+protocol trace one key away; a clean buffer follows its file on disk;
+`/` takes capitals and is smart-case. Everything ships on `main` as one
+version (`release/4.8` is parked).
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.0.1 && ./scripts/install.sh
+--upgrade && kludge server restart`. No store or config change.
+
+### Added
+
+- **The debug Output pane is a console.** The program's stdout as it
+  printed it, its stderr in red, the adapter's own messages in magenta,
+  kludge's run notes dimmed with a `--` lead (`-- launched api
+  (app.py)`, `-- stopped: breakpoint at app.py:42`, `-- exited with
+  code 1`, `-- terminated`), the REPL exchange (`> expr` in cyan, the
+  answer plain), errors with a `!!` lead - what VS Code's Debug Console
+  shows. Before, a log line reached only the status line, and the pane
+  showed every protocol message as one JSON blob. `t` in the focused
+  pane switches to the **protocol** view (the raw stamped trace) and
+  back; the title names the view in front and the key. Both views wrap
+  long lines, follow the tail, search with `/`, copy with `v y` / `Y`.
+  The console keeps 5000 lines; the trace ring grew from 500 to 4000 so
+  a startup burst is not lost. Output lines are put back together: an
+  adapter forwards the program's pipe in chunks, and Python's `print`
+  sends its newline as a separate event, so a piece without a newline
+  waits up to 150 ms for the rest of its line (`DapTrace::log_output`).
+  Every `DapEvent::Output` the manager sends now also lands in the trace
+  file as `.. <category>` lines. A banner's block and box glyphs reach
+  the console as printed; ANSI escapes (colours, cursor moves) are
+  dropped, and a progress bar's carriage returns leave its last state
+  (`kludge_dap::clean_output`), so a coloured line can never leak an
+  escape into an attached terminal. The status line shows an output
+  event's last line.
+- **`Home` / `End`** move to the start / end of the line in every
+  read-only viewer (the debug panes, the DB and Notes detail, the Files
+  preview, the HTTP response, the Git review), as `0` / `$`.
+- **`DocView::wrap`** (off by default, so every other viewer draws as
+  before): long lines take as many screen rows as they need, the cursor's
+  row stays on screen, `zz` counts screen rows.
+- **A clean buffer follows the file on disk.** Edit a file in VS Code
+  (or `git checkout`) while it is open in kludge and the buffer reloads
+  within a second, cursor kept: `reloaded .env (changed on disk)`; other
+  sessions on the same file follow through the shared store. A buffer
+  with unsaved edits keeps them and says `<name> changed on disk: :e!
+  reloads (your edits go), :w overwrites`; a deleted file says so once
+  and keeps its text. One `stat` a second per open file, no read while
+  the time and size are unchanged (`Buffer::check_disk`).
+- **`:e!` / `:edit!`** reload the file from disk, dropping unsaved
+  edits, as in vim. `:open` still saves and hands off to `$EDITOR`.
+
+### Fixed
+
+- **Hiding the debug panel left its pane holding the keys.** `<leader>
+  o` and `<leader> d p` hid the panel without dropping the focused pane,
+  so `/` opened a search prompt you could not see and `j` / `k` scrolled
+  nothing - "it wont type anything". Both routes go through one
+  `dap_hide_panel` now, and a pane that is not on screen never gets a
+  key.
+- **`/PORT` typed nothing.** edtui's search prompt took only characters
+  with no modifier, and a terminal reports a capital as Shift+letter,
+  so every capital was dropped. Shift+character is text in the prompt
+  now, as in insert mode.
+- **`/` is smart-case**, as the viewers already were: a pattern with no
+  capital matches any case (`/port` finds `PORT=`), one with a capital
+  is exact (`/Port` no longer matches `PORT`; jagged's `match_indices`
+  folded case always).
+
+### Changed
+
+- `*` / `#` (the word under the cursor) match exactly; they used to
+  fold case. vim's `smartcase` leaves `*` alone too.
+- The debug panel's announce line and the Output pane's Here table name
+  `t` (console / protocol), `Home` / `End` and the wrap. The focused
+  title under 70 columns of pane reads `debug | stopped :42 | console |
+  t protocol`, so it fits the two-column layout at 80 terminal columns.
+- REPL answers are logged as `!! value` trace lines (plain in the
+  console; they used to be notes).
+- `:e!` in the Git commit modal reloads the message file instead of
+  being refused as an `$EDITOR` hand-off.
+
 ## [5.0.0] — 2026-10-15
 
 **5.0.0** (major): the first knowledge-graph slice. The code index gains

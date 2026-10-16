@@ -39,7 +39,8 @@ pub mod vim;
 pub mod wrapmotion;
 
 pub use buffer::{
-    Buffer, BufferOpts, ESC_DIRTY_MSG, EditOutcome, EscOutcome, InlayRow, LspAnswer, OpenOpts,
+    Buffer, BufferOpts, DiskChange, ESC_DIRTY_MSG, EditOutcome, EscOutcome, InlayRow, LspAnswer,
+    OpenOpts,
     PendingJump,
     StatusKind, editor_command,
     esc_closes,

@@ -1,0 +1,553 @@
+//! The debug panel's Output pane (plan 5.0.1 A): two views over the one
+//! trace. The **console** (the default) is what VS Code's Debug Console
+//! shows - the program's output as plain lines, kludge's notes, the REPL
+//! exchange, errors; the **protocol** view is the raw trace with stamps
+//! and `>>` / `<<` prefixes. `t` in the focused pane switches. Both are
+//! read-only viewers (`ViewerPane`, wrapped), fed in `poll` from the same
+//! `DapTrace::lines_since` tail - only the new lines, never in `render`.
+
+use super::*;
+
+/// The console view keeps at most this many lines ...
+pub(crate) const DAP_CONSOLE_MAX_LINES: usize = 5000;
+/// ... trimming the oldest down to this many.
+pub(crate) const DAP_CONSOLE_KEEP_LINES: usize = 4000;
+/// Output still waiting for its newline this long is shown anyway (a
+/// prompt, a progress line).
+const DAP_PARTIAL_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+/// Under this width the focused title drops the mode and the key list
+/// (the Here table has them).
+const DAP_TITLE_FULL_WIDTH: u16 = 70;
+
+/// Which view the Output pane shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DapView {
+    #[default]
+    Console,
+    Protocol,
+}
+
+impl DapView {
+    fn name(self) -> &'static str {
+        match self {
+            DapView::Console => "console",
+            DapView::Protocol => "protocol",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            DapView::Console => DapView::Protocol,
+            DapView::Protocol => DapView::Console,
+        }
+    }
+}
+
+/// What a console line is, for its colour (and its lead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleKind {
+    /// The program's stdout (and any category kludge does not know).
+    Stdout,
+    /// The program's stderr, the adapter process's stderr.
+    Stderr,
+    /// The adapter's own messages (`console`, `important`).
+    Adapter,
+    /// kludge's note (`-- `).
+    Note,
+    /// A REPL line typed (`> expr`).
+    Input,
+    /// An evaluation's answer (`= expr -> value`, a REPL value).
+    Value,
+    /// An error kludge shows (`!! `).
+    Error,
+}
+
+impl ConsoleKind {
+    /// What goes before the body on the console row.
+    pub(crate) fn lead(self) -> &'static str {
+        match self {
+            ConsoleKind::Note => "-- ",
+            ConsoleKind::Error => "!! ",
+            _ => "",
+        }
+    }
+
+    /// The row's colour.
+    pub(crate) fn style(self) -> Style {
+        match self {
+            ConsoleKind::Stdout | ConsoleKind::Value => Style::default(),
+            ConsoleKind::Stderr | ConsoleKind::Error => Style::default().fg(Color::LightRed),
+            ConsoleKind::Adapter => Style::default().fg(Color::LightMagenta),
+            ConsoleKind::Note => Style::default().fg(Color::DarkGray),
+            ConsoleKind::Input => Style::default().fg(Color::LightCyan),
+        }
+    }
+}
+
+/// One trace line (`[HH:MM:SS.mmm] <prefix, 10 columns> <body>`) as the
+/// console shows it: its kind and the body, or `None` for what the
+/// console leaves out (`>>` / `<<` protocol lines, telemetry).
+pub(crate) fn console_line(raw: &str) -> Option<(ConsoleKind, &str)> {
+    let after = raw.strip_prefix('[')?;
+    let after = &after[after.find("] ")? + 2..];
+    let cols = kludge_dap::TRACE_PREFIX_COLS;
+    let prefix = after.get(..cols).unwrap_or(after);
+    let body = after.get(cols + 1..).unwrap_or("");
+    if let Some(category) = prefix.strip_prefix(".. ") {
+        let kind = match category.trim_end() {
+            "stderr" => ConsoleKind::Stderr,
+            "console" | "importa" => ConsoleKind::Adapter,
+            c if c.starts_with("telemet") => return None,
+            _ => ConsoleKind::Stdout,
+        };
+        return Some((kind, body));
+    }
+    match prefix.trim_end() {
+        "!! note" if body.starts_with("> ") => Some((ConsoleKind::Input, body)),
+        "!! note" if body.starts_with("= ") => Some((ConsoleKind::Value, body)),
+        "!! note" => Some((ConsoleKind::Note, body)),
+        "!! value" => Some((ConsoleKind::Value, body)),
+        "!! error" => Some((ConsoleKind::Error, body)),
+        "!! stderr" => Some((ConsoleKind::Stderr, body)),
+        _ => None,
+    }
+}
+
+/// A pane for one of the views: the viewer, wrapped.
+pub(crate) fn dap_log_pane(doc: JsonDoc) -> ViewerPane {
+    let mut pane = ViewerPane::new(doc);
+    pane.view.wrap = true;
+    pane
+}
+
+/// Append `lines` to a view (only the new ones: O(new lines)); `rebuild`
+/// replaces it (the ring dropped lines it never saw). Past `max` the
+/// oldest go, down to `keep`, while nothing is selected or half typed;
+/// `kinds` (the console's per-row kinds) is trimmed with the doc. The
+/// cursor follows the tail while `follow`.
+#[allow(clippy::too_many_arguments)]
+fn append_log(
+    pane: &mut ViewerPane,
+    follow: &mut bool,
+    lines: &[String],
+    rebuild: bool,
+    max: usize,
+    keep: usize,
+    mut kinds: Option<(&mut Vec<ConsoleKind>, Vec<ConsoleKind>)>,
+) {
+    if rebuild {
+        *pane = dap_log_pane(JsonDoc::plain(lines.join("\n"), "log"));
+        *follow = true;
+        if let Some((k, new)) = kinds.as_mut() {
+            **k = std::mem::take(new);
+        }
+    } else {
+        if lines.is_empty() {
+            return;
+        }
+        let doc = std::sync::Arc::make_mut(&mut pane.doc);
+        let mut add = String::new();
+        for line in lines {
+            if !(doc.text.is_empty() && add.is_empty()) {
+                add.push('\n');
+            }
+            add.push_str(line);
+        }
+        doc.append(&add);
+        if let Some((k, new)) = kinds.as_mut() {
+            k.append(new);
+        }
+    }
+    let quiet = !pane.busy() && !pane.view.selecting();
+    if pane.doc.lines() > max && quiet {
+        let drop = pane.doc.lines() - keep;
+        let start = pane.doc.starts[drop] as usize;
+        let kept = JsonDoc::plain(pane.doc.text[start..].to_string(), "log");
+        let (cursor, top, col) = (pane.view.cursor, pane.view.top, pane.view.keys.col);
+        *pane = dap_log_pane(kept);
+        pane.view.cursor = cursor.saturating_sub(drop);
+        pane.view.top = top.saturating_sub(drop);
+        pane.view.keys.col = col;
+        if let Some((k, _)) = kinds.as_mut() {
+            k.drain(..drop.min(k.len()));
+        }
+    }
+    if *follow && quiet {
+        let doc = pane.doc.clone();
+        pane.view.to_end(&doc);
+    }
+}
+
+impl EditorTab {
+    /// The pane of the view in front.
+    pub(crate) fn dap_view_pane(&self) -> &ViewerPane {
+        match self.dap_view {
+            DapView::Console => &self.dap_console,
+            DapView::Protocol => &self.dap_output,
+        }
+    }
+
+    /// Bring the trace's new lines into both views (from `poll`, never
+    /// `render`): the protocol view takes every line, the console the
+    /// ones [`console_line`] keeps, with their kinds. Output waiting for
+    /// its newline longer than `DAP_PARTIAL_WAIT` is logged first.
+    pub(crate) fn sync_dap_output(&mut self) -> bool {
+        let Some(dap) = self.dap.as_ref() else {
+            return false;
+        };
+        let trace = dap.trace();
+        trace.flush_partial_output(DAP_PARTIAL_WAIT);
+        let tail = trace.lines_since(self.dap_trace_seen);
+        if tail.total == self.dap_trace_seen && !tail.dropped {
+            return false;
+        }
+        self.dap_trace_seen = tail.total;
+        let mut console = Vec::new();
+        let mut kinds = Vec::new();
+        for raw in &tail.lines {
+            if let Some((kind, body)) = console_line(raw) {
+                console.push(format!("{}{body}", kind.lead()));
+                kinds.push(kind);
+            }
+        }
+        append_log(
+            &mut self.dap_output,
+            &mut self.dap_output_follow,
+            &tail.lines,
+            tail.dropped,
+            DAP_OUTPUT_MAX_LINES,
+            DAP_OUTPUT_KEEP_LINES,
+            None,
+        );
+        append_log(
+            &mut self.dap_console,
+            &mut self.dap_console_follow,
+            &console,
+            tail.dropped,
+            DAP_CONSOLE_MAX_LINES,
+            DAP_CONSOLE_KEEP_LINES,
+            Some((&mut self.dap_console_kinds, kinds)),
+        );
+        true
+    }
+
+    /// Both views follow the tail again (a REPL line, an answer).
+    pub(crate) fn dap_follow_tail(&mut self) {
+        self.dap_output_follow = true;
+        self.dap_console_follow = true;
+    }
+
+    /// A key in the focused Output pane: `t` switches the view; else the
+    /// viewer vocabulary over the view in front (yanks into the
+    /// registers); what it passes on, the pane's own keys (`Esc` / `q`
+    /// leave, `Tab` the next pane); the edit keys are inert.
+    pub(crate) fn dap_output_key(&mut self, key: KeyEvent) -> bool {
+        let regs = self.registers.clone();
+        let view = self.dap_view;
+        let pane = match view {
+            DapView::Console => &mut self.dap_console,
+            DapView::Protocol => &mut self.dap_output,
+        };
+        if key.code == KeyCode::Char('t') && key.modifiers == KeyModifiers::NONE && !pane.busy() {
+            self.dap_view = view.other();
+            self.set_status(
+                format!("debug output: {} (t {})", self.dap_view.name(), view.name()),
+                StatusKind::Info,
+            );
+            return true;
+        }
+        match pane.key(&key, &regs) {
+            PaneKey::Pass => match key.code {
+                KeyCode::Esc => {
+                    let pane = match view {
+                        DapView::Console => &mut self.dap_console,
+                        DapView::Protocol => &mut self.dap_output,
+                    };
+                    if pane.view.search.take().is_none() {
+                        self.dap_leave_panel();
+                    }
+                }
+                KeyCode::Char('q') => self.dap_leave_panel(),
+                KeyCode::Tab => self.dap_focus_next(),
+                _ => {}
+            },
+            PaneKey::Done => {}
+            PaneKey::Note(n) => self.set_status(n, StatusKind::Info),
+            PaneKey::Error(e) => self.set_status(e, StatusKind::Error),
+        }
+        if self.dap_pane_focus == DapPaneFocus::Output {
+            let (pane, follow) = match view {
+                DapView::Console => (&self.dap_console, &mut self.dap_console_follow),
+                DapView::Protocol => (&self.dap_output, &mut self.dap_output_follow),
+            };
+            let last = pane.doc.lines().saturating_sub(1);
+            *follow = pane.view.cursor >= last;
+        }
+        true
+    }
+
+    /// Leave the Output pane: both views drop a selection / search being
+    /// typed and follow the tail again.
+    pub(crate) fn dap_output_reset(&mut self) {
+        for pane in [&mut self.dap_console, &mut self.dap_output] {
+            pane.view.clear_selection();
+            pane.view.keys.clear_pending();
+            pane.view.input = None;
+            let doc = pane.doc.clone();
+            pane.view.to_end(&doc);
+        }
+        self.dap_follow_tail();
+    }
+
+    pub(crate) fn render_dap_trace(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        let title = self.dap_panel_title_at(focused, area.width);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(self.dap_pane_border_style(focused));
+        let mut inner = block.inner(area);
+        frame.render_widget(block, area);
+        // The `:` line takes the pane's bottom row (and the keys, so the
+        // viewer draws as unfocused; the line, drawn last, places the
+        // terminal cursor).
+        let repl = (focused && self.dap_repl.is_some() && inner.height > 1).then(|| {
+            inner.height -= 1;
+            Rect {
+                y: inner.y + inner.height,
+                height: 1,
+                ..inner
+            }
+        });
+        // The lines were appended in `poll`; this only lays them out.
+        let keys = focused && repl.is_none();
+        match self.dap_view {
+            DapView::Console => {
+                let kinds = &self.dap_console_kinds;
+                self.dap_console.render(
+                    frame,
+                    inner,
+                    keys,
+                    false,
+                    Some(&|row, text| {
+                        let style = kinds.get(row).map_or(Style::default(), |k| k.style());
+                        vec![(0, text.len(), style)]
+                    }),
+                );
+            }
+            DapView::Protocol => {
+                self.dap_output.render(
+                    frame,
+                    inner,
+                    keys,
+                    false,
+                    Some(&|_, text| dap_trace_segs(text)),
+                );
+            }
+        }
+        if let Some(row) = repl {
+            self.render_dap_repl(frame, row);
+        }
+    }
+
+    /// The Output pane's title at full width.
+    #[cfg(test)]
+    pub(crate) fn dap_panel_title(&self, focused: bool) -> String {
+        self.dap_panel_title_at(focused, u16::MAX)
+    }
+
+    /// The Output pane's title for a pane `width` columns wide: the state,
+    /// the view and the way to the other one; focused, the mode and the
+    /// keys too (dropped under `DAP_TITLE_FULL_WIDTH`).
+    pub(crate) fn dap_panel_title_at(&self, focused: bool, width: u16) -> String {
+        let base = match &self.dap_state {
+            DapState::Idle => "debug | idle".to_string(),
+            DapState::Initializing if self.dap_attaching() => "debug | attaching...".to_string(),
+            DapState::Initializing => "debug | initializing".to_string(),
+            DapState::Running => "debug | running".to_string(),
+            DapState::Stopped {
+                exception: Some(x),
+                line,
+                ..
+            } => format!(
+                "debug | stopped (exception: {}{})",
+                dap_actions::title_text(x, 40),
+                line.map(|l| format!(" :{l}")).unwrap_or_default()
+            ),
+            DapState::Stopped { reason, line, .. } => format!(
+                "debug | stopped ({:?}{})",
+                reason,
+                line.map(|l| format!(" :{l}")).unwrap_or_default()
+            ),
+        };
+        let view = self.dap_view.name();
+        let other = self.dap_view.other().name();
+        if focused && self.dap_repl.is_some() {
+            format!("{base} | repl | Enter eval | Up Down history | Esc")
+        } else if focused && width >= DAP_TITLE_FULL_WIDTH {
+            format!(
+                "{base} | {view} | t {other} | {} | / v y f = - Tab q",
+                self.dap_view_pane().view.mode_label()
+            )
+        } else if focused {
+            // Narrow (the two-column layout under ~115 columns): the
+            // state short, so the view and its key still read.
+            format!("debug | {} | {view} | t {other}", self.dap_state_short())
+        } else {
+            // Unfocused panels still need an obvious way in and out.
+            // Most users panic the first time the panel pops up,
+            // mistake it for a terminal, and can't find the keys. The
+            // title is on screen - put them there.
+            format!("{base} | {view} | <leader> d t focus | <leader> o hide")
+        }
+    }
+
+    /// The state in a few columns: `stopped :42`, `exception :42`.
+    fn dap_state_short(&self) -> String {
+        let at = |line: &Option<u32>| line.map(|l| format!(" :{l}")).unwrap_or_default();
+        match &self.dap_state {
+            DapState::Idle => "idle".into(),
+            DapState::Initializing if self.dap_attaching() => "attaching...".into(),
+            DapState::Initializing => "initializing".into(),
+            DapState::Running => "running".into(),
+            DapState::Stopped {
+                exception: Some(_),
+                line,
+                ..
+            } => format!("exception{}", at(line)),
+            DapState::Stopped { line, .. } => format!("stopped{}", at(line)),
+        }
+    }
+
+    /// A launch started: the console says what runs.
+    pub(crate) fn dap_note_launch(&self, launch: &LaunchConfig) {
+        let Some(t) = self.dap_trace() else { return };
+        let what = if !launch.program.is_empty() {
+            format!(" ({})", launch.program)
+        } else if let Some(m) = launch.extra.get("module").and_then(|v| v.as_str()) {
+            format!(" (module {m})")
+        } else {
+            String::new()
+        };
+        let verb = if self.dap_attaching() {
+            "attaching to"
+        } else {
+            "launched"
+        };
+        t.log_note(&format!("{verb} {}{what}", launch.name));
+    }
+
+    /// A stop's console line, `stopped: <reason> at <file>:<line>` (the
+    /// location when known; the stack answer brings it otherwise).
+    pub(crate) fn dap_note_stop(&self, reason: &str, at: Option<(&Path, u32)>) {
+        let Some(t) = self.dap_trace() else { return };
+        match at {
+            Some((file, line)) => {
+                let cwd = self.ctx.cwd_buf();
+                let shown = file.strip_prefix(&cwd).unwrap_or(file);
+                t.log_note(&format!("stopped: {reason} at {}:{line}", shown.display()));
+            }
+            None => t.log_note(&format!("stopped: {reason}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAMP: &str = "[12:00:00.000] ";
+
+    fn raw(prefix: &str, body: &str) -> String {
+        format!("{STAMP}{prefix} {body}")
+    }
+
+    /// The console mapping, line by line: the program's output as it
+    /// was, kludge's notes led by `--`, errors by `!!`, the REPL plain /
+    /// cyan; protocol lines and telemetry left out.
+    #[test]
+    fn console_line_maps_each_kind() {
+        use ConsoleKind::*;
+        let cases: &[(String, Option<(ConsoleKind, &str)>)] = &[
+            (
+                raw(".. stdout ", "INFO:     Uvicorn running"),
+                Some((Stdout, "INFO:     Uvicorn running")),
+            ),
+            (
+                raw(".. stdout ", "    indented"),
+                Some((Stdout, "    indented")),
+            ),
+            (raw(".. stdout ", ""), Some((Stdout, ""))),
+            (
+                raw(".. stderr ", "Traceback (most recent call last):"),
+                Some((Stderr, "Traceback (most recent call last):")),
+            ),
+            (
+                raw(".. console", "Debugger warning"),
+                Some((Adapter, "Debugger warning")),
+            ),
+            (raw(".. importa", "big"), Some((Adapter, "big"))),
+            (raw(".. telemet", "{}"), None),
+            (raw(".. custom ", "x"), Some((Stdout, "x"))),
+            (
+                raw("!! note   ", "launched api"),
+                Some((Note, "launched api")),
+            ),
+            (raw("!! note   ", "> x.y"), Some((Input, "> x.y"))),
+            (raw("!! note   ", "= a -> 1"), Some((Value, "= a -> 1"))),
+            (
+                raw("!! value  ", "<x.y|repl|7>"),
+                Some((Value, "<x.y|repl|7>")),
+            ),
+            (
+                raw("!! error  ", "exception: boom"),
+                Some((Error, "exception: boom")),
+            ),
+            (
+                raw("!! stderr ", "adapter noise"),
+                Some((Stderr, "adapter noise")),
+            ),
+            (raw(">>        ", "{\"seq\":1}"), None),
+            (raw("<<        ", "{\"seq\":2}"), None),
+            ("not a trace line".to_string(), None),
+        ];
+        for (line, want) in cases {
+            assert_eq!(console_line(line), *want, "{line:?}");
+        }
+        // An empty note body (`log_raw` writes no trailing space).
+        assert_eq!(
+            console_line(&format!("{STAMP}!! note   ")),
+            Some((Note, ""))
+        );
+        assert_eq!(Note.lead(), "-- ");
+        assert_eq!(Error.lead(), "!! ");
+        assert_eq!(Stdout.lead(), "");
+    }
+
+    /// The real trace's lines go through the mapping (its prefixes are
+    /// the ones the mapping reads).
+    #[test]
+    fn the_trace_and_the_mapping_agree() {
+        let t = kludge_dap::DapTrace::disabled();
+        t.log_output("stdout", "hello\n");
+        t.log_note("> 1+1");
+        t.log_value("2");
+        t.log_error("bad");
+        t.log_note("launched app");
+        let got: Vec<_> = t
+            .lines_since(0)
+            .lines
+            .iter()
+            .map(|l| console_line(l).map(|(k, b)| format!("{}{b}", k.lead())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Some("hello".to_string()),
+                Some("> 1+1".to_string()),
+                Some("2".to_string()),
+                Some("!! bad".to_string()),
+                Some("-- launched app".to_string()),
+            ]
+        );
+    }
+}

@@ -3,7 +3,8 @@ pub mod highlight;
 // KLUDGE-PATCH: folding
 pub mod hidden;
 pub mod mode;
-mod search;
+// KLUDGE-PATCH: motions — `pub(crate)` for `find_all` (`*` / `#`).
+pub(crate) mod search;
 pub mod selection;
 mod undo;
 mod view;

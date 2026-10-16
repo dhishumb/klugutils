@@ -18,7 +18,8 @@ highlighted.
 | `i` / `a` / `o`           | Enter insert mode                       |
 | `Esc`                     | Insert/visual → normal                  |
 | `:w` / `:q` / `:wq` / `:x`| Save / close / save+close               |
-| `:open` / `:e!`           | Hand off to `$EDITOR` (saves first)     |
+| `:open`                   | Hand off to `$EDITOR` (saves first)     |
+| `:e!` / `:edit!`          | Reload the file from disk, dropping unsaved edits (`Buffer::reload_from_disk`) |
 | `ZZ` / `ZQ`               | Save+close / discard+close              |
 | `:e <path>`               | Open a file (or focus if already open; creates if missing) |
 | `:enew` / `:new`          | Empty unnamed scratch buffer (`:w <path>` to save) |
@@ -535,6 +536,20 @@ section and the normal-mode Here row say so. Tests:
 `debug_flow_tests::a_breakpoint_hit_in_the_editor_brings_it_forward_from_the_http_tab`
 (a real adapter process: a Python fake over stdio).
 
+**A file changed on disk (5.0.1).** `poll` -> `check_disk_changes` once
+a second (`disk_check_at`, `DISK_CHECK`, the `.git/index` check's
+cadence) runs `Buffer::check_disk` on every buffer (a `stat`; the file
+is read only when `(mtime, len)` moved): `Reloaded` (clean: the new text,
+cursor kept) -> `reloaded <name> (changed on disk)`;
+`ChangedWhileDirty` -> `<name> changed on disk: :e! reloads (your edits
+go), :w overwrites` (Error); `Deleted` -> `<name> was deleted on disk
+(:w recreates it)`. Scratch / host-persisted / read-only buffers follow
+nothing. The reload publishes clean to the shared store, so other
+sessions pull it in `sync_shared`. Tests: `disk_tests`
+(`a_file_changed_on_disk_reloads_or_warns`,
+`a_second_session_sees_the_reload`; the test sets `disk_check_at = None`
+instead of waiting a second) and kludge-buffer's `disk_tests`.
+
 **The debug panel** (`render_dap_panel`, below the buffers): height
 `[editor] debug_panel_height` (14), `=` / `-` in a focused pane +-2 rows
 for the session (`dap_resize_panel`, clamped 6 .. body - 4 by
@@ -544,32 +559,66 @@ Columns by the panel's width (`dap_panel_columns`): 140+ Stack | Output
 (Variables when none; 40% clamped 30..60; its title says `Tab next pane`
 while a pane has the keys); under 80 the focused pane alone (Output when
 none). `<leader> d z` / `z` (`f` in the Output pane) zooms. **The
-Output pane is a stock viewer**: `dap_output: ViewerPane` over a
-`JsonDoc` of the trace, the whole read-only vocabulary (`dap_output_key`
-feeds it; yanks go to the tab's `registers`; `Esc` / `q` / `Tab` are
-what it passes back), the mode label in the title. `poll` ->
-`sync_dap_output` appends what `DapTrace::lines_since(dap_trace_seen)`
-reports - only the new lines, never in `render`; `dropped` (a burst
-bigger than the 500-line ring between two polls) rebuilds from the ring
-at the tail; past `DAP_OUTPUT_MAX_LINES` (2000) the oldest go (to 1500)
-when nothing is selected or half typed. It follows the tail while the
-cursor is on the last line (`dap_output_follow`): `k` stops it, `G`
-resumes it, leaving the panel resumes it. Per-line colours come through
-`ViewerPane::render`'s row painter (`dap_trace_segs`). `z` is the
-viewer's chord prefix (`zz`, `za`) and `y` its operator (`yy`), so the
-Output pane zooms on `f` and copies everything on `Y`. The leader works
-from every focused pane (`<leader> o` hides the panel and drops the
-focus). A launch that opens the panel says how to use it
-(`DAP_PANEL_ANNOUNCE`); the unfocused title says `<leader> d t focus |
-<leader> o hide`. Here: `EDITOR_DAP_OUTPUT_HERE` / `_STACK_` /
-`_VARIABLES_` / `_WATCHES_HERE`. Tests (`dap_panel_tests`):
-`the_output_pane_answers_the_viewer_vocabulary`,
+Output pane has two views (5.0.1, `dap_console.rs`), each a stock
+viewer** (`ViewerPane`, `DocView::wrap` on - `dap_log_pane`): the
+**console** (`dap_console`, the default) and the **protocol** trace
+(`dap_output`); `dap_view: DapView` says which is up, `t` in the focused
+pane switches (`dap_output_key`, the whole read-only vocabulary over the
+view in front, `dap_view_pane()`; yanks go to the tab's `registers`;
+`Esc` / `q` / `Tab` are what it passes back). `poll` ->
+`sync_dap_output` calls `DapTrace::flush_partial_output(150 ms)` and
+appends what `DapTrace::lines_since(dap_trace_seen)` reports to both
+(`append_log`: only the new lines, never in `render`): the protocol
+view every line, the console what the pure `console_line(raw) ->
+Option<(ConsoleKind, &str)>` keeps, as `kind.lead() + body`, with
+`dap_console_kinds` (one per row, trimmed with the doc) for the row
+painter's colours. Console mapping: `.. stdout` plain (any unknown
+category too), `.. stderr` / `!! stderr` LightRed, `.. console` /
+`.. importa(nt)` LightMagenta, `.. telemet(ry)` dropped; `!! note` ->
+`-- body` DarkGray, except `> expr` (LightCyan) and `= expr -> value`
+(plain); `!! value` (a REPL answer, `DapTrace::log_value`) plain; `!!
+error` -> `!! body` LightRed; `>>` / `<<` left out. Run events the
+console names (notes): `launched <name> (<program> | module m)` /
+`attaching to ...` (`dap_note_launch`), `stopped: <reason> at
+<file>:<line>` (`dap_note_stop`; a stop without a location waits in
+`dap_stop_note` for the stack answer), the exception text (already an
+error line), `exited with code N`, `terminated`, `debug session stopped`
+(`<leader> d s`), a failed start (`!! launch <name>: <error>`). `dropped`
+(a burst bigger than the 4000-line ring between two polls) rebuilds both
+from the ring at the tail; the console keeps `DAP_CONSOLE_MAX_LINES`
+(5000, trimmed to 4000), the protocol view `DAP_OUTPUT_MAX_LINES` (2000,
+to 1500), when nothing is selected or half typed. Each follows the tail
+while its cursor is on the last line (`dap_console_follow` /
+`dap_output_follow`): `k` stops it, `G` resumes it, leaving the panel or
+a REPL line resumes both (`dap_follow_tail`). Protocol colours:
+`dap_trace_segs`. `z` is the viewer's chord prefix (`zz`, `za`) and `y`
+its operator (`yy`), so the Output pane zooms on `f` and copies
+everything on `Y`. Titles (`dap_panel_title_at(focused, width)`): focused
+`debug | <state> | console | t protocol | <mode> | / v y f = - Tab q`;
+under 70 columns of pane `debug | <short state> | console | t protocol`
+(`stopped :42`, `exception :42`); unfocused `debug | <state> | console |
+<leader> d t focus | <leader> o hide`. **Hiding the panel drops its
+focus**: `<leader> o` and `<leader> d p` go through `dap_toggle_panel` ->
+`dap_hide_panel` (`dap_leave_panel` first), and the key gate in
+`handle_event` gives a focused pane the keys only while the panel is on
+screen (`dap_panel_open && dap.is_some()`), else it leaves it - a hidden
+pane used to keep every key (`/` opened its prompt off screen). The
+leader works from every focused pane. A launch that opens the panel says
+how to use it (`DAP_PANEL_ANNOUNCE`). Here: `EDITOR_DAP_OUTPUT_HERE`
+(`t`, `Home / End`) / `_STACK_` / `_VARIABLES_` / `_WATCHES_HERE`.
+Tests (`dap_panel_tests`): `the_output_pane_answers_the_viewer_vocabulary`
+(both views, `t`), `the_console_shows_the_programs_output` (the mapping
+through the tab, colours, a wrapped 300-column line, `End` / `Home`),
 `a_burst_past_the_ring_rebuilds_the_output`,
+`the_console_trims_its_oldest_lines`, `hiding_the_panel_drops_its_focus`,
+`the_title_reads_in_a_narrow_pane`,
 `narrow_terminals_get_fewer_columns`, `equals_and_minus_resize_the_panel`,
 `launch_announces_the_panel_keys`, `help_here_lists_the_debug_panel_keys`,
-`debug_output_append_and_render_cost` (PROBE); glyph screens
-`editor:debug-output` (also `@200x40`, `@70x40`), `editor:debug-stack`,
-`editor:debug-repl`, `editor:debug-variables`.
+`debug_output_append_and_render_cost` (PROBE); `dap_console::tests`
+(`console_line_maps_each_kind`, `the_trace_and_the_mapping_agree`);
+glyph screens `editor:debug-output` (also `@200x40`, `@70x40`,
+`@90x40`), `editor:debug-protocol` (also `@200x40`),
+`editor:debug-stack`, `editor:debug-repl`, `editor:debug-variables`.
 
 **While stopped (slice A, `dap_actions.rs`).** `<leader> d e`
 (`dap_eval_at_cursor`): the visual selection (`Buffer::selection_text`,
@@ -587,7 +636,8 @@ Output pane's `:` opens `dap_repl: ReplPrompt` (bottom row of the pane,
 leader / `q` / digits are text; title `... | repl | Enter eval | Up Down
 history | Esc`; Here `EDITOR_DAP_REPL_HERE`, title `Here: debug repl`):
 `Enter` logs `> expr` and sends `evaluate(.., "repl")` (the top frame
-when stopped, else none), answers append in order from `dap_repl_rx`;
+when stopped, else none), answers append in order from `dap_repl_rx`
+(`DapTrace::log_value`: `!! value` lines, plain in the console);
 `Up` / `Down` walk `dap_repl_history` (50, per session; not `k` / `j`,
 which are text in an expression). `d h` (`dap_pause`): Running only,
 `dap: pausing...`, else `dap: nothing to pause`. `d r` (`dap_restart`):

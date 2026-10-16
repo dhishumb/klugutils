@@ -296,6 +296,15 @@ pub struct DocView {
     pub input_back: bool,
     /// `f`: the view takes the whole tab.
     pub full: bool,
+    /// Long lines wrap onto more screen rows instead of scrolling
+    /// sideways (`hscroll` stays 0, `zh` / `zl` do nothing). Off by
+    /// default; the debug panel's panes turn it on.
+    pub wrap: bool,
+    /// With `wrap`: the screen rows of the `top` line scrolled past (a
+    /// line taller than the window).
+    pub wrap_skip: usize,
+    /// With `wrap`: the width the last frame wrapped at.
+    pub wrap_width: usize,
     /// Text rows the last frame had.
     pub height: usize,
     /// The cursor the last frame followed sideways (`zh` / `zl` scroll
@@ -404,8 +413,8 @@ impl DocView {
                 match c {
                     'a' | 'o' | 'c' | 'M' | 'R' => self.fold(c),
                     'z' => self.center(doc),
-                    'h' => self.hscroll = self.hscroll.saturating_sub(8),
-                    'l' => self.hscroll += 8,
+                    'h' if !self.wrap => self.hscroll = self.hscroll.saturating_sub(8),
+                    'l' if !self.wrap => self.hscroll += 8,
                     _ => {}
                 }
                 DocKey::Done
@@ -414,10 +423,97 @@ impl DocView {
         }
     }
 
-    /// `zz`: the cursor row in the middle of the window.
+    /// `zz`: the cursor row in the middle of the window (screen rows,
+    /// with `wrap`).
     pub fn center(&mut self, doc: &JsonDoc) {
         let half = self.height.max(1) / 2;
-        self.top = self.hidden.step(self.cursor, half, true, doc.lines());
+        if !self.wrap {
+            self.top = self.hidden.step(self.cursor, half, true, doc.lines());
+            return;
+        }
+        let w = self.wrap_width.max(1);
+        let seg = self.cursor_seg(doc, w);
+        if seg >= half {
+            self.top = self.cursor;
+            self.wrap_skip = seg - half;
+            return;
+        }
+        let (mut acc, mut r) = (seg, self.cursor);
+        while let Some(prev) = self.hidden.next_visible(r, true, doc.lines()) {
+            let rows = wrapped_rows(doc.line(prev), w);
+            if acc + rows > half {
+                break;
+            }
+            acc += rows;
+            r = prev;
+        }
+        self.top = r;
+        self.wrap_skip = 0;
+    }
+
+    /// With `wrap` at `w`: the screen row of the cursor inside its line.
+    fn cursor_seg(&self, doc: &JsonDoc, w: usize) -> usize {
+        let rows = wrapped_rows(doc.line(self.cursor), w);
+        (self.keys.col / w.max(1)).min(rows - 1)
+    }
+
+    /// [`DocView::scroll_to_cursor_in`] with `wrap`: the rows `top ..=
+    /// cursor` fit in `h` screen rows, the cursor's line whole when it
+    /// fits; a line taller than the window scrolls by `wrap_skip` so the
+    /// cursor's screen row shows.
+    fn scroll_wrapped(&mut self, doc: &JsonDoc, h: usize, w: usize) {
+        let h = h.max(1);
+        self.height = h;
+        self.hscroll = 0;
+        self.wrap_width = w;
+        let len = doc.lines();
+        self.cursor = self.cursor.min(len.saturating_sub(1));
+        let seg = self.cursor_seg(doc, w);
+        let cur_rows = wrapped_rows(doc.line(self.cursor), w);
+        if self.cursor < self.top {
+            self.top = self.cursor;
+            self.wrap_skip = 0;
+        }
+        // Far below: every visible line takes a screen row at least.
+        if self.hidden.visible_between(self.top, self.cursor + 1) > h {
+            self.top = self.hidden.step(self.cursor, h - 1, true, len);
+            self.wrap_skip = 0;
+        }
+        if cur_rows >= h {
+            if self.top != self.cursor {
+                self.top = self.cursor;
+                self.wrap_skip = 0;
+            }
+            let lo = (seg + 1).saturating_sub(h);
+            self.wrap_skip = self.wrap_skip.clamp(lo, seg);
+            return;
+        }
+        if self.top == self.cursor {
+            self.wrap_skip = 0;
+            return;
+        }
+        let mut used = 0;
+        let mut r = self.top;
+        loop {
+            used += wrapped_rows(doc.line(r), w);
+            if r >= self.cursor {
+                break;
+            }
+            match self.hidden.next_visible(r, false, len) {
+                Some(n) => r = n,
+                None => break,
+            }
+        }
+        used -= self.wrap_skip.min(used);
+        while used > h && self.top < self.cursor {
+            let top_rows = wrapped_rows(doc.line(self.top), w);
+            used -= top_rows - self.wrap_skip.min(top_rows);
+            self.wrap_skip = 0;
+            match self.hidden.next_visible(self.top, false, len) {
+                Some(n) => self.top = n,
+                None => break,
+            }
+        }
     }
 
     /// Up to `n` visible rows from `top`: `(line, rows hidden under it)`.
@@ -459,6 +555,10 @@ impl DocView {
     /// [`DocView::scroll_to_cursor`], and sideways when the cursor moved
     /// since the last frame (so `zh` / `zl` scroll freely).
     pub fn scroll_to_cursor_in(&mut self, doc: &JsonDoc, h: usize, w: usize) {
+        if self.wrap && w > 0 {
+            self.scroll_wrapped(doc, h, w);
+            return;
+        }
         self.scroll_to_cursor(doc, h);
         let at = (self.cursor, self.keys.col);
         if self.followed != Some(at) && w > 0 {
@@ -742,6 +842,44 @@ impl DocView {
                     Style::default().add_modifier(Modifier::REVERSED),
                 );
             }
+            if self.wrap && width > 0 {
+                // One screen row per `width` characters; the window ends
+                // when `h` rows are filled (a last line may show part).
+                let n = wrapped_rows(text, width);
+                let from = if row == self.top {
+                    self.wrap_skip.min(n - 1)
+                } else {
+                    0
+                };
+                let at_end = cursor_here && byte_at(text, col) >= text.len();
+                for k in from..n {
+                    if lines.len() >= h {
+                        break;
+                    }
+                    let mut spans = cut(text, &segs, k * width, width, ascii);
+                    if at_end && k == n - 1 && col >= k * width && col < (k + 1) * width {
+                        spans.push(Span::styled(
+                            " ",
+                            Style::default().add_modifier(Modifier::REVERSED),
+                        ));
+                    }
+                    if hidden > 0 && k == n - 1 {
+                        spans.push(Span::styled(
+                            format!("  ... {hidden} lines"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    let mut line = Line::from(spans);
+                    if whole_line {
+                        line = line.style(sel_style);
+                    }
+                    lines.push(line);
+                }
+                if lines.len() >= h {
+                    break;
+                }
+                continue;
+            }
             let mut spans = cut(text, &segs, self.hscroll, width, ascii);
             // An empty line (or the end of one): the cursor still shows.
             if cursor_here
@@ -774,6 +912,11 @@ impl DocView {
         }
         lines
     }
+}
+
+/// The screen rows `line` takes wrapped at `width` characters (at least 1).
+pub fn wrapped_rows(line: &str, width: usize) -> usize {
+    line.chars().count().div_ceil(width.max(1)).max(1)
 }
 
 /// The byte offset of character `col` in `text` (its length past the end).
@@ -1174,6 +1317,102 @@ mod tests {
         for (name, per) in worst {
             assert!(per.as_micros() < 1000, "{name}: {per:?}");
         }
+    }
+
+    /// The rendered rows of a frame as text.
+    fn shown(v: &DocView, d: &JsonDoc, h: usize, w: usize) -> Vec<String> {
+        v.body_lines(d, h, w, true, true)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
+            .collect()
+    }
+
+    /// `wrap`: a 200-column line in a 40-column pane is 5 rows; the
+    /// cursor at column 150 is on the 4th; `$` / `End` keep it on
+    /// screen; `G` shows a wrapped last line whole; `j` / `k` go line by
+    /// line; `zh` / `zl` do nothing.
+    #[test]
+    fn wrap_lays_long_lines_out_on_screen_rows() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let long: String = (0..200).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let text = format!("{long}\nshort\n{long}\nlast {long}");
+        let d = JsonDoc::plain(text, "log");
+        let mut v = DocView::for_doc(&d, false);
+        v.wrap = true;
+        v.scroll_to_cursor_in(&d, 10, 40);
+        let rows = shown(&v, &d, 10, 40);
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0], long[..40]);
+        assert_eq!(rows[4], long[160..]);
+        assert_eq!(rows[5], "short");
+        // The cursor at column 150: the 4th screen row, under `REVERSED`.
+        v.keys.col = 150;
+        let lines = v.body_lines(&d, 10, 40, true, true);
+        let rev = |l: &Line| {
+            l.spans
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+        };
+        assert!(rev(&lines[3]) && !rev(&lines[0]) && !rev(&lines[4]));
+        let k = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        // `zl` scrolls nothing.
+        v.handle_key(&d, &k('z'));
+        v.handle_key(&d, &k('l'));
+        v.scroll_to_cursor_in(&d, 10, 40);
+        assert_eq!(v.hscroll, 0);
+        // `j j`: line 2 (the second long one); its 5 rows fit after the top.
+        v.handle_key(&d, &k('j'));
+        v.handle_key(&d, &k('j'));
+        assert_eq!(v.cursor, 2);
+        v.scroll_to_cursor_in(&d, 10, 40);
+        assert_eq!(v.top, 1, "rows 1..=2 are 1 + 5 screen rows");
+        // `End` on the last line: its 6 rows (205 chars) show whole.
+        v.handle_key(&d, &k('G'));
+        v.handle_key(&d, &KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        v.scroll_to_cursor_in(&d, 10, 40);
+        assert_eq!(v.cursor, 3);
+        let rows = shown(&v, &d, 10, 40);
+        assert_eq!(rows.last().map(String::as_str), Some(&long[195..]));
+        assert!(rows.iter().any(|r| r.starts_with("last ")));
+        let lines = v.body_lines(&d, 10, 40, true, true);
+        assert!(rev(&lines[lines.len() - 1]), "the cursor is on screen");
+        // `k`: back a line, the view scrolls up to it.
+        v.handle_key(&d, &k('k'));
+        v.handle_key(&d, &k('g'));
+        v.handle_key(&d, &k('g'));
+        v.scroll_to_cursor_in(&d, 10, 40);
+        assert_eq!((v.cursor, v.top), (0, 0));
+    }
+
+    /// A line taller than the window: the rows around the cursor show.
+    #[test]
+    fn wrap_scrolls_inside_a_line_taller_than_the_window() {
+        let long: String = (0..400).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let d = JsonDoc::plain(long.clone(), "log");
+        let mut v = DocView::for_doc(&d, false);
+        v.wrap = true;
+        v.keys.col = 399;
+        v.scroll_to_cursor_in(&d, 4, 40);
+        assert_eq!(v.wrap_skip, 6);
+        let rows = shown(&v, &d, 4, 40);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3], long[360..]);
+        v.keys.col = 0;
+        v.scroll_to_cursor_in(&d, 4, 40);
+        assert_eq!(v.wrap_skip, 0);
+    }
+
+    /// Off (the default), the same view scrolls sideways as before.
+    #[test]
+    fn no_wrap_is_the_default() {
+        let long: String = "x".repeat(200);
+        let d = JsonDoc::plain(long, "log");
+        let mut v = DocView::for_doc(&d, false);
+        assert!(!v.wrap);
+        v.keys.col = 150;
+        v.scroll_to_cursor_in(&d, 10, 40);
+        assert_eq!(v.hscroll, 111);
+        assert_eq!(shown(&v, &d, 10, 40).len(), 1);
     }
 
     #[test]

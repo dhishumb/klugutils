@@ -224,6 +224,26 @@ spawned task like every request) and forwards the answer as
 the user (a failed evaluation, an exception's text). Tests:
 `exception_info_tests`.
 
+**The program's output in the trace (5.0.1).** Every `DapEvent::Output`
+goes out through `emit_output` (kludge's own messages: pre_launch,
+spawn / initialize / connect failures, rejected reverse requests, the
+install hint - a whole line) or `emit_output_as(.., whole: false)` (the
+adapter's `output` event), which also call `DapTrace::log_output(category,
+text)`: one `.. <category>` line per output line, the prefix padded /
+cut to `TRACE_PREFIX_COLS` (10: `.. stdout `, `.. stderr `, `..
+console`, `.. importa`). Adapters forward the program's pipe in chunks
+that cut lines anywhere, and Python's `print` writes the text and its
+`\n` apart, so a piece without a newline waits per category for the
+rest of its line; output of another category logs it first, `terminated`
+/ `exited` log everything (`flush_partial_output(ZERO)`), and the editor
+logs what waited 150 ms before each read (a prompt). `log_value` writes
+`!! value  ` (a REPL answer). The in-memory ring is 4000 lines
+(`IN_MEMORY_RING_CAPACITY`). The editor's console view reads these lines
+(`kludge-tab-editor/src/dap_console.rs`). Tests:
+`trace::tests::output_lines_are_whole_and_prefixed`,
+`a_partial_line_waits_then_flushes`,
+`exception_info_tests::output_events_are_logged_to_the_trace`.
+
 **Capabilities, `setVariable`, `evaluateName`.** Right after
 `DapEvent::ExceptionFilters` the actor sends `DapEvent::Capabilities {
 set_variable }` - the `initialize` response's `supportsSetVariable`

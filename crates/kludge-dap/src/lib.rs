@@ -27,4 +27,4 @@ pub use manager::{
     ResolvedBreakpoint, Scope, StackFrame, Thread, Variable, debugpy_note,
 };
 pub use protocol::StoppedReason;
-pub use trace::{DapTrace, TraceTail};
+pub use trace::{DapTrace, PREFIX_COLS as TRACE_PREFIX_COLS, TraceTail, clean_output};

@@ -53,6 +53,16 @@ format_on_save = false   # or true, or ["rs", "py"]
 | `:g/pat/cmd`, `:v/pat/cmd` | On the lines that match (`:v`, `:g!`: that don't), run `d`, `s/a/b/[g]` or `norm keys`. Whole file unless a range comes first (`:'<,'>g/x/d`). One undo step. |
 | `:norm[al] keys` | Run normal-mode keys on each line of the range, from its start (`:%norm A;`, `:'<,'>norm I# `); an insert left open ends at the line's end. `<Esc>`, `<CR>`, `<Tab>`, `<BS>` are named keys. |
 | `:sort[!] [u] [n] [i]` | Sort the range (whole file by default): `!` reverse, `u` unique, `n` by the first number (lines without one first), `i` ignoring case. |
+| `/` `?` `n` `N` | Search, smart case: a pattern with no capital matches any case (`/port` finds `PORT=`), one with a capital is exact (`/Port`). Capitals type into the prompt like any letter. `*` / `#` (the word under the cursor) match exactly. |
+| `:e!` / `:edit!` | Reload the file from disk, dropping unsaved edits (vim's `:e!`). `:open` saves and hands the file to `$EDITOR`. |
+
+**A file changed on disk.** Once a second the editor stats every open
+file (no read while its time and size are unchanged). A buffer with no
+unsaved edits reloads by itself - `reloaded <name> (changed on disk)`,
+the cursor where it was - and other sessions on the same file follow.
+A buffer with unsaved edits keeps them and the status line says
+`<name> changed on disk: :e! reloads (your edits go), :w overwrites`; a
+deleted file keeps its text (`:w` recreates it).
 
 ## Every editable box is a full vim box
 
@@ -289,16 +299,28 @@ profile.
 the `debug` document and edit there.
 
 **Reading the output.** A launch opens the debug panel under the
-buffers, and the status line says how to use it. `<leader> d t` gives
-the Output pane the keys: it is a read-only vim view of the adapter
-traffic and the program's output - `h j k l w b e`, `gg` / `G`, counts,
-`PgUp` / `PgDn`, `/` `?` `n` `N` to search, `v` / `V` then `y` to copy a
-selection, `yy` a line, `Y` everything. It follows new output while the
-cursor is on the last line; move up and it stays where you are, `G`
-follows again. `f` zooms the pane to the whole editor body, `=` / `-`
+buffers, and the status line says how to use it. The Output pane shows
+the **console** first - what VS Code's Debug Console shows: the
+program's stdout as it printed it, its stderr in red, the adapter's own
+messages in magenta, kludge's notes dimmed with a `--` lead (`--
+launched api (app.py)`, `-- stopped: breakpoint at app/main.py:42`,
+`-- exited with code 0`), the REPL's `> expr` and its value, errors led
+by `!!`. `t` in the focused pane switches to the **protocol** view -
+every DAP message as one stamped line (`>>` sent, `<<` received) - and
+back; the title says which view is up (`| console | t protocol |`).
+Long lines wrap, so a log line reads whole. `<leader> d t` gives the
+Output pane the keys: it is a read-only vim view - `h j k l w b e`,
+`0` / `$` and `Home` / `End`, `gg` / `G`, counts, `PgUp` / `PgDn`, `/`
+`?` `n` `N` to search, `v` / `V` then `y` to copy a selection, `yy` a
+line, `Y` everything. Each view follows new output while its cursor is
+on the last line; move up and it stays where you are, `G` follows
+again. The console keeps the last 5000 lines, the protocol view 2000.
+`f` zooms the pane to the whole editor body, `=` / `-`
 make the panel taller / shorter (`[editor] debug_panel_height` is where
 it starts, 14 rows), `Tab` walks Stack, Variables, Watches and Output,
-`Esc` / `q` give the keys back and `<leader> o` hides the panel. On a
+`Esc` / `q` give the keys back and `<leader> o` hides the panel (hiding
+it, by `<leader> o` or `<leader> d p`, always gives the keys back to the
+buffer). On a
 narrow terminal the panel shows fewer columns: under 140 the output
 and the focused side pane, under 80 only the focused pane - `Tab`
 brings the others in. `F1` or `<leader> ?` in the panel opens the key

@@ -1125,7 +1125,12 @@ impl KeyEventHandler {
         // Always add characters to search in search mode
         if mode == EditorMode::Search {
             if let input::KeyCode::Char(c) = key_input.key {
-                if key_input.modifiers == input::Modifiers::NONE {
+                // KLUDGE-PATCH: motions — a shifted character (a capital,
+                // `_`, `:`) is text too, as in insert mode: the terminal
+                // reports `P` as Shift+P and `/PORT` typed nothing.
+                if key_input.modifiers == input::Modifiers::NONE
+                    || key_input.modifiers == input::Modifiers::SHIFT
+                {
                     AppendCharToSearch(c).execute(state);
                     return;
                 }

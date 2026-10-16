@@ -409,7 +409,7 @@ fn repl_line_evaluates_and_keeps_history() {
     assert_eq!(fx.tab.dap_repl.as_ref().map(|p| p.buf.as_str()), Some(""));
     fx.wait("the repl value", |f| {
         let text = &f.tab.dap_output.doc.text;
-        text.contains("!! note    > x.y") && text.contains("!! note    <x.y|repl|7>")
+        text.contains("!! note    > x.y") && text.contains("!! value   <x.y|repl|7>")
     });
     feed(&mut fx.tab, "boom");
     press(&mut fx.tab, KeyCode::Enter);

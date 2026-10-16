@@ -18,6 +18,9 @@ fn key_of(c: char) -> KeyEvent {
     match c {
         '\n' => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         '\x1b' => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        // Stand-ins for the keys with no character: Home (`^A`), End (`^E`).
+        '\u{1}' => KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+        '\u{5}' => KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
         c if c.is_ascii_uppercase() => KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT),
         c => KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
     }
@@ -157,6 +160,8 @@ const MOTIONS: &[(&str, (usize, usize))] = &[
     ("j$", (1, 12)),
     ("j^", (1, 2)),
     ("j$0", (1, 0)),
+    ("j\u{5}", (1, 12)),
+    ("j\u{5}\u{1}", (1, 0)),
     ("G", (6, 0)),
     ("Ggg", (0, 0)),
     ("3G", (2, 0)),

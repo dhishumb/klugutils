@@ -5279,7 +5279,7 @@ mod glyph_guard_tests {
         }
         let buf = snapshot(&mut app, W, H);
         assert!(
-            screen_text(&buf).contains("debug | idle | read-only"),
+            screen_text(&buf).contains("debug | idle | console | t protocol"),
             "{}",
             screen_text(&buf)
         );
@@ -5292,6 +5292,25 @@ mod glyph_guard_tests {
             "editor:debug-output@70x40".into(),
             snapshot(&mut app, 70, 40),
         ));
+        out.push((
+            "editor:debug-output@90x40".into(),
+            snapshot(&mut app, 90, 40),
+        ));
+        // `t`: the protocol view (the raw trace), then back.
+        press(&mut app, KeyCode::Char('t'), NONE);
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains("debug | idle | protocol | t console")
+                && screen_text(&buf).contains("!! note    kludge-dap manager init"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("editor:debug-protocol".into(), buf));
+        out.push((
+            "editor:debug-protocol@200x40".into(),
+            snapshot(&mut app, 200, 40),
+        ));
+        press(&mut app, KeyCode::Char('t'), NONE);
         // The Output pane's `:` REPL line, an expression typed.
         press(&mut app, KeyCode::Char(':'), NONE);
         type_str(&mut app, "self.user");

@@ -1,6 +1,7 @@
 //! The debug panel: the Output pane as a read-only viewer over the
-//! trace, the columns by width, the height keys, what a launch and the
-//! `?` Here section say about it.
+//! trace (the console view and the protocol view), the columns by width,
+//! the height keys, what a launch and the `?` Here section say about it,
+//! hiding it giving the keys back.
 use super::*;
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -42,7 +43,9 @@ fn fixture_with(name: &str, debug_doc: &str, config: Config) -> Fx {
     // The manager's own start note is in the trace: take it in, then
     // start the pane empty so a test counts only its own lines.
     tab.poll();
-    tab.dap_output = ViewerPane::new(JsonDoc::empty("log"));
+    tab.dap_output = dap_log_pane(JsonDoc::empty("log"));
+    tab.dap_console = dap_log_pane(JsonDoc::empty("log"));
+    tab.dap_console_kinds.clear();
     Fx {
         tab,
         dap,
@@ -99,17 +102,23 @@ impl Fx {
         assert!(self.tab.poll(), "a new trace line asks for a redraw");
     }
 
+    /// Line `i` of the view in front.
     fn doc_line(&self, i: usize) -> String {
-        self.tab.dap_output.doc.line(i).to_string()
+        self.tab.dap_view_pane().doc.line(i).to_string()
     }
 
     fn cursor(&self) -> usize {
-        self.tab.dap_output.view.cursor
+        self.tab.dap_view_pane().view.cursor
+    }
+
+    fn lines(&self) -> usize {
+        self.tab.dap_view_pane().doc.lines()
     }
 }
 
-/// `V j y` copies two trace lines, `i` is inert, `/` finds, `G`
-/// resumes following after `k` stopped it.
+/// `V j y` copies two console lines, `i` is inert, `/` finds, `G`
+/// resumes following after `k` stopped it; `t` and the protocol view
+/// answer the same keys over the raw trace.
 #[test]
 fn the_output_pane_answers_the_viewer_vocabulary() {
     let mut fx = fixture("vocab");
@@ -123,12 +132,13 @@ fn the_output_pane_answers_the_viewer_vocabulary() {
     let rows = screen_at(&mut fx.tab, 200, 40);
     let top = &rows[panel_top(&rows)];
     assert!(
-        top.contains("| read-only | / search | v y copy | f zoom | = - height"),
+        top.contains("debug | idle | console | t protocol | read-only | / v y f = - Tab q"),
         "{top}"
     );
     // Following: the cursor sits on the tail.
-    assert_eq!(fx.tab.dap_output.doc.lines(), 3);
+    assert_eq!(fx.lines(), 3);
     assert_eq!(fx.cursor(), 2);
+    assert_eq!(fx.doc_line(0), "-- alpha one");
 
     // `gg V j y`: the first two lines, linewise.
     feed(&mut fx.tab, "ggV");
@@ -145,13 +155,13 @@ fn the_output_pane_answers_the_viewer_vocabulary() {
         "{clip:?}"
     );
     assert!(!clip.contains("gamma"), "{clip:?}");
-    assert!(!fx.tab.dap_output.view.selecting());
+    assert!(!fx.tab.dap_view_pane().view.selecting());
     assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output);
 
     // `i` (and the other edit keys) change nothing and keep the focus.
-    let before = fx.tab.dap_output.doc.text.clone();
+    let before = fx.tab.dap_view_pane().doc.text.clone();
     feed(&mut fx.tab, "iaoxp");
-    assert_eq!(fx.tab.dap_output.doc.text, before);
+    assert_eq!(fx.tab.dap_view_pane().doc.text, before);
     assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output);
     assert!(
         fx.tab
@@ -169,7 +179,7 @@ fn the_output_pane_answers_the_viewer_vocabulary() {
     feed(&mut fx.tab, "k");
     assert_eq!(fx.cursor(), 1);
     fx.log("delta four");
-    assert_eq!(fx.tab.dap_output.doc.lines(), 4);
+    assert_eq!(fx.lines(), 4);
     assert_eq!(fx.cursor(), 1, "moved up: the view stays put");
 
     // `G` resumes: the next line moves the cursor with it.
@@ -182,28 +192,248 @@ fn the_output_pane_answers_the_viewer_vocabulary() {
     // `Y` is the whole output; `Esc` drops the search, then leaves.
     feed(&mut fx.tab, "Y");
     assert_eq!(fx.tab.registers.get(None).lines().count(), 5);
+    // `t`: the protocol view - the raw lines, its own cursor (following
+    // the tail), the same keys; `t` again: back.
+    feed(&mut fx.tab, "t");
+    assert_eq!(fx.tab.dap_view, DapView::Protocol);
+    let rows = screen_at(&mut fx.tab, 200, 40);
+    let top = &rows[panel_top(&rows)];
+    assert!(top.contains("| protocol | t console | read-only"), "{top}");
+    assert!(
+        fx.doc_line(0).ends_with("!! note    alpha one"),
+        "{}",
+        fx.doc_line(0)
+    );
+    assert_eq!(fx.cursor(), 4);
+    feed(&mut fx.tab, "ggVjy");
+    assert!(fx.tab.registers.get(None).contains("] !! note    beta two"));
+    feed(&mut fx.tab, "t");
+    assert_eq!(fx.tab.dap_view, DapView::Console);
+    assert!(
+        fx.tab.dap_view_pane().view.search.is_some(),
+        "the console's own search"
+    );
     press(&mut fx.tab, KeyCode::Esc);
     assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output);
-    assert!(fx.tab.dap_output.view.search.is_none());
+    assert!(fx.tab.dap_view_pane().view.search.is_none());
     press(&mut fx.tab, KeyCode::Esc);
     assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::None);
 }
 
-/// More lines than the ring holds between two polls: the pane is rebuilt
-/// from the ring and goes to the tail.
+/// The console shows what the program printed as it printed it (no
+/// stamps, no protocol), kludge's notes led by `--`, the REPL plain;
+/// stderr in red; a long line wraps and `End` reaches its end on screen.
+#[test]
+fn the_console_shows_the_programs_output() {
+    let mut fx = fixture("console");
+    let t = fx.dap.trace();
+    t.log_output(
+        "stdout",
+        "INFO:     Uvicorn running on http://127.0.0.1:8000\n",
+    );
+    t.log_output("stderr", "Traceback (most recent call last):\n");
+    t.log_note("launched api (app.py)");
+    t.log_note("> x");
+    t.log_value("42");
+    t.log_error("exception: boom");
+    t.log_output("telemetry", "{\"event\": \"x\"}\n");
+    assert!(fx.tab.poll());
+    let pane = &fx.tab.dap_console;
+    let lines: Vec<&str> = (0..pane.doc.lines()).map(|i| pane.doc.line(i)).collect();
+    assert_eq!(
+        lines,
+        [
+            "INFO:     Uvicorn running on http://127.0.0.1:8000",
+            "Traceback (most recent call last):",
+            "-- launched api (app.py)",
+            "> x",
+            "42",
+            "!! exception: boom",
+        ]
+    );
+    assert_eq!(fx.tab.dap_console_kinds.len(), lines.len());
+    assert_eq!(
+        fx.tab.dap_output.doc.lines(),
+        7,
+        "the protocol view has every line"
+    );
+    // Colours: stderr red, the note dim.
+    fx.tab.dap_panel_open = true;
+    let mut term = Terminal::new(TestBackend::new(200, 40)).unwrap();
+    term.draw(|f| fx.tab.render(f, f.area())).unwrap();
+    let buf = term.backend().buffer().clone();
+    let find = |needle: &str| {
+        (0..buf.area.height)
+            .find_map(|y| {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                row.find(needle).map(|x| (x as u16, y))
+            })
+            .unwrap_or_else(|| panic!("{needle} not on screen"))
+    };
+    let (x, y) = find("Traceback");
+    assert_eq!(buf[(x, y)].fg, Color::LightRed);
+    let (x, y) = find("-- launched");
+    assert_eq!(buf[(x, y)].fg, Color::DarkGray);
+    let (x, y) = find("INFO:");
+    assert_eq!(buf[(x, y)].fg, Color::Reset);
+
+    // A 300-column line wraps in the pane; `End` puts the cursor on its
+    // last character, on screen.
+    let long = format!("{}END", "x".repeat(297));
+    t.log_output("stdout", &format!("{long}\n"));
+    fx.tab.poll();
+    feed(&mut fx.tab, " dt");
+    press(&mut fx.tab, KeyCode::End);
+    assert_eq!(fx.tab.dap_console.view.keys.col, 299);
+    let rows = screen_at(&mut fx.tab, 120, 40);
+    let wrapped = rows.iter().filter(|r| r.contains("xxxxxxxxxx")).count();
+    assert!(wrapped >= 4, "{wrapped} rows:\n{}", rows.join("\n"));
+    assert!(
+        rows.iter().any(|r| r.contains("xEND")),
+        "{}",
+        rows.join("\n")
+    );
+    // `Home`: back to the start.
+    press(&mut fx.tab, KeyCode::Home);
+    assert_eq!(fx.tab.dap_console.view.keys.col, 0);
+}
+
+/// More lines than the ring holds between two polls: the views are
+/// rebuilt from the ring and go to the tail.
 #[test]
 fn a_burst_past_the_ring_rebuilds_the_output() {
     let mut fx = fixture("burst");
     fx.log("first");
-    for i in 0..600 {
+    for i in 0..4100 {
         fx.dap.trace().log_note(&format!("burst {i}"));
     }
     assert!(fx.tab.poll());
-    let n = fx.tab.dap_output.doc.lines();
-    assert!(n <= 600, "the ring's lines, not every line: {n}");
+    let n = fx.lines();
+    assert!(n <= 4000, "the ring's lines, not every line: {n}");
+    assert!(!fx.tab.dap_console.doc.text.contains("first"));
     assert!(!fx.tab.dap_output.doc.text.contains("first"));
-    assert!(fx.doc_line(n - 1).ends_with("burst 599"));
+    assert_eq!(fx.doc_line(n - 1), "-- burst 4099");
     assert_eq!(fx.cursor(), n - 1);
+    assert_eq!(fx.tab.dap_console_kinds.len(), n);
+}
+
+/// Past 5000 console lines the oldest go (to 4000), the kinds with them.
+/// A program's banner: block and box glyphs reach the console as they
+/// are (the attach probe normalizes them per terminal, not the pane), a
+/// coloured line loses its escapes, a progress bar's carriage returns
+/// leave its last state; the status line shows the banner's last line.
+#[test]
+fn the_console_shows_a_banner() {
+    let mut fx = fixture("banner");
+    let t = fx.dap.trace();
+    t.log_output(
+        "stdout",
+        "\u{2588}\u{2580}\u{2588} \u{2554}\u{2550}\u{2557}\n\u{2588}\u{2584}\u{2588} \u{255a}\u{2550}\u{255d}\n\x1b[1;32m  READY\x1b[0m\n",
+    );
+    t.log_output("stderr", " 10%\r 50%\r100%\n");
+    assert!(fx.tab.poll());
+    let pane = &fx.tab.dap_console;
+    let lines: Vec<&str> = (0..pane.doc.lines()).map(|i| pane.doc.line(i)).collect();
+    assert_eq!(
+        lines,
+        [
+            "\u{2588}\u{2580}\u{2588} \u{2554}\u{2550}\u{2557}",
+            "\u{2588}\u{2584}\u{2588} \u{255a}\u{2550}\u{255d}",
+            "  READY",
+            "100%",
+        ]
+    );
+    fx.tab.dap_panel_open = true;
+    let screen = screen_at(&mut fx.tab, 120, 40);
+    assert!(
+        screen
+            .iter()
+            .any(|row| row.contains("\u{2588}\u{2580}\u{2588} \u{2554}\u{2550}\u{2557}")),
+        "{}",
+        screen.join("\n")
+    );
+    assert!(screen.iter().any(|row| row.contains("  READY")));
+    assert!(!screen.join("\n").contains('\x1b'));
+    // The status line: the banner's last line, escapes dropped.
+    fx.tab.apply_dap_event(DapEvent::Output {
+        category: "stdout".into(),
+        text: "\u{2588}\n\x1b[1;32m  READY\x1b[0m\n\n".into(),
+    });
+    assert_eq!(
+        fx.tab.status.as_ref().map(|s| s.0.as_str()),
+        Some("[stdout]   READY")
+    );
+}
+
+#[test]
+fn the_console_trims_its_oldest_lines() {
+    let mut fx = fixture("trim");
+    for chunk in 0..6 {
+        for i in 0..1000 {
+            fx.dap
+                .trace()
+                .log_output("stdout", &format!("line {}\n", chunk * 1000 + i));
+        }
+        fx.tab.poll();
+    }
+    let n = fx.tab.dap_console.doc.lines();
+    assert!((4000..=5000).contains(&n), "{n}");
+    assert_eq!(fx.tab.dap_console_kinds.len(), n);
+    assert_eq!(fx.tab.dap_console.doc.line(n - 1), "line 5999");
+    assert!(fx.tab.dap_output.doc.lines() <= DAP_OUTPUT_MAX_LINES);
+}
+
+/// Hiding the panel by any route gives the keys back: focus the Output
+/// pane, hide it, and `/` is the buffer's search, not the pane's.
+#[test]
+fn hiding_the_panel_drops_its_focus() {
+    let mut fx = fixture("hide");
+    fx.log("hello");
+    fx.tab.dap_panel_open = true;
+    let mode = |fx: &Fx| fx.tab.active_buffer().map(|b| b.editor.mode);
+    for hide in [" o", " dp"] {
+        feed(&mut fx.tab, " dt");
+        assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output, "{hide}");
+        feed(&mut fx.tab, hide);
+        assert!(!fx.tab.dap_panel_open, "{hide}");
+        assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::None, "{hide}");
+        feed(&mut fx.tab, "/");
+        assert_eq!(mode(&fx), Some(edtui::EditorMode::Search), "{hide}");
+        assert!(fx.tab.dap_view_pane().view.input.is_none());
+        press(&mut fx.tab, KeyCode::Esc);
+        // Opening it again does not focus it.
+        feed(&mut fx.tab, " o");
+        assert!(fx.tab.dap_panel_open);
+        assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::None);
+    }
+    // Hidden some other way (a host flag): the next key is the buffer's.
+    feed(&mut fx.tab, " dt");
+    fx.tab.dap_panel_open = false;
+    feed(&mut fx.tab, "/");
+    assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::None);
+    assert_eq!(mode(&fx), Some(edtui::EditorMode::Search));
+    let rows = screen_at(&mut fx.tab, 120, 40);
+    assert!(rows.iter().any(|r| r.contains('/')), "the modeline shows /");
+}
+
+/// The focused title reads at 80 columns: the state short, the view and
+/// `t`; the mode and the key list need 70 columns of pane.
+#[test]
+fn the_title_reads_in_a_narrow_pane() {
+    let mut fx = fixture("narrow");
+    fx.log("hello");
+    fx.tab.dap_panel_open = true;
+    feed(&mut fx.tab, " dt");
+    let rows = screen_at(&mut fx.tab, 80, 40);
+    let top = &rows[panel_top(&rows)];
+    assert!(top.contains("debug | idle | console | t protocol"), "{top}");
+    assert!(!top.contains("/ v y f"), "{top}");
+    assert_eq!(
+        fx.tab.dap_panel_title_at(true, 48),
+        "debug | idle | console | t protocol"
+    );
+    let rows = screen_at(&mut fx.tab, 200, 40);
+    assert!(rows[panel_top(&rows)].contains("| / v y f = - Tab q"));
 }
 
 /// At 200, 120 and 70 columns the panel draws four, two and one
@@ -312,9 +542,11 @@ fn launch_announces_the_panel_keys() {
     assert!(matches!(kind, StatusKind::Info));
     assert_eq!(msg, DAP_PANEL_ANNOUNCE);
     for part in [
-        "<leader> d t focuses the output",
+        "<leader> d t focuses the console",
         "/ search",
         "v y copy",
+        "End",
+        "t protocol trace",
         "f zoom",
         "= - height",
         "<leader> o hides it",
@@ -349,6 +581,8 @@ fn help_here_lists_the_debug_panel_keys() {
     assert_eq!(here.title, "Here: debug output");
     let keys: Vec<&str> = here.bindings.iter().map(|(k, _)| *k).collect();
     for k in [
+        "t",
+        "Home / End",
         "/ ? n N",
         "v / V then y",
         "yy / Y",
@@ -403,7 +637,40 @@ fn debug_output_append_and_render_cost() {
     let per = t0.elapsed() / n;
     println!(
         "debug output: {n} lines, poll + render at 200x40: {per:?} per line ({} lines kept)",
-        fx.tab.dap_output.doc.lines()
+        fx.lines()
     );
-    assert_eq!(fx.cursor(), fx.tab.dap_output.doc.lines() - 1);
+    assert_eq!(fx.cursor(), fx.lines() - 1);
+
+    // 5.0.1: the program's output (a `.. stdout` line and its `<<`
+    // protocol line per output event, as an adapter session logs them),
+    // 8000 events - past both views' trims - with each view in front;
+    // and a 300-column line in every tenth event (wrapped rows).
+    for view in [DapView::Console, DapView::Protocol] {
+        let mut fx = fixture("probe-view");
+        fx.tab.dap_panel_open = true;
+        feed(&mut fx.tab, " dt");
+        fx.tab.dap_view = view;
+        let long = "y".repeat(300);
+        let n = 8000u32;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            let out = if i % 10 == 0 {
+                format!("{i} {long}\n")
+            } else {
+                format!("{i} INFO:     127.0.0.1:5000 - \"GET /items HTTP/1.1\" 200 OK\n")
+            };
+            fx.dap.trace().log_note(&format!("{i} {body}"));
+            fx.dap.trace().log_output("stdout", &out);
+            assert!(fx.tab.poll());
+            term.draw(|f| fx.tab.render(f, f.area())).unwrap();
+        }
+        let per = t0.elapsed() / n;
+        println!(
+            "debug output, {view:?} in front: {n} output events (2 trace lines each), poll + render at 200x40: {per:?} per event (console {} lines, protocol {} lines kept)",
+            fx.tab.dap_console.doc.lines(),
+            fx.tab.dap_output.doc.lines()
+        );
+        assert_eq!(fx.cursor(), fx.lines() - 1);
+        assert!(fx.tab.dap_console.doc.lines() <= dap_console::DAP_CONSOLE_MAX_LINES);
+    }
 }

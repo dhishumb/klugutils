@@ -526,9 +526,9 @@ impl ViewerKeys {
                 Target::To(rep(&|q| word_backward(lines, q, w == 'B')), false)
             }
             (_, Some(w @ ('e' | 'E'))) => Target::Inclusive(rep(&|q| word_end(lines, q, w == 'E'))),
-            (_, Some('0')) => Target::To(Pos::new(row, 0), false),
+            (KeyCode::Home, _) | (_, Some('0')) => Target::To(Pos::new(row, 0), false),
             (_, Some('^')) => Target::To(Pos::new(row, first_non_blank(lines, row)), false),
-            (_, Some('$')) => {
+            (KeyCode::End, _) | (_, Some('$')) => {
                 let r = lines.step_row(row, count - 1, false);
                 Target::Inclusive(Pos::new(r, usize::MAX))
             }

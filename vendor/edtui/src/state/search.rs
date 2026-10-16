@@ -1,4 +1,5 @@
 use jagged::Index2;
+use jagged::index::RowIndex;
 
 use crate::Lines;
 
@@ -34,10 +35,11 @@ impl SearchState {
 
     pub(crate) fn trigger_search(&mut self, lines: &Lines) {
         let pattern: Vec<char> = self.pattern.chars().collect();
-        self.matches = lines
-            .match_indices(&pattern)
-            .map(|(_, index)| index)
-            .collect();
+        // KLUDGE-PATCH: motions — smart case: a pattern with no capital
+        // matches any case, one with a capital is exact. (jagged's
+        // `match_indices` folds case always, so `/Port` matched `PORT`.)
+        let fold = !pattern.iter().any(|c| c.is_uppercase());
+        self.matches = find_all(lines, &pattern, fold);
     }
 
     pub(crate) fn push_char(&mut self, ch: char) {
@@ -97,6 +99,47 @@ impl SearchState {
         self.selected_index = Some(new_selected);
         self.matches.get(new_selected)
     }
+}
+
+// KLUDGE-PATCH: motions — the matches of `pattern` row by row (a match
+// never crosses a line), case-folded when `fold`.
+/// Every start of `pattern` in `lines`, in order, non-overlapping per
+/// row; `fold` compares lowercased characters.
+pub(crate) fn find_all(lines: &Lines, pattern: &[char], fold: bool) -> Vec<Index2> {
+    let mut out = Vec::new();
+    if pattern.is_empty() {
+        return out;
+    }
+    let low = |c: char| {
+        if fold {
+            c.to_lowercase().next().unwrap_or(c)
+        } else {
+            c
+        }
+    };
+    let pat: Vec<char> = pattern.iter().map(|&c| low(c)).collect();
+    for r in 0..lines.len() {
+        let Some(row) = lines.get(RowIndex::new(r)) else {
+            continue;
+        };
+        if row.len() < pat.len() {
+            continue;
+        }
+        let mut c = 0;
+        while c + pat.len() <= row.len() {
+            if row[c..c + pat.len()]
+                .iter()
+                .zip(&pat)
+                .all(|(&a, &b)| low(a) == b)
+            {
+                out.push(Index2::new(r, c));
+                c += pat.len();
+            } else {
+                c += 1;
+            }
+        }
+    }
+    out
 }
 
 impl From<&SearchState> for Option<Selection> {

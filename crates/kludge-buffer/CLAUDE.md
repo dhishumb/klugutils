@@ -449,6 +449,9 @@ rows start at the line's indent (off unless `EditorView::break_indent(true)`):
 | `events/mod.rs` | re-export `kludge_key_sequences` |
 | `state.rs`, `state/undo.rs` | `undo_group` field; `capture()` honours it; `Stack::depth` |
 | `state/search.rs`, `actions/search.rs` | `reverse` flag set by `#` (and `?`), so `n` / `N` swap direction; `first()` starts *after* the cursor, as vim's `/` does (a match under the cursor comes last) |
+| `state/search.rs` | `trigger_search` is **smart case** (5.0.1): no capital in the pattern -> case-folded (`char::to_lowercase().next()`), a capital -> exact, through `find_all(lines, pattern, fold)` (per row, non-overlapping; jagged's `match_indices` folded case always, so `/Port` matched `PORT`). `?` / `n` / `N` use the same matches. `state.rs`: `pub(crate) mod search` for it. Test: `pass2_tests::slash_search_is_smart_case` |
+| `actions/kludge.rs` | `SearchWord` (`*` / `#`) matches exactly (`find_all(.., false)`; vim's smartcase leaves `*` alone) |
+| `events/key.rs` | Search mode takes a Shift+character as text, as insert mode does: terminals send a capital as Shift+letter, and edtui dropped it (`/PORT` typed nothing) |
 | `actions/kludge.rs` | `ReverseSearch`: `?`'s `Enter` - the match before the start, `reverse` set |
 | `actions/kludge.rs` | `MoveTo(Index2)`: the cursor to a position kludge resolved (display-row `j` / `k`), the visual selection following |
 
@@ -501,6 +504,30 @@ shared by every session; each view keeps its own `EditorState`, so
 Pass `None` for `docs` when the buffer isn't a shared document: scratch
 buffers, host-persisted ones (Notes, commit messages), and the
 explorer's inline preview edit.
+
+`sync_shared` adopting a **clean** entry also takes its text as
+`original_text`: a clean entry is what is on disk (another view saved or
+reloaded it), so this view's `dirty` baseline moves with it.
+
+**Following the disk (`src/disk.rs`, 5.0.1).** `Buffer::disk_stamp:
+Option<(SystemTime, u64)>` (mtime, len) is recorded at open, after a
+successful `save` and after a reload. `Buffer::check_disk() ->
+DiskChange::{None, Reloaded, ChangedWhileDirty, Deleted}` stats the path
+and returns at once when the stamp is equal (no read); on a change it
+records the new stamp and reads the file: the same text as
+`original_text` (or its save-rules form: a touch, our own `:w`) is
+`None`; a clean buffer adopts it (`adopt_text`: cursor kept and
+clamped, folds / LSP; `original_text`, `dirty = false`, published clean
+so other sessions pull it); a dirty one keeps its text
+(`ChangedWhileDirty`); a vanished file is `Deleted` (text kept). Each
+change is reported once. `follows_disk()`: not scratch, host-persisted
+or read-only. `reload_from_disk()` is `:e!` / `:edit!` (was a `$EDITOR`
+hand-off, which `:open` keeps). The host calls `check_disk` from
+`Tab::poll` (the Editor once a second). Tests: `disk_tests` (clean
+follows with the cursor kept; an unchanged stat reads nothing - new
+same-length text under the old mtime stays unseen; dirty kept then
+`:e!`; our own write and a touch; deleted then recreated; a second view
+pulls the reload; scratch / host-persisted follow nothing).
 
 **Why not share the whole `Buffer`?** `edtui::EditorState` holds an
 `Rc<RefCell<dyn ClipboardTrait>>` and so is `!Send` — it can't cross the
@@ -746,6 +773,15 @@ model is this crate's and this crate depends on `kludge-tab-api`).
   `built`) with `rows`, `step`, `to_end`, `scroll_to_cursor` /
   `scroll_to_cursor_in(doc, h, w)` (rows, and sideways when the cursor
   moved since the last frame, so `zh` / `zl` scroll freely), `fold`,
+  **`wrap`** (off by default, so every other host draws as before; the
+  debug panel's panes turn it on): a line takes `wrapped_rows(line, w)`
+  = `ceil(chars / w)` screen rows (`cut(text, segs, k * w, w, ..)` for
+  row `k`, so the search / selection / cursor overlays land on the right
+  one, a closed fold's tail on the last), `scroll_wrapped` keeps the
+  rows `top ..= cursor` inside `h` screen rows (the cursor's line whole
+  when it fits; a line taller than the window scrolls by `wrap_skip` to
+  the cursor's row), `zz` counts screen rows, `hscroll` stays 0 and `zh`
+  / `zl` do nothing,
   `search` / `search_dir` / `next_hit`, `yank_range`, `handle_key(doc,
   key) -> DocKey` (the viewer vocabulary below + the prompt + `z`
   chords; `DocKey::{Pass, Done, Copy, CopyAll, Hits, NoSearch, Chord}`
@@ -760,7 +796,10 @@ model is this crate's and this crate depends on `kludge-tab-api`).
   are one each. `hits_message` is the shared `/q: 1/3` line.
 - Tests: `json::tests` (the pretty printer against serde_json for
   ordered input, numbers as written, error positions, `value_range` vs
-  `Index`), `json_view::tests` (folds + search, ASCII cut, the window).
+  `Index`), `json_view::tests` (folds + search, ASCII cut, the window;
+  wrap: `wrap_lays_long_lines_out_on_screen_rows`,
+  `wrap_scrolls_inside_a_line_taller_than_the_window`,
+  `no_wrap_is_the_default`).
 
 ## Read-only viewers (`src/viewer.rs`, the root `CLAUDE.md` rule)
 
@@ -775,7 +814,8 @@ the Git tab's `DiffView` and `ReviewUi` implement it.
   (arrows), `w b e W B E` (vim's classes: word = alphanumeric / `_`,
   punctuation runs, whitespace; an empty line is a `w` / `b` stop),
   `0 ^ $` (`$` sticky for `j` / `k`), `gg` / `G` (`{n}gg`, `{n}G`), `{
-  }` (blank lines), `%` (the first bracket at or after the cursor,
+  }` (blank lines), `Home` / `End` (as `0` / `$`, `End` count-aware), `%`
+  (the first bracket at or after the cursor,
   across lines), `PgUp` / `PgDn` (the window), `v` / `V` (toggle;
   switching kind keeps the anchor), `y` (a selection - the cursor goes
   to its start -, `yy`, `{n}yy`, `y` + a motion: `j k G gg { }`

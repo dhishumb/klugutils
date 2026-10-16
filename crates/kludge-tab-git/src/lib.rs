@@ -6073,7 +6073,7 @@ impl GitTab {
                 ));
             }
             EditOutcome::QuitAndRun(_) => {
-                // `:open` / `:e!` would punt to $EDITOR — but the whole
+                // `:open` would punt to $EDITOR — but the whole
                 // point of this modal is to keep editing in-app, so
                 // reject it.
                 modal.buffer.set_status_info(

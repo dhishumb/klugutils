@@ -30,6 +30,12 @@ pub use daily::LspAnswer;
 #[path = "pass2.rs"]
 mod pass2;
 pub use pass2::{BufferOpts, InlayRow, OpenOpts};
+#[path = "disk.rs"]
+mod disk;
+pub use disk::DiskChange;
+#[cfg(test)]
+#[path = "disk_tests.rs"]
+mod disk_tests;
 use kludge_lsp::LspDoc;
 use kludge_tab_api::TabAction;
 
@@ -98,6 +104,10 @@ pub struct Buffer {
     /// Version of the shared document this view has already seen. A
     /// cheap integer compare against the store decides whether to pull.
     doc_version: u64,
+    /// The file's `(mtime, len)` when this view last read or wrote it
+    /// (`None`: no file then). `Buffer::check_disk` compares a fresh
+    /// stat against it and reads the file only when it moved.
+    disk_stamp: Option<(std::time::SystemTime, u64)>,
     /// Set wherever the text changes, so the decorations' bracket-depth
     /// prefix table rescans. Cheap to over-set — a missed set costs a
     /// stale bracket colour, never a crash, because the visible-window
@@ -265,7 +275,8 @@ impl Buffer {
             .map(|s| s.to_lowercase());
         let lsp_doc = lsp.and_then(|l| l.open_doc(&path, &content));
         let git_branch = detect_git_branch(&path);
-        Ok(Self::installed(Self {
+        let stamp = disk::stamp_of(&path);
+        let mut b = Self::installed(Self {
             editor: EditorState::new(Lines::from(content.as_str())),
             handler: EditorEventHandler::vim_mode(),
             path,
@@ -295,6 +306,7 @@ impl Buffer {
             dap_state_label: None,
             docs,
             doc_version,
+            disk_stamp: None,
             decor_dirty: true,
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
@@ -310,7 +322,9 @@ impl Buffer {
             disp_want: None,
             x: daily::Extras::default(),
             p2: pass2::State::default(),
-        }))
+        });
+        b.disk_stamp = stamp;
+        Ok(b)
     }
 
     /// Open `path` without an LSP — used by inline modals (commit message,
@@ -351,6 +365,7 @@ impl Buffer {
             dap_state_label: None,
             docs: None,
             doc_version: 0,
+            disk_stamp: None,
             decor_dirty: true,
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
@@ -467,6 +482,11 @@ impl Buffer {
         };
         self.adopt_text(&entry.text);
         self.dirty = entry.dirty;
+        // A clean entry is what is on disk (another view saved or
+        // reloaded it): that is this view's baseline now too.
+        if !entry.dirty {
+            self.original_text = entry.text;
+        }
         self.doc_version = entry.version;
         true
     }
@@ -596,6 +616,7 @@ impl Buffer {
             dap_state_label: None,
             docs: None,
             doc_version: 0,
+            disk_stamp: None,
             decor_dirty: true,
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
@@ -2069,7 +2090,11 @@ impl Buffer {
                     EditOutcome::Continue
                 }
             }
-            ":open" | ":e!" => {
+            ":e!" | ":edit!" => {
+                self.reload_from_disk();
+                EditOutcome::Continue
+            }
+            ":open" => {
                 if self.dirty && !self.save() {
                     return EditOutcome::Continue;
                 }
@@ -2226,6 +2251,8 @@ impl Buffer {
         let disk = self.disk_text(&text);
         match fs::write(&self.path, &disk) {
             Ok(()) => {
+                // Our own write is not a change on disk.
+                self.disk_stamp = disk::stamp_of(&self.path);
                 self.original_text = text.clone();
                 self.dirty = false;
                 // Other views of this file are still showing it as

@@ -540,3 +540,42 @@ fn pass2_probe_typing_p99() {
         off.0, off.1, on.0, on.1
     );
 }
+
+/// Smart case in `/` (the vendor patch): a pattern with no capital
+/// matches any case (`/port` finds `PORT=`), one with a capital is exact
+/// (`/Port` finds nothing here); `n` walks the case-folded set; `*` stays
+/// exact (vim's smartcase leaves `*` alone).
+#[test]
+fn slash_search_is_smart_case() {
+    let mut b = buf("HOST=x\nPORT=1\nport_two\nexport Port\n", "env");
+    feed(&mut b, "/port<CR>");
+    assert_eq!(cur(&b), (1, 0), "/port lands on PORT=");
+    feed(&mut b, "n");
+    assert_eq!(cur(&b), (2, 0));
+    feed(&mut b, "n");
+    assert_eq!(cur(&b), (3, 2), "exPORT: inside a word too");
+    feed(&mut b, "n");
+    assert_eq!(cur(&b), (3, 7));
+    feed(&mut b, "n");
+    assert_eq!(cur(&b), (1, 0), "wraps");
+    feed(&mut b, "N");
+    assert_eq!(cur(&b), (3, 7));
+    at(&mut b, 0, 0);
+    feed(&mut b, "/Port<CR>");
+    assert_eq!(cur(&b), (3, 7), "a capital: exact");
+    at(&mut b, 0, 0);
+    feed(&mut b, "/PORT<CR>");
+    assert_eq!(cur(&b), (1, 0));
+    // Shift+letter is text in the prompt (the terminal sends capitals
+    // with Shift; edtui dropped them, so `/PORT` typed nothing).
+    assert_eq!(b.editor.search_pattern(), "PORT");
+    // `?` too.
+    at(&mut b, 3, 0);
+    feed(&mut b, "?host<CR>");
+    assert_eq!(cur(&b), (0, 0));
+    // `*` on `port` (row 2's `port_two` is one word): exact, so `PORT`
+    // and `Port` are not hits.
+    let mut b = buf("port x\nPORT\nport\n", "txt");
+    feed(&mut b, "*");
+    assert_eq!(cur(&b), (2, 0), "* skips PORT");
+}

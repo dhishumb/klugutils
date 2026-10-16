@@ -603,10 +603,12 @@ impl DapManager {
             if let Some(cmd) = launch_for_actor.pre_launch.as_deref() {
                 let cmd = cmd.trim();
                 if !cmd.is_empty() {
-                    let _ = event_tx_for_actor.send(DapEvent::Output {
-                        category: "stdout".into(),
-                        text: format!("pre_launch: $ {cmd}"),
-                    });
+                    emit_output(
+                        &event_tx_for_actor,
+                        &trace,
+                        "stdout",
+                        format!("pre_launch: $ {cmd}"),
+                    );
                     trace.log_note(&format!("pre_launch: {cmd}"));
                     let mut pl = tokio::process::Command::new("sh");
                     server::apply_env(pl.as_std_mut(), &launch_for_actor.extra_env);
@@ -618,34 +620,42 @@ impl DapManager {
                     match out {
                         Ok(o) => {
                             if !o.stdout.is_empty() {
-                                let _ = event_tx_for_actor.send(DapEvent::Output {
-                                    category: "stdout".into(),
-                                    text: String::from_utf8_lossy(&o.stdout).into_owned(),
-                                });
+                                emit_output(
+                                    &event_tx_for_actor,
+                                    &trace,
+                                    "stdout",
+                                    String::from_utf8_lossy(&o.stdout).into_owned(),
+                                );
                             }
                             if !o.stderr.is_empty() {
-                                let _ = event_tx_for_actor.send(DapEvent::Output {
-                                    category: "stderr".into(),
-                                    text: String::from_utf8_lossy(&o.stderr).into_owned(),
-                                });
+                                emit_output(
+                                    &event_tx_for_actor,
+                                    &trace,
+                                    "stderr",
+                                    String::from_utf8_lossy(&o.stderr).into_owned(),
+                                );
                             }
                             if !o.status.success() {
                                 let code = o.status.code().unwrap_or(-1);
                                 trace.log_note(&format!("pre_launch exit {code}"));
-                                let _ = event_tx_for_actor.send(DapEvent::Output {
-                                    category: "stderr".into(),
-                                    text: format!("pre_launch failed (exit {code}); aborting launch"),
-                                });
+                                emit_output(
+                                    &event_tx_for_actor,
+                                    &trace,
+                                    "stderr",
+                                    format!("pre_launch failed (exit {code}); aborting launch"),
+                                );
                                 let _ = event_tx_for_actor.send(DapEvent::Terminated);
                                 return;
                             }
                         }
                         Err(e) => {
                             trace.log_note(&format!("pre_launch spawn error: {e}"));
-                            let _ = event_tx_for_actor.send(DapEvent::Output {
-                                category: "stderr".into(),
-                                text: format!("pre_launch spawn error: {e}"),
-                            });
+                            emit_output(
+                                &event_tx_for_actor,
+                                &trace,
+                                "stderr",
+                                format!("pre_launch spawn error: {e}"),
+                            );
                             let _ = event_tx_for_actor.send(DapEvent::Terminated);
                             return;
                         }
@@ -671,10 +681,7 @@ impl DapManager {
                             msg.push_str(hint);
                         }
                     }
-                    let _ = event_tx_for_actor.send(DapEvent::Output {
-                        category: "stderr".into(),
-                        text: msg,
-                    });
+                    emit_output(&event_tx_for_actor, &trace, "stderr", msg);
                     // If we know how to install this adapter, hand the
                     // command to the editor so it can suspend kludge,
                     // run the installer, then re-launch on success.
@@ -751,11 +758,12 @@ impl DapManager {
                             trace.log_note(
                                 "tcp: timed out waiting for adapter to print listen address",
                             );
-                            let _ = event_tx_for_actor.send(DapEvent::Output {
-                                category: "stderr".into(),
-                                text:
-                                    "dap: adapter never printed its listen address (timeout)".into(),
-                            });
+                            emit_output(
+                                &event_tx_for_actor,
+                                &trace,
+                                "stderr",
+                                "dap: adapter never printed its listen address (timeout)".to_string(),
+                            );
                             let _ = event_tx_for_actor.send(DapEvent::Terminated);
                             return;
                         }
@@ -772,10 +780,12 @@ impl DapManager {
                         Ok(io) => io,
                         Err(e) => {
                             trace.log_note(&format!("tcp connect to {addr} failed: {e}"));
-                            let _ = event_tx_for_actor.send(DapEvent::Output {
-                                category: "stderr".into(),
-                                text: format!("dap: tcp connect {addr}: {e}"),
-                            });
+                            emit_output(
+                                &event_tx_for_actor,
+                                &trace,
+                                "stderr",
+                                format!("dap: tcp connect {addr}: {e}"),
+                            );
                             let _ = event_tx_for_actor.send(DapEvent::Terminated);
                             return;
                         }
@@ -1521,10 +1531,7 @@ async fn run_actor(
     .await
     {
         trace.log_note(&format!("initialize send failed: {e}"));
-        let _ = event_tx.send(DapEvent::Output {
-            category: "stderr".into(),
-            text: format!("initialize: {e}"),
-        });
+        emit_output(&event_tx, &trace, "stderr", format!("initialize: {e}"));
         let _ = event_tx.send(DapEvent::Terminated);
         return;
     }
@@ -1608,20 +1615,14 @@ async fn run_actor(
                         .await
                         {
                             trace.log_note(&format!("child initialize send failed: {e}"));
-                            let _ = event_tx.send(DapEvent::Output {
-                                category: "stderr".into(),
-                                text: format!("child initialize: {e}"),
-                            });
+                            emit_output(&event_tx, &trace, "stderr", format!("child initialize: {e}"));
                             let _ = event_tx.send(DapEvent::Terminated);
                             break;
                         }
                     }
                     ActorInternal::ChildConnectFailed(msg) => {
                         trace.log_note(&msg);
-                        let _ = event_tx.send(DapEvent::Output {
-                            category: "stderr".into(),
-                            text: msg,
-                        });
+                        emit_output(&event_tx, &trace, "stderr", msg);
                     }
                 }
             }
@@ -1692,7 +1693,7 @@ async fn run_actor(
                 // below so we don't mis-attribute their state.
                 if from_parked {
                     let ask = exception_stop_thread(&msg);
-                    handle_incoming(msg, &state, &event_tx).await;
+                    handle_incoming(msg, &state, &event_tx, &trace).await;
                     if let Some(thread_id) = ask {
                         request_exception_info(thread_id, &state, &mut io.writer, &event_tx, &trace)
                             .await;
@@ -1787,10 +1788,7 @@ async fn run_actor(
                             .await
                             {
                                 trace.log_note(&format!("{req_cmd} send failed: {e}"));
-                                let _ = event_tx.send(DapEvent::Output {
-                                    category: "stderr".into(),
-                                    text: format!("{req_cmd}: {e}"),
-                                });
+                                emit_output(&event_tx, &trace, "stderr", format!("{req_cmd}: {e}"));
                                 let _ = event_tx.send(DapEvent::Terminated);
                                 break;
                             }
@@ -1814,7 +1812,7 @@ async fn run_actor(
                     }
                 }
                 let ask = exception_stop_thread(&msg);
-                handle_incoming(msg, &state, &event_tx).await;
+                handle_incoming(msg, &state, &event_tx, &trace).await;
                 if let Some(thread_id) = ask {
                     request_exception_info(thread_id, &state, &mut io.writer, &event_tx, &trace)
                         .await;
@@ -1873,10 +1871,7 @@ async fn handle_start_debugging(
         let msg = "dap: startDebugging arrived but no TCP listen-addr saved \
                    (multi-session is only wired for TCP adapters)";
         trace.log_note(msg);
-        let _ = event_tx.send(DapEvent::Output {
-            category: "stderr".into(),
-            text: msg.into(),
-        });
+        emit_output(event_tx, trace, "stderr", msg.to_string());
         return;
     };
 
@@ -1932,10 +1927,12 @@ async fn reject_reverse_request(
     {
         trace.log_note(&format!("{command} rejection send failed: {e}"));
     }
-    let _ = event_tx.send(DapEvent::Output {
-        category: "stderr".into(),
-        text: format!("dap: rejected `{command}` reverse-request (not supported)"),
-    });
+    emit_output(
+        event_tx,
+        trace,
+        "stderr",
+        format!("dap: rejected `{command}` reverse-request (not supported)"),
+    );
 }
 
 /// Build + send a `Response` message. The adapter side matches it
@@ -2480,10 +2477,45 @@ fn parse_exception_info(body: &Value) -> Option<DapEvent> {
     })
 }
 
+/// Send the editor an `Output` event and log it to the trace as
+/// `.. <category>` lines (the Output pane's console reads them there).
+/// Every `DapEvent::Output` goes through here, so none is missed.
+/// `whole`: kludge's own message (or a finished command's output), its
+/// last line complete; else the adapter's `output` event, whose last
+/// piece may wait for the rest of its line.
+fn emit_output_as(
+    tx: &std_mpsc::Sender<DapEvent>,
+    trace: &crate::trace::DapTrace,
+    category: &str,
+    text: String,
+    whole: bool,
+) {
+    if whole && !text.ends_with('\n') {
+        trace.log_output(category, &format!("{text}\n"));
+    } else {
+        trace.log_output(category, &text);
+    }
+    let _ = tx.send(DapEvent::Output {
+        category: category.to_string(),
+        text,
+    });
+}
+
+/// [`emit_output_as`] for kludge's own messages (a whole line).
+fn emit_output(
+    tx: &std_mpsc::Sender<DapEvent>,
+    trace: &crate::trace::DapTrace,
+    category: &str,
+    text: String,
+) {
+    emit_output_as(tx, trace, category, text, true);
+}
+
 async fn handle_incoming(
     msg: Message,
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
     event_tx: &std_mpsc::Sender<DapEvent>,
+    trace: &crate::trace::DapTrace,
 ) {
     match &msg {
         Message::Response { request_seq, .. } => {
@@ -2535,12 +2567,14 @@ async fn handle_incoming(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let _ = event_tx.send(DapEvent::Output { category, text });
+                emit_output_as(event_tx, trace, &category, text, false);
             }
             "terminated" => {
+                trace.flush_partial_output(std::time::Duration::ZERO);
                 let _ = event_tx.send(DapEvent::Terminated);
             }
             "exited" => {
+                trace.flush_partial_output(std::time::Duration::ZERO);
                 let code = body.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0);
                 let _ = event_tx.send(DapEvent::Exited(code));
             }
@@ -2863,7 +2897,12 @@ mod exception_info_tests {
             "description": "Exception raised", "text": "ValueError: bad",
         }));
         assert_eq!(exception_stop_thread(&msg), Some(7));
-        rt.block_on(handle_incoming(msg, &state, &tx));
+        rt.block_on(handle_incoming(
+            msg,
+            &state,
+            &tx,
+            &crate::trace::DapTrace::disabled(),
+        ));
         match rx.try_recv().unwrap() {
             DapEvent::Stopped {
                 reason,
@@ -2882,7 +2921,12 @@ mod exception_info_tests {
         let plain =
             stopped(serde_json::json!({ "reason": "breakpoint", "threadId": 1, "text": "" }));
         assert_eq!(exception_stop_thread(&plain), None);
-        rt.block_on(handle_incoming(plain, &state, &tx));
+        rt.block_on(handle_incoming(
+            plain,
+            &state,
+            &tx,
+            &crate::trace::DapTrace::disabled(),
+        ));
         assert!(matches!(
             rx.try_recv().unwrap(),
             DapEvent::Stopped {
@@ -2891,6 +2935,48 @@ mod exception_info_tests {
                 ..
             }
         ));
+    }
+
+    /// An `output` event reaches the editor and the trace (`.. stdout`
+    /// lines, the console's source); `terminated` logs a waiting piece.
+    #[test]
+    fn output_events_are_logged_to_the_trace() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let state = Arc::new(AsyncMutex::new(ActorState::new()));
+        let (tx, rx) = std_mpsc::channel();
+        let trace = crate::trace::DapTrace::disabled();
+        let ev = |event: &str, body: Value| Message::Event {
+            seq: 1,
+            event: event.into(),
+            body,
+        };
+        rt.block_on(handle_incoming(
+            ev(
+                "output",
+                serde_json::json!({"category": "stdout", "output": "INFO: up\nwait"}),
+            ),
+            &state,
+            &tx,
+            &trace,
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap(), DapEvent::Output { category, .. } if category == "stdout")
+        );
+        rt.block_on(handle_incoming(
+            ev("terminated", serde_json::json!({})),
+            &state,
+            &tx,
+            &trace,
+        ));
+        let lines = trace.lines_since(0).lines;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with("] .. stdout  INFO: up"), "{lines:?}");
+        assert!(lines[1].ends_with("] .. stdout  wait"), "{lines:?}");
+        // kludge's own messages too (a rejected reverse request).
+        emit_output(&tx, &trace, "stderr", "dap: nope".into());
+        assert!(trace.lines_since(2).lines[0].ends_with("] .. stderr  dap: nope"));
     }
 
     #[test]

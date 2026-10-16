@@ -621,7 +621,7 @@ fn an_attach_config_sends_attach_and_stop_disconnects_without_killing() {
     assert!(matches!(fx.tab.dap_state, DapState::Initializing));
     assert_eq!(
         fx.tab.dap_panel_title(false),
-        "debug | attaching... | <leader> d t focus | <leader> o hide"
+        "debug | attaching... | console | <leader> d t focus | <leader> o hide"
     );
     press(&mut fx.tab, KeyCode::F(5));
     assert_eq!(

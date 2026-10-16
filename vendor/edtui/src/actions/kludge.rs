@@ -1517,10 +1517,10 @@ impl Execute for SearchWord {
         }
         let word: Vec<char> = chars[s..=e].to_vec();
         let n = word.len();
-        let matches: Vec<Index2> = state
-            .lines
-            .match_indices(&word)
-            .map(|(_, i)| i)
+        // KLUDGE-PATCH: motions — exact case (vim's smartcase leaves `*`
+        // alone; jagged's `match_indices` folds case).
+        let matches: Vec<Index2> = crate::state::search::find_all(&state.lines, &word, false)
+            .into_iter()
             .filter(|i| {
                 let r = row(&state.lines, i.row);
                 let before_ok = i.col == 0 || !is_keyword(r[i.col - 1]);
