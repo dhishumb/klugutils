@@ -9,6 +9,7 @@ mod envs;
 mod journal;
 mod projects;
 mod settings;
+mod stories;
 
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -23,7 +24,7 @@ pub use journal::{Backup, OpenRun};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -95,6 +96,37 @@ CREATE TABLE lock (
     pid   INTEGER NOT NULL,
     host  TEXT NOT NULL,
     since TEXT NOT NULL
+);
+"#,
+    // v2: the work half — stories, the repos each one touches, the
+    // agent transcript.
+    r#"
+CREATE TABLE stories (
+    id          INTEGER PRIMARY KEY,
+    key         TEXT NOT NULL UNIQUE,
+    url         TEXT,
+    summary     TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    status      TEXT,
+    issue_type  TEXT,
+    source      TEXT NOT NULL DEFAULT 'manual',
+    state       TEXT NOT NULL DEFAULT 'new',
+    fetched_at  TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE story_repos (
+    story_id   INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    branch     TEXT,
+    position   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(story_id, project_id)
+);
+CREATE TABLE story_turns (
+    id         INTEGER PRIMARY KEY,
+    story_id   INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 "#,
 ];
@@ -327,7 +359,10 @@ mod tests {
                 "projects",
                 "run_backups",
                 "runs",
-                "settings"
+                "settings",
+                "stories",
+                "story_repos",
+                "story_turns"
             ]
         );
     }

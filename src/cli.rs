@@ -56,14 +56,49 @@ pub enum Command {
     },
     /// Put back `.env` files a crashed run left behind.
     Restore,
+    /// Stories (the work half): add from Jira or a file, list, show,
+    /// put their repos on feature branches.
+    Story {
+        #[command(subcommand)]
+        cmd: StoryCmd,
+    },
     #[command(hide = true, subcommand)]
     Fake(crate::fake::Fake),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StoryCmd {
+    /// Add a story by Jira key or issue URL (fetched when a Jira token
+    /// is set), or from a text file (first line = summary).
+    Add {
+        reference: String,
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        /// Comma-separated project slugs the story is worked on in.
+        #[arg(long, value_delimiter = ',')]
+        repos: Vec<String>,
+    },
+    List,
+    Show {
+        key: String,
+    },
+    /// Put every repo of the story on its feature branch.
+    Prep {
+        key: String,
+        /// The branch to start from (default: the setting, else origin/HEAD).
+        #[arg(long)]
+        base: Option<String>,
+    },
+    Remove {
+        key: String,
+    },
 }
 
 pub fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => tui_main(),
+        Some(Command::Story { cmd }) => story(cmd),
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
         Some(Command::List) => list(),
         Some(Command::Lint) => lint(),
@@ -316,4 +351,175 @@ fn launch(
 
 fn tui_main() -> anyhow::Result<()> {
     crate::tui::host::run_tui()
+}
+
+fn story(cmd: StoryCmd) -> anyhow::Result<()> {
+    use crate::{
+        model::{Story, StoryRepo, StorySource, StoryState},
+        work::{git, jira},
+    };
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    match cmd {
+        StoryCmd::Add {
+            reference,
+            from_file,
+            repos,
+        } => {
+            let r = jira::parse_ref(&reference)
+                .ok_or_else(|| anyhow::anyhow!("`{reference}` is not a Jira key or issue URL"))?;
+            let mut s = Story::new(r.key.clone());
+            let site = jira::site(&cfg.work, &r);
+            if let Some(b) = &site {
+                s.url = Some(format!("{b}/browse/{}", r.key));
+            }
+            if let Some(f) = &from_file {
+                let text = std::fs::read_to_string(f)?;
+                let (summary, description) = crate::tui::views::stories::parse_story_text(&text);
+                s.summary = summary;
+                s.description = description;
+                s.source = StorySource::Manual;
+            } else if let Some(base) = &site
+                && !cfg.work.jira_token.trim().is_empty()
+            {
+                let rt = tokio::runtime::Runtime::new()?;
+                let f = rt.block_on(jira::fetch(&cfg.work, base, &r.key))?;
+                s.summary = f.summary;
+                s.description = f.description;
+                s.status = f.status;
+                s.issue_type = f.issue_type;
+                s.url = Some(f.url);
+                s.source = StorySource::Jira;
+                s.fetched_at = Some(crate::db::now());
+            } else {
+                anyhow::bail!(
+                    "no Jira URL / token in settings: pass --from-file <text> (first line = summary)"
+                );
+            }
+            for slug in &repos {
+                let p = db
+                    .get_project(slug)?
+                    .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+                s.repos.push(StoryRepo {
+                    project_id: p.id.unwrap_or_default(),
+                    slug: p.slug,
+                    root: p.root,
+                    branch: None,
+                });
+            }
+            db.insert_story(&mut s)?;
+            println!(
+                "{}: {} ({} repo(s))",
+                s.key,
+                if s.summary.is_empty() {
+                    "(no summary)"
+                } else {
+                    &s.summary
+                },
+                s.repos.len()
+            );
+            Ok(())
+        }
+        StoryCmd::List => {
+            for s in db.list_stories()? {
+                println!(
+                    "{:<12} {:<9} {:<40} {}",
+                    s.key,
+                    s.state.as_str(),
+                    crate::tui::text::truncate(&s.summary, 40),
+                    s.repos
+                        .iter()
+                        .map(|r| match &r.branch {
+                            Some(b) => format!("{}@{b}", r.slug),
+                            None => r.slug.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
+            Ok(())
+        }
+        StoryCmd::Show { key } => {
+            let s = db
+                .get_story(&key)?
+                .ok_or_else(|| anyhow::anyhow!("no story `{key}`"))?;
+            println!("{}: {}", s.key, s.summary);
+            println!(
+                "state: {}   source: {}",
+                s.state.as_str(),
+                s.source.as_str()
+            );
+            if let Some(u) = &s.url {
+                println!("url: {u}");
+            }
+            if let (Some(st), Some(t)) = (&s.status, &s.issue_type) {
+                println!("jira: {st} ({t})");
+            }
+            for r in &s.repos {
+                println!(
+                    "repo: {} {} {}",
+                    r.slug,
+                    r.root.display(),
+                    r.branch.as_deref().unwrap_or("(no branch)")
+                );
+            }
+            let turns = db.list_turns(s.id.unwrap_or_default())?;
+            println!("transcript: {} line(s)", turns.len());
+            if !s.description.is_empty() {
+                println!("\n{}", s.description);
+            }
+            Ok(())
+        }
+        StoryCmd::Prep { key, base } => {
+            let s = db
+                .get_story(&key)?
+                .ok_or_else(|| anyhow::anyhow!("no story `{key}`"))?;
+            if s.repos.is_empty() {
+                anyhow::bail!("{key} has no repos (story add --repos, or r in the TUI)");
+            }
+            let base = base.or_else(|| {
+                let b = cfg.work.base_branch.trim();
+                (!b.is_empty()).then(|| b.to_string())
+            });
+            let rt = tokio::runtime::Runtime::new()?;
+            let mut failed = false;
+            for r in &s.repos {
+                let branch = r.branch.clone().unwrap_or_else(|| {
+                    git::branch_name(
+                        &cfg.work.branch_template,
+                        &s.key,
+                        &s.summary,
+                        s.issue_type.as_deref(),
+                    )
+                });
+                let slug = r.slug.clone();
+                let res = rt.block_on(git::prepare(&r.root, base.as_deref(), &branch, |line| {
+                    println!("{slug}: {line}");
+                }));
+                match res {
+                    Ok(()) => {
+                        db.set_story_branch(s.id.unwrap_or_default(), r.project_id, Some(&branch))?
+                    }
+                    Err(e) => {
+                        eprintln!("{}: {e:#}", r.slug);
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                std::process::exit(1);
+            }
+            db.set_story_state(s.id.unwrap_or_default(), StoryState::Prepared)?;
+            println!("{key}: every repo is on its branch");
+            Ok(())
+        }
+        StoryCmd::Remove { key } => {
+            if db.delete_story(&key)? {
+                println!("removed {key}");
+                Ok(())
+            } else {
+                anyhow::bail!("no story `{key}`")
+            }
+        }
+    }
 }

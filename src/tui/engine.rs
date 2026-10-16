@@ -1,17 +1,27 @@
 //! The background runtime behind the UI: owns the tokio runtime and the
-//! launch supervisor, forwards every [`RunEvent`] to the bus.
+//! launch supervisor, forwards every [`RunEvent`] to the bus, and runs
+//! the work half's jobs (Jira, git, the agent) as tasks that post
+//! [`WorkEvent`]s.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::{
-    config::Config,
+    config::{Config, WorkConfig},
     launch::{LaunchPlan, RunEvent, Supervisor, spawn_supervisor},
     tui::{event::UiSender, msg::Msg},
+    work::{
+        WorkEvent,
+        acp::{AgentEvent, AgentHandle, AgentSpec},
+    },
 };
 
 pub struct Engine {
     rt: tokio::runtime::Runtime,
     sup: Supervisor,
+    tx: UiSender<Msg>,
 }
 
 impl Engine {
@@ -26,12 +36,85 @@ impl Engine {
             let _g = rt.enter();
             spawn_supervisor(store_root, etx)
         };
+        let tx2 = tx.clone();
         rt.spawn(async move {
             while let Some(ev) = erx.recv().await {
-                tx.app(Msg::Run(ev));
+                tx2.app(Msg::Run(ev));
             }
         });
-        Ok(Self { rt, sup })
+        Ok(Self { rt, sup, tx })
+    }
+
+    /// Fetch `key` from `base` in the background.
+    pub fn fetch_story(&self, cfg: WorkConfig, base: String, key: String) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = crate::work::jira::fetch(&cfg, &base, &key)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            tx.app(Msg::Work(WorkEvent::Fetched { key, result }));
+        });
+    }
+
+    /// `git clone url` under `into`, for a story.
+    pub fn clone_repo(&self, story_id: i64, url: String, into: PathBuf) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = crate::work::git::clone(&url, &into)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            tx.app(Msg::Work(WorkEvent::Cloned {
+                story_id,
+                url,
+                result,
+            }));
+        });
+    }
+
+    /// Put `root` on `branch` (see `work::git::prepare`), one `PrepStep`
+    /// per thing done, then `Prepared`.
+    pub fn prepare_repo(
+        &self,
+        story_id: i64,
+        slug: String,
+        root: &Path,
+        base: Option<String>,
+        branch: String,
+    ) {
+        let tx = self.tx.clone();
+        let root = root.to_path_buf();
+        self.rt.spawn(async move {
+            let tx2 = tx.clone();
+            let slug2 = slug.clone();
+            let result = crate::work::git::prepare(&root, base.as_deref(), &branch, move |line| {
+                tx2.app(Msg::Work(WorkEvent::PrepStep {
+                    story_id,
+                    slug: slug2.clone(),
+                    line,
+                }));
+            })
+            .await
+            .map_err(|e| format!("{e:#}"));
+            tx.app(Msg::Work(WorkEvent::Prepared {
+                story_id,
+                slug,
+                branch,
+                result,
+            }));
+        });
+    }
+
+    /// Start an agent; its events arrive as `Msg::Work(Agent(_))`.
+    pub fn start_agent(&self, spec: AgentSpec) -> AgentHandle {
+        let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            while let Some(ev) = erx.recv().await {
+                tx.app(Msg::Work(WorkEvent::Agent(ev)));
+            }
+        });
+        let _g = self.rt.enter();
+        crate::work::acp::spawn(spec, etx)
     }
 
     pub fn launch(&self, plan: LaunchPlan, cfg: Config) {

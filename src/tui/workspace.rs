@@ -8,7 +8,8 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use crate::{
     config::Config,
     db::Db,
-    model::{App, Project},
+    model::{App, Project, Story},
+    work::session::AgentState,
 };
 
 pub struct Workspace {
@@ -30,6 +31,15 @@ pub struct Workspace {
     pub last_plan: Option<crate::launch::LaunchPlan>,
     /// The projects sidebar, shared by every project tab.
     pub side: SideState,
+    /// The work half: stories and the running agent session.
+    pub stories: Vec<Story>,
+    pub sel_story: usize,
+    /// The stories sidebar's focus / cursor.
+    pub wside: SideState,
+    /// The agent session (one at a time), for whichever story started it.
+    pub agent: Option<AgentState>,
+    /// Repos still being prepared for a story: (story id, slug).
+    pub preparing: Vec<(i64, String)>,
 }
 
 /// Where the keyboard is on a project tab and what the sidebar cursor
@@ -76,6 +86,11 @@ impl Workspace {
             run: None,
             last_plan: None,
             side: SideState::default(),
+            stories: Vec::new(),
+            sel_story: 0,
+            wside: SideState::default(),
+            agent: None,
+            preparing: Vec::new(),
         };
         ws.reload()?;
         Ok(ws)
@@ -104,7 +119,31 @@ impl Workspace {
         }
         let n_apps = self.project().map(|p| p.apps.len()).unwrap_or(0);
         self.sel_app = self.sel_app.min(n_apps.saturating_sub(1));
+        let key = self.story().map(|s| s.key.clone());
+        self.stories = self.db.list_stories()?;
+        if let Some(k) = key
+            && let Some(i) = self.stories.iter().position(|s| s.key == k)
+        {
+            self.sel_story = i;
+        }
+        self.sel_story = self.sel_story.min(self.stories.len().saturating_sub(1));
         Ok(())
+    }
+
+    pub fn story(&self) -> Option<&Story> {
+        self.stories.get(self.sel_story)
+    }
+
+    pub fn select_story(&mut self, i: usize) {
+        if i < self.stories.len() {
+            self.sel_story = i;
+        }
+    }
+
+    /// The agent session, if it belongs to the selected story.
+    pub fn agent_for_selected(&self) -> Option<&AgentState> {
+        let id = self.story().and_then(|s| s.id)?;
+        self.agent.as_ref().filter(|a| a.story_id == id)
     }
 
     pub fn project(&self) -> Option<&Project> {

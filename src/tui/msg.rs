@@ -37,6 +37,14 @@ pub enum Msg {
     },
     /// Something happened in a running launch set (see `launch`).
     Run(crate::launch::RunEvent),
+    /// Something happened in the work half (Jira, git, the agent).
+    Work(crate::work::WorkEvent),
+    /// The external editor returned from a story's text.
+    StoryEdited {
+        story_id: i64,
+        path: PathBuf,
+        error: Option<String>,
+    },
 }
 
 /// What a picked file is for.
@@ -65,6 +73,14 @@ pub enum PromptId {
     },
     /// Edit setting `i` (Settings view).
     Setting(usize),
+    /// A Jira key or issue URL to add (Stories sidebar).
+    StoryRef,
+    /// The key of a story typed by hand (then its text is edited).
+    NewStoryKey,
+    /// A git URL to clone for story `story_id`.
+    CloneUrl {
+        story_id: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +89,13 @@ pub enum ConfirmId {
     DeleteKey(String),
     StopRun,
     RestoreBackups,
+    DeleteStory(String),
+    StopAgent,
+    /// Copy this agent command (and env) from kludge's store.
+    KludgeImport {
+        command: Vec<String>,
+        env: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +107,12 @@ pub enum PickId {
         value: String,
         env: EnvName,
         app_row_ids: Vec<i64>,
+    },
+    /// Which projects (indices into `project_ids`, plus one trailing
+    /// "clone a repo" item) story `story_id` is worked on in.
+    StoryRepos {
+        story_id: i64,
+        project_ids: Vec<i64>,
     },
 }
 

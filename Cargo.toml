@@ -45,6 +45,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 
+# HTTP (Jira REST). rustls with the OS trust store so corporate CAs work.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+
 # Misc
 which = "8"
 directories = "6"

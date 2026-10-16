@@ -11,7 +11,10 @@ use issei::{
     tui::{
         EventBus, KeyOutcome, Theme, UiEvent, View,
         msg::{FilePickId, Msg, PromptId},
-        views::{env_grid::EnvGridView, project_detail::ProjectView, settings::SettingsView},
+        views::{
+            agent::AgentView, env_grid::EnvGridView, project_detail::ProjectView,
+            settings::SettingsView, stories::StoryTab, story::StoryView,
+        },
         workspace::{Shared, Workspace},
     },
 };
@@ -879,4 +882,177 @@ mod layout {
         let text = frame(&mut v, 120, 20);
         assert!(!text.contains("Enter runs pre-flight"), "{text}");
     }
+}
+
+#[test]
+fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
+    use issei::{
+        model::{StoryState, TurnRole},
+        tui::msg::{ConfirmId, PickId},
+        work::{
+            acp::{AgentEvent, PermOption},
+            session::AgentState,
+        },
+    };
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut tab = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(StoryView::new(ws.clone(), bus.sender())),
+        true,
+    );
+    let text = frame(&mut tab, 100, 24);
+    assert!(text.contains("no stories"), "{text}");
+    // `n` asks for a key; the answer stores a story and asks for the
+    // editor (a suspend job the shell would run).
+    assert!(matches!(tab.on_key(key('n')), KeyOutcome::Overlay(_)));
+    tab.on_msg(&Msg::Prompt(PromptId::NewStoryKey, Some("pay-1".into())));
+    assert!(tab.take_suspend().is_some(), "editor job handed over");
+    let story = ws.borrow().db.get_story("PAY-1").unwrap().unwrap();
+    assert_eq!(story.state, StoryState::New);
+    assert_eq!(
+        ws.borrow().story().map(|s| s.key.clone()).as_deref(),
+        Some("PAY-1")
+    );
+    // A bad reference is refused, a duplicate is selected.
+    tab.on_msg(&Msg::Prompt(PromptId::StoryRef, Some("not a key".into())));
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("not a Jira key")
+    );
+    tab.on_msg(&Msg::Prompt(PromptId::StoryRef, Some("PAY-1".into())));
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("stored already")
+    );
+
+    // Content: `r` opens the repo picker; the pick is stored.
+    ws.borrow_mut().wside.focus = false;
+    assert!(matches!(tab.on_key(key('r')), KeyOutcome::Overlay(_)));
+    let pid = ws.borrow().projects[0].id.unwrap();
+    let sid = story.id.unwrap();
+    tab.on_msg(&Msg::Picked(
+        PickId::StoryRepos {
+            story_id: sid,
+            project_ids: vec![pid],
+        },
+        Some(vec![0]),
+    ));
+    pump(&bus, &mut tab);
+    let story = ws.borrow().db.get_story("PAY-1").unwrap().unwrap();
+    assert_eq!(story.repos.len(), 1);
+    assert_eq!(story.repos[0].slug, "node-single");
+    let text = frame(&mut tab, 100, 24);
+    assert!(
+        text.contains("PAY-1") && text.contains("node-single") && text.contains("— (b)"),
+        "{text}"
+    );
+    // Starting the agent before the branch exists is refused.
+    tab.on_key(key('s'));
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("no feature branch"),
+        "{:?}",
+        ws.borrow().notice
+    );
+
+    // The agent view folds events in and shows them.
+    let mut agent = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(AgentView::new(ws.clone(), bus.sender())),
+        false,
+    );
+    ws.borrow_mut().wside.focus = false;
+    let text = frame(&mut agent, 100, 24);
+    assert!(text.contains("no agent running"), "{text}");
+    ws.borrow_mut().agent = Some(AgentState::new(sid, Vec::new()));
+    for ev in [
+        AgentEvent::Started {
+            agent: "fake-acp".into(),
+        },
+        AgentEvent::Text("Hello there".into()),
+        AgentEvent::ToolCall {
+            id: "t1".into(),
+            title: "Edit a.rs".into(),
+            kind: "edit".into(),
+            status: "pending".into(),
+            locations: vec![],
+        },
+        AgentEvent::Permission {
+            request: serde_json::json!(9),
+            title: "Edit a.rs".into(),
+            diffs: vec![],
+            options: vec![PermOption {
+                id: "ok".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            }],
+        },
+    ] {
+        agent.on_msg(&Msg::Work(issei::work::WorkEvent::Agent(ev)));
+    }
+    let text = frame(&mut agent, 100, 24);
+    assert!(
+        text.contains("fake-acp") && text.contains("Hello there"),
+        "{text}"
+    );
+    assert!(text.contains("edit    Edit a.rs  [pending]"), "{text}");
+    assert!(text.contains("y allow"), "{text}");
+    agent.on_key(key('y'));
+    assert!(ws.borrow().agent.as_ref().unwrap().pending.is_none());
+    // Typing: `i` then text then Enter is refused without a handle, but
+    // the input is kept.
+    assert!(!agent.captures_input());
+    agent.on_key(key('i'));
+    assert!(agent.captures_input());
+    type_str(&mut agent, "go");
+    agent.on_key(code(KeyCode::Enter));
+    assert!(
+        ws.borrow().notice.as_deref().unwrap().contains("no agent"),
+        "{:?}",
+        ws.borrow().notice
+    );
+    agent.on_key(code(KeyCode::Esc));
+    assert!(!agent.captures_input());
+    agent.on_msg(&Msg::Work(issei::work::WorkEvent::Agent(
+        AgentEvent::TurnDone {
+            stop_reason: "end_turn".into(),
+            input_tokens: Some(1),
+            output_tokens: Some(2),
+        },
+    )));
+    let turns = ws.borrow().db.list_turns(sid).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].role, TurnRole::Agent);
+    // Stop confirm, then delete the story through the sidebar.
+    assert!(matches!(agent.on_key(key('x')), KeyOutcome::Overlay(_)));
+    agent.on_msg(&Msg::Confirm(ConfirmId::StopAgent, true));
+    assert!(!ws.borrow().agent.as_ref().unwrap().busy);
+    tab.on_msg(&Msg::Confirm(ConfirmId::DeleteStory("PAY-1".into()), true));
+    assert!(ws.borrow().db.get_story("PAY-1").unwrap().is_none());
+    assert!(ws.borrow().agent.is_none(), "the session on it is dropped");
+    pump(&bus, &mut tab);
+}
+
+#[test]
+fn settings_mask_the_jira_token() {
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    ws.borrow_mut().cfg.work.jira_token = "sekrit-token".into();
+    let mut v = SettingsView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 140, 40);
+    assert!(text.contains("work: jira token"), "{text}");
+    assert!(!text.contains("sekrit"), "{text}");
+    assert!(text.contains("••••"), "{text}");
 }

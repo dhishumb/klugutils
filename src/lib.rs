@@ -9,6 +9,7 @@
 //! - `launch`: plan, pre-flight, orchestrator (all-or-nothing).
 //! - `debug`: `.vscode/launch.json` attach configs and the editor hook.
 //! - `tui`: the ratatui shell (vendored from sono-tui) and the views.
+//! - `work`: stories → feature branches → an ACP coding agent.
 
 pub mod cli;
 pub mod config;
@@ -23,3 +24,4 @@ pub mod lint;
 pub mod model;
 pub mod onboard;
 pub mod tui;
+pub mod work;

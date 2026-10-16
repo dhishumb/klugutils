@@ -384,3 +384,167 @@ mod tests {
         );
     }
 }
+
+/// Where a story's text came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorySource {
+    Jira,
+    Manual,
+}
+
+impl StorySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorySource::Jira => "jira",
+            StorySource::Manual => "manual",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "jira" => StorySource::Jira,
+            _ => StorySource::Manual,
+        }
+    }
+}
+
+/// How far a story has got in issei (not its Jira status).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoryState {
+    /// Read, no repos prepared yet.
+    New,
+    /// Every chosen repo is on its feature branch.
+    Prepared,
+    /// An agent session has run on it.
+    Working,
+    /// Marked done by the user.
+    Done,
+}
+
+impl StoryState {
+    pub const ALL: [StoryState; 4] = [
+        StoryState::New,
+        StoryState::Prepared,
+        StoryState::Working,
+        StoryState::Done,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StoryState::New => "new",
+            StoryState::Prepared => "prepared",
+            StoryState::Working => "working",
+            StoryState::Done => "done",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|x| x.as_str() == s)
+            .unwrap_or(StoryState::New)
+    }
+}
+
+/// A unit of work: a Jira issue (or pasted text) and the repos it
+/// touches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Story {
+    #[serde(default)]
+    pub id: Option<i64>,
+    /// The issue key, e.g. `PAY-123`; also the handle everywhere.
+    pub key: String,
+    pub url: Option<String>,
+    pub summary: String,
+    pub description: String,
+    /// The tracker's status (`In Progress`), as fetched.
+    pub status: Option<String>,
+    pub issue_type: Option<String>,
+    pub source: StorySource,
+    pub state: StoryState,
+    pub fetched_at: Option<String>,
+    pub created_at: String,
+    pub repos: Vec<StoryRepo>,
+}
+
+impl Story {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            key: key.into(),
+            url: None,
+            summary: String::new(),
+            description: String::new(),
+            status: None,
+            issue_type: None,
+            source: StorySource::Manual,
+            state: StoryState::New,
+            fetched_at: None,
+            created_at: crate::db::now(),
+            repos: Vec::new(),
+        }
+    }
+
+    /// `KEY  summary`, for lists.
+    pub fn title(&self) -> String {
+        if self.summary.is_empty() {
+            self.key.clone()
+        } else {
+            format!("{}  {}", self.key, self.summary)
+        }
+    }
+}
+
+/// One repo a story is worked on in: a stored project and the branch
+/// issei created (or will create) in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoryRepo {
+    pub project_id: i64,
+    pub slug: String,
+    pub root: PathBuf,
+    pub branch: Option<String>,
+}
+
+/// Who said a line of the agent transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TurnRole {
+    User,
+    Agent,
+    /// A tool call summary (`[edit: src/x.rs] completed`).
+    Tool,
+    /// issei's own notes: branch created, session started, errors.
+    System,
+}
+
+impl TurnRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnRole::User => "user",
+            TurnRole::Agent => "agent",
+            TurnRole::Tool => "tool",
+            TurnRole::System => "system",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "user" => TurnRole::User,
+            "agent" => TurnRole::Agent,
+            "tool" => TurnRole::Tool,
+            _ => TurnRole::System,
+        }
+    }
+}
+
+/// One stored transcript line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: i64,
+    pub story_id: i64,
+    pub role: TurnRole,
+    pub body: String,
+    pub created_at: String,
+}

@@ -30,6 +30,8 @@ pub(crate) enum Kind {
     Bool,
     Number,
     List,
+    /// Shown masked; edited in a masked prompt.
+    Secret,
 }
 
 pub(crate) struct Field {
@@ -222,6 +224,160 @@ pub(crate) const FIELDS: &[Field] = &[
             Ok(())
         },
     },
+    // ---- work half ----
+    Field {
+        label: "work: jira url",
+        kind: Kind::Text,
+        help: "https://acme.atlassian.net or your Jira server; empty = paste stories by hand",
+        get: |c| c.work.jira_url.clone(),
+        set: |c, v| {
+            let v = v.trim().trim_end_matches('/');
+            if !v.is_empty() && !v.starts_with("http://") && !v.starts_with("https://") {
+                return Err("must start with http:// or https://".into());
+            }
+            c.work.jira_url = v.to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: jira user",
+        kind: Kind::Text,
+        help: "Cloud: your account email (with an API token); unused with a PAT",
+        get: |c| c.work.jira_user.clone(),
+        set: |c, v| {
+            c.work.jira_user = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: jira token",
+        kind: Kind::Secret,
+        help: "Cloud API token (id.atlassian.com) or Data Center personal access token",
+        get: |c| c.work.jira_token.clone(),
+        set: |c, v| {
+            c.work.jira_token = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: jira auth",
+        kind: Kind::Text,
+        help: "basic (Cloud: email + token) or bearer (Data Center PAT)",
+        get: |c| c.work.jira_auth.clone(),
+        set: |c, v| match v.trim() {
+            "basic" | "bearer" => {
+                c.work.jira_auth = v.trim().to_string();
+                Ok(())
+            }
+            _ => Err("basic or bearer".into()),
+        },
+    },
+    Field {
+        label: "work: agent command",
+        kind: Kind::Text,
+        help: "the ACP agent, e.g. claude-code-acp, gemini --acp, codex-acp",
+        get: |c| crate::model::shell_join(&c.work.agent_command),
+        set: |c, v| {
+            let argv = crate::model::shell_split(v);
+            if argv.is_empty() {
+                return Err("a command is needed".into());
+            }
+            c.work.agent_command = argv;
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: agent env",
+        kind: Kind::List,
+        help: "KEY=value pairs for the agent process, comma-separated",
+        get: |c| c.work.agent_env.join(", "),
+        set: |c, v| {
+            let pairs: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(bad) = pairs.iter().find(|p| !p.contains('=')) {
+                return Err(format!("`{bad}` is not KEY=value"));
+            }
+            c.work.agent_env = pairs;
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: clone dir",
+        kind: Kind::Text,
+        help: "where repos a story needs are cloned; empty = the browser start dir",
+        get: |c| c.work.clone_dir.clone(),
+        set: |c, v| {
+            c.work.clone_dir = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: branch template",
+        kind: Kind::Text,
+        help: "{key} {KEY} {slug} {type} {user}; e.g. feature/{key}-{slug}",
+        get: |c| c.work.branch_template.clone(),
+        set: |c, v| {
+            let t = v.trim();
+            if t.is_empty() || t.contains(' ') {
+                return Err("a branch name pattern without spaces".into());
+            }
+            c.work.branch_template = t.to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: base branch",
+        kind: Kind::Text,
+        help: "the branch features start from; empty = the remote's default (origin/HEAD)",
+        get: |c| c.work.base_branch.clone(),
+        set: |c, v| {
+            c.work.base_branch = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: coding standards",
+        kind: Kind::Text,
+        help: "a markdown file (path) or the text itself; handed to the agent with every story",
+        get: |c| c.work.standards.clone(),
+        set: |c, v| {
+            c.work.standards = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: auto approve",
+        kind: Kind::Bool,
+        help: "answer every agent permission request with allow (no prompts)",
+        get: |c| c.work.auto_approve.to_string(),
+        set: |c, v| {
+            c.work.auto_approve = bool_of(v);
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: kludge db",
+        kind: Kind::Text,
+        help: "kludge's store, for its repo index; empty = $KLUDGE_DB_PATH or ~/.kludge/kludge.db",
+        get: |c| c.work.kludge_db.clone(),
+        set: |c, v| {
+            c.work.kludge_db = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: index chunks",
+        kind: Kind::Number,
+        help: "how many kludge index chunks go into the first prompt (0 = none)",
+        get: |c| c.work.knowledge_chunks.to_string(),
+        set: |c, v| {
+            c.work.knowledge_chunks = num(v)?;
+            Ok(())
+        },
+    },
 ];
 
 /// The index of the setting labelled `label` (the Debug tab edits a
@@ -291,10 +447,14 @@ impl View<Msg> for SettingsView {
                 } else {
                     Style::default()
                 };
+                let value = match fld.kind {
+                    Kind::Secret if !(fld.get)(&ws.cfg).is_empty() => "••••••••".to_string(),
+                    _ => (fld.get)(&ws.cfg),
+                };
                 Line::from(vec![
                     Span::styled(format!("{:>26}  ", fld.label), style.fg(theme.muted)),
                     Span::styled(
-                        format!("{:<24}", (fld.get)(&ws.cfg)),
+                        format!("{:<24}", crate::tui::text::truncate(&value, 24)),
                         style.add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("  {}", fld.help), style.fg(theme.muted)),
@@ -331,7 +491,8 @@ impl View<Msg> for SettingsView {
                     Prompt::new(fld.label, current, tx, move |v| {
                         Some(Msg::Prompt(PromptId::Setting(i), v))
                     })
-                    .hint(fld.help),
+                    .hint(fld.help)
+                    .masked(matches!(fld.kind, Kind::Secret)),
                 ))
             }
             _ => KeyOutcome::Pass,

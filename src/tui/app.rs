@@ -174,6 +174,13 @@ pub trait View<M> {
     fn quit_guard(&self) -> Option<String> {
         None
     }
+
+    /// A job to run outside the TUI that a message handler asked for
+    /// (where no [`KeyOutcome::Suspend`] can carry it). Asked after every
+    /// `on_msg` / `poll`, like [`View::take_overlay`]. (issei addition.)
+    fn take_suspend(&mut self) -> Option<SuspendJob<M>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +215,22 @@ pub struct App<M> {
     /// Draw a divider in the tab bar after this many tabs (issei
     /// addition: project tabs | global tabs).
     tab_divider: Option<usize>,
+    /// issei addition: named groups of views (`env` | `work`); only the
+    /// active group's views and the `shared` ones are listed and
+    /// numbered. Empty = every view, flat.
+    groups: Vec<TabGroup>,
+    shared: Vec<usize>,
+    group: usize,
+    /// The view each group was last on.
+    last_in_group: Vec<usize>,
+}
+
+/// A named set of views that share the tab bar (issei addition).
+#[derive(Clone, Debug)]
+pub struct TabGroup {
+    pub name: &'static str,
+    /// Indices into the pushed views, in tab order.
+    pub views: Vec<usize>,
 }
 
 /// Loop settings.
@@ -294,6 +317,59 @@ impl<M: Send + 'static> App<M> {
             backlog: false,
             suspend: None,
             tab_divider: None,
+            groups: Vec::new(),
+            shared: Vec::new(),
+            group: 0,
+            last_in_group: Vec::new(),
+        }
+    }
+
+    /// Split the tab bar into groups (issei addition). `shared` views
+    /// appear in every group, after a divider. The first group's first
+    /// view becomes active.
+    pub fn set_groups(&mut self, groups: Vec<TabGroup>, shared: Vec<usize>) {
+        self.last_in_group = groups
+            .iter()
+            .map(|g| g.views.first().copied().unwrap_or(0))
+            .collect();
+        self.groups = groups;
+        self.shared = shared;
+        self.group = 0;
+        if let Some(&first) = self.last_in_group.first() {
+            self.active = first;
+        }
+    }
+
+    /// The views the tab bar lists right now, in order.
+    fn visible(&self) -> Vec<usize> {
+        if self.groups.is_empty() {
+            return (0..self.views.len()).collect();
+        }
+        let mut v = self.groups[self.group].views.clone();
+        v.extend_from_slice(&self.shared);
+        v
+    }
+
+    /// The active group's index (0 without groups).
+    pub fn group(&self) -> usize {
+        self.group
+    }
+
+    /// Make group `g` current, back on the view it was last on.
+    pub fn switch_group(&mut self, g: usize) {
+        if g >= self.groups.len() || g == self.group {
+            return;
+        }
+        if self.groups[self.group].views.contains(&self.active) {
+            self.last_in_group[self.group] = self.active;
+        }
+        self.group = g;
+        self.active = self.last_in_group[g];
+    }
+
+    fn next_group(&mut self) {
+        if self.groups.len() > 1 {
+            self.switch_group((self.group + 1) % self.groups.len());
         }
     }
 
@@ -345,10 +421,17 @@ impl<M: Send + 'static> App<M> {
         self.active
     }
 
+    /// Activate view `i` (a global index); the group holding it, if
+    /// any, becomes current.
     pub fn select(&mut self, i: usize) {
-        if i < self.views.len() {
-            self.active = i;
+        if i >= self.views.len() {
+            return;
         }
+        if let Some(g) = self.groups.iter().position(|g| g.views.contains(&i)) {
+            self.group = g;
+            self.last_in_group[g] = i;
+        }
+        self.active = i;
     }
 
     pub fn should_quit(&self) -> bool {
@@ -448,6 +531,12 @@ impl<M: Send + 'static> App<M> {
         for v in &mut self.views {
             if let Some(o) = v.take_overlay() {
                 new.push(o);
+            }
+            if self.suspend.is_none()
+                && let Some(job) = v.take_suspend()
+            {
+                self.suspend = Some(job);
+                opened = true;
             }
         }
         for o in &mut self.overlays {
@@ -550,15 +639,18 @@ impl<M: Send + 'static> App<M> {
         if !plain(&key) {
             return None;
         }
-        let n = self.views.len();
+        let vis = self.visible();
+        let n = vis.len();
+        let at = vis.iter().position(|&v| v == self.active).unwrap_or(0);
         match key.code {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') => self.toggle_help(),
-            KeyCode::Char('[') if n > 0 => self.active = (self.active + n - 1) % n,
-            KeyCode::Char(']') if n > 0 => self.active = (self.active + 1) % n,
+            KeyCode::Char('[') if n > 0 => self.select(vis[(at + n - 1) % n]),
+            KeyCode::Char(']') if n > 0 => self.select(vis[(at + 1) % n]),
             KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < n => {
-                self.active = c as usize - '1' as usize;
+                self.select(vis[c as usize - '1' as usize]);
             }
+            KeyCode::Char('`' | '0') if self.groups.len() > 1 => self.next_group(),
             KeyCode::Esc if !self.overlays.is_empty() => {
                 self.overlays.pop();
             }
@@ -642,6 +734,9 @@ impl<M: Send + 'static> App<M> {
             .map(|v| v.hints())
             .unwrap_or_default();
         hints.extend_from_slice(GLOBAL_HINTS);
+        if self.groups.len() > 1 {
+            hints.push(("` 0", "switch half (env / work)"));
+        }
         let title = match self.views.get(self.active) {
             Some(v) => format!("keys: {}", v.title()),
             None => "keys".to_string(),
@@ -670,11 +765,29 @@ impl<M: Send + 'static> App<M> {
             format!(" {} ", self.title),
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         )];
-        for (i, v) in self.views.iter().enumerate() {
-            if self.tab_divider == Some(i) {
+        for (gi, g) in self.groups.iter().enumerate() {
+            let style = if gi == self.group {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            spans.push(Span::styled(format!("{} ", g.name), style));
+        }
+        if !self.groups.is_empty() {
+            spans.push(Span::styled("▸", Style::default().fg(t.muted)));
+        }
+        let vis = self.visible();
+        let divider = if self.groups.is_empty() {
+            self.tab_divider
+        } else {
+            Some(self.groups[self.group].views.len())
+        };
+        for (n, &i) in vis.iter().enumerate() {
+            let v = &self.views[i];
+            if divider == Some(n) {
                 spans.push(Span::styled("  │", Style::default().fg(t.muted)));
             }
-            let label = format!(" {} {} ", i + 1, v.title());
+            let label = format!(" {} {} ", n + 1, v.title());
             let style = if i == self.active {
                 Style::default()
                     .fg(t.accent)
@@ -811,7 +924,16 @@ fn suspend_and_run<M>(
         anyhow::bail!("tty lost after suspend: {e}");
     }
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
-    terminal.clear()?;
+    // Not `terminal.clear()`: since ratatui 0.30 that asks the terminal
+    // for the cursor position and dies when nothing answers (a pty under
+    // test, some multiplexers). Clear the screen ourselves and blank
+    // both frame buffers so the next draw repaints every cell.
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+    )?;
+    terminal.swap_buffers();
+    terminal.swap_buffers();
     Ok(m)
 }
 
@@ -1181,6 +1303,55 @@ mod tests {
         let job = app.take_suspend().expect("job handed over");
         assert!(app.take_suspend().is_none(), "taken once");
         assert_eq!(job(), 42);
+    }
+
+    #[test]
+    fn tab_groups_number_within_the_visible_half() {
+        let (a, _) = Probe::new("a");
+        let (b, _) = Probe::new("b");
+        let (c, _) = Probe::new("c");
+        let (d, _) = Probe::new("d");
+        let (s, _) = Probe::new("s");
+        let mut app = app_with(vec![a, b, c, d, s]);
+        app.set_groups(
+            vec![
+                TabGroup {
+                    name: "env",
+                    views: vec![0, 1],
+                },
+                TabGroup {
+                    name: "work",
+                    views: vec![2, 3],
+                },
+            ],
+            vec![4],
+        );
+        assert_eq!(app.active(), 0);
+        app.handle(key('3'));
+        assert_eq!(app.active(), 4, "3 is the shared view in the env half");
+        app.handle(key('4'));
+        assert_eq!(app.active(), 4, "no fourth tab in this half");
+        app.handle(key('2'));
+        assert_eq!(app.active(), 1);
+        app.handle(key('`'));
+        assert_eq!(app.group(), 1);
+        assert_eq!(app.active(), 2, "the work half opens on its first tab");
+        app.handle(key('2'));
+        assert_eq!(app.active(), 3);
+        app.handle(key(']'));
+        assert_eq!(app.active(), 4, "shared view follows the half");
+        app.handle(key(']'));
+        assert_eq!(app.active(), 2, "wraps within the half");
+        app.handle(key('0'));
+        assert_eq!(app.group(), 0);
+        assert_eq!(app.active(), 1, "back where the env half was");
+        app.select(3);
+        assert_eq!(app.group(), 1, "selecting a view switches to its half");
+        let bar = format!("{}", app.tab_bar());
+        assert!(
+            bar.contains("work") && bar.contains(" 1 c ") && bar.contains(" 3 s "),
+            "{bar}"
+        );
     }
 
     #[test]

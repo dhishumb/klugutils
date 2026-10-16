@@ -5,6 +5,38 @@ All notable changes to issei are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **The work half** (`` ` `` or `0` switches halves): stories, feature
+  branches and a coding agent, next to the env store.
+  - *Stories*: `a` adds one by Jira key or issue URL and fetches it over
+    the v2 REST API (Cloud API token or Data Center PAT in Settings); with
+    no token the key and URL are stored and your editor opens to paste
+    the text. `n` writes one from scratch, `e` edits, `f` fetches again,
+    `d` removes. `issei story add|list|show|prep|remove` for scripts.
+  - *Repos and branches*: `r` picks the repos a story touches among the
+    stored projects or clones one by URL (then onboards it); `b` puts
+    each on a feature branch (`feature/{key}-{slug}` by default, base =
+    the remote's default branch) after a fetch and fast-forward, refusing
+    dirty trees.
+  - *Agent*: `s` starts an ACP agent (`claude-code-acp`, `gemini --acp`,
+    …) in the first repo with the story, the repo list, the rules, the
+    team's coding standards and matching chunks from kludge's repo index
+    when there is one. The agent tab shows the chat on the left and the
+    activity on the right: plan, tool calls with status, diffs with line
+    counts, files written, stderr. Permission requests are answered with
+    `y` / `Y` / `n` or by *auto approve*; `c` cancels mid-turn; `i`
+    types. The transcript is stored with the story.
+  - *Settings*: Jira URL / user / token / auth, agent command and env,
+    clone dir, branch template, base branch, coding standards, auto
+    approve, kludge db, index chunks. The token is masked.
+  - *kludge*: read-only. On first start issei offers the `acp` agent
+    kludge is configured with; the code index is searched lexically.
+  - The ACP client is written to the protocol: newline-delimited
+    JSON-RPC, the agent's own requests (permission, file read / write)
+    answered, `session/cancel` while a turn runs. `issei fake acp` is a
+    scripted agent for tests.
+- Store schema v2: `stories`, `story_repos`, `story_turns`.
+
 ### Changed
 - **Layout**: the projects list is a sidebar on every project tab (a
   tree of projects and their apps; moving the cursor selects, `Tab`
@@ -49,6 +81,9 @@ All notable changes to issei are recorded here. The format follows
 - The store directory stayed 0755 when the log directory was created
   first (a first TUI start); every store directory is now created or
   tightened to 0700 and the log file is 0600.
+- Coming back from the external editor no longer asks the terminal for
+  the cursor position (ratatui's clear does since 0.30), which killed
+  the TUI under a terminal that does not answer.
 
 ### Changed
 - No CI: the repo is private and teammates clone and build, so the

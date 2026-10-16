@@ -22,6 +22,67 @@ pub struct Config {
     /// Where the project browser (`a`) opens; empty = where issei was
     /// started. Updated every time the browser closes.
     pub browse_dir: String,
+    /// The work half: Jira, git rules, the coding agent.
+    pub work: WorkConfig,
+}
+
+/// Settings of the work half (stories → branches → agent).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkConfig {
+    /// Jira base URL, e.g. `https://acme.atlassian.net`. Empty = no
+    /// API; stories are pasted.
+    pub jira_url: String,
+    /// Cloud: the account email. Server / Data Center with a PAT: unused.
+    pub jira_user: String,
+    /// Cloud API token or Data Center personal access token. Secret.
+    pub jira_token: String,
+    /// `basic` (Cloud: email + API token) or `bearer` (Data Center PAT).
+    pub jira_auth: String,
+    /// The ACP agent command, e.g. `claude-code-acp`.
+    pub agent_command: Vec<String>,
+    /// Extra `KEY=value` pairs for the agent process.
+    pub agent_env: Vec<String>,
+    /// Where repos a story needs are cloned when missing.
+    pub clone_dir: String,
+    /// Branch name; `{key}`, `{KEY}` (lowercase / as is), `{slug}` (from the
+    /// summary), `{type}` (issue type, lowercase), `{user}`.
+    pub branch_template: String,
+    /// The branch to start from; empty = the remote's default branch.
+    pub base_branch: String,
+    /// Coding standards handed to the agent: a path to a markdown file,
+    /// or the text itself.
+    pub standards: String,
+    /// Answer every permission request with "allow" without asking.
+    pub auto_approve: bool,
+    /// kludge's store, for the repo index and the one-time import.
+    /// Empty = `$KLUDGE_DB_PATH` or `~/.kludge/kludge.db`.
+    pub kludge_db: String,
+    /// How many index chunks are attached to the first prompt.
+    pub knowledge_chunks: usize,
+    /// kludge's store was looked at once for agent settings.
+    pub kludge_checked: bool,
+}
+
+impl Default for WorkConfig {
+    fn default() -> Self {
+        Self {
+            jira_url: String::new(),
+            jira_user: String::new(),
+            jira_token: String::new(),
+            jira_auth: "basic".into(),
+            agent_command: vec!["claude-code-acp".into()],
+            agent_env: Vec::new(),
+            clone_dir: String::new(),
+            branch_template: "feature/{key}-{slug}".into(),
+            base_branch: String::new(),
+            standards: String::new(),
+            auto_approve: false,
+            kludge_db: String::new(),
+            knowledge_chunks: 12,
+            kludge_checked: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,6 +141,7 @@ impl Default for Config {
             mask_secrets: true,
             rust_launch_fallback: false,
             browse_dir: String::new(),
+            work: WorkConfig::default(),
         }
     }
 }

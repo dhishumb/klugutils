@@ -129,3 +129,149 @@ fn version_prints() {
         .success()
         .stdout(predicates::str::contains("issei "));
 }
+
+/// A git repo made from the node-single fixture, committed on `main`.
+fn git_fixture(dir: &Path) -> std::path::PathBuf {
+    let repo = dir.join("payments-web");
+    let src = fixture("node-single");
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let t = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy(&e.path(), &t);
+            } else {
+                std::fs::copy(e.path(), t).unwrap();
+            }
+        }
+    }
+    copy(&src, &repo);
+    let git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        String::from_utf8_lossy(&st.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "t"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    repo
+}
+
+#[test]
+fn story_add_from_file_then_prep_cuts_the_branch() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let repo = git_fixture(work.path());
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei().arg("add").arg(&repo).assert().success();
+    let text = work.path().join("story.txt");
+    std::fs::write(
+        &text,
+        "# PAY-7\nAdd refunds to checkout\n\nAs a shopper I want my money back.\n",
+    )
+    .unwrap();
+    // No Jira configured and no file: refused with the hint.
+    issei()
+        .args(["story", "add", "PAY-7"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--from-file"));
+    let out = issei()
+        .args([
+            "story",
+            "add",
+            "pay-7",
+            "--repos",
+            "payments-web",
+            "--from-file",
+        ])
+        .arg(&text)
+        .assert()
+        .success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        s.contains("PAY-7: Add refunds to checkout (1 repo(s))"),
+        "{s}"
+    );
+    issei()
+        .args(["story", "add", "PAY-7", "--from-file"])
+        .arg(&text)
+        .assert()
+        .failure();
+    let out = issei().args(["story", "list"]).assert().success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        s.contains("PAY-7") && s.contains("new") && s.contains("payments-web"),
+        "{s}"
+    );
+
+    let out = issei().args(["story", "prep", "PAY-7"]).assert().success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        s.contains("created feature/pay-7-add-refunds-to-checkout from main"),
+        "{s}"
+    );
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        "feature/pay-7-add-refunds-to-checkout"
+    );
+    let out = issei().args(["story", "show", "PAY-7"]).assert().success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(s.contains("state: prepared"), "{s}");
+    assert!(
+        s.contains("repo: payments-web") && s.contains("feature/pay-7-add-refunds-to-checkout"),
+        "{s}"
+    );
+    assert!(s.contains("As a shopper"), "{s}");
+
+    // A dirty tree refuses a second prep of a new story in the same repo.
+    std::fs::write(repo.join("dirty.txt"), "x").unwrap();
+    let text2 = work.path().join("s2.txt");
+    std::fs::write(&text2, "Second\n").unwrap();
+    issei()
+        .args([
+            "story",
+            "add",
+            "PAY-8",
+            "--repos",
+            "payments-web",
+            "--from-file",
+        ])
+        .arg(&text2)
+        .assert()
+        .success();
+    issei()
+        .args(["story", "prep", "PAY-8"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("uncommitted"));
+    issei()
+        .args(["story", "remove", "PAY-8"])
+        .assert()
+        .success();
+    issei()
+        .args(["story", "remove", "PAY-8"])
+        .assert()
+        .failure();
+}

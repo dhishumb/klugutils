@@ -1,8 +1,11 @@
 # issei — agent instructions
 
-issei (一斉, "all at once") is a single-binary ratatui tool: one SQLite
-store for every project's local/dev/qa/prod env values, plus a launcher
-that brings a selected set of apps up together or not at all.
+issei (一斉, "all at once") is a single-binary ratatui tool with two
+halves: **env**, one SQLite store for every project's local/dev/qa/prod
+env values plus a launcher that brings a selected set of apps up
+together or not at all; **work**, a story (Jira or pasted) → its repos
+on feature branches → an ACP coding agent driven from a chat + activity
+view, transcript stored with the story.
 
 This file is the short contract for anyone editing the code. The README
 says what it does for users; the CHANGELOG says what changed.
@@ -26,7 +29,9 @@ git config core.hooksPath scripts/hooks
 ```
 
 `cargo test` spawns real processes (the hidden `issei fake …`
-subcommand) for the orchestrator tests; they need loopback TCP.
+subcommand) for the orchestrator tests (loopback TCP) and the ACP
+client tests (`issei fake acp`, a scripted agent on stdio); the CLI test
+of `story prep` runs real `git` in a temp repo.
 `.gitignore` rules for build output are anchored (`/target/`, `/debug/`);
 never add a bare name that could match a module or a fixture.
 
@@ -40,7 +45,8 @@ never add a bare name that could match a module or a fixture.
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
 | `launch/` | `plan` → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
 | `debug/` | `launch.json` attach entries (JSONC-tolerant merge), editor hook |
-| `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the four project tabs (`project_detail`, `env_grid`, `debug`, `run` = `launch` + `dashboard`) around the projects tree; `lint`, `settings` and the log view are global |
+| `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the first message), `knowledge` (kludge's chunk index, lexical), `kludge` (its agent settings, read-only) |
+| `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, prepare, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the four project tabs (`project_detail`, `env_grid`, `debug`, `run` = `launch` + `dashboard`) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `lint`, `settings` and the log view are shared by both halves |
 | `cli`, `fake` | subcommands; stand-in apps for tests |
 | `scripts/` | `install.sh`, `release.sh`, `check.sh` (the gate), `hooks/pre-push` |
 
@@ -50,8 +56,9 @@ never add a bare name that could match a module or a fixture.
   list_detail,log_tail,spinner,status_bar}}` are **vendored from
   sono-tui** (`~/source/rust/audio/crates/sono-tui`, MIT). Local edits are
   marked `issei addition` (`Suspend`, `Goto`, `take_overlay`,
-  `quit_guard`, `push_overlay`, `try_recv`); keep them small so upstream
-  fixes can be re-copied.
+  `quit_guard`, `push_overlay`, `try_recv`, `take_suspend`, tab groups:
+  `set_groups` / `TabGroup`, backtick and `0` switch); keep them small
+  so upstream fixes can be re-copied.
 - The UI loop is sync and single-threaded. Engines (the launch
   supervisor, detection threads) reach the UI **only** through
   `UiSender<Msg>`; views share `Rc<RefCell<Workspace>>` and never hand it
@@ -62,8 +69,11 @@ never add a bare name that could match a module or a fixture.
 - The projects sidebar (`views::sidebar::ProjectTab`) is the only place
   that adds, removes or rescans projects, and only the *primary* wrapper
   (the Apps tab) acts on those messages, since every tab sees every
-  message. Selection and focus live in `Workspace` (`sel_project`,
-  `sel_app`, `side`), never in a view.
+  message. The stories sidebar (`views::stories::StoryTab`, primary = the
+  Story tab) is the same for stories; the Agent view alone folds agent
+  events into `Workspace::agent`. Selection and focus live in
+  `Workspace` (`sel_project`, `sel_app`, `side`, `sel_story`, `wside`),
+  never in a view.
 - Views never block: disk, network and child processes belong in an
   engine that posts a `Msg` back. Dialogs opened from a message handler
   go through `take_overlay`.
@@ -80,7 +90,15 @@ never add a bare name that could match a module or a fixture.
 - Secrets: env files 0600; masked in the grid; never logged; never in
   `launch.json` unless `rust_launch_fallback` is on.
 - issei is standalone: borrow code from kludge/sono by **copying**, never
-  by path dependency.
+  by path dependency. Nothing in the work half may require kludge, a
+  particular agent, or Jira access to exist: read what is there, say
+  what is missing.
+- ACP: the agent is a child on stdio, one JSON-RPC message per line (no
+  `Content-Length` framing: kludge and flowsmith got that wrong). Every
+  request the agent sends gets an answer (`session/request_permission`,
+  `fs/read_text_file`, `fs/write_text_file`; the rest `-32601`), and
+  `session/cancel` is a notification sent while the prompt is in flight.
+  Keep `work::acp` free of UI types; the UI sees `AgentEvent`s only.
 
 ## Conventions
 
@@ -88,7 +106,8 @@ never add a bare name that could match a module or a fixture.
 - `main.rs` stays thin; modules by concern (see `src/lib.rs`).
 - Add dependencies only when needed; prefer what is already in the tree.
 - Schema changes: append a migration to `db::MIGRATIONS`, bump
-  `SCHEMA_VERSION`, never edit an applied script.
+  `SCHEMA_VERSION`, never edit an applied script (v2 added the story
+  tables).
 - Tests: fixtures under `tests/fixtures/`; views are tested headlessly
   with `TestBackend` (`tests/views.rs`); the orchestrator against
   `issei fake` (`tests/orchestrator.rs`).

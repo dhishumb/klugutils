@@ -44,15 +44,38 @@ issei runs the project's own tools; it installs nothing:
 - Rust apps: `cargo`. Debug mode attaches `codelldb` / lldb by pid.
 - Locust: `locust` (via `uv run` when a `pyproject.toml` is near).
 
+## What the work half needs
+
+All optional; issei says in place what is missing.
+
+- `git` on `PATH` (branches, clones). Credentials come from your git
+  setup; issei never prompts for them (`GIT_TERMINAL_PROMPT=0`), so a
+  clone that needs a password fails fast instead of hanging.
+- A coding agent that speaks ACP on stdio, set as *work: agent command*
+  in Settings. The usual one:
+
+  ```sh
+  npm i -g @zed-industries/claude-code-acp   # then run `claude` once to log in
+  ```
+
+  `gemini --acp` and `codex-acp` work the same way. The agent brings its
+  own model access; issei holds no model keys.
+- Jira: an API token (Cloud: id.atlassian.com → API tokens, with your
+  email as *jira user*) or a Data Center personal access token (*jira
+  auth* = `bearer`). Without one, stories are pasted into your editor.
+- kludge, if you use it: `~/.kludge/kludge.db` is read for its agent
+  settings (offered once) and its repo index. Never required.
+
 ## Where things live
 
 `~/.config/issei/` (override with `ISSEI_HOME`):
 
 | Path | What |
 |---|---|
-| `issei.db` | the store: settings, projects, apps, env values, run history |
+| `issei.db` | the store: settings, projects, apps, env values, run history, stories, branches, agent transcripts |
 | `launch/<project>.json` | last generated debug attach config |
 | `logs/issei.log` | the tool's own log |
+| `tmp/` | editor round-trip files (deleted after each) |
 
 ## Troubleshooting
 
@@ -75,3 +98,14 @@ issei runs the project's own tools; it installs nothing:
 - **The editor opens but the grid never updates** — GUI editors must
   block until you close the file: `code --wait`, `cursor --wait`. Set the
   editor args in Settings (default `--wait {files}` for `code`).
+- **"agent `claude-code-acp` is not on PATH"** — install it (above) or
+  change *work: agent command* in Settings; issei runs the agent with
+  the same `PATH` as the shell you started it from.
+- **"the agent wants you to log in first"** — run the agent's own CLI
+  once outside issei (`claude` for claude-code-acp) and log in.
+- **"Jira refused the credentials (HTTP 401)"** — Cloud needs *jira auth*
+  `basic` with your email and an API token; Data Center needs `bearer`
+  with a PAT. A URL from another site than *jira url* is fetched from
+  that site.
+- **"has N uncommitted change(s)"** on `b` — issei never stashes for you;
+  commit or stash, then press `b` again.

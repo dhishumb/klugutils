@@ -1,6 +1,7 @@
 //! The screens. Each holds a clone of the shared [`Workspace`] handle
 //! and a `UiSender<Msg>` for dialogs; none blocks.
 
+pub mod agent;
 pub mod browse;
 pub mod dashboard;
 pub mod debug;
@@ -12,6 +13,8 @@ pub mod project_detail;
 pub mod run;
 pub mod settings;
 pub mod sidebar;
+pub mod stories;
+pub mod story;
 
 use ratatui::{
     Frame,
@@ -40,6 +43,56 @@ pub const SETTINGS: usize = 5;
 pub const LOGS: usize = 6;
 /// How many leading tabs are project tabs.
 pub const PROJECT_TABS: usize = 4;
+/// The work half: pushed after the global tabs.
+pub const STORY: usize = 7;
+pub const AGENT: usize = 8;
+
+/// Word-wrap `text` to `width` columns (paragraph breaks kept; a word
+/// longer than the width is cut).
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        let mut w = 0usize;
+        for word in para.split(' ') {
+            let ww = crate::tui::text::width(word);
+            if ww > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                let mut chunk = String::new();
+                let mut cw = 0;
+                for c in word.chars() {
+                    let c_w = crate::tui::text::width(&c.to_string());
+                    if cw + c_w > width {
+                        out.push(std::mem::take(&mut chunk));
+                        cw = 0;
+                    }
+                    chunk.push(c);
+                    cw += c_w;
+                }
+                line = chunk;
+                w = cw;
+                continue;
+            }
+            if w == 0 {
+                line.push_str(word);
+                w = ww;
+            } else if w + 1 + ww <= width {
+                line.push(' ');
+                line.push_str(word);
+                w += 1 + ww;
+            } else {
+                out.push(std::mem::take(&mut line));
+                line.push_str(word);
+                w = ww;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
 
 /// Draw the workspace notice on the last row of `area` (if any) and
 /// return the rest.

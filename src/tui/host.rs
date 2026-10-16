@@ -7,10 +7,12 @@ use tracing_subscriber::prelude::*;
 
 use crate::tui::{
     App, EventBus, RunOpts, Theme, TuiLogLayer,
+    app::TabGroup,
     msg::Msg,
     views::{
-        PROJECT_TABS, debug::DebugView, env_grid::EnvGridView, lint::LintView,
-        project_detail::ProjectView, run::RunTab, settings::SettingsView, sidebar::ProjectTab,
+        AGENT, PROJECT_TABS, STORY, agent::AgentView, debug::DebugView, env_grid::EnvGridView,
+        lint::LintView, project_detail::ProjectView, run::RunTab, settings::SettingsView,
+        sidebar::ProjectTab, stories::StoryTab, story::StoryView,
     },
     widgets::LogView,
     workspace::Workspace,
@@ -56,7 +58,33 @@ pub fn run_tui() -> anyhow::Result<()> {
     app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(LogView::new("logs")));
+    // The work half: the stories sidebar around the story and the agent.
+    app.push_view(Box::new(StoryTab::new(
+        ws.clone(),
+        tx.clone(),
+        Box::new(StoryView::new(ws.clone(), tx.clone())),
+        true,
+    )));
+    app.push_view(Box::new(StoryTab::new(
+        ws.clone(),
+        tx.clone(),
+        Box::new(AgentView::new(ws.clone(), tx.clone())),
+        false,
+    )));
     app.set_tab_divider(PROJECT_TABS);
+    app.set_groups(
+        vec![
+            TabGroup {
+                name: "env",
+                views: (0..PROJECT_TABS).collect(),
+            },
+            TabGroup {
+                name: "work",
+                views: vec![STORY, AGENT],
+            },
+        ],
+        (PROJECT_TABS..STORY).collect(),
+    );
     tracing::info!(
         "issei {} — store {}",
         env!("CARGO_PKG_VERSION"),
@@ -69,6 +97,45 @@ pub fn run_tui() -> anyhow::Result<()> {
             ws.clone(),
             tx.clone(),
         )));
+    }
+    // kludge on this machine: offer its agent once, then never ask again.
+    if !ws.borrow().cfg.work.kludge_checked {
+        let path = crate::work::knowledge::kludge_db_path(&ws.borrow().cfg.work.kludge_db);
+        match crate::work::kludge::agents(&path) {
+            Ok(Some(agents)) if crate::work::kludge::pick(&agents).is_some() => {
+                let a = crate::work::kludge::pick(&agents).unwrap().clone();
+                let tx2 = tx.clone();
+                app.push_overlay(Box::new(crate::tui::widgets::Confirm::new(
+                    "kludge found",
+                    format!(
+                        "kludge's store at {} knows the agent `{}` ({}). Use it as issei's agent command?",
+                        path.display(),
+                        a.name,
+                        a.command.join(" ")
+                    ),
+                    false,
+                    tx2,
+                    move |yes| {
+                        Some(crate::tui::msg::Msg::Confirm(
+                            crate::tui::msg::ConfirmId::KludgeImport {
+                                command: a.command.clone(),
+                                env: a.env.clone(),
+                            },
+                            yes,
+                        ))
+                    },
+                )));
+            }
+            Ok(_) => {
+                let mut w = ws.borrow_mut();
+                let mut cfg = w.cfg.clone();
+                cfg.work.kludge_checked = true;
+                if cfg.save(&w.db).is_ok() {
+                    w.cfg = cfg;
+                }
+            }
+            Err(e) => tracing::warn!("kludge store: {e}"),
+        }
     }
     // A crashed run left `.env` files replaced: offer to put them back.
     if let Ok(open) = ws.borrow().db.runs_open()

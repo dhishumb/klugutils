@@ -333,6 +333,10 @@ impl View<Msg> for ProjectTab {
         self.pending.take().or_else(|| self.inner.take_overlay())
     }
 
+    fn take_suspend(&mut self) -> Option<crate::tui::app::SuspendJob<Msg>> {
+        self.inner.take_suspend()
+    }
+
     fn quit_guard(&self) -> Option<String> {
         self.inner.quit_guard()
     }

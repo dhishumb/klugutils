@@ -2,11 +2,14 @@
 
 一斉 — "all at once".
 
-One place for every project's `local` / `dev` / `qa` / `prod` env values,
-and a launcher that brings a set of apps up together or not at all.
+Two halves in one TUI. **env**: one place for every project's `local` /
+`dev` / `qa` / `prod` env values, and a launcher that brings a set of
+apps up together or not at all. **work**: a Jira story in, its repos on
+feature branches, and a coding agent (over ACP) doing the story while
+you watch and steer.
 
 ```
- issei   1 apps   2 env   3 debug   4 run   │  5 lint   6 settings   7 logs
+ issei env work ▸  1 apps   2 env   3 debug   4 run   │  5 lint   6 settings   7 logs
 ┌ projects ────────┐┌ payments — apps ───────────────────────────────────────┐
 │▾ payments      2 ││    app      kind    role     dir       port       run  │
 │    api         │ ││on  api      python  service  api       PORT=8000  uv … │
@@ -16,7 +19,19 @@ and a launcher that brings a set of apps up together or not at all.
 
 The projects list is always on the left; the tabs on its right belong to
 the selected project (apps, env, debug, run). Lint, settings and logs are
-global.
+global. `` ` `` (or `0`) switches to the work half, where the stories list
+takes the left and the tabs are *story* and *agent*:
+
+```
+ issei env work ▸  1 story   2 agent   │  3 lint   4 settings   5 logs
+┌ stories ────────┐┌ claude-code-acp — working…  turn 2 ┐┌ plan ──────────────────┐
+│◉ PAY-12  Add re…││you    sent PAY-12: the story, 2 re…││✓ read the handlers     │
+│○ PAY-15  Fix lo…││agent  I'll start with the API…     ││▸ add the refund route  │
+│                 ││you    use the existing Money type  │├ activity  3 file(s) ───┤
+│                 ││agent  Done. Changed:…▏             ││edit  Edit refunds.rs   │
+│                 │├ i to type ─────────────────────────┤│  ± src/refunds.rs (+41)│
+└─────────────────┘└────────────────────────────────────┘└────────────────────────┘
+```
 
 - **Onboard** a repo from inside the TUI: `a` opens a directory browser
   (it starts where you launched issei, or where you left it), each
@@ -42,6 +57,22 @@ global.
   (Rust binaries are built with symbols and exposed by pid), and issei
   writes `attach` entries into `.vscode/launch.json`. VS Code and nvim-dap
   both read that file.
+- **Work a story** (the work half). `a` adds a story by Jira key or issue
+  URL and fetches it (an API token in Settings), or opens your editor to
+  paste the text when there is no API; `n` writes one from scratch. `r`
+  picks the repos it touches among your projects, or clones one by URL.
+  `b` puts every repo on a feature branch cut from an up-to-date base
+  (`feature/{key}-{slug}` by default; dirty trees are refused). `s`
+  starts the coding agent on the first repo with the story, the repo
+  list, the rules, your coding standards and, when kludge has indexed
+  the repo, the chunks of it that talk about the same things. The agent
+  tab streams the conversation on the left and everything the agent does
+  on the right: its plan, each tool call as it runs, diffs with line
+  counts, files written, its stderr. Permission requests show up as a box
+  (`y` allow, `Y` always, `n` reject; or *auto approve* in Settings);
+  `c` cancels a turn mid-way, `i` types the next message. The transcript
+  is stored with the story, so it survives restarts and travels with the
+  database.
 
 ## Install
 
@@ -71,7 +102,14 @@ moves the keyboard between the list and the tab's content.
 | **3 debug** | editor, debug ports, the selected app's debugger fields, the `launch.json` entries (`w` writes them now) |
 | **4 run** | pick apps, env and mode; pre-flight; then the running set with its output |
 | **5 lint** | hygiene findings across every project; Enter jumps to the cell |
-| **6 settings** | everything else: timeouts, sample names, masking |
+| **6 settings** | everything else: timeouts, sample names, masking, and the work half's Jira / agent / git rules |
+
+In the work half (`` ` ``):
+
+| Tab | What |
+|---|---|
+| **1 story** | the selected story's text, state and repos with their branches; `r` repos, `b` branches, `s` start the agent, `e` edit the text, `f` fetch again, `x` done |
+| **2 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 
 `?` shows the keys of the current tab. Plain keys only, no Alt/Ctrl
 chords (except Ctrl-C to quit), so it works under zellij and tmux.
@@ -84,6 +122,9 @@ issei import payments api --env qa secrets.env   # merge a file (or `-` for stdi
 issei lint                      # env hygiene across every project; exit 1 on errors
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything
 issei restore                   # put back .env files a crashed run left behind
+issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
+issei story prep PAY-12         # every repo onto its feature branch
+issei story list | show PAY-12 | remove PAY-12
 ```
 
 ## How a launch works
@@ -134,19 +175,62 @@ On macOS, attaching lldb to a process needs Developer Tools access (the
 one-time prompt, or `DevToolsSecurity -enable`). If attach is refused,
 enable *rust launch fallback* in Settings to also get a `launch` entry.
 
+## The work half: Jira, branches, the agent
+
+**Jira.** Settings → *work: jira url* (`https://acme.atlassian.net` or
+your server), *jira user* (Cloud: the account email) and *jira token*
+(a Cloud API token from id.atlassian.com, or a Data Center personal
+access token with *jira auth* = `bearer`). issei calls the v2 REST API,
+which works on Cloud and Server alike, and keeps the summary,
+description, status and type. Without a token a story is still a story:
+`a` stores the key and URL and opens your editor to paste the text.
+
+**Branches.** Every repo a story touches is a stored project (the env
+half's list), so the same repo serves both halves. *branch template*
+takes `{key}` (lowercase), `{KEY}`, `{slug}` (from the summary),
+`{type}` (the issue type) and `{user}`; *base branch* is where features
+start from (empty = the remote's default). `b` fetches, fast-forwards the
+base and creates the branch, or checks it out if it exists; a dirty tree
+or a base that cannot fast-forward stops it with the reason. Missing
+repos are cloned under *clone dir* and onboarded on the spot.
+
+**The agent.** issei is an [ACP](https://agentclientprotocol.com) client:
+*agent command* is any agent that speaks it on stdio, e.g.
+`claude-code-acp` (`npm i -g @zed-industries/claude-code-acp`),
+`gemini --acp`, `codex-acp`. Extra `KEY=value` pairs go in *agent env*.
+The agent runs in the first repo's directory with the branch already
+checked out; the first message carries the story, every repo path and
+branch, a few rules (stay on the branch, do not commit or push unless
+asked, run the tests, report file by file), your *coding standards* (a
+markdown file or text), and up to *index chunks* snippets from kludge's
+repo index. File reads and writes the agent asks the client for are done
+by issei; everything else is the agent's own tooling and arrives as
+permission requests you answer in the agent tab.
+
+**kludge.** If `~/.kludge/kludge.db` exists (or *work: kludge db* points
+at one), issei reads it and never writes: on first start it offers the
+`acp` agent kludge is configured with, and at every `s` it looks for the
+repo in kludge's code index and ranks the stored chunks by term overlap
+with the story (no vector search: that would need kludge's embedding
+model). Nothing in the work half needs kludge, claude-code-acp or any
+other tool to be installed; what is missing is said in place.
+
 ## Where things live
 
 `~/.config/issei/` (override with `ISSEI_HOME`):
 
 | Path | What |
 |---|---|
-| `issei.db` | the store: settings, projects, apps, env values, run history |
+| `issei.db` | the store: settings, projects, apps, env values, run history, stories, their repos and branches, agent transcripts |
 | `launch/<project>.json` | the last generated attach configs |
 | `logs/issei.log` | the tool's own log (`ISSEI_LOG=debug` for more) |
 
 The store is a 0600 file in a 0700 directory and prod values sit in it in
-plaintext; secrets are masked in the grid and never logged. Keep the
-directory out of backups you would not trust with your `.env` files.
+plaintext, as does the Jira token; secrets are masked in the grid and in
+Settings and never logged. Keep the directory out of backups you would
+not trust with your `.env` files. The agent sees the repos you point it
+at and whatever its own tools can reach; *auto approve* removes the one
+prompt standing between it and an edit.
 
 ## Development
 
