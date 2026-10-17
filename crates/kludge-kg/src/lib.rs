@@ -11,12 +11,14 @@
 //! [`index`] and [`walk`] under their old paths).
 
 pub mod chunk;
+pub mod code_links;
 pub mod edges;
 pub mod embedder;
 pub mod hub;
 pub mod hybrid;
 pub mod index;
 pub mod manifests;
+pub mod neighbourhood;
 pub mod symbols;
 pub mod walk;
 
@@ -28,4 +30,7 @@ pub use edges::{DEP, DEPENDS, Edge, SymbolId, USES};
 pub use embedder::{Embedder, HashEmbedder};
 pub use hub::{Dep, REPOS_TABLE, RepoHub, watch_targets};
 pub use index::{Hit, INDEX_VERSION, Index, IndexProgress, IndexStats};
+pub use neighbourhood::{
+    Neighbourhood, NeighbourhoodOpts, NoteHit, NoteRef, Packed, Section, SectionKind, est_tokens,
+};
 pub use symbols::{Lang, Symbol, SymbolKind, lang_of, scan};

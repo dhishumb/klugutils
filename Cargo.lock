@@ -3725,6 +3725,7 @@ version = "5.1.0"
 dependencies = [
  "crossterm",
  "kludge-config",
+ "kludge-kg",
  "kludge-profiles",
  "ratatui",
  "serde_json",

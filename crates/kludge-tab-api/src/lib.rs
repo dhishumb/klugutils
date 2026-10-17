@@ -17,7 +17,8 @@ use std::sync::{Arc, RwLock};
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
-pub mod code_links;
+/// `notes/code_links` (owned by kludge-kg since 5.2; the same paths).
+pub use kludge_kg::code_links;
 pub mod cursor;
 pub mod form;
 pub mod leader;

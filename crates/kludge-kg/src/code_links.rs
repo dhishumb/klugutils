@@ -1,8 +1,9 @@
 //! `notes/code_links`: which notes link which code, the contract between
 //! the Notes tab (the writer: rebuilt whole whenever it rebuilds its
-//! backlinks) and the Editor (the reader: `<leader> t n`, the
-//! end-of-line `N notes`) - two tab crates that never depend on each
-//! other. Pure: the key / value encoding and the lookup; each side does
+//! backlinks), the Editor (the reader: `<leader> t n`, the end-of-line
+//! `N notes`), `kludge kg links` and the neighbourhood builder
+//! ([`crate::neighbourhood`]). Lives here since 5.2 so the index can read
+//! it; `kludge_tab_api::code_links` re-exports it. Pure: the key / value encoding and the lookup; each side does
 //! its own store I/O.
 //!
 //! Key: `repo \0 path \0 symbol` (`repo` as the link wrote it, or empty;
@@ -12,7 +13,7 @@
 //! rebuild, so a reader polls one row, never the table.
 //!
 //! The cross-tab targets live here too: `new:decision:<repo>:<path>#<symbol>`
-//! and `note:<id>:<line>` ([`crate::TabAction::OpenTabAt`] to the Notes tab).
+//! and `note:<id>:<line>` (`TabAction::OpenTabAt` to the Notes tab).
 
 /// The KV table.
 pub const TABLE: &str = "notes/code_links";
