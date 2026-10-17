@@ -34,6 +34,11 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             print_help();
             Ok(())
         }
+        // `kludge notes add --help` / `import -h`: the help, not an error.
+        Some("import") | Some("add") if wants_help(&args[1..]) => {
+            print_help();
+            Ok(())
+        }
         Some("import") => {
             let (dir, opts) = parse_import(&args[1..])?;
             import(rt, &dir, &opts)
@@ -194,6 +199,14 @@ pub(crate) fn decision_writer(
     )
 }
 
+/// A subcommand's first argument asks for the help text.
+fn wants_help(rest: &[String]) -> bool {
+    matches!(
+        rest.first().map(String::as_str),
+        Some("--help") | Some("-h") | Some("help")
+    )
+}
+
 /// `--title <t> [--template <name>] [--link <l>]... [--tag <t>]...
 /// [--category <c>] [--body-file <f>|-]` (`-` reads `stdin`).
 fn parse_add(
@@ -297,6 +310,15 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_and_import_help_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(wants_help(&a(&["--help"])));
+        assert!(wants_help(&a(&["-h", "x"])));
+        assert!(!wants_help(&a(&["--title", "t"])));
+        assert!(!wants_help(&a(&[])));
+    }
 
     #[test]
     fn import_args_parse() {
