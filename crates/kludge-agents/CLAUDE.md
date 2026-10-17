@@ -136,7 +136,13 @@ off the chat lock; it is no longer part of `pick_targets`.
 ## RAG for chat turns (shipped)
 
 `kludge-core::chat::rag_attachment` (in `prepare_turn`, on a worker):
-the best `[chat] rag_top_k` (3) hybrid hits for a `help`-role turn,
-recency-blended on top of the fused rank, as one attachment cut to
-`[chat] rag_budget_tokens` (2000, chars / 3.5). See
+the neighbourhood of a `help`-role turn (`[chat] rag_top_k` (3) hybrid
+hits, recency-blended on top of the fused rank, plus the notes, the
+definitions and the hubs around them), packed cheapest-first to `[chat]
+rag_budget_tokens` (2000, chars / 3.5) as one attachment (K3). The
+coder prompts take the same pack: `PromptInputs::context` /
+`StepPromptInputs::context` (`[coder] plan_budget_tokens` /
+`step_budget_tokens`) replace the per-hit snippets when non-empty.
+`AgentManager::prompt_framed` appends a one-send framing to the agent's
+system prompt (`!design`, `!why --explain`). See
 `docs/guides/indexing.md`.

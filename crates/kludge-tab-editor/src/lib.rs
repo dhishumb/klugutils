@@ -48,6 +48,7 @@ mod lsp_ui;
 mod note_links;
 mod pass2;
 mod preview;
+mod why;
 use daily::{EDITOR_BLOCK_HERE, EDITOR_LSP_PICKER_HERE, EDITOR_RENAME_HERE, prep, same_line};
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
 use lsp_ui::{PickItem, PickOutcome, Picker};
@@ -2608,6 +2609,8 @@ impl Tab for EditorTab {
                 // linking it (`note_links.rs`).
                 KeyCode::Char('d') => self.decision_here(),
                 KeyCode::Char('n') => self.notes_here(),
+                // K3: `!why` on the symbol here, in this session's chat.
+                KeyCode::Char('w') => self.why_here(),
                 KeyCode::Esc => self.set_status("test/ship cancelled".into(), StatusKind::Info),
                 _ => self.set_status("test/ship cancelled".into(), StatusKind::Info),
             }
@@ -3470,6 +3473,7 @@ impl Tab for EditorTab {
                 bindings: vec![
                     ("<leader> t d", "A decision note for the symbol under the cursor (the innermost: a method before its class; the file when none): the Notes tab opens the decision template with [[repo:path#symbol]] filled in, tagged decision and repo:<name>"),
                     ("<leader> t n", "The notes linking the symbol under the cursor, then its file (the notes/code_links table the Notes tab writes); Enter opens the note at the linking line"),
+                    ("<leader> t w", "Why this symbol is so: the chat's !why on the symbol under the cursor (repo:path#qualname; the file when none) - the notes linking it, the notes naming it, its uses edges and the commits touching it"),
                     ("[editor] note_links", "true: `2 notes`, dim, at the end of a linked definition line (looked up on open and when the notes change, never per keystroke; line blame takes the slot while on)"),
                 ],
             },
@@ -3866,6 +3870,11 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "<leader> t n",
         "notes here",
         "The notes linking the symbol under the cursor, then its file, in a picker; Enter opens one at its line",
+    ),
+    (
+        "<leader> t w",
+        "why this",
+        "The chat's !why card for the symbol under the cursor (the file when none): decisions, notes, uses, commits",
     ),
     (
         "<leader> t c / t f",
@@ -4300,6 +4309,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("t t", "selection to terminal"),
     ("t d", "decision note here"),
     ("t n", "notes linking here"),
+    ("t w", "why this symbol"),
 ];
 
 
@@ -8124,7 +8134,7 @@ mod which_key_tests {
         let sheet = leader_sheet(' ', false, leader_level(false, false, false, true).unwrap());
         assert_eq!(sheet.level, "leader/t");
         let ks = keys(&sheet);
-        for want in ["s", "c", "f", "p", "a", "t", "d", "n"] {
+        for want in ["s", "c", "f", "p", "a", "t", "d", "n", "w"] {
             assert!(ks.contains(&want), "`t {want}` missing from {ks:?}");
         }
     }

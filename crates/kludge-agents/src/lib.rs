@@ -310,6 +310,20 @@ impl AgentManager {
         ctx: Option<ChatContext>,
         attachments: Vec<Attachment>,
     ) -> Result<&Session, String> {
+        self.prompt_framed(agent_name, model_override, text, ctx, attachments, None)
+    }
+
+    /// Like `prompt_with_model`, with `framing` appended to the system
+    /// prompt for this one send (the chat's `!design` / `!why --explain`).
+    pub fn prompt_framed(
+        &mut self,
+        agent_name: &str,
+        model_override: Option<&str>,
+        text: String,
+        ctx: Option<ChatContext>,
+        attachments: Vec<Attachment>,
+        framing: Option<&str>,
+    ) -> Result<&Session, String> {
         let cfg_ref = self.config.agent(agent_name);
         let base_prompt = cfg_ref.and_then(|a| a.system_prompt.clone());
         let wants_help = cfg_ref
@@ -323,6 +337,11 @@ impl AgentManager {
                 _ => Some(help.clone()),
             },
             _ => base_prompt,
+        };
+        let system_prompt = match (system_prompt, framing) {
+            (Some(base), Some(f)) if !base.trim().is_empty() => Some(format!("{base}\n\n{f}")),
+            (_, Some(f)) => Some(f.to_string()),
+            (base, None) => base,
         };
 
         // Decide whether the cached session can serve this prompt or

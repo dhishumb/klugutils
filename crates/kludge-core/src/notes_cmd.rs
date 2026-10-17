@@ -165,6 +165,35 @@ pub(crate) fn hub_hook(
     })
 }
 
+/// The chat's `!design` decision-note writer: `add_note` with the
+/// `decision` template over the store (the body replaces the template's
+/// text). Embeds: the chat calls it on a worker.
+pub(crate) fn decision_writer(
+    kv: Arc<dyn KvStore>,
+    vec: Arc<dyn VectorStore>,
+    embed: Arc<EmbeddingClient>,
+    rt: tokio::runtime::Handle,
+) -> crate::chat::NoteWriter {
+    Arc::new(
+        move |title: &str,
+              body: &str,
+              links: &[String],
+              tags: &[String],
+              cfg: &kludge_config::NotesConfig| {
+            let store = NoteStore::new(kv.clone(), vec.clone(), embed.clone(), rt.clone());
+            let req = NewNote {
+                title: title.to_string(),
+                template: Some("decision".into()),
+                links: links.to_vec(),
+                tags: tags.to_vec(),
+                category: None,
+                body: Some(body.to_string()),
+            };
+            add_note(&store, &req, cfg)
+        },
+    )
+}
+
 /// `--title <t> [--template <name>] [--link <l>]... [--tag <t>]...
 /// [--category <c>] [--body-file <f>|-]` (`-` reads `stdin`).
 fn parse_add(

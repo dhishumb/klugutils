@@ -34,6 +34,19 @@ use crate::config_hub::ConfigHub;
 use crate::rules::{Rules, Severity, UserRules};
 use kludge_tab_api::{Attachment, ChatContext, SessionCtx};
 
+mod kg;
+#[cfg(test)]
+pub(crate) use kg::sample_why_card;
+
+/// System framing of a `!design` turn.
+const DESIGN_FRAMING: &str = "You are asked a design question about the user's codebase. \
+    Give the options with their trade-offs against this codebase; name the repo, symbol or \
+    decision note each option leans on; end with a one-line recommendation.";
+
+/// System framing of a `!why <symbol> --explain` turn.
+const WHY_FRAMING: &str =
+    "Explain why this code is the way it is, citing the decisions and commits.";
+
 const TREE_TRANSCRIPTS: &str = "chat/transcripts";
 const CTX_OUTPUT_LIMIT: usize = 32 * 1024;
 
@@ -140,6 +153,12 @@ pub struct ChatView {
     /// (`!ship --commit|--pr` -> `TabAction::ShipPipeline`); the session
     /// loop takes it off the lock.
     posted_action: Option<kludge_tab_api::TabAction>,
+
+    /// `!design` / `!why` state of this terminal (`chat/kg.rs`): the
+    /// neighbourhood building, the counts waiting for `y`, the turn sent,
+    /// the save offer, the cards building. Per view: the question and the
+    /// keyboard that answers the confirm are this terminal's.
+    kg: kg::ViewKg,
 }
 
 impl ChatView {
@@ -203,6 +222,7 @@ impl ChatView {
             || !self.pending_prompts.is_empty()
             || self.agent_kickoff.is_some()
             || self.pending_ps.is_some()
+            || self.kg.has_pending_work()
     }
 }
 
@@ -268,7 +288,29 @@ pub struct ChatPane {
 
     /// Process / system snapshot source for `@p`.
     sysmon: Arc<crate::sysmon::SysMonitor>,
+
+    /// Tracked turns that finished, newest last (`(turn, answer)`;
+    /// `None` = it failed or timed out): a view that sent one (`!design`)
+    /// finds its answer here on its tick. Capped at `FINISHED_TURNS`.
+    finished_turns: std::collections::VecDeque<(u64, Option<String>)>,
+    /// Writes `!design`'s decision note (with the Notes tab built in).
+    note_writer: Option<NoteWriter>,
+    /// The vector store holding `notes/items` (`!why`'s note titles and
+    /// decision bodies), read on its worker.
+    notes_vec: Option<Arc<dyn kludge_storage::VectorStore>>,
 }
+
+/// How many finished tracked turns the pane remembers.
+const FINISHED_TURNS: usize = 32;
+
+/// Writes a decision note (`notes_cmd::decision_writer`, set by
+/// `Services` with the Notes tab built in): `(title, body, links, tags,
+/// [notes])` -> the note's id. Blocks on the embedder: workers only.
+pub(crate) type NoteWriter = Arc<
+    dyn Fn(&str, &str, &[String], &[String], &kludge_config::NotesConfig) -> Result<String, String>
+        + Send
+        + Sync,
+>;
 
 struct InFlightTurn {
     started: std::time::Instant,
@@ -280,6 +322,11 @@ struct InFlightTurn {
     /// fallback instead of re-embedding under the chat lock.
     rag: Option<Attachment>,
     fallback_attempted: bool,
+    /// Non-zero: a view waits for this turn's answer (`finished_turns`).
+    turn: u64,
+    /// Extra system framing (`!design`, `!why --explain`), kept for a
+    /// timeout fallback.
+    framing: Option<&'static str>,
 }
 
 /// A composed turn waiting on its worker-side preparation.
@@ -318,14 +365,24 @@ struct PrepareJob {
 struct AgentKickoff {
     utterance: String,
     repo_root: PathBuf,
-    rx: std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>>,
+    rx: std::sync::mpsc::Receiver<Result<Retrieved, String>>,
 }
 
 /// A coder step waiting on its retrieval.
 struct StepRetrieval {
     run_id: String,
     step_index: usize,
-    rx: std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>>,
+    rx: std::sync::mpsc::Receiver<Result<Retrieved, String>>,
+}
+
+/// A coder retrieval: the hits (the `agent run | ...` rows) and the
+/// neighbourhood packed to the prompt's budget.
+struct Retrieved {
+    hits: Vec<kludge_agents::index::Hit>,
+    /// `Packed::text()`; empty when nothing fitted.
+    context: String,
+    /// `Packed::summary()`.
+    summary: String,
 }
 
 struct CtxJob {
@@ -689,6 +746,9 @@ impl ChatPane {
             session_usage: Usage::default(),
             sysmon,
             embed,
+            finished_turns: std::collections::VecDeque::new(),
+            note_writer: None,
+            notes_vec: None,
         };
         chat.refresh_embeddings();
         chat.notify_in_flight_runs();
@@ -811,6 +871,7 @@ impl ChatPane {
         self.drain_manual_index_jobs();
         self.drain_timeouts();
         self.drain_coder_test();
+        self.drain_kg(view);
     }
 
     pub fn render(
@@ -1038,6 +1099,11 @@ impl ChatPane {
         if !key.is_press() {
             return;
         }
+        // `!design`'s confirm / save offer, this view's: `y` answers,
+        // anything else cancels (and is handled as usual after).
+        if self.kg_confirm_key(key.code, view) {
+            return;
+        }
         if let Some(run) = self.coder_run.as_ref()
             && matches!(run.phase, CoderRunPhase::AwaitingConfirm)
             && view.input.is_empty()
@@ -1159,7 +1225,12 @@ impl ChatPane {
                 AgentEvent::Done { usage } => {
                     self.finalize_assistant(&agent, usage);
                     self.muted.remove(&agent);
-                    self.in_flight.remove(&agent);
+                    if let Some(t) = self.in_flight.remove(&agent)
+                        && t.turn != 0
+                    {
+                        let answer = self.last_finalized_body(&agent);
+                        self.finish_turn(t.turn, answer);
+                    }
                     self.handle_broadcast_finish(&agent);
                     self.try_finalize_coder(&agent);
                 }
@@ -1167,7 +1238,11 @@ impl ChatPane {
                 AgentEvent::Error(e) => {
                     self.finalize_assistant(&agent, None);
                     self.muted.remove(&agent);
-                    self.in_flight.remove(&agent);
+                    if let Some(t) = self.in_flight.remove(&agent)
+                        && t.turn != 0
+                    {
+                        self.finish_turn(t.turn, None);
+                    }
                     self.transcript.push(Entry::Error(format!("{agent}: {e}")));
                     self.handle_broadcast_finish(&agent);
                 }
@@ -1736,6 +1811,8 @@ impl ChatPane {
                     attachments: attachments.clone(),
                     rag: rag.clone(),
                     fallback_attempted: false,
+                    turn: 0,
+                    framing: None,
                 },
             );
         }
@@ -1778,15 +1855,32 @@ impl ChatPane {
         self.finalize_assistant(agent, None);
         self.handle_broadcast_finish(agent);
 
+        let tracked = turn.turn;
+        if !self.timeout_fallback(agent, turn) && tracked != 0 {
+            self.finish_turn(tracked, None);
+        }
+    }
+
+    /// Record a tracked turn's end (`answer` `None`: it failed) for the
+    /// view waiting on it.
+    fn finish_turn(&mut self, turn: u64, answer: Option<String>) {
+        self.finished_turns.push_back((turn, answer));
+        while self.finished_turns.len() > FINISHED_TURNS {
+            self.finished_turns.pop_front();
+        }
+    }
+
+    /// Re-send a timed-out turn to `[router] fallback`; whether it went.
+    fn timeout_fallback(&mut self, agent: &str, turn: InFlightTurn) -> bool {
         if turn.fallback_attempted {
-            return;
+            return false;
         }
         let fallback = self.config.router.fallback.clone();
         if fallback.is_empty() || fallback == agent {
-            return;
+            return false;
         }
         if self.config.agent(&fallback).is_none() {
-            return;
+            return false;
         }
         self.transcript.push(Entry::System(format!(
             "  -> falling back to {fallback}"
@@ -1804,15 +1898,17 @@ impl ChatPane {
         {
             fb_atts.push(rag.clone());
         }
-        if let Err(e) = self.agents.prompt(
+        if let Err(e) = self.agents.prompt_framed(
             &fallback,
+            None,
             turn.text.clone(),
             turn.ctx.clone(),
             fb_atts,
+            turn.framing,
         ) {
             self.transcript
                 .push(Entry::Error(format!("fallback: {e}")));
-            return;
+            return false;
         }
         self.in_flight.insert(
             fallback,
@@ -1824,8 +1920,11 @@ impl ChatPane {
                 attachments: turn.attachments,
                 rag: turn.rag,
                 fallback_attempted: true,
+                turn: turn.turn,
+                framing: turn.framing,
             },
         );
+        true
     }
 
     /// Rules routing (or the pinned override) for a turn. Never embeds:
@@ -1904,6 +2003,14 @@ impl ChatPane {
                 "build / refresh the code index (--all: every root)",
             ),
             ("search", "hybrid-search the code index (symbols first)"),
+            (
+                "design",
+                "ask a design question over the code graph (counts shown, y sends)",
+            ),
+            (
+                "why",
+                "why a symbol is so: decisions, notes, uses, commits (--explain asks the agent)",
+            ),
             ("tree", "show the project tree the coder sees"),
             ("rules", "show / reload [[lints]] rules"),
             ("lint", "run the lint rules over a path"),
@@ -1931,6 +2038,7 @@ impl ChatPane {
         let mut parts = raw.split_whitespace();
         let cmd = parts.next().unwrap_or("");
         let rest: Vec<&str> = parts.collect();
+        self.kg_command_cancels(view);
         match cmd {
             "help" => self.cmd_help(),
             "agents" => self.cmd_agents(),
@@ -1965,6 +2073,8 @@ impl ChatPane {
             "resume" => self.cmd_resume(&rest, view),
             "plan-deps" | "plandeps" => self.cmd_plan_deps(),
             "ship" => self.cmd_ship(&rest, view),
+            "design" => self.cmd_design(&rest, view),
+            "why" => self.cmd_why(&rest, view),
             other => {
                 // Per-message override: `!<agent> [model] <prompt>` or
                 // `!<agent> @<explicit-model-id> <prompt>`. Falls through
@@ -2258,7 +2368,9 @@ impl ChatPane {
             return;
         }
         use notify::{EventKind, RecursiveMode, Watcher};
-        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        // Each event says whether it touched a manifest (`pyproject.toml`,
+        // `Cargo.toml`, ...): those also refresh the repo's hub note.
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
         let watcher_result = notify::recommended_watcher(move |res: Result<notify::Event, _>| {
             // Only re-index on data-changing events. Discard
             // metadata-only / access-time touches so editor
@@ -2269,7 +2381,7 @@ impl ChatPane {
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                 );
                 if interesting {
-                    let _ = raw_tx.send(());
+                    let _ = raw_tx.send(touches_manifest(&ev.paths));
                 }
             }
         });
@@ -2302,29 +2414,32 @@ impl ChatPane {
         let index = self.index.clone();
         let rt = self.agents.rt().clone();
         let root_for_task = root.clone();
+        let hook = self.index_hook.clone();
         self.agents.rt().spawn(async move {
             const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
             loop {
                 // Block until SOME event arrives.
-                if raw_rx.recv().await.is_none() {
+                let Some(first) = raw_rx.recv().await else {
                     break; // watcher dropped
-                }
+                };
+                let mut manifest = first;
                 // Drain follow-ups within the quiet window.
                 loop {
                     match tokio::time::timeout(QUIET_WINDOW, raw_rx.recv()).await {
-                        Ok(Some(_)) => continue,
+                        Ok(Some(m)) => manifest |= m,
                         // Either timeout (quiet) or channel closed → fire.
                         _ => break,
                     }
                 }
                 let index = index.clone();
                 let root_for_inner = root_for_task.clone();
+                let hook = hook.clone();
                 rt.spawn_blocking(move || {
                     // Best-effort re-index. We don't surface the
                     // result in the transcript — that'd flood it
                     // on every save. Errors land in stderr (the
                     // trace log) via Index's existing wiring.
-                    let _ = index.index_repo(&root_for_inner);
+                    watch_reindex(&index, &root_for_inner, manifest, hook.as_ref());
                 });
             }
         });
@@ -2601,16 +2716,15 @@ impl ChatPane {
         self.transcript.push(Entry::System(body));
     }
 
-    /// Used to inject the directory map into planner / coder / reviewer
-    /// prompts. Honours `[coder.index] max_dir_map_lines` (0 = unlimited).
-    /// Returns an empty string when no `!index` has been run yet so the
-    /// planner just skips the section.
-    fn dir_map_for_prompt(&self) -> String {
-        let text = self.index.directory_map_text();
-        if text.trim().is_empty() || text.starts_with("(no index yet") {
-            return String::new();
-        }
-        truncate_tree(&text, self.config.coder.index.max_dir_map_lines)
+    /// The planner's `[repo layout]`: `repo_root`'s hub (package, entry
+    /// points, the top-level entries) - never the raw directory tree.
+    /// Capped at `[coder.index] max_dir_map_lines` (0 = no cap); empty
+    /// when the repo has no hub yet (not indexed).
+    fn dir_map_for_prompt(&self, repo_root: &Path) -> String {
+        hub_layout_text(
+            self.index.hub(repo_root).as_ref(),
+            self.config.coder.index.max_dir_map_lines,
+        )
     }
 
     fn cmd_search(&mut self, rest: &[&str], view: &mut ChatView) {
@@ -2980,7 +3094,7 @@ impl ChatPane {
             self.index.clone(),
             utterance.clone(),
             top_k,
-            self.config.coder.multihop_retrieval,
+            self.config.coder.plan_budget_tokens,
         );
         if matches!(
             self.embed.model_state(),
@@ -3020,7 +3134,7 @@ impl ChatPane {
         &mut self,
         utterance: String,
         repo_root: PathBuf,
-        retrieval: Result<Vec<kludge_agents::index::Hit>, String>,
+        retrieval: Result<Retrieved, String>,
         view: &ChatView,
     ) {
         if self.coder_run.is_some() {
@@ -3074,8 +3188,12 @@ impl ChatPane {
                 view.rules.lints.len()
             )));
         };
-        let hits = match retrieval {
-            Ok(h) => h,
+        let Retrieved {
+            hits,
+            context,
+            summary,
+        } = match retrieval {
+            Ok(r) => r,
             Err(e) => {
                 self.transcript
                     .push(Entry::Error(format!("retrieval failed: {e}")));
@@ -3101,6 +3219,8 @@ impl ChatPane {
                     h.row_label()
                 )));
             }
+            self.transcript
+                .push(Entry::System(format!("  context | {summary}")));
         }
 
         let test_label_for_run = if test.command.is_empty() {
@@ -3109,7 +3229,7 @@ impl ChatPane {
             format!("{} ({})", test.command.join(" "), test.source)
         };
 
-        let dir_map = self.dir_map_for_prompt();
+        let dir_map = self.dir_map_for_prompt(&repo_root);
         let prompt_text = build_prompt(&PromptInputs {
             utterance: &utterance,
             rules_block: &view.rules.system_prompt(),
@@ -3120,6 +3240,7 @@ impl ChatPane {
             coder: &coder_label,
             reviewer: &reviewer_label,
             hits: &hits,
+            context: &context,
             dir_map: &dir_map,
             max_steps: self.config.coder.iteration.max_steps_total.max(1),
             max_lines_per_hit: 60,
@@ -3629,7 +3750,7 @@ impl ChatPane {
             self.index.clone(),
             query,
             step_top_k,
-            self.config.coder.multihop_retrieval,
+            self.config.coder.step_budget_tokens,
         );
         self.step_retrieval = Some(StepRetrieval {
             run_id: run.run_id.clone(),
@@ -3663,7 +3784,7 @@ impl ChatPane {
         }
     }
 
-    fn dispatch_coder_step(&mut self, retrieval: Result<Vec<kludge_agents::index::Hit>, String>) {
+    fn dispatch_coder_step(&mut self, retrieval: Result<Retrieved, String>) {
         let Some(run) = self.coder_run.as_ref() else {
             return;
         };
@@ -3680,12 +3801,16 @@ impl ChatPane {
         let repo_root = run.repo_root.clone();
         let total_steps = plan.steps.len();
         let step_index = run.step_index;
-        let hits = match retrieval {
-            Ok(h) => h,
+        let Retrieved { hits, context, .. } = match retrieval {
+            Ok(r) => r,
             Err(e) => {
                 self.transcript
                     .push(Entry::Error(format!("step retrieval failed: {e}")));
-                Vec::new()
+                Retrieved {
+                    hits: Vec::new(),
+                    context: String::new(),
+                    summary: String::new(),
+                }
             }
         };
         let prompt_text = build_step_prompt(&StepPromptInputs {
@@ -3700,6 +3825,7 @@ impl ChatPane {
                 .unwrap_or_default(),
             repo_root: &repo_root.display().to_string(),
             hits: &hits,
+            context: &context,
             max_lines_per_hit: 60,
         });
 
@@ -4511,6 +4637,9 @@ impl ChatPane {
             "!clear               clear the chat transcript (sessions stay live)",
             "!index [path|--all] [--reset]  index a root (--all: every indexed + [coder.index] roots)",
             "!search <query>      hybrid search the index (vectors, full text, symbol names)",
+            "!design <question>   the code graph around it, cut cheapest-first to [chat] design_budget_tokens;",
+            "                     the counts first, y sends (design context), then y saves a decision note",
+            "!why <sym|path> [--explain]  decisions, notes, uses, commits (repo:path#qualname picks one)",
             "!tree                show the directory map captured by the last !index",
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
@@ -6044,30 +6173,68 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (y, m, d)
 }
 
-/// Run a coder retrieval (multi-hop or plain) on a worker thread and
-/// report on the returned channel. `Index::search` `block_on`s the
+/// Run a coder retrieval on a worker thread - the neighbourhood of
+/// `query` (`top_k` hits) packed to `budget` estimated tokens - and
+/// report on the returned channel. `Index::neighbourhood` `block_on`s the
 /// embed, so this is a std thread rather than a tokio task.
 fn spawn_retrieval(
     index: Arc<Index>,
     query: String,
     top_k: usize,
-    multihop: bool,
-) -> std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>> {
+    budget: usize,
+) -> std::sync::mpsc::Receiver<Result<Retrieved, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("kludge-chat-retrieve".into())
         .spawn(move || {
-            let res = if multihop {
-                index.search_multihop(&query, top_k)
-            } else {
-                index.search(&query, top_k)
+            let opts = kludge_kg::NeighbourhoodOpts {
+                top_k,
+                ..Default::default()
             };
+            let res = index.neighbourhood(&query, &opts).map(|n| {
+                let packed = n.pack(budget);
+                Retrieved {
+                    hits: n.hits,
+                    context: packed.text(),
+                    summary: packed.summary(),
+                }
+            });
             let _ = tx.send(res);
         });
     // On a failed spawn `tx` is dropped with the closure, and the
-    // receiver reports Disconnected — surfaced as a retrieval failure.
+    // receiver reports Disconnected - surfaced as a retrieval failure.
     let _ = spawned;
     rx
+}
+
+/// A repo hub as the planner's layout lines: `repo: name`, `package:`,
+/// `entry points:`, then the top-level entries, at most `cap` lines (0 =
+/// no cap). Empty without a hub.
+fn hub_layout_text(hub: Option<&kludge_kg::RepoHub>, cap: usize) -> String {
+    let Some(h) = hub else {
+        return String::new();
+    };
+    let mut lines = vec![format!("repo: {}", h.name)];
+    if let Some(p) = &h.package {
+        lines.push(format!("package: {p}"));
+    }
+    if !h.entry_points.is_empty() {
+        let e: Vec<String> = h
+            .entry_points
+            .iter()
+            .map(|(p, what)| format!("{p}  {what}"))
+            .collect();
+        lines.push(format!("entry points: {}", e.join("; ")));
+    }
+    lines.extend(h.layout.iter().cloned());
+    if cap > 0 && lines.len() > cap {
+        let more = lines.len() - cap.saturating_sub(1);
+        lines.truncate(cap.saturating_sub(1));
+        lines.push(format!("... {more} more"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 /// Agents tagged with the `help` role get RAG context — the local
@@ -6132,30 +6299,36 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
     }
 }
 
-/// RAG context for `text`: the code index's hybrid hits (best first,
-/// recency-blended), cut to `[chat] rag_budget_tokens`, as one
-/// attachment. `None` when nothing matched, the search failed or not
-/// even the first chunk fits the budget. Blocks on the embed - workers
-/// only.
+/// RAG context for `text`: the code graph around it
+/// (`Index::neighbourhood`, `[chat] rag_top_k` hits, recency-blended on
+/// top of the fused rank), packed cheapest-first to `[chat]
+/// rag_budget_tokens` (decision notes, definitions, repo layouts, then
+/// chunks), as one attachment. `None` when nothing matched, the search
+/// failed or not even the first section fits the budget. Blocks on the
+/// embed - workers only.
 fn rag_attachment(index: &Index, config: &Config, text: &str) -> Option<Attachment> {
     let top_k = config.chat.rag_top_k;
     if top_k == 0 || text.trim().is_empty() {
         return None;
     }
-    let hits = match index.search(text, top_k) {
-        Ok(h) if !h.is_empty() => h,
+    let opts = kludge_kg::NeighbourhoodOpts {
+        top_k,
+        ..Default::default()
+    };
+    let n = match index.neighbourhood(text, &opts) {
+        Ok(n) if !n.hits.is_empty() => n,
         _ => return None,
     };
     let weight = config.chat.rag_recency_weight.clamp(0.0, 1.0);
     let half_life = config.chat.rag_recency_half_life_days;
-    let ranked = rank_for_rag(hits, weight, &|h| {
+    let ranked = rank_for_rag(n.hits.clone(), weight, &|h| {
         if half_life > 0.0 {
             file_recency_score(&h.abs_path(), half_life)
         } else {
             0.0
         }
     });
-    rag_body(text, &ranked, config.chat.rag_budget_tokens)
+    rag_body(text, &n.with_hits(ranked), config.chat.rag_budget_tokens)
 }
 
 /// `hits` (in the index's hybrid order) re-ranked with the recency
@@ -6186,54 +6359,38 @@ fn rank_for_rag(
     scored.into_iter().map(|(_, h)| h).collect()
 }
 
-/// Estimated tokens in `s`: `chars / 3.5`, rounded up.
-fn est_tokens(s: &str) -> usize {
-    (s.chars().count() * 2).div_ceil(7)
-}
+/// The intro of the RAG attachment.
+const RAG_INTRO: &str = "Relevant context from the code graph (decision notes, the definitions, \
+    the repo layouts, then source chunks under `--- repo/path:start-end  kind qualname ---` \
+    headers; best first). Use these to ground answers about the codebase in actual code.\n\n";
 
-/// The header line of a chunk in the RAG attachment:
-/// `--- repo/path:start-end  kind qualname ---`.
-fn rag_header(h: &kludge_agents::index::Hit) -> String {
-    match h.symbol_label() {
-        Some(l) => format!("--- {}/{}  {l} ---", h.repo_name(), h.location()),
-        None => format!("--- {}/{} ---", h.repo_name(), h.location()),
-    }
-}
-
-/// The RAG attachment over `ranked`: chunks in order until the next
-/// would take the body past `budget` estimated tokens (0 = no cap).
-fn rag_body(text: &str, ranked: &[kludge_agents::index::Hit], budget: usize) -> Option<Attachment> {
-    let mut body = String::from(
-        "Relevant source chunks from the code index (vectors, full text and the \
-         symbols the question names; best first). Use these to ground answers \
-         about the codebase in actual code.\n\n",
-    );
-    let mut used = 0;
-    for hit in ranked {
-        let mut piece = rag_header(hit);
-        piece.push('\n');
-        piece.push_str(&hit.snippet);
-        if !piece.ends_with('\n') {
-            piece.push('\n');
-        }
-        piece.push('\n');
-        if budget > 0 && est_tokens(&body) + est_tokens(&piece) > budget {
-            break;
-        }
-        body.push_str(&piece);
-        used += 1;
-    }
-    if used == 0 {
+/// The RAG attachment over `n` (its hits in the caller's order): the
+/// pack until the next section would take the body past `budget`
+/// estimated tokens, the intro counted (0 = no cap).
+fn rag_body(text: &str, n: &kludge_kg::Neighbourhood, budget: usize) -> Option<Attachment> {
+    let intro = kludge_kg::est_tokens(RAG_INTRO);
+    if budget > 0 && budget <= intro {
         return None;
     }
+    let packed = n.pack(if budget == 0 { 0 } else { budget - intro });
+    if packed.sections.is_empty() {
+        return None;
+    }
+    let count = |k: &[kludge_kg::SectionKind]| {
+        packed.sections.iter().filter(|s| k.contains(&s.kind)).count()
+    };
+    let chunks = count(&[kludge_kg::SectionKind::Chunk]);
+    let notes = count(&[kludge_kg::SectionKind::Decision, kludge_kg::SectionKind::Note]);
+    let mut body = String::from(RAG_INTRO);
+    body.push_str(&packed.text());
     let preview: String = text.chars().take(60).collect();
-    let label = if used < ranked.len() {
+    let label = if packed.left_out > 0 {
         format!(
-            "RAG ({used} of {} hits, {budget}-token budget, for: {preview})",
-            ranked.len()
+            "RAG ({chunks} of {} hits, {notes} notes, {budget}-token budget, for: {preview})",
+            n.hits.len()
         )
     } else {
-        format!("RAG ({used} hits for: {preview})")
+        format!("RAG ({chunks} hits, {notes} notes for: {preview})")
     };
     Some(Attachment::Text { label, body })
 }
@@ -6337,6 +6494,35 @@ fn file_recency_score(abs_path: &std::path::Path, half_life_days: f32) -> f32 {
     // exp(-ln(2) × days / half_life) = 0.5^(days / half_life)
     let exponent = days / half_life_days;
     0.5f32.powf(exponent).clamp(0.0, 1.0)
+}
+
+/// Whether a watcher event touched a manifest the hub reads
+/// (`kludge_kg::manifests::is_manifest`: `pyproject.toml`, `Cargo.toml`,
+/// `package.json`, `go.mod`, `requirements*.txt`).
+fn touches_manifest(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(kludge_kg::manifests::is_manifest)
+    })
+}
+
+/// The save watcher's re-index of `root` (blocking: a worker), then the
+/// index hook (the repo hub notes) when the batch touched a manifest - a
+/// plain source save does not call it.
+fn watch_reindex(
+    index: &Index,
+    root: &Path,
+    manifest: bool,
+    hook: Option<&crate::index_upgrade::RunHook>,
+) {
+    let ran = index.index_repo(root).is_ok();
+    if ran
+        && manifest
+        && let Some(hook) = hook
+    {
+        hook(index);
+    }
 }
 
 #[cfg(test)]
@@ -6502,6 +6688,7 @@ mod child_env_tests {
 mod kg_chat_tests {
     use super::*;
     use kludge_agents::index::Hit;
+    use kludge_kg::est_tokens;
     use std::time::{Duration, Instant};
 
     fn hit(path: &str, symbol: Option<(&str, &str)>, snippet: &str, score: f32, fused: f32) -> Hit {
@@ -6543,8 +6730,16 @@ mod kg_chat_tests {
             hit("notes.md", None, &chunk, 0.7, 0.5),
             hit("main.py", Some(("function", "main")), &chunk, 0.6, 0.4),
         ];
+        let n = kludge_kg::Neighbourhood {
+            query: "find a user".into(),
+            hits: ranked,
+            ..Default::default()
+        };
+        // Room for the intro and two chunks (their headers counted), not
+        // three.
+        let budget = est_tokens(RAG_INTRO) + 450;
         let (label, body) = {
-            let a = rag_body("find a user", &ranked, 500).unwrap();
+            let a = rag_body("find a user", &n, budget).unwrap();
             let (l, b) = body_of(&a);
             (l.to_string(), b.to_string())
         };
@@ -6553,21 +6748,23 @@ mod kg_chat_tests {
             "{body}"
         );
         assert!(body.contains("--- api/notes.md:1-3 ---\n"), "{body}");
-        assert!(!body.contains("main.py"), "the third would pass 500 tokens");
-        assert!(est_tokens(&body) <= 500);
+        assert!(!body.contains("main.py"), "the third would pass the budget");
+        assert!(est_tokens(&body) <= budget);
         assert_eq!(
             label,
-            "RAG (2 of 3 hits, 500-token budget, for: find a user)"
+            format!("RAG (2 of 3 hits, 0 notes, {budget}-token budget, for: find a user)")
         );
-        let a = rag_body("q", &ranked, 0).unwrap();
+        let a = rag_body("q", &n, 0).unwrap();
         assert!(
             body_of(&a)
                 .1
                 .contains("--- api/main.py:1-3  function main ---")
         );
-        assert_eq!(body_of(&a).0, "RAG (3 hits for: q)");
+        assert_eq!(body_of(&a).0, "RAG (3 hits, 0 notes for: q)");
         // Not even the first fits: no attachment.
-        assert!(rag_body("q", &ranked, 100).is_none());
+        assert!(rag_body("q", &n, est_tokens(RAG_INTRO) + 100).is_none());
+        assert!(rag_body("q", &n, 10).is_none());
+        // The estimate is kludge-kg's (chars / 3.5, rounded up).
         assert_eq!(est_tokens("abcdefg"), 2);
     }
 
@@ -6691,10 +6888,63 @@ mod kg_chat_tests {
         );
     }
 
-    /// `rag_attachment` over a real index: the definition the question
-    /// names leads, under its symbol header.
+    /// A note in `notes/items` (the Notes tab's payload, a 16-dim vector
+    /// like the fake model's) linking `repo:path#symbol` through
+    /// `notes/code_links`, the way the Notes tab writes both.
+    pub(crate) fn link_note(
+        s: &crate::app::Services,
+        (repo, path, symbol): (&str, &str, &str),
+        (id, title, body): (&str, &str, &str),
+        tags: &[&str],
+    ) {
+        use kludge_kg::code_links as cl;
+        let refs = cl::encode_refs(&[cl::LinkRef {
+            id: id.into(),
+            title: title.into(),
+            line: 1,
+        }]);
+        s.kv.put_many(
+            cl::TABLE,
+            &[
+                (cl::key(repo, path, symbol), refs),
+                (cl::GEN_KEY.to_vec(), b"1".to_vec()),
+            ],
+        )
+        .unwrap();
+        put_note(s, id, title, body, tags);
+    }
+
+    /// A note row in `notes/items` (no link).
+    pub(crate) fn put_note(s: &crate::app::Services, id: &str, title: &str, body: &str, tags: &[&str]) {
+        s.vec
+            .ensure_vector_table(kludge_storage::NOTES_TABLE, 16)
+            .unwrap();
+        s.vec
+            .upsert(
+                kludge_storage::NOTES_TABLE,
+                &[kludge_storage::VectorRow {
+                    id: id.into(),
+                    embedding: vec![0.25; 16],
+                    payload: serde_json::json!({
+                        "title": title,
+                        "body_md": body,
+                        "tags": tags,
+                        "pinned": false,
+                        "attachments": [],
+                        "category": "decisions",
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }),
+                }],
+            )
+            .unwrap();
+    }
+
+    /// `rag_attachment` over a real index: a decision note linking the
+    /// named definition leads, then its signature, then its chunk first
+    /// among the chunks (under its symbol header).
     #[test]
-    fn rag_attachment_over_the_index_leads_with_the_named_symbol() {
+    fn rag_attachment_over_the_index_leads_with_the_linked_decision_then_the_symbol() {
         let a = repo("chat-kg-rag");
         std::fs::write(
             a.join("b.py"),
@@ -6703,13 +6953,146 @@ mod kg_chat_tests {
         .unwrap();
         let s = services(Config::default());
         s.index.index_repo(&a).unwrap();
+        let name = a.file_name().unwrap().to_str().unwrap().to_string();
+        link_note(
+            &s,
+            (&name, "a.py", "load_user"),
+            (
+                "n1",
+                "Decision: user ids are ints",
+                "## Context\nids\n\n## Decision\nInts, never strings.\n",
+            ),
+            &["decision"],
+        );
         let att =
             rag_attachment(&s.index, &Config::default(), "where is load_user defined").unwrap();
-        let (_, body) = body_of(&att);
-        let first = body.lines().find(|l| l.starts_with("--- ")).unwrap();
+        let (label, body) = body_of(&att);
+        let headers: Vec<&str> = body.lines().filter(|l| l.starts_with("--- ")).collect();
         assert!(
-            first.ends_with("/a.py:1-2  function load_user ---"),
-            "{first}"
+            headers[0].starts_with("--- note: Decision: user ids are ints"),
+            "{headers:?}"
         );
+        let defs = body.split("--- definitions ---").nth(1).expect("definitions");
+        assert!(defs.lines().nth(1).unwrap().contains("load_user"), "{defs}");
+        let first_chunk = headers.iter().find(|h| h.contains(".py:")).unwrap();
+        assert!(
+            first_chunk.ends_with("/a.py:1-2  function load_user ---"),
+            "{first_chunk}"
+        );
+        assert!(label.contains(" notes"), "{label}");
+        assert!(!label.contains(" 0 notes"), "{label}");
+    }
+
+    /// `!agent`'s planner gets the target repo's hub as its layout (never
+    /// the raw tree) and the neighbourhood packed to `[coder]
+    /// plan_budget_tokens`; a step's pack holds its own budget.
+    #[test]
+    fn the_plan_prompt_holds_the_hub_layout_and_the_budgets_hold() {
+        let a = repo("chat-kg-plan");
+        std::fs::create_dir_all(a.join("pkg/sub")).unwrap();
+        std::fs::write(a.join("pkg/sub/deep.py"), "def deep_one():\n    return 1\n").unwrap();
+        std::fs::write(
+            a.join("pyproject.toml"),
+            "[project]\nname = \"planfix\"\ndependencies = [\"requests>=2\"]\n",
+        )
+        .unwrap();
+        for i in 0..6 {
+            let body = format!("def load_user_{i}(uid):\n{}", "    x = uid\n".repeat(40));
+            std::fs::write(a.join(format!("m{i}.py")), body).unwrap();
+        }
+        let cfg = Config::default();
+        let s = services(cfg.clone());
+        s.index.index_repo(&a).unwrap();
+        let dir_map = s
+            .chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dir_map_for_prompt(&a);
+        let name = a.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(dir_map.starts_with(&format!("repo: {name}\n")), "{dir_map}");
+        assert!(dir_map.contains("package: planfix"), "{dir_map}");
+        assert!(dir_map.contains("pkg/  (1 file)"), "{dir_map}");
+        assert!(!dir_map.contains("deep.py"), "no raw tree: {dir_map}");
+        let capped = hub_layout_text(s.index.hub(&a).as_ref(), 2);
+        assert_eq!(capped.lines().count(), 2, "{capped}");
+        assert!(capped.lines().last().unwrap().starts_with("... "));
+
+        let get = |budget: usize| {
+            spawn_retrieval(s.index.clone(), "load_user".into(), cfg.coder.top_k, budget)
+                .recv()
+                .unwrap()
+                .unwrap()
+        };
+        let plan = get(cfg.coder.plan_budget_tokens);
+        assert!(!plan.hits.is_empty());
+        assert!(est_tokens(&plan.context) <= cfg.coder.plan_budget_tokens);
+        let prompt = build_prompt(&PromptInputs {
+            utterance: "rename load_user",
+            rules_block: "",
+            repo_root: &a.display().to_string(),
+            test_command: &[],
+            test_source: "",
+            planner: "p",
+            coder: "c",
+            reviewer: "r",
+            hits: &plan.hits,
+            context: &plan.context,
+            dir_map: &dir_map,
+            max_steps: 4,
+            max_lines_per_hit: 60,
+        });
+        assert!(prompt.contains(&dir_map), "the hub layout is the layout");
+        assert!(!prompt.contains("├── ") && !prompt.contains("└── "), "no raw tree");
+        assert!(prompt.contains(&plan.context), "the pack replaces the per-hit loop");
+        assert!(prompt.contains("--- definitions ---"));
+        // A step's budget: smaller, and the cut is announced.
+        let step = get(cfg.coder.step_budget_tokens);
+        assert!(est_tokens(&step.context) <= cfg.coder.step_budget_tokens);
+        let tight = get(80);
+        assert!(est_tokens(&tight.context) <= 80);
+        assert!(tight.summary.contains("left out"), "{}", tight.summary);
+        let step_prompt = build_step_prompt(&StepPromptInputs {
+            step: &CoderStep::default(),
+            step_index: 0,
+            total_steps: 1,
+            utterance: "u",
+            rules_block: "",
+            repo_root: "/r",
+            hits: &tight.hits,
+            context: &tight.context,
+            max_lines_per_hit: 60,
+        });
+        assert!(step_prompt.contains(&tight.context));
+    }
+
+    /// The save watcher's re-index calls the index hook (the repo hub
+    /// notes) when the batch touched a manifest, not for a source save.
+    #[test]
+    fn the_save_watcher_calls_the_hook_for_a_manifest_only() {
+        assert!(touches_manifest(&[PathBuf::from("/r/pyproject.toml")]));
+        assert!(touches_manifest(&[
+            PathBuf::from("/r/a.py"),
+            PathBuf::from("/r/web/package.json")
+        ]));
+        assert!(!touches_manifest(&[PathBuf::from("/r/app/main.py")]));
+        let a = repo("chat-kg-watch");
+        let s = services(Config::default());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let hook: crate::index_upgrade::RunHook = Arc::new(move |_: &Index| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::fs::write(a.join("pyproject.toml"), "[project]\nname = \"w\"\n").unwrap();
+        watch_reindex(
+            &s.index,
+            &a,
+            touches_manifest(&[a.join("pyproject.toml")]),
+            Some(&hook),
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::write(a.join("a.py"), "def load_user(uid):\n    return uid + 1\n").unwrap();
+        watch_reindex(&s.index, &a, touches_manifest(&[a.join("a.py")]), Some(&hook));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(s.index.hub(&a).unwrap().package.as_deref(), Some("w"));
     }
 }

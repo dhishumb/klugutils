@@ -221,6 +221,97 @@ the row format, `!index --all` / `!search` / the stale line through a
 real pane, RAG over an index leads with the named symbol),
 `search::semantic::tests::the_root_filter_keeps_the_hybrid_order`.
 
+**The chat retrieves along the graph (K3, 5.2; `docs/plans/kg-slice-3.md`
+sections 2-4, 6b).** Everything goes through `Index::neighbourhood` +
+`Neighbourhood::pack` (kludge-kg), cheapest first (decision notes,
+signatures, hub layouts, chunks), counted with `kludge_kg::est_tokens`
+(the chat's own copy is gone):
+
+- **RAG** (`rag_attachment`, in `prepare_turn` on its worker): the
+  neighbourhood of the turn (`top_k = [chat] rag_top_k`), `rank_for_rag`
+  over its hits (`with_hits`), `rag_body` = `RAG_INTRO` + `Packed::text()`
+  packed to `[chat] rag_budget_tokens` minus the intro; nothing fits ->
+  no attachment. Label `RAG (N of M hits, K notes, B-token budget, for:
+  ...)` (or `RAG (N hits, K notes for: ...)` when nothing was cut).
+- **`!agent`**: `spawn_retrieval(index, query, top_k, budget)` (a
+  `kludge-chat-retrieve` thread) -> `Retrieved { hits, context, summary }`:
+  the planner's at `[coder] plan_budget_tokens` (2500, `top_k`), a
+  step's at `[coder] step_budget_tokens` (1500, `step_top_k`).
+  `PromptInputs` / `StepPromptInputs` (kludge-agents `decomposer.rs`)
+  gained `context: &str`, sent in place of the per-hit 60-line loop when
+  non-empty (`hits` stays for the `agent run | ...` rows; a `context |
+  <summary>` row follows them). The planner's `[repo layout]` is the
+  target repo's hub (`dir_map_for_prompt(repo_root)` ->
+  `hub_layout_text`: `repo:`, `package:`, `entry points:`, the layout
+  lines, capped at `[coder.index] max_dir_map_lines`) - never
+  `directory_map_text` (that stays `!tree`'s).
+- **`!design` / `!why`** live in `chat/kg.rs` (a child module: it
+  reaches the pane's private fields). Per-view state is one field,
+  `ChatView::kg: ViewKg` (`design_job`, `design_pending`, `design_turn`,
+  `design_save`, `save_job`, `why_jobs`); `has_pending_work` includes
+  it. `!design <q>`: `cmd_design` -> a `kludge-chat-design` thread
+  (`neighbourhood(q, default opts)`, `pack([chat] design_budget_tokens)`,
+  `links()`) -> `drain_kg` (end of `tick`) pushes `design_confirm_line`
+  (`design: <Packed::summary()> -> y to send, anything else cancels`) and
+  arms `design_pending`. Keys: `kg_confirm_key` first in `handle_event`
+  (input empty): `y` -> `send_design`; any other key cancels (`n` /
+  `Esc` used up, others fall through; scroll keys keep it);
+  `kg_command_cancels` at the top of `run_command`. `send_design` ->
+  `kg_target([chat] design_agent)` (must be configured; else the view's
+  pin, else rules routing - never embeds) -> `send_framed`:
+  `AgentManager::prompt_framed` (kludge-agents: the framing appended to
+  the agent's system prompt for one send) with `Attachment::Text {
+  "design context", Packed::text() }`, an `InFlightTurn` with `turn` (a
+  `next_turn_id`) and `framing` (a timeout fallback re-sends both).
+  **Finished turns**: `ChatPane::finished_turns` (`(turn, answer)`,
+  `FINISHED_TURNS` 32) is pushed on `Done` (the finalized body) / `Error`
+  / a timeout with no fallback (`None`); the view's `design_turn` is
+  matched there in `drain_kg` -> `design: save as decision note? y / n`
+  (`design_save`). `y` -> `save_design` on a `kludge-chat-design-save`
+  thread through `ChatPane::note_writer` (`NoteWriter = Arc<dyn Fn(title,
+  body, links, tags, &NotesConfig) -> Result<id>>`;
+  `notes_cmd::decision_writer` = `kludge_tab_notes::add_note` with the
+  `decision` template and the body, set by `Services::with_embed` under
+  `tab-notes`; unset -> `design: notes tab not built in`): `decision_title`
+  (`Decision: ` + 60 chars), `decision_body` (`## Context` / `## Decision`
+  / `## Links`), tags `decision` + `repo:<name>` per `per_repo`. Only
+  counts ever reach the transcript.
+- **`!why <symbol | path> [--explain]`**: `resolve_why` under the lock
+  (store reads: `parse_why_target` takes `repo:path#qualname` like
+  `kg_cmd`'s private parser; `Index::symbol`, or `symbols_in` for a
+  path, also cwd-relative / absolute; several -> the candidates as
+  `repo:path#qualname` lines; none -> an error line), then `build_why`
+  on a `kludge-chat-why` thread: `notes/code_links` (symbol, then file),
+  `fts_notes` `search_any(name, 5 + linked)` minus the linked (titles
+  from `ChatPane::notes_vec`, the vector store `Services` hands it),
+  `edges_in` / `edges_out` (`USES`), `git -C <root> log -S<name>
+  --oneline -n 8 --date=short --format=...` (`-- <rel>` for a file;
+  kludge's own query, no child env) -> `card_lines` (one transcript line
+  each). `--explain` packs the card, the linked decision bodies and the
+  symbol's source (`pack_pieces`, `[chat] why_explain_budget_tokens`)
+  and `send_framed`s it (`why context`, `WHY_FRAMING`). `ChatPane::
+  commands()` lists both (the palette). The editor's `<leader> t w`
+  posts `TabAction::RunChatCommand("!why repo:path#qualname")`, which
+  `perform_action` runs on this session's view.
+- **The save watcher (6b)**: the `notify` callback sends whether an
+  event's paths hold a manifest (`touches_manifest` ->
+  `kludge_kg::manifests::is_manifest`); the debouncer ORs a batch and
+  `watch_reindex` calls `ChatPane::index_hook` after the re-index only
+  when one did (so a `pyproject.toml` edit refreshes the hub note).
+
+Tests: `chat::kg_chat_tests::{rag_attachment_stops_at_the_budget_and_names_the_symbol,
+rag_attachment_over_the_index_leads_with_the_linked_decision_then_the_symbol,
+the_plan_prompt_holds_the_hub_layout_and_the_budgets_hold,
+the_save_watcher_calls_the_hook_for_a_manifest_only}`,
+`chat::kg::tests::{design_confirms_counts_then_sends,
+design_cancels_on_any_other_key, design_saves_a_decision_note_with_the_links,
+why_card_lists_decisions_notes_edges_and_commits,
+why_names_candidates_when_ambiguous}` (the echo agent; a temp git repo,
+skipped without `git`), the glyph guard's `chat:design-confirm` /
+`chat:why` (a `-confirm` screen under `chat:` is a transcript line, not
+a form on the overlay bg), kludge-agents
+`decomposer::tests::the_packed_context_replaces_the_per_hit_snippets`.
+
 `notes_cmd.rs` (feature `tab-notes`) is `kludge notes import <dir>
 [--category-from-path] [--dry-run]`: `kludge_tab_notes::import_dir` over
 a `NoteStore` on `config_cmd::open_db` with an `EmbeddingClient`

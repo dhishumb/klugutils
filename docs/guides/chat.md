@@ -138,6 +138,76 @@ In addition, the active tab's `ChatContext` is auto-attached when
 current path / dirty buffer; HTTP tab provides the current request +
 last response summary.
 
+## The code graph in the chat
+
+A `help`-role agent's turn (ollama) gets RAG context: the code graph
+around the question (`kludge_kg`'s neighbourhood: the hybrid hits, the
+definitions they hold, the notes linking them, the repos' hubs),
+packed **cheapest first** to `[chat] rag_budget_tokens` (2000, counted
+as chars / 3.5 before anything is sent): linked decision notes, other
+decision notes, one signature line per definition, each repo's layout,
+then the code chunks under `--- repo/path:start-end  kind qualname ---`
+headers. The attachment's label says what made it (`RAG (2 of 3 hits,
+1 notes, 2000-token budget, for: ...)`).
+
+### `!design <question>`
+
+A design question over every indexed repo:
+
+1. kludge builds the question's neighbourhood (on a worker; nothing
+   leaves the machine), packs it to `[chat] design_budget_tokens`
+   (4000) and shows **only the counts** -
+   `design: 5 snippets (api 3, web_lib 2), 2 decision notes, 1 hub,
+   ~3,400 tokens -> y to send, anything else cancels` (`, N left out`
+   when the budget cut some). The text itself never goes to the
+   transcript.
+2. `y` sends the question to `[chat] design_agent` (empty: routed like
+   any turn) with the pack as one attachment, `design context`, and a
+   system framing: options with trade-offs against this codebase, the
+   repo / symbol / decision each option leans on, a one-line
+   recommendation. Any other key cancels (`design: cancelled`; `n` /
+   `Esc` are used up, another key is typed as usual; scrolling keeps
+   the offer); so does another command.
+3. When the answer is in, `design: save as decision note? y / n`. `y`
+   writes a note (needs the Notes tab built in, else `notes tab not
+   built in`): `Decision: <question>` (60 chars), the `decision`
+   template, `## Context` the question, `## Decision` the answer, `##
+   Links` every `[[repo:path#symbol]]` the neighbourhood held, tags
+   `decision` and `repo:<name>` per repo that sent code, filed under
+   `[notes] decisions_category`. The Notes tab lists it on its next
+   reload (`R`).
+
+The pack is cut cheapest-first to the budget; a two-step "names first,
+then the bodies you pick" flow is not there - raise the budget if
+`left out` keeps appearing.
+
+### `!why <symbol | path> [--explain]`
+
+Local and quick, no model: a card for a symbol (`UserRepo.find`,
+`find`, `api:app/users.py#UserRepo.find`) or a file (`app/users.py`):
+
+```
+why UserRepo.find  (api/app/users.py:3-6, method)
+  decisions:  Decision: Client retries  (line 10)  [[api:app/users.py#UserRepo.find]]
+  notes:      Onboarding checklist  (mentions find)
+  used by:    1: app/main.py#handler (2)
+  uses:       1: web_lib:web_lib/http.py#Client.get (1)
+  git:        a1b2c3d  add find by id  (2026-09-01)
+              9f8e7d6  users repo  (2026-08-20)
+```
+
+`decisions` are the notes linking the symbol (then its file); `notes`
+the notes whose text names it (full text, five, the linked ones left
+out); `used by` / `uses` its `uses` edges one hop each way (count, then
+the busiest); `git` the last eight commits that changed how often the
+name appears (`git log -S<name>`; for a file, the commits touching it).
+A name several symbols carry lists them as `repo:path#qualname` to pick
+from. `--explain` also sends the card, the linked decisions and the
+symbol's code, packed to `[chat] why_explain_budget_tokens` (2000), to
+the routed agent with "explain why this code is the way it is, citing
+the decisions and commits". The editor's `<leader> t w` runs `!why` on
+the symbol under the cursor.
+
 ## Plans
 
 Agents can return a structured plan inside a `<plan>{...}</plan>` JSON
@@ -255,6 +325,8 @@ streams. Transcripts are stored as JSON in the store's
 | `!clear`              | Clear the transcript view (sessions stay live)        |
 | `!index [path] [--reset]` | Walk + embed the repo, capture a directory map. See [indexing.md](indexing.md). |
 | `!search <query>`     | Cosine top-k snippets over the indexed repo           |
+| `!design <question>`  | The code graph around the question, packed to `[chat] design_budget_tokens`: the counts first, `y` sends, then `y` saves the answer as a decision note (see above) |
+| `!why <sym\|path> [--explain]` | The card: linking notes, naming notes, `uses` both ways, the commits (`--explain`: to the agent) |
 | `!tree`                | Show the directory map captured by the last `!index`. Capped by `[coder.index] max_dir_map_chat_lines` (default 1000; 0 = unlimited). |
 | `!rules` / `!rules reload` | List or reload merged rules. See [rules.md](rules.md). |
 | `!lint <path>`        | Run native lints over one file in the worktree        |

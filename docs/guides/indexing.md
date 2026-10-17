@@ -166,14 +166,18 @@ finds its chunks.
 
 ## RAG for chat turns
 
-A turn routed to a `help` agent (ollama) gets the best `[chat]
-rag_top_k` (3) chunks as an attachment, best first, each under a header
-`--- repo/path:start-end  kind qualname ---`. The attachment stops before
-the chunk that would take it past `[chat] rag_budget_tokens` (2000,
-estimated as characters / 3.5, the headers included; `0` = no cap) - so
-a long class cannot crowd out the question in an 8k-token window. When
-not even the first chunk fits, no attachment is sent. `!norag <prompt>`
-skips it for one turn.
+A turn routed to a `help` agent (ollama) gets the code graph around it
+as an attachment (5.2): the best `[chat] rag_top_k` (3) hits and what
+surrounds them - the notes linking their definitions (decision notes
+first), one signature line per definition, each repo's layout, then
+the chunks, each under a header `--- repo/path:start-end  kind qualname
+---`. It is packed cheapest first and stops before the section that
+would take it past `[chat] rag_budget_tokens` (2000, estimated as
+characters / 3.5, the headers included; `0` = no cap) - so a long class
+cannot crowd out the question in an 8k-token window. When not even the
+first section fits, no attachment is sent. `!norag <prompt>` skips it
+for one turn. `!design` and `!agent` pack the same way to their own
+budgets (see [chat.md](chat.md#the-code-graph-in-the-chat)).
 
 ## Directory map
 
@@ -183,9 +187,10 @@ under `dir_map` in `coder/index/meta` and feeds:
 
 - **`!tree`** in chat - capped by `[coder.index] max_dir_map_chat_lines`
   (default 1000; 0 = unlimited).
-- **The `!agent` planner prompt** - capped by `[coder.index]
-  max_dir_map_lines` (default 150 since 5.0, so a big repo's tree does
-  not fill an 8k window on its own; 0 = unlimited).
+The `!agent` planner no longer gets this tree (5.2): its `[repo
+layout]` is the target repo's hub - package, entry points, the
+top-level entries with their file counts - capped by `[coder.index]
+max_dir_map_lines` (150; 0 = unlimited).
 
 ## What gets indexed
 
@@ -199,8 +204,10 @@ exclude` (`target/`, `node_modules/`, `.git/`, `dist/`, `build/`,
 
 ```toml
 [coder]
-top_k      = 6       # chunks for the !agent planner (and !search)
-step_top_k = 3       # chunks per !agent step
+top_k      = 6       # hits for the !agent planner (and !search)
+step_top_k = 3       # hits per !agent step
+plan_budget_tokens = 2500  # the planner's packed context
+step_budget_tokens = 1500  # each step's
 
 [coder.index]
 chunk_lines            = 80
@@ -215,6 +222,8 @@ roots                  = []
 [chat]
 rag_top_k         = 3
 rag_budget_tokens = 2000
+design_budget_tokens      = 4000   # !design's pack
+why_explain_budget_tokens = 2000   # !why --explain's pack
 ```
 
 ## Where it lives in the store

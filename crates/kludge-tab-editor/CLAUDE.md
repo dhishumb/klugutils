@@ -317,6 +317,7 @@ leader.
 | --- | --- |
 | `<leader> t d` | A decision note for the symbol under the cursor: `TabAction::OpenTabAt { "Notes", "new:decision:<repo>:<path>#<symbol>" }` (`code_links::decision_target`) |
 | `<leader> t n` | The notes linking the symbol (then its file) in the `lsp_ui::Picker` (`title  (line n)`); `Enter` -> `OpenTabAt { "Notes", "note:<id>:<line>" }` |
+| `<leader> t w` | `!why` on the symbol under the cursor (K3): `TabAction::RunChatCommand("!why <repo>:<path>#<qualname>")` (`why.rs`; the file when none) - the shell runs it on this session's chat view, which prints the card |
 | `[editor] note_links` | `N notes`, dim, at the end of a linked definition line (`Buffer::set_eol_note`) |
 
 - **The code here** (`code_here`, on the key press): the repo root is
@@ -349,9 +350,11 @@ leader.
   while on; turning blame off clears the slot, so `blame_seen` re-applies
   the notes). Not recomputed on edits: on open and after a rebuild only.
   `config_changed` -> `set_note_links`. Never in `render`.
-- Rows: `LEADER_TREE` `t d` / `t n`, `LEADER_GROUPS` `t` = `test /
-  notes`, `EDITOR_NORMAL_HERE` `<leader> t d` / `<leader> t n`, the help
-  section `Editor - notes about the code`.
+- Rows: `LEADER_TREE` `t d` / `t n` / `t w`, `LEADER_GROUPS` `t` =
+  `test / notes`, `EDITOR_NORMAL_HERE` `<leader> t d` / `<leader> t n` /
+  `<leader> t w`, the help section `Editor - notes about the code`.
+  `t w` lives in `why.rs` (`why_here`, over `note_links::code_here`);
+  test `why::tests::t_w_runs_why_on_the_symbol`.
 - Tests (`note_links::tests`): `the_enclosing_symbol_prefers_the_method`,
   `the_eol_note_counts_symbol_and_file_links`,
   `the_repo_root_is_the_project_or_the_nearest_git`,

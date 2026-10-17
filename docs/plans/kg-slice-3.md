@@ -460,3 +460,159 @@ pass2_tests.rs, main.rs keep exactly their old hunks; neighbourhood.rs,
   `kludge-tab-cloud auth::tests::stored_credentials_are_shared_and_survive_a_restart`
   (`restarted.resident(..)` false; passed 5 of 5 alone) - not touched
   here.
+
+## What shipped (B2)
+
+Builder B2 (chat, config, editor), on a worktree branch off `066897b`
+(the shape commit). Built against the neighbourhood as committed: no
+edit to `neighbourhood.rs`, `hybrid.rs`, `index.rs`, `kg_cmd.rs`,
+kludge-buffer or the editor's eol-note code. Nothing from the shape was
+missing; `!why`'s card is computed beside it (see 4).
+
+**2. The chat retrieves along the graph.**
+- `rag_attachment` = `Index::neighbourhood(text, top_k = [chat]
+  rag_top_k)` -> `rank_for_rag` over `n.hits` -> `with_hits` ->
+  `rag_body(text, &n, [chat] rag_budget_tokens)`: `RAG_INTRO` +
+  `Packed::text()`, the pack budget being the setting minus the intro's
+  tokens (so the whole attachment holds the budget, as before). Label
+  `RAG (N of M hits, K notes, B-token budget, for: ...)`, or `RAG (N
+  hits, K notes for: ...)` when nothing was cut. `est_tokens` is
+  `kludge_kg::est_tokens`; the chat copy and `rag_header` are gone.
+- `!agent`: `spawn_retrieval(index, query, top_k, budget)` returns
+  `Retrieved { hits, context, summary }` (the neighbourhood packed on the
+  `kludge-chat-retrieve` thread): the planner at `[coder]
+  plan_budget_tokens`, a step at `[coder] step_budget_tokens`. A `context
+  | <summary>` row follows the `retrieval | ...` rows. `PromptInputs` /
+  `StepPromptInputs` gained `context: &str`, sent in place of the per-hit
+  loop when non-empty. `dir_map_for_prompt(repo_root)` is
+  `hub_layout_text(Index::hub(root))` (`repo:`, `package:`, `entry
+  points:`, the layout lines, capped); `directory_map_text` is only
+  `!tree`'s now.
+- Config: `[chat] design_budget_tokens = 4000`,
+  `why_explain_budget_tokens = 2000`, `design_agent = ""`, `[coder]
+  plan_budget_tokens = 2500`, `step_budget_tokens = 1500` (struct,
+  `Default`, `DEFAULT_TOML` with comments, the retrieval-defaults test).
+
+**3. `!design`** (`crates/kludge-core/src/chat/kg.rs`, a child module of
+`chat`): as planned. The view's state is one field `ChatView::kg:
+ViewKg`. The neighbourhood is built on `kludge-chat-design` (default
+opts, `top_k` 8, every repo); `design: <Packed::summary()> -> y to send,
+anything else cancels`. `y` -> `[chat] design_agent` (must be
+configured) or this view's pin or the rules routing (never embeds) ->
+`AgentManager::prompt_framed` with `Attachment::Text { "design context"
+}` and the framing. **Finished turns** did not exist: the pane reported
+nothing to views. Added `InFlightTurn { turn, framing }` and
+`ChatPane::finished_turns` (`(turn, Option<answer>)`, capped at 32),
+pushed on `Done` / `Error` / a timeout without fallback (a fallback
+keeps the turn id and the framing); the view matches its `design_turn`
+in `tick` and offers the save. `y` writes on `kludge-chat-design-save`
+through `ChatPane::note_writer` (`notes_cmd::decision_writer` =
+`kludge_tab_notes::add_note`, template `decision`, the body as given;
+set by `Services::with_embed` under `tab-notes`; unset -> `design: notes
+tab not built in`). Only counts and short status lines reach the
+transcript. `ChatPane::commands()` and `!help` list `design` / `why`.
+
+**4. `!why`**: resolution under the lock (store reads only), the card on
+a `kludge-chat-why` thread (`build_why`: `notes/code_links`, `fts_notes`
+`search_any`, `edges_in` / `edges_out`, `git log -S`), merged in `tick`
+as one transcript line per card row. Ambiguous -> the candidates as
+`repo:path#qualname` lines. `--explain` packs card + linked decision
+bodies + the symbol's source lines (`pack_pieces`) at `[chat]
+why_explain_budget_tokens` and sends it (`why context`, the framing).
+Editor `<leader> t w` (`why.rs`) posts `RunChatCommand("!why
+repo:path#qualname")`; `App::perform_action` already runs it on this
+session's `chat_view` (`run_command_external`).
+
+**6b.** The `notify` callback now sends whether an event's paths hold a
+manifest (`touches_manifest`); the debouncer ORs the batch and
+`watch_reindex` calls the index hook after the re-index only then.
+
+**Deviations (and why).**
+- `[coder] max_dir_map_lines` in the brief is `[coder.index]
+  max_dir_map_lines` in the code; that one caps the hub layout.
+- The `!design` / `!why` code is in a new child module
+  `chat/kg.rs` (+ `chat/kg/tests.rs`) instead of chat.rs, to keep
+  chat.rs (6.7k lines) from growing and the merge with B1 small. Child
+  modules see the pane's private fields, so nothing was made public.
+- The framing is a system prompt through a new
+  `AgentManager::prompt_framed` (kludge-agents `lib.rs`, outside the
+  coder builders): every agent kind honours `system_prompt`, so the
+  framing is appended to the agent's own for one send, not folded into
+  the user text.
+- `NoteWriter` is a closure over plain arguments `(title, body, links,
+  tags, &NotesConfig)`, not a struct, so the slim build (no
+  `tab-notes`) has no never-read fields and needs no `allow`.
+- `!why`: the whole card (store reads included) is built on the thread,
+  not only `git`; only the resolution runs under the lock. Note titles /
+  bodies come from `notes/items` payloads, so the pane got `notes_vec`
+  (the vector store, set by `Services`). `kg_cmd::parse_code_target` is
+  private, so `parse_why_target` is the same parser in `kg.rs`. A file
+  card's commits are `git log -- <rel>` (`-S` needs a name).
+- `kg_confirm_key` runs first in `handle_event` (before the coder /
+  apply confirms): `y` sends; any other key cancels; `n` / `Esc` are
+  used up, other keys are then typed as usual; scroll keys keep the
+  offer; any command cancels (`kg_command_cancels` at the top of
+  `run_command`).
+- Glyph guard: a screen named `*-confirm` must be an overlay form on the
+  overlay bg; `chat:design-confirm` is a transcript line, so the check
+  skips `chat:` names (one condition in `app.rs`).
+- The test helper `Hit` literals (chat's `kg_chat_tests::hit`, the new
+  decomposer test) end in `..Default::default()`, so B1's
+  `Hit.symbol_lines` merges without touching them.
+
+**Tests added / changed** (all pass): kludge-core
+`chat::kg_chat_tests::{rag_attachment_stops_at_the_budget_and_names_the_symbol
+(rewritten over a Neighbourhood),
+rag_attachment_over_the_index_leads_with_the_linked_decision_then_the_symbol
+(replaces ..._leads_with_the_named_symbol: the linked decision first,
+then the definitions holding load_user, then its chunk first),
+the_plan_prompt_holds_the_hub_layout_and_the_budgets_hold,
+the_save_watcher_calls_the_hook_for_a_manifest_only}`,
+`chat::kg::tests::{design_confirms_counts_then_sends,
+design_cancels_on_any_other_key,
+design_saves_a_decision_note_with_the_links,
+why_card_lists_decisions_notes_edges_and_commits (two commits in a temp
+git repo, plus --explain), why_names_candidates_when_ambiguous}`, the
+glyph guard's `chat:design-confirm` and `chat:why`; kludge-agents
+`coder::decomposer::tests::the_packed_context_replaces_the_per_hit_snippets`;
+kludge-tab-editor `why::tests::t_w_runs_why_on_the_symbol`
+(+ `t w` in `help_lists_every_pass_two_key`, `workspace_and_test_levels`);
+kludge-config `retrieval_defaults_fit_an_8k_window` (the five keys).
+
+The two screens, from the guard's dump (120x40):
+
+```
+│design: 2 snippets (api 1, web_lib 1), 1 decision note, 1 hub, ~3,400 tokens, 2 left out -> y to send, anything else  │
+│cancels                                                                                                               │
+│why UserRepo.find  (api/app/users.py:3-6, method)                                                                     │
+│  decisions:  Decision: Client retries  (line 10)  [[api:app/users.py#UserRepo.find]]                                 │
+│  notes:      Onboarding checklist  (mentions find)                                                                   │
+│  used by:    1: app/main.py#handler (2)                                                                              │
+│  uses:       1: web_lib:web_lib/http.py#Client.get (1)                                                               │
+│  git:        a1b2c3d  add find by id  (2026-09-01)                                                                   │
+│              9f8e7d6  users repo  (2026-08-20)                                                                       │
+```
+
+**Gate (this worktree).** `cargo test --workspace --no-fail-fast` exit 0:
+1,906 passed, 0 failed, 72 ignored. Plain `cargo build -p kludge-core`
+exit 0. `cargo check --no-default-features -p kludge-core --tests` exit
+0 (its two warnings, `Services::after_index` and `client::notes_add`
+never used, are K2's, not this change). `cargo check -p <crate> --tests`
+exit 0 for kludge-core, kludge-agents, kludge-config, kludge-tab-editor.
+`cargo build --workspace --all-targets` warnings: 0 dev, 0 release.
+Formatter: the tree is not rustfmt-clean, so only the new files
+(`chat/kg.rs`, `chat/kg/tests.rs`, `tab-editor/src/why.rs`) were run
+through `rustfmt`.
+
+**Not verified:** the binary was not run by eye (the plan leaves
+`!design` / `!why` to chat tests at home); `!design` against a real
+Copilot / ollama agent; the RAG tests ran against the shape commit's
+first-cut neighbourhood (`notes` and the rank bonuses are B1's), so the
+"linked decision first" assertion holds through `linked`, and should
+hold with B1's `notes` too (the pack puts a linked decision first
+either way).
+
+**Left for the merge:** chat.rs's `kg_chat_tests` and the editor's
+`lib.rs` rows are the only places B1 might also touch; `Hit` literals
+are default-terminated. If B1 changes `Packed::summary()` wording, the
+`design:` line follows it (the tests only check `snippet` / `tokens`).

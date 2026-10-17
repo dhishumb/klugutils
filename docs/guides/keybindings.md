@@ -461,6 +461,7 @@ the index: `+` added, `~` changed, `_` lines deleted below.
 | `<leader> t f`             | The same for every undocumented public item in the file |
 | `<leader> t d`             | A decision note in the Notes tab for the symbol under the cursor (the file when none), `[[repo:path#symbol]]` filled in |
 | `<leader> t n`             | The notes linking the symbol / file under the cursor, in a picker; `Enter` opens one at its line |
+| `<leader> t w`             | The chat's `!why` card for the symbol under the cursor (the file when none): linking notes, naming notes, `uses` edges, commits |
 | `a` / `r` / `d` / `y` (file tree) | New file (trailing `/`: a directory) / rename (open buffers follow) / delete (asks; `trash` when on `PATH`; its buffers close) / copy the path |
 | `:colorscheme <name>`      | Syntax colours for the session (`dracula`, `github-dark`, `github-light`, `solarized-dark`, `solarized-light`, `gruvbox-dark`, a bat theme, a `.tmTheme`) |
 | `:set so=N` / `cuc` / `tt` / `bri` / `lsp` | Scrolloff / cursor column / trim on save / breakindent / a large file back to LSP + syntax (and `no...` forms) |

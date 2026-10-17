@@ -156,6 +156,11 @@ copies the path.
   (type to filter); `Enter` opens the note in the Notes tab at the
   linking line. None: `no notes link here (<leader> t d writes one)`.
   A link written without its repo (`[[users.py#find]]`) counts too.
+- `<leader> t w` asks **why** the symbol under the cursor is so: the
+  chat runs `!why <repo>:<path>#<symbol>` (the file when the cursor is
+  in none) and prints its card - the notes linking it, the notes naming
+  it, its `uses` edges both ways, the last commits touching it. See
+  [chat.md](chat.md#why-symbol--path---explain).
 - `[editor] note_links = true` puts `2 notes`, dim, at the end of the
   first linked definition line of a file (`(+N more linked here)` when
   several are; `1 note on this file` on line 1 for a file link). It is

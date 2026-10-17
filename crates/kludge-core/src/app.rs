@@ -739,6 +739,16 @@ impl Services {
             agents_registry.clone(),
         );
         chat.set_index_hook(index_upgrade.hook());
+        // `!why` reads note titles / bodies; `!design` saves decision
+        // notes (both on their workers).
+        chat.set_notes_vec(vec.clone());
+        #[cfg(feature = "tab-notes")]
+        chat.set_note_writer(crate::notes_cmd::decision_writer(
+            kv.clone(),
+            vec.clone(),
+            embed.clone(),
+            rt.clone(),
+        ));
         for w in &warnings.keymap {
             chat.push_startup_warning(format!("keymaps: {w}"));
         }
@@ -6415,6 +6425,39 @@ mod glyph_guard_tests {
 
         press(&mut app, KeyCode::Char('\\'), NONE);
         out.push(("chat".into(), snapshot(&mut app, W, H)));
+
+        // `!design`'s counts line, waiting for `y` (K3).
+        {
+            use kludge_kg::{Packed, Section, SectionKind};
+            let s = |kind, header: &str| Section {
+                kind,
+                header: header.into(),
+                body: "x".into(),
+                tokens: 40,
+            };
+            let packed = Packed {
+                sections: vec![
+                    s(SectionKind::Decision, "--- note: Decision: retries (decision, linked) ---"),
+                    s(SectionKind::HubLayout, "--- repo: api ---"),
+                    s(SectionKind::Chunk, "--- api/app/users.py:3-6  method UserRepo.find ---"),
+                    s(SectionKind::Chunk, "--- web_lib/web_lib/http.py:1-9 ---"),
+                ],
+                tokens: 3400,
+                left_out: 2,
+                per_repo: vec![("api".into(), 1), ("web_lib".into(), 1)],
+            };
+            app.chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .arm_design_for_test(&mut app.chat_view, packed);
+        }
+        out.push(("chat:design-confirm".into(), snapshot(&mut app, W, H)));
+        // `!why`'s card (K3).
+        app.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_lines_for_test(crate::chat::sample_why_card());
+        out.push(("chat:why".into(), snapshot(&mut app, W, H)));
         out
     }
 
@@ -6552,7 +6595,8 @@ mod glyph_guard_tests {
             if overlays.contains(&name.as_str()) {
                 assert_eq!(center, bg, "{name}: overlay centre not on the overlay bg");
             } else if name.ends_with("-form")
-                || name.ends_with("-confirm")
+                // `chat:design-confirm` is a transcript line, not a form.
+                || (name.ends_with("-confirm") && !name.starts_with("chat:"))
                 || name.starts_with("shell:which-key")
             {
                 // A compact form or a confirm, centred in a pane (not the

@@ -774,6 +774,12 @@ pub struct CoderConfig {
     /// Parsed and ignored since 5.0 (the hybrid search covers what the
     /// symbol-mining second hop did); kept so old configs still load.
     pub multihop_retrieval: bool,
+    /// Cap on the `!agent` planner's retrieved context (the code graph
+    /// around the request, packed cheapest-first), in estimated tokens.
+    /// `0` = no cap.
+    pub plan_budget_tokens: usize,
+    /// The same cap for each step's coder prompt.
+    pub step_budget_tokens: usize,
     pub roles: CoderRoles,
     pub index: CoderIndexConfig,
     pub test: CoderTestConfig,
@@ -899,6 +905,15 @@ pub struct ChatConfig {
     /// every one after, is left out. `0` = no cap. Sized for an 8k
     /// window with room for the question and the answer.
     pub rag_budget_tokens: usize,
+    /// Cap on `!design`'s pack (the code graph around the question), in
+    /// estimated tokens: cut cheapest-first, the counts shown before
+    /// anything is sent. `0` = no cap.
+    pub design_budget_tokens: usize,
+    /// Cap on `!why <symbol> --explain`'s pack (the card, the linked
+    /// decisions, the symbol's code), in estimated tokens. `0` = no cap.
+    pub why_explain_budget_tokens: usize,
+    /// The agent `!design` asks; empty = routed like any turn.
+    pub design_agent: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1138,6 +1153,9 @@ impl Default for ChatConfig {
             rag_recency_weight: 0.25,
             rag_recency_half_life_days: 14.0,
             rag_budget_tokens: 2000,
+            design_budget_tokens: 4000,
+            why_explain_budget_tokens: 2000,
+            design_agent: String::new(),
         }
     }
 }
@@ -1296,6 +1314,8 @@ impl Default for CoderConfig {
             top_k: 6,
             step_top_k: 3,
             multihop_retrieval: true,
+            plan_budget_tokens: 2500,
+            step_budget_tokens: 1500,
             roles: CoderRoles::default(),
             index: CoderIndexConfig::default(),
             test: CoderTestConfig::default(),
@@ -1403,6 +1423,15 @@ broadcast_threshold = 0.5
 # leave room for the question and the answer in an 8k-token window.
 rag_top_k         = 3
 rag_budget_tokens = 2000
+# `!design <question>` packs the code graph around the question (decision
+# notes, definitions, repo layouts, code) cheapest-first to
+# `design_budget_tokens`, shows the counts and sends on `y`;
+# `design_agent` names who answers (empty = routed like any turn).
+# `!why <symbol> --explain` packs its card, the linked decisions and the
+# code to `why_explain_budget_tokens`. 0 = no cap.
+design_budget_tokens      = 4000
+why_explain_budget_tokens = 2000
+design_agent              = ""
 
 [router]
 mode     = "rules"            # "rules" | "embeddings"  (llm: tbd)
@@ -1560,6 +1589,11 @@ auto_index = true
 # (step_top_k): 6 and 3 keep the prompt inside an 8k-token window.
 top_k      = 6
 step_top_k = 3
+# The planner's / each step's retrieved context (the code graph around
+# the request: decisions, definitions, the repo's layout, code), packed
+# cheapest-first to these estimated-token budgets (0 = no cap).
+plan_budget_tokens = 2500
+step_budget_tokens = 1500
 # `multihop_retrieval` is still read and ignored since 5.0: every search
 # is hybrid (vectors + full text + the symbols a query names), which
 # covers what the second hop did.
@@ -2441,6 +2475,11 @@ mod tests {
             assert_eq!(cfg.coder.step_top_k, 3, "{what}");
             assert_eq!(cfg.coder.index.max_dir_map_lines, 150, "{what}");
             assert!(cfg.coder.index.roots.is_empty(), "{what}");
+            assert_eq!(cfg.chat.design_budget_tokens, 4000, "{what}");
+            assert_eq!(cfg.chat.why_explain_budget_tokens, 2000, "{what}");
+            assert_eq!(cfg.chat.design_agent, "", "{what}");
+            assert_eq!(cfg.coder.plan_budget_tokens, 2500, "{what}");
+            assert_eq!(cfg.coder.step_budget_tokens, 1500, "{what}");
         }
         let cfg: Config = toml::from_str(
             "[chat]\nrag_budget_tokens = 0\n[coder.index]\nroots = [\"~/src/api\"]\n",

@@ -71,9 +71,16 @@ pub struct PromptInputs<'a> {
     pub planner: &'a str,
     pub coder: &'a str,
     pub reviewer: &'a str,
+    /// The retrieved hits: the row labels, and the context itself when
+    /// `context` is empty.
     pub hits: &'a [Hit],
-    /// Optional directory tree (from Index::directory_map_text). Empty
-    /// string when no `!index` has been run yet.
+    /// The retrieved context already packed to a budget (the code graph
+    /// around the request: decisions, definitions, the repo layouts,
+    /// chunks - `kludge_kg::Packed::text`). Sent in place of the per-hit
+    /// snippets when non-empty.
+    pub context: &'a str,
+    /// The target repo's layout (its hub: package, entry points, the
+    /// top-level entries). Empty when the repo has none yet.
     pub dir_map: &'a str,
     pub max_steps: usize,
     pub max_lines_per_hit: usize,
@@ -118,7 +125,7 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
     out.push('\n');
 
     if !input.dir_map.trim().is_empty() {
-        out.push_str("[repo layout - captured by !index]\n");
+        out.push_str("[repo layout - the target repo's hub, from !index]\n");
         out.push_str(input.dir_map);
         if !input.dir_map.ends_with('\n') {
             out.push('\n');
@@ -126,7 +133,17 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
         out.push('\n');
     }
 
-    if !input.hits.is_empty() {
+    if !input.context.trim().is_empty() {
+        out.push_str(&format!(
+            "[retrieved context - the code graph around the request ({} match(es)): decisions, definitions, repo layouts, code]\n",
+            input.hits.len()
+        ));
+        out.push_str(input.context);
+        if !input.context.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    } else if !input.hits.is_empty() {
         out.push_str(&format!(
             "[retrieved context - top {} match(es), hybrid search]\n",
             input.hits.len()
@@ -193,6 +210,9 @@ pub struct StepPromptInputs<'a> {
     pub rules_block: &'a str,
     pub repo_root: &'a str,
     pub hits: &'a [Hit],
+    /// The step's retrieved context packed to a budget; sent in place of
+    /// the per-hit snippets when non-empty (see [`PromptInputs::context`]).
+    pub context: &'a str,
     pub max_lines_per_hit: usize,
 }
 
@@ -244,7 +264,17 @@ pub fn build_step_prompt(input: &StepPromptInputs<'_>) -> String {
     out.push_str("[detected workspace]\n");
     out.push_str(&format!("- repo root: {}\n\n", input.repo_root));
 
-    if !input.hits.is_empty() {
+    if !input.context.trim().is_empty() {
+        out.push_str(&format!(
+            "[focused context - the code graph around this step ({} match(es))]\n",
+            input.hits.len()
+        ));
+        out.push_str(input.context);
+        if !input.context.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    } else if !input.hits.is_empty() {
         out.push_str(&format!(
             "[focused context - top {} match(es), hybrid search]\n",
             input.hits.len()
@@ -500,4 +530,70 @@ fn hit_header(h: &Hit) -> String {
         "\n--- {} :: {}-{}{sym} (score {:.2}) ---\n",
         h.path, h.start_line, h.end_line, h.score
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit() -> Hit {
+        Hit {
+            repo_root: "/r/api".into(),
+            path: "users.py".into(),
+            start_line: 1,
+            end_line: 2,
+            score: 0.5,
+            snippet: "def find():\n    raw snippet line\n".into(),
+            symbol: Some("find".into()),
+            kind: Some("function".into()),
+            fused: 0.5,
+            ..Default::default()
+        }
+    }
+
+    /// A packed context replaces the per-hit snippets in both prompts;
+    /// without one the snippets are sent as before.
+    #[test]
+    fn the_packed_context_replaces_the_per_hit_snippets() {
+        let hits = [hit()];
+        let plan = |context: &str| {
+            build_prompt(&PromptInputs {
+                utterance: "u",
+                rules_block: "",
+                repo_root: "/r/api",
+                test_command: &[],
+                test_source: "",
+                planner: "p",
+                coder: "c",
+                reviewer: "r",
+                hits: &hits,
+                context,
+                dir_map: "repo: api\npackage: api\n",
+                max_steps: 3,
+                max_lines_per_hit: 60,
+            })
+        };
+        let packed = plan("--- definitions ---\ndef find()  api/users.py:1\n");
+        assert!(packed.contains("the code graph around the request (1 match(es))"));
+        assert!(packed.contains("--- definitions ---"));
+        assert!(!packed.contains("raw snippet line"));
+        assert!(packed.contains("[repo layout - the target repo's hub, from !index]\nrepo: api\n"));
+        assert!(plan("").contains("raw snippet line"));
+        let step = |context: &str| {
+            build_step_prompt(&StepPromptInputs {
+                step: &CoderStep::default(),
+                step_index: 0,
+                total_steps: 1,
+                utterance: "u",
+                rules_block: "",
+                repo_root: "/r/api",
+                hits: &hits,
+                context,
+                max_lines_per_hit: 60,
+            })
+        };
+        assert!(!step("ctx body\n").contains("raw snippet line"));
+        assert!(step("ctx body\n").contains("ctx body"));
+        assert!(step("").contains("raw snippet line"));
+    }
 }

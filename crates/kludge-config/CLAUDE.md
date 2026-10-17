@@ -49,7 +49,14 @@ no-op.
 
 ## Sections
 
-- `[chat]` — default routing, broadcast strategy.
+- `[chat]` — default routing, broadcast strategy, RAG (`rag_top_k` 3,
+  `rag_budget_tokens` 2000) and, since K3 (5.2), `design_budget_tokens`
+  (4000: `!design`'s pack), `why_explain_budget_tokens` (2000: `!why
+  --explain`'s pack) and `design_agent` (`""` = routed like any turn).
+  `[coder] plan_budget_tokens` (2500) / `step_budget_tokens` (1500) cap
+  the `!agent` planner's / each step's packed context (0 = no cap
+  everywhere). Each is in `ChatConfig` / `CoderConfig`, their `Default`,
+  `DEFAULT_TOML` and `retrieval_defaults_fit_an_8k_window`.
 - `[router]` — rules vs. embeddings mode + fallback.
 - `[router.embeddings]` — backend pick, `idle_unload_minutes` (5; 0 =
   keep the bundled model resident), `threads` (4; 0 = ORT default),
