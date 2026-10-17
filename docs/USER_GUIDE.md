@@ -366,7 +366,7 @@ font <family>         switch font and save it (any installed face)
 fonts                 font picker with live preview; Enter saves, Esc reverts
 font size <pt>        set and save the size; font bigger | smaller | reset zoom this run
 keys                  open the which-key sheet for this level (Esc closes)
-decorations           toggle window decorations
+decorations           toggle the title bar (⌘b); see `[window] titlebar`
 maximize              toggle maximized
 mode <name> | normal  enter / leave a key mode
 help                  the help overlay
@@ -575,6 +575,20 @@ rows = 40
 ```toml
 [theme]
 bg_opacity = 1.0
+```
+
+### Title bar
+
+With `decorations = true` (or after `⌘b`) the traffic lights sit in
+plyterm's own tab strip, over the terminal's colours, with no title
+text: the Ghostty look. The strip grows to the title bar's height and
+its chips start right of the lights. Drag the strip to move the
+window; that works on a borderless window too. For the plain system
+bar above the window instead:
+
+```toml
+[window]
+titlebar = "native"
 ```
 
 ### Clipboard reads by programs in panes

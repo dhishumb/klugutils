@@ -875,6 +875,8 @@ struct State {
     /// `[clipboard] osc52_read`: answer clipboard queries from panes.
     osc52_read: bool,
     decorations_on: bool,
+    /// `[window] titlebar`: how the title bar is dressed when it is on.
+    titlebar: ply_config::Titlebar,
     last_input_at: Option<Instant>,
     /// The which-key sheet's clock; its content comes from the keymap
     /// and the current mode each frame.
@@ -1047,6 +1049,11 @@ impl ApplicationHandler<UserEvent> for App {
         if want_transparent && self.config.window.blur > 0 {
             crate::macos::set_background_blur(&window, self.config.window.blur);
         }
+        let lights_in_strip = self.config.window.decorations
+            && self.config.window.titlebar == ply_config::Titlebar::Transparent;
+        if lights_in_strip {
+            crate::macos::set_transparent_titlebar(&window, true);
+        }
 
         let theme: crate::palette::ThemeColors = (&self.config.theme).into();
         let mut renderer = match pollster::block_on(Renderer::new(
@@ -1064,6 +1071,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         renderer.set_padding(self.config.window.padding);
+        if lights_in_strip && let Some((left, top)) = crate::macos::titlebar_inset(&window) {
+            renderer.set_chrome_inset(left, top);
+        }
         crate::render::set_ligatures(self.config.font.ligatures);
 
         let clipboard = Clipboard::new()
@@ -1172,6 +1182,7 @@ impl ApplicationHandler<UserEvent> for App {
             osc_sniffer: crate::osc52::Sniffer::new(),
             osc52_read: self.config.clipboard.osc52_read,
             decorations_on: self.config.window.decorations,
+            titlebar: self.config.window.titlebar,
             last_input_at: None,
             which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
             super_solo: false,
@@ -1825,6 +1836,15 @@ impl ApplicationHandler<UserEvent> for App {
                         .and_then(|n| n.parse::<usize>().ok())
                     {
                         let _ = state.commands.send(ClientMsg::FocusWindow { index });
+                        state.left_pressed = false;
+                        return;
+                    }
+
+                    // The rest of the strip drags the window: it is the
+                    // title bar when the lights share it, and the only
+                    // handle a borderless window has.
+                    if py < state.renderer.strip_height() {
+                        let _ = state.window.drag_window();
                         state.left_pressed = false;
                         return;
                     }
@@ -3059,6 +3079,7 @@ impl State {
                 let was_maximized = self.window.is_maximized();
                 self.decorations_on = !self.decorations_on;
                 self.window.set_decorations(self.decorations_on);
+                self.apply_titlebar();
                 // macOS keeps the old frame when the decorations change,
                 // leaving dead space where the title bar used to be.
                 // Re-zoom so the content reclaims the full screen rect.
@@ -5407,6 +5428,21 @@ impl State {
         });
     }
 
+    /// Dress the title bar for the current decorations state. With
+    /// `titlebar = "transparent"` the traffic lights float over our own
+    /// canvas and the strip moves aside for them; otherwise, or with no
+    /// title bar at all, the strip has the top edge to itself.
+    fn apply_titlebar(&mut self) {
+        let on = self.decorations_on && self.titlebar == ply_config::Titlebar::Transparent;
+        crate::macos::set_transparent_titlebar(&self.window, on);
+        let (left, top) = if on {
+            crate::macos::titlebar_inset(&self.window).unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        self.renderer.set_chrome_inset(left, top);
+    }
+
     /// Re-read `~/.ply/config.toml` and apply the changes live. Called
     /// by `UserEvent::ConfigReload` (which is in turn posted by the
     /// debounced file watcher set up in `App::resumed`). Per-knob
@@ -5476,9 +5512,17 @@ impl State {
             self.last_click = None;
         }
 
+        let chrome_changed =
+            cfg.window.decorations != self.decorations_on || cfg.window.titlebar != self.titlebar;
         if cfg.window.decorations != self.decorations_on {
             self.window.set_decorations(cfg.window.decorations);
             self.decorations_on = cfg.window.decorations;
+        }
+        self.titlebar = cfg.window.titlebar;
+        if chrome_changed {
+            self.apply_titlebar();
+            let (cols, rows) = self.renderer.grid_size();
+            let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
         }
         if is_transparent {
             crate::macos::set_background_blur(&self.window, cfg.window.blur);

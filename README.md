@@ -626,6 +626,8 @@ bg_opacity  = 0.92
 
 [window]
 decorations = true
+titlebar    = "transparent"    # traffic lights float over the tab strip (Ghostty
+                               # style); "native" for the plain system bar
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between window edge and grid

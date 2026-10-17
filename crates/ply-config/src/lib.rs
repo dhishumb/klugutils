@@ -247,10 +247,22 @@ impl Default for Mouse {
     }
 }
 
+/// The macOS title bar, when `decorations` is on. `Transparent` is the
+/// Ghostty look: no title text, the traffic lights float over plyterm's
+/// own canvas and the tab strip sits beside them. `Native` is the plain
+/// system bar above the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Titlebar {
+    Transparent,
+    Native,
+}
+
 #[derive(Debug, Clone)]
 pub struct Window {
     /// Show the OS-level window decorations (title bar, traffic lights).
     pub decorations: bool,
+    /// How the title bar looks when it is shown (macOS).
+    pub titlebar: Titlebar,
     /// Open the window maximized (fills the available screen rect).
     pub maximized: bool,
     /// macOS background blur radius behind a translucent window
@@ -330,6 +342,7 @@ impl Default for Config {
             },
             window: Window {
                 decorations: true,
+                titlebar: Titlebar::Transparent,
                 maximized: false,
                 blur: 0,
                 padding: 4.0,
@@ -470,6 +483,7 @@ struct RawMouse {
 #[derive(Debug, Deserialize, Default)]
 struct RawWindow {
     decorations: Option<bool>,
+    titlebar: Option<String>,
     maximized: Option<bool>,
     blur: Option<u32>,
     padding: Option<f32>,
@@ -727,6 +741,16 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(d) = raw.window.decorations {
         cfg.window.decorations = d;
+    }
+    if let Some(t) = raw.window.titlebar.as_deref() {
+        match t.to_ascii_lowercase().as_str() {
+            "transparent" => cfg.window.titlebar = Titlebar::Transparent,
+            "native" => cfg.window.titlebar = Titlebar::Native,
+            other => tracing::warn!(
+                titlebar = other,
+                "unknown window.titlebar; keeping transparent"
+            ),
+        }
     }
     if let Some(m) = raw.window.maximized {
         cfg.window.maximized = m;
@@ -1311,6 +1335,20 @@ preset = "zellij"
         assert_eq!(t.border_active, t.ansi[4]);
         assert_eq!(t.bg_opacity, Config::default().theme.bg_opacity);
         assert!(parse_ghostty_theme("term = xterm\n").is_err());
+    }
+
+    #[test]
+    fn titlebar_option_parses_and_defaults_to_transparent() {
+        let dir = std::env::temp_dir().join(format!("ply-titlebar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[window]\ndecorations = true\n").unwrap();
+        assert_eq!(load(&path).window.titlebar, Titlebar::Transparent);
+        std::fs::write(&path, "[window]\ntitlebar = \"Native\"\n").unwrap();
+        assert_eq!(load(&path).window.titlebar, Titlebar::Native);
+        std::fs::write(&path, "[window]\ntitlebar = \"glass\"\n").unwrap();
+        assert_eq!(load(&path).window.titlebar, Titlebar::Transparent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

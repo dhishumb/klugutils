@@ -31,6 +31,14 @@ All notable changes to plyterm will be documented here. Format adapted from
   size; `⌘=` / `⌘-` zoom a point at a time and `⌘0` goes back, for this
   run only (`font bigger`, `font smaller`, `font reset` in the palette).
   A zoom survives a config reload.
+- **A Ghostty-style title bar.** With decorations on, the macOS title
+  bar sat above the window as a translucent band with blurred traffic
+  lights and a blurred "ply" in it: on a transparent window the system
+  bar is glass over the wallpaper. Now the lights float in plyterm's own
+  tab strip, over the terminal's colours, with no title text; the strip
+  takes the bar's height and its chips start right of the lights.
+  `[window] titlebar = "native"` keeps the plain system bar. Clicking
+  the strip anywhere but a chip drags the window, borderless or not.
 
 ### Fixed
 

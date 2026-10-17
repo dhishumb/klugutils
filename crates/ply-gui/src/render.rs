@@ -425,6 +425,13 @@ pub struct Renderer {
     padding: f32,
     /// Configured padding in logical px (`[window] padding`).
     padding_logical: f32,
+    /// Space the native title bar takes when the traffic lights share
+    /// the strip: left of the first chip, and the strip's minimum height.
+    /// Logical points and their physical-pixel form.
+    chrome_left_logical: f32,
+    chrome_top_logical: f32,
+    chrome_left: f32,
+    chrome_top: f32,
     theme: ThemeColors,
     /// Rendered tab rectangles from the last frame. Each entry is
     /// `(session_name, [x, y, w, h])` in physical pixels. Populated
@@ -941,6 +948,10 @@ impl Renderer {
             cell_width,
             padding,
             padding_logical: PADDING_LOGICAL,
+            chrome_left_logical: 0.0,
+            chrome_top_logical: 0.0,
+            chrome_left: 0.0,
+            chrome_top: 0.0,
             theme,
             tab_bounds: Vec::new(),
             rects: Vec::new(),
@@ -954,6 +965,22 @@ impl Renderer {
         self.padding = self.padding_logical * self.scale_factor;
     }
 
+    /// What the native title bar reserves, in logical points: the right
+    /// edge of the traffic lights and the bar's height. Zero when the
+    /// strip has the top edge to itself.
+    pub fn set_chrome_inset(&mut self, left: f32, top: f32) {
+        self.chrome_left_logical = left.max(0.0);
+        self.chrome_top_logical = top.max(0.0);
+        self.chrome_left = self.chrome_left_logical * self.scale_factor;
+        self.chrome_top = self.chrome_top_logical * self.scale_factor;
+    }
+
+    /// Height of the title strip in physical pixels (0 when hidden), so
+    /// the mouse handler knows what is strip and what is grid.
+    pub fn strip_height(&self) -> f32 {
+        self.title_strip_height()
+    }
+
     pub fn set_scale_factor(&mut self, sf: f32) {
         if (sf - self.scale_factor).abs() < f32::EPSILON {
             return;
@@ -962,6 +989,8 @@ impl Renderer {
         self.font_size = self.logical_font_size * sf;
         self.line_height = self.logical_line_height * sf;
         self.padding = self.padding_logical * sf;
+        self.chrome_left = self.chrome_left_logical * sf;
+        self.chrome_top = self.chrome_top_logical * sf;
         self.cell_width = estimate_cell_width(
             &mut self.font_system,
             self.font_size,
@@ -1140,7 +1169,9 @@ impl Renderer {
         if dial_back() {
             return 0.0;
         }
-        self.line_height + self.padding
+        // With the traffic lights in the strip it is as tall as the
+        // native bar they are centred in.
+        (self.line_height + self.padding).max(self.chrome_top)
     }
 
     /// Where the which-key sheet goes and how its columns pack. Keys are
@@ -1457,6 +1488,10 @@ impl Renderer {
             });
 
             let focused = panes.iter().find(|p| p.is_focused);
+            // Chips start right of the traffic lights when they share
+            // the strip, and the one-row band is centred in it.
+            let x0 = self.padding + self.chrome_left;
+            let (row_h, y_off) = strip_row(strip_h, self.line_height + self.padding);
 
             // Compose the strip text. Layout: "  <tab1>    <tab2>    ...
             // <tabN>     · <pane-info> · diff-info?". Single string +
@@ -1644,8 +1679,8 @@ impl Renderer {
             // stay full-height so clicks near the edge still land.
             let tab_top = 0.0;
             let tab_h = strip_h - accent;
-            let pill_y = accent;
-            let pill_h = (strip_h - accent * 3.0).max(self.line_height * 0.6);
+            let pill_y = y_off + accent;
+            let pill_h = (row_h - accent * 3.0).max(self.line_height * 0.6);
             let pill_r = (accent * 3.0).min(pill_h * 0.5);
             let pad_px = TAB_PAD as f32 * self.cell_width;
             let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
@@ -1654,7 +1689,7 @@ impl Renderer {
             };
             let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
             if let Some(range) = &session_range {
-                let x = self.padding + (range.start as f32) * self.cell_width - pad_px;
+                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
                 let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
                 push_pill(
                     &mut self.rects,
@@ -1667,7 +1702,7 @@ impl Renderer {
                 );
             }
             for (range, is_active, name) in &tab_label_ranges {
-                let label_x = self.padding + (range.start as f32) * self.cell_width;
+                let label_x = x0 + (range.start as f32) * self.cell_width;
                 let label_w = (range.len() as f32) * self.cell_width;
                 let rect_x = label_x - pad_px;
                 let rect_w = label_w + pad_px * 2.0;
@@ -1689,7 +1724,7 @@ impl Renderer {
                     .push((name.clone(), [rect_x, tab_top, rect_w, tab_h]));
             }
             for (range, accent_chip) in &chip_ranges {
-                let x = self.padding + (range.start as f32) * self.cell_width - pad_px;
+                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
                 let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
                 let color = if *accent_chip {
                     self.theme.border_active
@@ -1733,7 +1768,7 @@ impl Renderer {
                 ));
                 self.title_buffer.set_size(
                     &mut self.font_system,
-                    Some(self.config.width as f32 - self.padding * 2.0),
+                    Some(self.config.width as f32 - x0 - self.padding),
                     Some(self.line_height),
                 );
                 let spans_iter = spans.iter().map(|(r, kind)| {
@@ -1759,8 +1794,8 @@ impl Renderer {
 
             text_areas.push(TextArea {
                 buffer: &self.title_buffer,
-                left: self.padding,
-                top: self.padding * 0.5,
+                left: x0,
+                top: y_off + self.padding * 0.5,
                 scale: 1.0,
                 bounds: TextBounds {
                     left: 0,
@@ -3846,6 +3881,30 @@ fn effective_image_cells(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (u16, 
 /// `(fg, bold, italic)` into a single span. Returns the flattened row text and
 /// the run list (used by `set_rich_text`). Pure — does no rendering — so the
 /// span-building can be unit-tested without spinning up glyphon/wgpu.
+/// The strip's one-row chip band and where it starts: the band is the
+/// natural row height, centred when the native title bar makes the strip
+/// taller than that.
+fn strip_row(strip_h: f32, row_h: f32) -> (f32, f32) {
+    let row_h = row_h.min(strip_h);
+    (row_h, ((strip_h - row_h) * 0.5).floor())
+}
+
+#[cfg(test)]
+mod strip_row_tests {
+    use super::strip_row;
+
+    #[test]
+    fn band_is_centred_in_a_taller_strip() {
+        // Strip alone: the band is the strip.
+        assert_eq!(strip_row(26.0, 26.0), (26.0, 0.0));
+        // Title bar taller than the band: centred, whole pixels.
+        assert_eq!(strip_row(52.0, 26.0), (26.0, 13.0));
+        assert_eq!(strip_row(53.0, 26.0), (26.0, 13.0));
+        // Never taller than the strip itself.
+        assert_eq!(strip_row(20.0, 26.0), (20.0, 0.0));
+    }
+}
+
 #[cfg(test)]
 fn build_row_spans(
     term: &ply_term::Term,
