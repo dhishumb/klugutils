@@ -51,20 +51,23 @@ All optional; issei says in place what is missing.
 - `git` on `PATH` (branches, clones). Credentials come from your git
   setup; issei never prompts for them (`GIT_TERMINAL_PROMPT=0`), so a
   clone that needs a password fails fast instead of hanging.
-- A coding agent that speaks ACP on stdio, set as *work: agent command*
-  in Settings. The usual one:
+- A model. Locally, a server on the Ollama chat wire: aalpaca on
+  `127.0.0.1:11435` or Ollama on `11434` (*work: local servers*, tried
+  in that order; `ollama pull qwen3:30b-a3b` gives Ollama a model that
+  can use tools). On a machine without one, the GitHub Copilot CLI:
 
   ```sh
-  npm i -g @zed-industries/claude-code-acp   # then run `claude` once to log in
+  brew install copilot-cli      # then `copilot login` once
   ```
 
-  `gemini --acp` and `codex-acp` work the same way. The agent brings its
-  own model access; issei holds no model keys.
+  issei starts it as `copilot --acp` (*work: agent command*; `gemini
+  --acp` and `codex-acp` speak the same protocol). The agent brings its
+  own model access; issei holds no model keys. Claude is not an option.
 - Jira: an API token (Cloud: id.atlassian.com → API tokens, with your
   email as *jira user*) or a Data Center personal access token (*jira
   auth* = `bearer`). Without one, stories are pasted into your editor.
-- kludge, if you use it: `~/.kludge/kludge.db` is read for its agent
-  settings (offered once) and its repo index. Never required.
+- kludge, if you use it: `~/.kludge/kludge.db` is read for its repo
+  index. Never required.
 
 ## Where things live
 
@@ -98,11 +101,16 @@ All optional; issei says in place what is missing.
 - **The editor opens but the grid never updates** — GUI editors must
   block until you close the file: `code --wait`, `cursor --wait`. Set the
   editor args in Settings (default `--wait {files}` for `code`).
-- **"agent `claude-code-acp` is not on PATH"** — install it (above) or
-  change *work: agent command* in Settings; issei runs the agent with
-  the same `PATH` as the shell you started it from.
+- **"no local model (aalpaca: not answering …; ollama: not answering …)"**
+  — neither server is up; start one, or let `auto` fall through to the
+  ACP command (that line is followed by what it tries next).
+- **"ollama: has no `x` (it lists …)"** — *work: local model* names a
+  model the server does not have; pull it or clear the setting.
+- **"agent `copilot` is not on PATH"** — install it (above) or change
+  *work: agent command* in Settings; issei runs the agent with the same
+  `PATH` as the shell you started it from.
 - **"the agent wants you to log in first"** — run the agent's own CLI
-  once outside issei (`claude` for claude-code-acp) and log in.
+  once outside issei (`copilot login`) and log in.
 - **"Jira refused the credentials (HTTP 401)"** — Cloud needs *jira auth*
   `basic` with your email and an API token; Data Center needs `bearer`
   with a PAT. A URL from another site than *jira url* is fetched from

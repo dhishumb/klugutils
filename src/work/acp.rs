@@ -121,6 +121,10 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
+    pub(crate) fn new(tx: mpsc::UnboundedSender<AgentCmd>) -> Self {
+        Self { tx }
+    }
+
     pub fn prompt(&self, text: impl Into<String>) {
         let _ = self.tx.send(AgentCmd::Prompt(text.into()));
     }
@@ -450,7 +454,7 @@ async fn await_response(
     }
 }
 
-async fn run(
+pub(crate) async fn run(
     spec: AgentSpec,
     events: mpsc::UnboundedSender<AgentEvent>,
     mut cmds: mpsc::UnboundedReceiver<AgentCmd>,
@@ -460,7 +464,7 @@ async fn run(
     };
     if which::which(program).is_err() && !Path::new(program).is_file() {
         anyhow::bail!(
-            "agent `{program}` is not on PATH; install it (e.g. `npm i -g @zed-industries/claude-code-acp`) or change the agent command in Settings"
+            "agent `{program}` is not on PATH; install it (`copilot --acp` needs the GitHub Copilot CLI) or change the agent command in Settings"
         );
     }
     let mut cmd = tokio::process::Command::new(program);

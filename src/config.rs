@@ -39,7 +39,15 @@ pub struct WorkConfig {
     pub jira_token: String,
     /// `basic` (Cloud: email + API token) or `bearer` (Data Center PAT).
     pub jira_auth: String,
-    /// The ACP agent command, e.g. `claude-code-acp`.
+    /// Which agent: `auto` (the local servers, else the ACP command),
+    /// `local`, or `acp`.
+    pub agent: String,
+    /// Local model servers as `name=url`, tried in order (aalpaca first,
+    /// then Ollama).
+    pub local_servers: Vec<String>,
+    /// The model on the local server; empty = the best one it lists.
+    pub local_model: String,
+    /// The ACP agent command, e.g. `copilot --acp`.
     pub agent_command: Vec<String>,
     /// Extra `KEY=value` pairs for the agent process.
     pub agent_env: Vec<String>,
@@ -60,8 +68,6 @@ pub struct WorkConfig {
     pub kludge_db: String,
     /// How many index chunks are attached to the first prompt.
     pub knowledge_chunks: usize,
-    /// kludge's store was looked at once for agent settings.
-    pub kludge_checked: bool,
 }
 
 impl Default for WorkConfig {
@@ -71,7 +77,13 @@ impl Default for WorkConfig {
             jira_user: String::new(),
             jira_token: String::new(),
             jira_auth: "basic".into(),
-            agent_command: vec!["claude-code-acp".into()],
+            agent: "auto".into(),
+            local_servers: vec![
+                "aalpaca=http://127.0.0.1:11435".into(),
+                "ollama=http://127.0.0.1:11434".into(),
+            ],
+            local_model: String::new(),
+            agent_command: vec!["copilot".into(), "--acp".into()],
             agent_env: Vec::new(),
             clone_dir: String::new(),
             branch_template: "feature/{key}-{slug}".into(),
@@ -80,7 +92,6 @@ impl Default for WorkConfig {
             auto_approve: false,
             kludge_db: String::new(),
             knowledge_chunks: 12,
-            kludge_checked: false,
         }
     }
 }

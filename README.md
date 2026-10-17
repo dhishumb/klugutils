@@ -24,7 +24,7 @@ Lint, settings and logs are global.
 
 ```
  issei   1 apps   2 env   3 debug   4 run   │  5 story   6 agent   │  7 lint   8 settings   9 logs
-┌ stories ────────┐┌ claude-code-acp — working…  turn 2 ┐┌ plan ──────────────────┐
+┌ stories ────────┐┌ aalpaca · qwen3-30b-a3b — working…  turn 2 ┐┌ plan ──────────────────┐
 │◉ PAY-12  Add re…││you    sent PAY-12: the story, 2 re…││✓ read the handlers     │
 │○ PAY-15  Fix lo…││agent  I'll start with the API…     ││▸ add the refund route  │
 │                 ││you    use the existing Money type  │├ activity  3 file(s) ───┤
@@ -213,26 +213,41 @@ base and creates the branch, or checks it out if it exists; a dirty tree
 or a base that cannot fast-forward stops it with the reason. Missing
 repos are cloned under *clone dir* and onboarded on the spot.
 
-**The agent.** issei is an [ACP](https://agentclientprotocol.com) client:
-*agent command* is any agent that speaks it on stdio, e.g.
-`claude-code-acp` (`npm i -g @zed-industries/claude-code-acp`),
-`gemini --acp`, `codex-acp`. Extra `KEY=value` pairs go in *agent env*.
-The agent runs in the first repo's directory with the branch already
-checked out; the first message carries the story, every repo path and
+**The agent.** Two kinds, and *work: agent* = `auto` (the default)
+picks: the **local model servers** first, in the order of *work: local
+servers* (`aalpaca=http://127.0.0.1:11435, ollama=http://127.0.0.1:11434`,
+the first that answers wins), else the **ACP command** (*work: agent
+command*, `copilot --acp` by default; `gemini --acp` and `codex-acp`
+speak the same protocol). So at home the story runs on aalpaca or
+Ollama and at work on Copilot, with no setting to flip. `local` and
+`acp` force one kind. Claude is not offered.
+
+On a local server issei is the agent: the model gets five tools
+(`read_file`, `list_files`, `search`, `write_file`, `run`), runs them
+through issei inside the story's repos only, and sees their output; a
+write or a command asks you first (`y` once, `Y` for the session, `n`),
+or *auto approve* lets them through. *work: local model* names the
+model; empty takes the best the server lists (`qwen3-coder`,
+`qwen3-30b-a3b`, `qwen3-32b`, `gemma4`, `llama3.1`, in that order,
+either spelling). The agent tab's title says which server and model
+answered.
+
+With an ACP agent, issei is the client: the agent runs in the first
+repo's directory and brings its own tools; file reads and writes it
+asks the client for are done by issei, everything else arrives as
+permission requests you answer the same way. Extra `KEY=value` pairs go
+in *agent env*.
+
+Either way the first message carries the story, every repo path and
 branch, a few rules (stay on the branch, do not commit or push unless
 asked, run the tests, report file by file), your *coding standards* (a
 markdown file or text), and up to *index chunks* snippets from kludge's
-repo index. File reads and writes the agent asks the client for are done
-by issei; everything else is the agent's own tooling and arrives as
-permission requests you answer in the agent tab.
+repo index.
 
 **kludge.** If `~/.kludge/kludge.db` exists (or *work: kludge db* points
-at one), issei reads it and never writes: on first start it offers the
-`acp` agent kludge is configured with, and at every `s` it looks for the
-repo in kludge's code index and ranks the stored chunks by term overlap
-with the story (no vector search: that would need kludge's embedding
-model). Nothing in the work half needs kludge, claude-code-acp or any
-other tool to be installed; what is missing is said in place.
+at one), issei reads its code index at every `s` and ranks the stored
+chunks by term overlap with the story (no vector search: that would
+need kludge's embedding model). Never written, never required.
 
 ## Where things live
 

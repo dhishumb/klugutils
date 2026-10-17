@@ -648,28 +648,6 @@ impl View<Msg> for StoryTab {
                 self.tx.app(Msg::Reload);
                 true
             }
-            Msg::Confirm(ConfirmId::KludgeImport { command, env }, yes) => {
-                let mut ws = self.ws.borrow_mut();
-                let mut cfg = ws.cfg.clone();
-                cfg.work.kludge_checked = true;
-                if *yes {
-                    cfg.work.agent_command = command.clone();
-                    cfg.work.agent_env = env.clone();
-                }
-                match cfg.save(&ws.db) {
-                    Ok(()) => {
-                        ws.cfg = cfg;
-                        if *yes {
-                            ws.notice(format!(
-                                "agent command set from kludge: {}",
-                                command.join(" ")
-                            ));
-                        }
-                    }
-                    Err(e) => ws.error(e.to_string()),
-                }
-                true
-            }
             _ => false,
         };
         own || inner

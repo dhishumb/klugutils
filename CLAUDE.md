@@ -45,7 +45,7 @@ never add a bare name that could match a module or a fixture.
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
 | `launch/` | `plan` (`build_many`: one plan may span projects, app ids then `slug/app`, each `AppLaunch` carries its project and root) → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
 | `debug/` | `launch.json` attach entries (JSONC-tolerant merge, one file per repo in the plan), editor hook |
-| `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the first message), `knowledge` (kludge's chunk index, lexical), `kludge` (its agent settings, read-only) |
+| `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `local` (the agent on a local model server: Ollama chat wire with tools, aalpaca → Ollama, five tools confined to the story's repos, the same `AgentEvent`s / `AgentHandle`), `AgentBackend` + `spawn_agent` (auto = local servers, else ACP), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the first message), `knowledge` (kludge's chunk index, lexical), `kludge` (its agent settings, read-only) |
 | `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, prepare, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the four project tabs (`project_detail`, `env_grid`, `debug`, `run` = `launch` + `dashboard`) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `lint`, `settings` and the log view are shared by both halves |
 | `cli`, `fake` | subcommands; stand-in apps for tests |
 | `scripts/` | `install.sh`, `release.sh`, `check.sh` (the gate), `hooks/pre-push` |
@@ -101,14 +101,19 @@ never add a bare name that could match a module or a fixture.
   `launch.json` unless `rust_launch_fallback` is on.
 - issei is standalone: borrow code from kludge/sono by **copying**, never
   by path dependency. Nothing in the work half may require kludge, a
-  particular agent, or Jira access to exist: read what is there, say
-  what is missing.
+  particular agent, a model server, or Jira access to exist: read what
+  is there, say what is missing.
 - ACP: the agent is a child on stdio, one JSON-RPC message per line (no
   `Content-Length` framing: kludge and flowsmith got that wrong). Every
   request the agent sends gets an answer (`session/request_permission`,
   `fs/read_text_file`, `fs/write_text_file`; the rest `-32601`), and
   `session/cancel` is a notification sent while the prompt is in flight.
-  Keep `work::acp` free of UI types; the UI sees `AgentEvent`s only.
+  Keep `work::acp` and `work::local` free of UI types; the UI sees
+  `AgentEvent`s only. Agents: the default is `auto` = the local servers
+  (aalpaca on 11435, then Ollama on 11434) and `copilot --acp` as the
+  fallback; **claude is never offered or defaulted to** (the user's
+  rule), and the work half tests against `issei fake ollama` / `fake
+  acp`, never a real model.
 
 ## Conventions
 

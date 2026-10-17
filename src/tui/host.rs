@@ -84,45 +84,6 @@ pub fn run_tui() -> anyhow::Result<()> {
             tx.clone(),
         )));
     }
-    // kludge on this machine: offer its agent once, then never ask again.
-    if !ws.borrow().cfg.work.kludge_checked {
-        let path = crate::work::knowledge::kludge_db_path(&ws.borrow().cfg.work.kludge_db);
-        match crate::work::kludge::agents(&path) {
-            Ok(Some(agents)) if crate::work::kludge::pick(&agents).is_some() => {
-                let a = crate::work::kludge::pick(&agents).unwrap().clone();
-                let tx2 = tx.clone();
-                app.push_overlay(Box::new(crate::tui::widgets::Confirm::new(
-                    "kludge found",
-                    format!(
-                        "kludge's store at {} knows the agent `{}` ({}). Use it as issei's agent command?",
-                        path.display(),
-                        a.name,
-                        a.command.join(" ")
-                    ),
-                    false,
-                    tx2,
-                    move |yes| {
-                        Some(crate::tui::msg::Msg::Confirm(
-                            crate::tui::msg::ConfirmId::KludgeImport {
-                                command: a.command.clone(),
-                                env: a.env.clone(),
-                            },
-                            yes,
-                        ))
-                    },
-                )));
-            }
-            Ok(_) => {
-                let mut w = ws.borrow_mut();
-                let mut cfg = w.cfg.clone();
-                cfg.work.kludge_checked = true;
-                if cfg.save(&w.db).is_ok() {
-                    w.cfg = cfg;
-                }
-            }
-            Err(e) => tracing::warn!("kludge store: {e}"),
-        }
-    }
     // A crashed run left `.env` files replaced: offer to put them back.
     if let Ok(open) = ws.borrow().db.runs_open()
         && !open.is_empty()

@@ -93,11 +93,6 @@ pub enum ConfirmId {
     RestoreBackups,
     DeleteStory(String),
     StopAgent,
-    /// Copy this agent command (and env) from kludge's store.
-    KludgeImport {
-        command: Vec<String>,
-        env: Vec<String>,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

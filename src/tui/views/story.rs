@@ -25,7 +25,10 @@ use crate::{
         widgets::{Picker, Prompt, plain},
         workspace::Shared,
     },
-    work::{WorkEvent, acp::AgentSpec, git, knowledge, prompt, session::AgentState},
+    work::{
+        AgentBackend, WorkEvent, acp::AgentSpec, git, knowledge, local::LocalSpec, prompt,
+        session::AgentState,
+    },
 };
 
 use super::{AGENT, Nav, PAGE, empty_hint, nav, stories::fetch_selected, with_notice};
@@ -334,9 +337,7 @@ pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
         ));
     }
     let cfg = w.cfg.work.clone();
-    if cfg.agent_command.is_empty() {
-        return Err("no agent command (Settings → work: agent command)".into());
-    }
+    let backend = agent_backend(&cfg, &story.repos)?;
     let cwd = story.repos[0].root.clone();
     if !cwd.is_dir() {
         return Err(format!("{} is not a directory", cwd.display()));
@@ -360,7 +361,7 @@ pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
         &w.db,
         format!(
             "starting {} in {}{}",
-            cfg.agent_command.join(" "),
+            backend.describe(),
             cwd.display(),
             if chunks.is_empty() {
                 String::new()
@@ -386,13 +387,7 @@ pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
     );
     state.queued = Some((first, label));
     state.root = Some(cwd.clone());
-    let spec = AgentSpec {
-        command: cfg.agent_command.clone(),
-        env: cfg.agent_env.clone(),
-        cwd,
-        auto_approve: cfg.auto_approve,
-    };
-    let handle = w.engine.as_ref().map(|e| e.start_agent(spec));
+    let handle = w.engine.as_ref().map(|e| e.start_agent(backend));
     state.handle = handle;
     state.alive = state.handle.is_some();
     w.agent = Some(state);
@@ -400,6 +395,53 @@ pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
     let _ = w.reload();
     w.notice(format!("agent starting on {}…", story.key));
     Ok(())
+}
+
+/// The agent the settings ask for; `claude` is refused.
+pub(crate) fn agent_backend(
+    cfg: &crate::config::WorkConfig,
+    repos: &[crate::model::StoryRepo],
+) -> Result<AgentBackend, String> {
+    let roots: Vec<std::path::PathBuf> = repos.iter().map(|r| r.root.clone()).collect();
+    let local = LocalSpec {
+        servers: cfg
+            .local_servers
+            .iter()
+            .filter_map(|s| crate::work::local::parse_server(s))
+            .collect(),
+        model: cfg.local_model.clone(),
+        roots: roots.clone(),
+        auto_approve: cfg.auto_approve,
+    };
+    let acp = || -> Result<AgentSpec, String> {
+        if cfg.agent_command.is_empty() {
+            return Err("no agent command (Settings → work: agent command)".into());
+        }
+        if cfg.agent_command[0]
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .starts_with("claude")
+        {
+            return Err("claude is not an option; set work: agent command to copilot --acp".into());
+        }
+        Ok(AgentSpec {
+            command: cfg.agent_command.clone(),
+            env: cfg.agent_env.clone(),
+            cwd: roots[0].clone(),
+            auto_approve: cfg.auto_approve,
+        })
+    };
+    Ok(match cfg.agent.as_str() {
+        "local" => {
+            if local.servers.is_empty() {
+                return Err("no local servers (Settings → work: local servers)".into());
+            }
+            AgentBackend::Local(local)
+        }
+        "acp" => AgentBackend::Acp(acp()?),
+        _ => AgentBackend::Auto { local, acp: acp()? },
+    })
 }
 
 impl View<Msg> for StoryView {

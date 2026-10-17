@@ -28,8 +28,21 @@ All notable changes to issei are recorded here. The format follows
   Run tab's env is `e` and the Debug tab's env is a row Enter cycles.
   Esc is "back" everywhere: it closes a popup, cancels an edit, and
   otherwise returns to the projects or stories list.
+- **Agents**: the default is `auto`: the local model servers first
+  (`aalpaca=http://127.0.0.1:11435`, then `ollama=http://127.0.0.1:11434`),
+  else the ACP command, now `copilot --acp`. Claude is not offered: a
+  `claude…` agent command is refused in Settings. The one-time import
+  of kludge's agent settings is gone (the index is still read).
 
 ### Added
+- **Local model agent**: on aalpaca or Ollama issei runs the coding
+  loop itself over the chat-with-tools wire: `read_file`,
+  `list_files`, `search`, `write_file`, `run`, confined to the story's
+  repos, writes and commands asking first like an ACP agent (or *auto
+  approve*), thoughts and text streamed, cancel mid-turn. *work: local
+  model* picks the model; empty takes the best the server lists.
+  Settings: *work: agent* (auto / local / acp), *work: local servers*,
+  *work: local model*. `issei fake ollama` plays the server in tests.
 - **Launch across projects**: the Run tab lists every project's apps;
   Space checks an app or a whole project, and the checked apps of
   several projects start as one set (ids `project/app`), share the
@@ -57,8 +70,8 @@ All notable changes to issei are recorded here. The format follows
     each on a feature branch (`feature/{key}-{slug}` by default, base =
     the remote's default branch) after a fetch and fast-forward, refusing
     dirty trees.
-  - *Agent*: `s` starts an ACP agent (`claude-code-acp`, `gemini --acp`,
-    …) in the first repo with the story, the repo list, the rules, the
+  - *Agent*: `s` starts an ACP agent (`gemini --acp`, `codex-acp`, …)
+    in the first repo with the story, the repo list, the rules, the
     team's coding standards and matching chunks from kludge's repo index
     when there is one. The agent tab shows the chat on the left and the
     activity on the right: plan, tool calls with status, diffs with line
@@ -68,8 +81,7 @@ All notable changes to issei are recorded here. The format follows
   - *Settings*: Jira URL / user / token / auth, agent command and env,
     clone dir, branch template, base branch, coding standards, auto
     approve, kludge db, index chunks. The token is masked.
-  - *kludge*: read-only. On first start issei offers the `acp` agent
-    kludge is configured with; the code index is searched lexically.
+  - *kludge*: read-only; the code index is searched lexically.
   - The ACP client is written to the protocol: newline-delimited
     JSON-RPC, the agent's own requests (permission, file read / write)
     answered, `session/cancel` while a turn runs. `issei fake acp` is a

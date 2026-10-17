@@ -13,8 +13,8 @@ use crate::{
     launch::{LaunchPlan, RunEvent, Supervisor, spawn_supervisor},
     tui::{event::UiSender, msg::Msg},
     work::{
-        WorkEvent,
-        acp::{AgentEvent, AgentHandle, AgentSpec},
+        AgentBackend, WorkEvent,
+        acp::{AgentEvent, AgentHandle},
     },
 };
 
@@ -105,7 +105,7 @@ impl Engine {
     }
 
     /// Start an agent; its events arrive as `Msg::Work(Agent(_))`.
-    pub fn start_agent(&self, spec: AgentSpec) -> AgentHandle {
+    pub fn start_agent(&self, backend: AgentBackend) -> AgentHandle {
         let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -114,7 +114,7 @@ impl Engine {
             }
         });
         let _g = self.rt.enter();
-        crate::work::acp::spawn(spec, etx)
+        crate::work::spawn_agent(backend, etx)
     }
 
     pub fn launch(&self, plan: LaunchPlan, cfg: Config) {

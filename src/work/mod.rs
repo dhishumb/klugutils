@@ -1,20 +1,95 @@
 //! The work half: a story (Jira or pasted) → the repos it touches, each
-//! on a feature branch → an ACP coding agent driven from the TUI.
+//! on a feature branch → a coding agent driven from the TUI.
 //!
 //! Everything here is standalone: Jira over its REST API, git through
-//! the `git` binary, the agent through ACP on stdio. kludge's store is
-//! read when it exists (its repo index, its agent settings) and never
-//! required.
+//! the `git` binary, the agent either on a local model server (aalpaca,
+//! Ollama: `local`) or as an ACP child on stdio (`acp`, e.g.
+//! `copilot --acp`). kludge's store is read for its repo index when it
+//! exists and never required.
 
 pub mod acp;
 pub mod git;
 pub mod jira;
-pub mod kludge;
 pub mod knowledge;
+pub mod local;
 pub mod prompt;
 pub mod session;
 
 use std::path::PathBuf;
+
+use tokio::sync::mpsc;
+
+use self::{
+    acp::{AgentEvent, AgentHandle, AgentSpec},
+    local::LocalSpec,
+};
+
+/// Which agent to run.
+#[derive(Clone, Debug)]
+pub enum AgentBackend {
+    /// A local model server, the first that answers.
+    Local(LocalSpec),
+    /// An ACP agent child.
+    Acp(AgentSpec),
+    /// The local servers first; the ACP command when none answers.
+    Auto { local: LocalSpec, acp: AgentSpec },
+}
+
+impl AgentBackend {
+    /// One line for the transcript: what will be tried.
+    pub fn describe(&self) -> String {
+        match self {
+            AgentBackend::Local(l) => format!("local model: {}", names(l)),
+            AgentBackend::Acp(a) => a.command.join(" "),
+            AgentBackend::Auto { local, acp } => {
+                format!("{}, else {}", names(local), acp.command.join(" "))
+            }
+        }
+    }
+}
+
+fn names(l: &LocalSpec) -> String {
+    let n: Vec<&str> = l.servers.iter().map(|(n, _)| n.as_str()).collect();
+    if n.is_empty() {
+        "(no servers)".into()
+    } else {
+        n.join(" → ")
+    }
+}
+
+/// Start the agent on the current tokio runtime; events until `Exited`.
+pub fn spawn_agent(
+    backend: AgentBackend,
+    events: mpsc::UnboundedSender<AgentEvent>,
+) -> AgentHandle {
+    match backend {
+        AgentBackend::Local(spec) => local::spawn(spec, events),
+        AgentBackend::Acp(spec) => acp::spawn(spec, events),
+        AgentBackend::Auto { local, acp } => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let client = reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(2))
+                    .build()
+                    .expect("reqwest client");
+                match local::probe(&client, &local).await {
+                    Ok(picked) => local::run(local, picked, events.clone(), rx).await,
+                    Err(why) => {
+                        let _ = events.send(AgentEvent::Stderr(format!(
+                            "no local model ({why}); trying {}",
+                            acp.command.join(" ")
+                        )));
+                        if let Err(e) = acp::run(acp, events.clone(), rx).await {
+                            let _ = events.send(AgentEvent::Error(e.to_string()));
+                        }
+                    }
+                }
+                let _ = events.send(AgentEvent::Exited);
+            });
+            AgentHandle::new(tx)
+        }
+    }
+}
 
 /// What the work engine reports back to the UI (as `Msg::Work`).
 #[derive(Debug)]

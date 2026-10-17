@@ -1,6 +1,6 @@
 //! Stand-ins for tests: `issei fake listen <port>`, `fake exit <code>`,
-//! `fake hang` play apps; `fake acp` plays an ACP coding agent. Hidden
-//! from `--help`.
+//! `fake hang` play apps; `fake acp` plays an ACP coding agent; `fake
+//! ollama` plays a local model server. Hidden from `--help`.
 
 use std::{net::TcpListener, thread, time::Duration};
 
@@ -35,6 +35,18 @@ pub enum Fake {
         #[arg(long, default_value_t = 0)]
         slow_ms: u64,
     },
+    /// A scripted model server on the Ollama chat wire: lists one
+    /// model; the first ask of a turn thinks and calls `write_file`
+    /// on `ISSEI_FAKE.txt`, the ask after the tool result answers in
+    /// text. Prints `fake: listening on <port>` first (`--port 0` picks
+    /// a free one). `--slow-ms` pauses inside the final answer so a
+    /// cancel can land.
+    Ollama {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long, default_value_t = 0)]
+        slow_ms: u64,
+    },
 }
 
 pub fn run(cmd: Fake) -> anyhow::Result<()> {
@@ -56,6 +68,7 @@ pub fn run(cmd: Fake) -> anyhow::Result<()> {
             std::process::exit(code);
         }
         Fake::Acp { ask, slow_ms } => acp::run(ask, slow_ms),
+        Fake::Ollama { port, slow_ms } => ollama::run(port, slow_ms),
         Fake::Hang { ignore_term } => {
             if ignore_term {
                 // SAFETY: setting a signal disposition to SIG_IGN.
@@ -253,5 +266,122 @@ mod acp {
         } else {
             "end_turn"
         }
+    }
+}
+
+mod ollama {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Duration,
+    };
+
+    use serde_json::{Value, json};
+
+    pub fn run(port: u16, slow_ms: u64) -> anyhow::Result<()> {
+        let l = TcpListener::bind(("127.0.0.1", port))?;
+        println!("fake: listening on {}", l.local_addr()?.port());
+        for conn in l.incoming() {
+            let conn = conn?;
+            thread::spawn(move || {
+                let _ = serve(conn, slow_ms);
+            });
+        }
+        Ok(())
+    }
+
+    fn serve(mut conn: TcpStream, slow_ms: u64) -> anyhow::Result<()> {
+        let mut rd = BufReader::new(conn.try_clone()?);
+        let mut line = String::new();
+        rd.read_line(&mut line)?;
+        let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let mut len = 0usize;
+        loop {
+            let mut h = String::new();
+            if rd.read_line(&mut h)? == 0 || h.trim().is_empty() {
+                break;
+            }
+            if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; len];
+        rd.read_exact(&mut body)?;
+        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        match path.as_str() {
+            "/api/tags" => {
+                let b = json!({"models": [{"name": "fake-model"}, {"name": "nomic-embed-text"}]})
+                    .to_string();
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                )?;
+            }
+            "/api/chat" => {
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                )?;
+                let last_role = req["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .and_then(|m| m["role"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let has_tools = req["tools"].as_array().is_some_and(|t| !t.is_empty());
+                if last_role == "tool" {
+                    chunk(
+                        &mut conn,
+                        &json!({"message": {"role": "assistant", "content": "done: wrote "}}),
+                    )?;
+                    if slow_ms > 0 {
+                        thread::sleep(Duration::from_millis(slow_ms));
+                    }
+                    chunk(
+                        &mut conn,
+                        &json!({"message": {"role": "assistant", "content": "ISSEI_FAKE.txt"},
+                        "done": true, "done_reason": "stop", "prompt_eval_count": 20, "eval_count": 6}),
+                    )?;
+                } else if has_tools {
+                    chunk(
+                        &mut conn,
+                        &json!({"message": {"role": "assistant", "content": "", "thinking": "I will write the file."}}),
+                    )?;
+                    chunk(
+                        &mut conn,
+                        &json!({"message": {"role": "assistant", "content": "", "tool_calls": [
+                        {"function": {"name": "write_file", "arguments": {"path": "ISSEI_FAKE.txt", "content": "hello from the fake model\n"}}}]}}),
+                    )?;
+                    chunk(
+                        &mut conn,
+                        &json!({"message": {"role": "assistant", "content": ""},
+                        "done": true, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 4}),
+                    )?;
+                } else {
+                    chunk(
+                        &mut conn,
+                        &json!({"message": {"role": "assistant", "content": "no tools offered"},
+                        "done": true, "done_reason": "stop"}),
+                    )?;
+                }
+                conn.write_all(b"0\r\n\r\n")?;
+            }
+            _ => {
+                write!(
+                    conn,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+            }
+        }
+        conn.flush()?;
+        Ok(())
+    }
+
+    fn chunk(conn: &mut TcpStream, v: &Value) -> std::io::Result<()> {
+        let line = format!("{v}\n");
+        write!(conn, "{:x}\r\n{line}\r\n", line.len())?;
+        conn.flush()
     }
 }

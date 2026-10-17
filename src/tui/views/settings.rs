@@ -273,14 +273,64 @@ pub(crate) const FIELDS: &[Field] = &[
         },
     },
     Field {
+        label: "work: agent",
+        kind: Kind::Text,
+        help: "auto = the local servers in order, else the ACP command; or local / acp",
+        get: |c| c.work.agent.clone(),
+        set: |c, v| match v.trim() {
+            "auto" | "local" | "acp" => {
+                c.work.agent = v.trim().to_string();
+                Ok(())
+            }
+            _ => Err("auto, local or acp".into()),
+        },
+    },
+    Field {
+        label: "work: local servers",
+        kind: Kind::List,
+        help: "name=url, comma-separated, tried in order: aalpaca=http://127.0.0.1:11435, ollama=http://127.0.0.1:11434",
+        get: |c| c.work.local_servers.join(", "),
+        set: |c, v| {
+            let mut out = Vec::new();
+            for e in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match crate::work::local::parse_server(e) {
+                    Some((n, u)) => out.push(format!("{n}={u}")),
+                    None => return Err(format!("`{e}` is not name=http://host:port")),
+                }
+            }
+            c.work.local_servers = out;
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: local model",
+        kind: Kind::Text,
+        help: "model tag on the local server; empty = the best it lists (qwen3-coder, qwen3-30b-a3b, qwen3-32b, gemma4, llama3.1)",
+        get: |c| c.work.local_model.clone(),
+        set: |c, v| {
+            c.work.local_model = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
         label: "work: agent command",
         kind: Kind::Text,
-        help: "the ACP agent, e.g. claude-code-acp, gemini --acp, codex-acp",
+        help: "the ACP agent for machines without a local model: copilot --acp, gemini --acp, codex-acp",
         get: |c| crate::model::shell_join(&c.work.agent_command),
         set: |c, v| {
             let argv = crate::model::shell_split(v);
             if argv.is_empty() {
                 return Err("a command is needed".into());
+            }
+            if argv[0]
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .starts_with("claude")
+            {
+                return Err(
+                    "claude is not an option here; use copilot --acp or a local model".into(),
+                );
             }
             c.work.agent_command = argv;
             Ok(())
