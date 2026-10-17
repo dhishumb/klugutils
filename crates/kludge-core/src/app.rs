@@ -652,21 +652,15 @@ impl Services {
     /// Notes tab built in). Returns how many notes were written. Embeds:
     /// call from a worker or a control thread, never a session's or under
     /// the chat lock.
+    #[cfg(feature = "tab-notes")]
     pub fn after_index(&self) -> usize {
-        #[cfg(feature = "tab-notes")]
-        {
-            crate::notes_cmd::materialise_hubs(
-                self.kv.clone(),
-                self.vec.clone(),
-                self.embed.clone(),
-                self.rt.clone(),
-                &self.index,
-            )
-        }
-        #[cfg(not(feature = "tab-notes"))]
-        {
-            0
-        }
+        crate::notes_cmd::materialise_hubs(
+            self.kv.clone(),
+            self.vec.clone(),
+            self.embed.clone(),
+            self.rt.clone(),
+            &self.index,
+        )
     }
 
     /// Re-read every config document from the store and swap the shared

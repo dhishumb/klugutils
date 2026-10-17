@@ -75,7 +75,7 @@ pub fn est_tokens(s: &str) -> usize;                      // chars * 2 / 7, roun
   `hubs` = `hub(root)` of each distinct `repo_root` in `hits`.
 - **Rank** (for the pack order and `provenance`): fused score first; a
   flat bonus per edge kind: a linked decision note +0.30 over an
-  unlinked note hit, a symbol with an edge to another hit +0.10;
+  unlinked note hit, a symbol with an edge to another hit +0.01 (the plan said +0.10; see B1's deviation);
   recency is the caller's (chat keeps `rank_for_rag` over `hits`
   before packing - pass the ranked hits back with
   `Neighbourhood::with_hits(ranked)`).
@@ -454,7 +454,7 @@ pass2_tests.rs, main.rs keep exactly their old hunks; neighbourhood.rs,
 - `crates/kludge-tab-editor/CLAUDE.md` (B2's) still describes one eol
   note per buffer with `(+N more linked here)`: it should read "every
   linked definition gets its own `N notes`; `Buffer::set_eol_notes`".
-- `chat::search_row` (the chat's `!search`) still shows the cosine;
+- `chat::search_row` (the chat's `!search`) showed the cosine (the session moved it to the fused score at merge);
   `kg_cmd::search_row` shows fused - B2 may want the chat to match.
 - A pre-existing flake seen once in the workspace run:
   `kludge-tab-cloud auth::tests::stored_credentials_are_shared_and_survive_a_restart`

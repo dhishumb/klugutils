@@ -6410,8 +6410,8 @@ pub(crate) fn search_row(h: &kludge_agents::index::Hit) -> String {
             .collect()
     });
     format!(
-        "  {:.2}  {}/{}  {tail}",
-        h.score,
+        "  {:.3}  {}/{}  {tail}",
+        h.fused,
         h.repo_name(),
         h.location()
     )
@@ -6802,10 +6802,10 @@ mod kg_chat_tests {
         );
         assert_eq!(
             search_row(&h),
-            "  0.53  api/users.py:1-3  method UserRepo.find"
+            "  1.000  api/users.py:1-3  method UserRepo.find"
         );
         let h = hit("notes.md", None, "  # Users\nmore", 0.4, 0.5);
-        assert_eq!(search_row(&h), "  0.40  api/notes.md:1-3  # Users");
+        assert_eq!(search_row(&h), "  0.500  api/notes.md:1-3  # Users");
     }
 
     fn services(cfg: Config) -> Arc<crate::app::Services> {

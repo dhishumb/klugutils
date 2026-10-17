@@ -227,7 +227,7 @@ note_k: 6, repo })` embeds **once** and uses the vector for both the code
 - `uses`: `edges_out` / `edges_in` (`USES`) per symbol, `uses_cap` each
   way, deduped.
 - Rank: a hit (and so its symbols, which follow their hit's order) gets
-  `EDGE_BONUS` (+0.10) over its fused score when one of its symbols has
+  `EDGE_BONUS` (+0.01; a few ranks - fused scores top out near 0.033) over its fused score when one of its symbols has
   a `uses` edge to another hit's symbol (`edge_bonus`); stable sort, so
   ties keep the index's order. `Hit.fused` itself is not changed.
 - `linked`: `notes/code_links` rows (`code_link_rows`, the `_gen` row

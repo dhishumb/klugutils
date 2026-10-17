@@ -318,7 +318,7 @@ leader.
 | `<leader> t d` | A decision note for the symbol under the cursor: `TabAction::OpenTabAt { "Notes", "new:decision:<repo>:<path>#<symbol>" }` (`code_links::decision_target`) |
 | `<leader> t n` | The notes linking the symbol (then its file) in the `lsp_ui::Picker` (`title  (line n)`); `Enter` -> `OpenTabAt { "Notes", "note:<id>:<line>" }` |
 | `<leader> t w` | `!why` on the symbol under the cursor (K3): `TabAction::RunChatCommand("!why <repo>:<path>#<qualname>")` (`why.rs`; the file when none) - the shell runs it on this session's chat view, which prints the card |
-| `[editor] note_links` | `N notes`, dim, at the end of a linked definition line (`Buffer::set_eol_note`) |
+| `[editor] note_links` | `N notes`, dim, at the end of every linked definition line (`Buffer::set_eol_notes`) |
 
 - **The code here** (`code_here`, on the key press): the repo root is
   `current_project_root` when the file is under it, else the nearest
@@ -341,14 +341,14 @@ leader.
 - **The end-of-line note**: `poll_note_links` from `Tab::poll`, with
   `[editor] note_links` on and line blame off: once a second
   (`CHECK_EVERY`) the `_gen` row; each buffer not yet noted for the
-  current generation (`applied`) gets `eol_note(..)` - the declaration
-  row (`decl_row`: the first line of the symbol naming it; `start`
-  counts docs and decorators) of the first linked symbol, `N notes`
-  (`  (+M more linked here)` when others are), `<leader> t n` after it;
-  a file link alone -> row 0, `N note(s) on this file`. One slot per
-  buffer (`Buffer::set_eol_note`, shared with `g l`'s blame, which wins
-  while on; turning blame off clears the slot, so `blame_seen` re-applies
-  the notes). Not recomputed on edits: on open and after a rebuild only.
+  current generation (`applied`) gets `eol_notes(..)` - one `N notes`
+  per linked symbol, on its declaration row (`decl_row`: the first line
+  of the symbol naming it; `start` counts docs and decorators), `<leader>
+  t n` after it; a file link alone -> row 0, `N note(s) on this file`
+  (since 5.2; before it one slot per buffer with `(+M more linked
+  here)`). `Buffer::set_eol_notes(Vec<(row, text)>)`, shared with `g
+  l`'s blame, which wins while on; turning blame off clears the slot, so
+  `blame_seen` re-applies the notes. Not recomputed on edits: on open and after a rebuild only.
   `config_changed` -> `set_note_links`. Never in `render`.
 - Rows: `LEADER_TREE` `t d` / `t n` / `t w`, `LEADER_GROUPS` `t` =
   `test / notes`, `EDITOR_NORMAL_HERE` `<leader> t d` / `<leader> t n` /

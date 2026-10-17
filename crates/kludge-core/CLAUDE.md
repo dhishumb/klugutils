@@ -206,7 +206,7 @@ drained in `tick` by `drain_manual_index_jobs`): one line per root with
 files / chunks / symbols / edges, the chunk total, and
 `STALE_INDEX_LINE` (`index from 4.x: run !index --reset (or kludge kg
 index --all)`) while `Index::needs_rebuild()`; `!search` pushes the same
-line first. `!search` rows are `search_row`: `score  repo/path:start-end
+line first. `!search` rows are `search_row`: `fused  repo/path:start-end` (the fused score, three decimals, since 5.2 - the order the list is in; before it the cosine) - `kind qualname` - i.e. `score  repo/path:start-end
 kind qualname` (the snippet's first line for a window). Chat RAG
 (`rag_attachment`): `rank_for_rag` orders by the hit's fused score
 normalised to the best one, recency blended on top (never the cosine:

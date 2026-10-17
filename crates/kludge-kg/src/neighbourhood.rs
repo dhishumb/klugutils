@@ -566,8 +566,11 @@ pub(crate) fn repo_name(root: &str) -> &str {
 /// Added to a linked decision note's rank over an unlinked note hit.
 pub const LINKED_DECISION_BONUS: f32 = 0.30;
 /// Added to a hit (and its symbols) whose symbol has a `uses` edge to
-/// another hit's symbol.
-pub const EDGE_BONUS: f32 = 0.10;
+/// another hit's symbol. Fused scores without a name boost top out near
+/// `2 / 61` (0.033), so this is a nudge of a few ranks, never enough to
+/// put an unrelated but connected chunk above the relevant one (B1's
+/// smoke with 0.10 did exactly that).
+pub const EDGE_BONUS: f32 = 0.01;
 /// Characters of a decision note's `## Decision` section kept.
 const DECISION_SNIPPET_CHARS: usize = 400;
 /// Non-empty body lines a plain note's snippet keeps.
