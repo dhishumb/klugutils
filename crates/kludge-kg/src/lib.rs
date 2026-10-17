@@ -11,6 +11,7 @@
 pub mod chunk;
 pub mod edges;
 pub mod embedder;
+pub mod hub;
 pub mod hybrid;
 pub mod index;
 pub mod symbols;
@@ -22,5 +23,6 @@ mod probe;
 pub use chunk::{Chunk, chunk_file, chunk_lines, embed_text};
 pub use edges::{Edge, SymbolId, USES};
 pub use embedder::{Embedder, HashEmbedder};
+pub use hub::{Dep, REPOS_TABLE, RepoHub};
 pub use index::{Hit, Index, IndexProgress, IndexStats};
 pub use symbols::{Lang, Symbol, SymbolKind, lang_of, scan};

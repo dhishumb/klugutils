@@ -41,13 +41,14 @@ const KG_META_TABLE: &str = "kg/meta";
 /// the edges and the index's version): `!index` rebuilds them, so
 /// nothing edits their rows by hand (the DB view refuses to). The
 /// chunks table is first.
-pub const INDEX_TABLES: [&str; 6] = [
+pub const INDEX_TABLES: [&str; 7] = [
     CHUNKS_TREE,
     META_TREE,
     SYMBOLS_TABLE,
     NAMES_TABLE,
     EDGES_TABLE,
     KG_META_TABLE,
+    crate::hub::REPOS_TABLE,
 ];
 
 /// What `kg/meta`'s `index_version` holds for an index this build cut.
