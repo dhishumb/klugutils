@@ -6,6 +6,28 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.4.0] — 2026-10-17
+
+**5.4.0** (minor): `kludge mcp` is gone. The owner cannot use MCP, so
+the transport does not need to exist; everything it exposed stays
+reachable through `kludge kg` and the chat.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.4.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** No store,
+index, protocol or config change. A `claude mcp add kludge` or
+`.vscode/mcp.json` entry pointing at `kludge mcp` should be removed; it
+would now fail with `unknown argument "mcp"`.
+
+### Removed
+
+- **`kludge mcp`** (added in 5.2.0): the stdio JSON-RPC server and its
+  seven tools. `kludge kg search / symbol / neighbourhood / why / hub /
+  deps` with `--json` and the Notes tab's decision notes (`kludge notes
+  add`) are the same data from the shell; the chat's `!design` /
+  `!why` are unchanged.
+
 ## [5.3.0] — 2026-10-17
 
 **5.3.0** (minor): `kl`, a second name for the binary that lands a new
