@@ -42,3 +42,4 @@ work/azure-oauth-integration.instructions.md
 
 # macOS Finder metadata
 .DS_Store
+.claude/worktrees/

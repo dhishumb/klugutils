@@ -6,6 +6,55 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.5.0] — 2026-10-17
+
+**5.5.0** (minor): the workspace search modal's Semantic mode becomes
+the **RAG** mode: `<leader> f`, `Tab` to RAG, type a question, and the
+rows are the knowledge-graph neighbourhood exactly as the chat would
+send it, under a token budget you can nudge. `Enter` opens, `w` asks
+why, `d` designs, `F2` hands it to the chat. Ask mode retrieves through
+the same neighbourhood.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.5.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** No store, index
+or protocol change; `[search] rag_budget_tokens` has a default (`0` =
+`[chat] rag_budget_tokens`).
+
+### Changed
+
+- **The search modal's Semantic mode is now RAG.** The rows are the
+  packed neighbourhood in pack order - decision notes, notes, the
+  `--- definitions ---` block, repo hubs, then chunks - each a tagged
+  header row (`[decision]`, `[note]`, `[def] definitions`, `[hub]`,
+  `[chunk] api/src/client.py:40-71 method Client.get`) with up to six
+  body lines under it; the preview pane shows the anchored file or the
+  note. The footer is the chat's summary line plus `~T tokens of B, L
+  left out`. Every printable key is still query text, so `Down` / `Up`
+  move focus to the rows (the query dims); there `j` / `k` move by
+  section, `=` / `-` move the budget by 500 (per open, not saved), `w`
+  runs `!why` on that symbol or file (the string the editor's `<leader>
+  t w` builds), `d` runs `!design <question>`, `Esc` returns to the
+  query. `Enter` opens a chunk or the definitions block in the Editor
+  (a hub opens its manifest) and `F2` hands the packed text to the chat
+  as the next turn's context, from either focus. `i` still indexes the
+  root, `F6` / `F7` still pick root and filters, and the filters prune
+  what only the dropped hits brought (`Neighbourhood::retain_hits`).
+- **Ask mode retrieves through the neighbourhood**, packed to the same
+  budget; its numbered sources are the sections, so an Ask and a chat
+  question about the same code see the same context.
+- `[search] rag_budget_tokens = 0` (new).
+- `kludge-kg`: `Section.anchor` (repo, path, line, symbol; not in `--json`),
+  `Neighbourhood::retain_hits`. Ask no longer reads `[coder]
+  multihop_retrieval` (ignored since 5.0).
+- `.claude/worktrees/` is ignored by git.
+
+### Measured
+
+Release build, a 69-chunk root, ollama `nomic-embed-text`: RAG query
+mean 25.7 ms (16.8-32.0), pack mean 40.6 us (the cost of a `=` / `-`).
+
 ## [5.4.0] — 2026-10-17
 
 **5.4.0** (minor): `kludge mcp` is gone. The owner cannot use MCP, so
