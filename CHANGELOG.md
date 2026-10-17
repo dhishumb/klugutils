@@ -42,6 +42,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Fixed
 
+- **A half-installed font no longer blanks every pane.** Picking
+  `MesloLGS NF` on a machine that had only its Italic file left made
+  the window draw colours and no text at all. cosmic-text matches a
+  family's faces by exact style, so with no upright face the rows shaped
+  in the system sans; every cell misfit its column, and the glyphs
+  scaled to fit grew an ascent taller than the row, which cosmic-text
+  took as a line below the buffer and dropped. A family without an
+  upright face now falls back to the platform monospace with a warning
+  in the log, the `fonts` picker leaves such families out, and a row's
+  shaped text is never culled by its height again.
 - **Pickers and the help open from the palette.** `themes`, `files`,
   `sessions`, `help` and `mode <name>` typed in the `⌘:` palette did
   nothing: the action opened the overlay and the palette, closing after

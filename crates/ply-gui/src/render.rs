@@ -96,9 +96,34 @@ fn font_db(family: &str) -> Arc<FontDb> {
     fonts
 }
 
-/// Every installed monospace family, sorted, for the font picker. Read
-/// from the scan the renderer already did (`FontDb::base`, flags
-/// untouched), so it costs nothing; empty before the first frame.
+/// Whether an upright face of `family` is installed. cosmic-text picks
+/// a family's faces by exact style (`Attrs::matches`), so a family whose
+/// regular face is missing never matches the `Style::Normal` rows ask for.
+fn has_upright_face(db: &fontdb::Database, family: &str) -> bool {
+    db.faces().any(|f| {
+        f.style == fontdb::Style::Normal && f.families.iter().any(|(name, _)| name == family)
+    })
+}
+
+/// `family` if its upright face is installed, else the platform
+/// monospace (`""`), with a warning. One leftover `MesloLGS NF
+/// Italic.ttf` made that family look installed; every row then shaped in
+/// the system sans that cosmic-text falls back to, and nothing drew.
+fn installed_family(family: &str) -> &str {
+    if family.is_empty() || has_upright_face(&font_db(family).base, family) {
+        return family;
+    }
+    tracing::warn!(
+        family,
+        "no upright face installed for this font family; using the platform monospace"
+    );
+    ""
+}
+
+/// Every installed monospace family with an upright face, sorted, for
+/// the font picker. Read from the scan the renderer already did
+/// (`FontDb::base`, flags untouched), so it costs nothing; empty before
+/// the first frame.
 pub fn monospace_families() -> Vec<String> {
     let slot = FONT_DB.read().unwrap_or_else(|e| e.into_inner());
     let Some(fonts) = slot.as_ref() else {
@@ -107,7 +132,7 @@ pub fn monospace_families() -> Vec<String> {
     let mut v: Vec<String> = fonts
         .base
         .faces()
-        .filter(|f| f.monospaced)
+        .filter(|f| f.monospaced && f.style == fontdb::Style::Normal)
         .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
         .collect();
     v.sort();
@@ -289,6 +314,14 @@ impl RowShaper<'_> {
         cells: &[CellRange],
     ) -> RowShapeStats {
         let default_attrs = self.attrs(self.default_color, false, false);
+        // A row is one line and the text area clips it, so a height bound
+        // buys nothing and costs the whole row: a snapped glyph at 2.5×
+        // has an ascent taller than the line, and cosmic-text drops a
+        // layout line whose baseline lands below the buffer's height.
+        let (w, h) = buffer.size();
+        if h.is_some() {
+            buffer.set_size(fs, w, None);
+        }
         if spans.is_empty() {
             buffer.set_text(fs, "", default_attrs, Shaping::Basic);
             buffer.shape_until_scroll(fs, false);
@@ -765,7 +798,7 @@ impl Renderer {
         family: &str,
         theme: ThemeColors,
     ) -> Result<Self> {
-        let family: Arc<str> = Arc::from(family);
+        let family: Arc<str> = Arc::from(installed_family(family));
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -1081,6 +1114,7 @@ impl Renderer {
         logical_line_height: f32,
         family: &str,
     ) -> (f32, f32) {
+        let family = installed_family(family);
         if &*self.family != family {
             // Named ↔ generic changes which faces carry `monospaced`
             // (see `FontDb`); rebuild ours, and workers follow the bumped
@@ -3340,7 +3374,6 @@ impl Renderer {
         // whole-pane single-Buffer approach was the perf killer: every
         // content change triggered a `set_rich_text` over ~5000 cells which
         // took 600ms+ in release.
-        let row_height = self.line_height;
         let oversize_w = pane_w_px * 4.0;
         let state = self
             .pane_state
@@ -3364,7 +3397,7 @@ impl Renderer {
                         &mut self.font_system,
                         Metrics::new(self.font_size, self.line_height),
                     );
-                    buf.set_size(&mut self.font_system, Some(oversize_w), Some(row_height));
+                    buf.set_size(&mut self.font_system, Some(oversize_w), None);
                     state.rows.push(RowRender {
                         buffer: buf,
                         content_hash: u64::MAX,
@@ -3383,7 +3416,7 @@ impl Renderer {
         if width_changed {
             for r in state.rows.iter_mut() {
                 r.buffer
-                    .set_size(&mut self.font_system, Some(oversize_w), Some(row_height));
+                    .set_size(&mut self.font_system, Some(oversize_w), None);
                 r.content_hash = u64::MAX;
                 r.key = u64::MAX;
             }
@@ -4401,6 +4434,37 @@ mod tests {
         for (i, (got, exp)) in visible_words.iter().zip(want.iter()).enumerate() {
             assert_eq!(got, exp, "span #{i} mismatch");
         }
+    }
+
+    #[test]
+    fn family_without_upright_face_falls_back_to_monospace() {
+        assert_eq!(installed_family(""), "");
+        assert_eq!(installed_family(SNAP_FAMILY), SNAP_FAMILY);
+        assert_eq!(installed_family("Ply No Such Family"), "");
+    }
+
+    #[test]
+    fn snapped_row_keeps_its_glyphs_when_they_outgrow_the_line() {
+        // A proportional face (what a half-installed family degraded to)
+        // misfits every cell. Scaled up to 2.5×, the glyphs' ascent
+        // exceeded the 18 px row and cosmic-text culled the layout run:
+        // a pane with no text at all.
+        const FAMILY: &str = "Helvetica";
+        let mut fs = font_db(FAMILY).font_system();
+        let shaper = RowShaper {
+            family: FAMILY,
+            default_color: [255, 255, 255],
+            cell_width: 12.0,
+            font_size: 14.0,
+            line_height: 18.0,
+            snap: true,
+        };
+        let mut t = ply_term::Term::new(1, 12);
+        t.feed(b"Hello world");
+        let (buf, stats, _) = shape_term_row(&mut fs, &t, &shaper);
+        assert!(stats.misfits > 0, "{stats:?}");
+        let drawn = buf.layout_runs().flat_map(|r| r.glyphs.iter()).count();
+        assert_eq!(drawn, 12);
     }
 
     const SNAP_FAMILY: &str = "Menlo";

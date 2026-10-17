@@ -36,6 +36,13 @@ reuses `target/release` from a build you already did (say, for tests).
 - `PLY_SKIP_MACAPP=1` skips the .app rebuild, whose codesign step hangs
   on a Keychain prompt. `/Applications/Plyterm.app` is a shim onto
   `~/.local/bin/ply`, so installing the binaries is enough.
+- Looking at a change in a live window: never type into or launch
+  windows that take the user's focus; their panes hold live sessions.
+  `PLY_NO_FOCUS=1 PLY_CONFIG=<scratch>/config.toml ply attach plytest`
+  opens a window that keeps the keyboard where it is (no Dock icon
+  either); `screencapture -l <window id>` captures it wherever the
+  window manager put it. Prefer a renderer unit test when one can prove
+  the point. Kill it and `ply delete plytest` after.
 - A throwaway client that talks to a running plyd must send the exact
   workspace version in `Hello`. A mismatch makes the daemon persist and
   **exit** by design — you will kill the user's shells by looking.

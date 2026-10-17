@@ -666,7 +666,18 @@ pub enum StartupMode {
 fn run_gui_with_mode(session: String, _mode: StartupMode) -> Result<()> {
     let config = Arc::new(ply_config::load(&ply_config::default_path()));
 
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let mut event_loop = EventLoop::<UserEvent>::with_user_event();
+    // `PLY_NO_FOCUS=1`: a window that does not take focus or a Dock
+    // icon, for looking at a change in a scratch window while the real
+    // one keeps the keyboard.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("PLY_NO_FOCUS").is_some() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        event_loop
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = event_loop.build()?;
     // Wait by default — the app re-schedules WaitUntil(next_blink) inside
     // about_to_wait so we don't spin the CPU when idle.
     event_loop.set_control_flow(ControlFlow::Wait);
