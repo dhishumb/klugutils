@@ -4418,13 +4418,19 @@ impl State {
                         let result = buffer.submit();
                         match result {
                             Ok(cmd) => {
+                                // The mode is Terminal going in (taken
+                                // above), so after a successful action it
+                                // is either still that or whatever the
+                                // action opened: the theme / font / file
+                                // picker, the help, a key mode. Setting
+                                // Terminal here closed those on the spot,
+                                // which made `themes` and `help` typed in
+                                // the palette do nothing.
                                 if let Some(err) = self.run_action(cmd) {
                                     self.mode = Mode::Palette {
                                         buffer,
                                         error: Some(err),
                                     };
-                                } else {
-                                    self.mode = Mode::Terminal;
                                 }
                             }
                             Err(e) => {

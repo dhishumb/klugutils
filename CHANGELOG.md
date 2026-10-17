@@ -4,6 +4,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Pickers and the help open from the palette.** `themes`, `files`,
+  `sessions`, `help` and `mode <name>` typed in the `⌘:` palette did
+  nothing: the action opened the overlay and the palette, closing after
+  a successful command, put the mode back to the terminal on the spot.
+  The chords (`⌘g t`, `⌘e`, `⌘?`) never went through that path, which is
+  why nobody missed it. The palette now leaves whatever the command
+  opened on screen.
+
+
 ## [2.0.1] — 2026-10-09
 
 ### Fixed
