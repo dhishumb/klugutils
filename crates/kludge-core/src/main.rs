@@ -55,7 +55,17 @@ fn main() -> color_eyre::Result<()> {
     install_tty_signal_ignores();
 
     // One-shot subcommands run before the TUI starts.
+    let kl = invoked_as_kl(&std::env::args().next().unwrap_or_default());
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `kl <tab>`: one argument that names a tab wins over a subcommand
+    // (`kl notes` is the Notes tab; `kludge notes` the subcommand).
+    // Anything else under `kl` is the `kludge` dispatch below.
+    if kl
+        && let [one] = args.as_slice()
+        && let Some(tab) = kludge_tab_api::tab_for_arg(one)
+    {
+        return open_tab_session(tab);
+    }
     match args.first().map(String::as_str) {
         Some("migrate-sled") => return run_migrate_sled(&args[1..]),
         Some(word) if migrate::is_migrate_command(word) => return migrate::run_migrate(&args[1..]),
@@ -137,6 +147,18 @@ fn main() -> color_eyre::Result<()> {
         Some("--end-detached") => {
             return client::run(client::ClientMode::EndDetached);
         }
+        Some("--tab") | Some("-t") => {
+            let Some(arg) = args.get(1) else {
+                return Err(color_eyre::eyre::eyre!(
+                    "--tab needs a tab - one of {}",
+                    tab_choices()
+                ));
+            };
+            let Some(tab) = kludge_tab_api::tab_for_arg(arg) else {
+                return Err(color_eyre::eyre::eyre!("{}", unknown_tab_message(arg)));
+            };
+            return open_tab_session(tab);
+        }
         Some("--check-update") => {
             let (config, _) = config_cmd::cli_config()?;
             return match update_check::cli(&config.ui.update_remote) {
@@ -161,12 +183,65 @@ fn main() -> color_eyre::Result<()> {
         Some("--standalone") => {}
         Some(other) => {
             return Err(color_eyre::eyre::eyre!(
-                "unknown argument {other:?} - try `kludge --help`"
+                "{}",
+                unknown_arg_message(other, kl)
             ));
         }
     }
 
     run_standalone()
+}
+
+/// Whether the binary was started under its second name, `kl` (the
+/// symlink `scripts/install.sh` makes): `argv[0]`'s file name.
+fn invoked_as_kl(argv0: &str) -> bool {
+    std::path::Path::new(argv0)
+        .file_name()
+        .is_some_and(|n| n == "kl")
+}
+
+/// A new session with the tab `key` (a `[ui] tabs` name) in front:
+/// `ClientMsg::OpenTab` with the key, which `TabSlot::answers_to`
+/// matches. A tab this build lacks is an error, not a silent Editor.
+fn open_tab_session(key: &'static str) -> color_eyre::Result<()> {
+    if !app::tab_in_build(key) {
+        return Err(color_eyre::eyre::eyre!(
+            "this kludge was built without the {key} tab - one of {}",
+            tab_choices()
+        ));
+    }
+    client::run(client::ClientMode::NewWithTab(key.to_string()))
+}
+
+/// The tabs `kl <tab>` / `--tab` take, in the default tab order:
+/// `e editor, g git, h http, ...` (only the ones this build has).
+fn tab_choices() -> String {
+    kludge_config::DEFAULT_TABS
+        .iter()
+        .filter(|key| app::tab_in_build(key))
+        .filter_map(|key| {
+            kludge_tab_api::TAB_LEADER_TREE
+                .iter()
+                .find(|(_, k)| k == key)
+                .map(|(letter, k)| format!("{letter} {k}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn unknown_tab_message(arg: &str) -> String {
+    format!("unknown tab {arg:?} - one of {}", tab_choices())
+}
+
+fn unknown_arg_message(arg: &str, kl: bool) -> String {
+    if kl {
+        format!(
+            "unknown argument {arg:?} - try `kludge --help` (kl <tab>: {})",
+            tab_choices()
+        )
+    } else {
+        format!("unknown argument {arg:?} - try `kludge --help`")
+    }
 }
 
 /// The original single-process build: one terminal, one `App`, no
@@ -260,6 +335,10 @@ fn help_text() -> String {
          \n\
          USAGE:\n  \
              kludge                        Attach a client, starting the server if needed.\n  \
+             kludge --tab <tab>            The same, the new session on that tab (-t; {tabs}).\n  \
+             kl [tab]                      `kludge` under a second name: `kl` attaches, `kl e` / `kl http` land on that tab.\n  \
+             \x20                             Under `kl` one argument that names a tab wins: `kl notes` is the Notes tab,\n  \
+             \x20                             `kludge notes` the subcommand; anything else is `kludge`'s (`kl --list`).\n  \
              kludge --list                 List running sessions.\n  \
              kludge --attach <id>          Re-attach to a detached session.\n  \
              kludge --end <id>             End a session for good (closes it, not just detach).\n  \
@@ -307,6 +386,7 @@ fn help_text() -> String {
          Override the database file with KLUDGE_DB_PATH=/path/kludge.db.",
         env!("CARGO_PKG_VERSION"),
         migrate = migrate::help_line(),
+        tabs = tab_choices(),
     )
 }
 
@@ -323,6 +403,73 @@ mod help_tests {
         ] {
             assert!(h.contains(want), "{want} in\n{h}");
         }
+    }
+
+    /// `kl [tab]` and `--tab`: the help names both, in ASCII, with the
+    /// continuation lines under the description column.
+    #[test]
+    fn help_lists_kl_and_the_tab_flag() {
+        let h = super::help_text();
+        for want in [
+            "  kl [tab]  ",
+            "  kludge --tab <tab>  ",
+            "`kl notes` is the Notes tab",
+        ] {
+            assert!(h.contains(want), "{want} in\n{h}");
+        }
+        for line in h.lines().filter(|l| l.contains("kl")) {
+            assert!(line.is_ascii(), "{line}");
+        }
+        // The continuation lines line up under the descriptions.
+        let col = |l: &str| l.find("The same").or_else(|| l.find("Under `kl`"));
+        let lines: Vec<&str> = h.lines().collect();
+        let tab = lines.iter().find(|l| l.contains("--tab <tab>")).unwrap();
+        let under = lines.iter().find(|l| l.contains("Under `kl`")).unwrap();
+        assert_eq!(col(tab), col(under), "\n{tab}\n{under}");
+    }
+
+    #[test]
+    fn invoked_as_kl_reads_the_file_name() {
+        assert!(super::invoked_as_kl("/usr/local/bin/kl"));
+        assert!(super::invoked_as_kl("kl"));
+        assert!(super::invoked_as_kl("./kl"));
+        for not in ["kludge", "/x/kludge", "/x/klx", "", "/x/kl/kludge"] {
+            assert!(!super::invoked_as_kl(not), "{not}");
+        }
+    }
+
+    /// The error lines a mistyped tab gets.
+    #[cfg(all(
+        feature = "tab-http",
+        feature = "tab-cloud",
+        feature = "tab-notes",
+        feature = "tab-settings"
+    ))]
+    #[test]
+    fn a_bad_tab_names_the_choices() {
+        let all = "e editor, g git, h http, c cloud, n notes, s settings, f files";
+        assert_eq!(super::tab_choices(), all);
+        assert_eq!(
+            super::unknown_tab_message("zz"),
+            format!("unknown tab \"zz\" - one of {all}")
+        );
+        assert_eq!(
+            super::unknown_arg_message("zz", true),
+            format!("unknown argument \"zz\" - try `kludge --help` (kl <tab>: {all})")
+        );
+        assert_eq!(
+            super::unknown_arg_message("zz", false),
+            "unknown argument \"zz\" - try `kludge --help`"
+        );
+    }
+
+    /// A slim build lists only its tabs and refuses an addon tab.
+    #[cfg(not(feature = "tab-http"))]
+    #[test]
+    fn a_slim_build_refuses_an_addon_tab() {
+        assert!(!super::tab_choices().contains("http"));
+        let e = super::open_tab_session("http").unwrap_err().to_string();
+        assert!(e.contains("built without the http tab"), "{e}");
     }
 }
 

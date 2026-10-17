@@ -33,7 +33,7 @@ pub use cursor::{
 pub use form::{FieldKind, Form, FormOutcome};
 pub use leader::{
     GLOBAL_LEADER_TREE, GlobalChord, Leader, LeaderOutcome, TAB_LEADER_TREE, leader_label,
-    tab_group_entry, tab_sheet, with_tab_group,
+    tab_for_arg, tab_group_entry, tab_sheet, with_tab_group,
 };
 pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};

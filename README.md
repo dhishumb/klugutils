@@ -305,8 +305,10 @@ KLUDGE_BIN=./kludge ./scripts/install.sh            # first-time install (prints
 KLUDGE_BIN=./kludge ./scripts/install.sh --upgrade  # binary-only update
 ```
 
-The install script puts `kludge` at `~/.local/bin/kludge` (no sudo).
-Override with `PREFIX=/usr/local`.
+The install script puts `kludge` at `~/.local/bin/kludge` (no sudo),
+plus `~/.local/bin/kl`, a symlink to it: `kl` attaches like `kludge`,
+and `kl e` / `kl http` (any `<leader> <leader>` letter or tab name)
+start the new session on that tab. Override with `PREFIX=/usr/local`.
 
 Confirm:
 
@@ -336,7 +338,7 @@ overwrite (the previous text stays in the document's history).
 git clone https://github.com/dhishumb/kludge
 cd kludge
 git checkout v5.2.0          # optional — pin to the latest tagged release
-./scripts/install.sh          # builds release + installs to ~/.local/bin
+./scripts/install.sh          # builds release + installs to ~/.local/bin (kludge, and kl -> kludge)
 ```
 
 First run compiles the workspace from scratch (release profile + LTO

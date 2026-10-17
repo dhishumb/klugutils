@@ -50,6 +50,17 @@ pub const TAB_LEADER_TREE: &[(&str, &str)] = &[
     ("s", "settings"),
 ];
 
+/// The tab a command-line word names (`kl e`, `kludge --tab http`): a
+/// letter of [`TAB_LEADER_TREE`] or exactly a tab key, trimmed and
+/// ASCII-case-insensitive. Returns the key (`"editor"`, `"http"`, ...).
+pub fn tab_for_arg(arg: &str) -> Option<&'static str> {
+    let arg = arg.trim();
+    TAB_LEADER_TREE
+        .iter()
+        .find(|(letter, key)| letter.eq_ignore_ascii_case(arg) || key.eq_ignore_ascii_case(arg))
+        .map(|(_, key)| *key)
+}
+
 /// The first-level sheet's row for the tab group: the leader key again,
 /// `+tab`.
 pub fn tab_group_entry(leader: char) -> WhichKeyEntry {
@@ -358,6 +369,21 @@ pub fn leader_label(leader: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_for_arg_takes_a_letter_or_a_key() {
+        for (letter, key) in TAB_LEADER_TREE {
+            assert_eq!(tab_for_arg(letter), Some(*key), "{letter}");
+            assert_eq!(tab_for_arg(key), Some(*key), "{key}");
+            assert_eq!(tab_for_arg(&letter.to_ascii_uppercase()), Some(*key));
+            assert_eq!(tab_for_arg(&key.to_ascii_uppercase()), Some(*key));
+            assert_eq!(tab_for_arg(&format!(" {key} ")), Some(*key), "trimmed");
+        }
+        assert_eq!(tab_for_arg("HTTP"), Some("http"));
+        for bad in ["x", "", " ", "ed", "edit", "explorer", "--list"] {
+            assert_eq!(tab_for_arg(bad), None, "{bad:?}");
+        }
+    }
 
     fn k(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)

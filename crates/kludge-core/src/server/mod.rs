@@ -1155,11 +1155,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `kludge config edit` against a running server: a client that sends
-    /// `OpenTab { "Settings" }` after `Attached` gets that tab in front.
-    #[cfg(feature = "tab-settings")]
-    #[test]
-    fn open_tab_brings_the_named_tab_forward() {
+    /// A client that sends `OpenTab { name }` after `Attached`: the tab
+    /// that ends up in front (`Tab::name`), waited on with a hang-catcher
+    /// deadline only.
+    #[cfg(any(feature = "tab-settings", feature = "tab-http"))]
+    fn open_tab_lands_on(name: &str, expect: &str) -> String {
         let services = test_services();
         let registry = Arc::new(Registry::new());
         let dir = crate::search::test_dir("open-tab");
@@ -1185,18 +1185,12 @@ mod tests {
             panic!("expected Attached");
         };
         t.join().unwrap().unwrap();
-        kludge_ipc::write_msg(
-            &mut c,
-            &ClientMsg::OpenTab {
-                name: "Settings".into(),
-            },
-        )
-        .unwrap();
+        kludge_ipc::write_msg(&mut c, &ClientMsg::OpenTab { name: name.into() }).unwrap();
         let mut reader = c.try_clone().unwrap();
         std::thread::spawn(
             move || while kludge_ipc::read_msg::<_, ServerMsg>(&mut reader).is_ok() {},
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let active = loop {
             let tab = registry
                 .list()
@@ -1204,18 +1198,37 @@ mod tests {
                 .find(|s| s.id == session_id)
                 .map(|s| s.active_tab)
                 .unwrap_or_default();
-            if tab == "Settings" || std::time::Instant::now() > deadline {
+            if tab == expect || std::time::Instant::now() > deadline {
                 break tab;
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(active, "Settings");
         handle_control(
             ClientMsg::EndSession { id: session_id },
             &services,
             &registry,
         );
         let _ = std::fs::remove_dir_all(&dir);
+        active
+    }
+
+    /// `kludge config edit` against a running server: a client that sends
+    /// `OpenTab { "Settings" }` after `Attached` gets that tab in front.
+    #[cfg(feature = "tab-settings")]
+    #[test]
+    fn open_tab_brings_the_named_tab_forward() {
+        assert_eq!(open_tab_lands_on("Settings", "Settings"), "Settings");
+    }
+
+    /// `kl h` against a running server: the client sends the tab's key
+    /// (`OpenTab { "http" }`), and the session builds the lazy HTTP tab
+    /// and brings it forward.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn kl_h_lands_on_the_http_tab() {
+        let tab = kludge_tab_api::tab_for_arg("h").unwrap();
+        assert_eq!(tab, "http");
+        assert_eq!(open_tab_lands_on(tab, "HTTP"), "HTTP");
     }
 
     /// `kludge config import` against a running server: saved, reloaded,

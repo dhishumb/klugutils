@@ -491,6 +491,20 @@ fn order_tabs(mut slots: Vec<TabSlot>, order: &[&'static str]) -> Vec<TabSlot> {
     tabs
 }
 
+/// Whether this build registers the tab with `[ui] tabs` name `key` - the
+/// same feature gates as [`tab_slots`], for the CLI (`kl h`, `kludge
+/// --tab`), which has no session to ask. A test keeps the two in step.
+pub(crate) fn tab_in_build(key: &str) -> bool {
+    match key {
+        "files" | "editor" | "git" => true,
+        "http" => cfg!(feature = "tab-http"),
+        "notes" => cfg!(feature = "tab-notes"),
+        "settings" => cfg!(feature = "tab-settings"),
+        "cloud" => cfg!(feature = "tab-cloud"),
+        _ => false,
+    }
+}
+
 /// Every tab this build has, as lazy slots under their `[ui] tabs`
 /// names (unordered: `order_tabs` lays them out). Each constructor runs
 /// the first time its tab is needed, with the config current then; the
@@ -2166,15 +2180,14 @@ impl App {
     }
 
     /// The bottom status row (`[ui] tab_bar = false`, the default): the
-    /// tab-group chord left, `profile:<name>` and the tab in front
-    /// (`N name`, its digit) right. The profile is a name, never a value;
-    /// a tab may add to it (the HTTP tab's `http:<name>` while its
+    /// help hint (`<leader> ? keys`) left, `profile:<name>` and the tab in
+    /// front (`N name`, its digit) right. The profile is a name, never a
+    /// value; a tab may add to it (the HTTP tab's `http:<name>` while its
     /// `{{KEY}}` profile differs). The tab's own status line stays the
     /// tab's - this row is the shell's.
     fn render_status_row(&self, frame: &mut Frame, area: Rect) {
         let (hint, profile, tab) = status_row_text(
             self.leader.key(),
-            &self.tab_letters(),
             &self.profile_label(),
             self.active + 1,
             self.tabs[self.active].name(),
@@ -2221,17 +2234,6 @@ impl App {
             ])),
             chunks[1],
         );
-    }
-
-    /// The tab group's letters for the tabs this build has, in chord
-    /// order (`c e f g h n s` with every addon).
-    fn tab_letters(&self) -> String {
-        kludge_tab_api::TAB_LEADER_TREE
-            .iter()
-            .filter(|(_, name)| self.tab_index(name).is_some())
-            .map(|(k, _)| *k)
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 
     /// The old top bar (`[ui] tab_bar = true`).
@@ -3090,23 +3092,21 @@ fn shell_rows(area: Rect, tab_bar: bool) -> (Option<Rect>, Rect, Option<Rect>) {
     }
 }
 
-/// The status row's three parts: the chord hint (left), the profile and
+/// The status row's three parts: the help hint (left), the profile and
 /// the tab in front (right). Pure, so the text is testable without a
 /// frame.
 fn status_row_text(
     leader: char,
-    letters: &str,
     profile: &str,
     position: usize,
     tab: &str,
 ) -> (String, String, String) {
     let l = kludge_tab_api::leader_label(leader);
-    let left = if letters.is_empty() {
-        format!(" {l} ? keys")
-    } else {
-        format!(" {l} {l} {letters}  tabs | {l} ? keys")
-    };
-    (left, format!(" {profile} "), format!(" {position} {tab} "))
+    (
+        format!(" {l} ? keys"),
+        format!(" {profile} "),
+        format!(" {position} {tab} "),
+    )
 }
 
 /// Look `code` + `modifiers` up in [`GLOBAL_KEYS`] (exact match).
@@ -6310,7 +6310,10 @@ mod glyph_guard_tests {
                     && bar.contains("profile:"),
                 "{bar}"
             );
-            assert!(!row_text(&buf, H - 1).contains("tabs |"), "no status row with the bar");
+            assert!(
+                !row_text(&buf, H - 1).contains("? keys"),
+                "no status row with the bar"
+            );
             out.push(("shell:tab-bar".into(), buf));
         }
         // The tab group's sheet (`<leader> <leader>`), the tab and the
@@ -9433,6 +9436,39 @@ mod lazy_tab_tests {
         app.perform_action(action, &mut NoTty).unwrap();
     }
 
+    /// `kl <tab>` / `kludge --tab <tab>`: every letter and key the CLI
+    /// resolves names a tab this build registers (`tab_in_build` agrees
+    /// with `tab_slots`), and `OpenTab` with the key - what the client
+    /// sends - builds that lazy tab and brings it forward.
+    #[test]
+    fn kl_tab_args_open_their_tab() {
+        let dir = crate::search::test_dir("lazy-kl-tab");
+        let app = test_app(test_services(), dir.clone());
+        let mut registered: Vec<&str> = app.tabs.iter().map(|s| s.key()).collect();
+        registered.sort_unstable();
+        let mut in_build: Vec<&str> = kludge_tab_api::TAB_LEADER_TREE
+            .iter()
+            .map(|(_, key)| *key)
+            .filter(|key| tab_in_build(key))
+            .collect();
+        in_build.sort_unstable();
+        assert_eq!(registered, in_build, "tab_in_build follows tab_slots");
+        assert!(!tab_in_build("explorer") && !tab_in_build("db"));
+        drop(app);
+
+        for (letter, _) in kludge_tab_api::TAB_LEADER_TREE {
+            let key = kludge_tab_api::tab_for_arg(letter).unwrap();
+            if !tab_in_build(key) {
+                continue;
+            }
+            let mut app = test_app(test_services(), dir.clone());
+            app.activate_named(key);
+            assert_eq!(app.tabs[app.active].key(), key, "kl {letter}");
+            assert!(app.tabs[app.active].is_built(), "kl {letter} builds {key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Plan test 2: only the first tab is built at start; the tab group
     /// builds Git; `OpenInEditorTab` from Files builds the editor; a
     /// reattach / `OpenTab` (session restore) builds what it brings
@@ -9626,7 +9662,14 @@ mod lazy_tab_tests {
         let status = row(&buf, h - 1);
         assert!(status.contains("profile:"), "{status}");
         assert!(status.trim_end().ends_with("1 Editor"), "{status}");
-        assert!(status.contains("Space Space"), "the tab-group hint: {status}");
+        assert!(
+            status.starts_with(" Space ? keys"),
+            "the help hint: {status}"
+        );
+        assert!(
+            !status.contains("Space Space"),
+            "no tab-group hint: {status}"
+        );
         // The empty editor's box starts on the first row now.
         assert!(row(&buf, 0).starts_with('\u{250c}'), "{}", row(&buf, 0));
 
@@ -9646,8 +9689,10 @@ mod lazy_tab_tests {
     /// The pure status-row text.
     #[test]
     fn status_row_text_names_the_profile_and_the_tab() {
-        let (left, profile, tab) = status_row_text(' ', "e f g", "profile:dev", 2, "Git");
-        assert_eq!(left, " Space Space e f g  tabs | Space ? keys");
+        let (left, profile, tab) = status_row_text(' ', "profile:dev", 2, "Git");
+        // No tab-group hint any more: just the help chord.
+        assert_eq!(left, " Space ? keys");
+        assert!(!left.contains("tabs"), "{left}");
         assert_eq!(profile, " profile:dev ");
         assert_eq!(tab, " 2 Git ");
         assert_eq!(shell_rows(Rect::new(0, 0, 10, 1), false), (None, Rect::new(0, 0, 10, 1), None));
@@ -9917,7 +9962,10 @@ mod session_switch_tests {
         }
         press(&mut app, KeyCode::Enter, NONE);
         let t = text(&mut app);
-        assert!(!t.contains("available:") && t.contains("Space Space"), "{t}");
+        assert!(
+            !t.contains("available:") && t.contains(" Space ? keys"),
+            "{t}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

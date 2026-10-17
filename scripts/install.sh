@@ -123,6 +123,10 @@ fi
 mkdir -p "$BIN_DIR"
 install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
 ok "installed $BIN_DIR/kludge"
+# The second name: `kl` = `kludge`, `kl e` / `kl http` = a new session on
+# that tab. A relative link, so it follows the binary it sits beside.
+ln -sfn kludge "$BIN_DIR/kl"
+ok "installed $BIN_DIR/kl -> kludge"
 
 # 2b. Record the checkout this install came from, for the server's daily
 # update check (`[ui] update_check`: `git ls-remote --tags` against this
@@ -305,6 +309,6 @@ Layout under $KLUDGE_DIR (created on first run):
                        4.0 start's migration (\`kludge db restore-lance\`
                        puts it back; delete it once you are happy)
 
-Uninstall: kludge server stop && rm $BIN_DIR/kludge
+Uninstall: kludge server stop && rm $BIN_DIR/kludge $BIN_DIR/kl
            (and $KLUDGE_DIR if you want a clean slate)
 EOF

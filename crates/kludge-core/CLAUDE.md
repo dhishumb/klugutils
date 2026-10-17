@@ -128,7 +128,16 @@ the server's `ConfigPut` handler.
 `config_cmd.rs` is `kludge config list | export | import | edit`
 (`edit` with a server running attaches a new session with the Settings
 tab in front — `ClientMsg::OpenTab` — else `$VISUAL`/`$EDITOR` on a
-temp copy). The Settings tab (`kludge-tab-settings`, registered in
+temp copy). `kl <tab>` and `kludge --tab <tab>` (`main.rs`) take the
+same route: `kludge_tab_api::tab_for_arg` resolves a letter or a tab
+key, `open_tab_session` refuses a tab the build lacks
+(`app::tab_in_build`, kept in step with `tab_slots` by
+`lazy_tab_tests::kl_tab_args_open_their_tab`) and runs
+`ClientMode::NewWithTab(key)`; `TabSlot::answers_to` takes the key in
+any case, so no display-name table. `invoked_as_kl` reads `argv[0]`'s
+file name; under `kl` one argument that is a tab wins, anything else
+falls through to the `kludge` dispatch. Tests: `help_tests`,
+`server::tests::kl_h_lands_on_the_http_tab`. The Settings tab (`kludge-tab-settings`, registered in
 `App::new_session` behind `tab-settings`) gets `DocSchema { validate:
 config_hub::validate, default_text: config_hub::default_text }`,
 saves through its own `ConfigStore` over `Services::kv` and posts
@@ -624,7 +633,8 @@ Positions are the configured order's, and only digits / `<leader> N` /
 route goes by role or name: `OpenInEditorTab`, `OpenAt`, `OpenScratch`
 -> `roles[Editor]`; Git's `follow_root` -> the `Git` role in
 `activate`; `kludge config edit` (`ClientMsg::OpenTab`) ->
-`activate_named("Settings")`; `TabAction::OpenTabAt { name, target }`
+`activate_named("Settings")`, `kl h` / `kludge --tab h` the same with
+the key (`activate_named("http")`, built on the way); `TabAction::OpenTabAt { name, target }`
 (the Cloud tab's `e`) -> `App::open_tab_at` (name any case, then
 `Tab::open_target(target)`: Settings opens `profile:<name>`); `F3`'s root -> the active tab's
 `search_root()`. The v3.15 index audit fixed the tests that assumed
@@ -642,8 +652,9 @@ glyph guard's `shell:tab-bar` order check.
 
 No top bar by default: `shell_rows(area, tab_bar)` (pure) gives the
 window's last row to `render_status_row` - left, `status_row_text`'s
-tab-group hint (`Space Space c e f g h n s  tabs | Space ? keys`, only
-the letters this build has); right, `profile_label` in yellow and the
+help hint (`Space ? keys`; the tab-group letters `Space Space c e f g h
+n s  tabs |` left the row - they are on the which-key sheet, and
+`kl <tab>` opens a session on one); right, `profile_label` in yellow and the
 tab in front as ` N name ` in the old selected-tab colours. It is drawn
 under every layout (normal, maximized chat / terminal), below the chat
 / terminal. The tab's own status line stays inside the tab. With `[ui]
@@ -1108,7 +1119,7 @@ nothing shown. `newest_tag` takes the highest `vX.Y.Z` (numeric; `^{}`
 and pre-releases ignored); newer than `CARGO_PKG_VERSION` sets the
 notice `vX.Y.Z available: git fetch --tags && git checkout vX.Y.Z &&
 ./scripts/install.sh --upgrade`, which `render_status_row` draws in
-place of the tab-group hint (yellow) until `dismiss` - the palette's
+place of the `Space ? keys` hint (yellow) until `dismiss` - the palette's
 "Dismiss update notice" / keymap `update.dismiss`, server-wide, for that
 version. `kludge --check-update` (`update_check::cli`) runs the same
 check now and prints the line. Tests never touch the network: every

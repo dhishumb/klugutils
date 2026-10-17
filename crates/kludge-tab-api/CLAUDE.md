@@ -104,7 +104,9 @@ tab crates don't have to learn the whole app shell to compile.
   leaves it out: the editor's own leader keeps the group on a third
   press),
   `take()` (a paste mid-chord), `arm_synthetic` / `cancel` / `set_key`;
-  `leader_label`. Pure, unit-tested here. The shell's `App` holds one
+  `leader_label`; `tab_for_arg(word)` (a `TAB_LEADER_TREE` letter or
+  tab key, any case -> the key: `kl <tab>` / `kludge --tab`). Pure,
+  unit-tested here. The shell's `App` holds one
   per session; the editor calls `GlobalChord::of_code` from its own
   leader handler, and `of_tab_code` after its own `<leader> <leader>`.
 - **`Tab::allows_leader()`** — while `captures_input()` is true, whether

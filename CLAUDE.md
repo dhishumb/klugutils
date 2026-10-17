@@ -240,12 +240,14 @@ See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 | > chat input                                                                  |  chat agent
 | assistant: ...                                                                |  (collapsible)
 +-------------------------------------------------------------------------------+
-| Space Space c e f g h n s  tabs | Space ? keys       profile:local  1 Editor  |  status row
+| Space ? keys                                       profile:local  1 Editor  |  status row
 +-------------------------------------------------------------------------------+
 ```
 
 The status row is the shell's (the tab's own status line stays inside
-the tab): the tab-group hint left, `profile:<name>` (plus a tab's note,
+the tab): the help chord (`Space ? keys`) left - the tab group's letters
+are on the which-key sheet after `<leader> <leader>`, no longer on the
+row - `profile:<name>` (plus a tab's note,
 `http:<name>`) and the tab in front as `N name` right. The which-key
 sheet and the `?` modal titles carry the tab and the profile too.
 `[ui] tab_bar = true` restores the old top bar (`[1 Editor] [2 Git]
@@ -259,6 +261,8 @@ to the server, spawning a detached one first if nothing is listening.
 | Command                  | Does                                            |
 | ------------------------ | ----------------------------------------------- |
 | `kludge`                 | Attach a new session (auto-starts the server)   |
+| `kludge --tab <tab>` / `-t` | The same, the new session landing on that tab: a `<leader> <leader>` letter or a `[ui] tabs` name (`kludge_tab_api::tab_for_arg`); a bad one names the choices, a tab the build lacks is refused. The client sends `ClientMsg::OpenTab` with the tab's key |
+| `kl [tab]`               | The same binary under a second name (`scripts/install.sh` links `kl -> kludge`): `kl` attaches like `kludge`; `kl e` / `kl http` land the new session on that tab (letters as in `<leader> <leader>`); one arg that is a tab wins over a subcommand under `kl` only (`kl notes` is the Notes tab, `kludge notes` the subcommand); anything else is `kludge`'s dispatch (`kl --list`, `kl server status`) |
 | `kludge --list`          | List running sessions                           |
 | `kludge --attach <id>`   | Re-attach to a detached session                 |
 | `kludge --standalone`    | Single-process, no server (escape hatch)        |

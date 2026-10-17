@@ -14,7 +14,7 @@ the categories. There is no hint bar.
 > them under zellij.
 
 There is no tab bar: the window's last row is the shell's **status
-row** - the tab-group hint on the left, `profile:<name>` and the tab in
+row** - `Space ? keys` on the left, `profile:<name>` and the tab in
 front (`N name`, its digit) on the right. `[ui] tab_bar = true` brings
 the old bar back across the top (and drops the status row).
 
