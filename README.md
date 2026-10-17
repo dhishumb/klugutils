@@ -82,8 +82,13 @@ Features at a glance:
 - **Inline images** — Kitty graphics protocol implementation
   passes [ratatui-image] cap-detection so chafa-free yazi, kludge,
   and direct `kitty +kitten icat`-style emitters all just work.
-- **Themes** — `dracula` (default), `plyterm`, `one_dark`, or any of the
-  400+ Ghostty themes by name. Opacity and macOS blur configurable.
+- **Themes and fonts** — Tokyo Night, Catppuccin, Gruvbox, Nord,
+  Monokai, Solarized, Rosé Pine, Kanagawa, Everforest, GitHub, Ayu,
+  Night Owl, Snazzy, Material and Dracula built in, plus any of the
+  400+ Ghostty themes by name and any Ghostty-format file dropped in
+  `~/.ply/themes/`. `themes` and `fonts` pickers preview on the whole
+  window as you move and save your pick to `config.toml` on Enter;
+  `⌘=` / `⌘-` zoom the font. Opacity and macOS blur configurable.
 
 [ratatui-image]: https://github.com/benjajaja/ratatui-image
 
@@ -375,7 +380,8 @@ is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
 | `⌘e`   | File picker (`fd` if installed, else built-in walker; nucleo ranks)     |
 | `⌘f`   | Ripgrep — `pat` for raw rg, ` filter` to fuzzy-refine: `rg pat \| fzf`  |
 | `⌘:`    | Command palette — every action by name: `split right`, `new tab`, `move pane left`, `theme dracula`, `search`, … |
-| `themes` (palette) | Theme picker: presets + every Ghostty theme, previewed live as you move; Enter keeps, Esc reverts |
+| `themes` (palette) | Theme picker: built-ins + every Ghostty theme, previewed live as you move; Enter saves it to `config.toml`, Esc reverts |
+| `fonts` (palette) | Font picker: every installed monospace face, previewed live; Enter saves it. `font size 15` sets a size; `⌘=` `⌘-` `⌘0` zoom this run |
 
 ### Search
 
@@ -603,13 +609,19 @@ fall back to baked-in defaults that match the in-app look.
 ```toml
 [font]
 size        = 14.0
-line_height = 18.0
+line_height = 18.0             # optional: follows size (14 → 18) when left out
 family      = "Iosevka"        # any installed face; default = system monospace
 ligatures   = true             # HarfBuzz shaping for every row
 
 [theme]
-preset      = "dracula"        # "plyterm", "one_dark", any Ghostty theme name
-                               # ("Catppuccin Mocha"), or a Ghostty theme file path
+preset      = "dracula"        # built in: ply, dracula, one_dark, Tokyo Night
+                               # (+ Storm / Moon / Day), Catppuccin Mocha / Latte,
+                               # Gruvbox Dark / Light, Nord, Monokai Pro / Classic,
+                               # Solarized Dark / Light, Rose Pine, Kanagawa Wave,
+                               # Everforest Dark, GitHub Dark / Light, Ayu Mirage,
+                               # Night Owl, Snazzy, Material Ocean — spelling and
+                               # case don't matter ("tokyo-night"). Also any Ghostty
+                               # theme name, a file in ~/.ply/themes/, or a path.
 bg_opacity  = 0.92
 
 [window]

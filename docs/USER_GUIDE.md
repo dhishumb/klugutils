@@ -360,8 +360,11 @@ copy output           copy the last command's output
 files | open          file picker
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
-theme <name>          switch theme (preset, Ghostty theme name, or file)
-themes                theme picker with live preview
+theme <name>          switch theme and save it (built-in, Ghostty name, or file)
+themes                theme picker with live preview; Enter saves, Esc reverts
+font <family>         switch font and save it (any installed face)
+fonts                 font picker with live preview; Enter saves, Esc reverts
+font size <pt>        set and save the size; font bigger | smaller | reset zoom this run
 keys                  open the which-key sheet for this level (Esc closes)
 decorations           toggle window decorations
 maximize              toggle maximized
@@ -506,24 +509,47 @@ decorations = false
 maximized  = true
 ```
 
-### Use any Ghostty theme
+### Pick a theme
+
+`themes` in the palette opens a picker; each theme is drawn on the
+whole window as you move through the list. Enter writes it to
+`[theme] preset` in `config.toml`, so it is there next launch; Esc
+puts the old one back. `theme tokyo night` does the same for a name
+you already know.
+
+Built in, so nothing needs installing: `ply`, `dracula`, `one_dark`,
+Tokyo Night (and Storm, Moon, Day), Catppuccin Mocha and Latte,
+Gruvbox Dark and Light, Nord, Monokai Pro and Classic, Solarized Dark
+and Light, Rose Pine, Kanagawa Wave, Everforest Dark, GitHub Dark and
+Light, Ayu Mirage, Night Owl, Snazzy, Material Ocean. Spelling is
+loose: `tokyo-night`, `TokyoNight` and `Tokyo Night` are one theme,
+and a family word (`monokai`, `catppuccin`, `gruvbox`) means its
+headline variant.
+
+Any other theme: drop a Ghostty-format file in `~/.ply/themes/` (its
+file name is the theme's name), or give a path. With Ghostty installed
+its 400+ bundled themes are in the list too.
 
 ```toml
 [theme]
-preset = "Catppuccin Mocha"     # any name in the Ghostty.app bundle or
-                                # ~/.config/ghostty/themes, or a file path
+preset = "Catppuccin Mocha"     # or a file in ~/.ply/themes/, a Ghostty
+                                # theme name, or a path to a theme file
 ```
 
-`theme Catppuccin Mocha` in the palette tries one live, and `themes`
-opens a picker that previews each theme on the whole window as you
-move through the list (Enter keeps it for this run, Esc reverts).
+### Pick a font and size
 
-### Font
+`fonts` lists every installed monospace face and previews each one on
+the window as you move; Enter saves it to `[font] family`, Esc
+reverts. `font JetBrains Mono` does the same by name. `font size 15`
+sets and saves a size (`13.5` works); the line height follows it
+unless you set one. `⌘=` and `⌘-` zoom a point at a time for this run
+only, `⌘0` goes back to the file (`font bigger`, `font smaller`,
+`font reset` are the same words in the palette).
 
 ```toml
 [font]
 size        = 14.0
-line_height = 18.0
+line_height = 18.0              # optional; follows size when left out
 family      = "Iosevka"         # any installed face; setting one avoids
                                 # a fallback scan and keeps typing snappy
 ligatures   = true

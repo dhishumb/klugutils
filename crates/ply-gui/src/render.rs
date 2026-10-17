@@ -96,6 +96,25 @@ fn font_db(family: &str) -> Arc<FontDb> {
     fonts
 }
 
+/// Every installed monospace family, sorted, for the font picker. Read
+/// from the scan the renderer already did (`FontDb::base`, flags
+/// untouched), so it costs nothing; empty before the first frame.
+pub fn monospace_families() -> Vec<String> {
+    let slot = FONT_DB.read().unwrap_or_else(|e| e.into_inner());
+    let Some(fonts) = slot.as_ref() else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = fonts
+        .base
+        .faces()
+        .filter(|f| f.monospaced)
+        .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 thread_local! {
     /// Per-rayon-worker `FontSystem`. cosmic-text's `FontSystem` isn't
     /// Sync — `set_rich_text` + `shape_until_scroll` both take it as
@@ -696,6 +715,7 @@ pub enum FinderKindHint {
     Ripgrep,
     Sessions,
     Themes,
+    Fonts,
     /// The inline pane / tab rename editor: an input, no list.
     Rename,
 }
@@ -2032,7 +2052,7 @@ impl Renderer {
                         FinderKindHint::Sessions => {
                             style_session_line(line, &mut content, &mut ranges)
                         }
-                        FinderKindHint::Rename | FinderKindHint::Themes => {
+                        FinderKindHint::Rename | FinderKindHint::Themes | FinderKindHint::Fonts => {
                             push_span(line, 0, &mut content, &mut ranges)
                         }
                     }

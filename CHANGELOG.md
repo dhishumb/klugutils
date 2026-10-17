@@ -6,6 +6,32 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **The popular themes are built in.** `[theme] preset` and the `themes`
+  picker only knew ply's three presets unless Ghostty was installed to
+  borrow themes from, so a fresh machine had no Tokyo Night. Twenty-two
+  themes now ship inside the binary (the Ghostty copies of the
+  iTerm2-Color-Schemes files): Tokyo Night with its Storm, Moon and Day
+  variants, Catppuccin Mocha and Latte, Gruvbox Dark and Light, Nord,
+  Monokai Pro and Classic, Solarized Dark and Light, Rose Pine, Kanagawa
+  Wave, Everforest Dark, GitHub Dark and Light, Ayu Mirage, Night Owl,
+  Snazzy and Material Ocean. Names match loosely (`tokyo-night`,
+  `TokyoNight`, `Tokyo Night`) and a family word (`monokai`,
+  `catppuccin`) means its headline variant. The picker lists the
+  built-ins first, in that order, then what is on disk.
+- **Your own themes in `~/.ply/themes/`.** Any Ghostty-format colour
+  file dropped there is a theme named after the file, listed in the
+  picker and accepted by `preset`; one spelled like a built-in replaces
+  it. No rebuild, no Ghostty.
+- **A font picker.** `fonts` in the palette lists every installed
+  monospace face and draws the whole window in each one as you move
+  through the list, the way `themes` does; it opens on the face in use.
+  `font <family>` switches by name. `font size 15` (or `13.5`) sets the
+  size; `⌘=` / `⌘-` zoom a point at a time and `⌘0` goes back, for this
+  run only (`font bigger`, `font smaller`, `font reset` in the palette).
+  A zoom survives a config reload.
+
 ### Fixed
 
 - **Pickers and the help open from the palette.** `themes`, `files`,
@@ -16,6 +42,19 @@ All notable changes to plyterm will be documented here. Format adapted from
   why nobody missed it. The palette now leaves whatever the command
   opened on screen.
 
+### Changed
+
+- **Picking a theme or font sticks.** Enter in the `themes` picker used
+  to keep the theme for the run and leave a hint to edit the config by
+  hand. Enter in either picker, `theme <name>`, `font <name>` and `font
+  size <n>` now write the choice to `~/.ply/config.toml` (the one key;
+  comments and everything else stay as written) and say so on the title
+  strip. Esc still reverts.
+- **`[font] size` alone keeps rows in proportion.** `size = 16` without
+  a `line_height` kept the 18 px rows of the 14 pt default, clipping
+  tall glyphs. The line height now follows the size (14 → 18, 16 → 20.5)
+  unless the file sets one; saving a size scales a hand-set line height
+  by the same ratio.
 
 ## [2.0.1] — 2026-10-09
 

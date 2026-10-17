@@ -531,6 +531,8 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("invalid color {0:?}: expected #rrggbb")]
     BadColor(String),
+    #[error("config edit: {0}")]
+    Edit(String),
 }
 
 /// One-time move of `~/.pyre` (the pre-1.2 name) to `~/.ply`, done by
@@ -598,6 +600,10 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     let mut cfg = Config::default();
     if let Some(s) = raw.font.size {
         cfg.font.size = s;
+        // `size = 16` alone used to keep the 18 px rows of the 14 pt
+        // default: tall glyphs clipped. Keep the default proportion
+        // unless the file sets a line height of its own.
+        cfg.font.line_height = line_height_for(s);
     }
     if let Some(s) = raw.font.line_height {
         cfg.font.line_height = s;
@@ -662,19 +668,14 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     // Dracula palette lands on Plyterm's near-black bg and any Dracula-themed
     // TUI (LazyVim, etc.) sees a clashing terminal canvas.
     if let Some(name) = raw.theme.preset.as_deref() {
-        match name.to_ascii_lowercase().as_str() {
-            "ply" | "pyre" => apply_preset(&mut cfg.theme, &PLY_PRESET),
-            "dracula" => apply_preset(&mut cfg.theme, &DRACULA_PRESET),
-            "one_dark" | "onedark" | "one-dark" => apply_preset(&mut cfg.theme, &ONE_DARK_PRESET),
-            other => match import_theme(other) {
-                // A Ghostty theme name or file. Opacity stays the user's.
-                Some(t) => {
-                    let opacity = cfg.theme.bg_opacity;
-                    cfg.theme = t;
-                    cfg.theme.bg_opacity = opacity;
-                }
-                None => tracing::warn!(preset = other, "unknown theme.preset; keeping defaults"),
-            },
+        match resolve_theme(name) {
+            // No theme carries an opacity; that stays the user's.
+            Some(t) => {
+                let opacity = cfg.theme.bg_opacity;
+                cfg.theme = t;
+                cfg.theme.bg_opacity = opacity;
+            }
+            None => tracing::warn!(preset = name, "unknown theme.preset; keeping defaults"),
         }
     }
     if let Some(s) = raw.theme.bg {
@@ -791,46 +792,156 @@ struct ThemePreset {
     ansi: [[u8; 3]; 16],
 }
 
-/// Names accepted by `[theme] preset` and the `theme` palette command.
+/// The hand-tuned presets: ply's own look and the two it started with.
 pub const THEME_PRESETS: &[&str] = &["ply", "dracula", "one_dark"];
 
-/// The full theme for a preset name (defaults for everything else).
+/// Ghostty-format themes compiled into the binary (`themes/README.md`
+/// says where they come from), so the names people reach for work on a
+/// machine with no Ghostty install. In the order the picker shows them.
+const BUILTIN_THEMES: &[(&str, &str)] = &[
+    ("Tokyo Night", include_str!("../themes/Tokyo Night")),
+    (
+        "Tokyo Night Storm",
+        include_str!("../themes/Tokyo Night Storm"),
+    ),
+    (
+        "Tokyo Night Moon",
+        include_str!("../themes/Tokyo Night Moon"),
+    ),
+    ("Tokyo Night Day", include_str!("../themes/Tokyo Night Day")),
+    (
+        "Catppuccin Mocha",
+        include_str!("../themes/Catppuccin Mocha"),
+    ),
+    (
+        "Catppuccin Latte",
+        include_str!("../themes/Catppuccin Latte"),
+    ),
+    ("Gruvbox Dark", include_str!("../themes/Gruvbox Dark")),
+    ("Gruvbox Light", include_str!("../themes/Gruvbox Light")),
+    ("Nord", include_str!("../themes/Nord")),
+    ("Monokai Pro", include_str!("../themes/Monokai Pro")),
+    ("Monokai Classic", include_str!("../themes/Monokai Classic")),
+    ("Solarized Dark", include_str!("../themes/Solarized Dark")),
+    ("Solarized Light", include_str!("../themes/Solarized Light")),
+    ("Rose Pine", include_str!("../themes/Rose Pine")),
+    ("Kanagawa Wave", include_str!("../themes/Kanagawa Wave")),
+    ("Everforest Dark", include_str!("../themes/Everforest Dark")),
+    ("GitHub Dark", include_str!("../themes/GitHub Dark")),
+    ("GitHub Light", include_str!("../themes/GitHub Light")),
+    ("Ayu Mirage", include_str!("../themes/Ayu Mirage")),
+    ("Night Owl", include_str!("../themes/Night Owl")),
+    ("Snazzy", include_str!("../themes/Snazzy")),
+    ("Material Ocean", include_str!("../themes/Material Ocean")),
+];
+
+/// The one word people type for a family, and the variant it means.
+const THEME_ALIASES: &[(&str, &str)] = &[
+    ("tokyo", "Tokyo Night"),
+    ("catppuccin", "Catppuccin Mocha"),
+    ("gruvbox", "Gruvbox Dark"),
+    ("monokai", "Monokai Pro"),
+    ("solarized", "Solarized Dark"),
+    ("rosepine", "Rose Pine"),
+    ("kanagawa", "Kanagawa Wave"),
+    ("everforest", "Everforest Dark"),
+    ("github", "GitHub Dark"),
+    ("ayu", "Ayu Mirage"),
+    ("material", "Material Ocean"),
+];
+
+/// A theme name reduced to what matters: lowercase letters and digits.
+/// `tokyo-night`, `TokyoNight` and `Tokyo Night` are one theme; the
+/// spaces, hyphens and underscores are only how different tools spell it.
+fn theme_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Every name the binary knows without looking at the disk: the presets,
+/// then the embedded themes in picker order.
+pub fn builtin_theme_names() -> Vec<&'static str> {
+    THEME_PRESETS
+        .iter()
+        .copied()
+        .chain(BUILTIN_THEMES.iter().map(|(n, _)| *n))
+        .collect()
+}
+
+/// The full theme for a built-in name (defaults for everything else).
 pub fn preset_theme(name: &str) -> Option<Theme> {
     let mut theme = Config::default().theme;
-    match name.to_ascii_lowercase().as_str() {
-        "ply" | "pyre" => apply_preset(&mut theme, &PLY_PRESET),
+    let key = theme_key(name);
+    match key.as_str() {
+        "ply" | "pyre" | "plyterm" => apply_preset(&mut theme, &PLY_PRESET),
         "dracula" => apply_preset(&mut theme, &DRACULA_PRESET),
-        "one_dark" | "onedark" | "one-dark" => apply_preset(&mut theme, &ONE_DARK_PRESET),
-        _ => return None,
+        "onedark" => apply_preset(&mut theme, &ONE_DARK_PRESET),
+        _ => {
+            let key = THEME_ALIASES
+                .iter()
+                .find(|(alias, _)| *alias == key)
+                .map(|(_, full)| theme_key(full))
+                .unwrap_or(key);
+            let (_, text) = BUILTIN_THEMES.iter().find(|(n, _)| theme_key(n) == key)?;
+            return parse_ghostty_theme(text).ok();
+        }
     }
     Some(theme)
 }
 
-/// A theme by name: a built-in preset, a Ghostty theme name (looked up
-/// in `~/.config/ghostty/themes` and the Ghostty.app bundle), or a path
-/// to a Ghostty-format theme file.
+/// A theme by name: a path to a Ghostty-format file, a file in
+/// `~/.ply/themes/` (which shadows a built-in of the same name), a
+/// built-in, or a Ghostty theme from `~/.config/ghostty/themes` or the
+/// Ghostty.app bundle.
 pub fn resolve_theme(name: &str) -> Option<Theme> {
-    preset_theme(name).or_else(|| import_theme(name))
-}
-
-/// Ghostty theme by file path or by name in the known theme dirs.
-fn import_theme(name: &str) -> Option<Theme> {
     let p = std::path::Path::new(name);
     if p.is_file() {
         return load_ghostty_theme(p).ok();
     }
-    let want = name.trim();
-    for dir in ghostty_theme_dirs() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy().eq_ignore_ascii_case(want) {
-                return load_ghostty_theme(&e.path()).ok();
-            }
+    theme_in_dir(&themes_dir(), name)
+        .or_else(|| preset_theme(name))
+        .or_else(|| {
+            ghostty_theme_dirs()
+                .iter()
+                .find_map(|dir| theme_in_dir(dir, name))
+        })
+}
+
+/// `~/.ply/themes/` (beside `config.toml`): Ghostty-format files the
+/// user dropped in, named by file name. No rebuild, no Ghostty needed.
+pub fn themes_dir() -> PathBuf {
+    default_path()
+        .parent()
+        .map(|p| p.join("themes"))
+        .unwrap_or_else(|| PathBuf::from("themes"))
+}
+
+/// The theme in `dir` whose file name is `name`, by [`theme_key`].
+fn theme_in_dir(dir: &std::path::Path, name: &str) -> Option<Theme> {
+    let want = theme_key(name);
+    if want.is_empty() {
+        return None;
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .find(|e| theme_key(&theme_file_name(&e.file_name())) == want)
+        .and_then(|e| load_ghostty_theme(&e.path()).ok())
+}
+
+/// A theme file's name as the picker shows it: the file name, minus an
+/// extension people tend to give a colour file. Ghostty's have none.
+fn theme_file_name(file: &std::ffi::OsStr) -> String {
+    let s = file.to_string_lossy();
+    for ext in [".conf", ".ghostty", ".theme", ".ini"] {
+        if let Some(stem) = s.strip_suffix(ext) {
+            return stem.to_string();
         }
     }
-    None
+    s.into_owned()
 }
 
 /// Where Ghostty keeps themes on this machine.
@@ -845,20 +956,121 @@ pub fn ghostty_theme_dirs() -> Vec<std::path::PathBuf> {
     v
 }
 
-/// Names of every theme `resolve_theme` would accept.
+/// Names of every theme `resolve_theme` would accept: the built-ins in
+/// picker order, then everything found on disk, sorted. A disk theme
+/// spelled like a built-in is listed once, under the built-in's name.
 pub fn theme_names() -> Vec<String> {
-    let mut v: Vec<String> = THEME_PRESETS.iter().map(|s| s.to_string()).collect();
-    for dir in ghostty_theme_dirs() {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            v.extend(
-                rd.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned()),
-            );
+    let mut v: Vec<String> = builtin_theme_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut seen: std::collections::HashSet<String> = v.iter().map(|n| theme_key(n)).collect();
+    let mut found = Vec::new();
+    for dir in std::iter::once(themes_dir()).chain(ghostty_theme_dirs()) {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if !e.path().is_file() {
+                continue;
+            }
+            let name = theme_file_name(&e.file_name());
+            if name.starts_with('.') || name.to_ascii_lowercase().starts_with("readme") {
+                continue;
+            }
+            if seen.insert(theme_key(&name)) {
+                found.push(name);
+            }
         }
     }
-    v.sort();
-    v.dedup();
+    found.sort();
+    v.extend(found);
     v
+}
+
+/// The line height that keeps the default 14 pt / 18 px proportion for
+/// `size`, to the nearest half pixel.
+pub fn line_height_for(size: f32) -> f32 {
+    (size * (18.0 / 14.0) * 2.0).round() / 2.0
+}
+
+/// Rewrite one key of the config file in place, keeping every comment
+/// and everything else as the user wrote it. A missing file or table is
+/// created. The text goes to a sibling temp file and is renamed in, so
+/// the reload watcher never reads half a file.
+fn edit_config(
+    path: &std::path::Path,
+    table: &str,
+    edit: impl FnOnce(&mut toml_edit::Table),
+) -> Result<(), ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Edit(e.to_string()))?;
+    let item = doc.entry(table).or_insert(toml_edit::table());
+    let Some(t) = item.as_table_mut() else {
+        return Err(ConfigError::Edit(format!("[{table}] is not a table")));
+    };
+    edit(t);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Set `key` in `t`, keeping the comment above a key that exists and
+/// the one at the end of its line. Replacing the item would drop both.
+fn set_value(t: &mut toml_edit::Table, key: &str, v: impl Into<toml_edit::Value>) {
+    let mut v = v.into();
+    match t.get_mut(key).and_then(|item| item.as_value_mut()) {
+        Some(old) => {
+            *v.decor_mut() = old.decor().clone();
+            *old = v;
+        }
+        None => {
+            t.insert(key, toml_edit::Item::Value(v));
+        }
+    }
+}
+
+/// `[theme] preset = "<name>"`.
+pub fn save_theme_preset(path: &std::path::Path, name: &str) -> Result<(), ConfigError> {
+    edit_config(path, "theme", |t| {
+        set_value(t, "preset", name);
+    })
+}
+
+/// `[font] family = "<family>"`.
+pub fn save_font_family(path: &std::path::Path, family: &str) -> Result<(), ConfigError> {
+    edit_config(path, "font", |t| {
+        set_value(t, "family", family);
+    })
+}
+
+/// `[font] size = <size>`. A `line_height` the file sets by hand is
+/// scaled by the same ratio, so rows stay proportioned the way the user
+/// chose them; one it leaves out keeps following the size.
+pub fn save_font_size(path: &std::path::Path, size: f32) -> Result<(), ConfigError> {
+    edit_config(path, "font", |t| {
+        let num = |item: &toml_edit::Item| {
+            item.as_float()
+                .or_else(|| item.as_integer().map(|n| n as f64))
+                .map(|n| n as f32)
+        };
+        let old = t.get("size").and_then(num).unwrap_or(14.0);
+        if let Some(lh) = t.get("line_height").and_then(num) {
+            let scaled = (lh * size / old * 2.0).round() / 2.0;
+            set_value(t, "line_height", scaled as f64);
+        }
+        set_value(t, "size", size as f64);
+    })
 }
 
 /// Parse a Ghostty theme file (`palette = N=#rrggbb`, `background`,
@@ -1099,5 +1311,95 @@ preset = "zellij"
         assert_eq!(t.border_active, t.ansi[4]);
         assert_eq!(t.bg_opacity, Config::default().theme.bg_opacity);
         assert!(parse_ghostty_theme("term = xterm\n").is_err());
+    }
+
+    #[test]
+    fn builtin_themes_parse_and_match_loosely() {
+        for (name, text) in BUILTIN_THEMES {
+            let t = parse_ghostty_theme(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_ne!(t.bg, t.fg, "{name}");
+        }
+        // One theme, every spelling.
+        let want = preset_theme("Tokyo Night").unwrap();
+        for spelling in [
+            "tokyo-night",
+            "TokyoNight",
+            "tokyo_night",
+            "TOKYO NIGHT",
+            "tokyo",
+        ] {
+            assert_eq!(preset_theme(spelling).unwrap().bg, want.bg, "{spelling}");
+        }
+        assert_eq!(want.bg, [0x1a, 0x1b, 0x26]);
+        // A family word means its headline variant.
+        assert_eq!(
+            preset_theme("monokai").unwrap().bg,
+            preset_theme("Monokai Pro").unwrap().bg
+        );
+        assert_eq!(
+            preset_theme("one-dark").unwrap().bg,
+            preset_theme("one_dark").unwrap().bg
+        );
+        assert!(preset_theme("no such theme").is_none());
+        // The picker leads with the built-ins, in the order written.
+        let names = theme_names();
+        assert_eq!(&names[..3], &["ply", "dracula", "one_dark"]);
+        assert_eq!(names[3], "Tokyo Night");
+        assert!(names.iter().any(|n| n == "Catppuccin Mocha"));
+        let mut keys: Vec<String> = names.iter().map(|n| theme_key(n)).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), names.len(), "a theme listed twice");
+    }
+
+    #[test]
+    fn line_height_follows_size_unless_set() {
+        let d = std::env::temp_dir().join(format!("ply-cfg-lh-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.toml");
+        std::fs::write(&path, "[font]\nsize = 16\n").unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.font.size, 16.0);
+        assert_eq!(cfg.font.line_height, 20.5);
+        std::fs::write(&path, "[font]\nsize = 16\nline_height = 24\n").unwrap();
+        assert_eq!(load(&path).font.line_height, 24.0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn saving_a_choice_keeps_the_rest_of_the_file() {
+        let d = std::env::temp_dir().join(format!("ply-cfg-save-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.toml");
+        std::fs::write(
+            &path,
+            "# my config\n[font]\nsize = 14.0 # points\nline_height = 18.0\n\n[theme]\n# the look\npreset = \"dracula\"\nbg_opacity = 0.85\n\n[window]\nblur = 20\n",
+        )
+        .unwrap();
+
+        save_theme_preset(&path, "Tokyo Night").unwrap();
+        save_font_family(&path, "JetBrains Mono").unwrap();
+        save_font_size(&path, 16.0).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my config"), "{text}");
+        assert!(text.contains("# the look"), "{text}");
+        assert!(text.contains("# points"), "{text}");
+        assert!(text.contains("blur = 20"), "{text}");
+        assert!(!text.contains("dracula"), "{text}");
+        let cfg = load(&path);
+        assert_eq!(cfg.theme.bg, [0x1a, 0x1b, 0x26]);
+        assert_eq!(cfg.theme.bg_opacity, 0.85);
+        assert_eq!(cfg.font.family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(cfg.font.size, 16.0);
+        // The hand-set line height scaled with the size.
+        assert_eq!(cfg.font.line_height, 20.5);
+        assert!(!d.join("config.toml.tmp").exists());
+
+        // No file at all: one is made with just the choice.
+        let fresh = d.join("sub").join("config.toml");
+        save_theme_preset(&fresh, "Nord").unwrap();
+        assert_eq!(load(&fresh).theme.bg, [0x2e, 0x34, 0x40]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

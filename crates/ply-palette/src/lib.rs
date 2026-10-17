@@ -207,6 +207,25 @@ pub enum Action {
     /// disk, in place: every shell keeps running. Safe by construction,
     /// so one word does it; "already current" if nothing new is there.
     Upgrade,
+    /// Font picker overlay: every installed monospace family, previewed
+    /// live on the whole window.
+    Fonts,
+    /// Switch the font family live (`font JetBrains Mono`).
+    Font(String),
+    /// Change the font size live.
+    FontSize(FontSize),
+}
+
+/// What `font size …` asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FontSize {
+    /// A size in tenths of a point: `font size 13.5` is `Set(135)`.
+    Set(u32),
+    /// Points up or down from the current size: `font size +1`, `font
+    /// smaller`.
+    Step(i32),
+    /// Back to the config file's size.
+    Reset,
 }
 
 impl Action {
@@ -283,6 +302,12 @@ impl Action {
             NewStackedPane => "new stacked pane".into(),
             StackNext => "stack next".into(),
             StackPrev => "stack prev".into(),
+            Fonts => "font picker".into(),
+            Font(_) => "font".into(),
+            FontSize(self::FontSize::Set(t)) => format!("font size {}", *t as f32 / 10.0),
+            FontSize(self::FontSize::Step(d)) if *d > 0 => "font bigger".into(),
+            FontSize(self::FontSize::Step(_)) => "font smaller".into(),
+            FontSize(self::FontSize::Reset) => "font reset".into(),
             Nop => "nothing".into(),
             Restart => "restart (explain)".into(),
             RestartNow => "restart plyterm and its shells".into(),
@@ -322,6 +347,8 @@ pub enum ParseError {
     BadMode,
     #[error("usage: scroll up|down|page-up|page-down|half-up|half-down|bottom")]
     BadScroll,
+    #[error("usage: font size <points> | font size +1 | font size -1 | font bigger|smaller|reset")]
+    BadFontSize,
 }
 
 fn dir_arg(s: &str) -> Option<Direction> {
@@ -338,6 +365,30 @@ fn dir_arg(s: &str) -> Option<Direction> {
 /// are matched on a lowered, `-`-split copy, but a name is the user's:
 /// taking it from those tokens lowercased `My-Work` to `my`, `work` and
 /// refused anything with a space.
+/// The number after `font size`, read from the raw line because the word
+/// split drops the `-` that makes it a step down.
+fn font_size_arg(input: &str) -> Result<FontSize, ParseError> {
+    let at = input
+        .to_ascii_lowercase()
+        .find("size")
+        .ok_or(ParseError::BadFontSize)?;
+    let rest = input[at + "size".len()..].trim();
+    let (sign, num) = match rest.chars().next() {
+        Some('+') => (1, &rest[1..]),
+        Some('-') => (-1, &rest[1..]),
+        _ => (0, rest),
+    };
+    let n: f32 = num.trim().parse().map_err(|_| ParseError::BadFontSize)?;
+    if !(n > 0.0 && n <= 200.0) {
+        return Err(ParseError::BadFontSize);
+    }
+    Ok(if sign == 0 {
+        FontSize::Set((n * 10.0).round() as u32)
+    } else {
+        FontSize::Step(sign * n.round() as i32)
+    })
+}
+
 fn tail(input: &str, words: usize) -> String {
     let is_sep = |c: char| c.is_whitespace() || c == '-';
     let mut rest = input.trim();
@@ -466,6 +517,19 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         // A theme can be a file path, so it keeps its case and hyphens.
         ["theme", _, ..] => Theme(tail(input, 1)),
         ["theme"] => return Err(ParseError::Unknown("theme (needs a name)".into())),
+        ["fonts"] | ["font", "picker"] | ["font", "list"] | ["pick", "font"] => Fonts,
+        ["font", "bigger"] | ["font", "larger"] | ["font", "size", "up"] | ["bigger"] => {
+            FontSize(self::FontSize::Step(1))
+        }
+        ["font", "smaller"] | ["font", "size", "down"] | ["smaller"] => {
+            FontSize(self::FontSize::Step(-1))
+        }
+        ["font", "reset"] | ["font", "size", "reset"] => FontSize(self::FontSize::Reset),
+        ["font", "size", _] => FontSize(font_size_arg(input)?),
+        ["font", "size"] => return Err(ParseError::BadFontSize),
+        // A family name keeps its case and spaces.
+        ["font", _, ..] => Font(tail(input, 1)),
+        ["font"] => return Err(ParseError::Unknown("font (needs a family name)".into())),
         ["layout", name] => {
             let n = name.to_ascii_lowercase().replace('_', "-");
             if n == "next" || ply_protocol::LayoutPreset::parse(&n).is_some() {
@@ -528,7 +592,10 @@ files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
 theme <name>          switch theme (preset, Ghostty theme name, or file)
-themes                theme picker with live preview
+themes                theme picker with live preview (Enter saves it to config.toml)
+font <family>         switch font live (any installed face; saved to config.toml)
+fonts                 font picker with live preview (Enter saves it)
+font size <pt>        font size, saved; font size +1 / -1, bigger, smaller, reset: this run only
 keys                  show the key panel for the current level (Esc closes)
 decorations           toggle window decorations
 maximize              toggle maximized
@@ -651,6 +718,34 @@ mod tests {
             parse("mode My-Mode").unwrap(),
             Action::Mode("my-mode".into())
         );
+        assert_eq!(
+            parse("font JetBrains Mono").unwrap(),
+            Action::Font("JetBrains Mono".into())
+        );
+        assert_eq!(parse("fonts").unwrap(), Action::Fonts);
+        assert_eq!(
+            parse("font size 13.5").unwrap(),
+            Action::FontSize(FontSize::Set(135))
+        );
+        // The split eats the `-`; the sign comes from the raw line.
+        assert_eq!(
+            parse("font size -1").unwrap(),
+            Action::FontSize(FontSize::Step(-1))
+        );
+        assert_eq!(
+            parse("font size +2").unwrap(),
+            Action::FontSize(FontSize::Step(2))
+        );
+        assert_eq!(
+            parse("font bigger").unwrap(),
+            Action::FontSize(FontSize::Step(1))
+        );
+        assert_eq!(
+            parse("font reset").unwrap(),
+            Action::FontSize(FontSize::Reset)
+        );
+        assert_eq!(parse("font size"), Err(ParseError::BadFontSize));
+        assert_eq!(parse("font size huge"), Err(ParseError::BadFontSize));
         // The verbs themselves still match loosely.
         assert_eq!(parse("Rename Tab").unwrap(), Action::RenameTab);
         assert_eq!(parse("rename Pane").unwrap(), Action::RenamePane);

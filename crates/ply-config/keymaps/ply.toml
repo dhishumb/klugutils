@@ -81,6 +81,11 @@ ctrl_shift_alias = true
 "cmd+i" = "ai"
 "cmd+b" = "borders"
 "cmd+u" = "maximize"
+# ⌘+ arrives as cmd+shift+= (⌘ reports the unshifted key); bind both.
+"cmd+=" = "font bigger"
+"cmd+shift+=" = "font bigger"
+"cmd+-" = "font smaller"
+"cmd+0" = "font reset"
 
 # ---- The four group chords. Press one, then a single letter; Esc backs
 # out. Pause after the chord and the which-key panel lists the letters

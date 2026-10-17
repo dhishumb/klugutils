@@ -370,6 +370,8 @@ enum FinderKind {
     Sessions,
     /// Theme picker: presets + every Ghostty theme, previewed live.
     Themes,
+    /// Font picker: every installed monospace family, previewed live.
+    Fonts,
 }
 
 /// One row in the sessions picker. Each visible line is either the session
@@ -404,6 +406,7 @@ impl FinderKind {
             FinderKind::Ripgrep => "rg",
             FinderKind::Sessions => "sessions",
             FinderKind::Themes => "theme",
+            FinderKind::Fonts => "font",
         }
     }
 }
@@ -491,9 +494,10 @@ impl FinderState {
         }
     }
 
-    fn new_themes(names: Vec<String>) -> Self {
+    /// A plain list of names: the theme and font pickers.
+    fn new_list(kind: FinderKind, names: Vec<String>) -> Self {
         Self {
-            kind: FinderKind::Themes,
+            kind,
             cwd: std::path::PathBuf::new(),
             input: String::new(),
             cursor: 0,
@@ -541,7 +545,7 @@ impl FinderState {
 
     fn rerank(&mut self, finder: &mut Finder) {
         match self.kind {
-            FinderKind::Files | FinderKind::Sessions | FinderKind::Themes => {
+            FinderKind::Files | FinderKind::Sessions | FinderKind::Themes | FinderKind::Fonts => {
                 self.matches = finder.rank(&self.items, &self.input);
             }
             FinderKind::Ripgrep => {
@@ -615,8 +619,8 @@ impl FinderState {
                         .join("\n"),
                 )
             }),
-            // The whole window previews the theme; no side column.
-            FinderKind::Sessions | FinderKind::Themes => None,
+            // The whole window previews the theme / font; no side column.
+            FinderKind::Sessions | FinderKind::Themes | FinderKind::Fonts => None,
         };
         self.preview = text.map(|t| (idx, t));
     }
@@ -846,6 +850,18 @@ struct State {
     /// Name last previewed by the picker, so moving within the same
     /// highlight doesn't re-read the theme file.
     theme_previewed: Option<String>,
+    /// The font on screen: family (empty = platform monospace), size in
+    /// points and line height in logical px. Changed by `font …`, the
+    /// picker, ⌘= / ⌘- and config reloads.
+    font_family: String,
+    font_size: f32,
+    font_line_height: f32,
+    /// ⌘= / ⌘- in points on top of the config file's size, for this run
+    /// only; a reload keeps it, `font reset` and `font size <n>` clear it.
+    font_zoom: f32,
+    /// Family to restore if the font picker is cancelled.
+    font_before_picker: Option<String>,
+    font_previewed: Option<String>,
     /// Active zellij-style key mode; `None` = normal.
     key_mode: Option<String>,
     quit_requested: bool,
@@ -1142,6 +1158,12 @@ impl ApplicationHandler<UserEvent> for App {
             current_theme: self.config.theme.clone(),
             theme_before_picker: None,
             theme_previewed: None,
+            font_family: self.config.font.family.clone().unwrap_or_default(),
+            font_size: self.config.font.size,
+            font_line_height: self.config.font.line_height,
+            font_zoom: 0.0,
+            font_before_picker: None,
+            font_previewed: None,
             key_mode: None,
             quit_requested: false,
             walk_cache: None,
@@ -2342,9 +2364,9 @@ impl State {
                     (FinderKind::Files, _) | (FinderKind::Ripgrep, _) => {
                         Some("Enter open · Esc close")
                     }
-                    (FinderKind::Themes, _) => Some(
-                        "↑↓ preview live · Enter keep · Esc revert · [theme] preset = \"<name>\" makes it stick",
-                    ),
+                    (FinderKind::Themes, _) | (FinderKind::Fonts, _) => {
+                        Some("↑↓ preview live · Enter keep (saved to config.toml) · Esc revert")
+                    }
                 };
                 // Same list, different question — say so, because "Enter
                 // attach" and "Enter move the pane here" are very
@@ -2359,6 +2381,7 @@ impl State {
                     FinderKind::Ripgrep => FinderKindHint::Ripgrep,
                     FinderKind::Sessions => FinderKindHint::Sessions,
                     FinderKind::Themes => FinderKindHint::Themes,
+                    FinderKind::Fonts => FinderKindHint::Fonts,
                 };
                 Some(FinderOverlay {
                     kind: kind_hint,
@@ -2972,10 +2995,62 @@ impl State {
             Action::Themes => {
                 self.theme_before_picker = Some(self.current_theme.clone());
                 self.theme_previewed = None;
-                let mut fs = FinderState::new_themes(ply_config::theme_names());
+                let mut fs = FinderState::new_list(FinderKind::Themes, ply_config::theme_names());
                 fs.rerank(&mut self.finder_matcher);
                 self.mode = Mode::Finder(fs);
                 self.blink_anchor = Instant::now();
+            }
+            Action::Fonts => {
+                let names: Vec<String> = crate::render::monospace_families()
+                    .into_iter()
+                    // `.SF NS Mono` and friends: faces macOS keeps to itself.
+                    .filter(|n| !n.starts_with('.'))
+                    .collect();
+                if names.is_empty() {
+                    return Some("no monospace fonts found".into());
+                }
+                self.font_before_picker = Some(self.font_family.clone());
+                self.font_previewed = None;
+                let mut fs = FinderState::new_list(FinderKind::Fonts, names);
+                fs.rerank(&mut self.finder_matcher);
+                // Start on the font in use, so ↑↓ step away from it.
+                if let Some(i) = fs
+                    .matches
+                    .iter()
+                    .position(|m| fs.items[m.index] == self.font_family)
+                {
+                    fs.selected = i;
+                }
+                self.mode = Mode::Finder(fs);
+                self.blink_anchor = Instant::now();
+            }
+            Action::Font(family) => {
+                self.apply_font(&family, self.font_size, self.font_line_height);
+                let saved = ply_config::save_font_family(&self.config_path, &family);
+                self.save_choice(format!("font {family}"), saved);
+            }
+            Action::FontSize(change) => {
+                use ply_palette::FontSize;
+                match change {
+                    FontSize::Set(tenths) => {
+                        let size = (tenths as f32 / 10.0).clamp(6.0, 72.0);
+                        self.font_zoom = 0.0;
+                        self.set_font_size(size);
+                        let saved = ply_config::save_font_size(&self.config_path, size);
+                        self.save_choice(format!("font size {size}"), saved);
+                    }
+                    FontSize::Step(points) => {
+                        let size = (self.font_size + points as f32).clamp(6.0, 72.0);
+                        self.font_zoom += size - self.font_size;
+                        self.set_font_size(size);
+                    }
+                    FontSize::Reset => {
+                        self.font_zoom = 0.0;
+                        let cfg = ply_config::load(&self.config_path).font;
+                        let family = cfg.family.unwrap_or_default();
+                        self.apply_font(&family, cfg.size, cfg.line_height);
+                    }
+                }
             }
             Action::ToggleDecorations => {
                 // Read the zoom state first: once the title bar is gone
@@ -3184,13 +3259,15 @@ impl State {
             Action::Theme(name) => {
                 let Some(mut theme) = ply_config::resolve_theme(&name) else {
                     return Some(format!(
-                        "unknown theme {name}; presets: {}; or a Ghostty theme name / file",
-                        ply_config::THEME_PRESETS.join(", ")
+                        "unknown theme {name}; `themes` lists every built-in and Ghostty \
+                         theme, or give a file path / a file in ~/.ply/themes"
                     ));
                 };
                 // Imported themes don't carry opacity; keep the current one.
                 theme.bg_opacity = self.startup_bg_opacity;
                 self.apply_theme(&theme);
+                let saved = ply_config::save_theme_preset(&self.config_path, &name);
+                self.save_choice(format!("theme {name}"), saved);
             }
             Action::Layout(name) => {
                 let preset = if name == "next" {
@@ -3484,15 +3561,102 @@ impl State {
         }
     }
 
-    /// Leave the theme picker: keep the previewed theme or put the old
-    /// one back.
+    /// Leave the theme picker: keep the previewed theme, written to the
+    /// config file so it is there next launch, or put the old one back.
     fn end_theme_picker(&mut self, keep: bool) {
-        self.theme_previewed = None;
-        if let Some(t) = self.theme_before_picker.take()
-            && !keep
-        {
-            self.apply_theme(&t);
+        let previewed = self.theme_previewed.take();
+        let before = self.theme_before_picker.take();
+        match (keep, previewed, before) {
+            (true, Some(name), _) => {
+                let saved = ply_config::save_theme_preset(&self.config_path, &name);
+                self.save_choice(format!("theme {name}"), saved);
+            }
+            (false, _, Some(t)) => self.apply_theme(&t),
+            _ => {}
         }
+    }
+
+    /// The name under the font picker's highlight, if it changed.
+    fn highlighted_font(&self) -> Option<String> {
+        match &self.mode {
+            Mode::Finder(fs) if fs.kind == FinderKind::Fonts => fs
+                .matches
+                .get(fs.selected)
+                .and_then(|m| fs.items.get(m.index))
+                .filter(|name| self.font_previewed.as_deref() != Some(name.as_str()))
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    /// Put the font under the picker's highlight on the whole window.
+    fn preview_highlighted_font(&mut self) {
+        if let Some(name) = self.highlighted_font() {
+            self.apply_font(&name, self.font_size, self.font_line_height);
+            self.font_previewed = Some(name);
+        }
+    }
+
+    /// Leave the font picker: keep the previewed family, written to the
+    /// config file, or put the old one back.
+    fn end_font_picker(&mut self, keep: bool) {
+        let previewed = self.font_previewed.take();
+        let before = self.font_before_picker.take();
+        match (keep, previewed, before) {
+            (true, Some(name), _) => {
+                let saved = ply_config::save_font_family(&self.config_path, &name);
+                self.save_choice(format!("font {name}"), saved);
+            }
+            (false, Some(_), Some(family)) => {
+                self.apply_font(&family, self.font_size, self.font_line_height)
+            }
+            _ => {}
+        }
+    }
+
+    /// Put `family` at `size` pt / `line_height` px on screen: the
+    /// renderer, then the daemon, whose grid changed with the cell size.
+    fn apply_font(&mut self, family: &str, size: f32, line_height: f32) {
+        self.renderer.set_font(size, line_height, family);
+        self.font_family = family.to_string();
+        self.font_size = size;
+        self.font_line_height = line_height;
+        let (cols, rows) = self.renderer.grid_size();
+        let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        self.window.request_redraw();
+    }
+
+    /// Resize the font in place, rows scaling with it.
+    fn set_font_size(&mut self, size: f32) {
+        let line_height = (self.font_line_height * size / self.font_size * 2.0).round() / 2.0;
+        let family = self.font_family.clone();
+        self.apply_font(&family, size, line_height);
+    }
+
+    /// The config file's font with the session zoom (⌘= / ⌘-) on top.
+    fn zoomed_font(&self, cfg: &ply_config::Font) -> (f32, f32) {
+        if self.font_zoom == 0.0 {
+            return (cfg.size, cfg.line_height);
+        }
+        let size = (cfg.size + self.font_zoom).clamp(6.0, 72.0);
+        let line_height = (cfg.line_height * size / cfg.size * 2.0).round() / 2.0;
+        (size, line_height)
+    }
+
+    /// Say on the title strip whether a picked theme / font reached the
+    /// config file. Either way it is on screen; the watcher reloads a
+    /// written file, which re-applies what is already there.
+    fn save_choice(&mut self, what: String, result: Result<(), ply_config::ConfigError>) {
+        let path = self.config_path.display().to_string();
+        let path = match std::env::var("HOME") {
+            Ok(home) if !home.is_empty() => path.replacen(&home, "~", 1),
+            _ => path,
+        };
+        let text = match result {
+            Ok(()) => format!("{what} · saved to {path}"),
+            Err(e) => format!("{what} · this run only: could not write {path}: {e}"),
+        };
+        self.notice = Some((text, Some(Instant::now() + NOTICE_TTL)));
     }
 
     fn apply_theme(&mut self, theme: &ply_config::Theme) {
@@ -4334,8 +4498,10 @@ impl State {
                             fs.rerank(&mut self.finder_matcher);
                             self.mode = Mode::Finder(fs);
                         } else {
-                            if fs.kind == FinderKind::Themes {
-                                self.end_theme_picker(false);
+                            match fs.kind {
+                                FinderKind::Themes => self.end_theme_picker(false),
+                                FinderKind::Fonts => self.end_font_picker(false),
+                                _ => {}
                             }
                             self.mode = Mode::Terminal;
                         }
@@ -4371,8 +4537,10 @@ impl State {
                             self.mode = Mode::Finder(fs);
                         } else {
                             self.dispatch_finder_selection(&fs);
-                            if fs.kind == FinderKind::Themes {
-                                self.end_theme_picker(true);
+                            match fs.kind {
+                                FinderKind::Themes => self.end_theme_picker(true),
+                                FinderKind::Fonts => self.end_font_picker(true),
+                                _ => {}
                             }
                             self.mode = Mode::Terminal;
                         }
@@ -4401,6 +4569,7 @@ impl State {
                     }
                 }
                 self.preview_highlighted_theme();
+                self.preview_highlighted_font();
                 self.blink_anchor = Instant::now();
                 self.window.request_redraw();
             }
@@ -4609,7 +4778,7 @@ impl State {
         };
         match fs.kind {
             // Already applied live by the preview; Enter just keeps it.
-            FinderKind::Themes => {}
+            FinderKind::Themes | FinderKind::Fonts => {}
             FinderKind::Files => {
                 if let Some(path) = fs.items.get(idx) {
                     self.open_via_editor(path);
@@ -5275,13 +5444,9 @@ impl State {
             );
         }
 
-        let (_cw, _lh) = self.renderer.set_font(
-            cfg.font.size,
-            cfg.font.line_height,
-            cfg.font.family.as_deref().unwrap_or(""),
-        );
-        let (cols, rows) = self.renderer.grid_size();
-        let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        let (size, line_height) = self.zoomed_font(&cfg.font);
+        let family = cfg.font.family.clone().unwrap_or_default();
+        self.apply_font(&family, size, line_height);
 
         self.blink_half_period_ms = cfg.cursor.blink_ms as u128;
         self.bell_visual = cfg.bell.visual;
@@ -6177,8 +6342,12 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
             desc: "`diff` (working tree), `diff staged`, `diff HEAD~1`, `diff a b` in the palette",
         },
         HintChip {
-            key: "Try a theme (live preview, Esc reverts)",
-            desc: "`themes` in the palette — presets + every Ghostty theme",
+            key: "Try a theme (live preview, Esc reverts, Enter saves)",
+            desc: "`themes` in the palette — Tokyo Night, Catppuccin, Gruvbox, Nord, Monokai… built in, plus every Ghostty theme",
+        },
+        HintChip {
+            key: "Pick a font and size",
+            desc: "`fonts` previews every monospace face · `font size 15` · ⌘= ⌘- ⌘0 zoom this run",
         },
         HintChip {
             key: "Seed prompt with the current selection",

@@ -59,6 +59,9 @@ grep = "0.3"
 vte = "0.13"
 base64 = "0.22"
 toml = { version = "0.8", features = ["preserve_order"] }
+# Edits one key of ~/.ply/config.toml in place (theme / font pickers),
+# keeping the user's comments. The version toml 0.8 already pulls in.
+toml_edit = "0.22"
 bitflags = "2"
 unicode-width = "0.2"
 rayon = "1"
