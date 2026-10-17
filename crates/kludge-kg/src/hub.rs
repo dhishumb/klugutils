@@ -247,11 +247,16 @@ pub fn lang_label(path: &str) -> Option<&'static str> {
 
 /// The top-level entries of `files` (repo-relative, sorted): each
 /// directory with its file count, then the files; at most
-/// [`MAX_LAYOUT`] lines.
+/// [`MAX_LAYOUT`] lines. Hidden entries (`.git/`, `.venv/`,
+/// `.gitignore`) are left out: the walk reaches them, a reader does
+/// not want them.
 pub fn layout(files: &[String]) -> Vec<String> {
     let mut dirs: BTreeMap<&str, usize> = BTreeMap::new();
     let mut top: Vec<&str> = Vec::new();
     for f in files {
+        if f.starts_with('.') {
+            continue;
+        }
         match f.split_once('/') {
             Some((d, _)) => *dirs.entry(d).or_default() += 1,
             None => top.push(f),
@@ -483,7 +488,15 @@ mod tests {
 
     #[test]
     fn layout_counts_directories_and_caps() {
-        let files: Vec<String> = ["README.md", "src/a.rs", "src/b/c.rs", "tests/t.rs"]
+        let files: Vec<String> = [
+            ".git/HEAD",
+            ".git/objects/ab",
+            ".gitignore",
+            "README.md",
+            "src/a.rs",
+            "src/b/c.rs",
+            "tests/t.rs",
+        ]
             .iter()
             .map(|s| s.to_string())
             .collect();

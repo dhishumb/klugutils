@@ -616,3 +616,18 @@ carry the two messages.
 mechanic's by-eye pass is on the merged tree, per the plan); the hub
 rows are B1's, so `materialise` is tested on hand-built `RepoHub`s and
 a hand-written `kg/repos` row.
+
+## Merged (the session)
+
+B1 fast-forwarded onto `5b8e7f5`, B2 rebased on top. Two conflicts,
+both resolved toward one hook type: the chat's `index_hook`
+(`index_upgrade::RunHook`) stays and B2's `ChatPane::after_index` /
+`chat::AfterIndex` are gone; `notes_cmd::hub_hook` returns a `RunHook`
+and is the closure `Services::with_embed` hands `IndexUpgrade::new`
+(under `tab-notes`; a no-op otherwise), so the upgrade pass, the git
+watch, `!index`'s worker and the `KgIndex` handler all materialise the
+hub notes through the same hook. The `KgIndex` handler's second call
+(`Services::after_index()`) was dropped; the `NotesAdd` handler keeps
+it. `PROTOCOL_VERSION` 15 once. Gate on the merged tree: 1,895 passed,
+0 failed, 72 ignored; plain build, slim check, 0 warnings dev and
+release. Released as v5.1.0.

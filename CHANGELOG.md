@@ -6,6 +6,116 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.1.0] — 2026-10-16
+
+**5.1.0** (minor): knowledge graph slice 2 - the index upgrades itself,
+decision notes linked to code, repo hubs with their dependencies, the
+graph view's code nodes, `kludge notes add` for the agent, and the
+two K1 gaps closed. Plan: `docs/plans/kg-slice-2.md`.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.1.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing else to run.** The index
+format moved (`INDEX_VERSION` 5 -> 6); the server notices on its first
+start, re-cuts every stale root on a worker and shows `index:
+upgrading to 5.1 - N of M repos (<name>)` on the status row until it
+is done (then `index upgraded to 5.1 (N repos, Ns)`). Searches while it
+runs say so instead of answering with stale rows. This is the rule from
+here on: a release never asks for a rebuild or migration step
+(`CLAUDE.md`, working agreements). Protocol 14 -> 15: clients and
+server restart together, as `install.sh --upgrade` does.
+
+### Added
+
+- **The index upgrades itself.** `Index::stale_roots()` and the
+  server's `IndexUpgrade` pass (`kludge-core/src/index_upgrade.rs`, one
+  `kludge-index-upgrade` worker): started at server start and checked
+  from every session's poll, one root at a time, a status-row line
+  while it runs (the update notice wins the slot when both are due).
+  `kludge server status` prints the same line (`index: up to date (N
+  roots)` otherwise). The old `index from 4.x: run !index --reset` line
+  is gone; `!search` / `!index` / `kludge kg search` say `index:
+  upgrading in the background (N repos left)` instead.
+- **Re-index on a branch change.** `[coder.index] watch_git = true`
+  watches each indexed root's `.git/HEAD` (worktrees followed) every
+  30 s and queues the root 5 s after a change: `index: re-indexing
+  <name> (branch changed)`.
+- **Decision notes.** `n` in the Notes tab opens the template picker
+  (`(blank)` first, so `n Enter` is the old blank note) with a built-in
+  `decision` template: `## Context / ## Decision / ## Consequences /
+  ## Links`. Links take a repo: `[[repo:path#symbol]]` (and
+  `[[repo:path]]`); a symbol resolves through the code index first,
+  the workspace walk second; `[[file#` autocompletes the file's
+  symbols. `[notes] decisions_category = "decisions"`.
+- **Editor `<leader> t d` / `<leader> t n`.** `t d` starts a decision
+  note on the symbol under the cursor (the enclosing method, class or
+  function; the file when none) in the Notes tab, link and tags filled
+  in; `t n` lists the notes linking the symbol or the file and `Enter`
+  opens one at its line. `[editor] note_links = true` adds an
+  end-of-line `N notes` marker on the first linked definition in a
+  buffer (off by default; one marker per buffer, the rest counted as
+  `+N more linked here`). The table behind both is `notes/code_links`
+  (`kludge_tab_api::code_links`), rebuilt by the Notes tab whenever its
+  backlinks are.
+- **Repo hubs.** Every indexed root gets a `kg/repos` row: package
+  name, languages with file and line counts, layout (hidden entries
+  such as `.git/` left out), entry points
+  (`main`, `app = FastAPI()`, `[[bin]]`, `scripts.start`...), and the
+  dependencies read from `Cargo.toml`, `pyproject.toml`,
+  `requirements*.txt`, `package.json`, `go.mod` (`kludge_kg::manifests`),
+  with `dep` / `depends` edges between indexed roots that name each
+  other. The Notes tab materialises each as a generated `repo: <name>`
+  note (`@` in the list, `generated: true` in the vault) after every
+  index run; its `## Notes` section is yours and survives, the rest is
+  rewritten. `kludge kg hub [<root>|--all] [--json]` and `kludge kg deps
+  [--json]` print them.
+- **The link graph knows code.** `G` rows now carry `* -> <- @ # ?`
+  (note, link, backlink, hub, code, missing); a `#` row shows the
+  symbol's line and its `uses` / `used by` neighbours (10 each),
+  `Enter` on it opens the Editor there, `1` / `2` / `3` set the depth.
+- **`kludge notes add --title <t> [--template decision] [--link
+  <l>]... [--tag <t>]... [--category <c>] [--body-file <f>|-]`** for
+  the agent: through the server when one runs (`ClientMsg::NotesAdd`,
+  `ServerMsg::NoteAdded`), else the store directly. **`kludge kg links
+  <repo:path#sym> [--json]`** lists the notes linking a symbol or file.
+- **Debug console: a progress bar is one row.** Output that ends
+  without a newline is logged at once (trace mark `+`), and output that
+  starts with `\r` replaces that row instead of adding one (mark `<`),
+  so a `tqdm` / `rich` progress bar redraws in place as it does in a
+  terminal. `JsonDoc::truncate_lines` in kludge-buffer.
+
+### Fixed
+
+- **A method inside a short class is found by name** (K1 gap): a
+  class chunk that holds a named method whole gets the identifier boost
+  and reports `method Class.name`, not the class.
+- **A new symbol gets `uses` edges from unchanged files** (K1 gap): an
+  incremental run looks the names it added or removed up in the chunk
+  full-text index and re-runs the edge pass on the files that mention
+  them (every file over 50 names). 100 such files: 6 ms -> 140 ms, the
+  edges present.
+- An unmounted indexed root no longer holds the whole index at the old
+  version.
+- The hub row and the hub note are not rewritten when nothing in them
+  changed, so a save does not churn `indexed_at` or the vault file.
+
+### Measured
+
+Release build, 50,680-line fixture, hash embedder (`cargo test -p
+kludge-kg --release -- --ignored probe_ --nocapture`): full index 1,290
+-> 1,302 ms; unchanged re-index 3 ms both; hub 181 us; upgrade pass
+5 -> 6 over the fixture 51 ms with 0 files re-cut; hybrid search median
+2.17 -> 2.35 ms.
+
+### Known limits
+
+- One end-of-line note per buffer, not recomputed on edits until the
+  next rebuild (a `Vec` slot in kludge-buffer is the follow-up).
+- The Notes tab's hub refresh and the chat's save-watcher re-index do
+  not call the hub hook; the upgrade pass, the git watch, `!index` and
+  `kludge kg index` do.
+
 ## [5.0.2] — 2026-10-16
 
 **5.0.2** (patch): the debug console keeps the program's colours, and
