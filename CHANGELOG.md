@@ -6,6 +6,65 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.3.0] — 2026-10-17
+
+**5.3.0** (minor): `kl`, a second name for the binary that lands a new
+session on a tab (`kl e`, `kl http`); the status row loses the
+tab-group hint; an OAuth token preset can extend another, so one
+endpoint serves several service accounts (`B2B_ADMIN_OAUTH_EXTENDS =
+B2B`).
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.3.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The install
+script now puts `kl` beside `kludge` (a symlink). No store, index,
+protocol or config shape change; profiles that define no `_OAUTH_EXTENDS`
+key resolve exactly as before.
+
+### Added
+
+- **`kl [tab]`.** The same binary under a second name, installed as a
+  symlink by `install.sh`. `kl` attaches like `kludge`; `kl e` / `kl
+  editor`, `kl g`, `kl h`, `kl c`, `kl n`, `kl s`, `kl f` (the letters of
+  `<leader> <leader>`, or the tab's name) start a new session with that
+  tab in front, through the `OpenTab` route `kludge config edit` already
+  used. Under `kl` one argument that is a tab wins over a subcommand
+  (`kl notes` is the Notes tab; `kludge notes` stays the importer);
+  anything else is passed on, so `kl --list` and `kl server status`
+  work. `kludge --tab <tab>` (`-t`) is the long form.
+- **Service accounts per profile: a preset extends another.**
+  `<PREFIX>_OAUTH_EXTENDS = <BASE>` makes `<PREFIX>` a preset that takes
+  every key it does not set from `<BASE>` (chains allowed, eight deep;
+  a cycle or a non-prefix target is an error naming the `EXTENDS` key).
+  Three service accounts on one endpoint are three short presets:
+
+  ```
+  B2B_OAUTH_URL       = https://login.example/oauth2/token
+  B2B_OAUTH_CLIENT_ID = app
+  B2B_ADMIN_OAUTH_EXTENDS  = B2B
+  B2B_ADMIN_OAUTH_USERNAME = svc-admin
+  B2B_ADMIN_OAUTH_PASSWORD = ...
+  B2B_READER_OAUTH_EXTENDS = B2B
+  ...
+  ```
+
+  The HTTP tab's preset picker lists `B2B Admin` and `B2B Reader`
+  (`NAME` / `ORDER` are the one preset's own, never inherited); picking
+  the account is picking the preset, so requests, the runner, `kludge
+  http run` and the token cache (one token per resolved credential set)
+  needed no change. A base that only holds the shared keys and does not
+  resolve on its own is hidden from the picker. An inherited `EXTRA`
+  with `{{B2B_OAUTH_USERNAME}}` means the resolving preset's username.
+  A missing key names the key to set on the preset asked for
+  (`set B2B_ADMIN_OAUTH_PASSWORD in the HTTP profile`).
+
+### Changed
+
+- **The status row no longer lists the tab letters.** Its left part is
+  `Space ? keys`; the tab group is still `<leader> <leader>` and the
+  which-key sheet shows the letters when the chord pauses.
+
 ## [5.2.0] — 2026-10-17
 
 **5.2.0** (minor): knowledge graph slice 3 - the chat retrieves along
