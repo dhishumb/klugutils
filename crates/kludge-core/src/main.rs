@@ -23,6 +23,7 @@ mod index_upgrade;
 mod init;
 mod keymaps;
 mod kg_cmd;
+mod mcp;
 mod migrate;
 mod models_cmd;
 #[cfg(feature = "tab-notes")]
@@ -77,6 +78,7 @@ fn main() -> color_eyre::Result<()> {
             let runtime = Runtime::spawn();
             return kg_cmd::run(runtime.handle().clone(), &args[1..]);
         }
+        Some("mcp") => return mcp::run(&args[1..]),
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
         Some(word @ ("profile" | "env")) => return profile_cmd::run(&args[1..], word),
         #[cfg(feature = "tab-http")]
@@ -248,7 +250,12 @@ fn run_server_cmd(args: &[String]) -> color_eyre::Result<()> {
 }
 
 fn print_help() {
-    eprintln!(
+    eprintln!("{}", help_text());
+}
+
+/// `kludge --help`'s text.
+fn help_text() -> String {
+    format!(
         ":(){{:k|:l|:u|:d|:g|:e&}};: {} - terminal workbench\n\
          \n\
          USAGE:\n  \
@@ -266,11 +273,14 @@ fn print_help() {
              kludge debug vscode [dir]     Print .vscode/launch.json as [[launch]] TOML for the `debug` document.\n  \
              kludge kg search <query> [--repo <root>] [--k n] [--json]  Hybrid search of the code index.\n  \
              kludge kg symbol <name|path#name> [--repo <root>] [--json]  Where a symbol is declared.\n  \
+             kludge kg neighbourhood <text> [--budget <tokens>] [--k n] [--repo <root>] [--json]  A question's context, packed to a budget.\n  \
+             kludge kg why <symbol|repo:path#symbol> [--json]  Notes, uses and commits behind a symbol.\n  \
              kludge kg index [<path>|--all] [--reset] [--json]  Index code roots (through the server when one runs).\n  \
              kludge kg roots               The roots `kg index --all` covers.\n  \
              kludge kg hub [<root>|--all] [--json]  A repo's hub: languages, layout, entry points, deps, who depends on it.\n  \
              kludge kg deps [--json]       Every `depends` edge between indexed repos.\n  \
              kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
+             kludge mcp                    The code index and decision notes as an MCP server on stdio (`kludge mcp --help`: client config).\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
@@ -297,7 +307,23 @@ fn print_help() {
          Override the database file with KLUDGE_DB_PATH=/path/kludge.db.",
         env!("CARGO_PKG_VERSION"),
         migrate = migrate::help_line(),
-    );
+    )
+}
+
+#[cfg(test)]
+mod help_tests {
+    /// K3: the help names the MCP server and the two new `kg` commands.
+    #[test]
+    fn help_lists_mcp_and_the_new_kg_commands() {
+        let h = super::help_text();
+        for want in [
+            "kludge mcp ",
+            "kludge kg neighbourhood <text>",
+            "kludge kg why <symbol",
+        ] {
+            assert!(h.contains(want), "{want} in\n{h}");
+        }
+    }
 }
 
 fn run_migrate_sled(args: &[String]) -> color_eyre::Result<()> {

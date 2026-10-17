@@ -112,8 +112,9 @@ pub(super) struct State {
     pub(super) inlay_asked: Option<(usize, usize)>,
     /// The `(top, height)` the last render showed.
     pub(super) view: (usize, usize),
-    /// A host's end-of-line note (the blame of the cursor line).
-    pub(super) eol_note: Option<(usize, String)>,
+    /// A host's end-of-line notes, `(row, text)` (the blame of the
+    /// cursor line, the Editor's `N notes`), by row.
+    pub(super) eol_notes: Vec<(usize, String)>,
     /// Plain mode: the file's size in bytes when it was over the
     /// large-file limit (no syntax, LSP, hints, git, brackets).
     pub(super) plain: Option<u64>,
@@ -974,9 +975,19 @@ impl Buffer {
         self.p2.inlay = rows;
     }
 
-    /// A note drawn after the end of `row` (the host's blame), or none.
+    /// A note drawn after the end of `row` (the host's blame), or none:
+    /// [`Buffer::set_eol_notes`] with one item (or none).
     pub fn set_eol_note(&mut self, note: Option<(usize, String)>) {
-        self.p2.eol_note = note;
+        self.set_eol_notes(note.into_iter().collect());
+    }
+
+    /// Notes drawn after the end of their rows (the Editor's `N notes` on
+    /// every linked definition), replacing the ones set before; a row
+    /// listed twice draws its first.
+    pub fn set_eol_notes(&mut self, mut notes: Vec<(usize, String)>) {
+        notes.sort_by_key(|(r, _)| *r);
+        notes.dedup_by_key(|(r, _)| *r);
+        self.p2.eol_notes = notes;
     }
 
     /// Fire the inlay-hint request when due (an edit settled, the view
@@ -1063,10 +1074,8 @@ impl Buffer {
                 out.push((msg, Style::default().fg(color).add_modifier(Modifier::DIM)));
             }
         }
-        if let Some((r, note)) = &self.p2.eol_note
-            && *r == row
-        {
-            out.push((note.clone(), dim));
+        if let Ok(i) = self.p2.eol_notes.binary_search_by_key(&row, |(r, _)| *r) {
+            out.push((self.p2.eol_notes[i].1.clone(), dim));
         }
         out
     }
@@ -1079,7 +1088,7 @@ impl Buffer {
                     .lsp
                     .as_ref()
                     .is_some_and(|d| !d.diagnostics().is_empty()))
-            || self.p2.eol_note.is_some()
+            || !self.p2.eol_notes.is_empty()
     }
 
     /// Paint the end-of-line virtual text after each visible row's last

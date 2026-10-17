@@ -388,6 +388,33 @@ fn inlay_hints_draw_after_the_line_and_never_move_the_cursor() {
     assert!(!row_text(&off, 1).contains("i32"));
 }
 
+/// K3 6a: several end-of-line notes, one per listed row; the one-item
+/// wrapper replaces them all.
+#[test]
+fn several_eol_notes_draw_on_their_rows() {
+    let mut b = buf("def a():\n    pass\ndef b():\n    pass", "py");
+    b.set_eol_notes(vec![(2, "1 note".into()), (0, "2 notes".into())]);
+    let out = render(&mut b, &RenderOpts::default(), 50, 7);
+    assert!(
+        row_text(&out, 1).contains("def a():  2 notes"),
+        "{}",
+        row_text(&out, 1)
+    );
+    assert!(!row_text(&out, 2).contains("note"));
+    assert!(
+        row_text(&out, 3).contains("def b():  1 note"),
+        "{}",
+        row_text(&out, 3)
+    );
+    b.set_eol_note(Some((1, "blame".into())));
+    let out = render(&mut b, &RenderOpts::default(), 50, 7);
+    assert!(!row_text(&out, 1).contains("notes"));
+    assert!(row_text(&out, 2).contains("pass  blame"));
+    b.set_eol_note(None);
+    let out = render(&mut b, &RenderOpts::default(), 50, 7);
+    assert!(!row_text(&out, 2).contains("blame"));
+}
+
 #[test]
 fn cursor_column_and_break_indent_render() {
     let mut b = buf(

@@ -934,6 +934,67 @@ the file; `title  (line n)  id  -> [[target]]`; `parse_code_target`).
 Tests: `kg_cmd::tests::hub_deps_and_links_parse`,
 `hub_and_deps_over_two_repos`, `links_read_the_code_link_table`.
 
+K3 (5.2) adds `neighbourhood <text> [--budget <tokens>] [--k n] [--repo
+<root>] [--json]` (`neighbourhood_out`: `Index::neighbourhood` packed at
+the budget - `DEFAULT_BUDGET` 2000, 0 = no cap - printed as the
+sections, then `-- N left out, per repo: api 3, web 2  (~T tokens of
+B)`; JSON = `Neighbourhood::to_json` plus `packed`) and `why
+<symbol|path#symbol|repo:path#symbol> [--repo <root>] [--json]`
+(`why_out`: `Index::symbol` narrowed by the repo name; none -> exit 1;
+several -> the candidates `repo:path#qualname` on stdout and exit 1;
+one -> `Index::why(sym, 5, 8)` plus `commits_naming` = `git -C <root>
+log -S<name> --oneline -n 8 --date=short` (in the CLI process; kludge's
+own helper, so no child env), drawn by `why_card`: `why <qualname>
+(<repo>/<path>:<a>-<b>, <kind>)`, then `decisions:` / `notes:` / `used
+by:` / `uses:` / `git:` rows with a 14-column hanging indent, `-` for
+none). `search`'s text rows are `kg_cmd::search_row` now - the **fused**
+score first, three decimals (the one the list is ordered by; `--json`
+keeps `score` = cosine and `fused`, and `symbol_lines`). Every `*_out`
+fills `Out::value` (the JSON) whichever was asked, so `mcp.rs` answers
+with the CLI's own text and value. Tests: `kg_cmd::tests::
+neighbourhood_and_why_parse`, `neighbourhood_and_why_over_a_fixture` (a
+temp git repo with two commits naming `load_user`, a linked decision
+note and a naming note; skipped without `git`).
+
+## The MCP server (`mcp.rs`, K3)
+
+`kludge mcp` serves the code index and the decision notes to an MCP
+client (issei, Claude Code, Copilot in VS Code) over stdio:
+**newline-delimited JSON-RPC 2.0** (one message per line, no
+`Content-Length`). `serve(reader: impl BufRead, writer: impl Write,
+McpDeps { open_index, add_note, cwd })` is the loop (tests drive it
+in-process): `initialize` (the client's `protocolVersion` when it is
+`2024-11-05` / `2025-03-26` / `2025-06-18`, else `2025-06-18`;
+`capabilities: { tools: {} }`, `serverInfo { name: "kludge", version }`),
+`ping` -> `{}`, `tools/list`, `tools/call`; a message without `id`
+(every `notifications/*`) gets no reply; an unknown method `-32601`, an
+unknown tool `-32602`; a line that is not JSON `-32700` with `id: null`
+and the loop goes on; a batch array is answered as an array. Tools
+(each with an `inputSchema`): `search_code {query, repo?, k?}`, `symbol
+{name, repo?}`, `neighbourhood {text, budget?, repo?}`, `why {symbol,
+repo?}`, `hub {root?}`, `deps {}`, `add_decision {title, links, body?,
+tags?, category?}` - the reads are `kg_cmd`'s `*_out(.., json: false)`:
+`content: [{type: "text", text: <what the CLI prints, then its notes>}]`,
+`structuredContent: <the --json value>` (an array is wrapped: `{hits}`,
+`{symbols}`, `{hubs}`, `{edges}`; MCP wants an object), a failure
+`isError: true` with the reason as the text. `repo` / `root` is a path
+(relative to the process cwd) or an indexed root's name. The index
+opens on the first tool that needs it (`kg_cmd::open_index`: the store
+direct, embedding in this process), so `initialize` is instant; a
+failed open is every read tool's error. `add_decision` builds a
+`NoteDraft` (template `decision`, `[[ ]]` stripped from the links) for
+`McpDeps::add_note`: `client::notes_add` when a server runs, else
+`notes_cmd::add_with` on the store (feature `tab-notes`; without it an
+error). `run` points fd 1 at stderr (`dup` / `dup2`) and writes the
+messages to the saved descriptor, so a stray `println!` anywhere can
+never corrupt the stream; logs go to stderr. `kludge mcp --help` prints
+the Claude Code (`claude mcp add kludge -- kludge mcp`), VS Code /
+Copilot (`.vscode/mcp.json`) and generic snippets. Tests (`mcp::tests`):
+`initialize_and_tools_list` (the index never opened), `search_code_over_a_fixture_store`,
+`errors_keep_the_loop_alive` (unknown method, a malformed line, a
+notification, an index that cannot open), `add_decision_writes_a_note`
+(the store path); `help_tests::help_lists_mcp_and_the_new_kg_commands`.
+
 ## Update check (`update_check.rs`)
 
 `Services::update: Arc<UpdateCheck>` - one per server. Every session's

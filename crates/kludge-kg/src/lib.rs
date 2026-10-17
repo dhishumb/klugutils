@@ -4,7 +4,10 @@
 //! searches (vectors + full text + exact symbol names, [`hybrid`]),
 //! `uses` edges between symbols ([`edges`]) and one hub per repo
 //! ([`hub`]: languages, layout, entry points, the [`manifests`]'
-//! dependencies, `dep` / `depends` edges).
+//! dependencies, `dep` / `depends` edges); since K3 the graph
+//! neighbourhood of a question ([`neighbourhood`]: hits, symbols, `uses`,
+//! linked and nearby notes, hubs, packed to a token budget) and the
+//! notes and edges behind one symbol ([`why`]).
 //!
 //! Nothing here depends on a tab crate or on kludge-agents (which
 //! implements [`Embedder`] for its `EmbeddingClient` and re-exports
@@ -21,6 +24,7 @@ pub mod manifests;
 pub mod neighbourhood;
 pub mod symbols;
 pub mod walk;
+pub mod why;
 
 #[cfg(test)]
 mod probe;
@@ -34,3 +38,4 @@ pub use neighbourhood::{
     Neighbourhood, NeighbourhoodOpts, NoteHit, NoteRef, Packed, Section, SectionKind, est_tokens,
 };
 pub use symbols::{Lang, Symbol, SymbolKind, lang_of, scan};
+pub use why::{NoteMention, WhyData};

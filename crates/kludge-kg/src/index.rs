@@ -173,6 +173,7 @@ impl ChunkPayload {
             symbol: self.symbol,
             kind: self.kind,
             fused: 0.0,
+            symbol_lines: None,
         }
     }
 }
@@ -252,6 +253,10 @@ pub struct Hit {
     /// The fused rank score hits are ordered by (reciprocal ranks of
     /// the vector and the full-text lists, plus the exact-name boost).
     pub fused: f32,
+    /// The lines of the symbol the hit reports when the chunk only holds
+    /// it (K2 1a containment: `method UserRepo.find` inside the class
+    /// chunk); [`Hit::location`] shows them, the snippet stays the chunk.
+    pub symbol_lines: Option<(u32, u32)>,
 }
 
 impl Hit {
@@ -275,9 +280,13 @@ impl Hit {
         Some(kind_label(self.kind.as_deref(), sym))
     }
 
-    /// `path:start-end`.
+    /// `path:start-end`: the reported symbol's lines when the chunk only
+    /// holds it ([`Hit::symbol_lines`]), else the chunk's.
     pub fn location(&self) -> String {
-        format!("{}:{}-{}", self.path, self.start_line, self.end_line)
+        let (a, b) = self
+            .symbol_lines
+            .unwrap_or((self.start_line, self.end_line));
+        format!("{}:{a}-{b}", self.path)
     }
 
     /// What a list row shows: `kind qualname  path:start-end` for a

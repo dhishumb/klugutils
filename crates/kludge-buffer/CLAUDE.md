@@ -304,8 +304,11 @@ Wiring in `pass2.rs`:
   `set_inlay_rows` for tests.
 - **End-of-line virtual text** (`paint_eol_text`, a post-pass over the
   `ScreenMap` after the glyph pass): hints (`opts.inlay_hints`), the
-  line's worst diagnostic (`opts.diagnostic_eol`), the host's note
-  (`set_eol_note`: the Editor's blame). Two cells after the row's last
+  line's worst diagnostic (`opts.diagnostic_eol`), the host's notes
+  (`set_eol_notes(Vec<(row, text)>)`, one per row - the Editor's `N
+  notes` on every linked definition; `set_eol_note(Option<..>)` is the
+  one-item wrapper the blame uses; test
+  `several_eol_notes_draw_on_their_rows`). Two cells after the row's last
   drawn char, only blank cells, ASCII (`?` otherwise), cut to the pane,
   skipped when the row's end is scrolled off. Never moves text or the
   cursor (`inlay_hints_draw_after_the_line_and_never_move_the_cursor`).

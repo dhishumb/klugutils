@@ -137,16 +137,17 @@ fn repo_rel(buf: &Buffer, project: Option<&Path>) -> Option<(String, String)> {
     })
 }
 
-/// The end-of-line note for `text` (the file `rel` in `repo`): `N notes`
-/// on the declaration row of the first linked symbol, the count of other
-/// linked symbols in the file after it; a file-only link on row 0.
+/// The end-of-line notes for `text` (the file `rel` in `repo`): `N notes`
+/// on the declaration row of every linked symbol (K3: one per definition,
+/// was the first only), and the file's own links on row 0 (`N notes on
+/// this file`, or `, M on this file` after a definition's note there).
 pub(crate) fn eol_note(
     rows: &[CodeLinkRow],
     repo: &str,
     rel: &str,
     symbols: &[Symbol],
     text: &str,
-) -> Option<(usize, String)> {
+) -> Vec<(usize, String)> {
     let plural = |n: usize| {
         if n == 1 {
             "1 note".to_string()
@@ -154,11 +155,11 @@ pub(crate) fn eol_note(
             format!("{n} notes")
         }
     };
+    // Symbol links only: the file's own links are counted at row 0.
+    let file_only = api::lookup(rows, repo, rel, None);
     let mut linked: Vec<(usize, usize)> = Vec::new();
     for s in symbols {
         let refs = api::lookup(rows, repo, rel, Some((&s.name, &s.qualname)));
-        // Symbol links only: the file's own links are counted at row 0.
-        let file_only = api::lookup(rows, repo, rel, None);
         let n = refs.iter().filter(|r| !file_only.contains(r)).count();
         if n > 0 {
             linked.push((decl_row(text, s), n));
@@ -166,20 +167,20 @@ pub(crate) fn eol_note(
     }
     linked.sort();
     linked.dedup_by_key(|(r, _)| *r);
-    match linked.split_first() {
-        Some(((row, n), rest)) => {
-            let more = if rest.is_empty() {
-                String::new()
-            } else {
-                format!("  (+{} more linked here)", rest.len())
-            };
-            Some((*row, format!("{}{more}  <leader> t n", plural(*n))))
-        }
-        None => {
-            let n = api::lookup(rows, repo, rel, None).len();
-            (n > 0).then(|| (0, format!("{} on this file  <leader> t n", plural(n))))
+    let mut out: Vec<(usize, String)> = linked
+        .iter()
+        .map(|(row, n)| (*row, format!("{}  <leader> t n", plural(*n))))
+        .collect();
+    if !file_only.is_empty() {
+        let n = file_only.len();
+        match out.first_mut().filter(|(r, _)| *r == 0) {
+            Some((_, t)) => {
+                *t = t.replacen("  <leader>", &format!(", {n} on this file  <leader>"), 1)
+            }
+            None => out.insert(0, (0, format!("{} on this file  <leader> t n", plural(n)))),
         }
     }
+    out
 }
 
 impl EditorTab {
@@ -295,14 +296,16 @@ impl EditorTab {
             }
             self.notes.applied.insert(path, generation);
             let buf = &self.buffers[i];
-            let note = repo_rel(buf, project.as_deref()).and_then(|(repo, rel)| {
-                let text = buf.text();
-                let syms = lang_of(&buf.path)
-                    .map(|l| scan(&repo, &rel, &text, l))
-                    .unwrap_or_default();
-                eol_note(&self.notes.rows, &repo, &rel, &syms, &text)
-            });
-            self.buffers[i].set_eol_note(note);
+            let notes = repo_rel(buf, project.as_deref())
+                .map(|(repo, rel)| {
+                    let text = buf.text();
+                    let syms = lang_of(&buf.path)
+                        .map(|l| scan(&repo, &rel, &text, l))
+                        .unwrap_or_default();
+                    eol_note(&self.notes.rows, &repo, &rel, &syms, &text)
+                })
+                .unwrap_or_default();
+            self.buffers[i].set_eol_notes(notes);
             changed = true;
         }
         changed
@@ -389,7 +392,10 @@ mod tests {
         let note = eol_note(&rows, "kludge", "app/users.py", &syms(), PY);
         assert_eq!(
             note,
-            Some((6, "2 notes  (+1 more linked here)  <leader> t n".into()))
+            vec![
+                (6, "2 notes  <leader> t n".to_string()),
+                (13, "1 note  <leader> t n".to_string())
+            ]
         );
         let file_rows = vec![CodeLinkRow {
             repo: String::new(),
@@ -399,9 +405,9 @@ mod tests {
         }];
         assert_eq!(
             eol_note(&file_rows, "kludge", "app/users.py", &syms(), PY),
-            Some((0, "1 note on this file  <leader> t n".into()))
+            vec![(0, "1 note on this file  <leader> t n".to_string())]
         );
-        assert_eq!(eol_note(&[], "kludge", "app/users.py", &syms(), PY), None);
+        assert!(eol_note(&[], "kludge", "app/users.py", &syms(), PY).is_empty());
     }
 
     // -- through the tab -------------------------------------------------
@@ -628,6 +634,56 @@ mod tests {
         f.tab
             .config_changed(&Arc::new(kludge_config::Config::default()));
         assert!(!screen(&mut f.tab).contains("on this file"));
+    }
+
+    /// K3 6a: two linked methods in one buffer get a marker each; line
+    /// blame owns the slot while it is on, and the notes come back after.
+    #[test]
+    fn two_linked_methods_get_two_markers_and_blame_wins() {
+        let mut f = fx("eol-two", true, 1);
+        let link = |sym: &str, id: &str| CodeLinkRow {
+            repo: "kludge".into(),
+            path: "app/users.py".into(),
+            symbol: sym.into(),
+            refs: vec![LinkRef {
+                id: id.into(),
+                title: id.into(),
+                line: 1,
+            }],
+        };
+        put_rows(
+            f.kv.as_ref(),
+            &[link("UserRepo.find", "a"), link("UserRepo.save", "b")],
+            1,
+        );
+        f.tab.poll();
+        let s = screen(&mut f.tab);
+        let row = |s: &str, what: &str| {
+            s.lines()
+                .find(|l| l.contains(what))
+                .unwrap_or("")
+                .to_string()
+        };
+        assert!(row(&s, "def find").contains("1 note  <leader> t n"), "{s}");
+        assert!(row(&s, "def save").contains("1 note  <leader> t n"), "{s}");
+        // Blame on: its answer takes the slot and the notes stay away.
+        keys(&mut f.tab, " gl");
+        assert!(f.tab.git.blame_eol);
+        if let Some(b) = f.tab.active_buffer_mut() {
+            b.set_eol_note(Some((6, "Ada  2026-01-01  blame  0123abcd".into())));
+        }
+        f.tab.notes.checked = None;
+        assert!(!f.tab.poll_note_links());
+        let s = screen(&mut f.tab);
+        assert!(row(&s, "def find").contains("Ada  2026-01-01"), "{s}");
+        assert!(!s.contains("1 note"), "{s}");
+        // Blame off: both markers back.
+        keys(&mut f.tab, " gl");
+        f.tab.notes.checked = None;
+        assert!(f.tab.poll_note_links());
+        let s = screen(&mut f.tab);
+        assert!(row(&s, "def find").contains("1 note"), "{s}");
+        assert!(row(&s, "def save").contains("1 note"), "{s}");
     }
 
     #[test]

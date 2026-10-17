@@ -8,15 +8,17 @@
 //! `!design`, `kludge kg neighbourhood` and the MCP `neighbourhood` tool
 //! all retrieve through this one path, so issei sees what kludge sees.
 //!
-//! The shape is the session's; B1 completes `uses`, `linked`, `notes`
-//! and the ranking bonuses (the first cut builds hits, symbols and
-//! hubs). Nothing here touches a tab crate or an agent.
+//! Nothing here touches a tab crate or an agent: the notes are read
+//! straight from `notes/items` (vector + `fts_notes`) and
+//! `notes/code_links`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use kludge_storage::NOTES_TABLE;
+
 use crate::code_links;
-use crate::edges::Edge;
+use crate::edges::{Edge, SymbolId, USES};
 use crate::hub::RepoHub;
 use crate::index::{Hit, Index, kind_label};
 use crate::symbols::Symbol;
@@ -145,7 +147,11 @@ impl Packed {
 
     /// `5 snippets (api 3, web 2), 2 decision notes, 1 hub, ~3,400 tokens`.
     pub fn summary(&self) -> String {
-        let chunks = self.sections.iter().filter(|s| s.kind == SectionKind::Chunk).count();
+        let chunks = self
+            .sections
+            .iter()
+            .filter(|s| s.kind == SectionKind::Chunk)
+            .count();
         let decisions = self
             .sections
             .iter()
@@ -260,47 +266,59 @@ impl Neighbourhood {
     /// the first that would pass `budget` (0 = no cap).
     pub fn pack(&self, budget: usize) -> Packed {
         let mut candidates: Vec<Section> = Vec::new();
-        // (1) linked decision notes, (2) decision hits near the query.
-        let mut seen_notes: Vec<&str> = Vec::new();
-        for n in self.notes.iter().filter(|n| n.decision) {
-            let is_linked = self.linked.iter().any(|l| l.id == n.id);
-            if !is_linked {
-                continue;
-            }
-            seen_notes.push(&n.id);
+        // (1) linked decision notes, (2) the other decision notes, then
+        // the linked plain notes (a linked note not read: its link line)
+        // and the other plain notes - each in `notes`' (ranked) order.
+        let is_linked = |id: &str| self.linked.iter().any(|l| l.id == id);
+        for n in self.notes.iter().filter(|n| n.decision && is_linked(&n.id)) {
             candidates.push(section(
                 SectionKind::Decision,
                 format!("--- note: {} (decision, linked) ---", n.title),
                 n.snippet.clone(),
             ));
         }
-        for n in &self.linked {
-            if seen_notes.contains(&n.id.as_str()) {
-                continue;
-            }
-            seen_notes.push(&n.id);
-            candidates.push(section(
-                SectionKind::Decision,
-                format!("--- note: {} (linked) ---", n.title),
-                format!("links {}", code_links::link_text(&n.repo, &n.path, &n.symbol)),
-            ));
-        }
-        for n in self.notes.iter().filter(|n| n.decision) {
-            if seen_notes.contains(&n.id.as_str()) {
-                continue;
-            }
-            seen_notes.push(&n.id);
+        for n in self
+            .notes
+            .iter()
+            .filter(|n| n.decision && !is_linked(&n.id))
+        {
             candidates.push(section(
                 SectionKind::Decision,
                 format!("--- note: {} (decision) ---", n.title),
                 n.snippet.clone(),
             ));
         }
-        for n in self.notes.iter().filter(|n| !n.decision) {
-            if seen_notes.contains(&n.id.as_str()) {
+        for n in self
+            .notes
+            .iter()
+            .filter(|n| !n.decision && is_linked(&n.id))
+        {
+            candidates.push(section(
+                SectionKind::Note,
+                format!("--- note: {} (linked) ---", n.title),
+                n.snippet.clone(),
+            ));
+        }
+        let mut unread: Vec<&str> = Vec::new();
+        for r in &self.linked {
+            if self.notes.iter().any(|n| n.id == r.id) || unread.contains(&r.id.as_str()) {
                 continue;
             }
-            seen_notes.push(&n.id);
+            unread.push(&r.id);
+            candidates.push(section(
+                SectionKind::Note,
+                format!("--- note: {} (linked) ---", r.title),
+                format!(
+                    "links {}",
+                    code_links::link_text(&r.repo, &r.path, &r.symbol)
+                ),
+            ));
+        }
+        for n in self
+            .notes
+            .iter()
+            .filter(|n| !n.decision && !is_linked(&n.id))
+        {
             candidates.push(section(
                 SectionKind::Note,
                 format!("--- note: {} ---", n.title),
@@ -421,8 +439,9 @@ impl Neighbourhood {
                     "path": h.path,
                     "start_line": h.start_line,
                     "end_line": h.end_line,
-                    "score": h.score,
-                    "fused": h.fused,
+                    "score": round4(h.score),
+                    "fused": round4(h.fused),
+                    "symbol_lines": h.symbol_lines,
                     "symbol": h.symbol,
                     "kind": h.kind,
                     "snippet": h.snippet,
@@ -445,14 +464,21 @@ impl Neighbourhood {
                 })
             })
             .collect();
+        let node = |id: &SymbolId| {
+            serde_json::json!({
+                "repo": repo_name(&id.repo),
+                "path": id.path,
+                "qualname": id.qualname,
+            })
+        };
         let uses: Vec<serde_json::Value> = self
             .uses
             .iter()
             .map(|e| {
                 serde_json::json!({
-                    "src": format!("{:?}", e.src),
+                    "src": node(&e.src),
                     "kind": e.kind,
-                    "dst": format!("{:?}", e.dst),
+                    "dst": node(&e.dst),
                     "w": e.w,
                 })
             })
@@ -473,17 +499,36 @@ impl Neighbourhood {
                 })
             })
             .collect();
+        let notes: Vec<serde_json::Value> = self
+            .notes
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "id": n.id,
+                    "title": n.title,
+                    "snippet": n.snippet,
+                    "score": round4(n.score),
+                    "decision": n.decision,
+                })
+            })
+            .collect();
         serde_json::json!({
             "query": self.query,
             "hits": hits,
             "symbols": symbols,
             "uses": uses,
             "linked": self.linked,
-            "notes": self.notes,
+            "notes": notes,
             "hubs": hubs,
             "provenance": self.provenance(),
         })
     }
+}
+
+/// A score for JSON: four decimals (an `f32` widened to `f64` prints 17
+/// digits, which neither reads well nor parses back to the same value).
+fn round4(x: f32) -> f64 {
+    (f64::from(x) * 1e4).round() / 1e4
 }
 
 fn section(kind: SectionKind, header: String, body: String) -> Section {
@@ -511,61 +556,217 @@ pub fn cut_lines(text: &str) -> String {
 }
 
 /// The root's last path component.
-fn repo_name(root: &str) -> &str {
+pub(crate) fn repo_name(root: &str) -> &str {
     Path::new(root)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(root)
 }
 
+/// Added to a linked decision note's rank over an unlinked note hit.
+pub const LINKED_DECISION_BONUS: f32 = 0.30;
+/// Added to a hit (and its symbols) whose symbol has a `uses` edge to
+/// another hit's symbol.
+pub const EDGE_BONUS: f32 = 0.10;
+/// Characters of a decision note's `## Decision` section kept.
+const DECISION_SNIPPET_CHARS: usize = 400;
+/// Non-empty body lines a plain note's snippet keeps.
+const NOTE_SNIPPET_LINES: usize = 3;
+
+/// The fields of a `notes/items` payload the neighbourhood reads (the
+/// Notes tab's `NotePayload`; this crate never depends on that one).
+#[derive(serde::Deserialize)]
+struct NoteRow {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body_md: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// Whether a note is a decision: tagged `decision`, or titled
+/// `Decision: ...` (any case).
+pub fn is_decision(title: &str, tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| t.trim().eq_ignore_ascii_case("decision"))
+        || title.trim_start().to_lowercase().starts_with("decision:")
+}
+
+/// What a note hit shows: the `## Decision` section of a decision note
+/// (its first 400 characters), else (or when that section is empty) the
+/// body's first three non-empty lines that are not headings (headings
+/// only when there is nothing else).
+pub fn note_snippet(body: &str, decision: bool) -> String {
+    if decision && let Some(sec) = decision_section(body) {
+        let mut out: String = sec.chars().take(DECISION_SNIPPET_CHARS).collect();
+        if sec.chars().count() > DECISION_SNIPPET_CHARS {
+            out.push_str("...");
+        }
+        return out;
+    }
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    // Text lines first: a fresh template is all headings.
+    let text: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let pick = if text.is_empty() { lines } else { text };
+    pick.into_iter()
+        .take(NOTE_SNIPPET_LINES)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text under a `## Decision` heading, to the next heading of level
+/// one or two; `None` when absent or empty.
+fn decision_section(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    lines.find(|l| {
+        let t = l.trim();
+        t.strip_prefix("## ")
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("decision"))
+    })?;
+    let text: Vec<&str> = lines
+        .take_while(|l| !(l.starts_with("## ") || l.starts_with("# ")))
+        .collect();
+    let text = text.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn note_hit(id: &str, row: NoteRow, score: f32) -> NoteHit {
+    let decision = is_decision(&row.title, &row.tags);
+    NoteHit {
+        id: id.to_string(),
+        title: row.title,
+        snippet: note_snippet(&row.body_md, decision),
+        score,
+        decision,
+    }
+}
+
+/// The rank bonus of each hit: [`EDGE_BONUS`] when one of its symbols
+/// has a `uses` edge (either way) to a symbol of another hit.
+fn edge_bonus(hit_symbols: &[Vec<SymbolId>], uses: &[Edge]) -> Vec<f32> {
+    hit_symbols
+        .iter()
+        .enumerate()
+        .map(|(i, mine)| {
+            let others = |id: &SymbolId| {
+                hit_symbols
+                    .iter()
+                    .enumerate()
+                    .any(|(j, theirs)| j != i && theirs.contains(id))
+            };
+            let linked = uses.iter().any(|e| {
+                (mine.contains(&e.src) && others(&e.dst))
+                    || (mine.contains(&e.dst) && others(&e.src))
+            });
+            if linked { EDGE_BONUS } else { 0.0 }
+        })
+        .collect()
+}
+
 impl Index {
-    /// The graph neighbourhood of `query`: one embed, then the symbols,
-    /// edges, notes and hubs around the hits. Blocks on the embed -
-    /// workers only. The first cut (the session's shape commit) fills
-    /// `hits`, `symbols`, `linked` and `hubs`; B1 adds `uses`, `notes`
-    /// and the rank bonuses.
+    /// The graph neighbourhood of `query`: one embed (shared by the code
+    /// and the notes searches), then the symbols the hits hold, one hop
+    /// of `uses` both ways, the notes linking those symbols (then their
+    /// files), the notes near the query and the hub of each repo touched;
+    /// ranked (hits and symbols by fused score plus [`EDGE_BONUS`], notes
+    /// by fused score plus [`LINKED_DECISION_BONUS`]). Blocks on the
+    /// embed - workers only.
     pub fn neighbourhood(
         &self,
         query: &str,
         opts: &NeighbourhoodOpts,
     ) -> Result<Neighbourhood, String> {
+        let q = self.embedder.embed(query)?;
         let hits = match &opts.repo {
             Some(root) => {
                 let root = root.clone();
-                self.search_where(query, opts.top_k, opts.top_k * 4, &|h: &Hit| {
+                self.search_where_vec(query, &q, opts.top_k, opts.top_k * 4, &|h: &Hit| {
                     h.repo_root == root
                 })?
             }
-            None => self.search(query, opts.top_k)?,
+            None => self.search_where_vec(query, &q, opts.top_k, opts.top_k * 4, &|_| true)?,
         };
         let mut n = Neighbourhood {
             query: query.to_string(),
             ..Default::default()
         };
-        // The definitions each chunk holds whole.
-        for h in &hits {
+        // The definitions each chunk holds whole, or names; per hit, its
+        // symbols' ids (for the edge bonus) and their first hit.
+        let mut hit_symbols: Vec<Vec<SymbolId>> = Vec::with_capacity(hits.len());
+        let mut sym_hit: Vec<usize> = Vec::new();
+        for (i, h) in hits.iter().enumerate() {
+            let mut mine = Vec::new();
             for s in self.symbols_in(&h.repo_root, &h.path) {
                 let inside = s.start >= h.start_line && s.end <= h.end_line;
                 let named = h.symbol.as_deref() == Some(s.qualname.as_str());
-                if (inside || named)
-                    && !n
-                        .symbols
-                        .iter()
-                        .any(|x| x.path == s.path && x.qualname == s.qualname && x.repo == s.repo)
+                if !(inside || named) {
+                    continue;
+                }
+                mine.push(SymbolId::of(&s));
+                if !n
+                    .symbols
+                    .iter()
+                    .any(|x| x.path == s.path && x.qualname == s.qualname && x.repo == s.repo)
                 {
                     n.symbols.push(s);
+                    sym_hit.push(i);
+                }
+            }
+            hit_symbols.push(mine);
+        }
+        // One hop of `uses`, out and in, `uses_cap` each way per symbol.
+        for s in &n.symbols {
+            let id = SymbolId::of(s);
+            let out = self.edges_out(&id, USES).into_iter().take(opts.uses_cap);
+            let inn = self.edges_in(&id, USES).into_iter().take(opts.uses_cap);
+            for e in out.chain(inn) {
+                if !n
+                    .uses
+                    .iter()
+                    .any(|x| x.src == e.src && x.dst == e.dst && x.kind == e.kind)
+                {
+                    n.uses.push(e);
                 }
             }
         }
+        // Rank: fused + the edge bonus; stable, so ties keep the index's
+        // order.
+        let bonus = edge_bonus(&hit_symbols, &n.uses);
+        let hit_rank: Vec<f32> = hits.iter().zip(&bonus).map(|(h, b)| h.fused + b).collect();
+        let mut order: Vec<usize> = (0..hits.len()).collect();
+        order.sort_by(|a, b| {
+            hit_rank[*b]
+                .partial_cmp(&hit_rank[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let pos: Vec<usize> = {
+            let mut p = vec![0; hits.len()];
+            for (rank, i) in order.iter().enumerate() {
+                p[*i] = rank;
+            }
+            p
+        };
+        let mut syms: Vec<(usize, Symbol)> = std::mem::take(&mut n.symbols)
+            .into_iter()
+            .zip(sym_hit)
+            .map(|(s, i)| (pos[i], s))
+            .collect();
+        syms.sort_by_key(|(p, _)| *p);
+        n.symbols = syms.into_iter().map(|(_, s)| s).collect();
+        let mut slots: Vec<Option<Hit>> = hits.into_iter().map(Some).collect();
+        let hits: Vec<Hit> = order.iter().filter_map(|i| slots[*i].take()).collect();
+
         // Notes linking those symbols, then the hits' files.
-        let rows = code_links::rows_from(
-            self.kv
-                .iter_prefix(code_links::TABLE, b"")
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(k, _)| k.as_slice() != code_links::GEN_KEY)
-                .collect(),
-        );
+        let rows = self.code_link_rows();
         if !rows.is_empty() {
             for s in &n.symbols {
                 let repo = repo_name(&s.repo);
@@ -579,6 +780,7 @@ impl Index {
                 }
             }
         }
+        n.notes = self.notes_near(query, &q, opts.note_k, &n.linked);
         // One hub per repo touched.
         let mut roots: Vec<&str> = Vec::new();
         for h in &hits {
@@ -593,6 +795,77 @@ impl Index {
         }
         n.hits = hits;
         Ok(n)
+    }
+
+    /// The notes near the query: the vector search over `notes/items`
+    /// (with `q`, the query's vector) fused with `fts_notes` the hybrid
+    /// way, `note_k` of them; then every note in `linked` not among
+    /// them (read by id); ranked by fused score, a linked decision
+    /// [`LINKED_DECISION_BONUS`] up. A store without notes (or with
+    /// notes embedded at another dimension) gives none, never an error.
+    fn notes_near(
+        &self,
+        query: &str,
+        q: &[f32],
+        note_k: usize,
+        linked: &[NoteRef],
+    ) -> Vec<NoteHit> {
+        let mut found: Vec<NoteHit> = Vec::new();
+        if note_k > 0 {
+            let pool = (note_k * 4).max(16);
+            let vec: Vec<(String, NoteRow)> = self
+                .vec
+                .search(NOTES_TABLE, q, pool)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|h| Some((h.id, serde_json::from_value::<NoteRow>(h.payload).ok()?)))
+                .collect();
+            let terms = crate::hybrid::text_terms(query);
+            let text: Vec<(String, NoteRow)> = match self.text() {
+                Some(ts) if !terms.is_empty() => ts
+                    .search_any(NOTES_TABLE, &terms, pool)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|t| {
+                        let row = self.note_row(&t.id)?;
+                        Some((t.id, row))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut fused = crate::hybrid::rrf(vec![(vec, true), (text, true)], |_, _| {});
+            fused.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            fused.truncate(note_k);
+            found = fused
+                .into_iter()
+                .map(|(id, row, score)| note_hit(&id, row, score))
+                .collect();
+        }
+        for l in linked {
+            if found.iter().any(|f| f.id == l.id) {
+                continue;
+            }
+            if let Some(row) = self.note_row(&l.id) {
+                found.push(note_hit(&l.id, row, 0.0));
+            }
+        }
+        for f in &mut found {
+            if f.decision && linked.iter().any(|l| l.id == f.id) {
+                f.score += LINKED_DECISION_BONUS;
+            }
+        }
+        found.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        found
+    }
+
+    /// A note's payload by id (the KV side of the vector table).
+    fn note_row(&self, id: &str) -> Option<NoteRow> {
+        let v = self.kv.get(NOTES_TABLE, id.as_bytes()).ok().flatten()?;
+        serde_json::from_slice(&v).ok()
     }
 }
 
@@ -611,7 +884,7 @@ fn push_ref(out: &mut Vec<NoteRef>, r: code_links::LinkRef, repo: &str, path: &s
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn hit(repo: &str, path: &str, sym: Option<&str>, snippet: &str) -> Hit {
@@ -625,6 +898,7 @@ mod tests {
             symbol: sym.map(str::to_string),
             kind: sym.map(|_| "function".to_string()),
             fused: 0.5,
+            symbol_lines: None,
         }
     }
 
@@ -641,7 +915,12 @@ mod tests {
         let n = Neighbourhood {
             query: "retry".into(),
             hits: vec![
-                hit("api", "app/main.py", Some("handler"), "def handler():\n    return 1\n"),
+                hit(
+                    "api",
+                    "app/main.py",
+                    Some("handler"),
+                    "def handler():\n    return 1\n",
+                ),
                 hit("web", "web/http.py", None, &"x = 1\n".repeat(80)),
             ],
             notes: vec![NoteHit {
@@ -665,22 +944,328 @@ mod tests {
         let kinds: Vec<SectionKind> = all.sections.iter().map(|s| s.kind).collect();
         assert_eq!(
             kinds,
-            [SectionKind::Decision, SectionKind::Chunk, SectionKind::Chunk]
+            [
+                SectionKind::Decision,
+                SectionKind::Chunk,
+                SectionKind::Chunk
+            ]
         );
         assert!(all.sections[0].header.contains("(decision, linked)"));
         assert!(all.sections[2].body.ends_with("... (20 more lines)"));
-        assert_eq!(all.per_repo, [("api".to_string(), 1), ("web".to_string(), 1)]);
+        assert_eq!(
+            all.per_repo,
+            [("api".to_string(), 1), ("web".to_string(), 1)]
+        );
         assert_eq!(all.left_out, 0);
-        assert!(all.summary().starts_with("2 snippets (api 1, web 1), 1 decision note, 0 hubs, ~"));
+        assert!(
+            all.summary()
+                .starts_with("2 snippets (api 1, web 1), 1 decision note, 0 hubs, ~")
+        );
 
         let small = n.pack(all.sections[0].tokens + all.sections[1].tokens);
         assert_eq!(small.sections.len(), 2);
         assert_eq!(small.left_out, 1);
         assert!(small.summary().ends_with(", 1 left out"));
-        assert!(n.provenance().contains(&"note: Decision: retries".to_string()));
+        assert!(
+            n.provenance()
+                .contains(&"note: Decision: retries".to_string())
+        );
         assert_eq!(n.links(), ["web:web/http.py"]);
         let j = n.to_json();
         assert_eq!(j["hits"].as_array().unwrap().len(), 2);
         assert_eq!(j["linked"][0]["symbol"], "Client.get");
+    }
+
+    // -- over a fixture store --------------------------------------------
+
+    use std::sync::Arc;
+
+    use kludge_storage::{KvStore, VectorRow, VectorStore};
+
+    use crate::index::canonical_root;
+    use crate::index::test_support::{index, repo};
+
+    const USERS_PY: &str = "class UserRepo:\n    \"\"\"Rows of users.\"\"\"\n\n    def find(self, uid):\n        row = load_row(uid)\n        return row\n\n    def save(self, row):\n        return row\n";
+    const DB_PY: &str = "def load_row(uid):\n    return {'id': uid}\n";
+    const HTTP_PY: &str = "class Client:\n    def get(self, url):\n        for attempt in range(3):\n            return fetch(url)\n";
+
+    const LINKED_TITLE: &str = "Decision: find reads through load_row";
+
+    /// A note row the way the Notes tab writes one (`NoteStore::upsert`:
+    /// the payload JSON, embedded `title\nbody`; the store feeds
+    /// `fts_notes` itself).
+    fn put_note(
+        ix: &Index,
+        db: &kludge_storage::SqliteStore,
+        id: &str,
+        title: &str,
+        body: &str,
+        tags: &[&str],
+    ) {
+        let embedding = ix.embedder().embed(&format!("{title}\n{body}")).unwrap();
+        let payload = serde_json::json!({
+            "title": title,
+            "body_md": body,
+            "tags": tags,
+            "pinned": false,
+            "attachments": [],
+            "category": "decisions",
+            "created_at": 1,
+            "updated_at": 1,
+        });
+        VectorStore::upsert(
+            db,
+            NOTES_TABLE,
+            &[VectorRow {
+                id: id.into(),
+                embedding,
+                payload,
+            }],
+        )
+        .unwrap();
+    }
+
+    /// Two repos (`api` with `UserRepo.find -> load_row`, `web` with
+    /// `Client.get`) and three notes: a decision linked to `find`, an
+    /// unlinked decision, a plain note. `(index, store, api, web)`.
+    pub(crate) fn fixture() -> (
+        Index,
+        Arc<kludge_storage::SqliteStore>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (ix, db) = index();
+        let api = repo(
+            "nb-api",
+            &[
+                ("app/users.py", USERS_PY),
+                ("app/db.py", DB_PY),
+                ("pyproject.toml", "[project]\nname = \"api\"\n"),
+            ],
+        );
+        let web = repo("nb-web", &[("web/http.py", HTTP_PY)]);
+        ix.index_repo(&api).unwrap();
+        ix.index_repo(&web).unwrap();
+        let (api, web) = (canonical_root(&api), canonical_root(&web));
+        put_note(
+            &ix,
+            &db,
+            "n1",
+            LINKED_TITLE,
+            "## Context\nThe user cache.\n\n## Decision\nfind always goes through load_row so the cache stays in one place.\n\n## Links\n[[api:app/users.py#UserRepo.find]]\n",
+            &["decision"],
+        );
+        put_note(
+            &ix,
+            &db,
+            "n2",
+            "Decision: client retries",
+            "## Decision\nRetry a failed GET three times.\n",
+            &[],
+        );
+        put_note(
+            &ix,
+            &db,
+            "n3",
+            "Onboarding checklist",
+            "Read the users module.\n\nAsk about find.\nThird line.\nFourth line.\n",
+            &["howto"],
+        );
+        let api_name = api.file_name().unwrap().to_str().unwrap().to_string();
+        KvStore::put_many(
+            db.as_ref(),
+            code_links::TABLE,
+            &[
+                (
+                    code_links::key(&api_name, "app/users.py", "UserRepo.find"),
+                    code_links::encode_refs(&[code_links::LinkRef {
+                        id: "n1".into(),
+                        title: LINKED_TITLE.into(),
+                        line: 8,
+                    }]),
+                ),
+                (code_links::GEN_KEY.to_vec(), b"1".to_vec()),
+            ],
+        )
+        .unwrap();
+        (ix, db, api, web)
+    }
+
+    /// Section 1's test: the method's symbol and its `uses` edge, the
+    /// linked decision note first in `pack(2000)`, the hubs of both
+    /// repos; `pack(300)` leaves the chunks out and says so; `per_repo`;
+    /// `provenance`; `to_json` round-trips.
+    #[test]
+    fn the_neighbourhood_of_a_question_over_two_repos_and_three_notes() {
+        let (ix, _db, api, web) = fixture();
+        let name = |p: &std::path::Path| p.file_name().unwrap().to_str().unwrap().to_string();
+        let n = ix
+            .neighbourhood(
+                "UserRepo.find load the user row, retry the client get",
+                &NeighbourhoodOpts::default(),
+            )
+            .unwrap();
+        assert!(
+            n.symbols.iter().any(|s| s.qualname == "UserRepo.find"),
+            "{:?}",
+            n.symbols
+        );
+        assert!(
+            n.uses.iter().any(|e| e.src.qualname == "UserRepo.find"
+                && e.dst.qualname == "load_row"
+                && e.kind == USES),
+            "{:?}",
+            n.uses
+        );
+        // The hits: the class chunk first (named), reporting the method.
+        assert_eq!(n.hits[0].symbol.as_deref(), Some("UserRepo.find"));
+        // Notes: the linked decision first (its bonus), all three found,
+        // decisions marked, snippets cut.
+        let ids: Vec<&str> = n.notes.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids[0], "n1", "{:?}", n.notes);
+        assert!(ids.contains(&"n2") && ids.contains(&"n3"), "{ids:?}");
+        let by = |id: &str| n.notes.iter().find(|x| x.id == id).unwrap();
+        assert!(by("n1").decision && by("n2").decision && !by("n3").decision);
+        assert_eq!(
+            by("n1").snippet,
+            "find always goes through load_row so the cache stays in one place."
+        );
+        assert_eq!(
+            by("n3").snippet,
+            "Read the users module.\nAsk about find.\nThird line."
+        );
+        assert_eq!(n.linked.len(), 1);
+        assert_eq!(n.linked[0].symbol, "UserRepo.find");
+        let mut hubs: Vec<String> = n.hubs.iter().map(|h| h.name.clone()).collect();
+        hubs.sort();
+        let mut want = vec![name(&api), name(&web)];
+        want.sort();
+        assert_eq!(hubs, want);
+
+        let all = n.pack(2000);
+        assert_eq!(
+            all.sections[0].header,
+            format!("--- note: {LINKED_TITLE} (decision, linked) ---")
+        );
+        assert_eq!(all.sections[0].kind, SectionKind::Decision);
+        assert_eq!(
+            all.sections[1].header,
+            "--- note: Decision: client retries (decision) ---"
+        );
+        let kinds: Vec<SectionKind> = all.sections.iter().map(|s| s.kind).collect();
+        let mut sorted = kinds.clone();
+        sorted.sort();
+        assert_eq!(kinds, sorted, "cheapest first: {kinds:?}");
+        assert!(kinds.contains(&SectionKind::Chunk) && kinds.contains(&SectionKind::HubLayout));
+        assert!(all.tokens <= 2000 && all.left_out == 0, "{}", all.summary());
+        let per: Vec<&str> = all.per_repo.iter().map(|(r, _)| r.as_str()).collect();
+        assert!(
+            per.contains(&name(&api).as_str()) && per.contains(&name(&web).as_str()),
+            "{per:?}"
+        );
+        assert!(all.text().contains("def find(self, uid)"), "{}", all.text());
+
+        let small = n.pack(300);
+        assert!(small.tokens <= 300);
+        assert!(
+            small.sections.iter().all(|s| s.kind != SectionKind::Chunk),
+            "{:?}",
+            small.sections
+        );
+        assert!(small.per_repo.is_empty());
+        assert!(small.left_out > 0);
+        assert!(small.summary().contains("left out"), "{}", small.summary());
+        assert_eq!(small.sections[0].header, all.sections[0].header);
+
+        let prov = n.provenance();
+        assert!(
+            prov.contains(&format!("{}/app/users.py#UserRepo.find", name(&api))),
+            "{prov:?}"
+        );
+        assert!(prov.contains(&format!("note: {LINKED_TITLE}")), "{prov:?}");
+        assert!(
+            n.links()
+                .contains(&format!("{}:app/users.py#UserRepo.find", name(&api)))
+        );
+
+        let j = n.to_json();
+        let back: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back, j);
+        assert_eq!(j["notes"][0]["id"], "n1");
+        assert_eq!(j["notes"][0]["decision"], true);
+        assert!(
+            j["uses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["src"]["qualname"] == "UserRepo.find")
+        );
+        assert_eq!(j["hubs"].as_array().unwrap().len(), 2);
+
+        // `repo`: only that root's hits and hub.
+        let only = ix
+            .neighbourhood(
+                "retry the client get",
+                &NeighbourhoodOpts {
+                    repo: Some(web.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!only.hits.is_empty());
+        assert!(
+            only.hits
+                .iter()
+                .all(|h| h.repo_root == web.display().to_string())
+        );
+        assert_eq!(only.hubs.len(), 1);
+        let _ = (std::fs::remove_dir_all(api), std::fs::remove_dir_all(web));
+    }
+
+    #[test]
+    fn decisions_and_snippets() {
+        assert!(is_decision("Decision: x", &[]));
+        assert!(is_decision("decision: x", &[]));
+        assert!(is_decision("Cache", &["Decision".into()]));
+        assert!(!is_decision("Decisions made", &["howto".into()]));
+        let long = format!("## Decision\n{}\n## Links\nx", "y".repeat(500));
+        let s = note_snippet(&long, true);
+        assert_eq!(s.chars().count(), 403);
+        assert!(s.ends_with("..."));
+        // A decision without the section: the first lines.
+        assert_eq!(note_snippet("a\n\nb\nc\nd", true), "a\nb\nc");
+        assert_eq!(
+            note_snippet("## Decision\n\n## Links\n", true),
+            "## Decision\n## Links"
+        );
+        // A filled-in template's text, not its headings.
+        assert_eq!(
+            note_snippet("## Context\n## Decision\n\n## Links\n- [[a:b#c]]\n", true),
+            "- [[a:b#c]]"
+        );
+    }
+
+    /// The edge bonus: a hit whose symbol uses another hit's symbol.
+    #[test]
+    fn the_edge_bonus_needs_an_edge_to_another_hit() {
+        let id = |q: &str| SymbolId {
+            repo: "/r".into(),
+            path: "a.py".into(),
+            qualname: q.into(),
+        };
+        let edge = Edge {
+            src: id("a"),
+            kind: USES.into(),
+            dst: id("b"),
+            w: 1,
+        };
+        let hit_syms = vec![vec![id("a")], vec![id("b")], vec![id("c")]];
+        assert_eq!(
+            edge_bonus(&hit_syms, &[edge.clone()]),
+            [EDGE_BONUS, EDGE_BONUS, 0.0]
+        );
+        // Both ends in one hit: no bonus.
+        assert_eq!(edge_bonus(&[vec![id("a"), id("b")]], &[edge]), [0.0]);
     }
 }

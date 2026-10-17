@@ -283,3 +283,180 @@ the decision and two commits; `kludge mcp` driven by a Python script
 neighbourhood`, `tools/call add_decision` (the note then listed by
 `kludge kg links`); `!design` and `!why` through a chat test only (no
 tmux at home). Screens / transcripts pasted into "What shipped".
+
+## What shipped (B1)
+
+Branch `worktree-agent-a0cc515e7f4627526`, one commit `wip: K3 B1 -
+neighbourhood, CLI, MCP` on `066897b` (the shared-shape commit; the
+worktree started at `5c89e29` and was fast-forwarded to it first).
+
+**1. The neighbourhood** (`kludge-kg/src/neighbourhood.rs`). One embed:
+`hybrid.rs` gained `search_where_vec` (the hybrid search over a vector
+already embedded; `search_where` calls it) and the fusion became generic,
+`hybrid::rrf(lists, merge)` - the code search and the notes both fuse
+through it (no copy). `uses`: `edges_out` / `edges_in` (`USES`) per
+symbol, `uses_cap` each way, deduped. `notes` (`notes_near`): vector
+search over `notes/items` with the same query vector, fused with
+`fts_notes` (`search_any` on `text_terms(query)`, payloads read by id),
+`note_k` rows, **plus every linked note not among them** (read by id),
+so a linked decision always has its text for the pack. `is_decision`
+(tag `decision` or `Decision:` title, any case), `note_snippet` (the
+`## Decision` section's first 400 chars, else the first three non-empty
+lines that are not headings - a fresh template is all headings).
+Ranks: `LINKED_DECISION_BONUS` 0.30 on a linked decision note,
+`EDGE_BONUS` 0.10 on a hit whose symbol has a `uses` edge to another
+hit's symbol (`edge_bonus`; symbols follow their hit's rank; `Hit.fused`
+untouched; stable sort). `pack` now orders the notes linked decisions,
+other decisions, linked plain notes (a linked note that could not be
+read: its `links` line), other notes; within a kind it follows
+`notes` / `hits` order. `to_json`: `uses` ends as `{repo, path,
+qualname}` objects (was a `Debug` string), hits carry `symbol_lines`,
+scores rounded to four decimals (an `f32` widened to `f64` printed 17
+digits that do not parse back equal - the round-trip test caught it).
+New, additive: `why.rs` - `Index::why(sym, note_rows, uses_cap) ->
+WhyData { symbol, decisions: Vec<NoteRef>, notes: Vec<NoteMention>,
+used_by, uses }` (store reads only), so the chat's `!why` (B2) can share
+the data; `pub fn is_decision`, `note_snippet`, consts `EDGE_BONUS`,
+`LINKED_DECISION_BONUS`. `kludge_kg::{NoteMention, WhyData}` exported.
+
+**5. CLI and MCP** (`kludge-core`). `kg_cmd.rs`: `neighbourhood <text>
+[--budget n] [--k n] [--repo root] [--json]` (default budget 2000 =
+`DEFAULT_BUDGET`; text = the sections then `-- N left out, per repo: api
+3, web_lib 1  (~T tokens of B)`; JSON = `to_json` + `packed`), `why
+<symbol|path#symbol|repo:path#symbol> [--repo] [--json]` (the card as
+in section 4, `-` for an empty row; `git log -S<name> --oneline -n 8
+--date=short`, parsed through a tab-separated `--format`, printed as
+`%h  %s  (%ad)`; none -> exit 1, several -> the candidates
+`repo:path#qualname` and exit 1). Every `*_out` now fills `Out::value`
+(the JSON) whichever was asked; `search_out` / `symbol_out` /
+`neighbourhood_out` / `why_out` / `hub_out` / `deps_out` / `open_index`
+/ `repo_label` / `DEFAULT_BUDGET` are `pub(crate)` for `mcp.rs`.
+`mcp.rs`: `serve(reader, writer, McpDeps { open_index, add_note, cwd })`,
+newline-delimited JSON-RPC 2.0, methods and errors as briefed (plus: an
+unknown tool is `-32602`, a missing argument is a tool error
+`isError: true`, a JSON-RPC batch array is answered as an array). The
+index opens lazily on the first tool that needs it. `run` dup's fd 1 and
+points it at stderr, writing messages only to the saved descriptor.
+`main.rs` routes `mcp`; `kludge --help` lists `mcp`, `kg neighbourhood`,
+`kg why` (`help_text()` split out of `print_help` for the test).
+
+**6a.** `Buffer::set_eol_notes(Vec<(usize, String)>)` (sorted, one per
+row; `set_eol_note` is the one-item wrapper the blame uses). Editor
+`note_links::eol_note` returns `Vec<(row, text)>`: `N notes  <leader> t
+n` on every linked definition (the `(+N more linked here)` tail is
+gone), the file's own links on row 0 (`N notes on this file`, or `, M on
+this file` appended to a definition note there); `poll_note_links`
+calls `set_eol_notes`. Only those two places in `note_links.rs` changed
+(plus tests). **6c.** `Hit.symbol_lines: Option<(u32, u32)>`, set in
+`fuse` for a hit that reports a contained symbol (not for a chunk tagged
+with the named symbol itself); `location()` / `row_label()` use it
+(`users.py:8-13`); the snippet and `start_line` / `end_line` stay the
+chunk's. **6d.** `kludge kg search` rows are `kg_cmd::search_row` -
+`fused` first, three decimals; `--json` has `score`, `fused` and
+`symbol_lines`. The chat's `!search` (`chat::search_row`) is untouched
+(B2's file).
+
+**Deviations.**
+- `structuredContent` is always an object (MCP requires one): an array
+  value is wrapped - `{hits}`, `{symbols}`, `{hubs}`, `{edges}`; the
+  root-given hub, `neighbourhood` and `why` are objects already.
+- `why` also takes `--repo` (the MCP tool has `repo`), and a target
+  `path#name` / `repo:path#name`; no file-only mode in the CLI (the
+  brief lists symbols only).
+- The pack does not put a linked decision's *whole* note in when it is
+  under 400 tokens (the plan's (1)); it uses the snippet the brief
+  defines (the `## Decision` section, 400 chars).
+- `notes` includes the linked notes even when they are not near the
+  query (score 0 + the bonus): without that, a linked decision outside
+  the top `note_k` had no text to pack.
+- The MCP `repo` / `root` argument also accepts an indexed root's
+  *name* (`api`), not only a path - an MCP client rarely knows the
+  canonical path.
+- `kg_cmd::why_card` (text + JSON of the card) lives in kludge-core
+  next to `commits_naming`; B2's `!why` could call both (and
+  `Index::why`) so the two cards cannot drift - for the merge.
+
+**Finding on the edge bonus (kept as planned, for the session to
+judge).** RRF fused scores are at most 2/61 = 0.033 without a name
+boost, so the flat +0.10 dominates relevance: in the isolated smoke
+(below) the query `retry a failed GET` put `api/app/users.py` (two hits
+joined by `find -> load_row`, fused 0.016 each) above the one relevant
+chunk `web_lib/web/http.py` (fused 0.033). Scaling the bonus to the RRF
+range (e.g. 0.01) or applying it only among named / boosted hits would
+fix it; the +0.30 note bonus is meant to dominate and does.
+
+**Tests added.** kludge-kg: `neighbourhood::tests::the_neighbourhood_of_a_question_over_two_repos_and_three_notes`,
+`decisions_and_snippets`, `the_edge_bonus_needs_an_edge_to_another_hit`;
+`why::tests::why_lists_the_linking_and_naming_notes_and_the_edges`;
+`hybrid::tests::a_method_inside_a_short_class_is_found_by_name` extended
+(6c); the ignored `probe::probe_neighbourhood`. kludge-core:
+`kg_cmd::tests::neighbourhood_and_why_parse`,
+`neighbourhood_and_why_over_a_fixture` (temp git repo, two commits;
+skipped without git); `mcp::tests::{initialize_and_tools_list,
+search_code_over_a_fixture_store, errors_keep_the_loop_alive,
+add_decision_writes_a_note}`; `help_tests::help_lists_mcp_and_the_new_kg_commands`.
+kludge-buffer: `pass2_tests::several_eol_notes_draw_on_their_rows`.
+kludge-tab-editor: `note_links::tests::two_linked_methods_get_two_markers_and_blame_wins`
+(and `the_eol_note_counts_symbol_and_file_links` updated).
+
+**Probe** (`cargo test -p kludge-kg --release -- --ignored probe_
+--nocapture`; the 50,680-line fixture, `HashEmbedder`; for the
+neighbourhood 200 notes, every tenth a decision, 20 linked; 20 queries,
+default opts):
+
+| What | Before (066897b) | After |
+| --- | --- | --- |
+| Hybrid search median (20 queries) | 2.46 ms | 2.20 ms (2.23 ms on a second run) |
+| `neighbourhood` build median / max | - | 3.55 ms / 6.44 ms |
+| Plain search in the same run | - | 2.71 ms |
+| `pack` median | - | 0.016 ms |
+| `pack(2000)` tokens median / max | - | 1,626 / 1,916 |
+| `pack(4000)` tokens median / max | - | 1,626 / 2,001 |
+| Per query (mean) | - | 7.7 symbols, 15.2 uses edges, 6 notes, 0.2 linked |
+
+**Smoke, isolated** (`HOME` / `XDG_RUNTIME_DIR` / `KLUDGE_DB_PATH` under
+`/tmp/kb1k3`, no daemon started, removed after; ollama
+`nomic-embed-text` with a 30 s timeout - the default 1.5 s timed out on
+the cold model): two git repos `api` / `web_lib`, `kludge notes add
+--template decision --link web_lib:web/http.py#Client.get`, then `kg
+neighbourhood "retry a failed GET"` (the linked decisions first, the
+definitions, both hubs, the chunks, `-- 0 left out, per repo: api 3,
+web_lib 1  (~322 tokens of 2000)`), `kg why Client.get` (both linked
+decisions, the commit `-S` finds), `kg search` (fused first: `0.033
+web_lib/web/http.py:1-5  class Client`), and `kludge mcp` driven by a
+`python3 -I` script over a pipe: `initialize` (2025-06-18), `tools/list`
+(7), `tools/call neighbourhood`, `why`, `add_decision` (the note then
+listed by `kludge kg links`); stderr held only `kludge mcp 5.1.0:
+serving on stdio`.
+
+**Gate** (B1's tree): `cargo test --workspace --no-fail-fast`: exit 0, 1,910
+passed, 0 failed, 73 ignored (an earlier run of the same tree had one
+failure, the cloud flake below). Plain `cargo build -p kludge-core`: 0.
+`cargo check --no-default-features -p kludge-core --tests`: 0 (one
+warning, `Services::after_index` never used, pre-existing in `app.rs`;
+the slim `client::notes_add` warning is gone - the slim `mcp`
+`add_decision` uses it). `cargo check -p <crate> --tests` for kludge-kg,
+kludge-core, kludge-buffer, kludge-tab-editor: 0 errors, 0 warnings
+each. Warnings (all targets, the gate's count): dev 0, release 0. The
+glyph-scan and key-scan guards ran in the workspace tests. rustfmt:
+every touched file clean except where it was not at `066897b` (chat.rs,
+pass2_tests.rs, main.rs keep exactly their old hunks; neighbourhood.rs,
+6 hunks at the shape commit, is now clean).
+
+**For the merge.**
+- `Hit` has a new field `symbol_lines` (B2: a `Hit { .. }` literal needs
+  `..Default::default()`; I changed the one in `chat.rs`'s `kg_chat_tests`
+  helper to that - one line).
+- `kludge_kg::neighbourhood` public API unchanged; additions only
+  (`is_decision`, `note_snippet`, the two bonus consts, `why.rs`).
+  Behaviour B2 sees: `notes` now holds linked notes too; `pack`'s note
+  order is as above.
+- `crates/kludge-tab-editor/CLAUDE.md` (B2's) still describes one eol
+  note per buffer with `(+N more linked here)`: it should read "every
+  linked definition gets its own `N notes`; `Buffer::set_eol_notes`".
+- `chat::search_row` (the chat's `!search`) still shows the cosine;
+  `kg_cmd::search_row` shows fused - B2 may want the chat to match.
+- A pre-existing flake seen once in the workspace run:
+  `kludge-tab-cloud auth::tests::stored_credentials_are_shared_and_survive_a_restart`
+  (`restarted.resident(..)` false; passed 5 of 5 alone) - not touched
+  here.

@@ -1,14 +1,15 @@
-//! `kludge kg search | symbol | index | roots | hub | deps | links` - the
-//! code index from the command line.
+//! `kludge kg search | symbol | neighbourhood | why | index | roots | hub
+//! | deps | links` - the code index from the command line.
 //!
-//! `search`, `symbol`, `roots`, `hub`, `deps` and `links` open the store
-//! directly (SQLite in WAL
+//! Everything but `index` opens the store directly (SQLite in WAL
 //! mode: reads never wait on a running server) and embed in this process
 //! from `[router.embeddings]` (the bundled model loads here; ollama is a
 //! request). `index` goes through the server when one runs
 //! (`ClientMsg::KgIndex`: its shared index, its resident model, one
 //! writer), else it indexes here. Every result also prints as JSON with
-//! `--json`.
+//! `--json`. The `*_out` functions build the text and the JSON value
+//! together ([`Out::value`]), so the MCP server (`mcp.rs`) answers with
+//! exactly what the CLI prints.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +31,15 @@ fn stale_note(index: &Index) -> Option<String> {
 
 /// Hits `search` prints when `--k` is not given.
 const DEFAULT_K: usize = 10;
+/// Tokens `neighbourhood` packs when `--budget` is not given (Copilot's
+/// 8k window leaves about this much for retrieved context).
+pub(crate) const DEFAULT_BUDGET: usize = 2000;
+/// Mentioning notes `why` lists.
+const WHY_NOTES: usize = 5;
+/// `uses` edges `why` lists each way.
+const WHY_USES: usize = 8;
+/// Commits `why` lists.
+const WHY_COMMITS: usize = 8;
 
 /// A parsed `kludge kg` command.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +53,19 @@ enum KgCmd {
     },
     Symbol {
         name: String,
+        repo: Option<PathBuf>,
+        json: bool,
+    },
+    Neighbourhood {
+        text: String,
+        /// 0 = no cap.
+        budget: usize,
+        k: Option<usize>,
+        repo: Option<PathBuf>,
+        json: bool,
+    },
+    Why {
+        target: String,
         repo: Option<PathBuf>,
         json: bool,
     },
@@ -74,12 +97,22 @@ enum KgCmd {
 const CODE_LINKS_TABLE: &str = "notes/code_links";
 
 /// What a command prints: stdout, notes for stderr, and whether it
-/// failed (exit 1).
+/// failed (exit 1); `value` is the `--json` value whichever was asked
+/// (the MCP tools' `structuredContent`).
 #[derive(Debug, Default)]
-struct Out {
-    stdout: String,
-    notes: Vec<String>,
-    failed: bool,
+pub(crate) struct Out {
+    pub stdout: String,
+    pub notes: Vec<String>,
+    pub failed: bool,
+    pub value: serde_json::Value,
+}
+
+impl Out {
+    /// `stdout` = the value as JSON with `json`, else `text`.
+    fn print(mut self, json: bool, text: String) -> Self {
+        self.stdout = if json { json_text(&self.value) } else { text };
+        self
+    }
 }
 
 /// Run `kludge kg <args>`.
@@ -113,6 +146,16 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
                 KgCmd::Symbol { name, repo, json } => {
                     symbol_out(&index, &name, repo.as_deref(), json)
                 }
+                KgCmd::Neighbourhood {
+                    text,
+                    budget,
+                    k,
+                    repo,
+                    json,
+                } => neighbourhood_out(&index, &text, budget, k, repo.as_deref(), json),
+                KgCmd::Why { target, repo, json } => {
+                    why_out(&index, &target, repo.as_deref(), json)
+                }
                 KgCmd::Index { root, reset, json } => {
                     let roots: Vec<PathBuf> = root.into_iter().collect();
                     let runs =
@@ -134,14 +177,15 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
     }
     print!("{}", out.stdout);
     if out.failed {
-        return Err(eyre!("kg: a root failed - see above"));
+        return Err(eyre!("kg: failed - see above"));
     }
     Ok(())
 }
 
 /// The index over the store this command opens, embedding through
-/// `[router.embeddings]` in this process, and the store.
-fn open_index(
+/// `[router.embeddings]` in this process, and the store. Prints only to
+/// stderr (`kludge mcp` relies on it).
+pub(crate) fn open_index(
     rt: tokio::runtime::Handle,
 ) -> color_eyre::Result<(Index, Arc<dyn kludge_storage::KvStore>)> {
     let (config, warning) = crate::config_cmd::cli_config()?;
@@ -170,6 +214,7 @@ fn parse(args: &[String], cwd: &Path) -> Result<KgCmd, String> {
     let mut json = false;
     let mut repo: Option<PathBuf> = None;
     let mut k: Option<usize> = None;
+    let mut budget: Option<usize> = None;
     let mut all = false;
     let mut reset = false;
     let mut pos: Vec<&str> = Vec::new();
@@ -180,12 +225,17 @@ fn parse(args: &[String], cwd: &Path) -> Result<KgCmd, String> {
             "--json" => json = true,
             "--all" => all = true,
             "--reset" => reset = true,
-            "--repo" | "--k" | "-k" => {
+            "--repo" | "--k" | "-k" | "--budget" => {
                 let v = rest
                     .get(i + 1)
                     .ok_or_else(|| format!("{a} needs a value"))?;
                 if a == "--repo" {
                     repo = Some(canonical_root(&cwd.join(v)));
+                } else if a == "--budget" {
+                    budget = Some(
+                        v.parse()
+                            .map_err(|_| format!("{a}: not a number of tokens: {v}"))?,
+                    );
                 } else {
                     k = Some(
                         v.parse()
@@ -208,8 +258,38 @@ fn parse(args: &[String], cwd: &Path) -> Result<KgCmd, String> {
             Err(format!("{what} does not apply to `{}`", sub.unwrap_or("")))
         }
     };
+    if budget.is_some() && !matches!(sub, Some("neighbourhood" | "neighborhood")) {
+        return Err(format!(
+            "--budget does not apply to `{}`",
+            sub.unwrap_or("")
+        ));
+    }
     match sub {
         None | Some("--help") | Some("-h") | Some("help") => Ok(KgCmd::Help),
+        Some("neighbourhood" | "neighborhood") => {
+            no("--all / --reset", !all && !reset)?;
+            if pos.is_empty() {
+                return Err("neighbourhood needs a question".into());
+            }
+            Ok(KgCmd::Neighbourhood {
+                text: pos.join(" "),
+                budget: budget.unwrap_or(DEFAULT_BUDGET),
+                k,
+                repo,
+                json,
+            })
+        }
+        Some("why") => {
+            no("--all / --reset / --k", !all && !reset && k.is_none())?;
+            match pos.as_slice() {
+                [t] => Ok(KgCmd::Why {
+                    target: t.to_string(),
+                    repo,
+                    json,
+                }),
+                _ => Err("why needs one symbol (or repo:path#symbol)".into()),
+            }
+        }
         Some("search") => {
             no("--all / --reset", !all && !reset)?;
             if pos.is_empty() {
@@ -334,8 +414,47 @@ fn json_text(v: &serde_json::Value) -> String {
     s
 }
 
-/// `kg search`: hybrid hits, best first.
-fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: bool) -> Out {
+/// One `kg search` text row: `fused  repo/path:start-end  kind qualname`
+/// (the snippet's first line for a window). The fused score is the one
+/// the list is ordered by (the cosine is in `--json`'s `score`).
+pub(crate) fn search_row(h: &Hit) -> String {
+    let tail = h.symbol_label().unwrap_or_else(|| {
+        h.snippet
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect()
+    });
+    format!("{:.3}  {}/{}  {tail}", h.fused, h.repo_name(), h.location())
+}
+
+/// A hit as JSON (`kg search --json`, the MCP `search_code` tool).
+fn hit_json(h: &Hit) -> serde_json::Value {
+    json!({
+        "repo": h.repo_root,
+        "path": h.path,
+        "start": h.start_line,
+        "end": h.end_line,
+        "symbol": h.symbol,
+        "kind": h.kind,
+        "symbol_lines": h.symbol_lines,
+        "score": h.score,
+        "fused": h.fused,
+        "snippet": h.snippet,
+    })
+}
+
+/// `kg search`: hybrid hits, best first (by the fused score).
+pub(crate) fn search_out(
+    index: &Index,
+    query: &str,
+    repo: Option<&Path>,
+    k: usize,
+    json: bool,
+) -> Out {
     let mut out = Out::default();
     out.notes.extend(stale_note(index));
     let res = index.search_where(query, k, k * 4, &|h: &Hit| {
@@ -349,66 +468,297 @@ fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: b
             return out;
         }
     };
-    if json {
-        let rows: Vec<serde_json::Value> = hits
-            .iter()
-            .map(|h| {
-                json!({
-                    "repo": h.repo_root,
-                    "path": h.path,
-                    "start": h.start_line,
-                    "end": h.end_line,
-                    "symbol": h.symbol,
-                    "kind": h.kind,
-                    "score": h.score,
-                    "snippet": h.snippet,
-                })
-            })
-            .collect();
-        out.stdout = json_text(&serde_json::Value::Array(rows));
-    } else if hits.is_empty() {
+    out.value = serde_json::Value::Array(hits.iter().map(hit_json).collect());
+    if hits.is_empty() && !json {
         out.notes
             .push("no hits - index a root first (kludge kg index)".into());
-    } else {
-        for h in &hits {
-            out.stdout.push_str(crate::chat::search_row(h).trim_start());
-            out.stdout.push('\n');
-        }
     }
-    out
+    let text: String = hits.iter().map(|h| search_row(h) + "\n").collect();
+    out.print(json, text)
 }
 
 /// `kg symbol`: the symbols named `name` (exact qualname, exact name,
 /// then a prefix; `path#name` narrows to a file).
-fn symbol_out(index: &Index, name: &str, repo: Option<&Path>, json: bool) -> Out {
+pub(crate) fn symbol_out(index: &Index, name: &str, repo: Option<&Path>, json: bool) -> Out {
     let mut out = Out::default();
     let repo_s = repo.map(|r| r.display().to_string());
     let syms: Vec<Symbol> = index.symbol(repo_s.as_deref(), name);
-    if json {
-        out.stdout = json_text(&serde_json::to_value(&syms).unwrap_or_default());
-        return out;
-    }
-    if syms.is_empty() {
+    out.value = serde_json::to_value(&syms).unwrap_or_default();
+    if syms.is_empty() && !json {
         out.notes.push(format!("no symbol `{name}`"));
-        return out;
     }
+    let mut text = String::new();
     for s in &syms {
-        let repo_name = Path::new(&s.repo)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&s.repo);
-        out.stdout.push_str(&format!(
-            "{}  {repo_name}/{}:{}-{}\n",
+        text.push_str(&format!(
+            "{}  {}/{}:{}-{}\n",
             kludge_agents::index::kind_label(Some(s.kind.as_str()), &s.qualname),
+            repo_label(&s.repo),
             s.path,
             s.start,
             s.end
         ));
         if !s.signature.is_empty() {
-            out.stdout.push_str(&format!("    {}\n", s.signature));
+            text.push_str(&format!("    {}\n", s.signature));
         }
     }
-    out
+    out.print(json, text)
+}
+
+/// `kg neighbourhood`: the question's graph neighbourhood packed to
+/// `budget` tokens (0 = no cap) - the sections, then `-- N left out, per
+/// repo: api 3, web 2`; JSON: `Neighbourhood::to_json` plus `packed`.
+pub(crate) fn neighbourhood_out(
+    index: &Index,
+    text: &str,
+    budget: usize,
+    k: Option<usize>,
+    repo: Option<&Path>,
+    json: bool,
+) -> Out {
+    let mut out = Out::default();
+    out.notes.extend(stale_note(index));
+    let mut opts = kludge_kg::NeighbourhoodOpts {
+        repo: repo.map(|r| r.display().to_string()),
+        ..Default::default()
+    };
+    if let Some(k) = k {
+        opts.top_k = k;
+    }
+    let n = match index.neighbourhood(text, &opts) {
+        Ok(n) => n,
+        Err(e) => {
+            out.notes.push(format!("neighbourhood failed: {e}"));
+            out.failed = true;
+            return out;
+        }
+    };
+    let packed = n.pack(budget);
+    let mut v = n.to_json();
+    v["packed"] = serde_json::to_value(&packed).unwrap_or_default();
+    out.value = v;
+    if n.hits.is_empty() && n.notes.is_empty() && !json {
+        out.notes
+            .push("nothing found - index a root first (kludge kg index)".into());
+    }
+    let mut body = packed.text();
+    let per: Vec<String> = packed
+        .per_repo
+        .iter()
+        .map(|(r, c)| format!("{r} {c}"))
+        .collect();
+    body.push_str(&format!(
+        "-- {} left out, per repo: {}  (~{} tokens{})\n",
+        packed.left_out,
+        if per.is_empty() {
+            "none".to_string()
+        } else {
+            per.join(", ")
+        },
+        packed.tokens,
+        if budget > 0 {
+            format!(" of {budget}")
+        } else {
+            String::new()
+        }
+    ));
+    out.print(json, body)
+}
+
+/// One commit `git log -S` found.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Commit {
+    pub sha: String,
+    pub subject: String,
+    pub date: String,
+}
+
+/// `git -C <root> log -S<name>`: the commits that added or removed the
+/// name, newest first (8). Blocks: the CLI process, or a worker. kludge's
+/// own helper, so no child env.
+pub(crate) fn commits_naming(root: &Path, name: &str) -> Result<Vec<Commit>, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "log",
+            &format!("-S{name}"),
+            "--oneline",
+            "-n",
+            &WHY_COMMITS.to_string(),
+            "--date=short",
+            "--format=%h%x09%s%x09%ad",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err.lines().next().unwrap_or("git log failed").to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(3, '\t');
+            Some(Commit {
+                sha: p.next()?.to_string(),
+                subject: p.next()?.to_string(),
+                date: p.next().unwrap_or("").to_string(),
+            })
+        })
+        .collect())
+}
+
+/// `repo_name/path#qualname` of an edge end (the file itself without `#`).
+fn node_label(id: &kludge_kg::SymbolId) -> String {
+    let base = format!("{}/{}", repo_label(&id.repo), id.path);
+    if id.qualname.is_empty() {
+        base
+    } else {
+        format!("{base}#{}", id.qualname)
+    }
+}
+
+/// `label` then each item, the first on the label's line, the rest under
+/// it (the card's 14-column hanging indent).
+fn card_rows(label: &str, items: &[String]) -> String {
+    let mut s = String::new();
+    let lead = format!("  {:<12}", format!("{label}:"));
+    if items.is_empty() {
+        s.push_str(&format!("{lead}-\n"));
+    }
+    for (i, it) in items.iter().enumerate() {
+        if i == 0 {
+            s.push_str(&format!("{lead}{it}\n"));
+        } else {
+            s.push_str(&format!("{:14}{it}\n", ""));
+        }
+    }
+    s
+}
+
+/// The `why` card for one symbol, and its JSON.
+pub(crate) fn why_card(
+    w: &kludge_kg::WhyData,
+    commits: &Result<Vec<Commit>, String>,
+) -> (String, serde_json::Value) {
+    let s = &w.symbol;
+    let mut text = format!(
+        "why {}  ({}/{}:{}-{}, {})\n",
+        s.qualname,
+        repo_label(&s.repo),
+        s.path,
+        s.start,
+        s.end,
+        s.kind.as_str()
+    );
+    let decisions: Vec<String> = w
+        .decisions
+        .iter()
+        .map(|d| {
+            format!(
+                "{}  (line {})  [[{}]]",
+                d.title,
+                d.line,
+                kludge_kg::code_links::link_text(&d.repo, &d.path, &d.symbol)
+            )
+        })
+        .collect();
+    text.push_str(&card_rows("decisions", &decisions));
+    let notes: Vec<String> = w
+        .notes
+        .iter()
+        .map(|n| format!("{}  (mentions {})", n.title, s.name))
+        .collect();
+    text.push_str(&card_rows("notes", &notes));
+    let used_by: Vec<String> = w
+        .used_by
+        .iter()
+        .map(|e| format!("{} ({})", node_label(&e.src), e.w))
+        .collect();
+    text.push_str(&card_rows("used by", &used_by));
+    let uses: Vec<String> = w
+        .uses
+        .iter()
+        .map(|e| format!("{} ({})", node_label(&e.dst), e.w))
+        .collect();
+    text.push_str(&card_rows("uses", &uses));
+    let git: Vec<String> = match commits {
+        Ok(c) => c
+            .iter()
+            .map(|c| format!("{}  {}  ({})", c.sha, c.subject, c.date))
+            .collect(),
+        Err(e) => vec![format!("({e})")],
+    };
+    text.push_str(&card_rows("git", &git));
+    let edge = |e: &kludge_kg::Edge| {
+        json!({
+            "src": node_label(&e.src),
+            "dst": node_label(&e.dst),
+            "w": e.w,
+        })
+    };
+    let value = json!({
+        "symbol": s,
+        "decisions": w.decisions,
+        "notes": w.notes,
+        "used_by": w.used_by.iter().map(edge).collect::<Vec<_>>(),
+        "uses": w.uses.iter().map(edge).collect::<Vec<_>>(),
+        "commits": commits.as_ref().ok(),
+        "git_error": commits.as_ref().err(),
+    });
+    (text, value)
+}
+
+/// `kg why`: the card for a symbol (`name`, `path#name` or
+/// `repo:path#name`) - the notes linking it, the notes naming it, its
+/// `uses` both ways, `git log -S` on its name. Several symbols match: the
+/// candidates, and exit 1.
+pub(crate) fn why_out(index: &Index, target: &str, repo: Option<&Path>, json: bool) -> Out {
+    let mut out = Out::default();
+    let (repo_name, path, symbol) = parse_code_target(target);
+    let query = if symbol.is_empty() {
+        path.to_string()
+    } else if path.is_empty() {
+        symbol.to_string()
+    } else {
+        format!("{path}#{symbol}")
+    };
+    let repo_s = repo.map(|r| r.display().to_string());
+    let found: Vec<Symbol> = index
+        .symbol(repo_s.as_deref(), &query)
+        .into_iter()
+        .filter(|s| repo_name.is_none_or(|r| repo_label(&s.repo).eq_ignore_ascii_case(r)))
+        .collect();
+    match found.as_slice() {
+        [] => {
+            out.notes.push(format!("why: no symbol `{target}`"));
+            out.failed = true;
+            out.value = json!({ "error": format!("no symbol `{target}`"), "candidates": [] });
+            let t = String::new();
+            out.print(json, t)
+        }
+        [one] => {
+            let w = index.why(one, WHY_NOTES, WHY_USES);
+            let commits = commits_naming(Path::new(&one.repo), &one.name);
+            let (text, value) = why_card(&w, &commits);
+            out.value = value;
+            out.print(json, text)
+        }
+        many => {
+            let cands: Vec<String> = many
+                .iter()
+                .map(|s| format!("{}:{}#{}", repo_label(&s.repo), s.path, s.qualname))
+                .collect();
+            out.notes.push(format!(
+                "why: `{target}` names {} symbols - say which: repo:path#qualname",
+                many.len()
+            ));
+            out.failed = true;
+            out.value = json!({ "error": "ambiguous", "candidates": cands });
+            let text: String = cands.iter().map(|c| format!("  {c}\n")).collect();
+            out.print(json, text)
+        }
+    }
 }
 
 /// `kg index`: one line (or JSON object) per root.
@@ -515,7 +865,8 @@ fn indexed_ago(ts: i64) -> String {
     }
 }
 
-fn repo_label(root: &str) -> &str {
+/// The root's last path component (`api` for `/r/api`).
+pub(crate) fn repo_label(root: &str) -> &str {
     Path::new(root)
         .file_name()
         .and_then(|n| n.to_str())
@@ -523,11 +874,18 @@ fn repo_label(root: &str) -> &str {
 }
 
 /// `kg hub`: one repo's hub (or every one), as text or the struct.
-fn hub_out(index: &Index, root: Option<&Path>, json: bool) -> Out {
+pub(crate) fn hub_out(index: &Index, root: Option<&Path>, json: bool) -> Out {
     let mut out = Out::default();
     let hubs: Vec<kludge_kg::RepoHub> = match root {
         Some(r) => index.hub(r).into_iter().collect(),
         None => index.hubs(),
+    };
+    out.value = match root {
+        Some(_) => hubs
+            .first()
+            .map(|h| serde_json::to_value(h).unwrap_or_default())
+            .unwrap_or(serde_json::Value::Null),
+        None => serde_json::to_value(&hubs).unwrap_or_default(),
     };
     if hubs.is_empty() {
         out.notes.push(match root {
@@ -539,30 +897,15 @@ fn hub_out(index: &Index, root: Option<&Path>, json: bool) -> Out {
             None => "no hubs - index a root first (kludge kg index)".into(),
         });
         out.failed = root.is_some();
-        if json {
-            out.stdout = json_text(&if root.is_some() {
-                serde_json::Value::Null
-            } else {
-                serde_json::Value::Array(Vec::new())
-            });
-        }
-        return out;
     }
-    if json {
-        let v = match root {
-            Some(_) => serde_json::to_value(&hubs[0]).unwrap_or_default(),
-            None => serde_json::to_value(&hubs).unwrap_or_default(),
-        };
-        out.stdout = json_text(&v);
-        return out;
-    }
+    let mut text = String::new();
     for (i, h) in hubs.iter().enumerate() {
         if i > 0 {
-            out.stdout.push('\n');
+            text.push('\n');
         }
-        out.stdout.push_str(&hub_text(index, h));
+        text.push_str(&hub_text(index, h));
     }
-    out
+    out.print(json, text)
 }
 
 /// A hub as text: the header, then one section per part.
@@ -632,11 +975,11 @@ fn hub_text(index: &Index, h: &kludge_kg::RepoHub) -> String {
 }
 
 /// `kg deps`: every `depends` edge, `from -> to`.
-fn deps_out(index: &Index, json: bool) -> Out {
+pub(crate) fn deps_out(index: &Index, json: bool) -> Out {
     let mut out = Out::default();
     let edges = index.depends_edges();
-    if json {
-        let rows: Vec<serde_json::Value> = edges
+    out.value = serde_json::Value::Array(
+        edges
             .iter()
             .map(|e| {
                 json!({
@@ -646,26 +989,27 @@ fn deps_out(index: &Index, json: bool) -> Out {
                     "to_name": repo_label(&e.dst.repo),
                 })
             })
-            .collect();
-        out.stdout = json_text(&serde_json::Value::Array(rows));
-        return out;
-    }
-    if edges.is_empty() {
+            .collect(),
+    );
+    if edges.is_empty() && !json {
         out.notes.push(
             "no dependencies between indexed repos (a dependency is one when it names another repo's package)"
                 .into(),
         );
     }
-    for e in &edges {
-        out.stdout.push_str(&format!(
-            "{} -> {}  ({} -> {})\n",
-            repo_label(&e.src.repo),
-            repo_label(&e.dst.repo),
-            e.src.repo,
-            e.dst.repo
-        ));
-    }
-    out
+    let text: String = edges
+        .iter()
+        .map(|e| {
+            format!(
+                "{} -> {}  ({} -> {})\n",
+                repo_label(&e.src.repo),
+                repo_label(&e.dst.repo),
+                e.src.repo,
+                e.dst.repo
+            )
+        })
+        .collect();
+    out.print(json, text)
 }
 
 /// `repo:path#symbol` (the repo and the symbol optional): the repo is a
@@ -775,6 +1119,15 @@ fn print_help() {
              kludge kg symbol <name|path#name> [--repo <root>] [--json]\n      \
                  Where a symbol is declared: exact qualname, else exact name, else\n      \
                  a prefix; `path#name` narrows to files ending in `path`.\n  \
+             kludge kg neighbourhood <text> [--budget <tokens>] [--k n] [--repo <root>] [--json]\n      \
+                 What the graph knows around a question, packed to a token budget\n      \
+                 (default 2000; 0 = no cap), cheapest first: decision notes, other\n      \
+                 notes, one signature per symbol, each repo's hub, then the code.\n      \
+                 Ends with `-- N left out, per repo: ...`. --k: code hits (8).\n  \
+             kludge kg why <symbol|repo:path#symbol> [--repo <root>] [--json]\n      \
+                 Why a symbol is the way it is: the notes linking it, the notes\n      \
+                 naming it, what uses it and what it uses, and `git log -S` on its\n      \
+                 name. Several matches: the candidates, exit 1.\n  \
              kludge kg index [<path>|--all] [--reset] [--json]\n      \
                  Index a root (default: this directory) or every root (--all: the\n      \
                  indexed ones and [coder.index] roots); --reset empties the index\n      \
@@ -791,9 +1144,9 @@ fn print_help() {
                  The notes linking there (`[[repo:path#symbol]]`; the repo and the\n      \
                  symbol optional - a file lists every link into it).\n\
          \n\
-         search / symbol / roots / hub / deps / links read the store directly;\n\
-         search embeds in this process from [router.embeddings] (the bundled\n\
-         model loads here)."
+         Everything but index reads the store directly; search and\n\
+         neighbourhood embed in this process from [router.embeddings] (the\n\
+         bundled model loads here). `kludge mcp` serves the same over MCP."
     );
 }
 
@@ -1212,5 +1565,284 @@ mod tests {
         let none = links_out(&db, "api:other.py#x", false);
         assert!(none.stdout.is_empty());
         assert_eq!(none.notes, ["no notes link to api:other.py#x"]);
+    }
+
+    #[test]
+    fn neighbourhood_and_why_parse() {
+        let cwd = canonical_root(&tmp("kg-parse3"));
+        assert_eq!(
+            parse(
+                &args(&[
+                    "neighbourhood",
+                    "retry",
+                    "a",
+                    "GET",
+                    "--budget",
+                    "300",
+                    "--k",
+                    "4"
+                ]),
+                &cwd
+            )
+            .unwrap(),
+            KgCmd::Neighbourhood {
+                text: "retry a GET".into(),
+                budget: 300,
+                k: Some(4),
+                repo: None,
+                json: false
+            }
+        );
+        assert_eq!(
+            parse(&args(&["neighborhood", "x", "--json"]), &cwd).unwrap(),
+            KgCmd::Neighbourhood {
+                text: "x".into(),
+                budget: DEFAULT_BUDGET,
+                k: None,
+                repo: None,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse(
+                &args(&["why", "api:app/users.py#UserRepo.find", "--json"]),
+                &cwd
+            )
+            .unwrap(),
+            KgCmd::Why {
+                target: "api:app/users.py#UserRepo.find".into(),
+                repo: None,
+                json: true
+            }
+        );
+        for bad in [
+            &["neighbourhood"][..],
+            &["neighbourhood", "x", "--budget", "lots"],
+            &["search", "x", "--budget", "10"],
+            &["why"],
+            &["why", "a", "b"],
+            &["why", "a", "--k", "2"],
+        ] {
+            assert!(parse(&args(bad), &cwd).is_err(), "{bad:?}");
+        }
+    }
+
+    fn git(dir: &Path, a: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=kludge test",
+                "-c",
+                "user.email=test@kludge.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(a)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// Plan section 5: `neighbourhood` packs the fixture (definitions,
+    /// the hub, the chunks, the per-repo line; `--json` adds `packed`);
+    /// `why` shows the linking note, the naming note, the edges both ways
+    /// and the two commits `git log -S` finds; an ambiguous name lists
+    /// the candidates and fails.
+    #[test]
+    fn neighbourhood_and_why_over_a_fixture() {
+        use kludge_storage::{KvStore, VectorStore};
+        let r = tmp("kg-why-repo");
+        if !git(&r, &["init", "-q"]) {
+            eprintln!("skipped: no git");
+            return;
+        }
+        std::fs::write(
+            r.join("users.py"),
+            "class UserRepo:\n    def find(self, uid):\n        return load_user(uid)\n\n\ndef load_user(uid):\n    return {'id': uid}\n",
+        )
+        .unwrap();
+        assert!(git(&r, &["add", "."]) && git(&r, &["commit", "-q", "-m", "users repo"]));
+        std::fs::write(
+            r.join("main.py"),
+            "from users import load_user\n\n\ndef main():\n    print(load_user(1))\n\n\ndef find(x):\n    return x\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("other.py"), "def find(y):\n    return y\n").unwrap();
+        assert!(git(&r, &["add", "."]) && git(&r, &["commit", "-q", "-m", "main calls load_user"]));
+        let r = canonical_root(&r);
+        let name = r.file_name().unwrap().to_str().unwrap().to_string();
+        let dir = tmp("kg-why-store");
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let ix = Index::new(
+            db.clone(),
+            db.clone(),
+            Arc::new(kludge_kg::HashEmbedder),
+            CoderIndexConfig::default(),
+        );
+        run_index(&ix, std::slice::from_ref(&r), false).unwrap();
+        // A decision note linking `load_user`, a note naming it.
+        let note = |id: &str, title: &str, body: &str, tags: &[&str]| VectorRow {
+            id: id.into(),
+            embedding: ix.embedder().embed(&format!("{title}\n{body}")).unwrap(),
+            payload: json!({ "title": title, "body_md": body, "tags": tags, "pinned": false, "created_at": 1, "updated_at": 1 }),
+        };
+        use kludge_storage::VectorRow;
+        VectorStore::upsert(
+            db.as_ref(),
+            kludge_storage::NOTES_TABLE,
+            &[
+                note(
+                    "d1",
+                    "Decision: users load by id",
+                    "## Decision\nload_user takes an id, never a row.\n",
+                    &["decision"],
+                ),
+                note("n2", "Onboarding", "Start at load_user in users.py.\n", &[]),
+            ],
+        )
+        .unwrap();
+        KvStore::put_many(
+            db.as_ref(),
+            kludge_kg::code_links::TABLE,
+            &[
+                (
+                    kludge_kg::code_links::key(&name, "users.py", "load_user"),
+                    kludge_kg::code_links::encode_refs(&[kludge_kg::code_links::LinkRef {
+                        id: "d1".into(),
+                        title: "Decision: users load by id".into(),
+                        line: 2,
+                    }]),
+                ),
+                (kludge_kg::code_links::GEN_KEY.to_vec(), b"1".to_vec()),
+            ],
+        )
+        .unwrap();
+
+        let n = neighbourhood_out(&ix, "who calls load_user", 2000, None, None, false);
+        assert!(!n.failed, "{:?}", n.notes);
+        assert!(
+            n.stdout
+                .starts_with("--- note: Decision: users load by id (decision, linked) ---\n"),
+            "{}",
+            n.stdout
+        );
+        assert!(n.stdout.contains("--- definitions ---\n"), "{}", n.stdout);
+        assert!(n.stdout.contains("def load_user(uid)  "), "{}", n.stdout);
+        assert!(
+            n.stdout.contains(&format!("--- repo: {name} ---\n")),
+            "{}",
+            n.stdout
+        );
+        let last = n.stdout.lines().last().unwrap();
+        assert!(
+            last.starts_with(&format!("-- 0 left out, per repo: {name} "))
+                && last.ends_with(" of 2000)"),
+            "{last}"
+        );
+        let j: serde_json::Value = serde_json::from_str(
+            &neighbourhood_out(&ix, "who calls load_user", 2000, None, None, true).stdout,
+        )
+        .unwrap();
+        assert!(j["packed"]["sections"].as_array().unwrap().len() >= 3);
+        assert_eq!(j["packed"]["left_out"], 0);
+        assert!(
+            j["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["symbol"] == "load_user")
+        );
+        // A tight budget: something left out, and the line says so.
+        let tight = neighbourhood_out(&ix, "who calls load_user", 60, None, None, false);
+        let last = tight.stdout.lines().last().unwrap();
+        assert!(!last.starts_with("-- 0 left out"), "{last}");
+
+        let w = why_out(&ix, "load_user", None, false);
+        assert!(!w.failed, "{:?}", w.notes);
+        let lines: Vec<&str> = w.stdout.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!("why load_user  ({name}/users.py:6-7, function)")
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "  decisions:  Decision: users load by id  (line 2)  [[{name}:users.py#load_user]]"
+            )
+        );
+        assert_eq!(lines[2], "  notes:      Onboarding  (mentions load_user)");
+        assert!(lines[3].starts_with("  used by:    "), "{}", w.stdout);
+        assert!(
+            w.stdout
+                .contains(&format!("{name}/users.py#UserRepo.find (1)")),
+            "{}",
+            w.stdout
+        );
+        assert!(
+            w.stdout.contains(&format!("{name}/main.py#main (1)")),
+            "{}",
+            w.stdout
+        );
+        assert!(w.stdout.contains("  uses:       -\n"), "{}", w.stdout);
+        let git_rows: Vec<&str> = w
+            .stdout
+            .lines()
+            .skip_while(|l| !l.starts_with("  git:"))
+            .collect();
+        assert_eq!(git_rows.len(), 2, "{}", w.stdout);
+        assert!(
+            git_rows[0].contains("  main calls load_user  ("),
+            "{}",
+            w.stdout
+        );
+        assert!(
+            git_rows[1].starts_with("              ") && git_rows[1].contains("  users repo  (")
+        );
+        let wj: serde_json::Value = serde_json::from_str(
+            &why_out(&ix, &format!("{name}:users.py#load_user"), None, true).stdout,
+        )
+        .unwrap();
+        assert_eq!(wj["symbol"]["qualname"], "load_user");
+        assert_eq!(wj["commits"].as_array().unwrap().len(), 2);
+        assert_eq!(wj["commits"][1]["subject"], "users repo");
+        assert_eq!(wj["decisions"][0]["id"], "d1");
+        assert_eq!(wj["notes"][0]["id"], "n2");
+        // The method, the function and main.py itself (its import line).
+        assert_eq!(
+            wj["used_by"].as_array().unwrap().len(),
+            3,
+            "{}",
+            wj["used_by"]
+        );
+
+        // `find` is a function in two files: the candidates, exit 1.
+        let amb = why_out(&ix, "find", None, false);
+        assert!(amb.failed);
+        assert!(amb.notes[0].contains("names 2 symbols"), "{:?}", amb.notes);
+        assert!(
+            amb.stdout.contains(&format!("  {name}:other.py#find\n")),
+            "{}",
+            amb.stdout
+        );
+        assert!(
+            amb.stdout.contains(&format!("  {name}:main.py#find\n")),
+            "{}",
+            amb.stdout
+        );
+        // Narrowed by the path, one.
+        assert!(!why_out(&ix, "main.py#find", None, false).failed);
+        let none = why_out(&ix, "nothing_here", None, false);
+        assert!(none.failed && none.notes[0].contains("no symbol"));
+
+        // `search` rows lead with the fused score they are ordered by.
+        let rows = search_out(&ix, "load_user", None, 5, false).stdout;
+        let first = rows.lines().next().unwrap();
+        let fused: f32 = first.split_whitespace().next().unwrap().parse().unwrap();
+        assert!(fused > 1.0, "the named boost: {first}");
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

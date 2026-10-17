@@ -407,3 +407,127 @@ fn k2_probe(
         ix.stale_roots().len()
     );
 }
+
+/// K3: the neighbourhood (build + pack) over the same fixture, with 200
+/// notes (every tenth a decision, 20 linked to a symbol through
+/// `notes/code_links`), 20 queries; the plain hybrid search beside it.
+#[test]
+#[ignore]
+fn probe_neighbourhood() {
+    use kludge_storage::{KvStore, NOTES_TABLE, VectorRow, VectorStore};
+
+    use crate::neighbourhood::NeighbourhoodOpts;
+
+    let files = generate();
+    let root = tmp("probe-nb-repo");
+    for (p, text) in &files {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+    let (ix, db) = index();
+    ix.index_repo(&root).unwrap();
+    let repo_name = crate::index::canonical_root(&root)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut rows = Vec::new();
+    let mut links = Vec::new();
+    for i in 0..200 {
+        let n = noun(i);
+        let decision = i % 10 == 0;
+        let title = if decision {
+            format!("Decision: {n} shard {i} goes through load_{n}_{i}")
+        } else {
+            format!("Notes on the {n} service {i}")
+        };
+        let body = format!(
+            "## Context\nThe {n} rows of shard {i}.\n\n## Decision\nload_{n}_{i} reads through the cache; a miss asks the db.\n\n## Links\n[[{repo_name}:py/svc_{i}.py#load_{n}_{i}]]\n"
+        );
+        rows.push(VectorRow {
+            id: format!("note{i}"),
+            embedding: ix.embedder().embed(&format!("{title}\n{body}")).unwrap(),
+            payload: serde_json::json!({
+                "title": title, "body_md": body, "tags": if decision { vec!["decision"] } else { vec![] },
+                "pinned": false, "attachments": [], "created_at": 1, "updated_at": 1,
+            }),
+        });
+        if decision || i < 10 {
+            links.push((
+                crate::code_links::key(
+                    &repo_name,
+                    &format!("py/svc_{i}.py"),
+                    &format!("load_{n}_{i}"),
+                ),
+                crate::code_links::encode_refs(&[crate::code_links::LinkRef {
+                    id: format!("note{i}"),
+                    title,
+                    line: 8,
+                }]),
+            ));
+        }
+    }
+    VectorStore::upsert(db.as_ref(), NOTES_TABLE, &rows).unwrap();
+    links.push((crate::code_links::GEN_KEY.to_vec(), b"1".to_vec()));
+    KvStore::put_many(db.as_ref(), crate::code_links::TABLE, &links).unwrap();
+
+    let queries: Vec<String> = (0..20)
+        .map(|i| match i % 4 {
+            0 => format!("where is load_{}_{i} defined", noun(i)),
+            1 => format!("{}Store{i} cache lookup", camel(noun(i + 3))),
+            2 => "parse the payload json and return the repo operation".to_string(),
+            _ => format!("deploy step {i} make target"),
+        })
+        .collect();
+    let opts = NeighbourhoodOpts::default();
+    let _ = ix.neighbourhood(&queries[0], &opts).unwrap();
+    let _ = ix.search(&queries[0], opts.top_k).unwrap();
+    let (mut build, mut pack, mut search) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut t2k, mut t4k) = (Vec::new(), Vec::new());
+    let (mut syms, mut uses, mut notes, mut linked) = (0, 0, 0, 0);
+    for q in &queries {
+        let t = Instant::now();
+        let _ = ix.search(q, opts.top_k).unwrap();
+        search.push(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        let n = ix.neighbourhood(q, &opts).unwrap();
+        build.push(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        let a = n.pack(2000);
+        let b = n.pack(4000);
+        pack.push(t.elapsed().as_secs_f64() * 1e3 / 2.0);
+        t2k.push(a.tokens as f64);
+        t4k.push(b.tokens as f64);
+        syms += n.symbols.len();
+        uses += n.uses.len();
+        notes += n.notes.len();
+        linked += n.linked.len();
+    }
+    let q = queries.len();
+    println!(
+        "neighbourhood x{q} (top_k {}, uses_cap {}, note_k {}): build median {:.2} ms max {:.2} ms | pack median {:.3} ms | plain search median {:.2} ms",
+        opts.top_k,
+        opts.uses_cap,
+        opts.note_k,
+        median(build.clone()),
+        build.iter().cloned().fold(0.0, f64::max),
+        median(pack),
+        median(search)
+    );
+    println!(
+        "tokens: pack(2000) median {:.0} max {:.0} | pack(4000) median {:.0} max {:.0}",
+        median(t2k.clone()),
+        t2k.iter().cloned().fold(0.0, f64::max),
+        median(t4k.clone()),
+        t4k.iter().cloned().fold(0.0, f64::max)
+    );
+    println!(
+        "per query (mean): {:.1} symbols, {:.1} uses edges, {:.1} notes, {:.1} linked",
+        syms as f64 / q as f64,
+        uses as f64 / q as f64,
+        notes as f64 / q as f64,
+        linked as f64 / q as f64
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

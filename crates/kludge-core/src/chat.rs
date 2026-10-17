@@ -6515,6 +6515,7 @@ mod kg_chat_tests {
             symbol: symbol.map(|(_, q)| q.to_string()),
             kind: symbol.map(|(k, _)| k.to_string()),
             fused,
+            ..Default::default()
         }
     }
 

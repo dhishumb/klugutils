@@ -35,7 +35,7 @@ fn is_stop(w: &str) -> bool {
 
 /// The words of `query` worth a full-text match (stop words and single
 /// letters dropped), space-joined.
-fn text_terms(query: &str) -> String {
+pub(crate) fn text_terms(query: &str) -> String {
     query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| w.chars().count() >= 2 && !is_stop(w))
@@ -98,8 +98,24 @@ impl Index {
             return Ok(Vec::new());
         }
         let q = self.embedder.embed(query)?;
+        self.search_where_vec(query, &q, want, fetch, accept)
+    }
+
+    /// [`Index::search_where`] over a query vector already embedded (the
+    /// neighbourhood embeds once for the code and the notes).
+    pub(crate) fn search_where_vec(
+        &self,
+        query: &str,
+        q: &[f32],
+        want: usize,
+        fetch: usize,
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Result<Vec<Hit>, String> {
+        if want == 0 {
+            return Ok(Vec::new());
+        }
         let pool = (want * 4).max(fetch).max(1);
-        let vec = self.vector_candidates(&q, pool, fetch.max(want), accept)?;
+        let vec = self.vector_candidates(q, pool, fetch.max(want), accept)?;
         let text = self.text_candidates(query, pool, accept);
         let named = self.named_chunks(query, &vec, &text, accept);
         Ok(fuse(vec, text, named, want))
@@ -267,8 +283,8 @@ struct Named {
 impl Named {
     /// The named symbol `h` is: the one it is tagged with, else the one
     /// whose lines it contains (the innermost: the shortest span) -
-    /// `(repo, path, qualname, kind)`, the kind only for a contained one.
-    fn names<'a>(&'a self, h: &'a Hit) -> Option<(&'a str, &'a str, &'a str, Option<&'a str>)> {
+    /// `(repo, path, qualname, span)`, the span only for a contained one.
+    fn names<'a>(&'a self, h: &'a Hit) -> Option<(&'a str, &'a str, &'a str, Option<&'a Span>)> {
         if let Some(q) = h.symbol.as_deref()
             && self
                 .symbols
@@ -286,39 +302,73 @@ impl Named {
                     h.repo_root.as_str(),
                     h.path.as_str(),
                     s.qualname.as_str(),
-                    Some(s.kind.as_str()),
+                    Some(s),
                 )
             })
     }
 }
 
+/// Reciprocal-rank fusion of ranked lists of `(id, item)`: one entry per
+/// id, in first-seen order, with `1 / (RRF_K + rank)` summed over the
+/// lists holding it (a list passed with `false` joins the entries but
+/// adds no score); `merge` folds a later copy of an id into the first.
+/// The code search and the neighbourhood's notes both fuse through it.
+pub(crate) fn rrf<T>(
+    lists: Vec<(Vec<(String, T)>, bool)>,
+    mut merge: impl FnMut(&mut T, T),
+) -> Vec<(String, T, f32)> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<(String, T, f32)> = Vec::new();
+    for (list, ranked) in lists {
+        for (rank, (id, item)) in list.into_iter().enumerate() {
+            let add = if ranked {
+                1.0 / (RRF_K + rank as f32 + 1.0)
+            } else {
+                0.0
+            };
+            match at.get(&id) {
+                Some(&i) => {
+                    merge(&mut out[i].1, item);
+                    out[i].2 += add;
+                }
+                None => {
+                    at.insert(id.clone(), out.len());
+                    out.push((id, item, add));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Reciprocal-rank fusion of the two lists, the named symbols' chunks
 /// lifted, best `want` first (ties by cosine).
 fn fuse(vec: Vec<Cand>, text: Vec<Cand>, mut named: Named, want: usize) -> Vec<Hit> {
-    let mut by_id: HashMap<String, Hit> = HashMap::new();
     // The named chunks no list found rank by their name alone.
     let extra = std::mem::take(&mut named.extra);
-    for (list, ranked) in [(vec, true), (text, true), (extra, false)] {
-        for (rank, (id, h)) in list.into_iter().enumerate() {
-            let score = h.score;
-            let e = by_id.entry(id).or_insert(Hit { fused: 0.0, ..h });
-            if ranked {
-                e.fused += 1.0 / (RRF_K + rank as f32 + 1.0);
-            }
-            e.score = e.score.max(score);
-        }
-    }
-    let mut out: Vec<Hit> = by_id.into_values().collect();
+    let fused = rrf(
+        vec![(vec, true), (text, true), (extra, false)],
+        |e: &mut Hit, h: Hit| e.score = e.score.max(h.score),
+    );
+    let mut out: Vec<Hit> = fused
+        .into_iter()
+        .map(|(_, h, f)| Hit { fused: f, ..h })
+        .collect();
     for h in &mut out {
         let inner = match named.names(h) {
             None => continue,
             Some((_, _, _, None)) => None,
-            Some((_, _, q, Some(kind))) => Some((q.to_string(), kind.to_string())),
+            Some((_, _, q, Some(span))) => {
+                Some((q.to_string(), span.kind.clone(), (span.start, span.end)))
+            }
         };
         h.fused += NAME_BOOST;
-        // A chunk holding the named symbol reports it (the snippet stays
-        // the chunk's).
-        if let Some((q, kind)) = inner {
+        // A chunk holding the named symbol reports it and its lines (the
+        // snippet stays the chunk's).
+        if let Some((q, kind, lines)) = inner {
+            if h.symbol.as_deref() != Some(q.as_str()) {
+                h.symbol_lines = Some(lines);
+            }
             h.symbol = Some(q);
             h.kind = Some(kind);
         }
@@ -469,6 +519,17 @@ mod tests {
         assert!(h.snippet.starts_with("class UserRepo:"), "{}", h.snippet);
         assert!(h.fused > 1.0);
         assert_eq!(h.symbol_label().as_deref(), Some("method UserRepo.find"));
+        // K3 6c: the hit shows the method's own lines, the snippet stays
+        // the chunk.
+        assert_eq!(h.symbol_lines, Some((8, 13)), "{h:?}");
+        assert_eq!(h.location(), "users.py:8-13");
+        assert_eq!(h.row_label(), "method UserRepo.find  users.py:8-13");
+        // A chunk tagged with the named symbol itself keeps its lines.
+        let tagged = ix.search(&format!("{words} UserRepo"), 3).unwrap();
+        let t = tagged.iter().find(|h| h.path == "users.py").unwrap();
+        assert_eq!(t.symbol.as_deref(), Some("UserRepo"));
+        assert_eq!(t.symbol_lines, None);
+        assert_eq!(t.location(), "users.py:1-18");
         let _ = std::fs::remove_dir_all(r);
     }
 

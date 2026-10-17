@@ -5,7 +5,9 @@ slice K1 = 5.0). Walks roots, scans each file's declarations, cuts
 item-shaped chunks, embeds them through an `Embedder`, and answers
 hybrid searches and edge queries; since K2 (5.1) one hub per repo
 (languages, layout, entry points, the manifests' dependencies) and the
-`dep` / `depends` edges. Lib crate, no features; depends on
+`dep` / `depends` edges; since K3 (5.2) the graph neighbourhood of a
+question packed to a token budget and the `why` of one symbol, read by
+the chat, `kludge kg neighbourhood` / `why` and `kludge mcp`. Lib crate, no features; depends on
 `kludge-storage`, `kludge-config`, `serde`, `serde_json`, `sha2`,
 `ignore`, `regex`, `toml` (K2, the manifests; already in the tree via
 kludge-config) - never on a tab crate or on `kludge-agents` (which
@@ -15,8 +17,8 @@ implements `Embedder` for its `EmbeddingClient` and re-exports `index`
 Users: the chat (`!index`, `!search`, `!agent`, RAG), the search
 modal's Semantic / Ask, Notes' Related code, the DB view's `v`, the
 server's `ClientMsg::KgIndex`, its upgrade pass and git watch
-(kludge-core `index_upgrade.rs`) and `kludge kg` (kludge-core
-`kg_cmd.rs`).
+(kludge-core `index_upgrade.rs`), `kludge kg` (kludge-core
+`kg_cmd.rs`) and the MCP server (kludge-core `mcp.rs`).
 
 ## Modules
 
@@ -31,7 +33,10 @@ server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 | `hub.rs` | `RepoHub` / `Dep` / `REPOS_TABLE`, `Index::hub` / `hubs`, the writer `write_hub`, `FileHub` (a file's hub facts), `entry_points`, `lang_label`, `layout`, `watch_targets` |
 | `manifests.rs` | `parse(rel, text) -> Manifest { path, package, deps, entries }` for `Cargo.toml` / `pyproject.toml` / `requirements*.txt` / `package.json` / `go.mod`; `pep508`, `normalize` |
 | `walk.rs` | `Excludes` (`[search] exclude` + `.kludge/search-ignore`), shared with the search modal |
-| `probe.rs` | the ignored timing probe |
+| `code_links.rs` | `notes/code_links` (moved from kludge-tab-api in 5.2; `kludge_tab_api::code_links` re-exports it): key / value encoding, `lookup`, the Notes targets. Pure |
+| `neighbourhood.rs` | K3: `NeighbourhoodOpts`, `Neighbourhood`, `NoteRef`, `NoteHit`, `Index::neighbourhood`, `pack` -> `Packed` (`Section`, `SectionKind`), `provenance`, `links`, `to_json`, `est_tokens`, `is_decision`, `note_snippet` |
+| `why.rs` | K3: `Index::why(sym, note_rows, uses_cap) -> WhyData { symbol, decisions, notes: Vec<NoteMention>, used_by, uses }` (store reads only; git is the caller's) |
+| `probe.rs` | the ignored timing probes |
 
 ## The embedder boundary
 
@@ -165,9 +170,11 @@ tagged with the class; a symbol the query names is also matched by a
 chunk of its file whose `start..=end` holds the symbol's lines whole
 (`Named::spans`, from the same `kg/names` lookups; the innermost span
 when several). Such a hit gets the boost and **reports the inner
-symbol** (`Hit.symbol` / `kind` from it; the snippet stays the chunk's;
-`Hit` has no signature field, so none is set), so `UserRepo.find`
-finds the class chunk labelled `method UserRepo.find`. The extra
+symbol** (`Hit.symbol` / `kind` from it, and since K3 its lines in
+`Hit.symbol_lines`, which `location()` / `row_label()` show:
+`method UserRepo.find  users.py:8-13`; the snippet and `start_line` /
+`end_line` stay the chunk's; `Hit` has no signature field), so
+`UserRepo.find` finds the class chunk labelled `method UserRepo.find`. The extra
 full-text fetch for a named symbol no list found accepts a containing
 chunk too.
 
@@ -208,6 +215,64 @@ equals that one's `package`, or the reverse (names `manifests::
 normalize`d: case, `_` / `.` as `-`). `edges_in(repo node, DEPENDS)`
 lists who depends on a repo; `depends_edges()` every one.
 
+## The neighbourhood (K3, `neighbourhood.rs`)
+
+`Index::neighbourhood(query, &NeighbourhoodOpts { top_k: 8, uses_cap: 8,
+note_k: 6, repo })` embeds **once** and uses the vector for both the code
+(`search_where_vec`, the hybrid search over a vector already embedded;
+`repo` = a canonical root, compared exactly) and the notes. Then:
+
+- `symbols`: per hit, the symbols of its file whose lines the chunk
+  holds whole, or the one it names (`Hit.symbol`), deduped.
+- `uses`: `edges_out` / `edges_in` (`USES`) per symbol, `uses_cap` each
+  way, deduped.
+- Rank: a hit (and so its symbols, which follow their hit's order) gets
+  `EDGE_BONUS` (+0.10) over its fused score when one of its symbols has
+  a `uses` edge to another hit's symbol (`edge_bonus`); stable sort, so
+  ties keep the index's order. `Hit.fused` itself is not changed.
+- `linked`: `notes/code_links` rows (`code_link_rows`, the `_gen` row
+  skipped) for each symbol, then each hit's file (`code_links::lookup`).
+- `notes` (`notes_near`): the vector search over `notes/items`
+  (`NOTES_TABLE`, the payload's `title` / `body_md` / `tags`) fused with
+  `fts_notes` (`search_any` on `text_terms(query)`, payloads read by id
+  from the KV side of the vector table) by `hybrid::rrf` - the code
+  search's fusion, now generic (`rrf(lists, merge)`) - `note_k` of
+  them; then every linked note not among them (read by id, score 0);
+  a linked decision gets `LINKED_DECISION_BONUS` (+0.30); sorted by
+  score. `decision` = tag `decision` or title `Decision: ...` (any
+  case, `is_decision`); `snippet` = the `## Decision` section (first
+  400 chars, `...` when cut) of a decision, else the body's first three
+  non-empty lines that are not headings (headings only when there is
+nothing else; `note_snippet`). A store with no notes, no text
+  index or notes at another dimension gives none, never an error.
+- `hubs`: `hub(root)` of each distinct root in `hits`.
+
+`pack(budget)` (0 = no cap) lays out the candidates in order, each
+section's tokens (`est_tokens(header) + est_tokens(body) + 2`) counted
+before it goes in, and stops at the first that would pass the budget
+(`left_out` = the rest): linked decision notes (`--- note: T (decision,
+linked) ---`), other decision notes (`(decision)`), linked plain notes
+(`(linked)`; a linked note that could not be read: its `links
+<target>` line), other notes, one `--- definitions ---` section (a
+signature line per symbol, `def find(self, uid)  api/app/users.py:4`),
+each hub (`--- repo: name ---`: package, entry points, depends on,
+layout), then the chunks (`--- repo/path:start-end  kind qualname ---`,
+cut at `MAX_CHUNK_LINES` 60 with `... (N more lines)`). Within each kind
+the order is `notes` / `hits`' order, so `with_hits(ranked)` (the chat's
+recency blend) steers the chunks. `per_repo` counts the chunk sections
+per repo name (the egress line); `Packed::text()` / `summary()`.
+`to_json` (the CLI's `--json`, the MCP `structuredContent`): hits
+(with `symbol_lines`), symbols, uses as `{src: {repo, path, qualname},
+kind, dst, w}`, linked, notes, hubs, provenance; scores rounded to four
+decimals (`round4`: an `f32` widened prints 17 digits that do not parse
+back equal).
+
+`Index::why(sym, 5, 8)` (`why.rs`): `decisions` = the code-link rows
+for the symbol then its file (`NoteRef.symbol` empty for a file link),
+`notes` = `fts_notes` `search` on the symbol's name, the linked ones
+left out, `used_by` / `uses` = the `USES` edges in / out. kludge-core's
+`kg_cmd::why_card` adds `git log -S` and draws the card.
+
 ## Storage additions this crate needs (kludge-storage)
 
 `KvStore::iter_prefix`, `put_many`, `delete_many`; `TextSearch::search_any`;
@@ -247,7 +312,19 @@ the FTS specs `fts_kg_symbols` (derived) and `fts_kg_chunks` (fed);
   `clear_empties_the_chunks_symbols_edges_and_text`;
   `hit_label_tests::a_hit_labels_its_symbol_and_location`.
 - `embedder::tests`, `walk::tests`.
-- Ignored probe `probe::probe_index_and_search_50k_lines`
+- K3: `neighbourhood::tests::the_neighbourhood_of_a_question_over_two_repos_and_three_notes`
+  (two repos, three notes - a decision linked to `UserRepo.find`, an
+  unlinked decision, a plain note - written as the Notes tab writes
+  them: the method's symbol, its `uses` edge, the linked note first in
+  `pack(2000)`, both hubs, `pack(300)` without chunks and `left out`,
+  `per_repo`, `provenance`, `links`, `to_json` round trip, the `repo`
+  filter), `decisions_and_snippets`, `the_edge_bonus_needs_an_edge_to_another_hit`,
+  `pack_is_cheapest_first_and_stops_at_the_budget`;
+  `why::tests::why_lists_the_linking_and_naming_notes_and_the_edges`;
+  `hybrid::tests::a_method_inside_a_short_class_is_found_by_name` also
+  checks `symbol_lines` / `location()` (6c).
+- Ignored probes `probe::probe_index_and_search_50k_lines` and
+  `probe::probe_neighbourhood` (K3)
   (`cargo test -p kludge-kg --release -- --ignored probe_ --nocapture`).
 
 ## Probe numbers (K1, 5.0)
@@ -295,3 +372,18 @@ the same probe lines):
   upgrade pass converts every store on its first start. Never ask the
   user for `!index --reset`.
 - Nothing here names the 3.x store.
+
+## Probe numbers (K3, 5.2)
+
+The same fixture plus 200 notes (every tenth a decision, 20 linked
+through `notes/code_links`), release, `HashEmbedder`, 20 queries,
+default opts (top_k 8, uses_cap 8, note_k 6):
+
+| What | Result |
+| --- | --- |
+| Hybrid search median (`probe_index_and_search_50k_lines`) | 2.46 ms before, 2.20 ms after |
+| `neighbourhood` build median / max | 3.55 ms / 6.44 ms (plain search beside it: 2.71 ms) |
+| `pack` median | 0.016 ms |
+| Tokens, `pack(2000)` median / max | 1,626 / 1,916 |
+| Tokens, `pack(4000)` median / max | 1,626 / 2,001 |
+| Per query (mean) | 7.7 symbols, 15.2 `uses` edges, 6 notes, 0.2 linked |
