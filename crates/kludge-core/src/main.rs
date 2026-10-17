@@ -274,6 +274,7 @@ fn print_help() {
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
+             kludge notes add --title <t> [--template decision] [--link <repo:path#sym>]... [--tag <t>]... [--category <c>] [--body-file <f>|-]  One note (prints its id).\n  \
              kludge cloud check [profile] [--valkey <name>|--all-valkey]  Resolve cloud credentials, probe S3 / DynamoDB / Valkey (read-only).\n  \
              kludge cloud valkey list|rm <name>  The Cloud tab's Valkey connections.\n  \
              kludge cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>]\n  \

@@ -511,6 +511,7 @@ impl WireFrontend {
                 | ClientMsg::BundleImport { .. }
                 | ClientMsg::DbOp(_)
                 | ClientMsg::KgIndex { .. }
+                | ClientMsg::NotesAdd { .. }
                 | ClientMsg::HttpImport { .. },
             ) => None,
         }

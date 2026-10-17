@@ -116,8 +116,12 @@ no-op.
   session's directory, `~` expands); `trash_days` (30, `0` = never):
   trashed notes older than this are purged when the Notes tab starts;
   `templates` (`"templates"`): the category whose notes `n` offers as
-  templates (its `daily` note seeds `<leader> d`). Read through
-  `Tab::config_changed` (the Notes constructor calls it).
+  templates (its `daily` note seeds `<leader> d`); `decisions_category`
+  (`"decisions"`, K2): where decision notes are filed (the `decision`
+  template, the editor's `<leader> t d`, `kludge notes add --template
+  decision`). Read through `Tab::config_changed` (the Notes constructor
+  calls it). `[editor] note_links` (`false`, K2): the editor's dim `N
+  notes` at the end of a linked definition line.
 - `[cloud]` — `allow_writes` (default `false`): the Cloud tab's put /
   delete (`P` / `D`) run only when on, and confirm even then;
   `value_search_max_keys` (default 2000): how many listed keys the

@@ -568,7 +568,10 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
                 s.rt.clone(),
                 notes_picker,
             )
-            .with_session(ctx.clone());
+            .with_session(ctx.clone())
+            // Code links through the index's symbols, the graph's `uses`
+            // edges, the repo hub notes.
+            .with_index(s.index.clone());
             notes.config_changed(config);
             #[cfg(feature = "tab-db")]
             let notes = notes.with_db_view(Box::new(db_view(
@@ -645,6 +648,27 @@ impl Services {
         self.hub.config()
     }
 
+    /// After an index run: the repo hub notes follow `kg/repos` (with the
+    /// Notes tab built in). Returns how many notes were written. Embeds:
+    /// call from a worker or a control thread, never a session's or under
+    /// the chat lock.
+    pub fn after_index(&self) -> usize {
+        #[cfg(feature = "tab-notes")]
+        {
+            crate::notes_cmd::materialise_hubs(
+                self.kv.clone(),
+                self.vec.clone(),
+                self.embed.clone(),
+                self.rt.clone(),
+                &self.index,
+            )
+        }
+        #[cfg(not(feature = "tab-notes"))]
+        {
+            0
+        }
+    }
+
     /// Re-read every config document from the store and swap the shared
     /// snapshot; the chat pane and every session follow on their next
     /// tick (they watch `hub.generation()`), tabs via
@@ -689,11 +713,14 @@ impl Services {
         ));
         index.set_search_exclude(&config.search.exclude);
         // After every index run (the upgrade pass, the git watch, the
-        // CLI's `KgIndex`, `!index`): nothing yet - the Notes tab's hub
-        // notes go here.
-        let index_upgrade = Arc::new(crate::index_upgrade::IndexUpgrade::new(Arc::new(
-            |_: &Index| {},
-        )));
+        // CLI's `KgIndex`, `!index`): the Notes tab's repo hub notes
+        // follow `kg/repos` (on the run's own worker: it embeds).
+        #[cfg(feature = "tab-notes")]
+        let on_run_done: crate::index_upgrade::RunHook =
+            crate::notes_cmd::hub_hook(kv.clone(), vec.clone(), embed.clone(), rt.clone());
+        #[cfg(not(feature = "tab-notes"))]
+        let on_run_done: crate::index_upgrade::RunHook = Arc::new(|_: &Index| {});
+        let index_upgrade = Arc::new(crate::index_upgrade::IndexUpgrade::new(on_run_done));
         let sysmon = SysMonitor::spawn(&rt);
         let docs = kludge_buffer::new_shared_docs();
 
@@ -4345,7 +4372,7 @@ mod glyph_guard_tests {
                     note(
                         "guard000000000001",
                         "Guard note",
-                        "# Guard note\n\nSee [[Other note]].\n\n- one\n- two\n",
+                        "# Guard note\n\nSee [[Other note]] and [[guard:src/lib.rs#run]].\n\n- one\n- two\n",
                         true,
                         "work/guard",
                     ),
@@ -4738,7 +4765,8 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('G'), NONE);
             let buf = snapshot(&mut app, W, H);
             assert!(
-                screen_text(&buf).contains("graph | Enter jump"),
+                screen_text(&buf).contains("Enter jump")
+                    && screen_text(&buf).contains("# guard:src/lib.rs#run"),
                 "{}",
                 screen_text(&buf)
             );
@@ -4808,9 +4836,11 @@ mod glyph_guard_tests {
             out.push(("db:edit-json".into(), buf));
             type_str(&mut app, ":q\n");
             // The notes table (a vector table: browse mode lists no
-            // keys for it, but its title / empty panes still draw).
+            // keys for it, but its title / empty panes still draw) - past
+            // `notes/code_links` (the guard note's code link wrote it).
             press(&mut app, KeyCode::Char('h'), NONE);
             press(&mut app, KeyCode::Char('h'), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:notes-table".into(), settle(&mut app, 1, |_| true)));

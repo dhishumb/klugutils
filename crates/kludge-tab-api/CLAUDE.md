@@ -66,6 +66,17 @@ tab crates don't have to learn the whole app shell to compile.
   bring the tab called `name` (any case) forward and hand it `target`;
   the Settings tab opens `profile:<name>`. Posted by the Cloud tab's
   "not configured" `e`. Default `open_target`: ignore.
+- **`code_links`** (K2) — the `notes/code_links` contract between the
+  Notes tab (writer: rebuilt whole with its backlinks, `_gen` bumped)
+  and the Editor (reader: `<leader> t n`, the `[editor] note_links`
+  end-of-line note). Pure: `key(repo, path, symbol)` / `parse_key`,
+  `encode_refs` / `decode_refs` (`[{"id","title","line"}]`),
+  `decode_gen`, `rows_from`, `path_matches` (equal or a `/`-boundary
+  suffix), `lookup(rows, repo, rel, Some((name, qualname)))` (symbol
+  links, then file links; a repo-less row matches by path),
+  `link_text`; and the Notes targets `decision_target` /
+  `parse_decision_target` (`new:decision:<repo>:<path>#<symbol>`) and
+  `note_target` / `parse_note_target` (`note:<id>:<line>`).
 - **`TabAction::OpenProfilePicker`** — the shell's profile picker, for
   the editor's `<leader> p` (it owns the leader in a buffer).
 - **`TabAction::OpenSessionSwitcher`** — the shell's session switcher

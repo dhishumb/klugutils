@@ -311,6 +311,56 @@ leader.
   `help_lists_every_pass_two_key`), `gutter_git::tests`,
   `pass2::tests`.
 
+## Notes about the code (`src/note_links.rs`, K2)
+
+| Key | Action |
+| --- | --- |
+| `<leader> t d` | A decision note for the symbol under the cursor: `TabAction::OpenTabAt { "Notes", "new:decision:<repo>:<path>#<symbol>" }` (`code_links::decision_target`) |
+| `<leader> t n` | The notes linking the symbol (then its file) in the `lsp_ui::Picker` (`title  (line n)`); `Enter` -> `OpenTabAt { "Notes", "note:<id>:<line>" }` |
+| `[editor] note_links` | `N notes`, dim, at the end of a linked definition line (`Buffer::set_eol_note`) |
+
+- **The code here** (`code_here`, on the key press): the repo root is
+  `current_project_root` when the file is under it, else the nearest
+  ancestor with a `.git` (`repo_root`); the repo name is its last
+  segment, the path is relative to it (absolute without a root). The
+  symbol is `kludge_kg::symbols::scan` over the buffer text (the
+  in-memory text, so unsaved edits count), the innermost around the
+  cursor (`enclosing`: depth 2 before 1, the smallest span); none -> the
+  file (`#` with an empty symbol). kludge-kg is a dependency of this
+  crate for that (pure, already in the tree).
+- **The table** is the Notes tab's `notes/code_links`
+  (`kludge_tab_api::code_links`; this crate never depends on the Notes
+  crate). `NoteLinks` keeps the rows and the `_gen` they were read at;
+  `<leader> t n` re-reads them when `_gen` moved (one KV get) and runs
+  `code_links::lookup(rows, repo, rel, Some((name, qualname)))` - symbol
+  links first (a repo-less row matches by path suffix), then file links.
+  The picker's items carry the Notes target in `PickItem::path`
+  (`NoteLinks::picking` + the `note:` prefix route the `Enter` to
+  `open_note_pick` instead of a jump); `Esc` / `Enter` clear the flag.
+- **The end-of-line note**: `poll_note_links` from `Tab::poll`, with
+  `[editor] note_links` on and line blame off: once a second
+  (`CHECK_EVERY`) the `_gen` row; each buffer not yet noted for the
+  current generation (`applied`) gets `eol_note(..)` - the declaration
+  row (`decl_row`: the first line of the symbol naming it; `start`
+  counts docs and decorators) of the first linked symbol, `N notes`
+  (`  (+M more linked here)` when others are), `<leader> t n` after it;
+  a file link alone -> row 0, `N note(s) on this file`. One slot per
+  buffer (`Buffer::set_eol_note`, shared with `g l`'s blame, which wins
+  while on; turning blame off clears the slot, so `blame_seen` re-applies
+  the notes). Not recomputed on edits: on open and after a rebuild only.
+  `config_changed` -> `set_note_links`. Never in `render`.
+- Rows: `LEADER_TREE` `t d` / `t n`, `LEADER_GROUPS` `t` = `test /
+  notes`, `EDITOR_NORMAL_HERE` `<leader> t d` / `<leader> t n`, the help
+  section `Editor - notes about the code`.
+- Tests (`note_links::tests`): `the_enclosing_symbol_prefers_the_method`,
+  `the_eol_note_counts_symbol_and_file_links`,
+  `the_repo_root_is_the_project_or_the_nearest_git`,
+  `t_d_asks_the_notes_tab_for_a_decision_on_the_method` (a Python
+  fixture, the cursor in a method), `t_n_lists_the_linking_notes_and_enter_opens_one`,
+  `the_end_of_line_note_follows_the_table` (on / off, a rebuild moves
+  it); `which_key_tests::workspace_and_test_levels`,
+  `pass2_tests::help_lists_every_pass_two_key`.
+
 ## Decorations
 
 

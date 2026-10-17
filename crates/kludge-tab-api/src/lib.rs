@@ -17,6 +17,7 @@ use std::sync::{Arc, RwLock};
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod code_links;
 pub mod cursor;
 pub mod form;
 pub mod leader;

@@ -9,8 +9,11 @@
 //! when the store keeps no text index), and vector search. Image bytes
 //! live in the `notes/images` KV table, not in the note row.
 
+mod add;
+mod code_links;
 mod features;
 mod graph;
+pub mod hubs;
 pub mod import;
 mod links;
 mod related;
@@ -22,9 +25,11 @@ mod templates;
 mod test_support;
 mod vault;
 
+pub use add::{NewNote, add_note};
 pub use import::{ImportOptions, ImportReport, import_dir};
-pub use links::{CodeHit, CodeLookup, WorkspaceCode};
+pub use links::{CodeHit, CodeLookup, CodeNode, WorkspaceCode};
 pub use store::NoteStore;
+pub use templates::DECISION_TEMPLATE;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -273,6 +278,9 @@ pub struct NotesTab {
     /// Files and symbols for code links, code chunks for Related: the
     /// session's workspace (`with_session`), or a test double.
     code: Option<Arc<dyn CodeLookup>>,
+    /// The shared code index (`with_index`): symbols for code links, the
+    /// graph's `uses` edges, the repo hubs.
+    index: Option<Arc<kludge_agents::index::Index>>,
     /// `[notes]`.
     notes_cfg: kludge_config::NotesConfig,
     /// The vault worker, while `[notes] vault` is set (shared per folder).
@@ -343,6 +351,8 @@ enum Msg {
     },
     /// An `I` import finished.
     Imported(Result<ImportReport, String>),
+    /// The repo hub notes were refreshed: how many were written.
+    Hubs(usize),
 }
 
 impl NotesTab {
@@ -358,6 +368,7 @@ impl NotesTab {
         let mut tab = Self {
             store,
             code: None,
+            index: None,
             notes_cfg: kludge_config::NotesConfig::default(),
             vault: None,
             vault_gen: 0,
@@ -495,6 +506,9 @@ impl NotesTab {
         self.notes = notes;
         self.backlinks = build_backlinks(details.values().map(|p| (&p.title, &p.body_md)));
         self.backlink_lines = features::build_backlink_lines(details.iter());
+        // `notes/code_links` (the editor's `<leader> t n`): rebuilt with
+        // the backlinks; a no-op write when nothing changed.
+        code_links::rebuild(self.kv.as_ref(), details.iter());
         self.details = details;
         if self.list_cursor >= self.notes.len() {
             self.list_cursor = self.notes.len().saturating_sub(1);
@@ -577,6 +591,14 @@ impl NotesTab {
                 Msg::Status(s) => self.last_status = Some(s),
                 Msg::Related { id, result } => self.merge_related(id, result),
                 Msg::Imported(r) => self.merge_import(r),
+                Msg::Hubs(n) => {
+                    let id = self.focused_note_id();
+                    self.reload();
+                    if let Some(id) = id {
+                        self.select_note_id(&id);
+                    }
+                    self.last_status = Some(format!("repo hubs: {n} note(s) updated"));
+                }
             }
         }
         changed
@@ -727,7 +749,15 @@ impl NotesTab {
             return;
         }
         self.last_status = Some(format!("note saved: {title}"));
+        let decision = payload
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(templates::DECISION_TAG));
         self.reload();
+        if decision {
+            // Its repo hub's `## Decisions` lists it.
+            self.refresh_hubs(true);
+        }
         // Move cursor to the just-saved note so it's selected.
         if let Some(pos) = self.notes.iter().position(|n| n.id == id) {
             self.list_cursor = pos;
@@ -832,6 +862,7 @@ impl NotesTab {
             KeyCode::Char('L') => self.load_embedder(),
             KeyCode::Char('R') => {
                 self.reload();
+                self.refresh_hubs(false);
                 if let Some(v) = &self.vault {
                     v.sync();
                 }
@@ -980,13 +1011,29 @@ impl NotesTab {
     /// The session this tab belongs to: its child env goes to what `O`
     /// launches.
     pub fn with_session(mut self, ctx: SessionCtx) -> Self {
-        // Code links and Related's code chunks: the session's workspace.
-        self.code = Some(Arc::new(WorkspaceCode::new(
-            ctx.cwd_buf(),
-            self.vec.clone(),
-        )));
         self.session = Some(ctx);
+        self.rebuild_code_lookup();
         self
+    }
+
+    /// The shared code index: code links resolve through its symbol
+    /// table, the graph shows its `uses` edges, and the repo hub notes
+    /// follow its `kg/repos` rows (refreshed here once when stale).
+    pub fn with_index(mut self, index: Arc<kludge_agents::index::Index>) -> Self {
+        self.index = Some(index);
+        self.rebuild_code_lookup();
+        self.refresh_hubs(false);
+        self
+    }
+
+    /// Code links and Related's code chunks: the session's workspace,
+    /// with the index when there is one.
+    fn rebuild_code_lookup(&mut self) {
+        if let Some(ctx) = &self.session {
+            self.code = Some(Arc::new(
+                WorkspaceCode::new(ctx.cwd_buf(), self.vec.clone()).with_index(self.index.clone()),
+            ));
+        }
     }
 
     /// Yanks go to `regs` (tests: a store over an in-memory clipboard).
@@ -1588,6 +1635,10 @@ impl NotesTab {
                 // A vault conflict copy, until it is edited.
                 if n.conflict {
                     spans.push(Span::styled("! ", Style::default().fg(Color::LightRed)));
+                }
+                // A generated repo hub note.
+                if hubs::is_hub(&n.tags) {
+                    spans.push(Span::styled("@ ", Style::default().fg(Color::LightGreen)));
                 }
                 // Category prefix: dim magenta, slash-delimited
                 // hierarchy. Notes without a category show no prefix
@@ -2287,6 +2338,43 @@ impl NotesTab {
                 ],
             },
             HelpSection {
+                title: "Notes tab - decisions, code, repo hubs",
+                bindings: vec![
+                    (
+                        "[[repo:path#symbol]]",
+                        "A repo-qualified code link (kludge:crates/x/src/lib.rs#run): resolved through the code index's symbols, the workspace file as the fallback; the repo prefix is optional",
+                    ),
+                    (
+                        "[[file# (editing)",
+                        "After # on a code link: the file's symbols from the code index",
+                    ),
+                    (
+                        "n -> decision",
+                        "The built-in decision template (Context / Options considered / Decision / Consequences / Links), tagged decision, filed under [notes] decisions_category; a template titled decision of your own wins",
+                    ),
+                    (
+                        "<leader> t d (Editor)",
+                        "A decision note for the symbol under the cursor: the code link filled in, tagged repo:<name>",
+                    ),
+                    (
+                        "<leader> t n (Editor)",
+                        "The notes linking the symbol or file under the cursor (notes/code_links); Enter opens one at its line",
+                    ),
+                    (
+                        "@ repo: <name>",
+                        "A repo hub note, generated from the code index after each index run (languages, layout, entry points, dependencies, decisions); everything from ## Notes on is yours and kept",
+                    ),
+                    (
+                        "G: * -> <- @ # ?",
+                        "Graph rows: the note, links out / in, a hub note, code (its uses / used by below it), a missing note; 1 / 2 / 3 the depth, Enter on # opens the Editor",
+                    ),
+                    (
+                        "kludge notes add --title <t> [--template decision] [--link <repo:path#sym>]...",
+                        "A note from the command line (--tag, --category, --body-file <f>|-); through the server when one runs",
+                    ),
+                ],
+            },
+            HelpSection {
                 title: "Notes tab - trash, templates, daily",
                 bindings: vec![
                     ("d", "Move the note to the trash"),
@@ -2650,9 +2738,18 @@ const NOTES_GRAPH_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "j / k",
         "move",
-        "Through the tree: -> links out, <- links in",
+        "Through the tree: -> links out, <- links in, @ a repo hub note, # code (its uses / used by below it), ? a missing note",
     ),
-    ("Enter", "jump", "Select that note in the list"),
+    (
+        "Enter",
+        "jump",
+        "A note: select it in the list; a # code row: open it in the Editor at its line",
+    ),
+    (
+        "1 / 2 / 3",
+        "depth",
+        "How many levels the tree shows (2 when it opens)",
+    ),
     (
         "/",
         "filter",
@@ -2662,7 +2759,11 @@ const NOTES_GRAPH_HERE: &[kludge_tab_api::HereKey] = &[
 ];
 
 const NOTES_TEMPLATE_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "(blank), then each template"),
+    (
+        "j / k",
+        "move",
+        "(blank), then decision (built-in, unless you have your own), then each template",
+    ),
     (
         "Enter",
         "pick",
@@ -2843,6 +2944,10 @@ impl Tab for NotesTab {
     /// `1` / `2` are the views while nothing is being typed (`3`..`9`
     /// still jump kludge tabs).
     fn claims_digit_key(&self, c: char) -> bool {
+        // The graph's depth keys while it is up.
+        if self.db_front().is_none() && matches!(self.mode, Mode::Graph(_)) {
+            return matches!(c, '1' | '2' | '3');
+        }
         // A viewer in front (the note's detail, the DB's) takes digits as
         // counts.
         self.front_viewer_claims(c)
@@ -2865,6 +2970,13 @@ impl Tab for NotesTab {
         } else {
             Vec::new()
         }
+    }
+
+    /// `new:decision:<repo>:<path>#<symbol>` (the editor's `<leader> t d`)
+    /// and `note:<id>:<line>` (its `<leader> t n`).
+    fn open_target(&mut self, target: &str) {
+        self.set_view(NotesView::Notes);
+        self.open_notes_target(target);
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
@@ -2983,6 +3095,8 @@ struct Frontmatter {
     /// `category:` with no value — clear it"; `Some(Some(s))` is a
     /// real category path.
     category: Option<Option<String>>,
+    /// `generated: true`: a repo hub note's vault file.
+    generated: Option<bool>,
 }
 
 /// Parse a leading `--- … ---` front-matter block. Returns the
@@ -3039,6 +3153,12 @@ fn parse_frontmatter(raw: &str) -> (Frontmatter, String) {
             }
             "tags" => {
                 fm.tags = Some(parse_tags_value(value));
+            }
+            "generated" => {
+                fm.generated = Some(matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "yes" | "1"
+                ));
             }
             "pinned" => {
                 let parsed = match value.to_ascii_lowercase().as_str() {

@@ -182,6 +182,9 @@ mod tests {
                 ),
                 ("/src/gone".into(), Err("walk: no such directory".into())),
             ]),
+            ServerMsg::NoteAdded {
+                id: "0123456789abcdef".into(),
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -241,6 +244,19 @@ mod tests {
             ClientMsg::KgIndex {
                 roots: Vec::new(),
                 reset: false,
+            },
+            ClientMsg::NotesAdd {
+                note: crate::proto::NoteDraft {
+                    title: "Decision: retry the adapter".into(),
+                    template: Some("decision".into()),
+                    links: vec!["kludge:crates/kludge-dap/src/manager.rs#run_actor".into()],
+                    tags: vec!["dap".into()],
+                    category: None,
+                    body: Some("## Context\nflaky\n".into()),
+                },
+            },
+            ClientMsg::NotesAdd {
+                note: crate::proto::NoteDraft::default(),
             },
         ] {
             let mut buf = Vec::new();

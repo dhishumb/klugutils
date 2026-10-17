@@ -69,7 +69,8 @@ pub enum Attach {
     /// ([`ClientMsg::EndSession`] / [`ClientMsg::EndDetached`] /
     /// [`ClientMsg::Status`] / [`ClientMsg::ConfigPut`] /
     /// [`ClientMsg::EnvPut`] / [`ClientMsg::BundleImport`] /
-    /// [`ClientMsg::DbOp`] / [`ClientMsg::KgIndex`]), read the reply,
+    /// [`ClientMsg::DbOp`] / [`ClientMsg::KgIndex`] /
+    /// [`ClientMsg::NotesAdd`]), read the reply,
     /// disconnect. Backs `kludge
     /// --end`, `--end-detached`, `kludge server status`, `kludge config
     /// import`, `kludge config bundle import`, `kludge profile import`
@@ -200,6 +201,21 @@ pub struct KgIndexStats {
     pub elapsed_ms: u64,
 }
 
+/// A note `kludge notes add` asks the server to make (a plain copy of
+/// the Notes tab's `NewNote`, so this crate needs no tab dependency).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteDraft {
+    pub title: String,
+    /// A template's title: `decision` (built in), or a note in the
+    /// `[notes] templates` category.
+    pub template: Option<String>,
+    /// Code links as written inside `[[ ]]`: `repo:path#symbol`.
+    pub links: Vec<String>,
+    pub tags: Vec<String>,
+    pub category: Option<String>,
+    pub body: Option<String>,
+}
+
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -324,6 +340,13 @@ pub enum ClientMsg {
     Switch(SessionId),
     /// Disconnecting for good.
     Bye,
+    /// Make one note (control connection only): `kludge notes add` sends
+    /// this when a server runs, so the server's resident model embeds it
+    /// and every session's Notes tab sees it on its next reload. Answered
+    /// with [`ServerMsg::NoteAdded`] or `Refused { reason }`.
+    NotesAdd {
+        note: NoteDraft,
+    },
 }
 
 /// Server → client.
@@ -399,4 +422,6 @@ pub enum ServerMsg {
     /// (`imported <name> (Bruno): 3 request(s), 2 folder(s)`), `lines`
     /// the profile merges and parser notes.
     HttpImportOk { summary: String, lines: Vec<String> },
+    /// Reply to [`ClientMsg::NotesAdd`]: the new note's id.
+    NoteAdded { id: String },
 }

@@ -197,6 +197,15 @@ pub fn kg_index(
     }
 }
 
+/// Make a note through the running server (its resident model embeds
+/// it). Returns the note's id.
+pub fn notes_add(note: kludge_ipc::NoteDraft) -> color_eyre::Result<String> {
+    match control(ClientMsg::NotesAdd { note })? {
+        ServerMsg::NoteAdded { id } => Ok(id),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Import a collection into the HTTP store through the running server.
 /// Returns the summary line and the notes.
 #[cfg(feature = "tab-http")]
@@ -436,7 +445,8 @@ fn paint_loop(
                 | Ok(ServerMsg::BundleImportOk { .. })
                 | Ok(ServerMsg::DbOpOk { .. })
                 | Ok(ServerMsg::KgIndexed(_))
-                | Ok(ServerMsg::HttpImportOk { .. }) => {}
+                | Ok(ServerMsg::HttpImportOk { .. })
+                | Ok(ServerMsg::NoteAdded { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.
                 Err(TryRecvError::Disconnected) => {

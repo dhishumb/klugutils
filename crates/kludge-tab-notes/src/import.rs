@@ -237,7 +237,18 @@ pub(crate) fn parse_file(text: &str, path: &Path) -> ParsedFile {
         id: fm.id.clone(),
         title,
         body,
-        tags: fm.tags.unwrap_or_default(),
+        tags: {
+            // `generated: true` (a hub note's file) keeps its tag.
+            let mut tags = fm.tags.clone().unwrap_or_default();
+            if fm.generated == Some(true)
+                && !tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(crate::hubs::GENERATED_TAG))
+            {
+                tags.push(crate::hubs::GENERATED_TAG.to_string());
+            }
+            tags
+        },
         pinned: fm.pinned.unwrap_or(false),
         category: fm.category,
     }

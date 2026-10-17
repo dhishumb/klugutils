@@ -9,6 +9,9 @@ license = "MIT"
 kludge-buffer  = { path = "../kludge-buffer" }
 kludge-config  = { path = "../kludge-config" }
 kludge-dap     = { path = "../kludge-dap" }
+# K2: the symbol under the cursor for <leader> t d / t n (`symbols::scan`,
+# pure). Already in the tree through kludge-agents: zero added bytes.
+kludge-kg      = { path = "../kludge-kg" }
 kludge-lsp     = { path = "../kludge-lsp" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }

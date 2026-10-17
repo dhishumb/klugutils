@@ -139,6 +139,30 @@ copies the path.
   your next chat turn, and `<leader> t t` pastes it into the inline
   terminal (opening it). The leader works in visual mode for these.
 
+## Notes about the code
+
+- `<leader> t d` writes a **decision note** for the symbol under the
+  cursor - the innermost one (a method before its class; the file when
+  the cursor is in none). The Notes tab comes forward with the decision
+  template open (Context / Options considered / Decision /
+  Consequences / Links), titled `Decision: <symbol>`, its link
+  `[[repo:path#symbol]]` filled in, tagged `decision` and
+  `repo:<name>`, filed under `[notes] decisions_category`
+  (`decisions`), the cursor under `## Context`. `:wq` saves it. The
+  repo is the project root's name (else the nearest directory with a
+  `.git`).
+- `<leader> t n` lists the notes that link the symbol under the cursor,
+  then the ones that link its file, as `title  (line n)` in a picker
+  (type to filter); `Enter` opens the note in the Notes tab at the
+  linking line. None: `no notes link here (<leader> t d writes one)`.
+  A link written without its repo (`[[users.py#find]]`) counts too.
+- `[editor] note_links = true` puts `2 notes`, dim, at the end of the
+  first linked definition line of a file (`(+N more linked here)` when
+  several are; `1 note on this file` on line 1 for a file link). It is
+  looked up when a file opens and when the notes change, never per
+  keystroke; line blame (`<leader> g l`) takes the end of the line while
+  it is on. Off by default.
+
 ## Large files, colours, `.editorconfig`, view options
 
 - A file over `[editor] large_file_kb` (2048) opens **plain**: no

@@ -165,6 +165,10 @@ pub(crate) fn render_file(id: &str, p: &NotePayload) -> String {
     if let Some(c) = p.category.as_deref().filter(|c| !c.is_empty()) {
         out.push_str(&format!("category: {c}\n"));
     }
+    // A repo hub note: rewritten above `## Notes` by every index run.
+    if crate::hubs::is_hub(&p.tags) {
+        out.push_str("generated: true\n");
+    }
     out.push_str(&format!("updated: {}\n", iso_utc(p.updated_at)));
     out.push_str("---\n\n");
     out.push_str(&p.body_md);

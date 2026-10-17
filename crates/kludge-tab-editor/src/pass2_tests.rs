@@ -843,13 +843,16 @@ fn help_lists_every_pass_two_key() {
         "<leader> t f",
         "<leader> t a",
         "<leader> t t",
+        "<leader> t d",
+        "<leader> t n",
+        "[editor] note_links",
     ] {
         assert!(all.contains(want), "`{want}` missing from the ? modal");
     }
     let leader: Vec<&str> = LEADER_TREE.iter().map(|(c, _)| *c).collect();
     for want in [
         ",", "=", "-", "g s", "g r", "g p", "g b", "g l", "r h", "r v", "r e", "r m", "t c", "t f",
-        "t a", "t t", "t p",
+        "t a", "t t", "t p", "t d", "t n",
     ] {
         assert!(leader.contains(&want), "`{want}` missing from LEADER_TREE");
     }

@@ -486,3 +486,133 @@ the TUI status row (the mechanic's check).
 protocol too: one bump to 15 for the release is enough. B2 codes the
 hub-note materialisation into the `IndexUpgrade::new` closure in
 `Services::with_embed` (`app.rs`).
+
+## What shipped (B2)
+
+Builder B2 (the tabs), on a worktree branch off `5b8e7f5`; merged onto
+B1 by the session.
+
+**The cross-tab contract** (`kludge-tab-api/src/code_links.rs`, pure):
+`notes/code_links` key / value encoding (`key`, `parse_key`,
+`encode_refs`, `decode_refs`, `decode_gen`, `rows_from`), the lookup the
+editor runs (`lookup(rows, repo, rel, Some((name, qualname)))`: symbol
+links, then file links; `path_matches` is equal-or-`/`-suffix), and the
+Notes targets (`decision_target` / `parse_decision_target`,
+`note_target` / `parse_note_target`, `link_text`). B1's `kludge kg
+links` can read the table through the same functions.
+
+**2. Decision notes.**
+- `templates.rs`: `DECISION_TEMPLATE` (as planned), `expand_with_links`,
+  `decision_title`, `decision_tags`; the picker leads with the built-in
+  (`BUILTIN_DECISION_ID`) unless a template titled `decision` exists.
+- `links.rs`: `LinkParts { repo, path }` (`split_repo`; `target` keeps
+  the prefix so titles / backlinks are unchanged), `resolve` asks
+  `CodeLookup::symbol_in_index` first, the workspace walk second;
+  `CodeLookup` gained defaulted `symbol_in_index` / `file_symbols` /
+  `code_node` / `uses`; `WorkspaceCode::with_index` implements them
+  over `Index::symbol` / `symbols_in` / `indexed_roots` / `edges_*`.
+  `[[file#` autocompletes the file's symbols (`complete_symbols`).
+- `notes/code_links` (`kludge-tab-notes/src/code_links.rs`): rebuilt in
+  `reload()` (and `add_note`), written only when it changed, `_gen` + 1.
+- `[notes] decisions_category = "decisions"`, `[editor] note_links =
+  false` (kludge-config: two fields, two defaults, two `DEFAULT_TOML`
+  lines).
+- `Tab::open_target` on the Notes tab: `new:decision:<repo>:<path>#<symbol>`
+  (the template, the link, tags `decision` + `repo:<name>`, the
+  category, the cursor under `## Context`) and `note:<id>:<line>` (the
+  note, the detail focused on that line). Refused while a note is being
+  edited (status line).
+- Editor (`kludge-tab-editor/src/note_links.rs`): `<leader> t d` /
+  `<leader> t n` (`LEADER_TREE`, `LEADER_GROUPS` `t` = `test / notes`,
+  `EDITOR_NORMAL_HERE`, a help section), the enclosing symbol by
+  `kludge_kg::symbols::scan` on the buffer text (depth 2, then 1; the
+  file when none), the repo from `current_project_root` / the nearest
+  `.git`; the `lsp_ui::Picker` lists `title  (line n)`; the eol note
+  from `poll` (the `_gen` row once a second, per buffer once per
+  generation). **New dependency: `kludge-kg` in kludge-tab-editor** (and
+  in kludge-tab-notes) - already in the tree through kludge-agents, zero
+  added bytes.
+
+**3. Repo hubs, Notes side** (`kludge-tab-notes/src/hubs.rs`):
+`materialise(store, hubs) -> usize` (public), `hub_id(root)`,
+`hub_title`, `is_hub`; the note as planned (`## Notes` kept verbatim,
+unchanged text not rewritten, a missing hub leaves its note);
+`generated: true` in the vault front matter (`render_file`, and
+`parse_file` restores the tag from it); `@ ` in the list. Call sites:
+`Services::after_index()` (kludge-core `app.rs`) -> the `KgIndex`
+handler and the `NotesAdd` handler (`server/mod.rs`); `!index` through
+`ChatPane::set_after_index(notes_cmd::hub_hook(..))` on its
+`spawn_blocking` worker; the Notes tab itself on build (`with_index`),
+`R` (when `any_stale`) and after saving a decision note (forced), on a
+`kludge-notes-hubs` thread.
+
+**Left for the merge:** B1's `IndexUpgrade::on_run_done` (the upgrade
+pass and the git watch) - pass `services.after_index()` (or a
+`notes_cmd::hub_hook(..)` closure, whose type is `chat::AfterIndex =
+Arc<dyn Fn(&Index) + Send + Sync>`) where `app.rs` builds it.
+
+**4. The graph** (`graph.rs` rewritten): `RowKind::{Note, Hub, Code,
+Uses, Missing}`, marks `* -> <- @ # ?` (`(missing)` kept; a code row
+reads `(line N)` / `(not in the index)`, its neighbours `(uses)` /
+`(used by)`, 10 each), `tree(root, depth, code)`, `1` / `2` / `3`
+(claimed while the graph is up), `Enter` on `#` -> `TabAction::OpenAt`,
+on `@` the hub note; the title shows the depth; Here rows; the glyph
+guard's `notes:graph` has a `#` row (the guard note links
+`[[guard:src/lib.rs#run]]`; the DB guard step skips the new
+`notes/code_links` table with one more `j`).
+
+**5. `kludge notes add`** (`notes_cmd.rs`): the flags as planned
+(`--link` accepts `[[..]]` too), through the server when one runs
+(`ClientMsg::NotesAdd { note: NoteDraft }` -> `ServerMsg::NoteAdded {
+id }`, `PROTOCOL_VERSION` 14 -> 15, codec round trip), else
+`kludge_tab_notes::add_note` on the store directly; `kludge --help`
+lists it. A `--body-file` replaces the template's text and gets a
+`## Links` for links it lacks.
+
+**Deviations.**
+- The brief said the Notes tab already had an `Arc<Index>` for Related
+  code; it had none (Related read the chunk table through the
+  `VectorStore`). Added `NotesTab::with_index`, called from `app.rs`'s
+  Notes slot.
+- `n` now always opens the template picker (`(blank)` first, Enter =
+  the old blank note), since the built-in decision template is always
+  offered - as the plan says; two existing tests press `n Enter` now.
+- The eol note uses the one `Buffer::set_eol_note` slot (kludge-buffer
+  is B1's): one note per buffer, on the first linked definition line,
+  `(+N more linked here)` when there are more; line blame owns the slot
+  while on. Several notes per buffer would need a `Vec` slot in
+  kludge-buffer (a follow-up). The note is not recomputed on edits (on
+  open and after a rebuild, as the plan says), so it can sit a line off
+  after an insert above it until the next rebuild.
+- `notes_cmd.rs` also hosts `materialise_hubs` / `hub_hook` (the
+  kludge-core side of section 3); `client.rs` got `notes_add` and the
+  `NoteAdded` arm, `main.rs` the help line.
+
+**Tests added** (all pass): kludge-tab-api `code_links::tests` (2);
+kludge-tab-notes `links::tests::{repo_qualified_links_resolve_through_the_index,
+symbols_complete_after_the_hash, workspace_code_reads_a_real_index}`,
+`templates::tests::the_decision_template_expands_with_links`,
+`code_links::tests::code_links_are_keyed_by_repo_path_symbol`,
+`hubs::tests::{materialise_twice_keeps_the_users_section,
+the_vault_file_says_generated}`, `add::tests::{a_decision_note_from_the_cli,
+a_users_decision_template_wins}`, `graph::tests::code_and_hub_rows`,
+`tab_tests::{code_links_follow_a_save_and_a_trash,
+open_target_makes_a_decision_and_opens_a_note_at_a_line,
+n_offers_the_decision_template,
+the_graph_shows_code_and_hub_rows_and_takes_the_depth_keys,
+help_lists_the_k2_keys, autocomplete_lists_a_files_symbols_after_the_hash}`;
+kludge-tab-editor `note_links::tests::{the_enclosing_symbol_prefers_the_method,
+the_eol_note_counts_symbol_and_file_links,
+the_repo_root_is_the_project_or_the_nearest_git,
+t_d_asks_the_notes_tab_for_a_decision_on_the_method,
+t_n_lists_the_linking_notes_and_enter_opens_one,
+the_end_of_line_note_follows_the_table}`; kludge-core
+`notes_cmd::tests::{add_args_parse, add_writes_a_decision_note_to_the_store}`,
+`server::tests::notes_add_and_the_hub_notes_run_in_the_server`;
+kludge-ipc's `control_messages_round_trip` / `welcome_carries_client_settings`
+carry the two messages.
+
+**Not done / not verified by eye:** the binary was not run (the
+mechanic's by-eye pass is on the merged tree, per the plan); the hub
+rows are B1's, so `materialise` is tested on hand-built `RepoHub`s and
+a hand-written `kg/repos` row.

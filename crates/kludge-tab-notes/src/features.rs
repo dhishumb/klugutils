@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::graph::{GraphRow, LinkGraph, filter_rows};
+use crate::graph::{GraphRow, LinkGraph, RowKind, filter_rows};
 use crate::import::{ImportOptions, ImportReport, import_dir};
 use crate::links::{self, CodeHit, Resolved};
 use crate::related::{self, NoteHit, Related};
@@ -42,6 +42,10 @@ pub(crate) struct GraphView {
     pub typing: bool,
     /// Into the filtered rows.
     pub cursor: usize,
+    /// The note in the centre.
+    pub root: String,
+    /// `1` / `2` / `3`.
+    pub depth: usize,
 }
 
 impl GraphView {
@@ -717,13 +721,21 @@ impl NotesTab {
             self.last_status = Some("no note selected".into());
             return;
         };
-        let g = LinkGraph::build(self.details.iter().map(|(i, p)| (i, &p.title, &p.body_md)));
+        let depth = crate::graph::DEFAULT_DEPTH;
         self.mode = Mode::Graph(GraphView {
-            rows: g.tree(&id),
+            rows: self.graph_rows(&id, depth),
             filter: String::new(),
             typing: false,
             cursor: 0,
+            root: id,
+            depth,
         });
+    }
+
+    /// The tree around note `id` to `depth`, code rows through the code
+    /// lookup (the index's symbols and `uses` edges).
+    fn graph_rows(&self, id: &str, depth: usize) -> Vec<GraphRow> {
+        LinkGraph::build(self.details.iter()).tree(id, depth, self.code.as_deref())
     }
 
     pub(crate) fn handle_graph_key(&mut self, code: KeyCode) {
@@ -752,26 +764,59 @@ impl NotesTab {
             KeyCode::Char('k') | KeyCode::Up => g.cursor = g.cursor.saturating_sub(1),
             KeyCode::Char('/') => g.typing = true,
             KeyCode::Esc | KeyCode::Char('G') | KeyCode::Char('q') => self.mode = Mode::Browse,
+            // The depth: the tree is rebuilt around the same note.
+            KeyCode::Char(c @ '1'..='3') => {
+                let depth = c as usize - '0' as usize;
+                let root = g.root.clone();
+                let rows = self.graph_rows(&root, depth);
+                if let Mode::Graph(g) = &mut self.mode {
+                    g.rows = rows;
+                    g.depth = depth;
+                    g.cursor = g.cursor.min(g.shown().len().saturating_sub(1));
+                }
+            }
             KeyCode::Enter => {
                 let shown = g.shown();
                 let row = shown.get(g.cursor).map(|i| g.rows[*i].clone());
-                match row {
-                    Some(GraphRow {
-                        id: Some(id),
-                        title,
-                        ..
-                    }) => {
-                        self.mode = Mode::Browse;
-                        self.select_note_id(&id);
-                        self.last_status = Some(format!("-> {title}"));
-                    }
-                    Some(GraphRow { title, .. }) => {
-                        self.last_status = Some(format!("no note titled {title}"));
-                    }
-                    None => {}
-                }
+                let Some(row) = row else { return };
+                self.graph_enter(row);
             }
             _ => {}
+        }
+    }
+
+    /// `Enter` on a graph row: a note (or hub) is selected in the list,
+    /// code opens in the Editor at its line.
+    fn graph_enter(&mut self, row: GraphRow) {
+        match row.kind {
+            RowKind::Note | RowKind::Hub => {
+                if let Some(id) = row.id {
+                    self.mode = Mode::Browse;
+                    self.select_note_id(&id);
+                    self.last_status = Some(format!("-> {}", row.title));
+                }
+            }
+            RowKind::Code { node: Some(n), .. } | RowKind::Uses(n) => {
+                self.last_status = Some(format!("-> {}:{}", n.abs.display(), n.line));
+                self.pending_action = Some(kludge_tab_api::TabAction::OpenAt {
+                    path: n.abs,
+                    line: Some(n.line),
+                    col: None,
+                });
+            }
+            // Not in the index: the workspace walk's answer, if any.
+            RowKind::Code { node: None, link } => {
+                let notes: Vec<(String, String)> = self
+                    .notes
+                    .iter()
+                    .map(|n| (n.id.clone(), n.title.clone()))
+                    .collect();
+                let r = links::resolve(&link, &notes, self.code.as_deref());
+                self.follow_resolved(&link, r);
+            }
+            RowKind::Missing => {
+                self.last_status = Some(format!("no note titled {}", row.title));
+            }
         }
     }
 
@@ -782,7 +827,10 @@ impl NotesTab {
         let title = if g.typing || !g.filter.is_empty() {
             format!("graph | /{}", g.filter)
         } else {
-            "graph | Enter jump  / filter  Esc back".to_string()
+            format!(
+                "graph | depth {} (1-3) | Enter jump  / filter  Esc back",
+                g.depth
+            )
         };
         if g.typing {
             let col = 1 + Span::raw(title.as_str()).width();
@@ -806,10 +854,17 @@ impl NotesTab {
                 let row = &g.rows[*r];
                 let style = if i == g.cursor {
                     Style::default().fg(Color::Black).bg(Color::LightCyan)
-                } else if row.id.is_none() {
-                    Style::default().fg(Color::LightRed)
                 } else {
-                    Style::default()
+                    match &row.kind {
+                        RowKind::Missing | RowKind::Code { node: None, .. } => {
+                            Style::default().fg(Color::LightRed)
+                        }
+                        RowKind::Code { .. } | RowKind::Uses(_) => {
+                            Style::default().fg(Color::LightGreen)
+                        }
+                        RowKind::Hub => Style::default().fg(Color::LightYellow),
+                        RowKind::Note => Style::default(),
+                    }
                 };
                 Line::from(Span::styled(row.text(), style))
             })
@@ -820,7 +875,8 @@ impl NotesTab {
     // -- templates and the daily note -------------------------------------------------
 
     fn template_ids(&self) -> Vec<String> {
-        self.notes
+        let mut ids: Vec<String> = self
+            .notes
             .iter()
             .filter(|n| {
                 templates::is_template(
@@ -829,7 +885,143 @@ impl NotesTab {
                 )
             })
             .map(|n| n.id.clone())
-            .collect()
+            .collect();
+        // The built-in `decision` first, unless the user has their own.
+        if self.user_decision_template().is_none() {
+            ids.insert(0, templates::BUILTIN_DECISION_ID.to_string());
+        }
+        ids
+    }
+
+    /// The user's own `decision` template (a template titled so).
+    fn user_decision_template(&self) -> Option<&NotePayload> {
+        self.notes
+            .iter()
+            .find(|n| {
+                n.title.eq_ignore_ascii_case(templates::DECISION_TITLE)
+                    && templates::is_template(
+                        Some(n.category.as_str()).filter(|c| !c.is_empty()),
+                        &self.notes_cfg.templates,
+                    )
+            })
+            .and_then(|n| self.details.get(&n.id))
+    }
+
+    /// The editor on a new decision note about `repo:path#symbol` (all
+    /// three may be empty: `n` -> `decision`): the user's `decision`
+    /// template or the built-in, `{{links}}` the code link, tags `decision`
+    /// and `repo:<repo>`, `[notes] decisions_category`; the cursor under
+    /// `## Context`.
+    pub(crate) fn start_decision(&mut self, repo: &str, path: &str, symbol: &str) {
+        let (tpl, extra) = match self.user_decision_template() {
+            Some(t) => (t.body_md.clone(), t.tags.clone()),
+            None => (templates::DECISION_TEMPLATE.to_string(), Vec::new()),
+        };
+        let links: Vec<String> = if path.is_empty() {
+            Vec::new()
+        } else {
+            vec![kludge_tab_api::code_links::link_text(repo, path, symbol)]
+        };
+        let subject = if symbol.is_empty() {
+            path.rsplit('/').next().unwrap_or(path)
+        } else {
+            symbol
+        };
+        let title = templates::decision_title(subject);
+        let now = chrono::Local::now();
+        let body = templates::expand_with_links(&tpl, &title, &links, &now);
+        let tags = templates::decision_tags(&extra, repo);
+        let cat = self.notes_cfg.decisions_category.clone();
+        let text = compose_note_text(
+            &title,
+            &body,
+            &tags,
+            false,
+            Some(cat.as_str()).filter(|c| !c.is_empty()),
+        );
+        let context_row = text
+            .lines()
+            .position(|l| l.trim() == "## Context")
+            .map(|r| r + 1);
+        self.open_new_editor(text);
+        if let (Some(row), Mode::Editing(state)) = (context_row, &mut self.mode) {
+            let last = state.buffer.editor.lines.len().saturating_sub(1);
+            state.buffer.editor.cursor = edtui::Index2::new(row.min(last), 0);
+        }
+        self.last_status = Some(format!("new decision: {title} - :wq saves"));
+    }
+
+    /// [`Tab::open_target`]'s Notes half: `new:decision:..` starts a
+    /// decision note, `note:<id>:<line>` shows that note at that line.
+    pub(crate) fn open_notes_target(&mut self, target: &str) {
+        use kludge_tab_api::code_links::{parse_decision_target, parse_note_target};
+        if let Some((repo, path, symbol)) = parse_decision_target(target) {
+            if matches!(self.mode, Mode::Editing(_)) {
+                self.last_status =
+                    Some("finish the note being edited first (:wq / :q), then again".into());
+                return;
+            }
+            self.mode = Mode::Browse;
+            self.start_decision(&repo, &path, &symbol);
+            return;
+        }
+        if let Some((id, line)) = parse_note_target(target) {
+            if matches!(self.mode, Mode::Editing(_)) {
+                self.last_status = Some("finish the note being edited first (:wq / :q)".into());
+                return;
+            }
+            self.mode = Mode::Browse;
+            if !self.select_note_id(&id) {
+                // A note made since the last reload (another session).
+                self.reload();
+                if !self.select_note_id(&id) {
+                    self.last_status = Some(format!("no note {id}"));
+                    return;
+                }
+            }
+            self.focus = Pane::Detail;
+            let text = self
+                .detail
+                .as_ref()
+                .and_then(|d| d.body_md.lines().nth(line.saturating_sub(1) as usize))
+                .map(|l| l.trim().to_string())
+                .unwrap_or_default();
+            let title = self
+                .detail
+                .as_ref()
+                .map(|d| d.title.clone())
+                .unwrap_or_default();
+            if !text.is_empty()
+                && let Some(pane) = self.detail_front()
+            {
+                let doc = pane.doc.clone();
+                let _ = pane.view.search(&doc, &text);
+            }
+            self.last_status = Some(format!("-> {title} L{line}"));
+        }
+    }
+
+    /// The repo hub notes from the index's `kg/repos` (`force`: even when
+    /// none is newer than its note - a decision note changed), on a
+    /// thread: it embeds. The result lands in `poll` (`Msg::Hubs`).
+    pub(crate) fn refresh_hubs(&mut self, force: bool) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        let store = self.store.clone();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("kludge-notes-hubs".into())
+            .spawn(move || {
+                let hubs = index.hubs();
+                if hubs.is_empty() || !(force || crate::hubs::any_stale(&store, &hubs)) {
+                    return;
+                }
+                let n = crate::hubs::materialise(&store, &hubs);
+                if n > 0 {
+                    let _ = tx.send(Msg::Hubs(n));
+                }
+            });
     }
 
     /// `n`: a blank note, or a template picker when there are templates.
@@ -854,8 +1046,15 @@ impl NotesTab {
             KeyCode::Enter => {
                 let pick = t.cursor.checked_sub(1).and_then(|i| t.ids.get(i).cloned());
                 self.mode = Mode::Browse;
+                let decision = |tab: &Self, id: &str| {
+                    id == templates::BUILTIN_DECISION_ID
+                        || tab.details.get(id).is_some_and(|p| {
+                            p.title.eq_ignore_ascii_case(templates::DECISION_TITLE)
+                        })
+                };
                 match pick {
                     None => self.start_new(),
+                    Some(id) if decision(self, &id) => self.start_decision("", "", ""),
                     Some(id) => self.start_from_template(&id),
                 }
             }
@@ -890,6 +1089,9 @@ impl NotesTab {
         frame.render_widget(block, popup);
         let mut names = vec!["(blank)".to_string()];
         names.extend(t.ids.iter().map(|id| {
+            if id == templates::BUILTIN_DECISION_ID {
+                return "decision (built-in)".to_string();
+            }
             self.details
                 .get(id)
                 .map(|p| p.title.clone())
@@ -1029,7 +1231,23 @@ impl NotesTab {
             self.complete = None;
             return;
         };
-        let items = links::complete(&query, &titles, &files, 10);
+        let items = match query.split_once('#') {
+            // `[[file#`: the file's symbols from the index.
+            Some((target, sym_q)) => {
+                let parts = links::parse_link(target);
+                if links::looks_like_file(&parts.path) {
+                    let syms = self
+                        .code
+                        .as_ref()
+                        .map(|c| c.file_symbols(parts.repo.as_deref(), &parts.path))
+                        .unwrap_or_default();
+                    links::complete_symbols(target, sym_q, &syms, 10)
+                } else {
+                    Vec::new()
+                }
+            }
+            None => links::complete(&query, &titles, &files, 10),
+        };
         if items.is_empty() {
             self.complete = None;
             return;

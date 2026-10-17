@@ -166,6 +166,10 @@ pub struct NotesConfig {
     /// The category whose notes are templates (`n` offers them; the
     /// `daily` one seeds `<leader> d`).
     pub templates: String,
+    /// The category a decision note (the `decision` template, the
+    /// editor's `<leader> t d`, `kludge notes add --template decision`)
+    /// is filed under.
+    pub decisions_category: String,
 }
 
 impl Default for NotesConfig {
@@ -174,6 +178,7 @@ impl Default for NotesConfig {
             vault: String::new(),
             trash_days: 30,
             templates: "templates".into(),
+            decisions_category: "decisions".into(),
         }
     }
 }
@@ -558,6 +563,10 @@ pub struct EditorConfig {
     /// Rows the debug panel opens with (at least 6). `=` / `-` in a
     /// focused panel pane change it for the session.
     pub debug_panel_height: u16,
+    /// `2 notes`, dim, at the end of a definition line that notes link
+    /// (`[[repo:path#symbol]]`, the `notes/code_links` table). Off by
+    /// default.
+    pub note_links: bool,
 }
 
 /// `[editor] format_on_save`: off, on for every file, or on for the
@@ -632,6 +641,7 @@ impl Default for EditorConfig {
             cursor_column: false,
             textwidth: 80,
             debug_panel_height: 14,
+            note_links: false,
         }
     }
 }
@@ -1694,6 +1704,9 @@ textwidth          = 80
 # Rows the debug panel opens with (6 at least). = / - in a focused
 # panel pane grow / shrink it by 2 for the session.
 debug_panel_height = 14
+# `2 notes`, dim, after a definition line that notes link to
+# ([[repo:path#symbol]]); <leader> t n lists them, <leader> t d writes one.
+note_links         = false
 
 
 # Language servers (rust-analyzer, pyright, gopls, ...), one per
@@ -1747,6 +1760,9 @@ trash_days = 30
 # The category holding templates: `n` offers its notes ({{date}},
 # {{time}}, {{title}} expand); its `daily` note seeds `<leader> d`.
 templates = "templates"
+# The category decision notes (the `decision` template, <leader> t d in
+# the editor, `kludge notes add --template decision`) are filed under.
+decisions_category = "decisions"
 
 # Files tab - three-pane yazi-style explorer.
 [explorer]

@@ -75,9 +75,20 @@ is case-insensitive (`[[alpha]]` reaches `Alpha`). The forms:
 | `[[path/to/file.rs]]` | the file in the Editor - from the workspace root (the session's directory), or the one workspace file ending in that path |
 | `[[file.rs#fn_name]]` | the file at the line declaring `fn_name` (`fn` / `struct` / `enum` / `trait` / `type` / `const` / `class` / `def` / `function` / `interface` ...), else the first line naming it |
 
+| `[[repo:path#symbol]]` | the same in the named repo (`kludge:crates/kludge-dap/src/manager.rs#run_actor`): through the code index's symbol table (`!index` / `kludge kg index`), the path matched by its end; the repo is the indexed root's last segment |
+
 A note title always wins; a target that looks like a file name (an
 extension after the last dot, no spaces) and matches no note is a code
-link. `f` from the list follows the first link that resolves; `f` (or
+link. The `repo:` prefix is optional (a prefix before the first `/`
+ending in `:`, with no `.` or space - a title like `Decision: x` is
+still a title). A code link resolves through the code index's symbols
+first, the workspace file scan when the file isn't indexed. After `#`
+on a code link the `[[` autocomplete lists the file's symbols from the
+index.
+
+Every code link is also kept in the `notes/code_links` table (rebuilt
+whenever the notes change), which the Editor reads: `<leader> t n`
+there lists the notes linking the code under the cursor. `f` from the list follows the first link that resolves; `f` (or
 `gf`, vim's "go to file") in the detail follows the link under the
 cursor - or the nearest one on that line. A link that goes nowhere says
 why in the status (`no note titled X`, `no file x.rs`).
@@ -112,13 +123,69 @@ Related appears once it is in memory. A disabled embedder says so.
 ## The graph
 
 `G` (from the list) shows the note's neighbourhood as an indented tree,
-two levels deep: the note in the centre, its links out (`->`) and in
-(`<-`), and theirs, each with `(out N, in M)`; a link to a note that
-doesn't exist reads `(missing)`. `j` / `k` move, `Enter` selects that
-note in the list, `/` filters (rows whose title holds the text, and the
-rows leading to them; `Enter` keeps it, `Esc` clears), `Esc` / `G` go
-back. A terminal can't draw a force graph; this is the part of one you
-navigate by.
+two levels deep (`1` / `2` / `3` set the depth): the note in the centre
+(`* `), its links out (`-> `) and in (`<- `), and theirs, each with
+`(out N, in M)`. `@ ` is a repo hub note, `? ` a link to a note that
+doesn't exist (`(missing)`), and `# ` code - a `[[repo:path#symbol]]`
+target (`(line N)`, or `(not in the index)`), with its `uses`
+neighbours from the code index one level below it (`(uses)` / `(used
+by)`, ten each). `j` / `k` move, `Enter` selects a note in the list or
+opens a `#` row in the Editor at its line, `/` filters (rows whose
+title holds the text, and the rows leading to them; `Enter` keeps it,
+`Esc` clears), `Esc` / `G` go back. A terminal can't draw a force
+graph; this is the part of one you navigate by.
+
+## Decision notes
+
+`n` offers `decision` first (after `(blank)`): the built-in decision
+template -
+
+```
+# {{title}}
+
+## Context
+
+## Options considered
+
+## Decision
+
+## Consequences
+
+## Links
+{{links}}
+```
+
+- tagged `decision`, filed under `[notes] decisions_category`
+(`decisions`). A template of yours titled `decision` (in the templates
+category) replaces the built-in. `{{links}}` expands to the code links
+the note is made for: the Editor's `<leader> t d` fills in the symbol
+under its cursor (and tags `repo:<name>`); from the command line:
+
+```
+kludge notes add --title "Decision: one actor per adapter" \
+    --template decision --link kludge:crates/kludge-dap/src/manager.rs#run_actor
+```
+
+`kludge notes add --title <t> [--template <name>] [--link <l>]...
+[--tag <t>]... [--category <c>] [--body-file <f>|-]` makes one note
+and prints its id; `--body-file` replaces the template's text (`-`
+reads stdin; links the body lacks go under `## Links`). Through the
+server when one runs (its resident model embeds), else the store
+directly.
+
+## Repo hub notes
+
+After an index run (`!index`, `kludge kg index`, the upgrade pass, a
+branch change) each indexed repo has a generated note, `repo: <name>`
+(category `repos`, tags `repo:<name>` and `generated`, `@ ` in the list
+and the graph): its languages, layout, entry points, dependencies
+(`depends on: [[repo: web]]` for another indexed repo the manifest
+names) and decisions (every note tagged `decision` and `repo:<name>`,
+newest first). Everything from its `## Notes` heading on is yours and
+kept across runs; **everything above it is rewritten** by the next run
+- an edit there, in the tab or in the vault file (whose front matter
+says `generated: true`), is overwritten. A repo that is no longer
+indexed leaves its note as it was.
 
 ## Trash
 
@@ -131,8 +198,9 @@ longer ago than that when the tab starts (`0` = never).
 ## Templates and the daily note
 
 `[notes] templates = "templates"` names a category whose notes are
-templates (sub-categories count). With any, `n` opens a picker:
-`(blank)` first, then each template; `Enter` opens a new note made from
+templates (sub-categories count). `n` opens a picker: `(blank)` first,
+then `decision` (built in, unless you have your own - see Decision
+notes), then each template; `Enter` opens a new note made from
 it. `{{date}}` (`YYYY-MM-DD`), `{{time}}` (`HH:MM`) and `{{title}}`
 expand, in local time. A template whose title holds a placeholder
 (`Meeting {{date}}`) names the new note; otherwise it starts

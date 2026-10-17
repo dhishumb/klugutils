@@ -245,7 +245,10 @@ fn autocomplete_completes_titles_and_files() {
     f.tab.set_code_lookup(Arc::new(FakeCode {
         root: PathBuf::from("/ws"),
     }));
+    // `n` offers (blank) and the built-in decision template.
     press(&mut f.tab, KeyCode::Char('n'));
+    assert!(matches!(f.tab.mode, Mode::TemplatePick(_)));
+    press(&mut f.tab, KeyCode::Enter);
     assert!(matches!(f.tab.mode, Mode::Editing(_)));
     keys(&mut f.tab, "Go");
     keys(&mut f.tab, "see [[Ga");
@@ -347,7 +350,7 @@ fn g_opens_the_graph_and_enter_jumps() {
     let s = screen(&mut f.tab, 120, 40);
     assert!(s.contains("* Alpha  (out 3, in 1)"), "{s}");
     assert!(
-        s.contains("-> render.rs  (missing)"),
+        s.contains("# render.rs#draw_frame  (not in the index)"),
         "a code link is no note: {s}"
     );
     keys(&mut f.tab, "/gam\n");
@@ -730,4 +733,310 @@ fn the_editor_fills_the_tab_body() {
     assert_eq!(rows[19][0], '└', "{s}");
     assert_eq!(rows[19][59], '┘', "{s}");
     assert!(!s.contains("Zebra"), "the list is hidden: {s}");
+}
+
+// -- K2: decisions, code links, hubs, the graph's code rows ---------------
+
+fn code_link_rows(f: &Fx) -> Vec<kludge_tab_api::code_links::CodeLinkRow> {
+    kludge_tab_api::code_links::rows_from(
+        f.store
+            .kv
+            .iter(kludge_tab_api::code_links::TABLE, 0, usize::MAX)
+            .unwrap(),
+    )
+}
+
+fn code_link_gen(f: &Fx) -> u64 {
+    kludge_tab_api::code_links::decode_gen(
+        f.store
+            .kv
+            .get(
+                kludge_tab_api::code_links::TABLE,
+                kludge_tab_api::code_links::GEN_KEY,
+            )
+            .unwrap()
+            .as_deref(),
+    )
+}
+
+fn editor_text(tab: &NotesTab) -> String {
+    match &tab.mode {
+        Mode::Editing(e) => e.buffer.text(),
+        _ => panic!("not editing"),
+    }
+}
+
+/// `notes/code_links` follows a save and a trash; `_gen` moves only when
+/// the rows change.
+#[test]
+fn code_links_follow_a_save_and_a_trash() {
+    let mut f = fx(&[(
+        "a",
+        note(
+            "Alpha",
+            "x\nsee [[kludge:src/users.py#UserRepo.find]]\n",
+            None,
+        ),
+    )]);
+    let rows = code_link_rows(&f);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].repo.as_str(),
+            rows[0].path.as_str(),
+            rows[0].symbol.as_str()
+        ),
+        ("kludge", "src/users.py", "UserRepo.find")
+    );
+    assert_eq!(rows[0].refs[0].line, 2);
+    let g = code_link_gen(&f);
+    // A reload with nothing changed writes nothing.
+    press(&mut f.tab, KeyCode::Char('R'));
+    assert_eq!(code_link_gen(&f), g);
+    // A new note with a file link.
+    keys(&mut f.tab, "n\n");
+    keys(&mut f.tab, "Goalso [[users.py]]\x1b");
+    keys(&mut f.tab, ":wq\n");
+    assert!(
+        matches!(f.tab.mode, Mode::Browse),
+        "{:?}",
+        f.tab.last_status
+    );
+    assert_eq!(code_link_rows(&f).len(), 2);
+    assert!(code_link_gen(&f) > g);
+    // Trash Alpha: its row goes.
+    select(&mut f.tab, "Alpha");
+    press(&mut f.tab, KeyCode::Char('d'));
+    let rows = code_link_rows(&f);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, "users.py");
+}
+
+/// `open_target`: `new:decision:..` opens the template filled in;
+/// `note:<id>:<line>` shows that note at that line.
+#[test]
+fn open_target_makes_a_decision_and_opens_a_note_at_a_line() {
+    let mut f = fx(&three());
+    f.tab
+        .open_target("new:decision:kludge:src/users.py#UserRepo.find");
+    let text = editor_text(&f.tab);
+    assert!(
+        text.starts_with("---\ncategory: decisions\ntags: [decision, repo:kludge]\n---\n\n# Decision: UserRepo.find\n\n## Context\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("## Links\n- [[kludge:src/users.py#UserRepo.find]]"),
+        "{text}"
+    );
+    // The cursor sits under `## Context`.
+    let row = match &f.tab.mode {
+        Mode::Editing(e) => e.buffer.editor.cursor.row,
+        _ => unreachable!(),
+    };
+    assert_eq!(text.lines().nth(row - 1), Some("## Context"));
+    // A second target while editing is refused, nothing lost.
+    f.tab.open_target("note:a:2");
+    assert!(matches!(f.tab.mode, Mode::Editing(_)));
+    assert!(
+        f.tab
+            .last_status
+            .as_deref()
+            .unwrap()
+            .contains("finish the note")
+    );
+    keys(&mut f.tab, "itrade-off\x1b");
+    keys(&mut f.tab, ":wq\n");
+    let saved = f
+        .tab
+        .details
+        .values()
+        .find(|p| p.title == "Decision: UserRepo.find")
+        .expect("saved");
+    assert_eq!(saved.tags, vec!["decision", "repo:kludge"]);
+    assert_eq!(saved.category.as_deref(), Some("decisions"));
+    // Its code link is in the table.
+    assert!(
+        code_link_rows(&f)
+            .iter()
+            .any(|r| r.symbol == "UserRepo.find" && r.repo == "kludge")
+    );
+    // `note:<id>:<line>`: Alpha's line 3 (the code link), in the detail.
+    f.tab.raw = true;
+    f.tab.open_target("note:a:3");
+    assert_eq!(focused_title(&f.tab), "Alpha");
+    assert_eq!(f.tab.focus, Pane::Detail);
+    let cursor = f.tab.detail_front().map(|p| p.view.cursor);
+    assert_eq!(cursor, Some(2));
+    f.tab.open_target("note:nope:1");
+    assert_eq!(f.tab.last_status.as_deref(), Some("no note nope"));
+}
+
+/// `n` offers the built-in decision template first; a user's own
+/// `decision` template replaces it.
+#[test]
+fn n_offers_the_decision_template() {
+    let mut f = fx(&three());
+    press(&mut f.tab, KeyCode::Char('n'));
+    let s = screen(&mut f.tab, 100, 30);
+    assert!(
+        s.contains("(blank)") && s.contains("decision (built-in)"),
+        "{s}"
+    );
+    keys(&mut f.tab, "j\n");
+    let text = editor_text(&f.tab);
+    assert!(
+        text.contains("tags: [decision]") && text.contains("# Decision: Untitled"),
+        "{text}"
+    );
+    keys(&mut f.tab, ":q!\n");
+
+    let mut f = fx(&[(
+        "t",
+        note(
+            "decision",
+            "# {{title}}\n\nWhy:\n{{links}}\n",
+            Some("templates"),
+        ),
+    )]);
+    press(&mut f.tab, KeyCode::Char('n'));
+    let s = screen(&mut f.tab, 100, 30);
+    assert!(!s.contains("decision (built-in)"), "{s}");
+    keys(&mut f.tab, "j\n");
+    let text = editor_text(&f.tab);
+    assert!(
+        text.contains("Why:") && text.contains("category: decisions"),
+        "{text}"
+    );
+}
+
+/// The graph through the tab: `#` and `@` rows, `1` / `2` / `3` set the
+/// depth (claimed while the graph is up), `Enter` on `#` opens the Editor.
+#[test]
+fn the_graph_shows_code_and_hub_rows_and_takes_the_depth_keys() {
+    let mut f = fx(&[
+        (
+            "d",
+            note(
+                "Decision: retry",
+                "[[kludge:src/dap.rs#run_actor]] in [[repo: kludge]]",
+                None,
+            ),
+        ),
+        ("h", {
+            let mut h = note("repo: kludge", "## Notes\n", Some("repos"));
+            h.tags = vec!["repo:kludge".into(), "generated".into()];
+            h
+        }),
+    ]);
+    f.tab
+        .set_code_lookup(Arc::new(crate::graph::tests::FakeIndex));
+    // The hub is marked in the list.
+    let s = screen(&mut f.tab, 120, 30);
+    assert!(s.contains("@ [repos] repo: kludge"), "{s}");
+    select(&mut f.tab, "Decision: retry");
+    assert!(!f.tab.claims_digit_key('1'), "the list: digits jump tabs");
+    press(&mut f.tab, KeyCode::Char('G'));
+    assert!(f.tab.claims_digit_key('1') && f.tab.claims_digit_key('3'));
+    assert!(!f.tab.claims_digit_key('4'));
+    let s = screen(&mut f.tab, 120, 30);
+    assert!(s.contains("graph | depth 2 (1-3)"), "{s}");
+    assert!(
+        s.contains("# kludge:src/dap.rs#run_actor  (line 40)"),
+        "{s}"
+    );
+    assert!(s.contains("# kludge:src/dap.rs#spawn  (uses)"), "{s}");
+    assert!(s.contains("@ repo: kludge  (out 0, in 1)"), "{s}");
+    press(&mut f.tab, KeyCode::Char('1'));
+    let s = screen(&mut f.tab, 120, 30);
+    assert!(
+        s.contains("graph | depth 1") && !s.contains("(uses)"),
+        "{s}"
+    );
+    press(&mut f.tab, KeyCode::Char('2'));
+    keys(&mut f.tab, "j\n");
+    match f.tab.take_pending_action() {
+        Some(TabAction::OpenAt { path, line, .. }) => {
+            assert_eq!(path, PathBuf::from("/src/kludge/src/dap.rs"));
+            assert_eq!(line, Some(40));
+        }
+        other => panic!("expected OpenAt, got {}", other.is_some()),
+    }
+    // Enter on the hub row selects it.
+    keys(&mut f.tab, "jjj\n");
+    assert!(matches!(f.tab.mode, Mode::Browse));
+    assert_eq!(focused_title(&f.tab), "repo: kludge");
+}
+
+/// The `?` modal lists the K2 keys and forms.
+#[test]
+fn help_lists_the_k2_keys() {
+    let f = fx(&three());
+    let mut all = String::new();
+    for s in f.tab.help_sections() {
+        for (k, d) in s.bindings {
+            all.push_str(&format!("{k} {d}\n"));
+        }
+    }
+    for rows in [crate::NOTES_GRAPH_HERE, crate::NOTES_TEMPLATE_HERE] {
+        for (k, _, d) in rows {
+            all.push_str(&format!("{k} {d}\n"));
+        }
+    }
+    for want in [
+        "[[repo:path#symbol]] A repo-qualified code link",
+        "[[file# (editing)",
+        "n -> decision",
+        "<leader> t d (Editor)",
+        "<leader> t n (Editor)",
+        "@ repo: <name>",
+        "1 / 2 / 3 How many levels",
+        "Enter A note: select it in the list; a # code row",
+        "then decision (built-in",
+        "kludge notes add --title <t>",
+    ] {
+        assert!(all.contains(want), "help lacks `{want}`:\n{all}");
+    }
+}
+
+/// A code lookup whose index knows two symbols of `src/dap.rs`.
+struct SymbolsFake;
+
+impl CodeLookup for SymbolsFake {
+    fn files(&self) -> Vec<String> {
+        vec!["src/dap.rs".into()]
+    }
+    fn resolve_file(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+    fn symbol_line(&self, _: &Path, _: &str) -> Option<u32> {
+        None
+    }
+    fn related(&self, _: &[f32], _: usize) -> Vec<CodeHit> {
+        Vec::new()
+    }
+    fn file_symbols(&self, repo: Option<&str>, path: &str) -> Vec<String> {
+        if repo == Some("kludge") && path == "src/dap.rs" {
+            vec!["Manager".into(), "Manager.run_actor".into()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// `[[repo:file#` in the editor lists the file's symbols from the index;
+/// `Enter` completes the link.
+#[test]
+fn autocomplete_lists_a_files_symbols_after_the_hash() {
+    let mut f = fx(&three());
+    f.tab.set_code_lookup(Arc::new(SymbolsFake));
+    keys(&mut f.tab, "n\n");
+    keys(&mut f.tab, "Go[[kludge:src/dap.rs#run");
+    let c = f.tab.complete.as_ref().expect("the popup is up");
+    assert_eq!(c.items, vec!["kludge:src/dap.rs#Manager.run_actor"]);
+    press(&mut f.tab, KeyCode::Enter);
+    assert!(
+        editor_text(&f.tab).contains("[[kludge:src/dap.rs#Manager.run_actor]]"),
+        "{}",
+        editor_text(&f.tab)
+    );
 }

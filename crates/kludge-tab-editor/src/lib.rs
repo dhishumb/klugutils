@@ -45,6 +45,7 @@ use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
 mod gutter_git;
 mod lsp_ui;
+mod note_links;
 mod pass2;
 mod preview;
 use daily::{EDITOR_BLOCK_HERE, EDITOR_LSP_PICKER_HERE, EDITOR_RENAME_HERE, prep, same_line};
@@ -332,6 +333,8 @@ pub struct EditorTab {
     global_marks: BTreeMap<char, JumpLoc>,
     /// The references / symbols / diagnostics picker, when open.
     picker: Option<Picker>,
+    /// `notes/code_links` as read (`<leader> t n`, `[editor] note_links`).
+    notes: note_links::NoteLinks,
     /// `<leader> r n`: the new name being typed, prefilled.
     rename_prompt: Option<String>,
     /// Two-stage chord state: true after `<leader> r` (LSP).
@@ -834,6 +837,7 @@ impl EditorTab {
             pending_count: None,
             use_trash: true,
             textwidth: config.editor.textwidth,
+            notes: note_links::NoteLinks::new(config.editor.note_links),
         };
         tab.refresh_breakpoint_markers();
         tab
@@ -2256,6 +2260,8 @@ impl Tab for EditorTab {
         let preview = self.sync_preview();
         // Pass 2: git signs / blame, inlay hints, the comment agent.
         let pass2 = self.poll_pass2();
+        // `[editor] note_links`: the table's generation, once a second.
+        let notes = self.poll_note_links();
         // Redraw if a jump or a cross-session edit landed, or while
         // async work is live: a running debug session streams events
         // that need repainting, so keep drawing while it's active. An
@@ -2270,6 +2276,7 @@ impl Tab for EditorTab {
             || folds
             || preview
             || pass2
+            || notes
             || self.dap_session.is_some()
             || self.comment_job.is_some()
     }
@@ -2298,6 +2305,7 @@ impl Tab for EditorTab {
         self.trim_trailing = config.editor.trim_trailing;
         self.theme = kludge_buffer::syntax::theme_named(&config.editor.theme).unwrap_or_default();
         self.git_signs = config.editor.git_signs;
+        self.set_note_links(config.editor.note_links);
         self.textwidth = config.editor.textwidth;
         if config.editor.debug_panel_height != self.dap_panel_height_cfg {
             self.dap_panel_height_cfg = config.editor.debug_panel_height;
@@ -2478,7 +2486,18 @@ impl Tab for EditorTab {
         if let Some(p) = self.picker.as_mut() {
             match p.handle_key(key) {
                 PickOutcome::Consumed => {}
-                PickOutcome::Close => self.picker = None,
+                PickOutcome::Close => {
+                    self.picker = None;
+                    self.notes.picking = false;
+                }
+                // `<leader> t n`'s list: the Notes tab at that note.
+                PickOutcome::Jump(it)
+                    if std::mem::take(&mut self.notes.picking)
+                        && it.path.to_string_lossy().starts_with("note:") =>
+                {
+                    self.picker = None;
+                    self.open_note_pick(&it);
+                }
                 PickOutcome::Jump(it) => {
                     self.picker = None;
                     if let Some(here) = self.here_loc() {
@@ -2585,6 +2604,10 @@ impl Tab for EditorTab {
                 KeyCode::Char('f') => self.comment_request(true),
                 KeyCode::Char('a') => self.send_selection(false),
                 KeyCode::Char('t') => self.send_selection(true),
+                // K2: a decision note for the symbol here / the notes
+                // linking it (`note_links.rs`).
+                KeyCode::Char('d') => self.decision_here(),
+                KeyCode::Char('n') => self.notes_here(),
                 KeyCode::Esc => self.set_status("test/ship cancelled".into(), StatusKind::Info),
                 _ => self.set_status("test/ship cancelled".into(), StatusKind::Info),
             }
@@ -3443,6 +3466,14 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
+                title: "Editor - notes about the code",
+                bindings: vec![
+                    ("<leader> t d", "A decision note for the symbol under the cursor (the innermost: a method before its class; the file when none): the Notes tab opens the decision template with [[repo:path#symbol]] filled in, tagged decision and repo:<name>"),
+                    ("<leader> t n", "The notes linking the symbol under the cursor, then its file (the notes/code_links table the Notes tab writes); Enter opens the note at the linking line"),
+                    ("[editor] note_links", "true: `2 notes`, dim, at the end of a linked definition line (looked up on open and when the notes change, never per keystroke; line blame takes the slot while on)"),
+                ],
+            },
+            HelpSection {
                 title: "Editor - insert-mode aids",
                 bindings: vec![
                     (
@@ -3826,6 +3857,16 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Add / subtract 1 (5 <leader> = adds 5): decimal, hex, binary",
     ),
     ("<leader> ,", "buffers", "Buffer picker, last used first"),
+    (
+        "<leader> t d",
+        "decision note",
+        "A decision note in the Notes tab for the symbol under the cursor (the file when none), its [[repo:path#symbol]] link filled in",
+    ),
+    (
+        "<leader> t n",
+        "notes here",
+        "The notes linking the symbol under the cursor, then its file, in a picker; Enter opens one at its line",
+    ),
     (
         "<leader> t c / t f",
         "comment",
@@ -4257,6 +4298,8 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("t p", "ship through a PR"),
     ("t a", "selection to chat"),
     ("t t", "selection to terminal"),
+    ("t d", "decision note here"),
+    ("t n", "notes linking here"),
 ];
 
 
@@ -4280,7 +4323,7 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
 const LEADER_GROUPS: &[(&str, &str)] = &[
     ("w", "workspace"),
     ("d", "debug"),
-    ("t", "test"),
+    ("t", "test / notes"),
     ("r", "lsp"),
     ("m", "markdown"),
     ("g", "git"),
@@ -4340,7 +4383,7 @@ impl EditorTab {
                 // `TabAction::RunChatCommand`.
                 self.leader_t_pending = true;
                 self.set_status(
-                    "test/ship: s tests + format | p ship via PR | c / f comment code / file | a / t selection to chat / terminal | Esc".into(),
+                    "test/ship: s tests + format | p ship via PR | c / f comment code / file | a / t selection to chat / terminal | d decision note | n notes here | Esc".into(),
                     StatusKind::Info,
                 );
                 true
@@ -8052,7 +8095,7 @@ mod which_key_tests {
         let w = sheet.entries.iter().find(|e| e.key == "w").unwrap();
         assert!(w.prefix && w.desc == "+workspace", "{w:?}");
         let t = sheet.entries.iter().find(|e| e.key == "t").unwrap();
-        assert!(t.prefix && t.desc == "+test", "{t:?}");
+        assert!(t.prefix && t.desc == "+test / notes", "{t:?}");
         // And an action key is not.
         assert!(!sheet.entries.iter().find(|e| e.key == "c").unwrap().prefix);
     }
@@ -8081,7 +8124,7 @@ mod which_key_tests {
         let sheet = leader_sheet(' ', false, leader_level(false, false, false, true).unwrap());
         assert_eq!(sheet.level, "leader/t");
         let ks = keys(&sheet);
-        for want in ["s", "c", "f", "p", "a", "t"] {
+        for want in ["s", "c", "f", "p", "a", "t", "d", "n"] {
             assert!(ks.contains(&want), "`t {want}` missing from {ks:?}");
         }
     }

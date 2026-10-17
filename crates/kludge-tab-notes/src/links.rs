@@ -7,21 +7,56 @@
 //! otherwise a target that looks like a file name is a code link,
 //! resolved through the [`CodeLookup`] (the indexed / workspace files,
 //! then the symbol's declaration line).
+//!
+//! A code link may name its repo: `[[kludge:crates/x/src/lib.rs#run]]`
+//! (K2). The prefix before the first `:` is the repo when it comes before
+//! any `/`, holds no `.` or space and the text after the `:` doesn't
+//! start with a space (so a note titled `Decision: x` is still a title).
+//! A note title still wins; then the code index's symbol table
+//! ([`CodeLookup::symbol_in_index`]); the workspace walk is the fallback
+//! for an unindexed file.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use kludge_agents::index::Index;
 use kludge_storage::VectorStore;
 
 /// The parts of one `[[...]]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LinkParts {
-    /// The note title or file path (trimmed).
+    /// The note title or file path (trimmed), the repo prefix included.
     pub target: String,
     /// After `#`: a heading (note) or a symbol (code).
     pub anchor: Option<String>,
     /// After `|`: the text shown instead.
     pub alias: Option<String>,
+    /// The `repo:` prefix of a code link (`kludge` in `kludge:src/a.rs`).
+    pub repo: Option<String>,
+    /// The code target without its repo prefix (`target` when none).
+    pub path: String,
+}
+
+/// `(repo, rest)` of a link target: the repo prefix when the text before
+/// the first `:` comes before any `/`, is non-empty, holds no `.` or
+/// whitespace, and the text after it is non-empty and doesn't start with
+/// whitespace.
+pub(crate) fn split_repo(target: &str) -> (Option<String>, &str) {
+    let Some(colon) = target.find(':') else {
+        return (None, target);
+    };
+    let (head, rest) = (&target[..colon], &target[colon + 1..]);
+    let ok = !head.is_empty()
+        && !head.contains(['/', '.', '\\'])
+        && !head.chars().any(char::is_whitespace)
+        && !rest.is_empty()
+        && !rest.starts_with(char::is_whitespace)
+        && target.find('/').is_none_or(|slash| colon < slash);
+    if ok {
+        (Some(head.to_string()), rest)
+    } else {
+        (None, target)
+    }
 }
 
 /// Split the inside of `[[...]]` into target, `#anchor`, `|alias`.
@@ -34,10 +69,15 @@ pub(crate) fn parse_link(inner: &str) -> LinkParts {
         Some((t, a)) => (t, Some(a.trim().to_string()).filter(|a| !a.is_empty())),
         None => (main, None),
     };
+    let target = target.trim().to_string();
+    let (repo, path) = split_repo(&target);
+    let path = path.to_string();
     LinkParts {
-        target: target.trim().to_string(),
+        target,
         anchor,
         alias,
+        repo,
+        path,
     }
 }
 
@@ -131,11 +171,21 @@ pub(crate) fn resolve(
             heading: parts.anchor,
         };
     }
-    if looks_like_file(&parts.target) {
+    if looks_like_file(&parts.path) {
         let Some(code) = code else {
             return Resolved::Unresolved(format!("no workspace to find {}", parts.target));
         };
-        let Some(path) = code.resolve_file(&parts.target) else {
+        // The symbol table first (repo-qualified or not), then the file
+        // itself in a named repo's indexed root.
+        let sym = parts.anchor.as_deref().unwrap_or("");
+        if let Some((path, line)) = code.symbol_in_index(parts.repo.as_deref(), &parts.path, sym) {
+            return Resolved::Code {
+                path,
+                line: (line > 0).then_some(line),
+            };
+        }
+        // The workspace walk: an unindexed file.
+        let Some(path) = code.resolve_file(&parts.path) else {
             return Resolved::Unresolved(format!("no file {}", parts.target));
         };
         let line = parts
@@ -145,6 +195,49 @@ pub(crate) fn resolve(
         return Resolved::Code { path, line };
     }
     Resolved::Unresolved(format!("no note titled {}", parts.target))
+}
+
+/// A code link's `(repo, path, symbol)` as written (`repo` / `symbol`
+/// empty when absent), or `None` when `inner` isn't one: it names a
+/// note in `titles` (lowercased) or doesn't look like a file.
+pub(crate) fn code_link(
+    inner: &str,
+    titles: &std::collections::HashSet<String>,
+) -> Option<(String, String, String)> {
+    let p = parse_link(inner);
+    if p.target.is_empty() || titles.contains(&p.target.to_lowercase()) {
+        return None;
+    }
+    if !looks_like_file(&p.path) {
+        return None;
+    }
+    Some((
+        p.repo.unwrap_or_default(),
+        p.path,
+        p.anchor.unwrap_or_default(),
+    ))
+}
+
+/// One code symbol a graph row stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeNode {
+    /// The repo's name (its root's last segment).
+    pub repo: String,
+    /// Repo-relative.
+    pub path: String,
+    /// The qualname; empty for the file itself.
+    pub symbol: String,
+    /// The file, absolute.
+    pub abs: PathBuf,
+    /// 1-based declaration line (1 for a file).
+    pub line: u32,
+}
+
+impl CodeNode {
+    /// `repo:path#symbol`, as a link writes it.
+    pub fn label(&self) -> String {
+        kludge_tab_api::code_links::link_text(&self.repo, &self.path, &self.symbol)
+    }
 }
 
 /// One related code chunk.
@@ -174,6 +267,50 @@ pub trait CodeLookup: Send + Sync {
     fn symbol_line(&self, path: &Path, symbol: &str) -> Option<u32>;
     /// The coder index's chunks nearest `embedding`, best first.
     fn related(&self, embedding: &[f32], k: usize) -> Vec<CodeHit>;
+    /// Where `symbol` of `path` (matched by suffix) is declared, from the
+    /// code index's symbol table: the absolute file and the 1-based line.
+    /// `repo` narrows to the root of that name (or canonical path). An
+    /// empty `symbol` asks for the file in `repo`'s root (line 0).
+    fn symbol_in_index(
+        &self,
+        _repo: Option<&str>,
+        _path: &str,
+        _symbol: &str,
+    ) -> Option<(PathBuf, u32)> {
+        None
+    }
+    /// The qualnames the index knows in `path` (the `[[file#` autocomplete).
+    fn file_symbols(&self, _repo: Option<&str>, _path: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// The symbol a code link names, as a graph node.
+    fn code_node(&self, _repo: Option<&str>, _path: &str, _symbol: &str) -> Option<CodeNode> {
+        None
+    }
+    /// The `uses` neighbours of `node`: `(what it uses, what uses it)`, at
+    /// most `cap` each, heaviest first.
+    fn uses(&self, _node: &CodeNode, _cap: usize) -> (Vec<CodeNode>, Vec<CodeNode>) {
+        (Vec::new(), Vec::new())
+    }
+}
+
+/// Whether the canonical `root` is the repo a link names: its last
+/// segment, or the path itself.
+pub(crate) fn repo_matches(root: &str, repo: &str) -> bool {
+    root == repo
+        || Path::new(root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(repo))
+}
+
+/// The last segment of a canonical root.
+pub(crate) fn repo_name(root: &str) -> String {
+    Path::new(root)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(root)
+        .to_string()
 }
 
 /// The default [`CodeLookup`]: files under the session's workspace root
@@ -184,7 +321,15 @@ pub struct WorkspaceCode {
     vec: Arc<dyn VectorStore>,
     files: Arc<Mutex<Option<Vec<String>>>>,
     walking: Mutex<bool>,
+    /// The shared code index (symbols, `uses` edges); `None` in a build
+    /// or test without one.
+    index: Option<Arc<Index>>,
+    /// The last `file_symbols` answer, by `(repo, path)`: typing after
+    /// `[[file#` narrows in memory.
+    sym_cache: SymCache,
 }
+
+type SymCache = Mutex<Option<((Option<String>, String), Vec<String>)>>;
 
 /// Most files the workspace walk keeps.
 const WALK_CAP: usize = 20_000;
@@ -197,7 +342,62 @@ impl WorkspaceCode {
             vec,
             files: Arc::new(Mutex::new(None)),
             walking: Mutex::new(false),
+            index: None,
+            sym_cache: Mutex::new(None),
         }
+    }
+
+    /// With the code index (symbols for code links, `uses` edges).
+    pub fn with_index(mut self, index: Option<Arc<Index>>) -> Self {
+        self.index = index;
+        self
+    }
+
+    /// The indexed root a link's `repo` (or, without one, the file at
+    /// `path`) points into, and `path` relative to it.
+    fn root_for(&self, index: &Index, repo: Option<&str>, path: &str) -> Option<(String, String)> {
+        let roots = index.indexed_roots();
+        let rel = path.trim_start_matches("./");
+        for r in &roots {
+            let rs = r.display().to_string();
+            if repo.is_some_and(|name| !repo_matches(&rs, name)) {
+                continue;
+            }
+            if Path::new(rel).is_absolute() {
+                if let Ok(x) = Path::new(rel).strip_prefix(r) {
+                    return Some((rs, x.to_string_lossy().replace('\\', "/")));
+                }
+                continue;
+            }
+            if r.join(rel).is_file() {
+                return Some((rs, rel.to_string()));
+            }
+        }
+        // A bare file name: the workspace walk's answer, if it sits in a root.
+        let abs = self.resolve_file(rel)?;
+        let abs = kludge_agents::index::canonical_root(&abs);
+        roots.iter().find_map(|r| {
+            let rs = r.display().to_string();
+            if repo.is_some_and(|name| !repo_matches(&rs, name)) {
+                return None;
+            }
+            let x = abs.strip_prefix(r).ok()?;
+            Some((rs, x.to_string_lossy().replace('\\', "/")))
+        })
+    }
+
+    fn best_symbol(
+        index: &Index,
+        repo: Option<&str>,
+        path: &str,
+        symbol: &str,
+    ) -> Option<kludge_kg::Symbol> {
+        index
+            .symbol(None, &format!("{path}#{symbol}"))
+            .into_iter()
+            .filter(|s| repo.is_none_or(|r| repo_matches(&s.repo, r)))
+            .filter(|s| kludge_tab_api::code_links::path_matches(path, &s.path))
+            .min_by_key(|s| (s.qualname != symbol, s.path.len(), s.start))
     }
 
     fn start_walk(&self) {
@@ -272,6 +472,76 @@ impl CodeLookup for WorkspaceCode {
         find_symbol(&text, symbol)
     }
 
+    fn symbol_in_index(
+        &self,
+        repo: Option<&str>,
+        path: &str,
+        symbol: &str,
+    ) -> Option<(PathBuf, u32)> {
+        let index = self.index.as_ref()?;
+        if symbol.is_empty() {
+            // The file in a named repo's root.
+            repo?;
+            let (root, rel) = self.root_for(index, repo, path)?;
+            let abs = Path::new(&root).join(rel);
+            return abs.is_file().then_some((abs, 0));
+        }
+        let s = Self::best_symbol(index, repo, path, symbol)?;
+        Some((Path::new(&s.repo).join(&s.path), s.start))
+    }
+
+    fn file_symbols(&self, repo: Option<&str>, path: &str) -> Vec<String> {
+        let Some(index) = self.index.as_ref() else {
+            return Vec::new();
+        };
+        let key = (repo.map(str::to_string), path.to_string());
+        let mut cache = self.sym_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, v)) = cache.as_ref()
+            && *k == key
+        {
+            return v.clone();
+        }
+        let syms: Vec<String> = match self.root_for(index, repo, path) {
+            Some((root, rel)) => index
+                .symbols_in(&root, &rel)
+                .into_iter()
+                .map(|s| s.qualname)
+                .collect(),
+            None => Vec::new(),
+        };
+        *cache = Some((key, syms.clone()));
+        syms
+    }
+
+    fn code_node(&self, repo: Option<&str>, path: &str, symbol: &str) -> Option<CodeNode> {
+        let index = self.index.as_ref()?;
+        if symbol.is_empty() {
+            let (root, rel) = self.root_for(index, repo, path)?;
+            return Some(CodeNode {
+                repo: repo_name(&root),
+                abs: Path::new(&root).join(&rel),
+                path: rel,
+                symbol: String::new(),
+                line: 1,
+            });
+        }
+        let s = Self::best_symbol(index, repo, path, symbol)?;
+        Some(CodeNode {
+            repo: repo_name(&s.repo),
+            abs: Path::new(&s.repo).join(&s.path),
+            path: s.path,
+            symbol: s.qualname,
+            line: s.start,
+        })
+    }
+
+    fn uses(&self, node: &CodeNode, cap: usize) -> (Vec<CodeNode>, Vec<CodeNode>) {
+        match self.index.as_ref() {
+            Some(index) => index_uses(index, node, cap),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
     fn related(&self, embedding: &[f32], k: usize) -> Vec<CodeHit> {
         let table = kludge_agents::index::INDEX_TABLES[0];
         self.vec
@@ -294,6 +564,56 @@ impl CodeLookup for WorkspaceCode {
             })
             .collect()
     }
+}
+
+/// The `uses` neighbours of `node` in `index` (see [`CodeLookup::uses`]).
+pub(crate) fn index_uses(
+    index: &Index,
+    node: &CodeNode,
+    cap: usize,
+) -> (Vec<CodeNode>, Vec<CodeNode>) {
+    // The node's canonical root: its absolute file minus its path.
+    let abs = node.abs.to_string_lossy();
+    let root = abs
+        .strip_suffix(node.path.as_str())
+        .map(|r| r.trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    let id = kludge_kg::SymbolId {
+        repo: root,
+        path: node.path.clone(),
+        qualname: node.symbol.clone(),
+    };
+    let to_node = |sid: &kludge_kg::SymbolId| -> CodeNode {
+        let line = if sid.qualname.is_empty() {
+            1
+        } else {
+            index
+                .symbol(Some(&sid.repo), &format!("{}#{}", sid.path, sid.qualname))
+                .into_iter()
+                .find(|s| s.path == sid.path && s.qualname == sid.qualname)
+                .map_or(1, |s| s.start)
+        };
+        CodeNode {
+            repo: repo_name(&sid.repo),
+            path: sid.path.clone(),
+            symbol: sid.qualname.clone(),
+            abs: Path::new(&sid.repo).join(&sid.path),
+            line,
+        }
+    };
+    let out = index
+        .edges_out(&id, kludge_kg::USES)
+        .iter()
+        .take(cap)
+        .map(|e| to_node(&e.dst))
+        .collect();
+    let inn = index
+        .edges_in(&id, kludge_kg::USES)
+        .iter()
+        .take(cap)
+        .map(|e| to_node(&e.src))
+        .collect();
+    (out, inn)
 }
 
 /// `target` under `root`: the exact relative (or absolute) path when it
@@ -373,6 +693,40 @@ pub(crate) fn open_link_prefix(line: &str, col: usize) -> Option<(usize, String)
     }
     let start_col = before[..open + 2].chars().count();
     Some((start_col, after.to_string()))
+}
+
+/// Up to `limit` completions after `[[<target>#<query>`: the symbols
+/// (`syms`) starting with `query` (the qualname or its last part), then
+/// those holding it, each as `<target>#<symbol>`.
+pub(crate) fn complete_symbols(
+    target: &str,
+    query: &str,
+    syms: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let q = query.to_lowercase();
+    let mut ranked: Vec<(u8, &String)> = syms
+        .iter()
+        .filter_map(|s| {
+            let l = s.to_lowercase();
+            let short = l.rsplit('.').next().unwrap_or(&l);
+            if q.is_empty() || l.starts_with(&q) || short.starts_with(&q) {
+                Some((0, s))
+            } else if l.contains(&q) {
+                Some((1, s))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ranked.sort_by_key(|(r, _)| *r);
+    let mut seen = std::collections::BTreeSet::new();
+    ranked
+        .into_iter()
+        .filter(|(_, s)| seen.insert((*s).clone()))
+        .take(limit)
+        .map(|(_, s)| format!("{target}#{s}"))
+        .collect()
 }
 
 /// Up to `limit` completions for `query`: note titles first, then file
@@ -564,6 +918,183 @@ mod tests {
         assert_eq!(open_link_prefix("a [[Al", 6), Some((4, "Al".into())));
         assert_eq!(open_link_prefix("a [[Al]] b", 10), None);
         assert_eq!(open_link_prefix("plain", 5), None);
+    }
+
+    /// A fake symbol table: `kludge:crates/dap/src/manager.rs#run_actor`
+    /// at line 40, on top of the workspace fake.
+    struct FakeIndexed(FakeCode);
+
+    impl CodeLookup for FakeIndexed {
+        fn files(&self) -> Vec<String> {
+            self.0.files()
+        }
+        fn resolve_file(&self, target: &str) -> Option<PathBuf> {
+            self.0.resolve_file(target)
+        }
+        fn symbol_line(&self, path: &Path, symbol: &str) -> Option<u32> {
+            self.0.symbol_line(path, symbol)
+        }
+        fn related(&self, _: &[f32], _: usize) -> Vec<CodeHit> {
+            Vec::new()
+        }
+        fn symbol_in_index(
+            &self,
+            repo: Option<&str>,
+            path: &str,
+            symbol: &str,
+        ) -> Option<(PathBuf, u32)> {
+            let file = "crates/dap/src/manager.rs";
+            let here = repo.is_none_or(|r| r == "kludge")
+                && kludge_tab_api::code_links::path_matches(path, file);
+            match symbol {
+                "run_actor" if here => Some((PathBuf::from("/src/kludge").join(file), 40)),
+                "" if here && repo.is_some() => Some((PathBuf::from("/src/kludge").join(file), 0)),
+                _ => None,
+            }
+        }
+    }
+
+    /// K2: repo-qualified links resolve through the symbol table; a note
+    /// title still wins; an unindexed file falls back to the workspace.
+    #[test]
+    fn repo_qualified_links_resolve_through_the_index() {
+        assert_eq!(
+            split_repo("kludge:crates/a.rs"),
+            (Some("kludge".into()), "crates/a.rs")
+        );
+        assert_eq!(split_repo("kludge:a.rs"), (Some("kludge".into()), "a.rs"));
+        assert_eq!(split_repo("Decision: x"), (None, "Decision: x"));
+        assert_eq!(split_repo("a/b:c.rs"), (None, "a/b:c.rs"));
+        assert_eq!(split_repo("v1.2:x.rs"), (None, "v1.2:x.rs"));
+        let p = parse_link("kludge:crates/dap/src/manager.rs#run_actor|the loop");
+        assert_eq!(p.repo.as_deref(), Some("kludge"));
+        assert_eq!(p.path, "crates/dap/src/manager.rs");
+        assert_eq!(p.target, "kludge:crates/dap/src/manager.rs");
+        let code = FakeIndexed(fake());
+        let code: Option<&dyn CodeLookup> = Some(&code);
+        let notes = vec![("n1".to_string(), "kludge:notes.md".to_string())];
+        let at = |line| Resolved::Code {
+            path: PathBuf::from("/src/kludge/crates/dap/src/manager.rs"),
+            line,
+        };
+        assert_eq!(
+            resolve("kludge:crates/dap/src/manager.rs#run_actor", &notes, code),
+            at(Some(40))
+        );
+        // Without the repo, by a path suffix.
+        assert_eq!(resolve("manager.rs#run_actor", &notes, code), at(Some(40)));
+        // The file itself in the named repo.
+        assert_eq!(
+            resolve("kludge:crates/dap/src/manager.rs", &notes, code),
+            at(None)
+        );
+        // Another repo: not in the index, not in the workspace.
+        assert!(matches!(
+            resolve("web:crates/dap/src/manager.rs#run_actor", &notes, code),
+            Resolved::Unresolved(_)
+        ));
+        // The workspace fallback for an unindexed file.
+        assert_eq!(
+            resolve("lib.rs#render_list", &notes, code),
+            Resolved::Code {
+                path: PathBuf::from("/ws/src/lib.rs"),
+                line: Some(4)
+            }
+        );
+        // A note titled like a repo link is a note link.
+        assert_eq!(
+            resolve("kludge:notes.md", &notes, code),
+            Resolved::Note {
+                id: "n1".into(),
+                heading: None
+            }
+        );
+        let titles: std::collections::HashSet<String> = ["kludge:notes.md".to_string()].into();
+        assert_eq!(code_link("kludge:notes.md", &titles), None);
+        assert_eq!(
+            code_link("kludge:src/a.rs#f|x", &titles),
+            Some(("kludge".into(), "src/a.rs".into(), "f".into()))
+        );
+        assert_eq!(code_link("Alpha", &titles), None);
+    }
+
+    #[test]
+    fn symbols_complete_after_the_hash() {
+        let syms = vec![
+            "UserRepo".to_string(),
+            "UserRepo.find".to_string(),
+            "load_user".to_string(),
+        ];
+        assert_eq!(
+            complete_symbols("app/users.py", "fi", &syms, 10),
+            vec!["app/users.py#UserRepo.find"]
+        );
+        assert_eq!(
+            complete_symbols("k:a.py", "user", &syms, 10),
+            vec![
+                "k:a.py#UserRepo",
+                "k:a.py#UserRepo.find",
+                "k:a.py#load_user"
+            ]
+        );
+    }
+
+    /// `WorkspaceCode` over a real index: the symbol table, a file's
+    /// symbols, the `uses` edges.
+    #[test]
+    fn workspace_code_reads_a_real_index() {
+        let base = std::env::temp_dir().join(format!("kludge-notes-kg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("myrepo");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(
+            root.join("app/users.py"),
+            "def load_user(id):\n    return id\n\n\nclass UserRepo:\n    def find(self, id):\n        return load_user(id)\n",
+        )
+        .unwrap();
+        let db = Arc::new(kludge_storage::SqliteStore::open(base.join("kludge.db")).unwrap());
+        let index = Arc::new(Index::new(
+            db.clone(),
+            db.clone(),
+            Arc::new(kludge_kg::HashEmbedder),
+            kludge_config::CoderIndexConfig::default(),
+        ));
+        index.index_repo(&root).unwrap();
+        let code = WorkspaceCode::new(root.clone(), db.clone()).with_index(Some(index));
+        let canon = kludge_agents::index::canonical_root(&root);
+        let (path, line) = code
+            .symbol_in_index(Some("myrepo"), "app/users.py", "UserRepo.find")
+            .expect("in the index");
+        assert_eq!(path, canon.join("app/users.py"));
+        assert_eq!(line, 6);
+        assert_eq!(
+            code.symbol_in_index(None, "users.py", "load_user")
+                .map(|x| x.1),
+            Some(1)
+        );
+        assert_eq!(
+            code.symbol_in_index(Some("other"), "app/users.py", "load_user"),
+            None
+        );
+        assert!(
+            code.file_symbols(Some("myrepo"), "app/users.py")
+                .contains(&"UserRepo.find".to_string())
+        );
+        let find = code
+            .code_node(Some("myrepo"), "app/users.py", "UserRepo.find")
+            .unwrap();
+        assert_eq!(find.label(), "myrepo:app/users.py#UserRepo.find");
+        let (uses, used_by) = code.uses(&find, 10);
+        assert_eq!(
+            uses.iter().map(|n| n.symbol.as_str()).collect::<Vec<_>>(),
+            vec!["load_user"]
+        );
+        assert_eq!(uses[0].line, 1);
+        assert!(used_by.is_empty());
+        let load = code.code_node(None, "app/users.py", "load_user").unwrap();
+        let (_, used_by) = code.uses(&load, 10);
+        assert_eq!(used_by[0].symbol, "UserRepo.find");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

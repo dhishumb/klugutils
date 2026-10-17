@@ -14,8 +14,11 @@ tokio task), `import.rs` (`import_dir`, `ImportReport`), `vault.rs`
 (`reconcile`, `VaultSync`), `links.rs` (link forms, `resolve`,
 `CodeLookup` / `WorkspaceCode`, `link_at`, the autocomplete matcher),
 `related.rs`, `graph.rs`, `templates.rs`, `features.rs` (the tab-side
-glue for all of these), `tab_tests.rs` / `test_support.rs` (in-memory
-`MemKv` / `MemVec` with a real cosine search, the fake model).
+glue for all of these), `code_links.rs` (the `notes/code_links` writer),
+`hubs.rs` (the repo hub notes, public), `add.rs` (`NewNote` /
+`add_note`: `kludge notes add`), `tab_tests.rs` / `test_support.rs`
+(in-memory `MemKv` / `MemVec` with a real cosine search, the fake
+model).
 
 Gated by the `tab-notes` cargo feature on `kludge-core`
 (default-on).
@@ -127,8 +130,9 @@ whole-word line), and gives Related the coder index's chunks
 the chunk's `symbol` / `kind` from its payload since 5.0, and the row
 reads `kind qualname  path:start-end` - `related::code_row`, test
 `related::tests::a_code_row_names_its_symbol` - else `path:start-end`).
-Code links still resolve by the file scan (`find_symbol`); the 5.0
-index's `kg/symbols` is not consulted for them yet.
+Since K2 code links resolve through the index's symbol table first
+(`CodeLookup::symbol_in_index`), the file scan (`find_symbol`) is the
+fallback for an unindexed file - see "K2" below.
 
 `f` from the list: the first link that resolves (else the first miss's
 message). From the detail, and `gf` (caught in `detail_view_key` while
@@ -223,7 +227,7 @@ glyph guard's `notes:graph` / `notes:trash` / `notes:links`. Timing
 | `j`/`k` | Move cursor in the list                   |
 | `g` / `End` | Top / bottom of the list              |
 | `h` / `l`, `b` | Focus list / detail / the Links section |
-| `n` | New note (inline editor; a template picker first when there are templates) |
+| `n` | New note: the template picker - `(blank)`, `decision` (built in unless you have your own), your templates |
 | `e` | Edit selected note (inline editor)            |
 | `d` | Move the note to the trash                    |
 | `T` | The trash (`r` / `Enter` restore, `x` purge, `y` confirms) |
@@ -239,6 +243,106 @@ glyph guard's `notes:graph` / `notes:trash` / `notes:links`. Timing
 | `R` | Reload from store (and sync the vault)        |
 | `1` / `2`, `]` / `[` | The Notes / DB view (with `tab-db`) |
 | `[[` (editor, insert) | Autocomplete titles / files: `Tab` / `Down`, `S-Tab` / `Up`, `Enter`, `Esc` |
+
+## K2: decisions, repo-qualified code links, repo hubs, the graph's code rows
+
+Plan: `docs/plans/kg-slice-2.md` sections 2-5.
+
+- **`[[repo:path#symbol]]`** (`links.rs`): `parse_link` keeps `target`
+  whole (the repo prefix included: backlinks and titles key on it) and
+  adds `repo` / `path` (`split_repo`: the text before the first `:`
+  when that comes before any `/`, holds no `.` / `\` / whitespace, and
+  the rest doesn't start with whitespace - `Decision: x` stays a title).
+  `resolve`: a note title (the whole target) wins; a `path` that
+  `looks_like_file` asks `CodeLookup::symbol_in_index(repo, path,
+  symbol)` (an empty symbol + a repo: the file in that repo's root,
+  line 0 -> `None`), then the workspace walk as before. `code_link`
+  is the one test "is this a code link" (`notes/code_links`, the
+  graph). `CodeLookup` gained defaulted `symbol_in_index`,
+  `file_symbols` (the `[[file#` autocomplete: `complete_symbols`),
+  `code_node` and `uses` (the graph); `WorkspaceCode::with_index` holds
+  the shared `Arc<Index>` (`NotesTab::with_index`, set by kludge-core):
+  `Index::symbol(None, "path#symbol")` filtered by `repo_matches` (the
+  root's last segment or the canonical path) and `path_matches`, the
+  file's root from `indexed_roots()` (`root_for`), `symbols_in`,
+  `edges_out` / `edges_in` (`index_uses`, 10 each). `file_symbols`
+  caches the last `(repo, path)` answer, so typing after `#` narrows in
+  memory.
+- **`notes/code_links`** (`code_links.rs`, shape in
+  `kludge_tab_api::code_links`): `build` over every note (one entry per
+  (note, body line) under `(repo, path, symbol)` as written), `write`
+  replaces the table (`clear` + `put_many`, `_gen` + 1) only when it
+  differs from what is there (`read`), so a reload with nothing changed
+  writes nothing and readers don't re-read. Called from `reload()`
+  (every save / trash / restore / import / vault pass) and `add_note`.
+  Not in `INDEX_TABLES` (`kludge db clear-index` leaves it).
+- **The decision template** (`templates.rs`): `DECISION_TEMPLATE`,
+  `expand_with_links` (`{{links}}` = `- [[link]]` lines),
+  `decision_title` (`Decision: <subject>`), `decision_tags` (`decision`
+  + `repo:<repo>`). The picker's ids lead with `BUILTIN_DECISION_ID`
+  unless a template titled `decision` exists (`user_decision_template`);
+  either pick runs `start_decision("", "", "")`.
+  `[notes] decisions_category` (`decisions`) files it.
+- **`Tab::open_target`** (`features::open_notes_target`, the Notes view
+  in front first): `new:decision:<repo>:<path>#<symbol>` ->
+  `start_decision` (the template, `{{links}}` the link, the tags, the
+  category, the editor's cursor on the line under `## Context`);
+  `note:<id>:<line>` -> the note selected, the detail focused, the
+  viewer's search on that body line's text (a reload first when the id
+  is new). While a note is being edited both are refused with a status
+  line (nothing lost).
+- **Repo hubs** (`hubs.rs`, public): `materialise(store, hubs) -> usize`
+  writes `repo: <name>` (id `hub-<sha8 of the root>`, category `repos`,
+  tags `repo:<name>` + `generated`) per `RepoHub`: a generated header,
+  `## Languages`, `## Layout`, `## Entry points`, `## Dependencies`
+  (`depends on: [[repo: x]]` for a dep naming another hub's package),
+  `## Decisions` (`[[Title]]` of notes tagged `decision` + `repo:<name>`,
+  newest first), then the existing note's `## Notes` section verbatim
+  (`user_section`). Unchanged text -> not written (no re-embed); a hub
+  gone -> its note left. `is_hub(tags)` is the `@ ` mark (the list, the
+  graph) and the vault's `generated: true` (`render_file`; `parse_file`
+  puts the tag back from the flag). Callers: kludge-core
+  (`notes_cmd::materialise_hubs` / `hub_hook`, `Services::after_index`:
+  the `KgIndex` handler, `!index`'s worker, `NotesAdd`; the upgrade
+  pass's `on_run_done` is B1's, wired at the merge) and the tab itself
+  (`refresh_hubs`: on `with_index`, `R` - when `any_stale` - and after a
+  decision note is saved, forced) on a `kludge-notes-hubs` thread
+  (`Msg::Hubs(n)` reloads).
+- **The graph** (`graph.rs`): `GraphRow.kind: RowKind::{Note, Hub,
+  Code { node, link }, Uses(CodeNode), Missing}` -> `* ` root, `-> ` /
+  `<- `, `@ `, `# `, `? `; `LinkGraph::build` over `(id, payload)`,
+  `tree(root, depth, code)` (`DEFAULT_DEPTH` 2, `MAX_DEPTH` 3; a code
+  row expands to its `uses` rows while `depth < max`). `GraphView`
+  keeps `root` / `depth`; `1` / `2` / `3` rebuild it (`graph_rows`),
+  claimed through `claims_digit_key` while the graph is up; `Enter`
+  (`graph_enter`): a note / hub selects it, `#` posts
+  `TabAction::OpenAt`, an unindexed `#` falls back to `links::resolve`.
+  Title `graph | depth N (1-3) | Enter jump  / filter  Esc back`.
+- **`kludge notes add`** (`add.rs`): `NewNote { title, template, links,
+  tags, category, body }`, `compose` (the user's template of that title
+  in the templates category, else the built-in decision one, else an
+  error; a body replaces the template text and gets `## Links` for
+  links it lacks; decision tags for every repo the links name; the
+  decisions category) and `add_note` (embed, upsert, rebuild
+  `notes/code_links`).
+- Tests: `links::tests::{repo_qualified_links_resolve_through_the_index,
+  symbols_complete_after_the_hash, workspace_code_reads_a_real_index}`
+  (a real SQLite index over a Python fixture: the symbol line, the
+  file's symbols, `uses` both ways), `templates::tests::
+  the_decision_template_expands_with_links`, `code_links::tests::
+  code_links_are_keyed_by_repo_path_symbol`, `hubs::tests::
+  {materialise_twice_keeps_the_users_section,
+  the_vault_file_says_generated}`, `add::tests::{a_decision_note_from_the_cli,
+  a_users_decision_template_wins}`, `graph::tests::{the_graph_tree_of_three_notes,
+  code_and_hub_rows}`, `tab_tests::{code_links_follow_a_save_and_a_trash,
+  open_target_makes_a_decision_and_opens_a_note_at_a_line,
+  n_offers_the_decision_template,
+  the_graph_shows_code_and_hub_rows_and_takes_the_depth_keys,
+  help_lists_the_k2_keys}`; kludge-core `notes_cmd::tests::
+  {add_args_parse, add_writes_a_decision_note_to_the_store}`,
+  `server::tests::notes_add_and_the_hub_notes_run_in_the_server`, the
+  glyph guard's `notes:graph` (a `#` row: the guard note links
+  `[[guard:src/lib.rs#run]]`).
 
 ## Categories
 

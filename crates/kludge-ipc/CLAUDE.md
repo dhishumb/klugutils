@@ -142,7 +142,11 @@ server: the server's shared code index runs it on the control
 connection's thread, empty `roots` = every root; `KgIndexStats` is a
 plain copy of the index's stats so this crate needs no index
 dependency; codec tests `control_messages_round_trip` (the request) and
-`welcome_carries_client_settings` (the reply)) to 14.
+`welcome_carries_client_settings` (the reply)) to 14;
+`ClientMsg::NotesAdd { note: NoteDraft }` / `ServerMsg::NoteAdded { id
+}` (`kludge notes add` against a running server, K2: the server's store
+and resident model, on the control connection's thread; `NoteDraft` is
+a plain copy of the Notes tab's `NewNote`) to 15.
 
 ## Why the cell types are mirrored
 

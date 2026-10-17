@@ -214,9 +214,10 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
             },
         },
         ClientMsg::KgIndex { roots, reset } => kg_index(services, roots, reset),
+        ClientMsg::NotesAdd { note } => notes_add(services, note),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / BundleImport / DbOp / KgIndex / HttpImport)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / BundleImport / DbOp / KgIndex / HttpImport / NotesAdd)"
                     .into(),
         },
     }
@@ -229,6 +230,8 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
 fn kg_index(services: &Services, roots: Vec<std::path::PathBuf>, reset: bool) -> ServerMsg {
     match crate::kg_cmd::run_index(&services.index, &roots, reset) {
         Ok(runs) => {
+            // The repo hub notes follow the run (this connection's
+            // thread, never a session's or the chat lock).
             (services.index_upgrade.hook())(&services.index);
             let ok = runs.iter().filter(|(_, r)| r.is_ok()).count();
             let line = format!(
@@ -247,6 +250,39 @@ fn kg_index(services: &Services, roots: Vec<std::path::PathBuf>, reset: bool) ->
         Err(reason) => ServerMsg::Refused {
             reason: format!("kg index: {reason}"),
         },
+    }
+}
+
+/// `ClientMsg::NotesAdd`: `kludge notes add` with the server's store and
+/// resident model, on this control connection's thread. Every session's
+/// Notes tab reads the new note on its next reload; the editor's
+/// `<leader> t n` sees its code links at once (`notes/code_links`).
+#[cfg(feature = "tab-notes")]
+fn notes_add(services: &Services, note: kludge_ipc::NoteDraft) -> ServerMsg {
+    match crate::notes_cmd::add_with(
+        services.kv.clone(),
+        services.vec.clone(),
+        services.embed.clone(),
+        services.rt.clone(),
+        &services.config().notes,
+        note,
+    ) {
+        Ok(id) => {
+            eprintln!("kludge server: note {id} added by `kludge notes add`");
+            // A decision lands in its repo hub's `## Decisions`.
+            services.after_index();
+            ServerMsg::NoteAdded { id }
+        }
+        Err(reason) => ServerMsg::Refused {
+            reason: format!("notes add: {reason}"),
+        },
+    }
+}
+
+#[cfg(not(feature = "tab-notes"))]
+fn notes_add(_: &Services, _: kludge_ipc::NoteDraft) -> ServerMsg {
+    ServerMsg::Refused {
+        reason: "this kludge was built without the Notes tab (feature tab-notes)".into(),
     }
 }
 
@@ -1367,6 +1403,82 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .transcript_contains("kg: indexed 1 of 1 root(s) from the CLI (index reset first)")
         );
+    }
+
+    /// `kludge notes add` against a running server: the note is made in
+    /// the server's store (its embedder), its code link lands in
+    /// `notes/code_links`; no title is refused. A hub row in `kg/repos`
+    /// becomes its `repo: <name>` note after an index run
+    /// (`Services::after_index`, which the NotesAdd handler calls; the KgIndex handler runs the `IndexUpgrade` hook), and the
+    /// decision is listed there.
+    #[cfg(feature = "tab-notes")]
+    #[test]
+    fn notes_add_and_the_hub_notes_run_in_the_server() {
+        let services = crate::app::test_support::test_services_with_embed(
+            Default::default(),
+            Arc::new(kludge_agents::embeddings::EmbeddingClient::with_fake_model(
+                Duration::ZERO,
+                Duration::ZERO,
+            )),
+        );
+        let registry = Arc::new(Registry::new());
+        let note = kludge_ipc::NoteDraft {
+            title: "Decision: one actor".into(),
+            template: Some("decision".into()),
+            links: vec!["api:src/app.py#main".into()],
+            ..Default::default()
+        };
+        let reply = handle_control(ClientMsg::NotesAdd { note }, &services, &registry);
+        let ServerMsg::NoteAdded { id } = reply else {
+            panic!("{reply:?}")
+        };
+        let rows = services.vec.list(kludge_storage::NOTES_TABLE, 100).unwrap();
+        let (_, p) = rows.iter().find(|(i, _)| *i == id).expect("the note");
+        assert_eq!(p["tags"], serde_json::json!(["decision", "repo:api"]));
+        let links = kludge_tab_api::code_links::rows_from(
+            services
+                .kv
+                .iter(kludge_tab_api::code_links::TABLE, 0, 100)
+                .unwrap(),
+        );
+        assert_eq!(links.len(), 1);
+        let bad = handle_control(
+            ClientMsg::NotesAdd {
+                note: kludge_ipc::NoteDraft::default(),
+            },
+            &services,
+            &registry,
+        );
+        assert!(matches!(bad, ServerMsg::Refused { .. }), "{bad:?}");
+
+        // A hub row, as an index run writes it.
+        let hub = kludge_kg::RepoHub {
+            name: "api".into(),
+            root: "/src/api".into(),
+            indexed_at: 1,
+            ..Default::default()
+        };
+        services
+            .kv
+            .put(
+                kludge_kg::REPOS_TABLE,
+                b"/src/api",
+                &serde_json::to_vec(&hub).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(services.after_index(), 1);
+        let rows = services.vec.list(kludge_storage::NOTES_TABLE, 100).unwrap();
+        let (_, h) = rows
+            .iter()
+            .find(|(_, p)| p["title"] == "repo: api")
+            .expect("the hub note");
+        assert!(
+            h["body_md"]
+                .as_str()
+                .unwrap()
+                .contains("## Decisions\n- [[Decision: one actor]]")
+        );
+        assert_eq!(services.after_index(), 0, "unchanged: nothing written");
     }
 
     /// `kludge http import` against a running server: the collection row
