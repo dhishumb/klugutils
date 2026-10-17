@@ -12,8 +12,15 @@ names an organisation, a host, a scope or a secret.
 
 - `discover(&BTreeMap<String, String>) -> Vec<PresetId { prefix, name }>`:
   every `<PREFIX>` (`is_prefix`: ASCII `[A-Z0-9_]+`) with a non-empty
-  `<PREFIX>_OAUTH_CLIENT_ID`, `_OAUTH_URL` or `_OAUTH_HOST`
-  (`TRIGGER_SUFFIXES`); sorted by `_OAUTH_ORDER` (an `i64`; absent or
+  `<PREFIX>_OAUTH_CLIENT_ID`, `_OAUTH_URL`, `_OAUTH_HOST` or
+  `_OAUTH_EXTENDS` (`TRIGGER_SUFFIXES`), less the **hidden bases**: a
+  prefix another discovered preset names in its `EXTENDS` (directly; a
+  self-reference doesn't count) is listed only when `from_profile` on it
+  does not fail with `Missing` - a template holding the endpoint and
+  client but no credentials disappears, a base that is a complete
+  account itself stays, and one that fails `Invalid` (a cycle, a bad
+  GRANT) stays too, so the error is visible instead of the preset
+  vanishing; sorted by `_OAUTH_ORDER` (an `i64`; absent or
   unreadable sorts after every ordered one), then display name (any
   case), then prefix. `display_name(prefix, map)` = `_OAUTH_NAME`, else
   `title_case(prefix)`: per `_` word, a word with a digit or of at most 3
@@ -36,18 +43,54 @@ names an organisation, a host, a scope or a secret.
   | `USERNAME` / `PASSWORD` | password | |
   | `SCOPE` | no | none |
   | `AUDIENCE` | no | none; sent as `audience` |
-  | `EXTRA` | no | none: `k=v,k2=v2` body fields; `\,` a literal comma, blank items skipped, `{{KEY}}` (anywhere in a value) = `KEY` from the same map |
+  | `EXTRA` | no | none: `k=v,k2=v2` body fields; `\,` a literal comma, blank items skipped, `{{KEY}}` (anywhere in a value) = `KEY` from the same map (a key of the preset's own chain: see service accounts below) |
   | `TTL_SECS` | no | `3600` (`DEFAULT_TTL_SECS`) when the answer has no `expires_in` |
   | `NAME` / `ORDER` | no | display only (not in the cache key) |
+  | `EXTENDS` | no | none: another prefix (any case, `normalize_prefix`) whose keys fill every one this preset leaves absent |
 
-  Check order: CLIENT_ID, URL (or HOST), GRANT, PAYLOAD, CLIENT_SECRET
+  **Service accounts: a preset extends another.** One endpoint and
+  client, three accounts - set the shared keys once and one small preset
+  per account:
+
+  ```
+  B2B_OAUTH_URL        = https://login.example/oauth2/token
+  B2B_OAUTH_CLIENT_ID  = app
+  B2B_OAUTH_SCOPE      = api
+  B2B_ADMIN_OAUTH_EXTENDS  = B2B
+  B2B_ADMIN_OAUTH_USERNAME = svc-admin
+  B2B_ADMIN_OAUTH_PASSWORD = ...
+  B2B_READER_OAUTH_EXTENDS = B2B
+  B2B_READER_OAUTH_USERNAME = svc-reader
+  B2B_READER_OAUTH_PASSWORD = ...
+  ```
+
+  The picker shows `B2B Admin` and `B2B Reader` (`B2B` is hidden: a
+  template). Every suffix is looked up on the preset, then its base,
+  then the base's base (`extends_chain` + `lookup`; at most
+  `MAX_EXTENDS_DEPTH` = 8 hops) - except `NAME`, `ORDER` and `EXTENDS`
+  (`NOT_INHERITED`: own only). A blank own value falls through. Each
+  account is its own prefix, so its own cache key and token. In an
+  inherited `EXTRA`, `{{<Q>_OAUTH_<S>}}` with `<Q>` the preset or any
+  prefix in its chain means *this* preset's `<S>` through the same
+  lookup (`resolve_ref`: `user={{B2B_OAUTH_USERNAME}}` on `B2B` is the
+  admin's user when resolving `B2B_ADMIN`); any other `{{KEY}}` is a
+  plain read of the map.
+
+  Check order: EXTENDS (the chain), CLIENT_ID, URL (or HOST), GRANT, PAYLOAD, CLIENT_SECRET
   (client credentials) or USERNAME, PASSWORD, EXTRA, TTL_SECS; the first
   problem is the error. `PresetError`'s `Display` names the key, never
-  the value: `Missing` -> `set JWT_OAUTH_CLIENT_ID in the HTTP profile`
-  (a missing URL and HOST asks for `_URL`; an `EXTRA` `{{KEY}}` naming an
-  absent key asks for `KEY`); `Invalid` -> `set JWT_OAUTH_GRANT to
-  client_credentials or password in the HTTP profile` (`PAYLOAD`: `form
-  or json`; `EXTRA`: `k=v,k2=v2`; `TTL_SECS`: `a number of seconds`);
+  the value, and always the key **of the preset asked for**, never a
+  base's (`set B2B_ADMIN_OAUTH_PASSWORD in the HTTP profile`, even when
+  the base set the GRANT): `Missing` -> `set JWT_OAUTH_CLIENT_ID in the
+  HTTP profile` (a missing URL and HOST asks for `_URL`; an `EXTRA`
+  `{{KEY}}` naming an absent key asks for `KEY`, a chain key for this
+  preset's); `Invalid` -> `set JWT_OAUTH_GRANT to client_credentials or
+  password in the HTTP profile` (`PAYLOAD`: `form or json`; `EXTRA`:
+  `k=v,k2=v2`; `TTL_SECS`: `a number of seconds`; `EXTENDS`: `a preset
+  prefix` when the target can't be one, `a preset that does not extend
+  back to it` for a cycle, a self-reference or a 9th hop - these two
+  name the `EXTENDS` key that holds the bad target, e.g. `B_OAUTH_EXTENDS`
+  for `A -> B -> A` asked from `A`);
   `BadName` -> ``no token preset named `x` `` (not a prefix even
   uppercased). Accessors: `prefix()`, `name()` (display), `grant()`,
   `payload()`, `url()`, `scope()`, `ttl_secs()`.
@@ -81,7 +124,15 @@ and malformed items; `AUDIENCE`; `TTL_SECS` and a bad one; every missing
 key's exact message (absent and blank); bad GRANT / PAYLOAD (the value
 never quoted); responses; `cache_key` changes with every input incl.
 `EXTRA` (and through its `{{KEY}}`), not with NAME / ORDER / an
-unrelated key; `Debug` / `scrub`; no environment read. `#[ignore]` probe
-`probe_resolve_on_a_50_key_profile` (`cargo test -p kludge-oauth
---release probe_resolve -- --ignored --nocapture`; gate: 50 us with the
-cache key).
+unrelated key; `Debug` / `scrub`; no environment read. `EXTENDS`:
+discovery through it (a template base hidden, a complete / `Invalid`
+base kept, a cycle and a self-reference listed, a middle link, ORDER on
+children), each suffix inherited and beaten by an own value, a blank own
+value falling through, NAME / ORDER not inherited, a chain of three,
+self / cycle / the 8-hop limit / a bad target, EXTENDS checked first,
+errors naming the child's key, the `{{KEY}}` chain rewrite (and a
+non-chain key left alone), cache keys per account (a child with the
+base's inputs still differs: the prefix is hashed), Debug secret-free.
+`#[ignore]` probe `probe_resolve_on_a_50_key_profile` (`cargo test -p
+kludge-oauth --release probe_resolve -- --ignored --nocapture`; gate: 50
+us with the cache key, for a plain preset and a 2-hop chain).

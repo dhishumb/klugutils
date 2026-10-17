@@ -29,6 +29,12 @@
 //! | `JWT_OAUTH_TTL_SECS` | no | `3600` (when the answer has no `expires_in`) |
 //! | `JWT_OAUTH_NAME` | no | the prefix title-cased (display only) |
 //! | `JWT_OAUTH_ORDER` | no | after the ordered ones (display order) |
+//! | `JWT_OAUTH_EXTENDS` | no | none: another prefix this preset takes every key it does not set from |
+//!
+//! A preset with `_OAUTH_EXTENDS = B2B` inherits every key but `NAME`,
+//! `ORDER` and `EXTENDS` from `B2B` (and on through `B2B`'s own
+//! `EXTENDS`, at most [`MAX_EXTENDS_DEPTH`] hops): one endpoint and
+//! client, one preset per service account.
 //!
 //! Nothing here reads the process environment: the inputs are the map
 //! the caller passes. No `Debug` of a type here prints a secret or a
@@ -50,7 +56,14 @@ pub const DEFAULT_TOKEN_PATH: &str = "/oauth2/token";
 pub const DEFAULT_TTL_SECS: u64 = 3600;
 
 /// The key suffixes whose non-empty value makes a prefix a preset.
-pub const TRIGGER_SUFFIXES: [&str; 3] = ["CLIENT_ID", "URL", "HOST"];
+pub const TRIGGER_SUFFIXES: [&str; 4] = ["CLIENT_ID", "URL", "HOST", "EXTENDS"];
+
+/// The most `_OAUTH_EXTENDS` hops a preset's chain may take.
+pub const MAX_EXTENDS_DEPTH: usize = 8;
+
+/// The suffixes a preset never takes from its base: display, and the
+/// chain itself.
+const NOT_INHERITED: [&str; 3] = ["NAME", "ORDER", "EXTENDS"];
 
 /// The OAuth grant a preset runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,9 +150,10 @@ pub fn display_name(prefix: &str, vars: &BTreeMap<String, String>) -> String {
 }
 
 /// Every preset in `vars`: each valid prefix with a non-empty
-/// `_OAUTH_CLIENT_ID`, `_OAUTH_URL` or `_OAUTH_HOST`, ordered by
-/// `_OAUTH_ORDER` (an integer; absent or unreadable ones go last) and then
-/// by display name.
+/// `_OAUTH_CLIENT_ID`, `_OAUTH_URL`, `_OAUTH_HOST` or `_OAUTH_EXTENDS`,
+/// ordered by `_OAUTH_ORDER` (an integer; absent or unreadable ones go
+/// last) and then by display name. A base another preset extends is left
+/// out while it is only a template (resolving it misses a key).
 pub fn discover(vars: &BTreeMap<String, String>) -> Vec<PresetId> {
     let mut prefixes: BTreeSet<String> = BTreeSet::new();
     for (k, v) in vars {
@@ -156,6 +170,24 @@ pub fn discover(vars: &BTreeMap<String, String>) -> Vec<PresetId> {
             prefixes.insert(head.to_string());
         }
     }
+    // A base another discovered preset extends: listed only when it is a
+    // preset in its own right. A `Missing` key hides it (a template); an
+    // `Invalid` one keeps it, so a cycle or a bad value stays visible.
+    let bases: BTreeSet<String> = prefixes
+        .iter()
+        .filter_map(|p| {
+            get(vars, &key(p, "EXTENDS"))
+                .and_then(|b| normalize_prefix(&b))
+                .filter(|b| b != p)
+        })
+        .collect();
+    prefixes.retain(|p| {
+        !bases.contains(p)
+            || !matches!(
+                PresetConfig::from_profile(p, vars),
+                Err(PresetError::Missing { .. })
+            )
+    });
     let mut out: Vec<(Option<i64>, PresetId)> = prefixes
         .into_iter()
         .map(|prefix| {
@@ -324,10 +356,10 @@ enum ExtraError {
 
 /// `k=v,k2=v2` -> pairs: `\,` is a literal comma, blank items are
 /// skipped, keys and values are trimmed, and `{{KEY}}` in a value is
-/// `KEY` from `vars`.
+/// `resolve(KEY)` (`Err(key)`: the key to ask for).
 fn parse_extra(
     text: &str,
-    vars: &BTreeMap<String, String>,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<Vec<(String, String)>, ExtraError> {
     let mut items = vec![String::new()];
     let mut chars = text.chars().peekable();
@@ -351,13 +383,16 @@ fn parse_extra(
         if k.is_empty() {
             return Err(ExtraError::Malformed);
         }
-        out.push((k.to_string(), substitute(v.trim(), vars)?));
+        out.push((k.to_string(), substitute(v.trim(), resolve)?));
     }
     Ok(out)
 }
 
-/// `{{KEY}}` -> `KEY`'s value from `vars` (absent: the error names it).
-fn substitute(v: &str, vars: &BTreeMap<String, String>) -> Result<String, ExtraError> {
+/// `{{KEY}}` -> `resolve(KEY)` (absent: the error names the key it gives).
+fn substitute(
+    v: &str,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<String, ExtraError> {
     let mut out = String::new();
     let mut rest = v;
     while let Some(i) = rest.find("{{") {
@@ -366,18 +401,84 @@ fn substitute(v: &str, vars: &BTreeMap<String, String>) -> Result<String, ExtraE
         };
         out.push_str(&rest[..i]);
         let name = rest[i + 2..i + 2 + j].trim();
-        out.push_str(&get(vars, name).ok_or_else(|| ExtraError::Missing(name.to_string()))?);
+        out.push_str(&resolve(name).map_err(ExtraError::Missing)?);
         rest = &rest[i + 2 + j + 2..];
     }
     out.push_str(rest);
     Ok(out)
 }
 
+/// Why a preset's `_OAUTH_EXTENDS` chain can't be followed: the key
+/// holding the bad value, and what it takes.
+struct ChainError {
+    key: String,
+    expected: &'static str,
+}
+
+/// `p` and every base its `_OAUTH_EXTENDS` names, nearest first; each
+/// preset's own `EXTENDS` names the next. A target that is not a prefix,
+/// one already in the chain, or a hop past [`MAX_EXTENDS_DEPTH`] is an
+/// error naming the `EXTENDS` key that holds it.
+fn extends_chain(p: &str, vars: &BTreeMap<String, String>) -> Result<Vec<String>, ChainError> {
+    let mut chain = vec![p.to_string()];
+    loop {
+        let cur = chain.last().unwrap();
+        let k = key(cur, "EXTENDS");
+        let Some(target) = get(vars, &k) else {
+            return Ok(chain);
+        };
+        let Some(base) = normalize_prefix(&target) else {
+            return Err(ChainError {
+                key: k,
+                expected: "a preset prefix",
+            });
+        };
+        if chain.contains(&base) || chain.len() > MAX_EXTENDS_DEPTH {
+            return Err(ChainError {
+                key: k,
+                expected: "a preset that does not extend back to it",
+            });
+        }
+        chain.push(base);
+    }
+}
+
+/// `suffix` for the preset whose chain is `chain`: its own key, else the
+/// nearest base's (`NAME` / `ORDER` / `EXTENDS`: its own only).
+fn lookup(chain: &[String], vars: &BTreeMap<String, String>, suffix: &str) -> Option<String> {
+    if NOT_INHERITED.contains(&suffix) {
+        return get(vars, &key(&chain[0], suffix));
+    }
+    chain.iter().find_map(|p| get(vars, &key(p, suffix)))
+}
+
+/// An `EXTRA` `{{name}}` for the preset whose chain is `chain`:
+/// `<Q>_OAUTH_<S>` with `<Q>` in the chain is this preset's `<S>`
+/// (through [`lookup`]; absent asks for this preset's key), any other
+/// name a plain read of `vars` (absent asks for `name`).
+fn resolve_ref(
+    chain: &[String],
+    vars: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<String, String> {
+    let suffix = chain.iter().find_map(|q| {
+        name.strip_prefix(q.as_str())
+            .and_then(|r| r.strip_prefix("_OAUTH_"))
+            .filter(|s| !s.is_empty())
+    });
+    match suffix {
+        Some(s) => lookup(chain, vars, s).ok_or_else(|| key(&chain[0], s)),
+        None => get(vars, name).ok_or_else(|| name.to_string()),
+    }
+}
+
 impl PresetConfig {
     /// Resolve preset `prefix` (any case) against `vars` (the merged HTTP
-    /// profile). Check order: CLIENT_ID, URL (or HOST), GRANT, PAYLOAD,
-    /// CLIENT_SECRET (client credentials) or USERNAME + PASSWORD
-    /// (password), EXTRA, TTL_SECS; the first problem is the error.
+    /// profile), following its `_OAUTH_EXTENDS` chain for every key it
+    /// does not set. Check order: EXTENDS, CLIENT_ID, URL (or HOST),
+    /// GRANT, PAYLOAD, CLIENT_SECRET (client credentials) or USERNAME +
+    /// PASSWORD (password), EXTRA, TTL_SECS; the first problem is the
+    /// error, and it names this preset's key, never a base's.
     pub fn from_profile(
         prefix: &str,
         vars: &BTreeMap<String, String>,
@@ -395,32 +496,37 @@ impl PresetConfig {
             key: k(suffix),
             expected,
         };
-        let client_id = get(vars, &k("CLIENT_ID")).ok_or_else(|| missing("CLIENT_ID"))?;
-        let url = match get(vars, &k("URL")) {
+        let chain = extends_chain(&p, vars).map_err(|e| PresetError::Invalid {
+            preset: p.clone(),
+            key: e.key,
+            expected: e.expected,
+        })?;
+        let look = |suffix: &str| lookup(&chain, vars, suffix);
+        let client_id = look("CLIENT_ID").ok_or_else(|| missing("CLIENT_ID"))?;
+        let url = match look("URL") {
             Some(u) => u,
             None => {
-                let host = get(vars, &k("HOST")).ok_or_else(|| missing("URL"))?;
-                let path =
-                    get(vars, &k("TOKEN_PATH")).unwrap_or_else(|| DEFAULT_TOKEN_PATH.to_string());
+                let host = look("HOST").ok_or_else(|| missing("URL"))?;
+                let path = look("TOKEN_PATH").unwrap_or_else(|| DEFAULT_TOKEN_PATH.to_string());
                 join_url(&host, &path)
             }
         };
-        let username = get(vars, &k("USERNAME"));
-        let password = get(vars, &k("PASSWORD"));
-        let grant = match get(vars, &k("GRANT")).map(|g| g.to_ascii_lowercase()) {
+        let username = look("USERNAME");
+        let password = look("PASSWORD");
+        let grant = match look("GRANT").map(|g| g.to_ascii_lowercase()) {
             None if username.is_some() && password.is_some() => Grant::Password,
             None => Grant::ClientCredentials,
             Some(g) if g == "client_credentials" => Grant::ClientCredentials,
             Some(g) if g == "password" => Grant::Password,
             Some(_) => return Err(invalid("GRANT", "client_credentials or password")),
         };
-        let payload = match get(vars, &k("PAYLOAD")).map(|g| g.to_ascii_lowercase()) {
+        let payload = match look("PAYLOAD").map(|g| g.to_ascii_lowercase()) {
             None => Payload::Form,
             Some(v) if v == "form" => Payload::Form,
             Some(v) if v == "json" => Payload::Json,
             Some(_) => return Err(invalid("PAYLOAD", "form or json")),
         };
-        let client_secret = get(vars, &k("CLIENT_SECRET"));
+        let client_secret = look("CLIENT_SECRET");
         let (client_secret, username, password) = match grant {
             Grant::ClientCredentials => (
                 client_secret.ok_or_else(|| missing("CLIENT_SECRET"))?,
@@ -433,17 +539,19 @@ impl PresetConfig {
                 password.ok_or_else(|| missing("PASSWORD"))?,
             ),
         };
-        let extra = match get(vars, &k("EXTRA")) {
+        let extra = match look("EXTRA") {
             None => Vec::new(),
-            Some(t) => parse_extra(&t, vars).map_err(|e| match e {
-                ExtraError::Malformed => invalid("EXTRA", "k=v,k2=v2"),
-                ExtraError::Missing(name) => PresetError::Missing {
-                    preset: p.clone(),
-                    key: name,
-                },
-            })?,
+            Some(t) => {
+                parse_extra(&t, &|name| resolve_ref(&chain, vars, name)).map_err(|e| match e {
+                    ExtraError::Malformed => invalid("EXTRA", "k=v,k2=v2"),
+                    ExtraError::Missing(name) => PresetError::Missing {
+                        preset: p.clone(),
+                        key: name,
+                    },
+                })?
+            }
         };
-        let ttl_secs = match get(vars, &k("TTL_SECS")) {
+        let ttl_secs = match look("TTL_SECS") {
             None => DEFAULT_TTL_SECS,
             Some(t) => t
                 .parse()
@@ -457,10 +565,10 @@ impl PresetConfig {
             url,
             client_id,
             client_secret,
-            scope: get(vars, &k("SCOPE")).unwrap_or_default(),
+            scope: look("SCOPE").unwrap_or_default(),
             username,
             password,
-            audience: get(vars, &k("AUDIENCE")).unwrap_or_default(),
+            audience: look("AUDIENCE").unwrap_or_default(),
             extra,
             ttl_secs,
         })

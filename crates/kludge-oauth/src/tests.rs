@@ -482,6 +482,409 @@ fn debug_and_scrub_hide_the_secrets() {
     assert!(!format!("{e} {e:?}").contains("pw-b"));
 }
 
+/// One endpoint and client in `B2B`, two service accounts extending it.
+fn accounts() -> BTreeMap<String, String> {
+    map(&[
+        ("B2B_OAUTH_URL", "https://login.example.test/oauth2/token"),
+        ("B2B_OAUTH_CLIENT_ID", "app"),
+        ("B2B_OAUTH_SCOPE", "api"),
+        ("B2B_ADMIN_OAUTH_EXTENDS", "B2B"),
+        ("B2B_ADMIN_OAUTH_USERNAME", "svc-admin"),
+        ("B2B_ADMIN_OAUTH_PASSWORD", "pw-admin"),
+        ("B2B_READER_OAUTH_EXTENDS", "b2b"),
+        ("B2B_READER_OAUTH_USERNAME", "svc-reader"),
+        ("B2B_READER_OAUTH_PASSWORD", "pw-reader"),
+    ])
+}
+
+#[test]
+fn extends_discovers_the_accounts_and_hides_a_template_base() {
+    let m = accounts();
+    let found = discover(&m);
+    let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["B2B Admin", "B2B Reader"],
+        "the template base is hidden"
+    );
+    assert_eq!(prefixes(&m), ["B2B_ADMIN", "B2B_READER"]);
+    // EXTENDS alone triggers: a child with no trigger key of its own.
+    assert!(!m.contains_key("B2B_ADMIN_OAUTH_CLIENT_ID"));
+    // A base that is a complete account itself stays.
+    let mut m2 = m.clone();
+    m2.insert("B2B_OAUTH_USERNAME".into(), "svc-main".into());
+    m2.insert("B2B_OAUTH_PASSWORD".into(), "pw-main".into());
+    assert_eq!(prefixes(&m2), ["B2B", "B2B_ADMIN", "B2B_READER"]);
+    // A base no one extends is listed even when incomplete (as before).
+    let m3 = map(&[("B2B_OAUTH_URL", "https://x.example.test")]);
+    assert_eq!(prefixes(&m3), ["B2B"]);
+    // A blank EXTENDS names no base (and triggers nothing).
+    let mut m4 = m3.clone();
+    m4.insert("OTHER_OAUTH_EXTENDS".into(), "  ".into());
+    assert_eq!(prefixes(&m4), ["B2B"]);
+    // A base with a bad value (Invalid, not Missing) stays, so the error shows.
+    let mut m5 = m.clone();
+    m5.insert("B2B_OAUTH_GRANT".into(), "implicit".into());
+    assert_eq!(prefixes(&m5), ["B2B", "B2B_ADMIN", "B2B_READER"]);
+    // A cycle: both stay listed (each resolves to the cycle error) rather
+    // than vanishing.
+    let m6 = map(&[
+        ("A_OAUTH_EXTENDS", "B"),
+        ("B_OAUTH_EXTENDS", "A"),
+        ("B_OAUTH_CLIENT_ID", "c"),
+    ]);
+    assert_eq!(prefixes(&m6), ["A", "B"]);
+    // Self-extension is not "another preset names it": listed.
+    let m7 = map(&[("S_OAUTH_EXTENDS", "S"), ("S_OAUTH_CLIENT_ID", "c")]);
+    assert_eq!(prefixes(&m7), ["S"]);
+    // A middle link that is complete stays; the template root goes.
+    let mut m8 = m.clone();
+    m8.insert("B2B_ADMIN_RO_OAUTH_EXTENDS".into(), "B2B_ADMIN".into());
+    m8.insert("B2B_ADMIN_RO_OAUTH_SCOPE".into(), "api.read".into());
+    assert_eq!(prefixes(&m8), ["B2B_ADMIN", "B2B_ADMIN_RO", "B2B_READER"]);
+    // ORDER sorts children as it does any preset.
+    let mut m9 = m.clone();
+    m9.insert("B2B_READER_OAUTH_ORDER".into(), "1".into());
+    assert_eq!(prefixes(&m9), ["B2B_READER", "B2B_ADMIN"]);
+}
+
+#[test]
+fn an_account_inherits_the_endpoint_and_client() {
+    let m = accounts();
+    let a = PresetConfig::from_profile("B2B_ADMIN", &m).unwrap();
+    assert_eq!(a.prefix(), "B2B_ADMIN");
+    assert_eq!(a.name(), "B2B Admin");
+    assert_eq!(a.url(), "https://login.example.test/oauth2/token");
+    assert_eq!(a.scope(), "api");
+    assert_eq!(a.grant(), Grant::Password);
+    assert_eq!(
+        a.request().body,
+        "grant_type=password&username=svc-admin&password=pw-admin&client_id=app&scope=api"
+    );
+    let r = PresetConfig::from_profile("b2b_reader", &m).unwrap();
+    assert!(
+        r.request()
+            .body
+            .contains("username=svc-reader&password=pw-reader")
+    );
+    // The template base alone misses its credentials.
+    assert_eq!(
+        err("B2B", &m),
+        "set B2B_OAUTH_CLIENT_SECRET in the HTTP profile"
+    );
+}
+
+#[test]
+fn every_suffix_class_is_inherited_and_an_own_value_wins() {
+    // Everything on the base, a child with only EXTENDS.
+    let base = map(&[
+        ("BASE_OAUTH_HOST", "auth.example.test"),
+        ("BASE_OAUTH_TOKEN_PATH", "/custom"),
+        ("BASE_OAUTH_CLIENT_ID", "cid"),
+        ("BASE_OAUTH_CLIENT_SECRET", "csec"),
+        ("BASE_OAUTH_GRANT", "password"),
+        ("BASE_OAUTH_PAYLOAD", "json"),
+        ("BASE_OAUTH_USERNAME", "u"),
+        ("BASE_OAUTH_PASSWORD", "p"),
+        ("BASE_OAUTH_SCOPE", "sc"),
+        ("BASE_OAUTH_AUDIENCE", "aud"),
+        ("BASE_OAUTH_EXTRA", "tenant=t1"),
+        ("BASE_OAUTH_TTL_SECS", "900"),
+        ("KID_OAUTH_EXTENDS", "BASE"),
+    ]);
+    let b = PresetConfig::from_profile("BASE", &base).unwrap();
+    let k = PresetConfig::from_profile("KID", &base).unwrap();
+    assert_eq!(k.url(), "https://auth.example.test/custom");
+    assert_eq!(k.grant(), Grant::Password);
+    assert_eq!(k.payload(), Payload::Json);
+    assert_eq!(k.ttl_secs(), 900);
+    assert_eq!(k.request(), b.request(), "every body field inherited");
+    // A URL on the base beats the HOST it also gives.
+    let mut m = base.clone();
+    m.insert("BASE_OAUTH_URL".into(), "https://u.example.test/t".into());
+    assert_eq!(
+        PresetConfig::from_profile("KID", &m).unwrap().url(),
+        "https://u.example.test/t"
+    );
+    // Each own value beats the inherited one; a blank own one falls
+    // through to the base.
+    let hash = |c: &PresetConfig| c.cache_key().split(':').nth(2).unwrap().to_string();
+    for (suffix, own) in [
+        ("HOST", "own.example.test"),
+        ("TOKEN_PATH", "/own"),
+        ("CLIENT_ID", "own-cid"),
+        ("CLIENT_SECRET", "own-sec"),
+        ("PAYLOAD", "form"),
+        ("USERNAME", "own-u"),
+        ("PASSWORD", "own-p"),
+        ("SCOPE", "own-sc"),
+        ("AUDIENCE", "own-aud"),
+        ("EXTRA", "tenant=own"),
+        ("TTL_SECS", "60"),
+        ("GRANT", "client_credentials"),
+    ] {
+        let mut m = base.clone();
+        m.insert(format!("KID_OAUTH_{suffix}"), own.into());
+        let c = PresetConfig::from_profile("KID", &m).unwrap();
+        assert_ne!(hash(&c), hash(&k), "{suffix}");
+        let body = c.request().body;
+        match suffix {
+            "HOST" => assert_eq!(c.url(), "https://own.example.test/custom"),
+            "TOKEN_PATH" => assert_eq!(c.url(), "https://auth.example.test/own"),
+            "PAYLOAD" => assert_eq!(c.payload(), Payload::Form),
+            "TTL_SECS" => assert_eq!(c.ttl_secs(), 60),
+            "GRANT" => assert_eq!(c.grant(), Grant::ClientCredentials),
+            "EXTRA" => assert!(body.contains(r#""tenant":"own""#), "{body}"),
+            _ => assert!(body.contains(own), "{suffix}: {body}"),
+        }
+        m.insert(format!("KID_OAUTH_{suffix}"), "   ".into());
+        assert_eq!(
+            PresetConfig::from_profile("KID", &m).unwrap(),
+            k,
+            "{suffix} blank"
+        );
+    }
+}
+
+#[test]
+fn name_and_order_are_not_inherited() {
+    let mut m = accounts();
+    m.insert("B2B_OAUTH_NAME".into(), "Login".into());
+    m.insert("B2B_OAUTH_ORDER".into(), "1".into());
+    m.insert("B2B_READER_OAUTH_ORDER".into(), "2".into());
+    let a = PresetConfig::from_profile("B2B_ADMIN", &m).unwrap();
+    assert_eq!(a.name(), "B2B Admin");
+    assert_eq!(display_name("B2B_ADMIN", &m), "B2B Admin");
+    // B2B is hidden; B2B_ADMIN did not take its ORDER 1, so the ordered
+    // reader comes first.
+    assert_eq!(prefixes(&m), ["B2B_READER", "B2B_ADMIN"]);
+    m.insert("B2B_ADMIN_OAUTH_NAME".into(), "Admin".into());
+    assert_eq!(
+        PresetConfig::from_profile("B2B_ADMIN", &m).unwrap().name(),
+        "Admin"
+    );
+}
+
+#[test]
+fn a_chain_of_three_takes_the_nearest_value() {
+    let m = map(&[
+        ("ROOT_OAUTH_URL", "https://root.example.test/t"),
+        ("ROOT_OAUTH_CLIENT_ID", "root-c"),
+        ("ROOT_OAUTH_CLIENT_SECRET", "root-s"),
+        ("ROOT_OAUTH_SCOPE", "root-scope"),
+        ("MID_OAUTH_EXTENDS", "ROOT"),
+        ("MID_OAUTH_SCOPE", "mid-scope"),
+        ("MID_OAUTH_AUDIENCE", "mid-aud"),
+        ("LEAF_OAUTH_EXTENDS", "MID"),
+        ("LEAF_OAUTH_AUDIENCE", "leaf-aud"),
+    ]);
+    let c = PresetConfig::from_profile("LEAF", &m).unwrap();
+    assert_eq!(c.url(), "https://root.example.test/t");
+    assert_eq!(c.scope(), "mid-scope");
+    assert_eq!(
+        c.request().body,
+        "grant_type=client_credentials&client_id=root-c&client_secret=root-s\
+         &scope=mid-scope&audience=leaf-aud"
+    );
+}
+
+#[test]
+fn cycles_depth_and_bad_targets_name_the_extends_key() {
+    let cycle = "a preset that does not extend back to it";
+    // Self.
+    let m = map(&[("S_OAUTH_EXTENDS", "S"), ("S_OAUTH_CLIENT_ID", "c")]);
+    assert_eq!(
+        err("S", &m),
+        format!("set S_OAUTH_EXTENDS to {cycle} in the HTTP profile")
+    );
+    // A -> B -> A: the key that closes the loop.
+    let m = map(&[("A_OAUTH_EXTENDS", "B"), ("B_OAUTH_EXTENDS", "a")]);
+    assert_eq!(
+        err("A", &m),
+        format!("set B_OAUTH_EXTENDS to {cycle} in the HTTP profile")
+    );
+    assert_eq!(
+        err("B", &m),
+        format!("set A_OAUTH_EXTENDS to {cycle} in the HTTP profile")
+    );
+    // Depth: 8 hops resolve, a 9th is refused.
+    let mut m = map(&[
+        ("P8_OAUTH_URL", "https://x.example.test/t"),
+        ("P8_OAUTH_CLIENT_ID", "c"),
+        ("P8_OAUTH_CLIENT_SECRET", "s"),
+    ]);
+    for i in 0..8 {
+        m.insert(format!("P{i}_OAUTH_EXTENDS"), format!("P{}", i + 1));
+    }
+    assert_eq!(
+        PresetConfig::from_profile("P0", &m).unwrap().url(),
+        "https://x.example.test/t"
+    );
+    m.insert("P8_OAUTH_EXTENDS".into(), "P9".into());
+    m.insert("P9_OAUTH_CLIENT_ID".into(), "c9".into());
+    assert_eq!(
+        err("P0", &m),
+        format!("set P8_OAUTH_EXTENDS to {cycle} in the HTTP profile")
+    );
+    assert!(
+        PresetConfig::from_profile("P1", &m).is_ok(),
+        "8 hops from P1"
+    );
+    // Not a prefix.
+    let m = map(&[
+        ("B2B_ADMIN_OAUTH_EXTENDS", "b2b base"),
+        ("B2B_ADMIN_OAUTH_CLIENT_ID", "c"),
+    ]);
+    let e = PresetConfig::from_profile("B2B_ADMIN", &m).unwrap_err();
+    assert_eq!(
+        e,
+        PresetError::Invalid {
+            preset: "B2B_ADMIN".into(),
+            key: "B2B_ADMIN_OAUTH_EXTENDS".into(),
+            expected: "a preset prefix",
+        }
+    );
+    assert_eq!(
+        e.to_string(),
+        "set B2B_ADMIN_OAUTH_EXTENDS to a preset prefix in the HTTP profile"
+    );
+    assert!(!e.to_string().contains("b2b base"), "never the value");
+    // EXTENDS is checked before CLIENT_ID.
+    let m = map(&[("X_OAUTH_EXTENDS", "x-y")]);
+    assert_eq!(
+        err("X", &m),
+        "set X_OAUTH_EXTENDS to a preset prefix in the HTTP profile"
+    );
+    // A base that defines nothing: the child's own key is asked for.
+    let m = map(&[("X_OAUTH_EXTENDS", "NOWHERE")]);
+    assert_eq!(err("X", &m), "set X_OAUTH_CLIENT_ID in the HTTP profile");
+}
+
+#[test]
+fn errors_name_the_childs_key_never_the_base() {
+    let mut m = accounts();
+    m.remove("B2B_ADMIN_OAUTH_PASSWORD");
+    m.insert("B2B_OAUTH_GRANT".into(), "password".into());
+    assert_eq!(
+        err("B2B_ADMIN", &m),
+        "set B2B_ADMIN_OAUTH_PASSWORD in the HTTP profile"
+    );
+    let mut m = accounts();
+    m.remove("B2B_OAUTH_CLIENT_ID");
+    assert_eq!(
+        err("B2B_ADMIN", &m),
+        "set B2B_ADMIN_OAUTH_CLIENT_ID in the HTTP profile"
+    );
+    m.insert("B2B_OAUTH_CLIENT_ID".into(), "app".into());
+    m.remove("B2B_OAUTH_URL");
+    assert_eq!(
+        err("B2B_ADMIN", &m),
+        "set B2B_ADMIN_OAUTH_URL in the HTTP profile"
+    );
+    let mut m = accounts();
+    m.insert("B2B_OAUTH_PAYLOAD".into(), "xml".into());
+    assert_eq!(
+        err("B2B_READER", &m),
+        "set B2B_READER_OAUTH_PAYLOAD to form or json in the HTTP profile"
+    );
+    let mut m = accounts();
+    m.insert("B2B_OAUTH_TTL_SECS".into(), "soon".into());
+    assert_eq!(
+        err("B2B_READER", &m),
+        "set B2B_READER_OAUTH_TTL_SECS to a number of seconds in the HTTP profile"
+    );
+}
+
+#[test]
+fn an_inherited_extra_resolves_chain_keys_for_the_child() {
+    let mut m = accounts();
+    m.insert("TENANT".into(), "t-7".into());
+    m.insert("OTHER_OAUTH_USERNAME".into(), "someone".into());
+    m.insert(
+        "B2B_OAUTH_EXTRA".into(),
+        "user={{B2B_OAUTH_USERNAME}},me={{B2B_ADMIN_OAUTH_USERNAME}},\
+         t={{TENANT}},other={{OTHER_OAUTH_USERNAME}}"
+            .into(),
+    );
+    // The base's key means the resolving preset's USERNAME, the child's
+    // own key too; a key outside the chain is read as it stands.
+    let body = PresetConfig::from_profile("B2B_ADMIN", &m)
+        .unwrap()
+        .request()
+        .body;
+    assert!(
+        body.ends_with("&user=svc-admin&me=svc-admin&t=t-7&other=someone"),
+        "{body}"
+    );
+    // B2B_ADMIN is not in the reader's chain: a plain read of the map.
+    let body = PresetConfig::from_profile("B2B_READER", &m)
+        .unwrap()
+        .request()
+        .body;
+    assert!(
+        body.ends_with("&user=svc-reader&me=svc-admin&t=t-7&other=someone"),
+        "{body}"
+    );
+    // A chain key the preset can't resolve asks for the child's key.
+    m.insert(
+        "B2B_OAUTH_EXTRA".into(),
+        "aud={{B2B_OAUTH_AUDIENCE}}".into(),
+    );
+    assert_eq!(
+        err("B2B_ADMIN", &m),
+        "set B2B_ADMIN_OAUTH_AUDIENCE in the HTTP profile"
+    );
+    // Through the lookup: the child's own value first, else the base's.
+    m.insert("B2B_OAUTH_AUDIENCE".into(), "base-aud".into());
+    m.insert("B2B_READER_OAUTH_AUDIENCE".into(), "reader-aud".into());
+    let body = |p: &str, m: &BTreeMap<String, String>| {
+        PresetConfig::from_profile(p, m).unwrap().request().body
+    };
+    assert!(body("B2B_ADMIN", &m).ends_with("&aud=base-aud"));
+    assert!(body("B2B_READER", &m).ends_with("&aud=reader-aud"));
+    // A non-chain key that is absent asks for that key, as before.
+    m.insert("B2B_OAUTH_EXTRA".into(), "x={{NOPE_OAUTH_URL}}".into());
+    assert_eq!(
+        err("B2B_ADMIN", &m),
+        "set NOPE_OAUTH_URL in the HTTP profile"
+    );
+}
+
+#[test]
+fn accounts_get_their_own_cache_keys() {
+    let m = accounts();
+    let cfg = |p: &str, m: &BTreeMap<String, String>| PresetConfig::from_profile(p, m).unwrap();
+    let hash = |c: &PresetConfig| c.cache_key().split(':').nth(2).unwrap().to_string();
+    let (a, r) = (cfg("B2B_ADMIN", &m), cfg("B2B_READER", &m));
+    assert!(a.cache_key().starts_with("preset:B2B_ADMIN:"));
+    assert!(r.cache_key().starts_with("preset:B2B_READER:"));
+    // Same user, different passwords: the hashes differ, not only the
+    // prefixes.
+    let mut same_user = m.clone();
+    same_user.insert("B2B_READER_OAUTH_USERNAME".into(), "svc-admin".into());
+    assert_ne!(
+        hash(&cfg("B2B_ADMIN", &same_user)),
+        hash(&cfg("B2B_READER", &same_user))
+    );
+    // A child that sets nothing of its own resolves to the base's inputs
+    // (the same token request); the prefix is hashed too, so the keys
+    // still differ - one token per preset.
+    let mut m2 = m.clone();
+    m2.insert("B2B_OAUTH_USERNAME".into(), "svc-main".into());
+    m2.insert("B2B_OAUTH_PASSWORD".into(), "pw-main".into());
+    m2.insert("B2B_COPY_OAUTH_EXTENDS".into(), "B2B".into());
+    let (base, copy) = (cfg("B2B", &m2), cfg("B2B_COPY", &m2));
+    assert_eq!(copy.request(), base.request(), "identical resolved inputs");
+    assert_ne!(copy.cache_key(), base.cache_key());
+    assert_ne!(hash(&copy), hash(&base));
+    // Debug and scrub of an inheriting preset stay secret-free.
+    let d = format!("{a:?} {copy:?} {:?}", a.request());
+    for s in ["pw-admin", "pw-main"] {
+        assert!(!d.contains(s), "{s} in {d}");
+    }
+    assert_eq!(copy.scrub("echo pw-main"), format!("echo {MASK}"));
+}
+
 /// No preset input comes from the process environment.
 #[test]
 fn the_crate_never_reads_the_environment() {
@@ -520,8 +923,31 @@ fn probe_resolve_on_a_50_key_profile() {
         std::hint::black_box(c.cache_key());
     }
     let with_key = t0.elapsed() / n;
+    // A service account two hops down a chain: the endpoint and client on
+    // the root, the scope in the middle, the user on the leaf.
+    let mut m = accounts();
+    m.insert("B2B_ADMIN_RO_OAUTH_EXTENDS".into(), "B2B_ADMIN".into());
+    m.insert("B2B_ADMIN_RO_OAUTH_PASSWORD".into(), "pw-ro".into());
+    m.insert("B2B_OAUTH_EXTRA".into(), "u={{B2B_OAUTH_USERNAME}}".into());
+    for i in 0..(50 - m.len()) {
+        m.insert(format!("OTHER_KEY_{i:02}"), format!("value-{i}"));
+    }
+    assert_eq!(m.len(), 50);
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(discover(&m));
+    }
+    let chain_disc = t0.elapsed() / n;
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+        let c = PresetConfig::from_profile("B2B_ADMIN_RO", &m).unwrap();
+        std::hint::black_box(c.cache_key());
+    }
+    let chain_key = t0.elapsed() / n;
     println!(
-        "probe resolve (50 keys): discover {disc:?}, from_profile {resolve:?}, + cache_key {with_key:?}"
+        "probe resolve (50 keys): discover {disc:?}, from_profile {resolve:?}, + cache_key {with_key:?}; \
+         2-hop chain: discover {chain_disc:?}, from_profile + cache_key {chain_key:?}"
     );
     assert!(with_key < std::time::Duration::from_micros(50));
+    assert!(chain_key < std::time::Duration::from_micros(50));
 }

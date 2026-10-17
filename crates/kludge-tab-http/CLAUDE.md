@@ -734,6 +734,12 @@ preset is a key prefix the profile defines (`kludge_oauth::discover` over
 `oauth_preset`, skipped when empty) stores the prefix (any case; the old
 table's names were the prefixes, so nothing migrated); it rides `auth`, so the
 slot / `request_of!` / strip / save paths needed nothing. Request state.
+**Service accounts** (one endpoint and client, several users) are
+presets that extend a base: `B2B_ADMIN_OAUTH_EXTENDS=B2B` +
+`B2B_ADMIN_OAUTH_USERNAME` / `_PASSWORD`, one per account; the picker
+lists `B2B Admin`, `B2B Reader` and hides a credential-less `B2B`.
+All of it is `kludge-oauth`'s (`discover` / `from_profile`); picking the
+account is picking the preset, so nothing in this crate changed for it.
 `job_for` resolves it with `preset_config_for` against
 `active_env_vars_map()` (the merged HTTP profile, `shared` under it;
 collection vars do not apply; never `std::env`) into
@@ -801,7 +807,9 @@ no `tok-` / secret on the TestBackend screen, the status, history,
 collections or the strip; the preset saved with the request, not its
 token; Bruno `to_bru` / `parse_bru` and an `export_folder` -> `read`
 round trip; the `env::var` grep guard; the manual config cache shared
-by two tabs), kludge-core's glyph guard `http:auth-preset-row` /
+by two tabs; service accounts extending a template `B2B` are exactly
+the picker's `B2B Admin` / `B2B Reader`, configured, the admin's user
+resolved), kludge-core's glyph guard `http:auth-preset-row` /
 `http:headers-virtual-auth` (`show_preset_sample`).
 
 ## HTTP pass 2

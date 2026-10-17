@@ -564,8 +564,8 @@ the HTTP profile instead of the Auth form, so one set of keys serves
 every request that names it. There is no preset table in the code: **a
 preset is a key prefix in the profile.** Every `<PREFIX>` (uppercase
 letters, digits and `_`) that has a non-empty `<PREFIX>_OAUTH_CLIENT_ID`,
-`<PREFIX>_OAUTH_URL` or `<PREFIX>_OAUTH_HOST` is offered; the request
-stores the prefix.
+`<PREFIX>_OAUTH_URL`, `<PREFIX>_OAUTH_HOST` or `<PREFIX>_OAUTH_EXTENDS`
+is offered; the request stores the prefix.
 
 Keys (for prefix `JWT`; an empty value counts as unset):
 
@@ -585,6 +585,7 @@ Keys (for prefix `JWT`; an empty value counts as unset):
 | `JWT_OAUTH_TTL_SECS` | no | `3600`: the token's life when the answer has no `expires_in` |
 | `JWT_OAUTH_NAME` | no | the prefix title-cased (`AZURE` -> `Azure`; a word with a digit or of up to 3 letters stays: `B2B`, `JWT`) |
 | `JWT_OAUTH_ORDER` | no | an integer; ordered presets come first, then the rest by name |
+| `JWT_OAUTH_EXTENDS` | no | another preset's prefix: every key `JWT` leaves unset (all but `NAME` / `ORDER`) comes from it - see [service accounts](#service-accounts-one-endpoint-several-users) |
 
 The body is `grant_type`, `username` / `password` (password grant),
 `client_id`, `client_secret` (when set), `scope`, `audience`, then the
@@ -659,6 +660,35 @@ in the active profile overrides `shared` (a `qa` profile with only
 says secret / password / token (`..._CLIENT_SECRET`, `..._PASSWORD`,
 `..._TOKEN_PATH`) are marked secret as they land, so the grid masks
 them.
+
+##### Service accounts: one endpoint, several users
+
+One token endpoint and client, three service accounts that differ only
+in the username and password: put the shared keys on one prefix and give
+each account a small preset that **extends** it.
+
+```
+B2B_OAUTH_URL=https://login.example.com/oauth2/token
+B2B_OAUTH_CLIENT_ID=app
+B2B_OAUTH_SCOPE=api
+B2B_ADMIN_OAUTH_EXTENDS=B2B
+B2B_ADMIN_OAUTH_USERNAME=svc-admin
+B2B_ADMIN_OAUTH_PASSWORD=...
+B2B_READER_OAUTH_EXTENDS=B2B
+B2B_READER_OAUTH_USERNAME=svc-reader
+B2B_READER_OAUTH_PASSWORD=...
+```
+
+The picker offers `B2B Admin` and `B2B Reader`; picking the account is
+picking the preset, and each gets its own cached token. A preset takes
+every key it leaves unset from its base (and the base's base, up to 8
+deep), except `NAME` and `ORDER`; its own value wins, and a blank one
+falls through. `B2B` itself is left out of the picker while it has no
+credentials of its own (add a `B2B_OAUTH_USERNAME` / `_PASSWORD` and it
+is an account too). In an inherited `EXTRA`, `{{B2B_OAUTH_USERNAME}}`
+means the picked account's username. An error names the account's key
+(`preset B2B Admin: set B2B_ADMIN_OAUTH_PASSWORD in the HTTP profile`);
+a loop (`A` extends `B` extends `A`) is refused.
 
 Two places pick the preset for a request (they set the same thing):
 

@@ -455,6 +455,59 @@ fn a_send_injects_reuses_refreshes_and_o_clears_the_preset_token() {
     assert_eq!(seen.lock().unwrap().len(), api_calls);
 }
 
+/// Service accounts: `B2B` holds the endpoint and client only, two
+/// presets extend it with their own user. The picker offers exactly the
+/// two accounts, both configured; the template base is not offered.
+#[test]
+fn service_accounts_extending_one_endpoint_are_the_picker_options() {
+    let rt = net_rt();
+    let (mut t, _) = preset_tab(
+        &rt,
+        &[
+            ("B2B_OAUTH_URL", "https://login.example.test/oauth2/token"),
+            ("B2B_OAUTH_CLIENT_ID", "app"),
+            ("B2B_OAUTH_SCOPE", "api"),
+            ("B2B_ADMIN_OAUTH_EXTENDS", "B2B"),
+            ("B2B_ADMIN_OAUTH_USERNAME", "svc-admin"),
+            ("B2B_ADMIN_OAUTH_PASSWORD", "pw-admin-hidden"),
+            ("B2B_READER_OAUTH_EXTENDS", "B2B"),
+            ("B2B_READER_OAUTH_USERNAME", "svc-reader"),
+            ("B2B_READER_OAUTH_PASSWORD", "pw-reader-hidden"),
+        ],
+    );
+    let names: Vec<String> = t.discovered_presets().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["B2B Admin", "B2B Reader"]);
+    for p in t.discovered_presets() {
+        assert!(
+            matches!(t.preset_config_for(&p.prefix), Some(Ok(_))),
+            "{} is configured",
+            p.name
+        );
+    }
+    sub_tab(&mut t, "Auth");
+    t.auth.kind = AuthKind::OAuth2;
+    t.auth_cursor = 1;
+    let sc = screen(&mut t, 160, 40);
+    let (row, _) = row_and_next(&sc, "Preset token");
+    assert!(
+        row.ends_with("Preset token  [off] B2B Admin B2B Reader"),
+        "{row}"
+    );
+    keys(&mut t, "e");
+    assert_eq!(t.auth.preset, "B2B_ADMIN");
+    let cfg = t.preset_config_for("B2B_ADMIN").unwrap().unwrap();
+    assert_eq!(cfg.name(), "B2B Admin");
+    assert_eq!(cfg.url(), "https://login.example.test/oauth2/token");
+    let body = cfg.request().body;
+    assert!(
+        body.starts_with("grant_type=password&username=svc-admin&"),
+        "{body}"
+    );
+    assert!(body.contains("client_id=app&scope=api"), "{body}");
+    let sc = screen(&mut t, 160, 40);
+    assert!(!sc.contains("pw-admin-hidden"), "{sc}");
+}
+
 /// The preset name is request state: it is saved with the request and the
 /// token is not.
 #[test]
