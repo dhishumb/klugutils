@@ -23,7 +23,6 @@ mod index_upgrade;
 mod init;
 mod keymaps;
 mod kg_cmd;
-mod mcp;
 mod migrate;
 mod models_cmd;
 #[cfg(feature = "tab-notes")]
@@ -88,7 +87,6 @@ fn main() -> color_eyre::Result<()> {
             let runtime = Runtime::spawn();
             return kg_cmd::run(runtime.handle().clone(), &args[1..]);
         }
-        Some("mcp") => return mcp::run(&args[1..]),
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
         Some(word @ ("profile" | "env")) => return profile_cmd::run(&args[1..], word),
         #[cfg(feature = "tab-http")]
@@ -359,7 +357,6 @@ fn help_text() -> String {
              kludge kg hub [<root>|--all] [--json]  A repo's hub: languages, layout, entry points, deps, who depends on it.\n  \
              kludge kg deps [--json]       Every `depends` edge between indexed repos.\n  \
              kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
-             kludge mcp                    The code index and decision notes as an MCP server on stdio (`kludge mcp --help`: client config).\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
@@ -392,15 +389,11 @@ fn help_text() -> String {
 
 #[cfg(test)]
 mod help_tests {
-    /// K3: the help names the MCP server and the two new `kg` commands.
+    /// K3: the help names the two new `kg` commands.
     #[test]
-    fn help_lists_mcp_and_the_new_kg_commands() {
+    fn help_lists_the_new_kg_commands() {
         let h = super::help_text();
-        for want in [
-            "kludge mcp ",
-            "kludge kg neighbourhood <text>",
-            "kludge kg why <symbol",
-        ] {
+        for want in ["kludge kg neighbourhood <text>", "kludge kg why <symbol"] {
             assert!(h.contains(want), "{want} in\n{h}");
         }
     }

@@ -3,8 +3,8 @@
 //! file) through `notes/code_links`, the notes whose text names it
 //! (`fts_notes`), and its `uses` edges both ways; [`Index::why_file`] the
 //! same for a whole file (the chat's `!why <path>`). The git history is
-//! the caller's (`kludge kg why`, the chat's `!why`, the MCP `why` tool
-//! run `git log` themselves): this crate starts no process.
+//! the caller's (`kludge kg why` and the chat's `!why` run `git log`
+//! themselves): this crate starts no process.
 
 use kludge_storage::NOTES_TABLE;
 

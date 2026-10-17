@@ -5,8 +5,8 @@
 //! the notes near the question and the hub of each repo touched - and
 //! a packer that fills a token budget cheapest-first (decision notes,
 //! signatures, hub layout, chunk bodies). The chat's RAG, `!agent`,
-//! `!design`, `kludge kg neighbourhood` and the MCP `neighbourhood` tool
-//! all retrieve through this one path, so issei sees what kludge sees.
+//! `!design` and `kludge kg neighbourhood` all retrieve through this one
+//! path, so the CLI sees what the chat sees.
 //!
 //! Nothing here touches a tab crate or an agent: the notes are read
 //! straight from `notes/items` (vector + `fts_notes`) and
@@ -426,8 +426,7 @@ impl Neighbourhood {
         out
     }
 
-    /// The neighbourhood as data (`kludge kg neighbourhood --json`, the
-    /// MCP tool's `structuredContent`).
+    /// The neighbourhood as data (`kludge kg neighbourhood --json`).
     pub fn to_json(&self) -> serde_json::Value {
         let hits: Vec<serde_json::Value> = self
             .hits

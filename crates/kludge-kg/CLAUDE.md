@@ -7,7 +7,7 @@ hybrid searches and edge queries; since K2 (5.1) one hub per repo
 (languages, layout, entry points, the manifests' dependencies) and the
 `dep` / `depends` edges; since K3 (5.2) the graph neighbourhood of a
 question packed to a token budget and the `why` of one symbol, read by
-the chat, `kludge kg neighbourhood` / `why` and `kludge mcp`. Lib crate, no features; depends on
+the chat and `kludge kg neighbourhood` / `why`. Lib crate, no features; depends on
 `kludge-storage`, `kludge-config`, `serde`, `serde_json`, `sha2`,
 `ignore`, `regex`, `toml` (K2, the manifests; already in the tree via
 kludge-config) - never on a tab crate or on `kludge-agents` (which
@@ -17,8 +17,8 @@ implements `Embedder` for its `EmbeddingClient` and re-exports `index`
 Users: the chat (`!index`, `!search`, `!agent`, RAG), the search
 modal's Semantic / Ask, Notes' Related code, the DB view's `v`, the
 server's `ClientMsg::KgIndex`, its upgrade pass and git watch
-(kludge-core `index_upgrade.rs`), `kludge kg` (kludge-core
-`kg_cmd.rs`) and the MCP server (kludge-core `mcp.rs`).
+(kludge-core `index_upgrade.rs`), and `kludge kg` (kludge-core
+`kg_cmd.rs`).
 
 ## Modules
 
@@ -261,7 +261,7 @@ cut at `MAX_CHUNK_LINES` 60 with `... (N more lines)`). Within each kind
 the order is `notes` / `hits`' order, so `with_hits(ranked)` (the chat's
 recency blend) steers the chunks. `per_repo` counts the chunk sections
 per repo name (the egress line); `Packed::text()` / `summary()`.
-`to_json` (the CLI's `--json`, the MCP `structuredContent`): hits
+`to_json` (the CLI's `--json`): hits
 (with `symbol_lines`), symbols, uses as `{src: {repo, path, qualname},
 kind, dst, w}`, linked, notes, hubs, provenance; scores rounded to four
 decimals (`round4`: an `f32` widened prints 17 digits that do not parse
@@ -272,7 +272,7 @@ for the symbol then its file (`NoteRef.symbol` empty for a file link),
 `notes` = `fts_notes` `search` on the symbol's name, the linked ones
 left out, `used_by` / `uses` = the `USES` edges in / out. kludge-core's
 `kg_cmd::why_card` adds `git log -S` and draws the card - for `kludge kg
-why`, the MCP `why` tool and the chat's `!why` alike.
+why` and the chat's `!why` alike.
 `Index::why_file(root, rel, symbols, 5, 8)`: `decisions` = the links on
 each symbol (in order; `symbol` = its qualname) then on the file
 (`symbol` empty), one per (note, line); `term` = the file stem, `notes`

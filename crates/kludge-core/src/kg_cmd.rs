@@ -8,8 +8,7 @@
 //! (`ClientMsg::KgIndex`: its shared index, its resident model, one
 //! writer), else it indexes here. Every result also prints as JSON with
 //! `--json`. The `*_out` functions build the text and the JSON value
-//! together ([`Out::value`]), so the MCP server (`mcp.rs`) answers with
-//! exactly what the CLI prints.
+//! together (`Out::value`); `--json` picks which one prints.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +32,7 @@ fn stale_note(index: &Index) -> Option<String> {
 const DEFAULT_K: usize = 10;
 /// Tokens `neighbourhood` packs when `--budget` is not given (Copilot's
 /// 8k window leaves about this much for retrieved context).
-pub(crate) const DEFAULT_BUDGET: usize = 2000;
+const DEFAULT_BUDGET: usize = 2000;
 /// Mentioning notes `why` lists (the chat's `!why` too).
 pub(crate) const WHY_NOTES: usize = 5;
 /// `uses` edges `why` lists each way (the chat's `!why` too).
@@ -97,14 +96,13 @@ enum KgCmd {
 const CODE_LINKS_TABLE: &str = "notes/code_links";
 
 /// What a command prints: stdout, notes for stderr, and whether it
-/// failed (exit 1); `value` is the `--json` value whichever was asked
-/// (the MCP tools' `structuredContent`).
+/// failed (exit 1); `value` is the `--json` value whichever was asked.
 #[derive(Debug, Default)]
 pub(crate) struct Out {
     pub stdout: String,
     pub notes: Vec<String>,
     pub failed: bool,
-    pub value: serde_json::Value,
+    value: serde_json::Value,
 }
 
 impl Out {
@@ -184,8 +182,8 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
 /// The index over the store this command opens, embedding through
 /// `[router.embeddings]` in this process, and the store. Prints only to
-/// stderr (`kludge mcp` relies on it).
-pub(crate) fn open_index(
+/// stderr.
+fn open_index(
     rt: tokio::runtime::Handle,
 ) -> color_eyre::Result<(Index, Arc<dyn kludge_storage::KvStore>)> {
     let (config, warning) = crate::config_cmd::cli_config()?;
@@ -417,7 +415,7 @@ fn json_text(v: &serde_json::Value) -> String {
 /// One `kg search` text row: `fused  repo/path:start-end  kind qualname`
 /// (the snippet's first line for a window). The fused score is the one
 /// the list is ordered by (the cosine is in `--json`'s `score`).
-pub(crate) fn search_row(h: &Hit) -> String {
+fn search_row(h: &Hit) -> String {
     let tail = h.symbol_label().unwrap_or_else(|| {
         h.snippet
             .split('\n')
@@ -431,7 +429,7 @@ pub(crate) fn search_row(h: &Hit) -> String {
     format!("{:.3}  {}/{}  {tail}", h.fused, h.repo_name(), h.location())
 }
 
-/// A hit as JSON (`kg search --json`, the MCP `search_code` tool).
+/// A hit as JSON (`kg search --json`).
 fn hit_json(h: &Hit) -> serde_json::Value {
     json!({
         "repo": h.repo_root,
@@ -448,13 +446,7 @@ fn hit_json(h: &Hit) -> serde_json::Value {
 }
 
 /// `kg search`: hybrid hits, best first (by the fused score).
-pub(crate) fn search_out(
-    index: &Index,
-    query: &str,
-    repo: Option<&Path>,
-    k: usize,
-    json: bool,
-) -> Out {
+fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: bool) -> Out {
     let mut out = Out::default();
     out.notes.extend(stale_note(index));
     let res = index.search_where(query, k, k * 4, &|h: &Hit| {
@@ -479,7 +471,7 @@ pub(crate) fn search_out(
 
 /// `kg symbol`: the symbols named `name` (exact qualname, exact name,
 /// then a prefix; `path#name` narrows to a file).
-pub(crate) fn symbol_out(index: &Index, name: &str, repo: Option<&Path>, json: bool) -> Out {
+fn symbol_out(index: &Index, name: &str, repo: Option<&Path>, json: bool) -> Out {
     let mut out = Out::default();
     let repo_s = repo.map(|r| r.display().to_string());
     let syms: Vec<Symbol> = index.symbol(repo_s.as_deref(), name);
@@ -507,7 +499,7 @@ pub(crate) fn symbol_out(index: &Index, name: &str, repo: Option<&Path>, json: b
 /// `kg neighbourhood`: the question's graph neighbourhood packed to
 /// `budget` tokens (0 = no cap) - the sections, then `-- N left out, per
 /// repo: api 3, web 2`; JSON: `Neighbourhood::to_json` plus `packed`.
-pub(crate) fn neighbourhood_out(
+fn neighbourhood_out(
     index: &Index,
     text: &str,
     budget: usize,
@@ -631,7 +623,7 @@ fn node_label(id: &kludge_kg::SymbolId) -> String {
 
 /// `label` then each item, the first on the label's line, the rest under
 /// it (the card's 14-column hanging indent).
-pub(crate) fn card_rows(label: &str, items: &[String]) -> String {
+fn card_rows(label: &str, items: &[String]) -> String {
     let mut s = String::new();
     let lead = format!("  {:<12}", format!("{label}:"));
     if items.is_empty() {
@@ -937,7 +929,7 @@ pub(crate) fn repo_label(root: &str) -> &str {
 }
 
 /// `kg hub`: one repo's hub (or every one), as text or the struct.
-pub(crate) fn hub_out(index: &Index, root: Option<&Path>, json: bool) -> Out {
+fn hub_out(index: &Index, root: Option<&Path>, json: bool) -> Out {
     let mut out = Out::default();
     let hubs: Vec<kludge_kg::RepoHub> = match root {
         Some(r) => index.hub(r).into_iter().collect(),
@@ -1038,7 +1030,7 @@ fn hub_text(index: &Index, h: &kludge_kg::RepoHub) -> String {
 }
 
 /// `kg deps`: every `depends` edge, `from -> to`.
-pub(crate) fn deps_out(index: &Index, json: bool) -> Out {
+fn deps_out(index: &Index, json: bool) -> Out {
     let mut out = Out::default();
     let edges = index.depends_edges();
     out.value = serde_json::Value::Array(
@@ -1210,7 +1202,7 @@ fn print_help() {
          \n\
          Everything but index reads the store directly; search and\n\
          neighbourhood embed in this process from [router.embeddings] (the\n\
-         bundled model loads here). `kludge mcp` serves the same over MCP."
+         bundled model loads here)."
     );
 }
 

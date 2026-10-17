@@ -199,6 +199,7 @@ pub fn kg_index(
 
 /// Make a note through the running server (its resident model embeds
 /// it). Returns the note's id.
+#[cfg(feature = "tab-notes")]
 pub fn notes_add(note: kludge_ipc::NoteDraft) -> color_eyre::Result<String> {
     match control(ClientMsg::NotesAdd { note })? {
         ServerMsg::NoteAdded { id } => Ok(id),
