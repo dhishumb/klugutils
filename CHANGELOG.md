@@ -6,6 +6,134 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.2.0] — 2026-10-17
+
+**5.2.0** (minor): knowledge graph slice 3 - the chat retrieves along
+the graph under token budgets, `!design` and `!why`, `kludge kg
+neighbourhood` / `why`, the `kludge mcp` server for issei and other MCP
+clients, and the K2 leftovers. The KG line (K1 5.0, K2 5.1, K3 5.2) is
+complete. Plan: `docs/plans/kg-slice-3.md`.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.2.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** No index
+shape change (`INDEX_VERSION` stays 6), no store or protocol change
+(protocol 15); the new config keys have defaults. The chat's RAG and
+`!agent` prompts change shape (notes and signatures before chunks), so
+the first answers after the upgrade read differently - that is the
+feature, not a conversion.
+
+### Added
+
+- **The graph neighbourhood** (`kludge-kg` `neighbourhood.rs`).
+  `Index::neighbourhood(query, opts)`: one embed serves the code search
+  and the notes search; then the symbols the hits hold, one hop of
+  `uses` edges both ways, the decision notes linking those symbols (and
+  their files), the notes near the question (vectors fused with
+  `fts_notes`), and the hub of each repo touched. Ranking: a linked
+  decision note +0.30, a hit whose symbol has an edge to another hit's
+  symbol +0.01 (the plan said +0.10; fused scores top out near 0.033,
+  so that put connected-but-unrelated chunks above the relevant one).
+  `pack(budget)` lays it out cheapest first - decision notes, other
+  notes, one `--- definitions ---` block of signatures, the repo hubs,
+  then the chunks cut at 60 lines - and stops at the first section that
+  would pass the budget (`est_tokens` = chars x 2 / 7, rounded up, now
+  one function for every caller). `Packed::summary()` is the one line
+  the chat shows: `N snippets (api 3, web 2), K decision notes, H hubs,
+  ~T tokens, L left out`.
+- **Chat RAG and `!agent` retrieve along the graph.** The RAG
+  attachment is the neighbourhood of the turn packed to `[chat]
+  rag_budget_tokens` (label `RAG (N of M hits, K notes, B-token budget,
+  for: ...)`); the `!agent` planner gets `[coder] plan_budget_tokens`
+  (2500) and each step `[coder] step_budget_tokens` (1500), with a
+  `context | <summary>` row in the run table. The planner's repo layout
+  is the repo's hub (package, entry points, layout), not the raw
+  directory map. Everything stays inside an 8k window.
+- **`!design <question>`.** Builds the neighbourhood of the question,
+  packs it to `[chat] design_budget_tokens` (4000) and asks before
+  sending: `design: <counts> -> y to send, anything else cancels` -
+  counts only, never the text. `y` sends it with a design framing (a
+  system prompt for that one send, `AgentManager::prompt_framed`) to
+  `[chat] design_agent` (else this view's pin, else the rules). When
+  the answer lands: `design: save as decision note? y / n` - `y` writes
+  a `Decision: <question>` note with the context, the answer, the links
+  of every symbol in the context, tags `decision` and `repo:<name>`.
+- **`!why <symbol | path> [--explain]`** and the editor's **`<leader> t
+  w`**: a card with the decision notes linking the symbol (then its
+  file), the notes naming it, who uses it and what it uses, and the
+  last eight commits that added or removed its name (`git log -S`).
+  `--explain` packs the card, the linked decisions' bodies and the
+  symbol's source to `[chat] why_explain_budget_tokens` (2000) and asks
+  the agent why it is the way it is. The card is the one `kludge kg
+  why` prints.
+- **`kludge kg neighbourhood <text> [--budget n] [--k n] [--repo r]
+  [--json]`** (the packed sections, then `-- N left out, per repo: ...
+  (~T tokens of B)`) and **`kludge kg why <symbol|path#sym|repo:path#sym>
+  [--repo r] [--json]`** (the card; several matches list the candidates
+  and exit 1).
+- **`kludge mcp`**: an MCP server over stdio for issei, Claude Code
+  (`claude mcp add kludge -- kludge mcp`) and Copilot in VS Code
+  (`.vscode/mcp.json`; `kludge mcp --help` prints the snippets).
+  Newline-delimited JSON-RPC 2.0 (no `Content-Length`), `initialize` /
+  `ping` / `tools/list` / `tools/call`, tools `search_code`, `symbol`,
+  `neighbourhood`, `why`, `hub`, `deps`, `add_decision` - each answers
+  with what the CLI prints as text and the `--json` value as
+  `structuredContent`. `add_decision` writes through the running server
+  when there is one. The index opens on the first tool that needs it,
+  so `initialize` is instant; stdout is reserved for the protocol (fd 1
+  is pointed at stderr for everything else).
+- **Config**: `[chat] design_budget_tokens = 4000`,
+  `why_explain_budget_tokens = 2000`, `design_agent = ""`; `[coder]
+  plan_budget_tokens = 2500`, `step_budget_tokens = 1500`.
+
+### Fixed (what K2 left)
+
+- **Every linked definition gets its own `N notes` marker**
+  (`Buffer::set_eol_notes`), not the first one plus `+N more linked
+  here`; blame still owns the slot while it is on.
+- **A method inside a short class shows its own lines**
+  (`Hit.symbol_lines`: `method UserRepo.find  users.py:8-13`), in
+  `!search`, `kg search` and the search modal.
+- **`kg search` and `!search` rows start with the fused score** (three
+  decimals, the order the list is in); `--json` keeps `score` (cosine)
+  and `fused`.
+- **Saving a manifest refreshes the repo hub note.** The save watcher
+  tells the re-index whether a `Cargo.toml` / `pyproject.toml` /
+  `package.json` / `go.mod` / `requirements*.txt` changed and runs the
+  hub hook only then.
+- `kludge --help` lists `mcp`, `kg neighbourhood` and `kg why`;
+  `kludge notes add --help` / `import --help` print the help instead of
+  `unknown argument`.
+
+### Measured
+
+Release build, the 50,680-line fixture plus 200 notes (every tenth a
+decision, 20 linked), 20 queries, default options: hybrid search median
+2.20 ms (2.46 ms before); `neighbourhood` build median 3.55 ms, max
+6.44 ms; `pack` 0.016 ms; `pack(2000)` median 1,626 tokens, max 1,916
+(never over); per query 7.7 symbols, 15.2 `uses` edges, 6 notes.
+
+### Known limits
+
+- `!design` / `!why` and the editor's `t w` were verified through tests
+  and the glyph guard's screen dumps, not by eye (no tmux at home); the
+  CLI and MCP paths were driven on an isolated daemon (two fixture
+  repos, a decision note, `kg neighbourhood` / `why` / `search`, the
+  MCP tools including `add_decision` through the running server, a
+  malformed line and an unknown method).
+- A plain `!why <path>` (a file) is the chat's only; `kg why` takes a
+  symbol.
+- `uses` edges are name-based (K1): a call through an attribute
+  (`self.client.get(..)`) makes no edge when the name is short (`get`)
+  or ambiguous, so a `why` card's `uses:` can read `-` for a method
+  that plainly calls out; cross-repo edges need a unique name of six
+  characters or more.
+- The `per repo:` part of `kg neighbourhood`'s footer counts the chunks
+  sent, so at a budget that leaves every chunk out it reads `none`
+  beside a non-zero `left out`.
+- `[coder] multihop_retrieval` is still parsed and ignored.
+
 ## [5.1.0] — 2026-10-16
 
 **5.1.0** (minor): knowledge graph slice 2 - the index upgrades itself,

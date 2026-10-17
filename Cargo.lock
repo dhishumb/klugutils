@@ -3506,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agent-azure-oauth"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "kludge-agents",
  "kludge-config",
@@ -3519,7 +3519,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agents"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "fastembed",
  "kludge-config",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-buffer"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "crossterm",
  "edtui",
@@ -3556,7 +3556,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-config"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-core"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arboard",
  "async-lsp",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-dap"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "dirs 5.0.1",
  "kludge-profiles",
@@ -3640,7 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-ipc"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "bincode",
  "crossterm",
@@ -3650,7 +3650,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-kg"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "ignore",
  "kludge-config",
@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-lsp"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "async-lsp",
  "dirs 5.0.1",
@@ -3677,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-oauth"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3686,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-profiles"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -3695,14 +3695,14 @@ dependencies = [
 
 [[package]]
 name = "kludge-sigv4"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "kludge-storage"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-api"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "crossterm",
  "kludge-config",
@@ -3733,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-cloud"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3756,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-db"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "crossterm",
  "kludge-agents",
@@ -3772,7 +3772,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-editor"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3795,7 +3795,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-explorer"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3816,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-git"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3836,7 +3836,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-http"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3867,7 +3867,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-notes"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-settings"
-version = "5.1.0"
+version = "5.2.0"
 dependencies = [
  "arboard",
  "crossterm",
