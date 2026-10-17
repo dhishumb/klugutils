@@ -28,9 +28,12 @@ use crate::{
 
 use super::{Nav, empty_hint, nav, step, with_notice};
 
-/// One row of the picker.
+/// One row of the picker: the env and the mode first (Space cycles
+/// them), then every project with its apps (Space checks them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
+    Env,
+    Mode,
     Project(usize),
     App(usize, usize),
 }
@@ -67,10 +70,10 @@ impl LaunchView {
         }
     }
 
-    /// Every project with its apps, top to bottom.
+    /// Env, mode, then every project with its apps, top to bottom.
     fn rows(&self) -> Vec<Row> {
         let ws = self.ws.borrow();
-        let mut rows = Vec::new();
+        let mut rows = vec![Row::Env, Row::Mode];
         for (pi, p) in ws.projects.iter().enumerate() {
             rows.push(Row::Project(pi));
             rows.extend((0..p.apps.len()).map(|ai| Row::App(pi, ai)));
@@ -118,6 +121,24 @@ impl LaunchView {
     fn toggle_row(&mut self, row: Row) {
         let ws = self.ws.borrow();
         match row {
+            Row::Env => {
+                drop(ws);
+                let i = EnvName::ALL
+                    .iter()
+                    .position(|e| *e == self.env)
+                    .unwrap_or(0);
+                self.env = EnvName::ALL[(i + 1) % EnvName::ALL.len()];
+                self.checked = None;
+            }
+            Row::Mode => {
+                drop(ws);
+                self.mode = match self.mode {
+                    Mode::Run => Mode::Debug,
+                    Mode::Debug => Mode::Test,
+                    Mode::Test => Mode::Run,
+                };
+                self.checked = None;
+            }
             Row::App(pi, ai) => {
                 let p = ws.projects[pi].clone();
                 drop(ws);
@@ -237,10 +258,8 @@ impl View<Msg> for LaunchView {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("Space", "check app / project"),
+            ("Space", "check / cycle"),
             ("a", "all / none"),
-            ("e", "env"),
-            ("m", "mode"),
             ("Enter", "pre-flight, then start"),
             ("!", "start despite warnings"),
         ]
@@ -261,6 +280,28 @@ impl View<Msg> for LaunchView {
             .rows()
             .iter()
             .map(|row| match *row {
+                Row::Env => ListItem::new(Line::from(vec![
+                    Span::styled("env   ", Style::default().fg(theme.muted)),
+                    Span::styled(
+                        self.env.to_string(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "   Space cycles local → dev → qa → prod",
+                        Style::default().fg(theme.muted),
+                    ),
+                ])),
+                Row::Mode => ListItem::new(Line::from(vec![
+                    Span::styled("mode  ", Style::default().fg(theme.muted)),
+                    Span::styled(
+                        self.mode.to_string(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "   Space cycles run → debug → test",
+                        Style::default().fg(theme.muted),
+                    ),
+                ])),
                 Row::Project(pi) => {
                     let p = &ws.projects[pi];
                     let on = (0..p.apps.len()).filter(|ai| self.is_on(p, *ai)).count();
@@ -331,31 +372,7 @@ impl View<Msg> for LaunchView {
             &mut st,
         );
 
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("env   ", Style::default().fg(theme.muted)),
-                Span::styled(
-                    self.env.to_string(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "  (e cycles local → dev → qa → prod)",
-                    Style::default().fg(theme.muted),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("mode  ", Style::default().fg(theme.muted)),
-                Span::styled(
-                    self.mode.to_string(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "  (m cycles run → debug → test)",
-                    Style::default().fg(theme.muted),
-                ),
-            ]),
-            Line::from(""),
-        ];
+        let mut lines = Vec::new();
         match &self.checked {
             None => lines.push(Line::from(Span::styled(
                 "Enter runs pre-flight on the checked apps",
@@ -468,21 +485,10 @@ impl View<Msg> for LaunchView {
                 }
                 self.checked = None;
             }
-            KeyCode::Char('e') => {
-                let i = EnvName::ALL
-                    .iter()
-                    .position(|e| *e == self.env)
-                    .unwrap_or(0);
-                self.env = EnvName::ALL[(i + 1) % EnvName::ALL.len()];
-                self.checked = None;
-            }
-            KeyCode::Char('m') => {
-                self.mode = match self.mode {
-                    Mode::Run => Mode::Debug,
-                    Mode::Debug => Mode::Test,
-                    Mode::Test => Mode::Run,
-                };
-                self.checked = None;
+            KeyCode::Enter
+                if n > 0 && matches!(rows[self.cursor.min(n - 1)], Row::Env | Row::Mode) =>
+            {
+                self.toggle_row(rows[self.cursor.min(n - 1)]);
             }
             KeyCode::Enter => {
                 if self

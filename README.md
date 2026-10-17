@@ -101,8 +101,8 @@ Everything is done from inside, with one set of keys everywhere:
 | Keys | |
 |---|---|
 | `j` `k` or ↓ ↑ | move in any list, grid or pane |
-| `l` or → or Enter | go in: from the list into the tab, from a table into its fields pane |
-| `h` or ← | go back: out of a pane, then to the list (`Tab` toggles list / tab too) |
+| `l` or → or Enter | go in: from the list on the left into the tab (the run tab's log is one more `l`) |
+| `h` or ← | go back to the list (`Tab` toggles list / tab too) |
 | `g` `G`, Home End, `J` `K`, PgUp PgDn | top, bottom, a page |
 | `a` `e` `d` `r` | add, edit (or alias), delete (always asks), refresh (rescan, re-sync, re-fetch, relaunch) |
 | Space, Enter | toggle, open / do |
@@ -116,10 +116,10 @@ gives the project an alias, `d` removes one, `r` rescans.
 
 | Tab | What |
 |---|---|
-| **1 apps** | the project's apps (`Space` enables, `v` flips service / task, `r` re-syncs the sample) and, one `l` to the right, the selected app's fields (`Enter` edits) |
+| **1 apps** | the selected app's fields, one list: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
-| **3 debug** | editor, debug ports, the selected app's debugger fields, the `launch.json` entries and their env (Enter cycles it, `w` writes them now) |
-| **4 run** | every project's apps: `Space` checks one or a whole project, `e` env, `m` mode, Enter pre-flights then starts; then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
+| **3 debug** | the selected app's debugger fields and the project's `launch.json` entries with their env (Enter cycles it, `w` writes them now). The editor and the debug ports are in Settings |
+| **4 run** | env and mode on top (`Space` cycles them), then every project's apps (`Space` checks one or a whole project); Enter pre-flights then starts; then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
 | **5 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
 | **6 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 | **7 lint** | hygiene findings across every project; Enter jumps to the cell |

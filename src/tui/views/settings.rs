@@ -430,15 +430,6 @@ pub(crate) const FIELDS: &[Field] = &[
     },
 ];
 
-/// The index of the setting labelled `label` (the Debug tab edits a
-/// few of them in place).
-pub(crate) fn field_index(label: &str) -> usize {
-    FIELDS
-        .iter()
-        .position(|f| f.label == label)
-        .unwrap_or_else(|| panic!("no setting labelled {label}"))
-}
-
 pub struct SettingsView {
     ws: Shared,
     tx: UiSender<Msg>,

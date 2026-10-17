@@ -1,13 +1,15 @@
-//! Apps tab: the selected project's apps and the selected app's
-//! commands (its debugger fields live on the Debug tab).
+//! Apps tab: the selected app's fields (its debugger fields live on
+//! the Debug tab). The projects tree on the left is what picks the
+//! project and the app; this tab is one list of fields: Enter edits
+//! or flips the one under the cursor, Space flips `enabled`.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, Paragraph, Row, Table, TableState},
+    widgets::{Block, Paragraph},
 };
 
 use crate::{
@@ -178,18 +180,11 @@ pub struct ProjectView {
     ws: Shared,
     tx: UiSender<Msg>,
     field: usize,
-    /// `true`: the keyboard is on the fields pane (`l` from the table).
-    fields_pane: bool,
 }
 
 impl ProjectView {
     pub fn new(ws: Shared, tx: UiSender<Msg>) -> Self {
-        Self {
-            ws,
-            tx,
-            field: 0,
-            fields_pane: false,
-        }
+        Self { ws, tx, field: 0 }
     }
 
     fn update_app(&mut self, f: impl FnOnce(&mut App) -> Result<(), String>) {
@@ -211,6 +206,45 @@ impl ProjectView {
             Err(e) => ws.error(e.to_string()),
         }
     }
+
+    /// Enter on a field: flip the two-valued ones, prompt for the rest.
+    fn edit(&mut self) -> KeyOutcome<Msg> {
+        let fld = FIELDS[self.field];
+        match fld {
+            Field::Enabled => {
+                self.update_app(|a| {
+                    a.enabled = !a.enabled;
+                    Ok(())
+                });
+                return KeyOutcome::Consumed;
+            }
+            Field::Role => {
+                self.update_app(|a| {
+                    a.role = match a.role {
+                        AppRole::Service => AppRole::Task,
+                        AppRole::Task => AppRole::Service,
+                    };
+                    Ok(())
+                });
+                return KeyOutcome::Consumed;
+            }
+            _ => {}
+        }
+        let Some(app) = self.ws.borrow().app().cloned() else {
+            return KeyOutcome::Consumed;
+        };
+        let i = self.field;
+        let tx = self.tx.clone();
+        KeyOutcome::Overlay(Box::new(
+            Prompt::new(
+                format!("{}: {}", app.app_id, fld.label()),
+                fld.get(&app),
+                tx,
+                move |v| Some(Msg::Prompt(PromptId::AppField(i), v)),
+            )
+            .hint(fld.hint()),
+        ))
+    }
 }
 
 impl View<Msg> for ProjectView {
@@ -219,20 +253,10 @@ impl View<Msg> for ProjectView {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.fields_pane {
-            return vec![
-                ("j/k", "field"),
-                ("e / Enter", "edit field"),
-                ("h", "back to the apps"),
-            ];
-        }
         vec![
-            ("j/k", "app"),
-            ("l", "its fields"),
-            ("Enter", "env grid"),
-            ("e", "edit field"),
+            ("j/k", "field"),
+            ("Enter", "edit / flip"),
             ("Space", "enable / disable"),
-            ("v", "service / task"),
             ("r", "re-sync sample"),
         ]
     }
@@ -244,95 +268,49 @@ impl View<Msg> for ProjectView {
             empty_hint(f, area, "no projects yet — press a to add one", theme);
             return;
         };
-        let apps_h = (p.apps.len() as u16 + 3).min(area.height / 2).max(4);
-        let [top, bottom] =
-            Layout::vertical([Constraint::Length(apps_h), Constraint::Min(3)]).areas(area);
-        let rows: Vec<Row> = p
-            .apps
-            .iter()
-            .map(|a| {
-                let dim = Style::default().fg(theme.muted);
-                let base = if a.enabled { Style::default() } else { dim };
-                Row::new(vec![
-                    Cell::from(if a.enabled { "on" } else { "off" }).style(base),
-                    Cell::from(a.app_id.clone()).style(base.add_modifier(Modifier::BOLD)),
-                    Cell::from(a.kind.to_string()).style(base),
-                    Cell::from(a.role.to_string()).style(base),
-                    Cell::from(a.dir.display().to_string()).style(base),
-                    Cell::from(match (&a.port_key, a.default_port) {
-                        (Some(k), Some(v)) => format!("{k}={v}"),
-                        (Some(k), None) => k.clone(),
-                        _ => "-".into(),
-                    })
-                    .style(base),
-                    Cell::from(shell_join(&a.run)).style(base),
-                ])
-            })
-            .collect();
-        let header = Row::new(["", "app", "kind", "role", "dir", "port", "run"]).style(
-            Style::default()
-                .fg(theme.muted)
-                .add_modifier(Modifier::BOLD),
-        );
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(3),
-                Constraint::Length(18),
-                Constraint::Length(7),
-                Constraint::Length(8),
-                Constraint::Length(20),
-                Constraint::Length(18),
-                Constraint::Min(10),
-            ],
-        )
-        .header(header)
-        .row_highlight_style(if self.fields_pane {
-            Style::default().fg(theme.accent)
-        } else {
-            Style::default().bg(theme.selection)
-        })
-        .block(
-            Block::bordered()
-                .title(format!(" {} — {} ", p.slug, p.root.display()))
-                .border_style(Style::default().fg(theme.muted)),
-        );
-        let mut st = TableState::default().with_selected(Some(ws.sel_app));
-        f.render_stateful_widget(table, top, &mut st);
-
+        let block = Block::bordered()
+            .title(format!(" {} — {} ", p.slug, p.root.display()))
+            .border_style(Style::default().fg(theme.muted));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
         let Some(a) = ws.app() else {
+            empty_hint(f, inner, "no apps in this project — r rescans it", theme);
             return;
         };
-        let block = Block::bordered()
-            .title(format!(" {} ", a.app_id))
-            .border_style(Style::default().fg(if self.fields_pane {
-                theme.accent
-            } else {
-                theme.muted
-            }));
-        let inner = block.inner(bottom);
-        f.render_widget(block, bottom);
-        let lines: Vec<Line> = FIELDS[..APP_FIELDS]
-            .iter()
-            .enumerate()
-            .map(|(i, fld)| {
-                let sel = i == self.field;
-                let style = if sel && self.fields_pane {
-                    Style::default().bg(theme.selection)
-                } else if sel {
-                    Style::default().fg(theme.accent)
-                } else {
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!("  {}", a.app_id),
                     Style::default()
-                };
-                Line::from(vec![
-                    Span::styled(format!("{:>14}  ", fld.label()), style.fg(theme.muted)),
-                    Span::styled(fld.get(a), style),
-                ])
-            })
-            .collect();
-        let scroll = self
-            .field
-            .saturating_sub(inner.height.saturating_sub(1) as usize) as u16;
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  {} {}  {}",
+                        a.kind,
+                        a.role,
+                        if a.enabled { "on" } else { "off" }
+                    ),
+                    Style::default().fg(theme.muted),
+                ),
+            ]),
+            Line::from(""),
+        ];
+        lines.extend(FIELDS[..APP_FIELDS].iter().enumerate().map(|(i, fld)| {
+            let style = if i == self.field {
+                Style::default().bg(theme.selection)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(format!("{:>14}  ", fld.label()), style.fg(theme.muted)),
+                Span::styled(format!("{:<40}", fld.get(a)), style),
+                Span::styled(format!("  {}", fld.hint()), style.fg(theme.muted)),
+            ])
+        }));
+        let scroll =
+            (self.field + 2).saturating_sub(inner.height.saturating_sub(1) as usize) as u16;
         f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
     }
 
@@ -341,44 +319,19 @@ impl View<Msg> for ProjectView {
             return KeyOutcome::Pass;
         }
         if let Some(nv) = nav(&key) {
-            match (nv, self.fields_pane) {
-                (Nav::Right, false) => self.fields_pane = self.ws.borrow().app().is_some(),
-                (Nav::Right, true) => {}
-                (Nav::Left, true) => self.fields_pane = false,
-                (Nav::Left, false) => return KeyOutcome::Pass,
-                (nv, true) => {
-                    if let Some(f) = step(self.field, APP_FIELDS, nv) {
-                        self.field = f;
+            return match nv {
+                Nav::Left => KeyOutcome::Pass,
+                Nav::Right => KeyOutcome::Consumed,
+                nv => {
+                    if let Some(i) = step(self.field, APP_FIELDS, nv) {
+                        self.field = i;
                     }
-                }
-                (nv, false) => {
-                    let mut ws = self.ws.borrow_mut();
-                    let n = ws.project().map(|p| p.apps.len()).unwrap_or(0);
-                    if let Some(i) = step(ws.sel_app, n, nv) {
-                        ws.select_app(i);
-                    }
-                }
-            }
-            return KeyOutcome::Consumed;
-        }
-        match key.code {
-            KeyCode::Enter if !self.fields_pane => {
-                if self.ws.borrow().app().is_some() {
-                    KeyOutcome::Goto(super::ENV)
-                } else {
                     KeyOutcome::Consumed
                 }
-            }
-            KeyCode::Char('v') => {
-                self.update_app(|a| {
-                    a.role = match a.role {
-                        AppRole::Service => AppRole::Task,
-                        AppRole::Task => AppRole::Service,
-                    };
-                    Ok(())
-                });
-                KeyOutcome::Consumed
-            }
+            };
+        }
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('e') => self.edit(),
             KeyCode::Char(' ') => {
                 self.update_app(|a| {
                     a.enabled = !a.enabled;
@@ -413,23 +366,6 @@ impl View<Msg> for ProjectView {
                 drop(ws);
                 self.tx.app(Msg::Reload);
                 KeyOutcome::Consumed
-            }
-            KeyCode::Char('e') | KeyCode::Enter => {
-                let fld = FIELDS[self.field];
-                let Some(app) = self.ws.borrow().app().cloned() else {
-                    return KeyOutcome::Consumed;
-                };
-                let i = self.field;
-                let tx = self.tx.clone();
-                KeyOutcome::Overlay(Box::new(
-                    Prompt::new(
-                        format!("{}: {}", app.app_id, fld.label()),
-                        fld.get(&app),
-                        tx,
-                        move |v| Some(Msg::Prompt(PromptId::AppField(i), v)),
-                    )
-                    .hint(fld.hint()),
-                ))
             }
             _ => KeyOutcome::Pass,
         }

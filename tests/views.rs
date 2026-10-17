@@ -402,28 +402,29 @@ fn project_view_edits_fields() {
     let mut v = ProjectView::new(ws.clone(), bus.sender());
     let text = frame(&mut v, 120, 30);
     assert!(text.contains("npm run dev"), "{text}");
-    // Toggle role and enabled.
-    v.on_key(key('v'));
-    assert_eq!(ws.borrow().app().unwrap().role, issei::model::AppRole::Task);
+    assert!(text.contains("web  node service  on"), "{text}");
+    // Space flips enabled from anywhere; Enter on the role row flips it.
     v.on_key(key(' '));
     assert!(!ws.borrow().app().unwrap().enabled);
-    // `l` moves onto the fields pane; j walks it; Enter edits the run
-    // field (index 9) through the prompt.
-    assert!(
-        matches!(v.on_key(key('h')), KeyOutcome::Pass),
-        "h leaves for the sidebar"
-    );
-    v.on_key(key('l'));
-    assert!(v.hints().iter().any(|(k, _)| *k == "h"));
-    for _ in 0..9 {
+    for _ in 0..3 {
+        v.on_key(key('j'));
+    }
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Consumed
+    ));
+    assert_eq!(ws.borrow().app().unwrap().role, issei::model::AppRole::Task);
+    // h leaves for the sidebar; l has nothing further to enter.
+    assert!(matches!(v.on_key(key('h')), KeyOutcome::Pass));
+    assert!(matches!(v.on_key(key('l')), KeyOutcome::Consumed));
+    // Enter on the run field (index 9) edits it through the prompt.
+    for _ in 0..6 {
         v.on_key(key('j'));
     }
     assert!(matches!(
         v.on_key(code(KeyCode::Enter)),
         KeyOutcome::Overlay(_)
     ));
-    // h goes back to the table, where Enter opens the env grid.
-    v.on_key(key('h'));
     v.on_msg(&Msg::Prompt(
         PromptId::AppField(9),
         Some("pnpm dev --port \"3 1\"".into()),
@@ -436,11 +437,6 @@ fn project_view_edits_fields() {
     v.on_msg(&Msg::Prompt(PromptId::AppField(8), Some("notaport".into())));
     assert_eq!(ws.borrow().app().unwrap().default_port, Some(3000));
     assert!(ws.borrow().notice.as_deref().unwrap().starts_with("error:"));
-    // Enter goes to the env grid.
-    assert!(matches!(
-        v.on_key(code(KeyCode::Enter)),
-        KeyOutcome::Goto(issei::tui::views::ENV)
-    ));
 }
 
 #[test]
@@ -540,14 +536,17 @@ fn launch_view_preflights_a_plan() {
         n.contains("engine") || n.contains("pre-flight has errors"),
         "{n}"
     );
-    // `m` cycles the mode, `e` the env; digits stay the tab keys.
-    v.on_key(key('m'));
-    v.on_key(key('e'));
-    v.on_key(key('e'));
+    // The env and mode rows sit on top: Space cycles them; digits
+    // stay the tab keys.
+    v.on_key(key('g'));
+    v.on_key(key(' '));
+    v.on_key(key(' '));
+    v.on_key(key('j'));
+    v.on_key(code(KeyCode::Enter));
     assert!(matches!(v.on_key(key('3')), KeyOutcome::Pass));
     let text = frame(&mut v, 120, 20);
-    assert!(text.contains("debug"), "{text}");
     assert!(text.contains("env   qa"), "{text}");
+    assert!(text.contains("mode  debug"), "{text}");
 }
 
 mod browse {
@@ -861,7 +860,7 @@ mod layout {
     }
 
     #[test]
-    fn debug_tab_edits_settings_and_app_fields_and_writes_launch_json() {
+    fn debug_tab_edits_app_fields_and_writes_launch_json() {
         // A private copy of the fixture, so `w` writes nowhere shared.
         let repo = tempfile::tempdir().unwrap();
         let src = fixture("node-single");
@@ -878,30 +877,13 @@ mod layout {
         let bus: EventBus<Msg> = EventBus::new();
         let mut v = DebugView::new(ws.clone(), bus.sender());
         let text = frame(&mut v, 130, 30);
-        assert!(text.contains("editor command"), "{text}");
-        assert!(text.contains("node debug port base"), "{text}");
+        assert!(
+            !text.contains("editor command"),
+            "settings live in Settings: {text}"
+        );
         assert!(text.contains("debug kind"), "{text}");
         assert!(text.contains("launch.json"), "{text}");
         assert!(text.contains("pr: web (local)"), "{text}");
-
-        // Enter on a bool setting posts the toggle; the Settings tab saves.
-        v.on_key(key('j'));
-        v.on_key(key('j'));
-        assert!(matches!(
-            v.on_key(code(KeyCode::Enter)),
-            KeyOutcome::Consumed
-        ));
-        let mut toggled = None;
-        while let Some(ev) = bus.try_recv() {
-            if let UiEvent::App(Msg::Prompt(PromptId::Setting(i), Some(val))) = ev {
-                toggled = Some((i, val));
-            }
-        }
-        let (i, val) = toggled.expect("a Setting message");
-        assert_eq!(val, "true");
-        let mut settings = SettingsView::new(ws.clone(), bus.sender());
-        settings.on_msg(&Msg::Prompt(PromptId::Setting(i), Some(val)));
-        assert!(ws.borrow().cfg.editor.open_on_debug);
 
         // The app's debug fields sit above the env row: e opens a prompt.
         v.on_key(key('G'));

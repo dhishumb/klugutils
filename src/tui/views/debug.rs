@@ -1,8 +1,7 @@
-//! Debug tab: everything about attaching a debugger to the selected
-//! project, in one place — the editor, the debug ports, the selected
-//! app's debugger fields, and the `launch.json` entries issei writes
-//! (`w` writes them now, before any run, so the editor is set up in
-//! advance; a debug run rewrites them with live pids).
+//! Debug tab: the selected app's debugger fields and the `launch.json`
+//! entries issei writes for the project (`w` writes them now, before
+//! any run, so the editor is set up in advance; a debug run rewrites
+//! them with live pids). The editor and the debug ports are Settings.
 
 use std::collections::HashMap;
 
@@ -31,34 +30,19 @@ use crate::{
 use super::{
     empty_hint, open_editor,
     project_detail::{APP_FIELDS, FIELDS as APP_FIELD_LIST},
-    settings::{FIELDS as SETTING_LIST, Kind, bool_of, field_index},
     with_notice,
 };
 
-/// A line of the tab; `Setting`, `AppField` and `Env` take the cursor.
+/// A line of the tab; `AppField` and `Env` take the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Header(&'static str),
-    Setting(usize),
     AppField(usize),
     /// The env the launch.json entries are for; Enter cycles it.
     Env,
     Info(String),
     Blank,
 }
-
-const EDITOR_SETTINGS: &[&str] = &[
-    "editor command",
-    "editor args",
-    "open editor on debug",
-    "editor is a terminal app",
-];
-const PORT_SETTINGS: &[&str] = &[
-    "node debug port base",
-    "python debug port base",
-    "debug port span",
-    "rust launch fallback",
-];
 
 pub struct DebugView {
     ws: Shared,
@@ -81,12 +65,7 @@ impl DebugView {
 
     fn rows(&self) -> Vec<Row> {
         let ws = self.ws.borrow();
-        let mut rows = vec![Row::Header("editor")];
-        rows.extend(EDITOR_SETTINGS.iter().map(|l| Row::Setting(field_index(l))));
-        rows.push(Row::Blank);
-        rows.push(Row::Header("debug ports"));
-        rows.extend(PORT_SETTINGS.iter().map(|l| Row::Setting(field_index(l))));
-        rows.push(Row::Blank);
+        let mut rows = Vec::new();
         if let Some(a) = ws.app() {
             rows.push(Row::Header("app"));
             rows.push(Row::Info(format!("{}  ({}, {})", a.app_id, a.kind, a.role)));
@@ -135,7 +114,7 @@ impl DebugView {
     fn editable(&self) -> Vec<Row> {
         self.rows()
             .into_iter()
-            .filter(|r| matches!(r, Row::Setting(_) | Row::AppField(_) | Row::Env))
+            .filter(|r| matches!(r, Row::AppField(_) | Row::Env))
             .collect()
     }
 
@@ -151,23 +130,6 @@ impl DebugView {
                     .unwrap_or(0);
                 self.env = EnvName::ALL[(i + 1) % EnvName::ALL.len()];
                 KeyOutcome::Consumed
-            }
-            Row::Setting(i) => {
-                let fld = &SETTING_LIST[i];
-                let current = (fld.get)(&self.ws.borrow().cfg);
-                if matches!(fld.kind, Kind::Bool) {
-                    let next = (!bool_of(&current)).to_string();
-                    // The Settings tab owns saving; it sees every message.
-                    self.tx.app(Msg::Prompt(PromptId::Setting(i), Some(next)));
-                    return KeyOutcome::Consumed;
-                }
-                let tx = self.tx.clone();
-                KeyOutcome::Overlay(Box::new(
-                    Prompt::new(fld.label, current, tx, move |v| {
-                        Some(Msg::Prompt(PromptId::Setting(i), v))
-                    })
-                    .hint(fld.help),
-                ))
             }
             Row::AppField(i) => {
                 let fld = APP_FIELD_LIST[i];
@@ -244,7 +206,7 @@ impl View<Msg> for DebugView {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("j/k", "move"),
-            ("e / Enter", "edit / toggle"),
+            ("Enter", "edit / flip"),
             ("w", "write launch.json"),
             ("o", "open editor"),
         ]
@@ -280,27 +242,6 @@ impl View<Msg> for DebugView {
                 Row::Blank => Line::from(""),
                 Row::Info(s) => {
                     Line::from(Span::styled(s.clone(), Style::default().fg(theme.muted)))
-                }
-                Row::Setting(i) => {
-                    let sel = edit_i == self.cursor;
-                    if sel {
-                        cursor_line = li;
-                    }
-                    edit_i += 1;
-                    let style = if sel {
-                        Style::default().bg(theme.selection)
-                    } else {
-                        Style::default()
-                    };
-                    let fld = &SETTING_LIST[*i];
-                    Line::from(vec![
-                        Span::styled(format!("  {:>24}  ", fld.label), style.fg(theme.muted)),
-                        Span::styled(
-                            format!("{:<28}", (fld.get)(&ws.cfg)),
-                            style.add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("  {}", fld.help), style.fg(theme.muted)),
-                    ])
                 }
                 Row::Env => {
                     let sel = edit_i == self.cursor;

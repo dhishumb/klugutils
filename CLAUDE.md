@@ -90,7 +90,10 @@ never add a bare name that could match a module or a fixture.
   digit**, `[` `]` `?` `q` or Esc-with-nothing-open. Letters are the
   same on every tab: `a` add, `e` edit, `d` delete (always a Confirm),
   `r` refresh, Space toggle; a new key must fit that or go in `?` with
-  a reason.
+  a reason. Inside a tab there is **one level**: the sidebar tree is
+  the only selector of project / app / story, and a tab is one list
+  or grid under it (the run dashboard's log pane is the one exception).
+  Do not add a second cursor over the same things the tree lists.
 - The store is the only persistent state. `.env` text is produced only
   at launch and for the editor round trip; blank values are never
   exported (blank = unset, lint flags them).

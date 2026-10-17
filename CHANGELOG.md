@@ -28,6 +28,14 @@ All notable changes to issei are recorded here. The format follows
   Run tab's env is `e` and the Debug tab's env is a row Enter cycles.
   Esc is "back" everywhere: it closes a popup, cancels an edit, and
   otherwise returns to the projects or stories list.
+- **One level inside a tab.** The Apps tab is the selected app's fields
+  and nothing else (the tree on the left already lists the apps): Enter
+  edits a field or flips role / enabled, Space enables or disables, no
+  fields pane to step into, no Enter that jumps to the Env tab (`2` is
+  that), `v` is gone. The Debug tab shows the app's debugger fields and
+  the `launch.json` section only; the editor and port settings live in
+  Settings. The Run picker's env and mode are its first two rows and
+  Space cycles them like any toggle (`e` / `m` are gone).
 - **Agents**: the default is `auto`: the local model servers first
   (`aalpaca=http://127.0.0.1:11435`, then `ollama=http://127.0.0.1:11434`),
   else the ACP command, now `copilot --acp`. Claude is not offered: a

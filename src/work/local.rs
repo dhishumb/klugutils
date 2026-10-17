@@ -150,11 +150,7 @@ pub async fn probe(client: &reqwest::Client, spec: &LocalSpec) -> Result<Picked,
             Err(e) => {
                 why.push(format!(
                     "{name}: not answering at {url}{}",
-                    if e.is_connect() {
-                        ""
-                    } else {
-                        &" (timeout)"[..]
-                    }
+                    if e.is_connect() { "" } else { " (timeout)" }
                 ));
                 continue;
             }
