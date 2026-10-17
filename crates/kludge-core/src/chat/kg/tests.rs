@@ -322,16 +322,14 @@ fn git(dir: &std::path::Path, args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Plan test: the card names the linked decision, a note mentioning the
-/// symbol, its `uses` edge in, and the two commits that touched it;
-/// `--explain` sends the card and the code to the agent.
-#[test]
-fn why_card_lists_decisions_notes_edges_and_commits() {
-    let s = services(echo_config());
-    let r = crate::search::test_dir("chat-why-card");
+/// The `!why` fixture: a temp git repo with two commits naming
+/// `lookup_user` (`users.py`, then a caller in `main.py`), indexed, a
+/// decision note linking `UserRepo.lookup_user` and a note naming it.
+/// Its canonical root and name; `None` without git.
+fn why_fixture(s: &crate::app::Services, tag: &str) -> Option<(PathBuf, String)> {
+    let r = crate::search::test_dir(tag);
     if !git(&r, &["init", "-q", "-b", "main"]) {
-        eprintln!("skipped: no git");
-        return;
+        return None;
     }
     std::fs::write(
         r.join("users.py"),
@@ -351,7 +349,7 @@ fn why_card_lists_decisions_notes_edges_and_commits() {
     s.index.index_repo(&root).unwrap();
     let name = root.file_name().unwrap().to_str().unwrap().to_string();
     link_note(
-        &s,
+        s,
         (&name, "users.py", "UserRepo.lookup_user"),
         (
             "n1",
@@ -361,12 +359,35 @@ fn why_card_lists_decisions_notes_edges_and_commits() {
         &["decision"],
     );
     put_note(
-        &s,
+        s,
         "n2",
         "Onboarding checklist",
         "call lookup_user first",
         &[],
     );
+    Some((root, name))
+}
+
+/// The lines of the card starting `head` in the transcript, `n` of them.
+fn card_at(s: &crate::app::Services, head: &str, n: usize) -> Vec<String> {
+    let lines = transcript(s);
+    let at = lines
+        .iter()
+        .rposition(|l| l.starts_with(head))
+        .unwrap_or_else(|| panic!("no `{head}`: {lines:?}"));
+    lines[at..].iter().take(n).cloned().collect()
+}
+
+/// Plan test: the card names the linked decision, a note mentioning the
+/// symbol, its `uses` edge in, and the two commits that touched it;
+/// `--explain` sends the card and the code to the agent.
+#[test]
+fn why_card_lists_decisions_notes_edges_and_commits() {
+    let s = services(echo_config());
+    let Some((root, name)) = why_fixture(&s, "chat-why-card") else {
+        eprintln!("skipped: no git");
+        return;
+    };
     let mut v = view(&root);
     run(&s, &mut v, "why UserRepo.lookup_user");
     wait_for(&s, &mut v, "  git:");
@@ -423,6 +444,54 @@ fn why_card_lists_decisions_notes_edges_and_commits() {
             .iter()
             .any(|l| l.starts_with("why: ") && l.contains("tokens"))
     );
+}
+
+/// The chat's card is the CLI's: `!why <sym>`'s transcript lines are
+/// `kludge kg why <sym>`'s stdout lines (the ASCII filter a no-op here);
+/// `!why <path>` draws the file card through the same rows.
+#[test]
+fn why_card_is_the_cli_card() {
+    let s = services(Config::default());
+    let Some((root, name)) = why_fixture(&s, "chat-why-cli") else {
+        eprintln!("skipped: no git");
+        return;
+    };
+    let cli = crate::kg_cmd::why_out(&s.index, "UserRepo.lookup_user", None, false);
+    assert!(!cli.failed, "{:?}", cli.notes);
+    let want: Vec<String> = cli.stdout.lines().map(str::to_string).collect();
+    assert!(want.len() >= 7, "{want:?}");
+    let mut v = view(&root);
+    run(&s, &mut v, "why UserRepo.lookup_user");
+    wait_for(&s, &mut v, "  git:");
+    assert_eq!(card_at(&s, "why UserRepo.lookup_user  (", want.len()), want);
+
+    // The file: its links, its edges from another file, `git log -- rel`.
+    run(&s, &mut v, "why users.py");
+    let head = format!("why {name}/users.py  (2 symbols)");
+    wait_for(&s, &mut v, &head);
+    let card = card_at(&s, &head, 7);
+    assert_eq!(
+        card[1],
+        format!(
+            "  decisions:  Decision: ids are ints  (line 1)  [[{name}:users.py#UserRepo.lookup_user]]"
+        )
+    );
+    // `users` reaches "lookup_user" through the stemming tokenizer.
+    assert_eq!(
+        card[2],
+        "  notes:      Onboarding checklist  (mentions users)"
+    );
+    assert_eq!(
+        card[3],
+        format!("  used by:    {name}/main.py#handler -> UserRepo.lookup_user (1)")
+    );
+    assert_eq!(card[4], "  uses:       -");
+    // Only the commit touching the file, not the caller's.
+    assert!(
+        card[5].starts_with("  git:        ") && card[5].contains("  add lookup_user  ("),
+        "{card:?}"
+    );
+    assert_eq!(card.len(), 6, "{card:?}");
 }
 
 /// A name two symbols carry: the candidates, each as the

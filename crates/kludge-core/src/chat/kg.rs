@@ -11,10 +11,11 @@
 //!   through `ChatPane::note_writer`).
 //! - `!why <symbol | path> [--explain]` resolves the symbol under the
 //!   lock (store reads), then builds its card on a `kludge-chat-why`
-//!   thread - the notes linking it (`notes/code_links`), the notes
-//!   naming it (`fts_notes`), its `uses` edges both ways, the commits
-//!   touching it (`git log -S`) - merged in `tick`. `--explain` sends the
-//!   card, the linked decisions and the code to the routed agent.
+//!   thread - `kludge kg why`'s card (`Index::why` / `Index::why_file`
+//!   drawn by `kg_cmd::why_card` / `why_file_card`, the commits from
+//!   `kg_cmd::commits_naming` / `commits_touching`), so the chat and the
+//!   CLI cannot drift - merged in `tick`. `--explain` sends the card, the
+//!   linked decisions and the code to the routed agent.
 //!
 //! Every piece of state here answers "which terminal asked", so it lives
 //! on the view (`ViewKg`); the pane holds only the finished turns.
@@ -27,19 +28,14 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crossterm::event::KeyCode;
 use kludge_agents::index::Index;
 use kludge_agents::router::MatchInput;
-use kludge_kg::code_links::{self, LinkRef};
-use kludge_kg::{Packed, Symbol, SymbolId, USES, est_tokens};
-use kludge_storage::{KvStore, VectorStore};
+use kludge_kg::code_links;
+use kludge_kg::{Packed, Symbol, est_tokens};
+use kludge_storage::VectorStore;
 use kludge_tab_api::Attachment;
 
 use super::{ChatPane, ChatView, DESIGN_FRAMING, Entry, InFlightTurn, WHY_FRAMING};
+use crate::kg_cmd::{self, WHY_NOTES, WHY_USES, parse_code_target, repo_label};
 
-/// Commits `!why` lists.
-const WHY_COMMITS: usize = 8;
-/// Notes `!why` lists besides the linked ones.
-const WHY_NOTES: usize = 5;
-/// Names per `used by` / `uses` line.
-const WHY_EDGE_NAMES: usize = 6;
 /// Longest title a saved decision takes from the question.
 const DECISION_TITLE_CHARS: usize = 60;
 
@@ -145,7 +141,7 @@ impl ChatPane {
         self.note_writer = Some(w);
     }
 
-    /// Set the vector store `!why` reads note titles and bodies from.
+    /// Set the vector store `!why --explain` reads decision bodies from.
     pub(crate) fn set_notes_vec(&mut self, vec: Arc<dyn VectorStore>) {
         self.notes_vec = Some(vec);
     }
@@ -508,12 +504,12 @@ impl ChatPane {
             }
         };
         let budget = explain.then_some(self.config.chat.why_explain_budget_tokens);
-        let (index, kv, vec) = (self.index.clone(), self.kv.clone(), self.notes_vec.clone());
+        let (index, vec) = (self.index.clone(), self.notes_vec.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("kludge-chat-why".into())
             .spawn(move || {
-                let done = build_why(&index, kv.as_ref(), vec.as_deref(), &subject, budget);
+                let done = build_why(&index, vec.as_deref(), &subject, budget);
                 let _ = tx.send(done);
             });
         if let Err(e) = spawned {
@@ -584,32 +580,9 @@ enum WhyResolved {
     None(String),
 }
 
-/// `repo:path#qualname` -> `(Some(repo), path, qualname)`; `path#name`,
-/// `name`, `path` alone too (`[[..]]` stripped). A repo prefix is the
-/// text before the first `:`, when that comes before any `/` and holds no
-/// `.` or space.
-fn parse_why_target(t: &str) -> (Option<&str>, &str, &str) {
-    let t = t.trim().trim_start_matches("[[").trim_end_matches("]]");
-    let (head, symbol) = t.split_once('#').unwrap_or((t, ""));
-    let first = head.split('/').next().unwrap_or(head);
-    match first.split_once(':') {
-        Some((r, _)) if !r.is_empty() && !r.contains('.') && !r.contains(' ') => {
-            (Some(r), &head[r.len() + 1..], symbol)
-        }
-        _ => (None, head, symbol),
-    }
-}
-
-fn root_name(root: &str) -> &str {
-    Path::new(root)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(root)
-}
-
 /// The symbol (or file) `raw` names, from the index's tables.
 fn resolve_why(index: &Index, raw: &str, cwd: &Path) -> WhyResolved {
-    let (repo, head, sym) = parse_why_target(raw);
+    let (repo, head, sym) = parse_code_target(raw);
     let roots: Vec<String> = index
         .indexed_roots()
         .iter()
@@ -618,7 +591,7 @@ fn resolve_why(index: &Index, raw: &str, cwd: &Path) -> WhyResolved {
     let repo_root = match repo {
         Some(name) => match roots
             .iter()
-            .find(|r| root_name(r).eq_ignore_ascii_case(name))
+            .find(|r| repo_label(r).eq_ignore_ascii_case(name))
         {
             Some(r) => Some(r.clone()),
             None => return WhyResolved::None(format!("why: no indexed repo named `{name}`")),
@@ -691,7 +664,7 @@ fn from_symbols(raw: &str, found: Vec<Symbol>) -> WhyResolved {
             for s in uniq.iter().take(20) {
                 lines.push(format!(
                     "  {}  ({}, line {})",
-                    code_links::link_text(root_name(&s.repo), &s.path, &s.qualname),
+                    code_links::link_text(repo_label(&s.repo), &s.path, &s.qualname),
                     s.kind.as_str(),
                     s.start
                 ));
@@ -717,139 +690,90 @@ struct WhyExplain {
     summary: String,
 }
 
-/// One `label:` row of the card, the first item beside the label and
-/// the rest under it.
-fn card_rows(label: &str, items: &[String], out: &mut Vec<String>) {
-    let pad = 12;
-    let head = format!("  {:<width$}", format!("{label}:"), width = pad);
-    if items.is_empty() {
-        out.push(format!("{head}(none)"));
-        return;
-    }
-    for (i, it) in items.iter().enumerate() {
-        if i == 0 {
-            out.push(format!("{head}{it}"));
-        } else {
-            out.push(format!("  {:<width$}{it}", "", width = pad));
-        }
-    }
-}
-
-/// The card: its title, then one row group per kind.
-fn card_lines(
-    title: String,
-    decisions: &[String],
-    notes: &[String],
-    used_by: &[String],
-    uses: &[String],
-    commits: &[String],
-) -> Vec<String> {
-    let mut lines = vec![title];
-    card_rows("decisions", decisions, &mut lines);
-    card_rows("notes", notes, &mut lines);
-    card_rows("used by", used_by, &mut lines);
-    card_rows("uses", uses, &mut lines);
-    card_rows("git", commits, &mut lines);
-    lines
-}
-
-/// A card over sample data (the glyph guard's `chat:why` screen).
+/// A card over sample data, drawn by the CLI's `why_card` (the glyph
+/// guard's `chat:why` screen).
 #[cfg(test)]
 pub(crate) fn sample_why_card() -> Vec<String> {
-    card_lines(
-        "why UserRepo.find  (api/app/users.py:3-6, method)".into(),
-        &["Decision: Client retries  (line 10)  [[api:app/users.py#UserRepo.find]]".into()],
-        &["Onboarding checklist  (mentions find)".into()],
-        &edge_summary(vec![("app/main.py#handler".into(), 2)]),
-        &edge_summary(vec![("web_lib:web_lib/http.py#Client.get".into(), 1)]),
-        &[
-            "a1b2c3d  add find by id  (2026-09-01)".into(),
-            "9f8e7d6  users repo  (2026-08-20)".into(),
-        ],
-    )
-}
-
-/// `path#qualname` of an edge end (`repo:` first when it is another
-/// repo's).
-fn edge_end(id: &SymbolId, here: &str) -> String {
-    let base = if id.qualname.is_empty() {
-        id.path.clone()
-    } else {
-        format!("{}#{}", id.path, id.qualname)
+    use kludge_kg::{Edge, NoteMention, NoteRef, SymbolId, SymbolKind, USES, WhyData};
+    let root = "/r/api".to_string();
+    let symbol = Symbol {
+        repo: root.clone(),
+        path: "app/users.py".into(),
+        name: "find".into(),
+        qualname: "UserRepo.find".into(),
+        kind: SymbolKind::Method,
+        start: 3,
+        end: 6,
+        signature: "def find(self, uid)".into(),
+        doc: String::new(),
+        depth: 2,
     };
-    if id.repo == here || id.repo.is_empty() {
-        base
-    } else {
-        format!("{}:{base}", root_name(&id.repo))
-    }
-}
-
-/// `N: a (w), b (w), +M more`, weights summed per end.
-fn edge_summary(ends: Vec<(String, u32)>) -> Vec<String> {
-    let mut merged: Vec<(String, u32)> = Vec::new();
-    for (e, w) in ends {
-        match merged.iter_mut().find(|(x, _)| *x == e) {
-            Some((_, n)) => *n += w,
-            None => merged.push((e, w)),
-        }
-    }
-    if merged.is_empty() {
-        return Vec::new();
-    }
-    merged.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let n = merged.len();
-    let mut names: Vec<String> = merged
-        .iter()
-        .take(WHY_EDGE_NAMES)
-        .map(|(e, w)| format!("{e} ({w})"))
-        .collect();
-    if n > WHY_EDGE_NAMES {
-        names.push(format!("+{} more", n - WHY_EDGE_NAMES));
-    }
-    vec![format!("{n}: {}", names.join(", "))]
-}
-
-/// `git log` lines for the card: `-S<name>` for a symbol, `-- <rel>` for
-/// a file. kludge's own query (no child env); a std thread.
-fn git_lines(root: &str, name: Option<&str>, rel: &str) -> Vec<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(root).args([
-        "log",
-        "--oneline",
-        "-n",
-        &WHY_COMMITS.to_string(),
-        "--date=short",
-        "--format=%h  %s  (%ad)",
+    let id = SymbolId::of(&symbol);
+    let edge = |src: SymbolId, dst: SymbolId, w| Edge {
+        src,
+        kind: USES.into(),
+        dst,
+        w,
+    };
+    let w = WhyData {
+        decisions: vec![NoteRef {
+            id: "n1".into(),
+            title: "Decision: Client retries".into(),
+            line: 10,
+            repo: "api".into(),
+            path: "app/users.py".into(),
+            symbol: "UserRepo.find".into(),
+        }],
+        notes: vec![NoteMention {
+            id: "n3".into(),
+            title: "Onboarding checklist".into(),
+        }],
+        used_by: vec![edge(
+            SymbolId {
+                repo: root.clone(),
+                path: "app/main.py".into(),
+                qualname: "handler".into(),
+            },
+            id.clone(),
+            2,
+        )],
+        uses: vec![edge(
+            id,
+            SymbolId {
+                repo: "/r/web_lib".into(),
+                path: "web_lib/http.py".into(),
+                qualname: "Client.get".into(),
+            },
+            1,
+        )],
+        symbol,
+    };
+    let commits = Ok(vec![
+        kg_cmd::Commit {
+            sha: "a1b2c3d".into(),
+            subject: "add find by id".into(),
+            date: "2026-09-01".into(),
+        },
+        kg_cmd::Commit {
+            sha: "9f8e7d6".into(),
+            subject: "users repo".into(),
+            date: "2026-08-20".into(),
+        },
     ]);
-    match name {
-        Some(n) => {
-            cmd.arg(format!("-S{n}"));
-        }
-        None => {
-            cmd.arg("--").arg(rel);
-        }
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match cmd.output() {
-        Ok(o) if o.status.success() => {
-            let lines: Vec<String> = String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| {
-                    l.chars()
-                        .filter(|c| c.is_ascii() && !c.is_ascii_control())
-                        .collect()
-                })
-                .collect();
-            if lines.is_empty() {
-                vec!["(no commits touch it)".into()]
-            } else {
-                lines
-            }
-        }
-        _ => vec!["(no git history)".into()],
-    }
+    card_lines(&kg_cmd::why_card(&w, &commits).0)
+}
+
+/// A card's text as transcript lines: one per `\n` (no trailing empty
+/// one), each char outside printable ASCII dropped, so a commit subject
+/// or a note title cannot put a widened glyph on a transcript row.
+fn card_lines(card: &str) -> Vec<String> {
+    card.lines()
+        .map(|l| {
+            l.chars()
+                .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                .collect()
+        })
+        .collect()
 }
 
 /// The source lines `start..=end` (1-based) of `root/rel`.
@@ -861,92 +785,46 @@ fn source_lines(root: &str, rel: &str, start: u32, end: u32) -> Option<String> {
     (!body.is_empty()).then(|| body.join("\n"))
 }
 
-/// The card for `subject` (and, with `explain_budget`, the turn): store
-/// reads, `git log`. Blocking: the `kludge-chat-why` thread.
+/// The card for `subject` (and, with `explain_budget`, the turn): the
+/// CLI's (`Index::why` / `why_file`, `kg_cmd`'s renderers and `git log`).
+/// Blocking: the `kludge-chat-why` thread.
 pub(crate) fn build_why(
     index: &Index,
-    kv: &dyn KvStore,
     vec: Option<&dyn VectorStore>,
     subject: &WhySubject,
     explain_budget: Option<usize>,
 ) -> WhyDone {
-    let (root, rel, syms, title, name) = match subject {
-        WhySubject::Symbol(s) => (
-            s.repo.clone(),
-            s.path.clone(),
-            vec![s.clone()],
-            format!(
-                "why {}  ({}/{}:{}-{}, {})",
-                s.qualname,
-                root_name(&s.repo),
-                s.path,
-                s.start,
-                s.end,
-                s.kind.as_str()
-            ),
-            Some(s.name.clone()),
-        ),
-        WhySubject::File { root, rel, symbols } => (
-            root.clone(),
-            rel.clone(),
-            symbols.clone(),
-            format!(
-                "why {}/{}  ({} symbol{})",
-                root_name(root),
-                rel,
-                symbols.len(),
-                if symbols.len() == 1 { "" } else { "s" }
-            ),
-            None,
-        ),
-    };
-    let repo = root_name(&root).to_string();
-    // The notes linking it (`notes/code_links`): the symbol's, then the
-    // file's.
-    let rows = code_links::rows_from(
-        kv.iter_prefix(code_links::TABLE, b"")
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(k, _)| k.as_slice() != code_links::GEN_KEY)
-            .collect(),
-    );
-    let mut linked: Vec<(LinkRef, String)> = Vec::new();
-    let mut push_linked = |refs: Vec<LinkRef>, target: String| {
-        for r in refs {
-            if !linked.iter().any(|(l, _)| l.id == r.id && l.line == r.line) {
-                linked.push((r, target.clone()));
-            }
+    let (root, rel, card, decided) = match subject {
+        WhySubject::Symbol(s) => {
+            let w = index.why(s, WHY_NOTES, WHY_USES);
+            let commits = kg_cmd::commits_naming(Path::new(&s.repo), &s.name);
+            let ids: Vec<String> = w.decisions.iter().map(|d| d.id.clone()).collect();
+            (
+                s.repo.clone(),
+                s.path.clone(),
+                kg_cmd::why_card(&w, &commits).0,
+                ids,
+            )
+        }
+        WhySubject::File { root, rel, symbols } => {
+            let w = index.why_file(root, rel, symbols, WHY_NOTES, WHY_USES);
+            let commits = kg_cmd::commits_touching(Path::new(root), rel);
+            let ids: Vec<String> = w.decisions.iter().map(|d| d.id.clone()).collect();
+            (
+                root.clone(),
+                rel.clone(),
+                kg_cmd::why_file_card(&w, &commits),
+                ids,
+            )
         }
     };
-    for s in &syms {
-        let refs = code_links::lookup(&rows, &repo, &rel, Some((&s.name, &s.qualname)));
-        push_linked(refs, code_links::link_text(&repo, &rel, &s.qualname));
-    }
-    push_linked(
-        code_links::lookup(&rows, &repo, &rel, None),
-        code_links::link_text(&repo, &rel, ""),
-    );
-    // Note payloads (titles, bodies), read once when needed.
-    let search_name = name.clone().unwrap_or_else(|| {
-        Path::new(&rel)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&rel)
-            .to_string()
-    });
-    let fts = kv
-        .text_search()
-        .and_then(|t| {
-            t.search_any(
-                kludge_storage::NOTES_TABLE,
-                &search_name,
-                WHY_NOTES + linked.len(),
-            )
-            .ok()
-        })
-        .unwrap_or_default();
-    let payloads: HashMap<String, (String, String)> =
-        if fts.is_empty() && (linked.is_empty() || explain_budget.is_none()) {
+    let lines = card_lines(&card);
+    let repo = repo_label(&root).to_string();
+
+    let explain = explain_budget.map(|budget| {
+        let mut pieces: Vec<String> = vec![lines.join("\n")];
+        // The linked decisions' bodies (the vector table's payloads).
+        let payloads: HashMap<String, (String, String)> = if decided.is_empty() {
             HashMap::new()
         } else {
             vec.and_then(|v| v.list(kludge_storage::NOTES_TABLE, 100_000).ok())
@@ -958,55 +836,13 @@ pub(crate) fn build_why(
                 })
                 .collect()
         };
-    let decisions: Vec<String> = linked
-        .iter()
-        .map(|(r, target)| format!("{}  (line {})  [[{target}]]", r.title, r.line))
-        .collect();
-    let notes: Vec<String> = fts
-        .iter()
-        .filter(|h| !linked.iter().any(|(l, _)| l.id == h.id))
-        .take(WHY_NOTES)
-        .map(|h| {
-            let title = payloads
-                .get(&h.id)
-                .map(|(t, _)| t.clone())
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| h.id.clone());
-            format!("{title}  (mentions {search_name})")
-        })
-        .collect();
-    // `uses` one hop, both ways.
-    let mut used_by: Vec<(String, u32)> = Vec::new();
-    let mut uses: Vec<(String, u32)> = Vec::new();
-    for s in &syms {
-        let id = SymbolId::of(s);
-        for e in index.edges_in(&id, USES) {
-            if !(e.src.path == rel
-                && e.src.repo == root
-                && syms.iter().any(|x| x.qualname == e.src.qualname))
-            {
-                used_by.push((edge_end(&e.src, &root), e.w));
+        let mut seen: Vec<&str> = Vec::new();
+        for id in &decided {
+            if seen.contains(&id.as_str()) {
+                continue;
             }
-        }
-        for e in index.edges_out(&id, USES) {
-            uses.push((edge_end(&e.dst, &root), e.w));
-        }
-    }
-    let commits = git_lines(&root, name.as_deref(), &rel);
-
-    let lines = card_lines(
-        title,
-        &decisions,
-        &notes,
-        &edge_summary(used_by),
-        &edge_summary(uses),
-        &commits,
-    );
-
-    let explain = explain_budget.map(|budget| {
-        let mut pieces: Vec<String> = vec![lines.join("\n")];
-        for (r, _) in &linked {
-            if let Some((t, body)) = payloads.get(&r.id) {
+            seen.push(id);
+            if let Some((t, body)) = payloads.get(id) {
                 pieces.push(format!(
                     "--- note: {t} ---\n{}",
                     kludge_kg::neighbourhood::cut_lines(body.trim_end())

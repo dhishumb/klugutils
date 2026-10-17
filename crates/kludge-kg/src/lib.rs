@@ -38,4 +38,4 @@ pub use neighbourhood::{
     Neighbourhood, NeighbourhoodOpts, NoteHit, NoteRef, Packed, Section, SectionKind, est_tokens,
 };
 pub use symbols::{Lang, Symbol, SymbolKind, lang_of, scan};
-pub use why::{NoteMention, WhyData};
+pub use why::{NoteMention, WhyData, WhyFileData};

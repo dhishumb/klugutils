@@ -616,3 +616,28 @@ either way).
 `lib.rs` rows are the only places B1 might also touch; `Hit` literals
 are default-terminated. If B1 changes `Packed::summary()` wording, the
 `design:` line follows it (the tests only check `snippet` / `tokens`).
+
+## Merged (the session): `!why` shares the CLI card
+
+B1 and B2 each built `!why`: the chat gathered its own data
+(`notes/code_links`, `fts_notes`, the edges, its own `git log`) and drew
+its own card (edges summed into `N: a (w), +M more`, `(none)`), while
+`kludge kg why` went through `Index::why` + `kg_cmd::why_card`. Now the
+chat draws the CLI's card: a symbol is `Index::why` +
+`kg_cmd::commits_naming` + `kg_cmd::why_card`, line for line
+`kludge kg why`'s stdout (`chat::kg::tests::why_card_is_the_cli_card`
+asserts it); a path is the new `Index::why_file` (kludge-kg, store reads
+only) + `kg_cmd::commits_touching` (`git log -- <rel>`) +
+`kg_cmd::why_file_card` over the same `card_rows`. The chat keeps only
+the resolution (`resolve_why`, now on `kg_cmd::parse_code_target` - the
+two parsers were the same function), the ASCII filter on the lines it
+pushes, and `--explain`'s packing. Card for a file:
+
+```
+why api/users.py  (2 symbols)
+  decisions:  Decision: ids are ints  (line 1)  [[api:users.py#UserRepo.lookup_user]]
+  notes:      Onboarding checklist  (mentions users)
+  used by:    api/main.py#handler -> UserRepo.lookup_user (1)
+  uses:       -
+  git:        3f2a1bc  add lookup_user  (2026-10-17)
+```

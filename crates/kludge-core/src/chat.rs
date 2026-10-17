@@ -295,7 +295,7 @@ pub struct ChatPane {
     finished_turns: std::collections::VecDeque<(u64, Option<String>)>,
     /// Writes `!design`'s decision note (with the Notes tab built in).
     note_writer: Option<NoteWriter>,
-    /// The vector store holding `notes/items` (`!why`'s note titles and
+    /// The vector store holding `notes/items` (`!why --explain`'s linked
     /// decision bodies), read on its worker.
     notes_vec: Option<Arc<dyn kludge_storage::VectorStore>>,
 }

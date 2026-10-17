@@ -35,7 +35,7 @@ server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 | `walk.rs` | `Excludes` (`[search] exclude` + `.kludge/search-ignore`), shared with the search modal |
 | `code_links.rs` | `notes/code_links` (moved from kludge-tab-api in 5.2; `kludge_tab_api::code_links` re-exports it): key / value encoding, `lookup`, the Notes targets. Pure |
 | `neighbourhood.rs` | K3: `NeighbourhoodOpts`, `Neighbourhood`, `NoteRef`, `NoteHit`, `Index::neighbourhood`, `pack` -> `Packed` (`Section`, `SectionKind`), `provenance`, `links`, `to_json`, `est_tokens`, `is_decision`, `note_snippet` |
-| `why.rs` | K3: `Index::why(sym, note_rows, uses_cap) -> WhyData { symbol, decisions, notes: Vec<NoteMention>, used_by, uses }` (store reads only; git is the caller's) |
+| `why.rs` | K3: `Index::why(sym, note_rows, uses_cap) -> WhyData { symbol, decisions, notes: Vec<NoteMention>, used_by, uses }`; `Index::why_file(repo_root, rel, symbols, note_rows, uses_cap) -> WhyFileData { repo, rel, symbols, decisions, term, notes, used_by, uses }` (the chat's `!why <path>`) (store reads only; git is the caller's) |
 | `probe.rs` | the ignored timing probes |
 
 ## The embedder boundary
@@ -271,7 +271,15 @@ back equal).
 for the symbol then its file (`NoteRef.symbol` empty for a file link),
 `notes` = `fts_notes` `search` on the symbol's name, the linked ones
 left out, `used_by` / `uses` = the `USES` edges in / out. kludge-core's
-`kg_cmd::why_card` adds `git log -S` and draws the card.
+`kg_cmd::why_card` adds `git log -S` and draws the card - for `kludge kg
+why`, the MCP `why` tool and the chat's `!why` alike.
+`Index::why_file(root, rel, symbols, 5, 8)`: `decisions` = the links on
+each symbol (in order; `symbol` = its qualname) then on the file
+(`symbol` empty), one per (note, line); `term` = the file stem, `notes`
+= `fts_notes` `search(term)` minus the linked; `used_by` = the `USES`
+edges arriving at any of its symbols from another file, `uses` = the
+edges leaving them; each list heaviest first, capped.
+`kg_cmd::why_file_card` adds `git log -- <rel>`.
 
 ## Storage additions this crate needs (kludge-storage)
 
@@ -320,7 +328,8 @@ the FTS specs `fts_kg_symbols` (derived) and `fts_kg_chunks` (fed);
   `per_repo`, `provenance`, `links`, `to_json` round trip, the `repo`
   filter), `decisions_and_snippets`, `the_edge_bonus_needs_an_edge_to_another_hit`,
   `pack_is_cheapest_first_and_stops_at_the_budget`;
-  `why::tests::why_lists_the_linking_and_naming_notes_and_the_edges`;
+  `why::tests::why_lists_the_linking_and_naming_notes_and_the_edges`,
+  `why_file_lists_the_links_the_naming_notes_and_the_outside_edges`;
   `hybrid::tests::a_method_inside_a_short_class_is_found_by_name` also
   checks `symbol_lines` / `location()` (6c).
 - Ignored probes `probe::probe_index_and_search_50k_lines` and

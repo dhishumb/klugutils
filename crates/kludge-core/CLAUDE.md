@@ -277,19 +277,25 @@ signatures, hub layouts, chunks), counted with `kludge_kg::est_tokens`
   / `## Links`), tags `decision` + `repo:<name>` per `per_repo`. Only
   counts ever reach the transcript.
 - **`!why <symbol | path> [--explain]`**: `resolve_why` under the lock
-  (store reads: `parse_why_target` takes `repo:path#qualname` like
-  `kg_cmd`'s private parser; `Index::symbol`, or `symbols_in` for a
-  path, also cwd-relative / absolute; several -> the candidates as
-  `repo:path#qualname` lines; none -> an error line), then `build_why`
-  on a `kludge-chat-why` thread: `notes/code_links` (symbol, then file),
-  `fts_notes` `search_any(name, 5 + linked)` minus the linked (titles
-  from `ChatPane::notes_vec`, the vector store `Services` hands it),
-  `edges_in` / `edges_out` (`USES`), `git -C <root> log -S<name>
-  --oneline -n 8 --date=short --format=...` (`-- <rel>` for a file;
-  kludge's own query, no child env) -> `card_lines` (one transcript line
-  each). `--explain` packs the card, the linked decision bodies and the
-  symbol's source (`pack_pieces`, `[chat] why_explain_budget_tokens`)
-  and `send_framed`s it (`why context`, `WHY_FRAMING`). `ChatPane::
+  (store reads: `kg_cmd::parse_code_target` takes `repo:path#qualname`;
+  `Index::symbol`, or `symbols_in` for a path, also cwd-relative /
+  absolute; several -> the candidates as `repo:path#qualname` lines;
+  none -> an error line), then `build_why` on a `kludge-chat-why`
+  thread draws **the CLI's card** - the chat gathers nothing itself, so
+  the two cannot drift: a symbol is `Index::why(sym, kg_cmd::WHY_NOTES,
+  WHY_USES)` + `kg_cmd::commits_naming` (`git log -S<name>`) drawn by
+  `kg_cmd::why_card`, exactly `kludge kg why`'s stdout; a file (the
+  chat-only form) is `Index::why_file(root, rel, symbols, ..)` +
+  `kg_cmd::commits_touching` (`git log -- <rel>`) drawn by
+  `kg_cmd::why_file_card` over the same `card_rows` (edges as `from ->
+  to (w)`). The card's text splits into transcript lines with every
+  char outside printable ASCII dropped (`card_lines`: a commit subject
+  cannot widen a row). `--explain` packs the card, the linked decision
+  bodies (ids from the data's `decisions`, bodies from
+  `ChatPane::notes_vec`, the vector store `Services` hands it) and the
+  symbol's / file's source (`pack_pieces`, `[chat]
+  why_explain_budget_tokens`) and `send_framed`s it (`why context`,
+  `WHY_FRAMING`). `ChatPane::
   commands()` lists both (the palette). The editor's `<leader> t w`
   posts `TabAction::RunChatCommand("!why repo:path#qualname")`, which
   `perform_action` runs on this session's view.
@@ -305,7 +311,7 @@ the_plan_prompt_holds_the_hub_layout_and_the_budgets_hold,
 the_save_watcher_calls_the_hook_for_a_manifest_only}`,
 `chat::kg::tests::{design_confirms_counts_then_sends,
 design_cancels_on_any_other_key, design_saves_a_decision_note_with_the_links,
-why_card_lists_decisions_notes_edges_and_commits,
+why_card_lists_decisions_notes_edges_and_commits, why_card_is_the_cli_card,
 why_names_candidates_when_ambiguous}` (the echo agent; a temp git repo,
 skipped without `git`), the glyph guard's `chat:design-confirm` /
 `chat:why` (a `-confirm` screen under `chat:` is a transcript line, not
@@ -1038,7 +1044,8 @@ log -S<name> --oneline -n 8 --date=short` (in the CLI process; kludge's
 own helper, so no child env), drawn by `why_card`: `why <qualname>
 (<repo>/<path>:<a>-<b>, <kind>)`, then `decisions:` / `notes:` / `used
 by:` / `uses:` / `git:` rows with a 14-column hanging indent, `-` for
-none). `search`'s text rows are `kg_cmd::search_row` now - the **fused**
+none; the chat's `!why` draws the same card, and `why_file_card` for a
+path). `search`'s text rows are `kg_cmd::search_row` now - the **fused**
 score first, three decimals (the one the list is ordered by; `--json`
 keeps `score` = cosine and `fused`, and `symbol_lines`). Every `*_out`
 fills `Out::value` (the JSON) whichever was asked, so `mcp.rs` answers

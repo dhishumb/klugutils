@@ -34,10 +34,10 @@ const DEFAULT_K: usize = 10;
 /// Tokens `neighbourhood` packs when `--budget` is not given (Copilot's
 /// 8k window leaves about this much for retrieved context).
 pub(crate) const DEFAULT_BUDGET: usize = 2000;
-/// Mentioning notes `why` lists.
-const WHY_NOTES: usize = 5;
-/// `uses` edges `why` lists each way.
-const WHY_USES: usize = 8;
+/// Mentioning notes `why` lists (the chat's `!why` too).
+pub(crate) const WHY_NOTES: usize = 5;
+/// `uses` edges `why` lists each way (the chat's `!why` too).
+pub(crate) const WHY_USES: usize = 8;
 /// Commits `why` lists.
 const WHY_COMMITS: usize = 8;
 
@@ -576,18 +576,29 @@ pub(crate) struct Commit {
 /// name, newest first (8). Blocks: the CLI process, or a worker. kludge's
 /// own helper, so no child env.
 pub(crate) fn commits_naming(root: &Path, name: &str) -> Result<Vec<Commit>, String> {
+    git_log(root, &[&format!("-S{name}")])
+}
+
+/// `git -C <root> log -- <rel>`: the commits touching the file, newest
+/// first (8). Blocks, like [`commits_naming`].
+pub(crate) fn commits_touching(root: &Path, rel: &str) -> Result<Vec<Commit>, String> {
+    git_log(root, &["--", rel])
+}
+
+/// `git log` with `tail` after the card's format options.
+fn git_log(root: &Path, tail: &[&str]) -> Result<Vec<Commit>, String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
         .args([
             "log",
-            &format!("-S{name}"),
             "--oneline",
             "-n",
             &WHY_COMMITS.to_string(),
             "--date=short",
             "--format=%h%x09%s%x09%ad",
         ])
+        .args(tail)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("git: {e}"))?;
@@ -620,7 +631,7 @@ fn node_label(id: &kludge_kg::SymbolId) -> String {
 
 /// `label` then each item, the first on the label's line, the rest under
 /// it (the card's 14-column hanging indent).
-fn card_rows(label: &str, items: &[String]) -> String {
+pub(crate) fn card_rows(label: &str, items: &[String]) -> String {
     let mut s = String::new();
     let lead = format!("  {:<12}", format!("{label}:"));
     if items.is_empty() {
@@ -682,14 +693,7 @@ pub(crate) fn why_card(
         .map(|e| format!("{} ({})", node_label(&e.dst), e.w))
         .collect();
     text.push_str(&card_rows("uses", &uses));
-    let git: Vec<String> = match commits {
-        Ok(c) => c
-            .iter()
-            .map(|c| format!("{}  {}  ({})", c.sha, c.subject, c.date))
-            .collect(),
-        Err(e) => vec![format!("({e})")],
-    };
-    text.push_str(&card_rows("git", &git));
+    text.push_str(&card_rows("git", &git_items(commits)));
     let edge = |e: &kludge_kg::Edge| {
         json!({
             "src": node_label(&e.src),
@@ -707,6 +711,65 @@ pub(crate) fn why_card(
         "git_error": commits.as_ref().err(),
     });
     (text, value)
+}
+
+/// The card's `git:` items: `sha  subject  (date)`, or the error.
+fn git_items(commits: &Result<Vec<Commit>, String>) -> Vec<String> {
+    match commits {
+        Ok(c) => c
+            .iter()
+            .map(|c| format!("{}  {}  ({})", c.sha, c.subject, c.date))
+            .collect(),
+        Err(e) => vec![format!("({e})")],
+    }
+}
+
+/// The chat's `!why <path>` card: [`why_card`]'s rows over a file, an
+/// edge as `from -> to (w)` (the file's own end by its qualname).
+pub(crate) fn why_file_card(
+    w: &kludge_kg::WhyFileData,
+    commits: &Result<Vec<Commit>, String>,
+) -> String {
+    let n = w.symbols.len();
+    let mut text = format!(
+        "why {}/{}  ({n} symbol{})\n",
+        repo_label(&w.repo),
+        w.rel,
+        if n == 1 { "" } else { "s" }
+    );
+    let decisions: Vec<String> = w
+        .decisions
+        .iter()
+        .map(|d| {
+            format!(
+                "{}  (line {})  [[{}]]",
+                d.title,
+                d.line,
+                kludge_kg::code_links::link_text(&d.repo, &d.path, &d.symbol)
+            )
+        })
+        .collect();
+    text.push_str(&card_rows("decisions", &decisions));
+    let notes: Vec<String> = w
+        .notes
+        .iter()
+        .map(|m| format!("{}  (mentions {})", m.title, w.term))
+        .collect();
+    text.push_str(&card_rows("notes", &notes));
+    let used_by: Vec<String> = w
+        .used_by
+        .iter()
+        .map(|e| format!("{} -> {} ({})", node_label(&e.src), e.dst.qualname, e.w))
+        .collect();
+    text.push_str(&card_rows("used by", &used_by));
+    let uses: Vec<String> = w
+        .uses
+        .iter()
+        .map(|e| format!("{} -> {} ({})", e.src.qualname, node_label(&e.dst), e.w))
+        .collect();
+    text.push_str(&card_rows("uses", &uses));
+    text.push_str(&card_rows("git", &git_items(commits)));
+    text
 }
 
 /// `kg why`: the card for a symbol (`name`, `path#name` or
@@ -1014,7 +1077,8 @@ pub(crate) fn deps_out(index: &Index, json: bool) -> Out {
 
 /// `repo:path#symbol` (the repo and the symbol optional): the repo is a
 /// prefix before the first `/` ending in `:`, with no `.` and no space.
-fn parse_code_target(t: &str) -> (Option<&str>, &str, &str) {
+/// The chat's `!why` parses with it too.
+pub(crate) fn parse_code_target(t: &str) -> (Option<&str>, &str, &str) {
     let t = t.trim().trim_start_matches("[[").trim_end_matches("]]");
     let (head, symbol) = t.split_once('#').unwrap_or((t, ""));
     let first = head.split('/').next().unwrap_or(head);
