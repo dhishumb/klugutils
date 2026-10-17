@@ -171,7 +171,7 @@ impl Index {
         }
     }
 
-    fn chunk_hit(&self, id: &str) -> Option<Cand> {
+    pub(crate) fn chunk_hit(&self, id: &str) -> Option<Cand> {
         let v = self.kv.get(CHUNKS_TREE, id.as_bytes()).ok().flatten()?;
         let p = serde_json::from_slice::<ChunkPayload>(&v).ok()?;
         Some((id.to_string(), p.into_hit(0.0)))
@@ -195,6 +195,16 @@ impl Index {
             }
             for (_, sym) in found {
                 if let Some(s) = sym {
+                    named
+                        .spans
+                        .entry((s.repo.clone(), s.path.clone()))
+                        .or_default()
+                        .push(Span {
+                            start: s.start,
+                            end: s.end,
+                            qualname: s.qualname.clone(),
+                            kind: s.kind.as_str().to_string(),
+                        });
                     named.symbols.insert((s.repo, s.path, s.qualname));
                 }
             }
@@ -203,18 +213,11 @@ impl Index {
             return named;
         }
         let have: HashSet<&str> = vec.iter().chain(text).map(|(id, _)| id.as_str()).collect();
-        let tagged = |h: &Hit| {
-            h.symbol.as_ref().is_some_and(|q| {
-                named
-                    .symbols
-                    .contains(&(h.repo_root.clone(), h.path.clone(), q.clone()))
-            })
-        };
         let covered: HashSet<(String, String, String)> = vec
             .iter()
             .chain(text)
-            .filter(|(_, h)| tagged(h))
-            .filter_map(|(_, h)| Some((h.repo_root.clone(), h.path.clone(), h.symbol.clone()?)))
+            .filter_map(|(_, h)| named.names(h))
+            .map(|q| (q.0.to_string(), q.1.to_string(), q.2.to_string()))
             .collect();
         let Some(ts) = self.text() else {
             return named;
@@ -228,7 +231,9 @@ impl Index {
                 if let Some((id, h)) = self.chunk_hit(&t.id)
                     && h.repo_root == key.0
                     && h.path == key.1
-                    && h.symbol.as_deref() == Some(key.2.as_str())
+                    && named
+                        .names(&h)
+                        .is_some_and(|(_, _, q, _)| q == key.2.as_str())
                     && accept(&h)
                 {
                     extra.push((id, h));
@@ -240,19 +245,60 @@ impl Index {
     }
 }
 
+/// A named symbol's lines in its file.
+struct Span {
+    start: u32,
+    end: u32,
+    qualname: String,
+    kind: String,
+}
+
 #[derive(Default)]
 struct Named {
     symbols: HashSet<(String, String, String)>,
+    /// Each named symbol's lines, by `(repo, path)`: a chunk holding
+    /// them whole (a short class's one chunk, holding its methods) is
+    /// that symbol's hit too.
+    spans: HashMap<(String, String), Vec<Span>>,
     /// Their chunks neither list found.
     extra: Vec<Cand>,
 }
 
+impl Named {
+    /// The named symbol `h` is: the one it is tagged with, else the one
+    /// whose lines it contains (the innermost: the shortest span) -
+    /// `(repo, path, qualname, kind)`, the kind only for a contained one.
+    fn names<'a>(&'a self, h: &'a Hit) -> Option<(&'a str, &'a str, &'a str, Option<&'a str>)> {
+        if let Some(q) = h.symbol.as_deref()
+            && self
+                .symbols
+                .contains(&(h.repo_root.clone(), h.path.clone(), q.to_string()))
+        {
+            return Some((&h.repo_root, &h.path, q, None));
+        }
+        self.spans
+            .get(&(h.repo_root.clone(), h.path.clone()))?
+            .iter()
+            .filter(|s| h.start_line <= s.start && s.end <= h.end_line)
+            .min_by_key(|s| s.end - s.start)
+            .map(|s| {
+                (
+                    h.repo_root.as_str(),
+                    h.path.as_str(),
+                    s.qualname.as_str(),
+                    Some(s.kind.as_str()),
+                )
+            })
+    }
+}
+
 /// Reciprocal-rank fusion of the two lists, the named symbols' chunks
 /// lifted, best `want` first (ties by cosine).
-fn fuse(vec: Vec<Cand>, text: Vec<Cand>, named: Named, want: usize) -> Vec<Hit> {
+fn fuse(vec: Vec<Cand>, text: Vec<Cand>, mut named: Named, want: usize) -> Vec<Hit> {
     let mut by_id: HashMap<String, Hit> = HashMap::new();
     // The named chunks no list found rank by their name alone.
-    for (list, ranked) in [(vec, true), (text, true), (named.extra, false)] {
+    let extra = std::mem::take(&mut named.extra);
+    for (list, ranked) in [(vec, true), (text, true), (extra, false)] {
         for (rank, (id, h)) in list.into_iter().enumerate() {
             let score = h.score;
             let e = by_id.entry(id).or_insert(Hit { fused: 0.0, ..h });
@@ -264,13 +310,17 @@ fn fuse(vec: Vec<Cand>, text: Vec<Cand>, named: Named, want: usize) -> Vec<Hit> 
     }
     let mut out: Vec<Hit> = by_id.into_values().collect();
     for h in &mut out {
-        let lifted = h.symbol.as_ref().is_some_and(|q| {
-            named
-                .symbols
-                .contains(&(h.repo_root.clone(), h.path.clone(), q.clone()))
-        });
-        if lifted {
-            h.fused += NAME_BOOST;
+        let inner = match named.names(h) {
+            None => continue,
+            Some((_, _, _, None)) => None,
+            Some((_, _, q, Some(kind))) => Some((q.to_string(), kind.to_string())),
+        };
+        h.fused += NAME_BOOST;
+        // A chunk holding the named symbol reports it (the snippet stays
+        // the chunk's).
+        if let Some((q, kind)) = inner {
+            h.symbol = Some(q);
+            h.kind = Some(kind);
         }
     }
     out.sort_by(|a, b| {
@@ -379,6 +429,46 @@ mod tests {
         );
         let hits = ix.search(q, 5).unwrap();
         assert!(hits.iter().any(|h| h.path == "zz.py"), "{hits:?}");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// K2 1a: a short class is one chunk tagged with the class; a query
+    /// naming one of its methods still lifts it, and the hit reports the
+    /// method (the snippet stays the class chunk).
+    #[test]
+    fn a_method_inside_a_short_class_is_found_by_name() {
+        let (ix, _db) = index();
+        let class = "class UserRepo:\n    \"\"\"Rows of users.\"\"\"\n\n    def __init__(self, db):\n        self.db = db\n        self.cache = {}\n\n    def find(self, uid):\n        if uid in self.cache:\n            return self.cache[uid]\n        row = self.db.get(uid)\n        self.cache[uid] = row\n        return row\n\n    def save(self, row):\n        self.db.put(row)\n        self.cache.pop(row.id, None)\n        return row\n";
+        assert_eq!(class.lines().count(), 18);
+        let words = "find the user record in the repository cache and return it";
+        let mut files: Vec<(String, String)> = (0..8)
+            .map(|i| {
+                (
+                    format!("f{i}.py"),
+                    format!("def f{i}():\n    return '{words}'\n"),
+                )
+            })
+            .collect();
+        files.push(("users.py".into(), class.into()));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let r = repo("short-class", &refs);
+        ix.index_repo(&r).unwrap();
+        // One chunk for the whole class, tagged with the class.
+        let root = canonical_root(&r).display().to_string();
+        let syms = ix.symbols_in(&root, "users.py");
+        assert_eq!(syms.len(), 4, "{syms:?}");
+        let hits = ix.search(&format!("{words} UserRepo.find"), 3).unwrap();
+        let h = &hits[0];
+        assert_eq!(h.symbol.as_deref(), Some("UserRepo.find"), "{hits:?}");
+        assert_eq!(h.kind.as_deref(), Some("method"));
+        assert_eq!(h.path, "users.py");
+        assert_eq!((h.start_line, h.end_line), (1, 18), "the class chunk");
+        assert!(h.snippet.starts_with("class UserRepo:"), "{}", h.snippet);
+        assert!(h.fused > 1.0);
+        assert_eq!(h.symbol_label().as_deref(), Some("method UserRepo.find"));
         let _ = std::fs::remove_dir_all(r);
     }
 

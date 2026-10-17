@@ -25,6 +25,7 @@ use kludge_storage::{CODER_CHUNKS_TABLE, KG_CHUNKS_TEXT, KG_SYMBOLS_TABLE, KvSto
 
 use crate::chunk::{chunk_file, embed_text};
 use crate::embedder::Embedder;
+use crate::hub::FileHub;
 use crate::symbols::{Symbol, SymbolKind, lang_of, scan};
 
 pub(crate) const CHUNKS_TREE: &str = CODER_CHUNKS_TABLE;
@@ -51,9 +52,13 @@ pub const INDEX_TABLES: [&str; 7] = [
     crate::hub::REPOS_TABLE,
 ];
 
-/// What `kg/meta`'s `index_version` holds for an index this build cut.
-/// An index without it (4.x: no symbols, no chunk text) is stale.
-pub const INDEX_VERSION: &str = "5";
+/// What `kg/meta`'s `index_version` holds for an index this build cut;
+/// each root's `index_version:<root>` too. Any change to what a run
+/// stores bumps it (5: K1's symbols and chunks; 6: K2's hubs and
+/// dependency edges), and the server's upgrade pass re-runs every root
+/// whose version differs ([`Index::stale_roots`]). An index without it
+/// (4.x: no symbols, no chunk text) is stale.
+pub const INDEX_VERSION: &str = "6";
 const INDEX_VERSION_KEY: &[u8] = b"index_version";
 /// A file's chunks are current when its meta carries this.
 const FILE_VERSION: u32 = 5;
@@ -187,6 +192,10 @@ struct FileMeta {
     /// [`FILE_VERSION`] when cut by this build; 0 (absent) from 4.x.
     #[serde(default)]
     v: u32,
+    /// What the repo hub needs of the file (K2); absent in a 5.0 meta,
+    /// filled the next run by reading the file once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub: Option<FileHub>,
 }
 
 /// What one `index_repo` run did.
@@ -203,8 +212,11 @@ pub struct IndexStats {
     pub dir_map_files: usize,
     /// Symbols written (the files indexed this run).
     pub symbols: usize,
-    /// `uses` edges written (from the files indexed this run).
+    /// `uses` edges written (from the files indexed this run, and the
+    /// unchanged ones a new name re-ran).
     pub edges: usize,
+    /// Microseconds the repo hub took (manifests, hub row, its edges).
+    pub hub_us: u128,
 }
 
 /// Persisted directory snapshot, captured during `!index`. Decoupled
@@ -418,19 +430,63 @@ impl Index {
         String::from_utf8(b).ok()
     }
 
+    /// Whether `root`'s stored version is this build's.
+    fn root_current(&self, root: &Path) -> bool {
+        self.meta(&root_version_key(&root.display().to_string()))
+            .as_deref()
+            == Some(INDEX_VERSION)
+    }
+
+    /// The roots a run must (re)index for the store to be this build's:
+    /// the indexed roots whose version differs (a 4.x store has none, so
+    /// every root), then the `[coder.index] roots` never indexed. Only
+    /// directories that exist (an unmounted root is left as it is). With
+    /// none stale by version but the index's own version old, every
+    /// indexed root. Store reads and a `stat` per root: cheap, but not
+    /// for every frame.
+    pub fn stale_roots(&self) -> Vec<PathBuf> {
+        let indexed = self.indexed_roots();
+        let mut out: Vec<PathBuf> = indexed
+            .iter()
+            .filter(|r| r.is_dir() && !self.root_current(r))
+            .cloned()
+            .collect();
+        if out.is_empty() && self.needs_rebuild() {
+            out = indexed.iter().filter(|r| r.is_dir()).cloned().collect();
+        }
+        for r in self.all_roots().into_iter().skip(indexed.len()) {
+            if r.is_dir() && !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// How many indexed roots an upgrade still has to run (their version
+    /// differs; every one when only the index's own version is old) -
+    /// store reads only, no file system, so it may run under a lock the
+    /// sessions share (the chat's `!search` line).
+    pub fn outdated_root_count(&self) -> usize {
+        let indexed = self.indexed_roots();
+        match indexed.iter().filter(|r| !self.root_current(r)).count() {
+            0 if self.needs_rebuild() => indexed.len(),
+            n => n,
+        }
+    }
+
     /// After a root's run: its version, and the index's once every
-    /// indexed root has one.
+    /// indexed root that exists has one.
     fn record_version(&self, root: &str) -> Result<(), String> {
         self.kv.put(
             KG_META_TABLE,
             &root_version_key(root),
             INDEX_VERSION.as_bytes(),
         )?;
-        let all = self.indexed_roots().iter().all(|r| {
-            self.meta(&root_version_key(&r.display().to_string()))
-                .as_deref()
-                == Some(INDEX_VERSION)
-        });
+        let all = self
+            .indexed_roots()
+            .iter()
+            .filter(|r| r.is_dir() || r.display().to_string() == root)
+            .all(|r| self.root_current(r));
         if all {
             self.kv
                 .put(KG_META_TABLE, INDEX_VERSION_KEY, INDEX_VERSION.as_bytes())?;
@@ -558,6 +614,9 @@ impl Index {
         let mut all_files: Vec<String> = Vec::new();
         // The files cut this run, for the edges pass.
         let mut changed: Vec<(PathBuf, String)> = Vec::new();
+        // Names defined anew this run or no longer defined where they
+        // were: the unchanged files naming them get the edge pass too.
+        let mut touched: HashSet<String> = HashSet::new();
 
         for (i, (abs, rel_str)) in files.into_iter().enumerate() {
             if i > 0 {
@@ -586,6 +645,16 @@ impl Index {
                 && p.mtime_nanos == mtime_nanos
                 && p.v == FILE_VERSION
             {
+                // A 5.0 meta has no hub facts: read the file once.
+                if p.hub.is_none()
+                    && let Ok(text) = std::fs::read_to_string(&abs)
+                    && let Some(m) = repo_meta.files.get_mut(&rel_str)
+                {
+                    let n = lang_of(Path::new(&rel_str))
+                        .map(|l| scan(&repo_str, &rel_str, &text, l).len())
+                        .unwrap_or(0);
+                    m.hub = Some(FileHub::of(&rel_str, &text, n));
+                }
                 still_present.insert(rel_str.clone());
                 continue;
             }
@@ -612,7 +681,21 @@ impl Index {
                 let _ = self.vec.delete(CHUNKS_TREE, &p.chunk_ids);
                 stats.chunks_removed += p.chunk_ids.len();
             }
-            stats.symbols += self.write_symbols(&repo_str, &rel_str, &symbols)?;
+            let (n, old_names) = self.write_symbols(&repo_str, &rel_str, &symbols)?;
+            stats.symbols += n;
+            // The names this file defines anew, or no longer defines.
+            let new_names: HashSet<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
+            for o in &old_names {
+                if !new_names.contains(o.as_str()) {
+                    touched.insert(o.clone());
+                }
+            }
+            for nn in new_names {
+                if !old_names.iter().any(|o| o == nn) {
+                    touched.insert(nn.to_string());
+                }
+            }
+            let file_hub = FileHub::of(&rel_str, &text, symbols.len());
 
             let mut chunk_ids = Vec::with_capacity(chunks.len());
             let mut rows: Vec<kludge_storage::VectorRow> = Vec::with_capacity(chunks.len());
@@ -677,6 +760,7 @@ impl Index {
                     mtime_nanos,
                     chunk_ids,
                     v: FILE_VERSION,
+                    hub: Some(file_hub),
                 },
             );
             still_present.insert(rel_str.clone());
@@ -700,20 +784,39 @@ impl Index {
                     let _ = self.vec.delete(CHUNKS_TREE, &meta.chunk_ids);
                     stats.chunks_removed += meta.chunk_ids.len();
                 }
-                self.write_symbols(&repo_str, &s, &[])?;
+                let (_, gone) = self.write_symbols(&repo_str, &s, &[])?;
+                touched.extend(gone);
                 self.clear_edges_for_file(&repo_str, &s)?;
             }
         }
 
-        stats.edges = self.update_edges(&repo_str, &changed)?;
+        stats.edges = self.update_edges(&repo_str, &changed, &touched, &|| {
+            repo_meta.files.keys().cloned().collect()
+        })?;
+
+        all_files.sort();
+        all_files.dedup();
+        let hub_start = std::time::Instant::now();
+        let empty = FileHub::default();
+        let hub_files: Vec<(&str, usize, &FileHub)> = repo_meta
+            .files
+            .iter()
+            .map(|(p, m)| {
+                (
+                    p.as_str(),
+                    m.chunk_ids.len(),
+                    m.hub.as_ref().unwrap_or(&empty),
+                )
+            })
+            .collect();
+        self.write_hub(&root, &hub_files, &all_files, now_secs())?;
+        stats.hub_us = hub_start.elapsed().as_micros();
 
         self.store_repo_meta(&repo_str, &repo_meta)?;
         self.record_root(&repo_str)?;
         self.record_version(&repo_str)?;
         let _ = self.kv.flush();
 
-        all_files.sort();
-        all_files.dedup();
         let dir_map = DirMap {
             root: repo_str.clone(),
             files: all_files,
@@ -726,10 +829,16 @@ impl Index {
 
     /// Replace the symbols of `path` (in `repo`) with `symbols`: the
     /// old rows (and their name rows) go first. Returns how many were
-    /// written.
-    fn write_symbols(&self, repo: &str, path: &str, symbols: &[Symbol]) -> Result<usize, String> {
+    /// written and the names the old rows had.
+    fn write_symbols(
+        &self,
+        repo: &str,
+        path: &str,
+        symbols: &[Symbol],
+    ) -> Result<(usize, Vec<String>), String> {
         let prefix = file_prefix(repo, path);
         let old = self.kv.iter_prefix(SYMBOLS_TABLE, &prefix)?;
+        let mut old_names = Vec::new();
         if !old.is_empty() {
             let mut name_keys = Vec::new();
             for (k, v) in &old {
@@ -739,12 +848,13 @@ impl Index {
                 let qualkey = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
                 name_keys.push(name_key(b'n', &sym.name, repo, path, &qualkey));
                 name_keys.push(name_key(b'q', &sym.qualname, repo, path, &qualkey));
+                old_names.push(sym.name);
             }
             self.kv.delete_many(NAMES_TABLE, &name_keys)?;
             self.kv.delete_where_prefix(SYMBOLS_TABLE, &prefix)?;
         }
         if symbols.is_empty() {
-            return Ok(0);
+            return Ok((0, old_names));
         }
         let mut rows = Vec::with_capacity(symbols.len());
         let mut names = Vec::with_capacity(symbols.len() * 2);
@@ -760,7 +870,7 @@ impl Index {
         }
         self.kv.put_many(SYMBOLS_TABLE, &rows)?;
         self.kv.put_many(NAMES_TABLE, &names)?;
-        Ok(rows.len())
+        Ok((rows.len(), old_names))
     }
 
     /// The symbols named `name_or_qual`: those whose qualname is exactly
@@ -870,17 +980,12 @@ impl Index {
         out
     }
 
-    /// Remove every stored chunk and reset the meta, the symbols and the
-    /// edges. Used by `!index --reset`.
+    /// Remove every stored chunk and reset every other table of
+    /// [`INDEX_TABLES`] (the meta, symbols, names, edges, version and
+    /// hubs). Used by `!index --reset`.
     pub fn clear(&self) -> Result<(), String> {
         self.vec.clear(CHUNKS_TREE)?;
-        for t in [
-            META_TREE,
-            SYMBOLS_TABLE,
-            NAMES_TABLE,
-            EDGES_TABLE,
-            KG_META_TABLE,
-        ] {
+        for t in &INDEX_TABLES[1..] {
             self.kv.clear(t)?;
         }
         self.kv.flush()?;
@@ -1070,6 +1175,23 @@ fn render_tree(paths: &[String]) -> String {
     let mut out = String::new();
     walk(&root, "", &mut out);
     out
+}
+
+#[cfg(test)]
+impl Index {
+    /// Make `root`'s rows look like a 5.0 index's (the probe's upgrade
+    /// pass): versions "5", no hub facts in the file metas, no hub.
+    pub(crate) fn downgrade_to_v5_for_probe(&self, root: &Path) {
+        let root = canonical_root(root).display().to_string();
+        let mut meta = self.load_repo_meta(&root);
+        meta.files.values_mut().for_each(|f| f.hub = None);
+        self.store_repo_meta(&root, &meta).unwrap();
+        self.kv
+            .put(KG_META_TABLE, &root_version_key(&root), b"5")
+            .unwrap();
+        self.kv.put(KG_META_TABLE, INDEX_VERSION_KEY, b"5").unwrap();
+        self.kv.clear(crate::hub::REPOS_TABLE).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1350,6 +1472,226 @@ mod root_tests {
         ix.index_repo(&r).unwrap();
         assert!(ix.symbol(None, "lookup").is_empty());
         assert!(ix.symbols_in(&root, "other.py").is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// K2 section 3: a run writes the repo's hub (languages, layout,
+    /// entry points, manifests' deps) and its edges: `dep` to each
+    /// dependency, `depends` both ways between two indexed repos, in
+    /// whichever order they are indexed.
+    #[test]
+    fn a_run_writes_the_hub_and_dep_edges() {
+        use crate::edges::{DEP, DEPENDS, SymbolId};
+        let (ix, db) = index();
+        let web = repo(
+            "hub-web",
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"web_lib\"\ndependencies = [\"requests>=2\"]\n",
+                ),
+                ("web_lib/client.py", "def fetch(url):\n    return url\n"),
+            ],
+        );
+        let api = repo(
+            "hub-api",
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"api\"\ndependencies = [\"fastapi>=0.100\", \"web-lib\"]\n\n[project.optional-dependencies]\ntest = [\"pytest\"]\n",
+                ),
+                (
+                    "app/main.py",
+                    "from fastapi import FastAPI\n\napp = FastAPI()\n\n\ndef health():\n    return 'ok'\n",
+                ),
+                (
+                    "Dockerfile",
+                    "FROM python:3.12\nCMD [\"uvicorn\", \"app.main:app\"]\n",
+                ),
+                ("README.md", "# api\n"),
+            ],
+        );
+        // The dependent first: the edge appears when the other is indexed.
+        let s = ix.index_repo(&api).unwrap();
+        ix.index_repo(&web).unwrap();
+        let (ra, rw) = (canonical_root(&api), canonical_root(&web));
+        let hub = ix.hub(&ra).expect("api's hub");
+        assert_eq!(hub.name, ra.file_name().unwrap().to_str().unwrap());
+        assert_eq!(hub.root, ra.display().to_string());
+        assert_eq!(hub.package.as_deref(), Some("api"));
+        assert_eq!(hub.languages[0].0, "python", "{:?}", hub.languages);
+        assert_eq!(hub.languages[0].1, 1);
+        assert_eq!(hub.languages[0].2, 7);
+        assert!(
+            hub.layout.contains(&"app/  (1 file)".to_string()),
+            "{:?}",
+            hub.layout
+        );
+        assert!(hub.layout.contains(&"README.md".to_string()));
+        assert!(
+            hub.entry_points
+                .contains(&("app/main.py".to_string(), "app = FastAPI()".to_string())),
+            "{:?}",
+            hub.entry_points
+        );
+        assert!(
+            hub.entry_points
+                .iter()
+                .any(|(p, l)| p == "Dockerfile" && l.starts_with("CMD"))
+        );
+        let deps: Vec<(&str, &str)> = hub
+            .deps
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_str()))
+            .collect();
+        assert_eq!(
+            deps,
+            [
+                ("fastapi", "runtime"),
+                ("web-lib", "runtime"),
+                ("pytest", "dev")
+            ]
+        );
+        assert_eq!(hub.deps[0].manifest, "pyproject.toml");
+        assert_eq!(hub.symbols, 1, "def health");
+        assert!(hub.chunks >= 2);
+        assert!(hub.indexed_at > 0);
+        assert!(s.hub_us > 0);
+        assert_eq!(ix.hubs().len(), 2);
+
+        let a = SymbolId::repo_node(&ra.display().to_string());
+        let w = SymbolId::repo_node(&rw.display().to_string());
+        let deps_out: Vec<String> = ix
+            .edges_out(&a, DEP)
+            .into_iter()
+            .map(|e| e.dst.path)
+            .collect();
+        assert_eq!(deps_out.len(), 3, "{deps_out:?}");
+        assert!(deps_out.contains(&"fastapi".to_string()));
+        assert_eq!(ix.edges_in(&SymbolId::dep("fastapi"), DEP)[0].src, a);
+        let out = ix.edges_out(&a, DEPENDS);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].dst, w);
+        assert_eq!(
+            ix.edges_in(&w, DEPENDS)[0].src,
+            a,
+            "readable from the target"
+        );
+        assert_eq!(ix.depends_edges().len(), 1);
+        // A re-run with nothing changed leaves the hub row (and its
+        // `indexed_at`) as it was; the edges stand.
+        let mut old = ix.hub(&ra).unwrap();
+        old.indexed_at = 1;
+        db.put(
+            crate::hub::REPOS_TABLE,
+            ra.display().to_string().as_bytes(),
+            &serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        ix.index_repo(&api).unwrap();
+        assert_eq!(
+            ix.hub(&ra).unwrap().indexed_at,
+            1,
+            "unchanged: not rewritten"
+        );
+        assert_eq!(ix.edges_out(&a, DEPENDS).len(), 1);
+        assert_eq!(ix.edges_out(&a, DEP).len(), 3);
+        // The dependency gone: the edge goes with the next run.
+        write(&api, &[("pyproject.toml", "[project]\nname = \"api\"\n")]);
+        bump_mtime(&api.join("pyproject.toml"));
+        ix.index_repo(&api).unwrap();
+        assert!(ix.edges_out(&a, DEPENDS).is_empty());
+        assert!(ix.edges_in(&w, DEPENDS).is_empty());
+        assert!(ix.hub(&ra).unwrap().indexed_at > 1, "changed: rewritten");
+        let _ = (std::fs::remove_dir_all(api), std::fs::remove_dir_all(web));
+    }
+
+    /// K2 section 0: which roots the upgrade pass re-runs.
+    #[test]
+    fn stale_roots_over_an_old_a_current_and_an_empty_store() {
+        let (ix, db) = index();
+        assert!(ix.stale_roots().is_empty(), "an empty store: nothing");
+        let a = repo("st-a", &[("a.py", "def alpha():\n    pass\n")]);
+        let b = repo("st-b", &[("b.py", "def beta():\n    pass\n")]);
+        let c = repo("st-c", &[("c.py", "def gamma():\n    pass\n")]);
+        ix.index_all(&[a.clone(), b.clone()], &|_, _| {});
+        let mut cfg = CoderIndexConfig::default();
+        cfg.roots = vec![c.display().to_string(), "/nowhere/at/all".into()];
+        let ix = Index::new(ix.kv.clone(), ix.vec.clone(), ix.embedder.clone(), cfg);
+        let (ca, cb, cc) = (canonical_root(&a), canonical_root(&b), canonical_root(&c));
+        // Current: only the configured root never indexed (a missing one
+        // is not).
+        assert_eq!(ix.stale_roots(), vec![cc.clone()]);
+        // A 5.0 store: every root's version is "5".
+        for r in [&ca, &cb] {
+            db.put(
+                KG_META_TABLE,
+                &root_version_key(&r.display().to_string()),
+                b"5",
+            )
+            .unwrap();
+        }
+        db.put(KG_META_TABLE, INDEX_VERSION_KEY, b"5").unwrap();
+        assert!(ix.needs_rebuild());
+        let mut want = vec![ca.clone(), cb.clone()];
+        want.sort();
+        let mut got = ix.stale_roots();
+        assert_eq!(got.pop(), Some(cc.clone()), "the configured one last");
+        got.sort();
+        assert_eq!(got, want);
+        // A 4.x store: no versions at all - every root.
+        db.clear(KG_META_TABLE).unwrap();
+        assert_eq!(ix.stale_roots().len(), 3);
+        // Only the index's own version old: every indexed root again.
+        for r in [&ca, &cb] {
+            db.put(
+                KG_META_TABLE,
+                &root_version_key(&r.display().to_string()),
+                INDEX_VERSION.as_bytes(),
+            )
+            .unwrap();
+        }
+        assert!(ix.needs_rebuild());
+        assert_eq!(ix.stale_roots().len(), 3);
+        // One pass over them: current, nothing left.
+        let roots = ix.stale_roots();
+        ix.index_all(&roots, &|_, _| {});
+        assert!(!ix.needs_rebuild());
+        assert!(ix.stale_roots().is_empty(), "{:?}", ix.stale_roots());
+        let _ = (std::fs::remove_dir_all(a), std::fs::remove_dir_all(b));
+        let _ = std::fs::remove_dir_all(c);
+    }
+
+    /// A 5.0 file meta (no hub facts) is read once by the next run, not
+    /// re-cut: the hub counts it.
+    #[test]
+    fn a_50_meta_gets_its_hub_facts_without_a_re_cut() {
+        let (ix, db) = index();
+        let r = repo(
+            "hubfacts",
+            &[("main.go", "package main\n\nfunc main() {\n}\n")],
+        );
+        ix.index_repo(&r).unwrap();
+        let root = canonical_root(&r).display().to_string();
+        let mut meta: RepoMeta =
+            serde_json::from_slice(&db.get(META_TREE, &repo_meta_key(&root)).unwrap().unwrap())
+                .unwrap();
+        meta.files.values_mut().for_each(|f| f.hub = None);
+        db.put(
+            META_TREE,
+            &repo_meta_key(&root),
+            &serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        db.clear(crate::hub::REPOS_TABLE).unwrap();
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 0, "not re-cut");
+        let hub = ix.hub(&canonical_root(&r)).unwrap();
+        assert_eq!(hub.languages, [("go".to_string(), 1, 4)]);
+        assert_eq!(
+            hub.entry_points,
+            [("main.go".to_string(), "func main() {".to_string())]
+        );
         let _ = std::fs::remove_dir_all(r);
     }
 

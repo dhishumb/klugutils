@@ -842,6 +842,9 @@ fn status_lines(st: &ServerStatus) -> Vec<String> {
     if !st.store.is_empty() {
         out.push(format!("  store: {}", st.store));
     }
+    if !st.index.is_empty() {
+        out.push(format!("  {}", st.index));
+    }
     out
 }
 fn protocol_name(p: ProtocolType) -> String {
@@ -936,6 +939,7 @@ mod tests {
             },
             threads: 14,
             store: "/home/u/.kludge/kludge.db (65536 bytes)".into(),
+            index: "index upgraded to 5.1 (5 repos, 2m 10s)".into(),
         };
         let built = built_tab_lines(&st.sessions);
         assert_eq!(built[0], "  session 1 tabs built: editor");
@@ -947,5 +951,6 @@ mod tests {
         assert!(lines[1].contains("bundled model resident, last used 1m ago"));
         assert!(lines[2].contains("14"));
         assert_eq!(lines[3], "  store: /home/u/.kludge/kludge.db (65536 bytes)");
+        assert_eq!(lines[4], "  index upgraded to 5.1 (5 repos, 2m 10s)");
     }
 }

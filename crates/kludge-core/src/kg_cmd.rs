@@ -1,7 +1,8 @@
-//! `kludge kg search | symbol | index | roots` - the code index from the
-//! command line.
+//! `kludge kg search | symbol | index | roots | hub | deps | links` - the
+//! code index from the command line.
 //!
-//! `search`, `symbol` and `roots` open the store directly (SQLite in WAL
+//! `search`, `symbol`, `roots`, `hub`, `deps` and `links` open the store
+//! directly (SQLite in WAL
 //! mode: reads never wait on a running server) and embed in this process
 //! from `[router.embeddings]` (the bundled model loads here; ollama is a
 //! request). `index` goes through the server when one runs
@@ -18,7 +19,14 @@ use kludge_ipc::KgIndexStats;
 use kludge_kg::Symbol;
 use serde_json::json;
 
-use crate::chat::STALE_INDEX_LINE;
+use crate::chat::stale_index_line;
+
+/// The upgrade line while the index is an older build's.
+fn stale_note(index: &Index) -> Option<String> {
+    index
+        .needs_rebuild()
+        .then(|| stale_index_line(index.outdated_root_count()))
+}
 
 /// Hits `search` prints when `--k` is not given.
 const DEFAULT_K: usize = 10;
@@ -47,7 +55,23 @@ enum KgCmd {
     Roots {
         json: bool,
     },
+    /// `None` = `--all`.
+    Hub {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    Deps {
+        json: bool,
+    },
+    Links {
+        target: String,
+        json: bool,
+    },
 }
+
+/// The Notes tab's code-link table: `repo \0 path \0 symbol` -> JSON
+/// `[{id, title, line}]` (K2 section 2; written by the Notes tab).
+const CODE_LINKS_TABLE: &str = "notes/code_links";
 
 /// What a command prints: stdout, notes for stderr, and whether it
 /// failed (exit 1).
@@ -78,7 +102,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             index_out(&crate::client::kg_index(roots, reset)?, json)
         }
         cmd => {
-            let index = open_index(rt)?;
+            let (index, kv) = open_index(rt)?;
             match cmd {
                 KgCmd::Search {
                     query,
@@ -94,12 +118,13 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
                     let runs =
                         run_index(&index, &roots, reset).map_err(|e| eyre!("kg index: {e}"))?;
                     let mut out = index_out(&runs, json);
-                    if index.needs_rebuild() {
-                        out.notes.push(STALE_INDEX_LINE.into());
-                    }
+                    out.notes.extend(stale_note(&index));
                     out
                 }
                 KgCmd::Roots { json } => roots_out(&index, json),
+                KgCmd::Hub { root, json } => hub_out(&index, root.as_deref(), json),
+                KgCmd::Deps { json } => deps_out(&index, json),
+                KgCmd::Links { target, json } => links_out(kv.as_ref(), &target, json),
                 KgCmd::Help => unreachable!(),
             }
         }
@@ -115,8 +140,10 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 }
 
 /// The index over the store this command opens, embedding through
-/// `[router.embeddings]` in this process.
-fn open_index(rt: tokio::runtime::Handle) -> color_eyre::Result<Index> {
+/// `[router.embeddings]` in this process, and the store.
+fn open_index(
+    rt: tokio::runtime::Handle,
+) -> color_eyre::Result<(Index, Arc<dyn kludge_storage::KvStore>)> {
     let (config, warning) = crate::config_cmd::cli_config()?;
     if let Some(w) = warning {
         eprintln!("kludge: {w}");
@@ -132,7 +159,7 @@ fn open_index(rt: tokio::runtime::Handle) -> color_eyre::Result<Index> {
         config.coder.index.clone(),
     );
     index.set_search_exclude(&config.search.exclude);
-    Ok(index)
+    Ok((index, opened.kv.clone()))
 }
 
 /// `args` after `kg`; paths resolved against `cwd` (the server's cwd is
@@ -224,6 +251,40 @@ fn parse(args: &[String], cwd: &Path) -> Result<KgCmd, String> {
             )?;
             Ok(KgCmd::Roots { json })
         }
+        Some("hub") => {
+            no(
+                "--reset / --repo / --k",
+                !reset && repo.is_none() && k.is_none(),
+            )?;
+            let root = match (all, pos.as_slice()) {
+                (true, []) => None,
+                (true, _) => return Err("hub: a root or --all, not both".into()),
+                (false, []) => Some(canonical_root(cwd)),
+                (false, [p]) => Some(canonical_root(&cwd.join(p))),
+                (false, _) => return Err("hub: one root (or --all)".into()),
+            };
+            Ok(KgCmd::Hub { root, json })
+        }
+        Some("deps") => {
+            no(
+                "only --json",
+                !all && !reset && repo.is_none() && k.is_none() && pos.is_empty(),
+            )?;
+            Ok(KgCmd::Deps { json })
+        }
+        Some("links") => {
+            no(
+                "only --json",
+                !all && !reset && repo.is_none() && k.is_none(),
+            )?;
+            match pos.as_slice() {
+                [t] => Ok(KgCmd::Links {
+                    target: t.to_string(),
+                    json,
+                }),
+                _ => Err("links needs one target: <repo:path#symbol>".into()),
+            }
+        }
         Some(other) => Err(format!("unknown subcommand `{other}`")),
     }
 }
@@ -276,9 +337,7 @@ fn json_text(v: &serde_json::Value) -> String {
 /// `kg search`: hybrid hits, best first.
 fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: bool) -> Out {
     let mut out = Out::default();
-    if index.needs_rebuild() {
-        out.notes.push(STALE_INDEX_LINE.into());
-    }
+    out.notes.extend(stale_note(index));
     let res = index.search_where(query, k, k * 4, &|h: &Hit| {
         repo.is_none_or(|r| is_under(&h.abs_path(), r))
     });
@@ -437,8 +496,269 @@ fn roots_out(index: &Index, json: bool) -> Out {
             }
         ));
     }
-    if index.needs_rebuild() {
-        out.notes.push(STALE_INDEX_LINE.into());
+    out.notes.extend(stale_note(index));
+    out
+}
+
+/// `5m ago` for a unix-seconds stamp.
+fn indexed_ago(ts: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let s = (now - ts).max(0);
+    match s {
+        0..=59 => format!("{s}s ago"),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+fn repo_label(root: &str) -> &str {
+    Path::new(root)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(root)
+}
+
+/// `kg hub`: one repo's hub (or every one), as text or the struct.
+fn hub_out(index: &Index, root: Option<&Path>, json: bool) -> Out {
+    let mut out = Out::default();
+    let hubs: Vec<kludge_kg::RepoHub> = match root {
+        Some(r) => index.hub(r).into_iter().collect(),
+        None => index.hubs(),
+    };
+    if hubs.is_empty() {
+        out.notes.push(match root {
+            Some(r) => format!(
+                "no hub for {} - index it (kludge kg index {})",
+                r.display(),
+                r.display()
+            ),
+            None => "no hubs - index a root first (kludge kg index)".into(),
+        });
+        out.failed = root.is_some();
+        if json {
+            out.stdout = json_text(&if root.is_some() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(Vec::new())
+            });
+        }
+        return out;
+    }
+    if json {
+        let v = match root {
+            Some(_) => serde_json::to_value(&hubs[0]).unwrap_or_default(),
+            None => serde_json::to_value(&hubs).unwrap_or_default(),
+        };
+        out.stdout = json_text(&v);
+        return out;
+    }
+    for (i, h) in hubs.iter().enumerate() {
+        if i > 0 {
+            out.stdout.push('\n');
+        }
+        out.stdout.push_str(&hub_text(index, h));
+    }
+    out
+}
+
+/// A hub as text: the header, then one section per part.
+fn hub_text(index: &Index, h: &kludge_kg::RepoHub) -> String {
+    use kludge_kg::{DEPENDS, SymbolId};
+    let mut s = format!("{}  {}\n", h.name, h.root);
+    if let Some(p) = &h.package {
+        s.push_str(&format!("  package: {p}\n"));
+    }
+    s.push_str(&format!(
+        "  {} symbol(s), {} chunk(s), indexed {}\n",
+        h.symbols,
+        h.chunks,
+        indexed_ago(h.indexed_at)
+    ));
+    if !h.languages.is_empty() {
+        s.push_str("languages:\n");
+        for (l, f, n) in &h.languages {
+            s.push_str(&format!("  {l:<12} {f:>5} file(s) {n:>8} line(s)\n"));
+        }
+    }
+    if !h.layout.is_empty() {
+        s.push_str("layout:\n");
+        for l in &h.layout {
+            s.push_str(&format!("  {l}\n"));
+        }
+    }
+    if !h.entry_points.is_empty() {
+        s.push_str("entry points:\n");
+        for (p, l) in &h.entry_points {
+            s.push_str(&format!("  {p}  {l}\n"));
+        }
+    }
+    if !h.deps.is_empty() {
+        s.push_str("dependencies:\n");
+        for d in &h.deps {
+            s.push_str(&format!(
+                "  {}{}  {}  ({})\n",
+                d.name,
+                d.version
+                    .as_deref()
+                    .map(|v| format!(" {v}"))
+                    .unwrap_or_default(),
+                d.kind,
+                d.manifest
+            ));
+        }
+    }
+    let me = SymbolId::repo_node(&h.root);
+    let on: Vec<String> = index
+        .edges_out(&me, DEPENDS)
+        .into_iter()
+        .map(|e| repo_label(&e.dst.repo).to_string())
+        .collect();
+    let by: Vec<String> = index
+        .edges_in(&me, DEPENDS)
+        .into_iter()
+        .map(|e| repo_label(&e.src.repo).to_string())
+        .collect();
+    if !on.is_empty() {
+        s.push_str(&format!("depends on: {}\n", on.join(", ")));
+    }
+    if !by.is_empty() {
+        s.push_str(&format!("depended on by: {}\n", by.join(", ")));
+    }
+    s
+}
+
+/// `kg deps`: every `depends` edge, `from -> to`.
+fn deps_out(index: &Index, json: bool) -> Out {
+    let mut out = Out::default();
+    let edges = index.depends_edges();
+    if json {
+        let rows: Vec<serde_json::Value> = edges
+            .iter()
+            .map(|e| {
+                json!({
+                    "from": e.src.repo,
+                    "to": e.dst.repo,
+                    "from_name": repo_label(&e.src.repo),
+                    "to_name": repo_label(&e.dst.repo),
+                })
+            })
+            .collect();
+        out.stdout = json_text(&serde_json::Value::Array(rows));
+        return out;
+    }
+    if edges.is_empty() {
+        out.notes.push(
+            "no dependencies between indexed repos (a dependency is one when it names another repo's package)"
+                .into(),
+        );
+    }
+    for e in &edges {
+        out.stdout.push_str(&format!(
+            "{} -> {}  ({} -> {})\n",
+            repo_label(&e.src.repo),
+            repo_label(&e.dst.repo),
+            e.src.repo,
+            e.dst.repo
+        ));
+    }
+    out
+}
+
+/// `repo:path#symbol` (the repo and the symbol optional): the repo is a
+/// prefix before the first `/` ending in `:`, with no `.` and no space.
+fn parse_code_target(t: &str) -> (Option<&str>, &str, &str) {
+    let t = t.trim().trim_start_matches("[[").trim_end_matches("]]");
+    let (head, symbol) = t.split_once('#').unwrap_or((t, ""));
+    let first = head.split('/').next().unwrap_or(head);
+    match first.split_once(':') {
+        Some((r, _)) if !r.is_empty() && !r.contains('.') && !r.contains(' ') => {
+            (Some(r), &head[r.len() + 1..], symbol)
+        }
+        _ => (None, head, symbol),
+    }
+}
+
+/// Whether two repo-relative paths name the same file: equal, or one
+/// ends with `/` + the other.
+fn same_path(a: &str, b: &str) -> bool {
+    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+/// `kg links`: the notes linking to `target` (`notes/code_links`): the
+/// rows with its path (by suffix) and repo (a link written without one
+/// matches any), and its symbol - or, for a file, every link into it.
+fn links_out(kv: &dyn kludge_storage::KvStore, target: &str, json: bool) -> Out {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        line: u64,
+    }
+    let mut out = Out::default();
+    let (repo, path, symbol) = parse_code_target(target);
+    if path.is_empty() {
+        out.notes
+            .push(format!("links: no path in `{target}` (repo:path#symbol)"));
+        out.failed = true;
+        return out;
+    }
+    let mut found: Vec<(String, String, String, Row)> = Vec::new();
+    for (k, v) in kv.iter_prefix(CODE_LINKS_TABLE, b"").unwrap_or_default() {
+        let key = String::from_utf8_lossy(&k);
+        let mut parts = key.split('\0');
+        let (Some(r), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let repo_ok = r.is_empty() || repo.is_none_or(|q| q == r);
+        let sym_ok = symbol.is_empty() || s == symbol;
+        if !(repo_ok && sym_ok && same_path(p, path)) {
+            continue;
+        }
+        let Ok(rows) = serde_json::from_slice::<Vec<Row>>(&v) else {
+            continue;
+        };
+        for row in rows {
+            found.push((r.to_string(), p.to_string(), s.to_string(), row));
+        }
+    }
+    found.sort_by(|a, b| a.3.title.cmp(&b.3.title).then(a.3.line.cmp(&b.3.line)));
+    if json {
+        let rows: Vec<serde_json::Value> = found
+            .iter()
+            .map(|(r, p, s, row)| {
+                json!({
+                    "id": row.id,
+                    "title": row.title,
+                    "line": row.line,
+                    "repo": r,
+                    "path": p,
+                    "symbol": s,
+                })
+            })
+            .collect();
+        out.stdout = json_text(&serde_json::Value::Array(rows));
+        return out;
+    }
+    if found.is_empty() {
+        out.notes.push(format!("no notes link to {target}"));
+    }
+    for (r, p, s, row) in &found {
+        let to = match (r.is_empty(), s.is_empty()) {
+            (true, true) => p.clone(),
+            (true, false) => format!("{p}#{s}"),
+            (false, true) => format!("{r}:{p}"),
+            (false, false) => format!("{r}:{p}#{s}"),
+        };
+        out.stdout.push_str(&format!(
+            "{}  (line {})  {}  -> [[{to}]]\n",
+            row.title, row.line, row.id
+        ));
     }
     out
 }
@@ -460,10 +780,20 @@ fn print_help() {
                  indexed ones and [coder.index] roots); --reset empties the index\n      \
                  first. Through the server when one runs, else here.\n  \
              kludge kg roots [--json]\n      \
-                 What --all covers.\n\
+                 What --all covers.\n  \
+             kludge kg hub [<root>|--all] [--json]\n      \
+                 A repo's hub (default: this directory's root): languages, layout,\n      \
+                 entry points, the manifests' dependencies, who depends on it.\n  \
+             kludge kg deps [--json]\n      \
+                 Every `depends` edge: a repo whose dependency is another indexed\n      \
+                 repo's package.\n  \
+             kludge kg links <repo:path#symbol> [--json]\n      \
+                 The notes linking there (`[[repo:path#symbol]]`; the repo and the\n      \
+                 symbol optional - a file lists every link into it).\n\
          \n\
-         search / symbol / roots read the store directly and embed in this\n\
-         process from [router.embeddings] (the bundled model loads here)."
+         search / symbol / roots / hub / deps / links read the store directly;\n\
+         search embeds in this process from [router.embeddings] (the bundled\n\
+         model loads here)."
     );
 }
 
@@ -684,10 +1014,203 @@ mod tests {
         assert!(sx.needs_rebuild());
         assert_eq!(
             search_out(&sx, "load_user", None, 3, false).notes,
-            vec![STALE_INDEX_LINE.to_string()]
+            vec![stale_index_line(1)]
         );
         // `--reset` re-cuts it.
         run_index(&sx, &[], true).unwrap();
         assert!(!sx.needs_rebuild());
+    }
+
+    #[test]
+    fn hub_deps_and_links_parse() {
+        let cwd = canonical_root(&tmp("kg-parse2"));
+        assert_eq!(
+            parse(&args(&["hub"]), &cwd).unwrap(),
+            KgCmd::Hub {
+                root: Some(cwd.clone()),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse(&args(&["hub", "--all", "--json"]), &cwd).unwrap(),
+            KgCmd::Hub {
+                root: None,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse(&args(&["deps", "--json"]), &cwd).unwrap(),
+            KgCmd::Deps { json: true }
+        );
+        assert_eq!(
+            parse(&args(&["links", "api:app/users.py#UserRepo.find"]), &cwd).unwrap(),
+            KgCmd::Links {
+                target: "api:app/users.py#UserRepo.find".into(),
+                json: false
+            }
+        );
+        for bad in [
+            &["hub", "a", "--all"][..],
+            &["hub", "--reset"],
+            &["deps", "x"],
+            &["links"],
+            &["links", "a", "b"],
+        ] {
+            assert!(parse(&args(bad), &cwd).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            parse_code_target("kludge:crates/kludge-dap/src/manager.rs#run_actor"),
+            (
+                Some("kludge"),
+                "crates/kludge-dap/src/manager.rs",
+                "run_actor"
+            )
+        );
+        assert_eq!(
+            parse_code_target("[[app/users.py#find]]"),
+            (None, "app/users.py", "find")
+        );
+        assert_eq!(
+            parse_code_target("api:README.md"),
+            (Some("api"), "README.md", "")
+        );
+        // A dotted or spaced prefix is not a repo.
+        assert_eq!(parse_code_target("a.b:c/d.rs"), (None, "a.b:c/d.rs", ""));
+    }
+
+    /// `hub` and `deps` over two fixture repos, one depending on the
+    /// other's package.
+    #[test]
+    fn hub_and_deps_over_two_repos() {
+        let web = tmp("kg-hub-web");
+        std::fs::write(
+            web.join("package.json"),
+            r#"{"name": "web-client", "main": "index.js", "dependencies": {"axios": "^1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(web.join("index.js"), "const app = express();\n").unwrap();
+        let api = tmp("kg-hub-api");
+        std::fs::write(
+            api.join("package.json"),
+            r#"{"name": "api", "dependencies": {"web-client": "workspace:*"}}"#,
+        )
+        .unwrap();
+        std::fs::write(api.join("server.ts"), "export function start() {}\n").unwrap();
+        let (web, api) = (canonical_root(&web), canonical_root(&api));
+        let ix = index_over(&tmp("kg-hub-store"), CoderIndexConfig::default());
+        run_index(&ix, &[web.clone(), api.clone()], false).unwrap();
+
+        let t = hub_out(&ix, Some(&api), false);
+        assert!(!t.failed, "{:?}", t.notes);
+        let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(
+            t.stdout
+                .starts_with(&format!("{}  {}\n", name(&api), api.display())),
+            "{}",
+            t.stdout
+        );
+        assert!(t.stdout.contains("  package: api\n"), "{}", t.stdout);
+        assert!(
+            t.stdout
+                .contains("  web-client workspace:*  runtime  (package.json)\n"),
+            "{}",
+            t.stdout
+        );
+        assert!(
+            t.stdout.contains(&format!("depends on: {}\n", name(&web))),
+            "{}",
+            t.stdout
+        );
+        let w = hub_out(&ix, Some(&web), false).stdout;
+        assert!(
+            w.contains(&format!("depended on by: {}\n", name(&api))),
+            "{w}"
+        );
+        assert!(
+            w.contains("entry points:\n  index.js  const app = express();\n"),
+            "{w}"
+        );
+        let all: serde_json::Value =
+            serde_json::from_str(&hub_out(&ix, None, true).stdout).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        let one: serde_json::Value =
+            serde_json::from_str(&hub_out(&ix, Some(&web), true).stdout).unwrap();
+        assert_eq!(one["package"], "web-client");
+        assert_eq!(one["root"], web.display().to_string());
+        // A root never indexed: a note and exit 1.
+        let none = hub_out(&ix, Some(&canonical_root(&tmp("kg-hub-none"))), false);
+        assert!(
+            none.failed && none.notes[0].starts_with("no hub for "),
+            "{:?}",
+            none.notes
+        );
+
+        let d = deps_out(&ix, false).stdout;
+        assert_eq!(
+            d,
+            format!(
+                "{} -> {}  ({} -> {})\n",
+                name(&api),
+                name(&web),
+                api.display(),
+                web.display()
+            )
+        );
+        let dj: serde_json::Value = serde_json::from_str(&deps_out(&ix, true).stdout).unwrap();
+        assert_eq!(dj[0]["from"], api.display().to_string());
+        assert_eq!(dj[0]["to_name"], name(&web));
+    }
+
+    /// `links` reads `notes/code_links` (the Notes tab's rows): by
+    /// repo, path suffix and symbol; a link written without the repo
+    /// matches; a file target lists every link into the file.
+    #[test]
+    fn links_read_the_code_link_table() {
+        let dir = tmp("kg-links");
+        let db = kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap();
+        let put = |k: &str, v: &str| {
+            kludge_storage::KvStore::put(&db, CODE_LINKS_TABLE, k.as_bytes(), v.as_bytes()).unwrap()
+        };
+        put(
+            "api\0app/users.py\0UserRepo.find",
+            r#"[{"id":"n1","title":"Decision: cache users","line":12}]"#,
+        );
+        put(
+            "\0users.py\0UserRepo.find",
+            r#"[{"id":"n2","title":"Why find is slow","line":3}]"#,
+        );
+        put(
+            "api\0app/users.py\0",
+            r#"[{"id":"n3","title":"Users module","line":1}]"#,
+        );
+        put(
+            "web\0app/users.py\0UserRepo.find",
+            r#"[{"id":"n4","title":"Other repo","line":1}]"#,
+        );
+        put("_gen", "7");
+        let out = links_out(&db, "api:app/users.py#UserRepo.find", false);
+        assert_eq!(
+            out.stdout,
+            "Decision: cache users  (line 12)  n1  -> [[api:app/users.py#UserRepo.find]]\n\
+             Why find is slow  (line 3)  n2  -> [[users.py#UserRepo.find]]\n"
+        );
+        let file: serde_json::Value =
+            serde_json::from_str(&links_out(&db, "api:app/users.py", true).stdout).unwrap();
+        let ids: Vec<&str> = file
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["n1", "n3", "n2"],
+            "every link into the file, by title"
+        );
+        assert_eq!(file[0]["line"], 12);
+        assert_eq!(file[0]["symbol"], "UserRepo.find");
+        let none = links_out(&db, "api:other.py#x", false);
+        assert!(none.stdout.is_empty());
+        assert_eq!(none.notes, ["no notes link to api:other.py#x"]);
     }
 }

@@ -252,6 +252,21 @@ protocol view shows (`log_debug`: every line the manager writes -
 `kludge-dap manager init`, `session start | ...`, `initialize sent`,
 `tcp: ...`, handshake failures - and the editor's breakpoint flush),
 `!! error`, `!! value`, `.. <category>`. Every prefix is 10 columns.
+
+**The `\r` progress line (5.1).** The trace stays append-only; the
+console replaces. A piece logged before its newline came (by
+`flush_partial_output`, or because another category's output arrived)
+gets the prefix's tenth column `+` (`.. stdout+`, `.. consol+`:
+`output_prefix(category, mark)`); `Pending::open` remembers the
+categories whose last line was such an open line. Output of the
+category that next begins with `\r` (not a CRLF) gets `<` on its first
+line instead (`.. stdout<`): "replaces the previous line of this
+category" - the rest of it, if any, is ordinary lines. `open` is kept
+across a session's end (the run notes sit between two sessions'
+console rows, so the console's same-kind check never replaces across
+them). Tests: `trace::tests::a_carriage_return_after_an_open_line_replaces_it`
+and the 5.0.x tests with `+` on their partial lines.
+
 A start that fails without an `output` event still reaches the console:
 the two silent TCP failures and a refused `initialize` / `launch` /
 `attach` (`start_failure_line`: `dap: launch failed: <message>`) go out

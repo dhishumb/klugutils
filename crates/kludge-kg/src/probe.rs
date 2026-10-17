@@ -295,6 +295,41 @@ fn probe_index_and_search_50k_lines() {
         t.elapsed().as_secs_f64() * 1e3,
         again.files_indexed
     );
+    // An incremental run with one new symbol: `Optional` is imported and
+    // named by every Python file and defined nowhere until now.
+    std::fs::write(
+        root.join("py/typing_shim.py"),
+        "class Optional:\n    \"\"\"A stand-in.\"\"\"\n    pass\n",
+    )
+    .unwrap();
+    let t = Instant::now();
+    let inc = ix.index_repo(&root).unwrap();
+    let svc0 = crate::edges::SymbolId::file(&inc_root(&root), "py/svc_0.py");
+    let into_new = ix
+        .edges_out(&svc0, crate::edges::USES)
+        .iter()
+        .any(|e| e.dst.qualname == "Optional");
+    println!(
+        "incremental, one new symbol 100 unchanged files name: {:.0} ms ({} file cut, {} edges written; svc_0.py -> Optional: {into_new})",
+        t.elapsed().as_secs_f64() * 1e3,
+        inc.files_indexed,
+        inc.edges
+    );
+    // One new symbol nothing names.
+    std::fs::write(
+        root.join("py/lonely.py"),
+        "def lonely_function_xyz():\n    pass\n",
+    )
+    .unwrap();
+    let t = Instant::now();
+    let inc = ix.index_repo(&root).unwrap();
+    println!(
+        "incremental, one new symbol nothing names: {:.0} ms ({} file cut, {} edges written)",
+        t.elapsed().as_secs_f64() * 1e3,
+        inc.files_indexed,
+        inc.edges
+    );
+    k2_probe(&ix, &root, &stats, &again);
 
     let queries: Vec<String> = (0..20)
         .map(|i| match i % 4 {
@@ -338,4 +373,37 @@ fn probe_index_and_search_50k_lines() {
     println!("named-symbol queries with that symbol first: {named_first}/5");
     println!("store: {} KiB", db.size_on_disk() / 1024);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The canonical root string a run stores.
+fn inc_root(root: &Path) -> String {
+    crate::index::canonical_root(root).display().to_string()
+}
+
+/// K2's own numbers: the hub's cost and the upgrade pass over the
+/// fixture (a 5.0 store: versions "5", no hub facts in the file metas).
+fn k2_probe(
+    ix: &crate::index::Index,
+    root: &Path,
+    first: &crate::index::IndexStats,
+    again: &crate::index::IndexStats,
+) {
+    println!(
+        "hub: {} us in the first run, {} us in a no-change run",
+        first.hub_us, again.hub_us
+    );
+    ix.downgrade_to_v5_for_probe(root);
+    let stale = ix.stale_roots();
+    let t = Instant::now();
+    let runs = ix.index_all(&stale, &|_, _| {});
+    let s = runs[0].1.as_ref().unwrap();
+    println!(
+        "upgrade pass 5 -> {} over the fixture: {:.0} ms ({} root, {} files cut, {} us hub); stale after: {}",
+        crate::index::INDEX_VERSION,
+        t.elapsed().as_secs_f64() * 1e3,
+        stale.len(),
+        s.files_indexed,
+        s.hub_us,
+        ix.stale_roots().len()
+    );
 }

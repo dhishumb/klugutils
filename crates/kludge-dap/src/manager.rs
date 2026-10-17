@@ -3003,7 +3003,10 @@ mod exception_info_tests {
         let lines = trace.lines_since(0).lines;
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].ends_with("] .. stdout  INFO: up"), "{lines:?}");
-        assert!(lines[1].ends_with("] .. stdout  wait"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("] .. stdout+ wait"),
+            "an open line: {lines:?}"
+        );
         // kludge's own messages too (a rejected reverse request).
         emit_output(&tx, &trace, "stderr", "dap: nope".into());
         assert!(trace.lines_since(2).lines[0].ends_with("] .. stderr  dap: nope"));

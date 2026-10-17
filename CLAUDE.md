@@ -272,7 +272,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values; `stored, 54m left` when a stored set is used) and probe S3 ListBuckets / DynamoDB ListTables / Valkey PING + INFO server; exit 1 on a failure. Opens the store directly; a fresh login's set is stored in `cloud/creds`, nothing else written (feature `tab-cloud`) |
 | `kludge cloud logout [profile\|--all]` | Remove stored temporary cloud credentials (`cloud/creds`) of the profile (default: the active one) or every profile, then compact the table; through the server (`ClientMsg::DbOp`) when one runs, so sessions drop their in-memory copies |
 | `kludge notes import <dir> [--category-from-path] [--dry-run]` | A folder of markdown into the Notes tab (front matter, folder categories, relative images, `[[links]]` kept); a re-import updates, never duplicates; per-file report. Writes the store directly (feature `tab-notes`) |
-| `kludge kg search <query> [--repo <root>] [--k n] [--json]` / `symbol <name\|path#name>` / `index [<path>\|--all] [--reset]` / `roots` | The code index from the shell: hybrid search, where a symbol is declared, index roots (through the server when one runs, `ClientMsg::KgIndex`), what `--all` covers. `search` / `symbol` / `roots` read the store directly and embed in the CLI process |
+| `kludge kg search <query> [--repo <root>] [--k n] [--json]` / `symbol <name\|path#name>` / `index [<path>\|--all] [--reset]` / `roots` / `hub [<root>\|--all]` / `deps` / `links <repo:path#sym>` | The code index from the shell: hybrid search, where a symbol is declared, index roots (through the server when one runs, `ClientMsg::KgIndex`), what `--all` covers, a repo's hub (languages, layout, entry points, deps, who depends on it), every `depends` edge, the notes linking to a symbol (`notes/code_links`). Everything but `index` reads the store directly; `search` embeds in the CLI process. The server upgrades an older build's index by itself (`index_upgrade.rs`) and re-indexes a root whose branch moved (`[coder.index] watch_git`) |
 | `kludge debug vscode [dir]` | A project's `.vscode/launch.json` (default `.`) as `[[launch]]` TOML for the `debug` document - the same conversion the editor's `F5` picker runs - with the configurations it leaves out as `#` comments; exit 1 when the file is missing or does not parse. Reads only |
 | `kludge http import <path> [--link]` / `run <collection[/folder]> [--data f] [--env p] [--report out.xml\|.json] [--iterations n] [--delay ms] [--bail]` | Import a collection (Bruno / Postman / OpenAPI / Insomnia / HAR / curl; through the server when one runs) / run one headless like the HTTP tab's runner: a line per step, the JUnit or JSON report, exit 1 when a step failed; read-only (feature `tab-http`) |
 | `kludge migrate-lance [--from <dir>] [--to <file>] [--verify-only] [--force]` | Copy the 3.x store into `kludge.db` by hand (the first 4.0 start does it): every row compared after the copy, 20 vector searches per table; the old directory becomes `lance.bak-<time>/`. `kludge db restore-lance [<backup>]` puts a backup back (kludge.db moved aside, kept) so the next start migrates again; both refuse while a server runs |
@@ -746,6 +746,15 @@ them, generalised. Check these before claiming daemon code works.
   and key the cache to its inputs.
 
 
+- **A data change ships with its conversion.** The index through
+  `INDEX_VERSION` and the server's upgrade pass (`kludge-core`
+  `index_upgrade.rs`: every root whose version differs is re-run in the
+  background, the status row says so), the notes through serde
+  defaults (`#[serde(default)]` fields: a note an older build saved
+  loads unchanged), the store through its version keys (`FTS_VERSION`,
+  `schema_version`). A release never asks the user to run a rebuild:
+  the owner's upgrade is `git checkout vX.Y.Z && ./scripts/install.sh
+  --upgrade && kludge server restart`, and nothing more.
 - **Every change ships as a version bump.** Size it: small change /
   fix → patch (`3.4.0 → 3.4.1`), medium change / feature → minor
   (`3.4 → 3.5`), big change → major (`3 → 4`). Bump

@@ -19,6 +19,7 @@ mod help;
 mod key_scan;
 #[cfg(feature = "tab-http")]
 mod http_cmd;
+mod index_upgrade;
 mod init;
 mod keymaps;
 mod kg_cmd;
@@ -267,6 +268,9 @@ fn print_help() {
              kludge kg symbol <name|path#name> [--repo <root>] [--json]  Where a symbol is declared.\n  \
              kludge kg index [<path>|--all] [--reset] [--json]  Index code roots (through the server when one runs).\n  \
              kludge kg roots               The roots `kg index --all` covers.\n  \
+             kludge kg hub [<root>|--all] [--json]  A repo's hub: languages, layout, entry points, deps, who depends on it.\n  \
+             kludge kg deps [--json]       Every `depends` edge between indexed repos.\n  \
+             kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \

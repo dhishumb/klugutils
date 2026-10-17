@@ -336,9 +336,14 @@ Tables are owned by the tab that uses them:
 - `coder/index/chunks` (vector), `coder/index/meta`, and since 5.0
   `kg/symbols` (one row per declaration, full-text indexed), `kg/names`
   (exact name / qualname lookup rows), `kg/edges` (`uses` edges, both
-  directions) and `kg/meta` (the index version) - all owned by
-  `kludge-kg`'s `Index`, listed in its `INDEX_TABLES`; `kludge db
-  clear-index` empties them all
+  directions; since 5.1 also `dep` / `depends`), `kg/meta` (the index
+  version) and, since 5.1, `kg/repos` (one `RepoHub` per root) - all
+  owned by `kludge-kg`'s `Index`, listed in its `INDEX_TABLES`; `kludge
+  db clear-index` empties them all
+- `notes/code_links` (5.1): the Notes tab's code links, `repo \0 path
+  \0 symbol` -> `[{id, title, line}]`, rebuilt whole by the tab; read
+  by the editor and `kludge kg links`. The notes' table, not the
+  index's: `clear-index` leaves it
 - `notes/items` (vector, full-text indexed; the name is `NOTES_TABLE`
   here so the DB view can refuse to edit its rows without depending on
   the Notes crate)

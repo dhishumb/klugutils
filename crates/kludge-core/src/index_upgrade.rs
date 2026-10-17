@@ -1,0 +1,797 @@
+//! The code index's background work on the server (K2,
+//! `docs/plans/kg-slice-2.md` sections 0 and 3): the **upgrade pass**
+//! (a store cut by an older build - `INDEX_VERSION` moved - is re-run
+//! root by root, so a release never asks for `!index --reset`) and the
+//! **git watch** (a root whose checked-out branch moved is re-indexed).
+//!
+//! The `UpdateCheck` shape: one `Arc<IndexUpgrade>` on `Services`, and
+//! every session's `poll_async` calls [`IndexUpgrade::maybe_start`] -
+//! one lock when nothing is due. It checks `Index::stale_roots` once a
+//! minute ([`RETRY`]), stats each indexed root's
+//! `Index::watch_targets` every [`WATCH_EVERY`] (a change queues the
+//! root after [`DEBOUNCE`]), and runs the queue on one worker thread,
+//! `kludge-index-upgrade` - never the session thread, a runtime thread
+//! or the chat lock (each root's run holds that root's lock, so a
+//! `kludge kg index` or `!index` at the same time waits). The status row
+//! shows [`IndexUpgrade::notice`] in the update notice's slot (the
+//! update notice wins); `kludge server status` prints it too.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use kludge_agents::index::Index;
+
+/// How often the stale check runs (and a failed upgrade retries).
+pub const RETRY: Duration = Duration::from_secs(60);
+/// How long the "upgraded" line stays on the status row.
+pub const DONE_SHOWN: Duration = Duration::from_secs(30);
+/// How often the git watch stats its targets.
+pub const WATCH_EVERY: Duration = Duration::from_secs(30);
+/// How long a branch change settles before its root is queued.
+pub const DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// What runs after every root's run on the worker (B2: the hub notes).
+pub type RunHook = Arc<dyn Fn(&Index) + Send + Sync>;
+
+/// Why a root is queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// Its stored index predates this build.
+    Upgrade,
+    /// A configured root never indexed.
+    NewRoot,
+    /// Its checked-out branch moved.
+    Branch,
+}
+
+#[derive(Clone, Debug)]
+struct Job {
+    root: PathBuf,
+    why: Why,
+}
+
+/// The upgrade (or new-roots) batch being worked through.
+#[derive(Clone, Debug)]
+struct Batch {
+    why: Why,
+    total: usize,
+    done: usize,
+    started: Instant,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+enum Phase {
+    #[default]
+    Idle,
+    /// A root's run is in flight.
+    Running { why: Why, name: String },
+    /// A batch ended at `at` (the "upgraded" line, for [`DONE_SHOWN`]).
+    Done {
+        why: Why,
+        roots: usize,
+        took: Duration,
+        at: Instant,
+    },
+    /// The embedder is not there, or the last batch failed.
+    Waiting { reason: String },
+}
+
+#[derive(Default)]
+struct State {
+    phase: Phase,
+    batch: Option<Batch>,
+    running: bool,
+    last_check: Option<Instant>,
+    queue: VecDeque<Job>,
+    /// Workers started (tests).
+    started: u64,
+    /// Every notice text, in order (tests).
+    #[cfg(test)]
+    history: Vec<String>,
+}
+
+#[derive(Default)]
+struct Watch {
+    last_poll: Option<Instant>,
+    /// Per root: its targets and their mtimes at the last poll.
+    stamps: HashMap<PathBuf, Vec<(PathBuf, Option<SystemTime>)>>,
+    /// Roots whose targets changed, and when that was seen.
+    pending: HashMap<PathBuf, Instant>,
+}
+
+/// The server's index upgrade pass and git watch (`Services::index_upgrade`).
+pub struct IndexUpgrade {
+    state: Mutex<State>,
+    watch: Mutex<Watch>,
+    hook: RunHook,
+    /// Never starts. Every `Services` a test builds is off, so no test
+    /// session re-indexes behind the test's back; [`IndexUpgrade::live`]
+    /// is the one that runs.
+    off: bool,
+}
+
+/// `index: ...` version text: this build's `major.minor`.
+fn version() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    let mut it = v.split('.');
+    match (it.next(), it.next()) {
+        (Some(a), Some(b)) => format!("{a}.{b}"),
+        _ => v.to_string(),
+    }
+}
+
+/// `2m 10s`, `45s`, `1h 2m`.
+pub fn took_text(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn root_name(root: &std::path::Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string())
+}
+
+fn mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+impl IndexUpgrade {
+    /// An upgrade pass whose worker calls `on_run_done` after every root
+    /// it indexes (off under `cfg(test)`; see [`IndexUpgrade::live`]).
+    pub fn new(on_run_done: RunHook) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            watch: Mutex::new(Watch::default()),
+            hook: on_run_done,
+            off: cfg!(test),
+        }
+    }
+
+    /// One that runs, for the tests that drive it.
+    #[cfg(test)]
+    pub fn live(on_run_done: RunHook) -> Self {
+        Self {
+            off: false,
+            ..Self::new(on_run_done)
+        }
+    }
+
+    /// The hook every index run calls (the `KgIndex` handler and
+    /// `!index` call it too, so whatever follows a run follows them all).
+    pub fn hook(&self) -> RunHook {
+        self.hook.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set the phase (under the lock); tests keep each line shown.
+    fn set_phase(&self, st: &mut State, phase: Phase) {
+        st.phase = phase;
+        #[cfg(test)]
+        if let Some(n) = notice_of(st, Instant::now())
+            && st.history.last() != Some(&n)
+        {
+            st.history.push(n);
+        }
+    }
+
+    /// Start the worker when something is due (`now`: the injected
+    /// clock): the git watch's poll and debounce (when `watch_git`), the
+    /// stale check once a [`RETRY`]. Cheap when nothing is: a lock or
+    /// two. Returns whether a worker started.
+    pub fn maybe_start(
+        self: &Arc<Self>,
+        now: Instant,
+        index: &Arc<Index>,
+        watch_git: bool,
+    ) -> bool {
+        if self.off {
+            return false;
+        }
+        if watch_git {
+            self.poll_watch(now, index);
+        }
+        let due = {
+            let mut st = self.lock();
+            let due = !st.running && st.last_check.is_none_or(|t| now.duration_since(t) >= RETRY);
+            if due {
+                st.last_check = Some(now);
+            }
+            due
+        };
+        if due {
+            self.check_stale(index);
+        }
+        let mut st = self.lock();
+        if st.running || st.queue.is_empty() {
+            return false;
+        }
+        st.running = true;
+        st.started += 1;
+        drop(st);
+        let me = self.clone();
+        let ix = index.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kludge-index-upgrade".into())
+            .spawn(move || me.run(&ix));
+        if spawned.is_err() {
+            self.lock().running = false;
+            return false;
+        }
+        true
+    }
+
+    /// The stale check: queue the roots `stale_roots` names, or wait
+    /// (the embedder is not there). Store reads off the state lock.
+    fn check_stale(&self, index: &Index) {
+        let stale = index.stale_roots();
+        let reason = if stale.is_empty() {
+            None
+        } else {
+            index.embedder().unavailable_reason()
+        };
+        let upgrade = !stale.is_empty() && {
+            let indexed = index.indexed_roots();
+            index.needs_rebuild() || stale.iter().any(|r| indexed.contains(r))
+        };
+        let mut st = self.lock();
+        if stale.is_empty() {
+            if matches!(st.phase, Phase::Waiting { .. }) {
+                self.set_phase(&mut st, Phase::Idle);
+            }
+            return;
+        }
+        if let Some(reason) = reason {
+            self.set_phase(&mut st, Phase::Waiting { reason });
+            return;
+        }
+        let why = if upgrade { Why::Upgrade } else { Why::NewRoot };
+        let mut added = 0;
+        for root in stale {
+            if !st.queue.iter().any(|j| j.root == root) {
+                st.queue.push_back(Job { root, why });
+                added += 1;
+            }
+        }
+        if added > 0 {
+            st.batch = Some(Batch {
+                why,
+                total: added,
+                done: 0,
+                started: Instant::now(),
+                error: None,
+            });
+        }
+    }
+
+    /// The git watch: every [`WATCH_EVERY`] stat each indexed root's
+    /// targets; a root whose stamps moved is queued [`DEBOUNCE`] after
+    /// the change was seen. The first poll only records.
+    fn poll_watch(&self, now: Instant, index: &Index) {
+        let mut ready = Vec::new();
+        {
+            let mut w = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            if w.last_poll
+                .is_none_or(|t| now.duration_since(t) >= WATCH_EVERY)
+            {
+                w.last_poll = Some(now);
+                for root in index.indexed_roots() {
+                    let stamps: Vec<(PathBuf, Option<SystemTime>)> = index
+                        .watch_targets(&root)
+                        .into_iter()
+                        .map(|t| {
+                            let m = mtime(&t);
+                            (t, m)
+                        })
+                        .collect();
+                    let moved = w
+                        .stamps
+                        .insert(root.clone(), stamps.clone())
+                        .is_some_and(|old| old != stamps);
+                    if moved {
+                        w.pending.entry(root).or_insert(now);
+                    }
+                }
+            }
+            if !w.pending.is_empty() {
+                w.pending.retain(|root, seen| {
+                    if now.duration_since(*seen) >= DEBOUNCE {
+                        ready.push(root.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        for root in ready {
+            if !st.queue.iter().any(|j| j.root == root) {
+                st.queue.push_back(Job {
+                    root,
+                    why: Why::Branch,
+                });
+            }
+        }
+    }
+
+    /// The worker: each queued root's run, the hook after it, until the
+    /// queue is empty; then the batch's line.
+    fn run(&self, index: &Arc<Index>) {
+        loop {
+            let job = {
+                let mut st = self.lock();
+                match st.queue.pop_front() {
+                    Some(j) => {
+                        let name = root_name(&j.root);
+                        self.set_phase(&mut st, Phase::Running { why: j.why, name });
+                        j
+                    }
+                    None => {
+                        st.running = false;
+                        st.last_check = Some(Instant::now());
+                        let end = match st.batch.take() {
+                            Some(Batch {
+                                error: Some(reason),
+                                ..
+                            }) => Phase::Waiting { reason },
+                            Some(b) => Phase::Done {
+                                why: b.why,
+                                roots: b.done,
+                                took: b.started.elapsed(),
+                                at: Instant::now(),
+                            },
+                            None => Phase::Idle,
+                        };
+                        self.set_phase(&mut st, end);
+                        return;
+                    }
+                }
+            };
+            let res = index.index_repo(&job.root);
+            match &res {
+                Ok(s) => eprintln!(
+                    "kludge server: index {}: {} ({} file(s) cut, {} ms)",
+                    match job.why {
+                        Why::Upgrade => "upgrade",
+                        Why::NewRoot => "new root",
+                        Why::Branch => "branch changed",
+                    },
+                    job.root.display(),
+                    s.files_indexed,
+                    s.elapsed_ms
+                ),
+                Err(e) => eprintln!("kludge server: index {} failed: {e}", job.root.display()),
+            }
+            (self.hook)(index);
+            let mut st = self.lock();
+            if job.why != Why::Branch
+                && let Some(b) = st.batch.as_mut()
+            {
+                b.done += 1;
+                if let Err(e) = res
+                    && b.error.is_none()
+                {
+                    b.error = Some(format!("{}: {e}", root_name(&job.root)));
+                }
+            }
+        }
+    }
+
+    /// The status-row line, if any (`now`: the clock the "upgraded" line
+    /// expires by).
+    pub fn notice(&self, now: Instant) -> Option<String> {
+        notice_of(&self.lock(), now)
+    }
+
+    /// Show the waiting line (tests: the status row's slot).
+    #[cfg(test)]
+    pub fn set_waiting(&self, reason: String) {
+        let mut st = self.lock();
+        self.set_phase(&mut st, Phase::Waiting { reason });
+    }
+
+    /// A worker is running (tests).
+    #[cfg(test)]
+    pub fn running(&self) -> bool {
+        self.lock().running
+    }
+
+    /// Workers started (tests).
+    #[cfg(test)]
+    pub fn started(&self) -> u64 {
+        self.lock().started
+    }
+
+    /// Every notice shown so far, in order (tests).
+    #[cfg(test)]
+    pub fn history(&self) -> Vec<String> {
+        self.lock().history.clone()
+    }
+}
+
+fn notice_of(st: &State, now: Instant) -> Option<String> {
+    let ver = version();
+    match &st.phase {
+        Phase::Idle => None,
+        Phase::Running { why, name } => {
+            let (i, n) = st
+                .batch
+                .as_ref()
+                .map(|b| (b.done + 1, b.total))
+                .unwrap_or((1, 1));
+            Some(match why {
+                Why::Upgrade => format!(
+                    "index: upgrading to {ver} - {i} of {n} repo{} ({name})",
+                    plural(n)
+                ),
+                Why::NewRoot => format!("index: indexing new roots - {i} of {n} ({name})"),
+                Why::Branch => format!("index: re-indexing {name} (branch changed)"),
+            })
+        }
+        Phase::Done {
+            why,
+            roots,
+            took,
+            at,
+        } => (now.saturating_duration_since(*at) < DONE_SHOWN).then(|| match why {
+            Why::NewRoot => format!(
+                "index: indexed {roots} new root{} ({})",
+                plural(*roots),
+                took_text(*took)
+            ),
+            _ => format!(
+                "index upgraded to {ver} ({roots} repo{}, {})",
+                plural(*roots),
+                took_text(*took)
+            ),
+        }),
+        Phase::Waiting { reason } => Some(format!("index: upgrade waiting - {reason}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// `HashEmbedder`, held at its first embed until the test opens the
+    /// gate (so the test sees the run in flight), or unavailable.
+    struct Gated {
+        open: Arc<AtomicBool>,
+        unavailable: Option<String>,
+    }
+
+    impl kludge_kg::Embedder for Gated {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !self.open.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "the gate never opened");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            kludge_kg::HashEmbedder.embed(text)
+        }
+        fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.embed(text)
+        }
+        fn is_resident(&self) -> bool {
+            true
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            self.unavailable.clone()
+        }
+    }
+
+    fn dir(tag: &str) -> PathBuf {
+        kludge_agents::index::canonical_root(&crate::search::test_dir(tag))
+    }
+
+    fn repo(tag: &str, file: &str) -> PathBuf {
+        let d = dir(tag);
+        std::fs::write(d.join(file), "def fn_one():\n    return 1\n").unwrap();
+        d
+    }
+
+    fn index_over(
+        store: &Arc<kludge_storage::SqliteStore>,
+        roots: Vec<String>,
+        embedder: Gated,
+    ) -> Arc<Index> {
+        let cfg = kludge_config::CoderIndexConfig {
+            roots,
+            ..Default::default()
+        };
+        Arc::new(Index::new(
+            store.clone(),
+            store.clone(),
+            Arc::new(embedder),
+            cfg,
+        ))
+    }
+
+    fn settle(u: &IndexUpgrade) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while u.running() {
+            assert!(Instant::now() < deadline, "the upgrade never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn counting_hook() -> (RunHook, Arc<AtomicU64>) {
+        let n = Arc::new(AtomicU64::new(0));
+        let c = n.clone();
+        (
+            Arc::new(move |_: &Index| {
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+            n,
+        )
+    }
+
+    /// Plan section 0: a store at version "5" with two indexed roots and
+    /// one configured root - one claim, the worker runs every root to
+    /// "6", the notices in order, no second claim while it runs, the
+    /// hook after each root.
+    #[test]
+    fn a_version_5_store_upgrades_once_in_the_background() {
+        let a = repo("up-a", "a.py");
+        let b = repo("up-b", "b.py");
+        let c = repo("up-c", "c.py");
+        let store =
+            Arc::new(kludge_storage::SqliteStore::open(dir("up-store").join("kludge.db")).unwrap());
+        let open = Arc::new(AtomicBool::new(true));
+        let ix = index_over(
+            &store,
+            vec![c.display().to_string()],
+            Gated {
+                open: open.clone(),
+                unavailable: None,
+            },
+        );
+        ix.index_all(&[a.clone(), b.clone()], &|_, _| {});
+        // What a 5.0.x build left: every version "5".
+        for r in [&a, &b] {
+            kludge_storage::KvStore::put(
+                store.as_ref(),
+                "kg/meta",
+                format!("index_version:{}", r.display()).as_bytes(),
+                b"5",
+            )
+            .unwrap();
+        }
+        kludge_storage::KvStore::put(store.as_ref(), "kg/meta", b"index_version", b"5").unwrap();
+        assert!(ix.needs_rebuild());
+        // Edit a file so its run embeds (and waits at the gate).
+        std::fs::write(a.join("a.py"), "def fn_two():\n    return 2\n").unwrap();
+        let t = std::fs::metadata(a.join("a.py"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            + Duration::from_secs(2);
+        std::fs::File::options()
+            .write(true)
+            .open(a.join("a.py"))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        open.store(false, Ordering::SeqCst);
+
+        let (hook, runs) = counting_hook();
+        let u = Arc::new(IndexUpgrade::live(hook));
+        let t0 = Instant::now();
+        assert!(u.maybe_start(t0, &ix, false), "claims");
+        assert!(u.running());
+        // In flight: the first root's line; no second claim.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while u.notice(Instant::now()).is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first = u.notice(Instant::now()).unwrap();
+        assert!(
+            first.starts_with(&format!(
+                "index: upgrading to {} - 1 of 3 repos (",
+                version()
+            )),
+            "{first}"
+        );
+        assert!(
+            !u.maybe_start(t0 + RETRY * 2, &ix, false),
+            "no second claim while it runs"
+        );
+        open.store(true, Ordering::SeqCst);
+        settle(&u);
+        assert_eq!(u.started(), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "the hook after each root");
+        assert!(!ix.needs_rebuild());
+        assert!(ix.stale_roots().is_empty());
+        for r in [&a, &b, &c] {
+            assert_eq!(
+                kludge_storage::KvStore::get(
+                    store.as_ref(),
+                    "kg/meta",
+                    format!("index_version:{}", r.display()).as_bytes()
+                )
+                .unwrap()
+                .as_deref(),
+                Some(kludge_kg::INDEX_VERSION.as_bytes()),
+                "{r:?}"
+            );
+            assert!(ix.hub(r).is_some(), "{r:?} has its hub");
+        }
+        let h = u.history();
+        assert_eq!(h.len(), 4, "{h:?}");
+        assert!(h[0].contains(" - 1 of 3 repos ("), "{h:?}");
+        assert!(h[1].contains(" - 2 of 3 repos ("), "{h:?}");
+        assert!(h[2].contains(" - 3 of 3 repos ("), "{h:?}");
+        assert!(
+            h[3].starts_with(&format!("index upgraded to {} (3 repos, ", version())),
+            "{h:?}"
+        );
+        // The line stays 30 s, then goes; nothing more to do.
+        assert!(u.notice(Instant::now()).is_some());
+        assert_eq!(
+            u.notice(Instant::now() + DONE_SHOWN + Duration::from_secs(1)),
+            None
+        );
+        assert!(!u.maybe_start(Instant::now() + RETRY * 3, &ix, false));
+        assert_eq!(u.started(), 1);
+        let _ = [a, b, c].map(std::fs::remove_dir_all);
+    }
+
+    /// No embedder: the waiting line, no run; a minute later it tries
+    /// again. An empty store claims nothing.
+    #[test]
+    fn an_unavailable_embedder_waits_and_an_empty_store_claims_nothing() {
+        let c = repo("wait-c", "c.py");
+        let store = Arc::new(
+            kludge_storage::SqliteStore::open(dir("wait-store").join("kludge.db")).unwrap(),
+        );
+        let ix = index_over(
+            &store,
+            vec![c.display().to_string()],
+            Gated {
+                open: Arc::new(AtomicBool::new(true)),
+                unavailable: Some("no model: run kludge fetch-models".into()),
+            },
+        );
+        let (hook, runs) = counting_hook();
+        let u = Arc::new(IndexUpgrade::live(hook));
+        let t0 = Instant::now();
+        assert!(!u.maybe_start(t0, &ix, false));
+        assert_eq!(
+            u.notice(t0).as_deref(),
+            Some("index: upgrade waiting - no model: run kludge fetch-models")
+        );
+        assert_eq!(u.started(), 0);
+        // Within the minute: not even a check.
+        assert!(!u.maybe_start(t0 + Duration::from_secs(10), &ix, false));
+        assert!(
+            !u.maybe_start(t0 + RETRY, &ix, false),
+            "checked again, still waiting"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let empty_store = Arc::new(
+            kludge_storage::SqliteStore::open(dir("empty-store").join("kludge.db")).unwrap(),
+        );
+        let empty = index_over(
+            &empty_store,
+            Vec::new(),
+            Gated {
+                open: Arc::new(AtomicBool::new(true)),
+                unavailable: None,
+            },
+        );
+        let (hook, _) = counting_hook();
+        let e = Arc::new(IndexUpgrade::live(hook));
+        assert!(!e.maybe_start(t0, &empty, true));
+        assert_eq!(e.notice(t0), None);
+        assert_eq!(e.started(), 0);
+        // Off (every test `Services`): never.
+        let (hook, _) = counting_hook();
+        let off = Arc::new(IndexUpgrade::new(hook));
+        assert!(!off.maybe_start(t0, &ix, true));
+        let _ = std::fs::remove_dir_all(c);
+    }
+
+    /// Plan section 3: an indexed root's `HEAD` rewritten -> queued once
+    /// after the debounce, the run happens (the hook runs), a second
+    /// poll queues nothing.
+    #[test]
+    fn a_branch_change_re_indexes_the_root_once() {
+        let r = repo("watch-r", "a.py");
+        std::fs::create_dir_all(r.join(".git/refs/heads")).unwrap();
+        std::fs::write(r.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(r.join(".git/refs/heads/main"), "aaa\n").unwrap();
+        let store = Arc::new(
+            kludge_storage::SqliteStore::open(dir("watch-store").join("kludge.db")).unwrap(),
+        );
+        let ix = index_over(
+            &store,
+            Vec::new(),
+            Gated {
+                open: Arc::new(AtomicBool::new(true)),
+                unavailable: None,
+            },
+        );
+        ix.index_repo(&r).unwrap();
+        let (hook, runs) = counting_hook();
+        let u = Arc::new(IndexUpgrade::live(hook));
+        let t0 = Instant::now();
+        // The first poll records; the index is current: nothing runs.
+        assert!(!u.maybe_start(t0, &ix, true));
+        // Within the poll interval nothing is looked at.
+        std::fs::write(r.join(".git/HEAD"), "ref: refs/heads/feature\n").unwrap();
+        std::fs::write(r.join(".git/refs/heads/feature"), "bbb\n").unwrap();
+        assert!(!u.maybe_start(t0 + Duration::from_secs(5), &ix, true));
+        // The next poll sees it; the debounce holds it.
+        let t1 = t0 + WATCH_EVERY;
+        assert!(!u.maybe_start(t1, &ix, true));
+        assert!(!u.maybe_start(t1 + Duration::from_secs(2), &ix, true));
+        // Settled: queued and run, once.
+        assert!(u.maybe_start(t1 + DEBOUNCE, &ix, true));
+        settle(&u);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(
+            u.history()
+                .iter()
+                .any(|h| h.starts_with("index: re-indexing ") && h.ends_with(" (branch changed)")),
+            "{:?}",
+            u.history()
+        );
+        assert_eq!(
+            u.notice(Instant::now()),
+            None,
+            "a branch run leaves no line"
+        );
+        // A second poll: nothing moved, nothing queued.
+        assert!(!u.maybe_start(t1 + WATCH_EVERY + DEBOUNCE, &ix, true));
+        assert!(!u.maybe_start(t1 + WATCH_EVERY * 2 + DEBOUNCE, &ix, true));
+        assert_eq!(u.started(), 1);
+        // Turned off: a change is never looked at.
+        std::fs::write(r.join(".git/refs/heads/feature"), "ccc\n").unwrap();
+        let t = std::fs::metadata(r.join(".git/refs/heads/feature"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            + Duration::from_secs(3);
+        std::fs::File::options()
+            .write(true)
+            .open(r.join(".git/refs/heads/feature"))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        let t2 = t1 + WATCH_EVERY * 3;
+        assert!(!u.maybe_start(t2, &ix, false));
+        assert!(!u.maybe_start(t2 + DEBOUNCE, &ix, false));
+        assert_eq!(u.started(), 1);
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn durations_read_short() {
+        assert_eq!(took_text(Duration::from_secs(45)), "45s");
+        assert_eq!(took_text(Duration::from_secs(130)), "2m 10s");
+        assert_eq!(took_text(Duration::from_secs(3720)), "1h 2m");
+    }
+}

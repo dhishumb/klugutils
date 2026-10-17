@@ -131,6 +131,26 @@ impl JsonDoc {
         events
     }
 
+    /// Keep the first `n` lines (at least one, possibly empty: a doc is
+    /// never without a line); the newline before line `n` goes too, so an
+    /// `append` after it starts a line as it would have. Folds past the
+    /// end are dropped.
+    pub fn truncate_lines(&mut self, n: usize) {
+        if n >= self.starts.len() {
+            return;
+        }
+        if n == 0 {
+            self.text.clear();
+            self.starts = vec![0];
+        } else {
+            let cut = (self.starts[n] as usize).saturating_sub(1);
+            self.text.truncate(cut);
+            self.starts.truncate(n);
+        }
+        let last = self.starts.len();
+        self.folds.retain(|f| f.end < last);
+    }
+
     /// Number of lines.
     pub fn lines(&self) -> usize {
         self.starts.len()
@@ -1400,6 +1420,29 @@ mod tests {
         v.keys.col = 0;
         v.scroll_to_cursor_in(&d, 4, 40);
         assert_eq!(v.wrap_skip, 0);
+    }
+
+    /// `truncate_lines` keeps the first lines and their text exactly, so
+    /// an append after it reads as if the dropped lines never came.
+    #[test]
+    fn truncate_lines_drops_the_tail() {
+        let mut d = JsonDoc::plain("a\nbb\r\nccc".into(), "log");
+        d.truncate_lines(2);
+        assert_eq!((d.lines(), d.line(0), d.line(1)), (2, "a", "bb"));
+        d.append("\nzz");
+        assert_eq!(d.text, "a\nbb\r\nzz");
+        assert_eq!(d.lines(), 3);
+        assert_eq!(d.line(2), "zz");
+        d.truncate_lines(9);
+        assert_eq!(d.lines(), 3, "past the end: nothing");
+        d.truncate_lines(0);
+        assert_eq!((d.lines(), d.text.as_str()), (1, ""));
+        d.append("x");
+        assert_eq!(d.line(0), "x");
+        let mut j = JsonDoc::build("{\"a\": {\"b\": 1}, \"c\": [1, 2]}", &[]);
+        assert!(!j.folds.is_empty());
+        j.truncate_lines(1);
+        assert!(j.folds.is_empty(), "{:?}", j.folds);
     }
 
     /// Off (the default), the same view scrolls sideways as before.

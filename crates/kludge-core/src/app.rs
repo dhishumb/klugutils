@@ -175,6 +175,10 @@ pub struct App {
     started: Instant,
     /// `[ui] update_check` / `[ui] update_remote`, followed on reload.
     update_cfg: (bool, String),
+    /// `[coder.index] watch_git`, followed on reload.
+    watch_git: bool,
+    /// The index notice the status row last drew (a change repaints).
+    index_notice: Option<String>,
     /// What the search modal remembers between opens in this session:
     /// recent roots (`F6`) and the filter form (`F7`).
     search_session: SearchSession,
@@ -374,6 +378,9 @@ pub struct Services {
     /// The daily update check: one per server, its notice (until
     /// dismissed) on every session's status row.
     pub update: Arc<crate::update_check::UpdateCheck>,
+    /// The code index's upgrade pass and git watch: one per server, its
+    /// line on every session's status row (after the update notice).
+    pub index_upgrade: Arc<crate::index_upgrade::IndexUpgrade>,
     /// What the store is, for `kludge server status`: the database file
     /// and its size (`<path> (<n> bytes)`), set by `startup_services`.
     pub store_desc: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
@@ -681,6 +688,12 @@ impl Services {
             config.coder.index.clone(),
         ));
         index.set_search_exclude(&config.search.exclude);
+        // After every index run (the upgrade pass, the git watch, the
+        // CLI's `KgIndex`, `!index`): nothing yet - the Notes tab's hub
+        // notes go here.
+        let index_upgrade = Arc::new(crate::index_upgrade::IndexUpgrade::new(Arc::new(
+            |_: &Index| {},
+        )));
         let sysmon = SysMonitor::spawn(&rt);
         let docs = kludge_buffer::new_shared_docs();
 
@@ -698,6 +711,7 @@ impl Services {
             SessionCtx::from_process_env(),
             agents_registry.clone(),
         );
+        chat.set_index_hook(index_upgrade.hook());
         for w in &warnings.keymap {
             chat.push_startup_warning(format!("keymaps: {w}"));
         }
@@ -725,6 +739,7 @@ impl Services {
             agents_registry,
             tab_help: Mutex::new(HashMap::new()),
             update: Arc::new(crate::update_check::UpdateCheck::default()),
+            index_upgrade,
             store_desc: Mutex::new(None),
         })
     }
@@ -848,6 +863,8 @@ impl App {
             session_op: None,
             started: Instant::now(),
             update_cfg: (config.ui.update_check, config.ui.update_remote.clone()),
+            watch_git: config.coder.index.watch_git,
+            index_notice: None,
             search_session: SearchSession::default(),
             search_deps,
             draws: 0,
@@ -965,6 +982,7 @@ impl App {
         self.confirm_quit = cfg.ui.confirm_quit;
         self.tab_bar = cfg.ui.tab_bar;
         self.update_cfg = (cfg.ui.update_check, cfg.ui.update_remote.clone());
+        self.watch_git = cfg.coder.index.watch_git;
         self.keymap = hub.keymap();
         self.search_deps.config = cfg.clone();
         // `[search] exclude` also shapes the shared index's walk.
@@ -1323,6 +1341,15 @@ impl App {
             },
             env!("CARGO_PKG_VERSION"),
         );
+        // The index's upgrade pass and git watch: a check a minute, a
+        // poll every 30 s, the runs on their worker.
+        let now = Instant::now();
+        self.services
+            .index_upgrade
+            .maybe_start(now, &self.services.index, self.watch_git);
+        let index_notice = self.services.index_upgrade.notice(now);
+        let notice_moved = index_notice != self.index_notice;
+        self.index_notice = index_notice;
         let tab_active = self.poll_tabs();
         // The search modal's workers report here, never in render.
         let search_active = self.search.as_mut().is_some_and(|s| s.poll());
@@ -1330,7 +1357,13 @@ impl App {
             .profile_picker
             .as_mut()
             .is_some_and(|p| p.poll() || p.loading());
-        chat_active || tab_active || search_active || config_changed || picker || shipped
+        chat_active
+            || tab_active
+            || search_active
+            || config_changed
+            || picker
+            || shipped
+            || notice_moved
     }
 
     /// Poll every built tab (`Tab::poll`), the one in front and the rest
@@ -2116,8 +2149,13 @@ impl App {
             self.tabs[self.active].name(),
         );
         // A newer release (the daily update check) takes the hint's place
-        // until dismissed (palette: "Dismiss update notice").
-        let notice = self.services.update.notice();
+        // until dismissed (palette: "Dismiss update notice"); else the
+        // index's upgrade / re-index line (the one `poll_async` read).
+        let notice = self
+            .services
+            .update
+            .notice()
+            .or_else(|| self.index_notice.clone());
         let left = match &notice {
             Some(n) => format!(" {n}"),
             None => hint,
@@ -9812,6 +9850,28 @@ mod session_switch_tests {
         press(&mut app, KeyCode::Enter, NONE);
         let t = text(&mut app);
         assert!(!t.contains("available:") && t.contains("Space Space"), "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// K2: the index's upgrade line takes the update notice's slot when
+    /// there is no update notice; the update notice wins.
+    #[test]
+    fn the_index_notice_shares_the_update_slot() {
+        let (mut app, dir) = files_app("index-notice");
+        app.poll_async();
+        assert!(!text(&mut app).contains("index:"));
+        app.services
+            .index_upgrade
+            .set_waiting("embeddings off".into());
+        assert!(app.poll_async(), "a new notice repaints");
+        let t = text(&mut app);
+        assert!(t.contains("index: upgrade waiting - embeddings off"), "{t}");
+        app.services.update.set_newer((99, 2, 0));
+        let t = text(&mut app);
+        assert!(
+            t.contains("v99.2.0 available:") && !t.contains("index:"),
+            "{t}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

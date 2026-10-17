@@ -201,6 +201,8 @@ Client and server come from the same binary, so a mismatch means **a
 stale daemon is still running after a rebuild** — by far the most common
 snag while developing. The handshake refuses with a message naming both
 versions and telling the user to run `kludge server restart`.
+Protocol 15 (K2, 5.1) added `ServerStatus::index` (`kludge server
+status`'s index line).
 
 ## Gotchas
 

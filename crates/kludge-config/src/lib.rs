@@ -840,6 +840,10 @@ pub struct CoderIndexConfig {
     /// Roots `!index --all` / `kludge kg index --all` cover besides the
     /// ones already indexed (absolute, `~/` allowed). Empty by default.
     pub roots: Vec<String>,
+    /// Re-index a root on the server when its checked-out branch moves
+    /// (`.git/HEAD`, the ref it names, `packed-refs`; polled every 30
+    /// s). Default on.
+    pub watch_git: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1316,6 +1320,7 @@ impl Default for CoderIndexConfig {
             // don't carpet-bomb the transcript on a 50k-file repo.
             max_dir_map_chat_lines: 1000,
             roots: Vec::new(),
+            watch_git: true,
         }
     }
 }
@@ -1567,6 +1572,9 @@ max_dir_map_lines = 150
 # Roots `!index --all` covers besides the ones already indexed:
 # roots = ["~/src/api", "~/src/web"]
 roots = []
+# Re-index a root on the server when its branch moves (a checkout, a
+# pull): .git/HEAD and the ref it names, polled every 30 s.
+watch_git = true
 
 [coder.test]
 # Auto-detected from project markers when empty:
@@ -2424,6 +2432,11 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.chat.rag_budget_tokens, 0);
         assert_eq!(cfg.coder.index.roots, vec!["~/src/api".to_string()]);
+        assert!(cfg.coder.index.watch_git, "on unless turned off");
+        let d: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert!(d.coder.index.watch_git && CoderIndexConfig::default().watch_git);
+        let (off, _) = Config::from_toml_str("[coder.index]\nwatch_git = false\n").unwrap();
+        assert!(!off.coder.index.watch_git);
     }
 
     /// DEFAULT_TOML is written to disk on first launch. A regression here

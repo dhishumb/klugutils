@@ -336,3 +336,153 @@ line, then `index upgraded`; `kludge kg hub --all`, `kludge kg deps`,
 add --template decision --link ...`; the Notes tab's hub note and `G`
 with a `#` row; the editor's `<leader> t d` / `t n`. Screens pasted
 into "What shipped". Never against the owner's running server.
+
+## What shipped (B1)
+
+Branch `worktree-agent-a546d7a08c71e9bf9`, one commit `wip: K2 B1 -
+library and server` on `5b8e7f5` (the `RepoHub` shape commit; the field
+set is unchanged).
+
+**0. Upgrades convert themselves.** `INDEX_VERSION` = `"6"`.
+`Index::stale_roots()` (indexed roots - existing directories - whose
+`index_version:<root>` differs; every indexed root when only the
+index's own version is old; then the configured roots never indexed
+that exist) and `Index::outdated_root_count()` (the same count from
+store reads only, for the chat's line under its lock). A missing
+(unmounted) indexed root no longer blocks the index-level version.
+kludge-core `index_upgrade.rs`: `IndexUpgrade::new(on_run_done:
+RunHook)` on `Services::index_upgrade` (a no-op hook today);
+`maybe_start(now, &index, watch_git)` from every session's
+`poll_async` **and once from `serve()` at server start** (so a `kludge
+server restart` starts the pass before anyone attaches); the stale
+check once a minute, `unavailable_reason()` -> the waiting line; one
+worker `kludge-index-upgrade` running `index_repo` per queued root, the
+hook after each. The hook is also called by the `KgIndex` handler and
+on `!index`'s worker (`ChatPane::set_index_hook`), so B2's
+materialisation follows every manual run too (not the chat's
+save-watcher re-index). Status row: the update notice wins, else the
+index line (`App::index_notice`, read in `poll_async`, a change
+repaints). `kludge server status` prints it (`ServerStatus::index`,
+**protocol 14 -> 15**; else `index: up to date (N roots)`). The chat /
+CLI line is `chat::stale_index_line(n)`. The root `CLAUDE.md` rule is
+in the working agreements.
+
+**1a.** `hybrid.rs`: `Named::spans` (each named symbol's lines by
+`(repo, path)`); a chunk holding a named symbol's lines whole gets the
+boost and reports that symbol (`Hit.symbol` / `kind`; `Hit` has no
+signature field, so the plan's "signature" has nowhere to go). **1b.**
+`write_symbols` returns the old names; a run's `touched` names (defined
+anew, or no longer defined - removed names too, so a name that becomes
+unambiguous also links) that now name one definition in the repo are
+looked up in `fts_kg_chunks` (200 rows) and those unchanged files get
+`file_edge_pass`; over 50 names (or no full-text index), every file.
+
+**3 (kg side).** `manifests.rs` (`Cargo.toml` incl. `[[bin]]` and
+`[workspace.dependencies]`, `pyproject.toml` incl. poetry and scripts,
+`requirements*.txt` - `dev` / `test` in the name makes them dev -,
+`package.json` incl. `main` / `bin` / `scripts.start`, `go.mod` without
+`// indirect`), read from the walked files at depth <= 2 directories
+(the root's first: its package is the hub's). `hub.rs`: `FileHub {
+lines, symbols, entries }` per file in the meta (a 5.0 meta has none:
+read once, no re-cut), the entry-point table (a substring needle in
+front of each regex: it kept the full-index cost at 1.3 s), `layout`,
+`lang_label`, `write_hub` (**not rewritten when nothing in it changed,
+so `indexed_at` only moves with a real change** - B2: a hub note keyed
+on it is not rebuilt for every save), `watch_targets` (a worktree's
+`.git` file and `commondir` followed). `edges.rs`: `DEP` / `DEPENDS`,
+`SymbolId::repo_node` / `dep`, `write_repo_edges` (both directions
+against every other hub, names normalised), `depends_edges()`.
+`Index::clear` empties every table after the chunks (`kg/repos`
+included). `toml = "0.8"` is a new kludge-kg dependency (already in the
+tree via kludge-config: no new crate in the build). **IndexJobs /
+GitWatch** are one queue on the same `IndexUpgrade` (the plan's two
+names, one worker): every 30 s the targets' mtimes, a change queued
+after 5 s, `index: re-indexing <name> (branch changed)` while it runs.
+`[coder.index] watch_git = true` (kludge-config, `DEFAULT_TOML`).
+`kludge kg hub [<root>|--all] [--json]` (default: this directory) and
+`kludge kg deps [--json]`.
+
+**5 (my half).** `kludge kg links <repo:path#sym> [--json]` over
+`notes/code_links` (`parse_code_target`; path by suffix; a link stored
+without a repo matches any; a file target lists every link into the
+file; the `_gen` row skipped). `kludge --help` lists hub / deps /
+links.
+
+**6.** kludge-dap `trace.rs`: `output_prefix(category, mark)`, `+` on a
+piece logged before its newline, `<` on the first line of output that
+starts with `\r` (not CRLF) right after an open line of its category
+(`Pending::open`, **kept across a session's end** - unlike the styles:
+the session notes between two sessions' rows stop the console's
+same-kind check, and keeping it lets a test flush with `ZERO`).
+kludge-tab-editor `dap_console.rs`: `console_line -> (kind, body,
+replaces)`, `console_batch(lines, prev)`, `append_log(.., drop_last)`.
+kludge-buffer `JsonDoc::truncate_lines(n)` - **drops the newline before
+line `n` too** (the plan's `text.truncate(starts[n])` would leave the
+kept last line ending in `\n`; `truncate_lines_drops_the_tail` shows
+the append after it). No `lib.rs` edit in kludge-tab-editor was needed.
+
+**Tests added.** kludge-kg: `manifests::tests` (6), `hub::tests` (3),
+`hybrid::tests::a_method_inside_a_short_class_is_found_by_name`,
+`edges::tests::a_new_symbol_gets_edges_from_unchanged_files`,
+`many_new_names_re_run_every_file`, `index::root_tests::
+a_run_writes_the_hub_and_dep_edges`, `stale_roots_over_an_old_a_current_
+and_an_empty_store`, `a_50_meta_gets_its_hub_facts_without_a_re_cut`.
+kludge-core: `index_upgrade::tests` (4), `kg_cmd::tests::
+hub_deps_and_links_parse`, `hub_and_deps_over_two_repos`,
+`links_read_the_code_link_table`, `app::session_switch_tests::
+the_index_notice_shares_the_update_slot`; updated `client::tests::
+status_names_sessions_model_and_threads`, the chat / kg_cmd stale-line
+tests. kludge-dap: `trace::tests::a_carriage_return_after_an_open_line_
+replaces_it` (and `+` in four 5.0.x expectations). kludge-tab-editor:
+`dap_console::tests::a_progress_line_replaces_its_console_row` (one
+poll and one poll per piece). kludge-buffer: `json_view::tests::
+truncate_lines_drops_the_tail`. kludge-config: `watch_git` in
+`retrieval_defaults_fit_an_8k_window`. kludge-ipc: the codec round
+trip carries `index`.
+
+**Probe** (`cargo test -p kludge-kg --release -- --ignored probe_
+--nocapture`, the 50,680-line fixture, `HashEmbedder`; before = 5b8e7f5
+with the same incremental probe lines):
+
+| What | Before | After |
+| --- | --- | --- |
+| Index run | 1,290 ms | 1,302 ms |
+| Re-index, nothing changed | 3 ms | 3 ms |
+| Incremental, one new symbol 100 unchanged files name | 6 ms, 0 edges | 140 ms, 4,713 edges, `svc_0.py -> Optional` |
+| Incremental, one new symbol nothing names | 6 ms | 8 ms |
+| Hub (manifests + row + edges) | - | 181 us first run, 162 us no-change run |
+| Upgrade pass 5 -> 6 over the fixture | - | 51 ms, 0 files re-cut, 361 us hub, stale after: 0 |
+| Hybrid search median (20 queries) | 2.17 ms | 2.35 ms |
+
+**Gate (B1's tree).** `cargo test --workspace --no-fail-fast`: exit 0,
+1,868 passed, 0 failed. Plain `cargo build -p kludge-core`: 0. `cargo
+check --no-default-features -p kludge-core --tests`: 0. `cargo check -p
+<crate> --tests` on its own for kludge-kg, -core, -dap, -tab-editor,
+-buffer, -config, -ipc: 0 each. Warnings (all targets): dev 0, release
+0. The glyph and key guards ran in the workspace tests. The new
+`index_upgrade` tests and the status-row test: 15 runs, all green.
+rustfmt: every touched file that was clean at 5b8e7f5 is clean; the
+already-unformatted ones (app.rs, chat.rs, manager.rs, trace.rs,
+client.rs, kludge-config lib.rs, proto.rs) have exactly their old
+rustfmt diff count.
+
+**Smoke, isolated** (`HOME`, `XDG_RUNTIME_DIR`, `KLUDGE_DB_PATH` under
+`/tmp/kb1`; ollama `nomic-embed-text`; two fixture repos, `api`
+depending on `web_lib`): `kludge kg index` both, `kg hub --all` (the
+sections above, `depends on: web` / `depended on by: api`, the
+`app = FastAPI()` entry point), `kg deps` (`api -> web`), `kg search
+UserRepo.find` (first hit `api/app/users.py:6-16  method UserRepo.find`
+- the class chunk, 1a with the real embedder), `kg links` (no notes:
+the note line). Then `kg/meta` set to `"5"` with sqlite3: `kg search`
+prints `index: upgrading in the background (2 repos left) - ...`;
+`kludge server start` with no session attached: `server status` shows
+`index: upgrading to 5.0 - 2 of 2 repos (web)`, then `index upgraded
+to 5.0 (2 repos, 0s)`; `kg/meta` all `"6"`; the log has `index
+upgrade: <root> (0 file(s) cut, 2 ms)` per root. (`5.0` is this
+build's version; the release's `5.1` reads `5.1`.) Not seen by eye:
+the TUI status row (the mechanic's check).
+
+**For the merge.** B2's `NotesAdd` / `NoteAdded` messages bump the
+protocol too: one bump to 15 for the release is enough. B2 codes the
+hub-note materialisation into the `IndexUpgrade::new` closure in
+`Services::with_embed` (`app.rs`).

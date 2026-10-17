@@ -243,6 +243,8 @@ pub struct ChatPane {
     /// blocking pool: an index run embeds every changed file, so it
     /// must never hold the chat lock. Reported to the shared transcript.
     manual_index_jobs: Vec<std::sync::mpsc::Receiver<ManualIndexDone>>,
+    /// Run after a `!index` (on its worker): `Services`' index hook.
+    index_hook: Option<crate::index_upgrade::RunHook>,
     /// Project roots we've already kicked off (or finished) an
     /// index for in this session. Prevents repeated re-walks when
     /// the user opens many files in the same project.
@@ -356,18 +358,27 @@ enum IndexJobResult {
 }
 
 /// What one `!index` run did: the reset (when asked), one result per
-/// root, the chunk total after, and whether the index is still one a
-/// 4.x build cut.
+/// root, the chunk total after, and - while an older build's index is
+/// still being upgraded - how many roots are left.
 struct ManualIndexDone {
     reset: Option<Result<(), String>>,
     runs: Vec<(PathBuf, Result<kludge_agents::index::IndexStats, String>)>,
     total_chunks: usize,
-    stale: bool,
+    stale: Option<usize>,
 }
 
-/// Shown on `!search` / `!index` while the stored index predates 5.0.
-pub(crate) const STALE_INDEX_LINE: &str =
-    "index from 4.x: run !index --reset (or kludge kg index --all)";
+/// How [`stale_index_line`] starts.
+pub(crate) const STALE_INDEX_PREFIX: &str = "index: upgrading in the background";
+
+/// Shown on `!search` / `!index` / `kludge kg search` while the stored
+/// index is an older build's (`Index::needs_rebuild`): the server's
+/// upgrade pass is re-running it, `left` roots to go.
+pub(crate) fn stale_index_line(left: usize) -> String {
+    format!(
+        "{STALE_INDEX_PREFIX} ({left} repo{} left) - results may be partial until it ends",
+        if left == 1 { "" } else { "s" }
+    )
+}
 
 struct ApplyState {
     plan: Plan,
@@ -666,6 +677,7 @@ impl ChatPane {
             kv,
             index_jobs: Vec::new(),
             manual_index_jobs: Vec::new(),
+            index_hook: None,
             indexed_projects: HashSet::new(),
             file_watchers: HashMap::new(),
             step_retrieval: None,
@@ -2537,10 +2549,20 @@ impl ChatPane {
         )));
         let (tx, rx) = std::sync::mpsc::channel();
         let index = self.index.clone();
+        let hook = self.index_hook.clone();
         self.agents.rt().spawn_blocking(move || {
-            let _ = tx.send(run_manual_index(&index, &roots, reset));
+            let done = run_manual_index(&index, &roots, reset);
+            if let Some(h) = hook {
+                h(&index);
+            }
+            let _ = tx.send(done);
         });
         self.manual_index_jobs.push(rx);
+    }
+
+    /// What runs after every `!index` (the server's index hook).
+    pub(crate) fn set_index_hook(&mut self, hook: crate::index_upgrade::RunHook) {
+        self.index_hook = Some(hook);
     }
 
     fn drain_manual_index_jobs(&mut self) {
@@ -2599,7 +2621,9 @@ impl ChatPane {
         }
         let q = rest.join(" ");
         if self.index.needs_rebuild() {
-            self.transcript.push(Entry::System(STALE_INDEX_LINE.into()));
+            // Store reads only (no file system): fine under the lock.
+            let left = self.index.outdated_root_count();
+            self.transcript.push(Entry::System(stale_index_line(left)));
         }
         let top_k = self.config.coder.top_k;
         // `Index::search` embeds the query through a blocking wrapper
@@ -6249,7 +6273,7 @@ fn run_manual_index(index: &Index, roots: &[PathBuf], reset: bool) -> ManualInde
         reset,
         runs,
         total_chunks: index.chunk_count(),
-        stale: index.needs_rebuild(),
+        stale: index.needs_rebuild().then(|| index.outdated_root_count()),
     }
 }
 
@@ -6286,8 +6310,8 @@ fn manual_index_lines(d: &ManualIndexDone) -> Vec<Entry> {
         "{} chunk(s) in the index",
         d.total_chunks
     )));
-    if d.stale {
-        out.push(Entry::System(STALE_INDEX_LINE.into()));
+    if let Some(left) = d.stale {
+        out.push(Entry::System(stale_index_line(left)));
     }
     out
 }
@@ -6638,7 +6662,7 @@ mod kg_chat_tests {
             let chat = s.chat.lock().unwrap_or_else(|e| e.into_inner());
             assert!(chat.transcript_contains(&format!("indexed {}: 0 file(s)", a.display())));
             assert!(chat.transcript_contains(&format!("indexed {}: 1 file(s)", b.display())));
-            assert!(!chat.transcript_contains(STALE_INDEX_LINE));
+            assert!(!chat.transcript_contains(STALE_INDEX_PREFIX));
         }
         let name = a.file_name().unwrap().to_str().unwrap().to_string();
         s.chat
@@ -6662,7 +6686,7 @@ mod kg_chat_tests {
             s.chat
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .transcript_contains(STALE_INDEX_LINE)
+                .transcript_contains(&stale_index_line(2))
         );
     }
 

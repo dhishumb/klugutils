@@ -584,7 +584,19 @@ named 0..7 `Black .. Gray`, 8..15 `DarkGray .. White`, `Index(n)`
 gaps at the base (stderr stays red where the program set no colour). The
 protocol view's lines are appended with their SGR removed
 (`protocol_line`). Neither doc ever holds an `ESC`: cells go to every
-attached client as they are. Console mapping: `.. stdout` plain (any unknown
+attached client as they are. **A `\r` progress bar is one row (5.1)**:
+`console_line` returns `(kind, body, replaces)` - `replaces` for a
+trace line whose prefix's tenth column is `<` (`+`, an open line, shows
+as any other) - and `console_batch(lines, prev)` builds a poll's rows: a
+replacing row takes the place of the batch's previous row of its kind,
+or, first in the batch, of the console's last row when that one is of
+its kind (`drop_last`: `append_log` drops it with
+`JsonDoc::truncate_lines`, its `dap_console_rows` entry with it, the
+cursor and the top clamp). The protocol view keeps every line. Test:
+`dap_console::tests::a_progress_line_replaces_its_console_row` (` 10%`,
+`\r 50%`, `\r100%\n` flushed in pieces: one console line `100%`,
+the protocol view all three; another category's `\r` adds a row).
+Console mapping: `.. stdout` plain (any unknown
 category too), `.. stderr` / `!! stderr` LightRed, `.. console` /
 `.. importa(nt)` LightMagenta, `.. telemet(ry)` dropped; `!! note` ->
 `-- body` DarkGray, except `> expr` (LightCyan) and `= expr -> value`

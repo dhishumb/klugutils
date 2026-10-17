@@ -216,34 +216,77 @@ fn protocol_line(raw: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// One trace line (`[HH:MM:SS.mmm] <prefix, 10 columns> <body>`) as the
-/// console shows it: its kind and the body, or `None` for what the
-/// console leaves out (`>>` / `<<` protocol lines, `!! debug`
-/// housekeeping, telemetry).
-pub(crate) fn console_line(raw: &str) -> Option<(ConsoleKind, &str)> {
+/// console shows it: its kind, the body and whether it replaces the
+/// console's previous row of that kind (a `\r` progress state: the
+/// prefix's tenth column is `<`; `+` marks an open line, shown as any
+/// other) - or `None` for what the console leaves out (`>>` / `<<`
+/// protocol lines, `!! debug` housekeeping, telemetry).
+pub(crate) fn console_line(raw: &str) -> Option<(ConsoleKind, &str, bool)> {
     let after = raw.strip_prefix('[')?;
     let after = &after[after.find("] ")? + 2..];
     let cols = kludge_dap::TRACE_PREFIX_COLS;
     let prefix = after.get(..cols).unwrap_or(after);
     let body = after.get(cols + 1..).unwrap_or("");
-    if let Some(category) = prefix.strip_prefix(".. ") {
-        let kind = match category.trim_end() {
-            "stderr" => ConsoleKind::Stderr,
-            "console" | "importa" => ConsoleKind::Adapter,
-            c if c.starts_with("telemet") => return None,
-            _ => ConsoleKind::Stdout,
+    if let Some(rest) = prefix.strip_prefix(".. ") {
+        let (category, mark) = match rest.strip_suffix(['+', '<']) {
+            Some(c) if rest.len() == cols - 3 => (c, rest.as_bytes()[rest.len() - 1]),
+            _ => (rest, b' '),
         };
-        return Some((kind, body));
+        let c = category.trim_end();
+        let kind = if c == "stderr" {
+            ConsoleKind::Stderr
+        } else if c.starts_with("consol") || c.starts_with("import") {
+            ConsoleKind::Adapter
+        } else if c.starts_with("telem") {
+            return None;
+        } else {
+            ConsoleKind::Stdout
+        };
+        return Some((kind, body, mark == b'<'));
     }
-    match prefix.trim_end() {
-        "!! note" if body.starts_with("> ") => Some((ConsoleKind::Input, body)),
-        "!! note" if body.starts_with("= ") => Some((ConsoleKind::Value, body)),
-        "!! note" => Some((ConsoleKind::Note, body)),
-        "!! value" => Some((ConsoleKind::Value, body)),
-        "!! error" => Some((ConsoleKind::Error, body)),
-        "!! stderr" => Some((ConsoleKind::Stderr, body)),
-        "!! debug" => None,
-        _ => None,
+    let kind = match prefix.trim_end() {
+        "!! note" if body.starts_with("> ") => ConsoleKind::Input,
+        "!! note" if body.starts_with("= ") => ConsoleKind::Value,
+        "!! note" => ConsoleKind::Note,
+        "!! value" => ConsoleKind::Value,
+        "!! error" => ConsoleKind::Error,
+        "!! stderr" => ConsoleKind::Stderr,
+        _ => return None,
+    };
+    Some((kind, body, false))
+}
+
+/// The console's share of a batch of trace lines: its rows, a row that
+/// replaces the one before it of its kind taking its place (inside the
+/// batch; for the batch's first row, against `prev` - the console's
+/// last row's kind), and whether the console's last row goes.
+pub(crate) fn console_batch(
+    raws: &[String],
+    prev: Option<ConsoleKind>,
+) -> (Vec<String>, Vec<ConsoleRow>, bool) {
+    let mut lines = Vec::new();
+    let mut rows: Vec<ConsoleRow> = Vec::new();
+    let mut drop_last = false;
+    for raw in raws {
+        let Some((kind, body, replaces)) = console_line(raw) else {
+            continue;
+        };
+        if replaces {
+            match rows.last() {
+                Some(r) if r.kind == kind => {
+                    rows.pop();
+                    lines.pop();
+                }
+                Some(_) => {}
+                None if !drop_last && prev == Some(kind) => drop_last = true,
+                None => {}
+            }
+        }
+        let (line, row) = console_row(kind, body);
+        lines.push(line);
+        rows.push(row);
     }
+    (lines, rows, drop_last)
 }
 
 /// A pane for one of the views: the viewer, wrapped.
@@ -254,12 +297,14 @@ pub(crate) fn dap_log_pane(doc: JsonDoc) -> ViewerPane {
 }
 
 /// Append `lines` to a view (only the new ones: O(new lines)); `rebuild`
-/// replaces it (the ring dropped lines it never saw). Past `max` the
-/// oldest go, down to `keep`, while nothing is selected or half typed;
-/// `rows` (the console's per-row kinds and colours) is trimmed with the doc. The
-/// cursor follows the tail while `follow`.
+/// replaces it (the ring dropped lines it never saw). `drop_last`: the
+/// view's last line goes first (a progress state replaced; the cursor
+/// and the top clamp). Past `max` the oldest go, down to `keep`, while
+/// nothing is selected or half typed; `rows` (the console's per-row
+/// kinds and colours) is trimmed with the doc. The cursor follows the
+/// tail while `follow`.
 #[allow(clippy::too_many_arguments)]
-fn append_log(
+pub(crate) fn append_log(
     pane: &mut ViewerPane,
     follow: &mut bool,
     lines: &[String],
@@ -267,6 +312,7 @@ fn append_log(
     max: usize,
     keep: usize,
     mut rows: Option<(&mut Vec<ConsoleRow>, Vec<ConsoleRow>)>,
+    drop_last: bool,
 ) {
     if rebuild {
         *pane = dap_log_pane(JsonDoc::plain(lines.join("\n"), "log"));
@@ -275,8 +321,18 @@ fn append_log(
             **k = std::mem::take(new);
         }
     } else {
-        if lines.is_empty() {
+        if lines.is_empty() && !drop_last {
             return;
+        }
+        let doc = std::sync::Arc::make_mut(&mut pane.doc);
+        if drop_last {
+            doc.truncate_lines(doc.lines().saturating_sub(1));
+            if let Some((k, _)) = rows.as_mut() {
+                k.pop();
+            }
+            let last = doc.lines().saturating_sub(1);
+            pane.view.cursor = pane.view.cursor.min(last);
+            pane.view.top = pane.view.top.min(last);
         }
         let doc = std::sync::Arc::make_mut(&mut pane.doc);
         let mut add = String::new();
@@ -336,15 +392,12 @@ impl EditorTab {
             return false;
         }
         self.dap_trace_seen = tail.total;
-        let mut console = Vec::new();
-        let mut rows = Vec::new();
-        for raw in &tail.lines {
-            if let Some((kind, body)) = console_line(raw) {
-                let (line, row) = console_row(kind, body);
-                console.push(line);
-                rows.push(row);
-            }
-        }
+        // A `\r` progress state replaces the row before it; the trace
+        // (and the protocol view) keeps every line.
+        let prev = (!tail.dropped)
+            .then(|| self.dap_console_rows.last().map(|r| r.kind))
+            .flatten();
+        let (console, rows, drop_last) = console_batch(&tail.lines, prev);
         let protocol: std::borrow::Cow<'_, [String]> =
             if tail.lines.iter().any(|l| l.bytes().any(|b| b == 0x1b)) {
                 std::borrow::Cow::Owned(
@@ -364,6 +417,7 @@ impl EditorTab {
             DAP_OUTPUT_MAX_LINES,
             DAP_OUTPUT_KEEP_LINES,
             None,
+            false,
         );
         append_log(
             &mut self.dap_console,
@@ -373,6 +427,7 @@ impl EditorTab {
             DAP_CONSOLE_MAX_LINES,
             DAP_CONSOLE_KEEP_LINES,
             Some((&mut self.dap_console_rows, rows)),
+            drop_last,
         );
         true
     }
@@ -613,44 +668,47 @@ mod tests {
     #[test]
     fn console_line_maps_each_kind() {
         use ConsoleKind::*;
-        let cases: &[(String, Option<(ConsoleKind, &str)>)] = &[
+        let cases: &[(String, Option<(ConsoleKind, &str, bool)>)] = &[
             (
                 raw(".. stdout ", "INFO:     Uvicorn running"),
-                Some((Stdout, "INFO:     Uvicorn running")),
+                Some((Stdout, "INFO:     Uvicorn running", false)),
             ),
             (
                 raw(".. stdout ", "    indented"),
-                Some((Stdout, "    indented")),
+                Some((Stdout, "    indented", false)),
             ),
-            (raw(".. stdout ", ""), Some((Stdout, ""))),
+            (raw(".. stdout ", ""), Some((Stdout, "", false))),
             (
                 raw(".. stderr ", "Traceback (most recent call last):"),
-                Some((Stderr, "Traceback (most recent call last):")),
+                Some((Stderr, "Traceback (most recent call last):", false)),
             ),
             (
                 raw(".. console", "Debugger warning"),
-                Some((Adapter, "Debugger warning")),
+                Some((Adapter, "Debugger warning", false)),
             ),
-            (raw(".. importa", "big"), Some((Adapter, "big"))),
+            (raw(".. importa", "big"), Some((Adapter, "big", false))),
             (raw(".. telemet", "{}"), None),
-            (raw(".. custom ", "x"), Some((Stdout, "x"))),
+            (raw(".. custom ", "x"), Some((Stdout, "x", false))),
             (
                 raw("!! note   ", "launched api"),
-                Some((Note, "launched api")),
+                Some((Note, "launched api", false)),
             ),
-            (raw("!! note   ", "> x.y"), Some((Input, "> x.y"))),
-            (raw("!! note   ", "= a -> 1"), Some((Value, "= a -> 1"))),
+            (raw("!! note   ", "> x.y"), Some((Input, "> x.y", false))),
+            (
+                raw("!! note   ", "= a -> 1"),
+                Some((Value, "= a -> 1", false)),
+            ),
             (
                 raw("!! value  ", "<x.y|repl|7>"),
-                Some((Value, "<x.y|repl|7>")),
+                Some((Value, "<x.y|repl|7>", false)),
             ),
             (
                 raw("!! error  ", "exception: boom"),
-                Some((Error, "exception: boom")),
+                Some((Error, "exception: boom", false)),
             ),
             (
                 raw("!! stderr ", "adapter noise"),
-                Some((Stderr, "adapter noise")),
+                Some((Stderr, "adapter noise", false)),
             ),
             (raw("!! debug  ", "initialize sent"), None),
             (raw("!! debug  ", "> not a repl line"), None),
@@ -664,11 +722,109 @@ mod tests {
         // An empty note body (`log_raw` writes no trailing space).
         assert_eq!(
             console_line(&format!("{STAMP}!! note   ")),
-            Some((Note, ""))
+            Some((Note, "", false))
         );
+        // The tenth column: `+` an open line, `<` a replacing one.
+        assert_eq!(
+            console_line(&raw(".. stdout+", " 10%")),
+            Some((Stdout, " 10%", false))
+        );
+        assert_eq!(
+            console_line(&raw(".. stdout<", " 50%")),
+            Some((Stdout, " 50%", true))
+        );
+        assert_eq!(
+            console_line(&raw(".. consol<", "x")),
+            Some((Adapter, "x", true))
+        );
+        assert_eq!(
+            console_line(&raw(".. stderr+", "e")),
+            Some((Stderr, "e", false))
+        );
+        assert_eq!(console_line(&raw(".. telem+", "{}")), None);
         assert_eq!(Note.lead(), "-- ");
         assert_eq!(Error.lead(), "!! ");
         assert_eq!(Stdout.lead(), "");
+    }
+
+    /// One poll of the trace into a console and a protocol view, as
+    /// `sync_dap_output` does it.
+    fn poll(
+        t: &kludge_dap::DapTrace,
+        seen: &mut u64,
+        console: &mut ViewerPane,
+        rows: &mut Vec<ConsoleRow>,
+        protocol: &mut ViewerPane,
+    ) {
+        let tail = t.lines_since(*seen);
+        *seen = tail.total;
+        let prev = rows.last().map(|r| r.kind);
+        let (lines, new, drop_last) = console_batch(&tail.lines, prev);
+        let mut follow = true;
+        append_log(
+            console,
+            &mut follow,
+            &lines,
+            false,
+            DAP_CONSOLE_MAX_LINES,
+            DAP_CONSOLE_KEEP_LINES,
+            Some((rows, new)),
+            drop_last,
+        );
+        append_log(
+            protocol,
+            &mut follow,
+            &tail.lines,
+            false,
+            DAP_CONSOLE_MAX_LINES,
+            DAP_CONSOLE_KEEP_LINES,
+            None,
+            false,
+        );
+    }
+
+    /// K2 section 6: a `\r` progress bar flushed in pieces is one console
+    /// line in its last state - read in one poll or one poll per piece;
+    /// the protocol view keeps all three; another category's `\r` line
+    /// does not replace it.
+    #[test]
+    fn a_progress_line_replaces_its_console_row() {
+        for per_piece in [false, true] {
+            let t = kludge_dap::DapTrace::disabled();
+            let mut console = dap_log_pane(JsonDoc::empty("log"));
+            let mut protocol = dap_log_pane(JsonDoc::empty("log"));
+            let mut rows = Vec::new();
+            let mut seen = 0;
+            t.log_note("launched app");
+            poll(&t, &mut seen, &mut console, &mut rows, &mut protocol);
+            for piece in [" 10%", "\r 50%", "\r100%\n"] {
+                t.log_output("stdout", piece);
+                t.flush_partial_output(std::time::Duration::ZERO);
+                if per_piece {
+                    poll(&t, &mut seen, &mut console, &mut rows, &mut protocol);
+                }
+            }
+            poll(&t, &mut seen, &mut console, &mut rows, &mut protocol);
+            assert_eq!(
+                console.doc.text, "-- launched app\n100%",
+                "per piece: {per_piece}"
+            );
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].kind, ConsoleKind::Stdout);
+            assert_eq!(protocol.doc.lines(), 4, "{}", protocol.doc.text);
+            assert!(console.view.cursor < console.doc.lines());
+
+            // stderr's `\r` after an open stdout line: its own row.
+            t.log_output("stdout", "loading");
+            t.flush_partial_output(std::time::Duration::ZERO);
+            poll(&t, &mut seen, &mut console, &mut rows, &mut protocol);
+            t.log_output("stderr", "\rwarn\n");
+            poll(&t, &mut seen, &mut console, &mut rows, &mut protocol);
+            assert_eq!(
+                console.doc.text, "-- launched app\n100%\nloading\nwarn",
+                "per piece: {per_piece}"
+            );
+        }
     }
 
     /// The real trace's lines go through the mapping (its prefixes are
@@ -685,7 +841,7 @@ mod tests {
             .lines_since(0)
             .lines
             .iter()
-            .map(|l| console_line(l).map(|(k, b)| format!("{}{b}", k.lead())))
+            .map(|l| console_line(l).map(|(k, b, _)| format!("{}{b}", k.lead())))
             .collect();
         assert_eq!(
             got,

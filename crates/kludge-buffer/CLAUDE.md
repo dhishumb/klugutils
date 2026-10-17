@@ -766,7 +766,9 @@ model is this crate's and this crate depends on `kludge-tab-api`).
   b"]`), `value_range` (a value's byte range without a tree) and
   `Index` (cached child scans for many lookups into one body).
 - **`json_view`**: `JsonDoc` (text, line starts, folds, `json`, `ext`;
-  `build(body, headers)`, `plain`, `append` for streams), `DocView`
+  `build(body, headers)`, `plain`, `append` for streams,
+  `truncate_lines(n)` - the debug console's replaced progress row),
+  `DocView`
   (cursor row, top, hscroll, `FoldState` + `HiddenRows`, `keys:
   ViewerKeys` - the column, the `v` / `V` selection, a pending count /
   chord -, `Search` (with `back` for `?`), the `/` / `?` input, `full`,

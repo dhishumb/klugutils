@@ -20,11 +20,17 @@
 //! !! value    a REPL answer (shown plain in the editor's console)
 //! .. stdout   the debuggee's output, by its DAP category (`.. stderr `,
 //!             `.. console`, `.. importa` - cut to the 10 columns)
+//! .. stdout+  a piece logged before its newline came (a prompt, a
+//!             progress bar's state): the tenth column is `+`
+//! .. stdout<  output that began with `\r` right after a `+` line of the
+//!             category: it replaces that line (a progress bar's next
+//!             state); the console view drops the previous row
 //! ```
 //!
 //! A `.. <category>` line keeps the program's colours (SGR sequences,
 //! `crate::ansi`) and stands alone: a style left open by the line (or
-//! the category's output) before is put back at its start.
+//! the category's output) before is put back at its start. The trace
+//! stays append-only: a `<` line is a new line, the reader replaces.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -65,6 +71,11 @@ struct Pending {
     /// Per category: the SGR state after its last logged line. Reset
     /// when the session ends (`flush_partial_output(ZERO)`).
     styles: Vec<(String, AnsiStyle)>,
+    /// The categories whose last logged line had no newline (a `+` or
+    /// `<` line): a `\r` that comes next replaces it. Kept across a
+    /// session's end - the console's run notes sit between two sessions'
+    /// rows, so a replace never reaches across.
+    open: Vec<String>,
 }
 
 impl Pending {
@@ -78,6 +89,21 @@ impl Pending {
             }
         };
         &mut self.styles[at].1
+    }
+
+    fn is_open(&self, category: &str) -> bool {
+        self.open.iter().any(|c| c == category)
+    }
+
+    fn set_open(&mut self, category: &str, open: bool) {
+        let at = self.open.iter().position(|c| c == category);
+        match (at, open) {
+            (None, true) => self.open.push(category.to_string()),
+            (Some(i), false) => {
+                self.open.swap_remove(i);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -258,7 +284,7 @@ impl DapTrace {
                 if w.category == category {
                     whole = w.text;
                 } else {
-                    self.log_output_text(p, &w.category, &w.text);
+                    self.log_output_text(p, &w.category, &w.text, true);
                 }
             }
             whole.push_str(text);
@@ -283,17 +309,34 @@ impl DapTrace {
             }
             // Logged under the lock: two outputs racing keep their order.
             // `lines()` drops the final newline (and keeps a blank line).
-            self.log_output_text(p, category, &whole);
+            self.log_output_text(p, category, &whole, false);
         }
     }
 
-    /// Log one category's whole text: escapes but SGR dropped, and each
-    /// line under the style the line before left (`p.styles`).
-    fn log_output_text(&self, p: &mut Pending, category: &str, text: &str) {
+    /// Log one category's text: escapes but SGR dropped, and each line
+    /// under the style the line before left (`p.styles`). `partial`: the
+    /// text has no newline yet (its line is `+`). Text that starts the
+    /// line over (`\r`, not a CRLF) right after an open line of the
+    /// category replaces it: its first line is `<`.
+    fn log_output_text(&self, p: &mut Pending, category: &str, text: &str, partial: bool) {
+        let replaces = text.starts_with('\r') && !text.starts_with("\r\n") && p.is_open(category);
         let style = p.style(category);
         let clean = clean_from(text, *style);
         let body = carry_lines(&clean, style);
-        self.log_raw(&output_prefix(category), &body);
+        let mark = if partial { '+' } else { ' ' };
+        match body.split_once('\n').filter(|_| replaces) {
+            Some((first, rest)) => {
+                self.log_raw(&output_prefix(category, '<'), first);
+                // `lines()` semantics: the final newline ends a line, it
+                // starts none.
+                if !rest.is_empty() {
+                    self.log_raw(&output_prefix(category, mark), rest);
+                }
+            }
+            None if replaces => self.log_raw(&output_prefix(category, '<'), &body),
+            None => self.log_raw(&output_prefix(category, mark), &body),
+        }
+        p.set_open(category, partial);
     }
 
     /// Log the output that has waited `older_than` for its newline (a
@@ -309,7 +352,7 @@ impl DapTrace {
             while i < p.waiting.len() {
                 if now.duration_since(p.waiting[i].since) >= older_than {
                     let w = p.waiting.remove(i);
-                    self.log_output_text(p, &w.category, &w.text);
+                    self.log_output_text(p, &w.category, &w.text, true);
                 } else {
                     i += 1;
                 }
@@ -331,11 +374,17 @@ impl DapTrace {
     }
 }
 
-/// `.. <category>` padded / cut to [`PREFIX_COLS`] characters.
-fn output_prefix(category: &str) -> String {
+/// `.. <category>` padded / cut to [`PREFIX_COLS`] characters; a
+/// `mark` other than a space (`+` an open line, `<` a line replacing the
+/// open one) takes the tenth column.
+fn output_prefix(category: &str, mark: char) -> String {
     let mut s: String = format!(".. {category}").chars().take(PREFIX_COLS).collect();
     while s.chars().count() < PREFIX_COLS {
         s.push(' ');
+    }
+    if mark != ' ' {
+        s.pop();
+        s.push(mark);
     }
     s
 }
@@ -469,6 +518,7 @@ mod tests {
         t.log_output("stderr", "\x1b[33m 42%\r 99%");
         t.flush_partial_output(Duration::ZERO);
         let last = bodies(&t).pop().unwrap();
+        assert!(last.starts_with(".. stderr+ "), "{last:?}");
         assert_eq!(crate::sgr_segments(&last[PREFIX_COLS + 1..]).0, " 99%");
         let yellow = crate::sgr_segments(&last[PREFIX_COLS + 1..]).1;
         assert_eq!(yellow.len(), 1, "{last:?}");
@@ -527,7 +577,7 @@ mod tests {
         assert_eq!(
             b[b.len() - 3..],
             [
-                ".. stdout  \x1b[31mhalf".to_string(),
+                ".. stdout+ \x1b[31mhalf".to_string(),
                 ".. stderr  e".to_string(),
                 ".. stdout  \x1b[31mrest\x1b[0m".to_string(),
             ]
@@ -536,7 +586,7 @@ mod tests {
         t.log_output("console", "\x1b[2Kc");
         t.log_output("stdout", "s\n");
         let b = bodies(&t);
-        assert_eq!(b[b.len() - 2], ".. console c");
+        assert_eq!(b[b.len() - 2], ".. consol+ c");
     }
 
     /// A piece with no newline waits: another category's output logs it
@@ -549,12 +599,49 @@ mod tests {
         t.flush_partial_output(Duration::from_secs(60));
         assert!(bodies(&t).is_empty(), "too young to flush");
         t.flush_partial_output(Duration::ZERO);
-        assert_eq!(bodies(&t), [".. stdout  Name: "]);
+        assert_eq!(bodies(&t), [".. stdout+ Name: "]);
         t.log_output("stdout", "half");
         t.log_output("stderr", "err\n");
         assert_eq!(
             bodies(&t)[1..],
-            [".. stdout  half".to_string(), ".. stderr  err".to_string()]
+            [".. stdout+ half".to_string(), ".. stderr  err".to_string()]
         );
+    }
+
+    /// K2 section 6: a `\r` progress bar flushed in pieces - each state
+    /// after the first replaces the one before (`<`), the last one ends
+    /// the line; a CRLF after an open line is no replace; another
+    /// category's `\r` does not replace this one's line.
+    #[test]
+    fn a_carriage_return_after_an_open_line_replaces_it() {
+        let t = DapTrace::disabled();
+        t.log_output("stdout", " 10%");
+        t.flush_partial_output(Duration::ZERO);
+        t.log_output("stdout", "\r 50%");
+        t.flush_partial_output(Duration::ZERO);
+        t.log_output("stdout", "\r100%\nnext\n");
+        t.log_output("stdout", "\rnot open: plain\n");
+        assert_eq!(
+            bodies(&t),
+            [
+                ".. stdout+  10%",
+                ".. stdout<  50%",
+                ".. stdout< 100%",
+                ".. stdout  next",
+                ".. stdout  not open: plain",
+            ]
+        );
+        let t = DapTrace::disabled();
+        t.log_output("stdout", "Name: ");
+        t.flush_partial_output(Duration::ZERO);
+        t.log_output("stdout", "\r\n");
+        t.log_output("stderr", "\rerr\n");
+        assert_eq!(
+            bodies(&t),
+            [".. stdout+ Name: ", ".. stdout  ", ".. stderr  err"]
+        );
+        // The tenth column of a long category.
+        assert_eq!(output_prefix("console", '<'), ".. consol<");
+        assert_eq!(output_prefix("console", ' '), ".. console");
     }
 }

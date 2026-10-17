@@ -3,15 +3,20 @@
 The code half of the knowledge graph (`docs/plans/knowledge-graph-notes-and-code-rag.md`,
 slice K1 = 5.0). Walks roots, scans each file's declarations, cuts
 item-shaped chunks, embeds them through an `Embedder`, and answers
-hybrid searches and edge queries. Lib crate, no features; depends on
+hybrid searches and edge queries; since K2 (5.1) one hub per repo
+(languages, layout, entry points, the manifests' dependencies) and the
+`dep` / `depends` edges. Lib crate, no features; depends on
 `kludge-storage`, `kludge-config`, `serde`, `serde_json`, `sha2`,
-`ignore`, `regex` - never on a tab crate or on `kludge-agents` (which
+`ignore`, `regex`, `toml` (K2, the manifests; already in the tree via
+kludge-config) - never on a tab crate or on `kludge-agents` (which
 implements `Embedder` for its `EmbeddingClient` and re-exports `index`
 / `walk` under their 4.x paths, `kludge_agents::index::*`).
 
 Users: the chat (`!index`, `!search`, `!agent`, RAG), the search
 modal's Semantic / Ask, Notes' Related code, the DB view's `v`, the
-server's `ClientMsg::KgIndex` and `kludge kg` (kludge-core `kg_cmd.rs`).
+server's `ClientMsg::KgIndex`, its upgrade pass and git watch
+(kludge-core `index_upgrade.rs`) and `kludge kg` (kludge-core
+`kg_cmd.rs`).
 
 ## Modules
 
@@ -22,7 +27,9 @@ server's `ClientMsg::KgIndex` and `kludge kg` (kludge-core `kg_cmd.rs`).
 | `chunk.rs` | `chunk_file` (item-shaped), `chunk_lines` (the old windows), `embed_text` |
 | `index.rs` | `Index`: walk, run, store, `symbol` / `symbols_in`, roots, version, `Hit` |
 | `hybrid.rs` | `Index::search` / `search_where` / `search_multihop` (an alias) |
-| `edges.rs` | `uses` edges: `SymbolId`, `Edge`, `edges_out` / `edges_in` / `clear_edges_for_file` |
+| `edges.rs` | `uses` edges: `SymbolId`, `Edge`, `edges_out` / `edges_in` / `clear_edges_for_file`; the new-name pass; the hub's `dep` / `depends` edges (`write_repo_edges`, `depends_edges`) |
+| `hub.rs` | `RepoHub` / `Dep` / `REPOS_TABLE`, `Index::hub` / `hubs`, the writer `write_hub`, `FileHub` (a file's hub facts), `entry_points`, `lang_label`, `layout`, `watch_targets` |
+| `manifests.rs` | `parse(rel, text) -> Manifest { path, package, deps, entries }` for `Cargo.toml` / `pyproject.toml` / `requirements*.txt` / `package.json` / `go.mod`; `pep508`, `normalize` |
 | `walk.rs` | `Excludes` (`[search] exclude` + `.kludge/search-ignore`), shared with the search modal |
 | `probe.rs` | the ignored timing probe |
 
@@ -87,16 +94,18 @@ otherwise; the stored content has no header. `chunk_id` stays
 | Table | Kind | Key -> value |
 | --- | --- | --- |
 | `coder/index/chunks` | vector | chunk id -> embedding + `ChunkPayload { repo_root, path, chunk_idx, start_line, end_line, content, indexed_at, symbol?, kind? }` |
-| `coder/index/meta` | KV | `repo_meta:<root>` -> per-file `{ mtime, chunk_ids, v }` (`v` = `FILE_VERSION` 5; a 4.x file has none and is re-cut whatever its mtime); `roots`; `dir_map` |
+| `coder/index/meta` | KV | `repo_meta:<root>` -> per-file `{ mtime, chunk_ids, v, hub? }` (`v` = `FILE_VERSION` 5; a 4.x file has none and is re-cut whatever its mtime; `hub` = `FileHub { lines, symbols, entries }`, K2 - absent in a 5.0 meta, filled by reading the file once, never a re-cut); `roots`; `dir_map` |
 | `kg/symbols` | KV | `repo \0 path \0 qualname` -> `Symbol` JSON; full-text `fts_kg_symbols` (the store keeps it) |
 | `kg/names` | KV | `n \0 name \0 repo \0 path \0 qualkey` and `q \0 qualname \0 repo \0 path \0 qualkey` -> the kind: exact lookups by prefix scan |
-| `kg/edges` | KV | `out \0 src \0 kind \0 dst` and `in \0 dst \0 kind \0 src` -> `{ w, repo }`; `src` / `dst` are `repo \0 path \0 qualname` (a file is the empty qualname) |
-| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"5"`), and `index_version:<root>` per root |
+| `kg/edges` | KV | `out \0 src \0 kind \0 dst` and `in \0 dst \0 kind \0 src` -> `{ w, repo }`; `src` / `dst` are `repo \0 path \0 qualname` (a file is the empty qualname, a repo's node `repo \0 \0`, a dependency `dep \0 <name> \0`); kinds `uses`, `dep`, `depends` |
+| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"6"` since K2; `"5"` K1), and `index_version:<root>` per root |
+| `kg/repos` | KV | `<canonical root>` -> `RepoHub { name, root, package, languages: [(lang, files, lines)], layout, entry_points: [(path, label)], deps: [Dep { name, version, kind, manifest }], symbols, chunks, indexed_at }` JSON (K2), written at the end of every run |
 | `fts_kg_chunks` | FTS5 | fed by the run (`TextSearch::index("kg/chunks", id, [path, symbol, content])`); the store drops a row with its vector |
 
-`INDEX_TABLES` names the six KV / vector tables (chunks first): the DB
-view refuses to edit them, `kludge db clear-index` and `Index::clear`
-empty them (the FTS rows go with them). A file's symbols, names and
+`INDEX_TABLES` names the seven KV / vector tables (chunks first,
+`kg/repos` last): the DB view refuses to edit them, `kludge db
+clear-index` and `Index::clear` (every table after the chunks) empty
+them (the FTS rows go with them). A file's symbols, names and
 edges are deleted (`delete_many` over an `iter_prefix`) before its new
 rows are written (`put_many`).
 
@@ -104,16 +113,32 @@ rows are written (`put_many`).
 
 - `index_repo(root)` / `index_repo_with_progress(root, progress)`: one
   lock per root; walk, then per changed file scan + chunk + embed +
-  store, then the `uses` edges of the changed files, then the version.
+  store, then the `uses` edges of the changed files and the new-name
+  pass, then the hub and its edges (`IndexStats::hub_us`), then the
+  version.
 - `index_all(roots, progress)`: each root in order (canonical), one
   result per root, a failed root not stopping the next.
 - `indexed_roots()`; `all_roots()` = those, then `[coder.index] roots`
   not among them (`~/` expanded, canonical) - what `--all` means.
-- `needs_rebuild()`: chunks exist and `kg/meta` has no `index_version`
-  `5` (a 4.x index). Search still answers over the old chunks; callers
-  show `index from 4.x: run !index --reset (or kludge kg index --all)`.
-  A root's run re-cuts all of that root's files once; the index version
-  is written when every indexed root has its own.
+- `needs_rebuild()`: chunks exist and `kg/meta`'s `index_version` is
+  not `INDEX_VERSION` (an older build's index). Search still answers
+  over the old chunks; callers show kludge-core's `stale_index_line`
+  (`index: upgrading in the background (N repos left) - results may be
+  partial until it ends`). A 4.x root's run re-cuts all of that root's
+  files once (`FILE_VERSION`); a 5.0 root's run cuts nothing and reads
+  each file once for its `FileHub`. The index version is written when
+  every indexed root that exists has its own.
+- **`INDEX_VERSION` is the contract (K2).** Any change to what a run
+  stores (chunk shape, payload fields, symbol fields, edge kinds, the
+  hub rows) bumps it. `stale_roots()`: the indexed roots (existing
+  directories) whose `index_version:<root>` differs - a 4.x store has
+  none, so every root -, every indexed root when only the index's own
+  version is old, then the `[coder.index] roots` never indexed (that
+  exist). kludge-core's upgrade pass runs them in the background, so a
+  release never asks for a rebuild. `outdated_root_count()` is the same
+  count from store reads only (no `stat`), for the chat's line under
+  its lock. `!index --reset` / `kludge kg index --all` stay for a model
+  change.
 
 ## Hybrid search
 
@@ -135,6 +160,17 @@ qualname already says `impl`, `kind_label`), `location()`
 the location) and `repo_name()` are the display helpers every list
 uses.
 
+**Containment (K2 1a).** A class under `chunk_lines` is one chunk
+tagged with the class; a symbol the query names is also matched by a
+chunk of its file whose `start..=end` holds the symbol's lines whole
+(`Named::spans`, from the same `kg/names` lookups; the innermost span
+when several). Such a hit gets the boost and **reports the inner
+symbol** (`Hit.symbol` / `kind` from it; the snippet stays the chunk's;
+`Hit` has no signature field, so none is set), so `UserRepo.find`
+finds the class chunk labelled `method UserRepo.find`. The extra
+full-text fetch for a named symbol no list found accepts a containing
+chunk too.
+
 `search_multihop` is `search` (kept for the `!agent` callers;
 `[coder] multihop_retrieval` is parsed and ignored).
 
@@ -148,8 +184,29 @@ cross-repo only for names unique in the whole index with len >= 6). Each
 occurrence at line L gives the enclosing symbol of this file (or the
 file) a counted `uses -> target`; at most 200 targets per source. Impl
 blocks are not targets. A file's old edges (both directions out of it)
-go before its new ones; a deleted file's go with its chunks. Edges into
-a symbol from files that did not change appear when those files change.
+go before its new ones; a deleted file's go with its chunks.
+
+**The new-name pass (K2 1b).** `write_symbols` returns the names a
+file's old rows had; the names a changed file defines anew or no longer
+defines, and a deleted file's names, are the run's `touched` set. After
+the changed files' pass, each touched name that now names exactly one
+definition in the repo (len >= 3, not noise) is looked up in
+`fts_kg_chunks` (`search_any`, this repo, 200 rows); the files those
+chunks belong to, when not changed this run, get the same edge pass
+(`file_edge_pass`: read, scan, replace its edges). More than
+`NEW_NAMES_ALL` (50) such names, or no full-text index: every file of
+the root gets it (a first index does anyway). So `a.py` calling
+`load_user` gains its edge when `b.py` starts defining it, without
+`a.py` changing, and loses it when the definition goes.
+
+**Hub edges (K2 section 3).** `write_repo_edges(hub)` (from
+`write_hub`, every run): the repo node's edges both ways are cleared
+(`clear_edges_for_file(root, "")`), then `dep` repo -> `dep \0 <name>`
+for each declared dependency (once per name), and `depends` repo ->
+repo, both directions, against every other hub: this repo's dependency
+equals that one's `package`, or the reverse (names `manifests::
+normalize`d: case, `_` / `.` as `-`). `edges_in(repo node, DEPENDS)`
+lists who depends on a repo; `depends_edges()` every one.
 
 ## Storage additions this crate needs (kludge-storage)
 
@@ -175,6 +232,14 @@ the FTS specs `fts_kg_symbols` (derived) and `fts_kg_chunks` (fed);
 - `edges::tests`: a call makes one edge readable both ways; an ambiguous
   name makes none; a file re-index replaces its edges; cross-repo edges
   need a unique long name.
+- `hybrid::tests::a_method_inside_a_short_class_is_found_by_name`
+  (K2 1a); `edges::tests::a_new_symbol_gets_edges_from_unchanged_files`,
+  `many_new_names_re_run_every_file` (K2 1b);
+  `manifests::tests` (one per format); `hub::tests` (entry points per
+  language, layout, `watch_targets`);
+  `index::root_tests::a_run_writes_the_hub_and_dep_edges`,
+  `stale_roots_over_an_old_a_current_and_an_empty_store`,
+  `a_50_meta_gets_its_hub_facts_without_a_re_cut` (K2).
 - `index::root_tests`: the moved 4.x tests (second root keeps the
   first's chunks, symlinked roots, exclusions), `a_4x_index_needs_a_rebuild_and_one_run_re_cuts_it`,
   `index_all_runs_each_root_and_all_roots_adds_the_configured_ones`,
@@ -202,6 +267,21 @@ Jenkinsfile / sh), `HashEmbedder`:
 Real embedder: about 24 ms per chunk (vs 96 ms for an old window), 5.5x
 the chunks - about 1.4x the old full-index cost.
 
+## Probe numbers (K2, 5.1)
+
+The same fixture, release, `HashEmbedder` (before = 5.0.2's code with
+the same probe lines):
+
+| What | Before | After |
+| --- | --- | --- |
+| Index run | 1,290 ms | 1,302 ms |
+| Re-index, nothing changed | 3 ms | 3 ms |
+| Incremental, one new symbol 100 unchanged files name (`class Optional`) | 6 ms, 0 edges (the K1 gap) | 140 ms, 4,713 edges re-written, `svc_0.py -> Optional` present |
+| Incremental, one new symbol nothing names | 6 ms | 8 ms |
+| Hub (manifests, row, edges) | - | 181 us first run, 162 us no-change run |
+| Upgrade pass 5 -> 6 (one root, no re-cut, each file read once) | - | 51 ms, stale after: 0 |
+| Search, 20 queries | hybrid median 2.17 ms | 2.35 ms |
+
 ## Rules for working here
 
 - Every run of a root holds that root's lock; the `roots` list has its
@@ -211,4 +291,7 @@ the chunks - about 1.4x the old full-index cost.
   chat lock.
 - A new table goes in `INDEX_TABLES` (and so in `clear` and `kludge db
   clear-index`).
+- A change to what a run stores bumps `INDEX_VERSION`; the server's
+  upgrade pass converts every store on its first start. Never ask the
+  user for `!index --reset`.
 - Nothing here names the 3.x store.

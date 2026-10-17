@@ -57,7 +57,11 @@ no-op.
   `openai_compat` / `bundled`.
 - `[[agents]]` — ollama / claude / copilot / aider / azure-oauth
   table. Each carries `models[]`, `policy`, `roles`, weight.
-- `[coder]` — index + RAG + run / ship config.
+- `[coder]` — index + RAG + run / ship config. `[coder.index]
+  watch_git` (5.1, default `true`): the server re-indexes a root when its
+  checked-out branch moves (`.git/HEAD`, the ref it names,
+  `packed-refs`, polled every 30 s; kludge-core `index_upgrade.rs`);
+  test `retrieval_defaults_fit_an_8k_window`.
 - `[editor]` — leader, line numbers, which-key delay, the reading-aid
   decorations (`render_whitespace`, `indent_guides`,
   `unicode_whitespace_glyphs`, `cursor_line`,

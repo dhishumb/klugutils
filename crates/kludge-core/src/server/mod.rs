@@ -229,6 +229,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
 fn kg_index(services: &Services, roots: Vec<std::path::PathBuf>, reset: bool) -> ServerMsg {
     match crate::kg_cmd::run_index(&services.index, &roots, reset) {
         Ok(runs) => {
+            (services.index_upgrade.hook())(&services.index);
             let ok = runs.iter().filter(|(_, r)| r.is_ok()).count();
             let line = format!(
                 "kg: indexed {ok} of {} root(s) from the CLI{}",
@@ -338,6 +339,27 @@ fn server_status(services: &Services, registry: &Registry) -> ServerStatus {
             .as_ref()
             .map(|d| d())
             .unwrap_or_default(),
+        index: index_status(services, std::time::Instant::now()),
+    }
+}
+
+/// `kludge server status`'s index line: the status row's notice, else
+/// whether every root is current (store reads: this runs on a control
+/// connection's thread, never a session's).
+fn index_status(services: &Services, now: std::time::Instant) -> String {
+    if let Some(n) = services.index_upgrade.notice(now) {
+        return n;
+    }
+    let roots = services.index.indexed_roots().len();
+    if roots == 0 {
+        return String::new();
+    }
+    match services.index.stale_roots().len() {
+        0 => format!(
+            "index: up to date ({roots} root{})",
+            if roots == 1 { "" } else { "s" }
+        ),
+        n => crate::chat::stale_index_line(n),
     }
 }
 
@@ -617,6 +639,13 @@ pub fn serve() -> color_eyre::Result<()> {
     restrict_socket(&sock_path)?;
 
     let services = startup_services()?;
+    // An older build's index starts upgrading now, not when the first
+    // session attaches (sessions keep it going: retries, the git watch).
+    services.index_upgrade.maybe_start(
+        std::time::Instant::now(),
+        &services.index,
+        services.config().coder.index.watch_git,
+    );
     let registry = Arc::new(Registry::new());
 
     std::fs::write(

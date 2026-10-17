@@ -11,23 +11,44 @@
 //! has one definition there (an ambiguous name makes no edge), across
 //! repos only for a name unique in the whole index and at least six
 //! characters long. The enclosing symbol at the identifier's line (or
-//! the file) `uses` it, counted; 200 targets at most per source.
+//! the file) `uses` it, counted; 200 targets at most per source. A name
+//! a run defined anew (or stopped defining) re-runs the pass over the
+//! unchanged files of the repo that mention it (K2: their full-text
+//! rows; every file past [`NEW_NAMES_ALL`] names).
+//!
+//! The repo hub's edges (K2): `dep` from a repo's node (`repo \0 \0`,
+//! [`SymbolId::repo_node`]) to a dependency's (`dep \0 <name> \0`,
+//! [`SymbolId::dep`]), and `depends` repo -> repo when a dependency is
+//! another indexed repo's package.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
+use kludge_storage::KG_CHUNKS_TEXT;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::hub::RepoHub;
 use crate::index::{EDGES_TABLE, Index, NAMES_TABLE, file_prefix, is_target_kind, qualkeys};
+use crate::manifests::normalize;
 use crate::symbols::{Lang, Symbol, lang_of, scan};
 
 /// The edge kind K1 computes: a symbol's code names another symbol.
 pub const USES: &str = "uses";
+/// A repo's node -> a dependency its manifests declare.
+pub const DEP: &str = "dep";
+/// A repo's node -> another indexed repo whose package it depends on.
+pub const DEPENDS: &str = "depends";
 
 /// Cap on the targets one source keeps (the most-used first).
 const MAX_TARGETS: usize = 200;
 /// A name may link across repos only when at least this long.
 const CROSS_REPO_MIN_LEN: usize = 6;
+/// More names new in one run than this: every file of the root gets
+/// the edge pass (a first index does anyway).
+pub(crate) const NEW_NAMES_ALL: usize = 50;
+/// Full-text rows read per new name.
+const NEW_NAME_ROWS: usize = 200;
 
 /// A symbol's id: its repo (canonical root), path and qualname (empty
 /// for the file itself).
@@ -57,6 +78,18 @@ impl SymbolId {
         }
     }
 
+    /// A repo's own node (`repo \0 \0`, a file with no path): where its
+    /// `dep` and `depends` edges start.
+    pub fn repo_node(repo: &str) -> Self {
+        Self::file(repo, "")
+    }
+
+    /// A dependency's node (`dep \0 <name> \0`): `edges_in` on it lists
+    /// the repos declaring it.
+    pub fn dep(name: &str) -> Self {
+        Self::file("dep", name)
+    }
+
     fn key(&self) -> String {
         format!("{}\0{}\0{}", self.repo, self.path, self.qualname)
     }
@@ -84,6 +117,14 @@ fn out_key(src: &SymbolId, kind: &str, dst: &SymbolId) -> Vec<u8> {
 
 fn in_key(src: &SymbolId, kind: &str, dst: &SymbolId) -> Vec<u8> {
     format!("in\0{}\0{kind}\0{}", dst.key(), src.key()).into_bytes()
+}
+
+fn edge_value(w: u32, repo: &str) -> Vec<u8> {
+    serde_json::to_vec(&EdgeValue {
+        w,
+        repo: repo.to_string(),
+    })
+    .unwrap_or_default()
 }
 
 /// `(dir, first, kind, second)` of an edge row's key.
@@ -166,49 +207,151 @@ impl Index {
 
     /// The edges of `changed` files (`(abs, rel)` under `repo`): each
     /// file's old out-edges go, an in-edge to a symbol the file no
-    /// longer has goes, then the new ones are written. Returns how many.
+    /// longer has goes, then the new ones are written. Then the names in
+    /// `touched` (defined anew this run, or no longer defined where they
+    /// were) that now name one definition in the repo: the unchanged
+    /// files mentioning one (its full-text rows; every file of `files`
+    /// past [`NEW_NAMES_ALL`] names) get the same pass, so their edges
+    /// into a new symbol appear without them changing. Returns how many
+    /// edges were written.
     pub(crate) fn update_edges(
         &self,
         repo: &str,
-        changed: &[(std::path::PathBuf, String)],
+        changed: &[(PathBuf, String)],
+        touched: &HashSet<String>,
+        files: &dyn Fn() -> Vec<String>,
     ) -> Result<usize, String> {
-        if changed.is_empty() {
+        if changed.is_empty() && touched.is_empty() {
             return Ok(0);
         }
         let names = self.name_map()?;
         let mut written = 0;
         for (abs, rel) in changed {
-            let Ok(text) = std::fs::read_to_string(abs) else {
-                continue;
-            };
-            let lang = lang_of(std::path::Path::new(rel));
-            let symbols = lang.map(|l| scan(repo, rel, &text, l)).unwrap_or_default();
-            let ids: Vec<SymbolId> = qualkeys(&symbols)
-                .into_iter()
-                .map(|q| SymbolId {
-                    repo: repo.to_string(),
-                    path: rel.clone(),
-                    qualname: q,
-                })
-                .collect();
-            self.drop_old_edges(repo, rel, &ids)?;
-            let edges = file_edges(repo, rel, &text, lang, &symbols, &ids, &names);
-            let mut rows = Vec::with_capacity(edges.len() * 2);
-            for (src, dst, w) in &edges {
-                let v = |r: &str| {
-                    serde_json::to_vec(&EdgeValue {
-                        w: *w,
-                        repo: r.to_string(),
-                    })
-                    .unwrap_or_default()
-                };
-                rows.push((out_key(src, USES, dst), v(&dst.repo)));
-                rows.push((in_key(src, USES, dst), v(&src.repo)));
+            written += self.file_edge_pass(repo, abs, rel, &names)?;
+        }
+        let fresh: Vec<&String> = touched
+            .iter()
+            .filter(|n| n.len() >= 3 && !is_noise(n))
+            .filter(|n| {
+                names
+                    .get(n.as_str())
+                    .is_some_and(|d| d.iter().filter(|x| x.repo == repo).count() == 1)
+            })
+            .collect();
+        if fresh.is_empty() {
+            return Ok(written);
+        }
+        let done: HashSet<&str> = changed.iter().map(|(_, r)| r.as_str()).collect();
+        let mut again: BTreeSet<String> = BTreeSet::new();
+        match self.text() {
+            Some(ts) if fresh.len() <= NEW_NAMES_ALL => {
+                for name in fresh {
+                    for t in ts
+                        .search_any(KG_CHUNKS_TEXT, name, NEW_NAME_ROWS)
+                        .unwrap_or_default()
+                    {
+                        if let Some((_, h)) = self.chunk_hit(&t.id)
+                            && h.repo_root == repo
+                            && !done.contains(h.path.as_str())
+                        {
+                            again.insert(h.path);
+                        }
+                    }
+                }
             }
-            self.kv.put_many(EDGES_TABLE, &rows)?;
-            written += edges.len();
+            _ => again.extend(files().into_iter().filter(|f| !done.contains(f.as_str()))),
+        }
+        let root = Path::new(repo);
+        for rel in again {
+            written += self.file_edge_pass(repo, &root.join(&rel), &rel, &names)?;
         }
         Ok(written)
+    }
+
+    /// One file's edge pass: read it, scan it, replace its edges.
+    fn file_edge_pass(
+        &self,
+        repo: &str,
+        abs: &Path,
+        rel: &str,
+        names: &HashMap<String, Vec<SymbolId>>,
+    ) -> Result<usize, String> {
+        let Ok(text) = std::fs::read_to_string(abs) else {
+            return Ok(0);
+        };
+        let lang = lang_of(Path::new(rel));
+        let symbols = lang.map(|l| scan(repo, rel, &text, l)).unwrap_or_default();
+        let ids: Vec<SymbolId> = qualkeys(&symbols)
+            .into_iter()
+            .map(|q| SymbolId {
+                repo: repo.to_string(),
+                path: rel.to_string(),
+                qualname: q,
+            })
+            .collect();
+        self.drop_old_edges(repo, rel, &ids)?;
+        let edges = file_edges(repo, rel, &text, lang, &symbols, &ids, names);
+        let mut rows = Vec::with_capacity(edges.len() * 2);
+        for (src, dst, w) in &edges {
+            rows.push((out_key(src, USES, dst), edge_value(*w, &dst.repo)));
+            rows.push((in_key(src, USES, dst), edge_value(*w, &src.repo)));
+        }
+        self.kv.put_many(EDGES_TABLE, &rows)?;
+        Ok(edges.len())
+    }
+
+    /// Replace a repo's hub edges: `dep` to each dependency its
+    /// manifests declare, `depends` to (and from) every other indexed
+    /// repo whose package a dependency names (names compared
+    /// normalised: case, `_` / `.` as `-`).
+    pub(crate) fn write_repo_edges(&self, hub: &RepoHub) -> Result<(), String> {
+        self.clear_edges_for_file(&hub.root, "")?;
+        let me = SymbolId::repo_node(&hub.root);
+        let mut rows = Vec::new();
+        let mut edge = |src: &SymbolId, kind: &str, dst: &SymbolId| {
+            rows.push((out_key(src, kind, dst), edge_value(1, &dst.repo)));
+            rows.push((in_key(src, kind, dst), edge_value(1, &src.repo)));
+        };
+        let mut seen = HashSet::new();
+        for d in &hub.deps {
+            if seen.insert(d.name.as_str()) {
+                edge(&me, DEP, &SymbolId::dep(&d.name));
+            }
+        }
+        let mine: HashSet<String> = hub.deps.iter().map(|d| normalize(&d.name)).collect();
+        let my_pkg = hub.package.as_deref().map(normalize);
+        for other in self.hubs() {
+            if other.root == hub.root {
+                continue;
+            }
+            let them = SymbolId::repo_node(&other.root);
+            if other
+                .package
+                .as_deref()
+                .is_some_and(|p| mine.contains(&normalize(p)))
+            {
+                edge(&me, DEPENDS, &them);
+            }
+            if my_pkg
+                .as_ref()
+                .is_some_and(|p| other.deps.iter().any(|d| normalize(&d.name) == *p))
+            {
+                edge(&them, DEPENDS, &me);
+            }
+        }
+        self.kv.put_many(EDGES_TABLE, &rows)?;
+        Ok(())
+    }
+
+    /// Every `depends` edge between indexed repos, by source root.
+    pub fn depends_edges(&self) -> Vec<Edge> {
+        let mut out: Vec<Edge> = self
+            .hubs()
+            .iter()
+            .flat_map(|h| self.edges_out(&SymbolId::repo_node(&h.root), DEPENDS))
+            .collect();
+        out.sort_by(|a, b| a.src.cmp(&b.src).then_with(|| a.dst.cmp(&b.dst)));
+        out
     }
 
     /// Before a changed file's new edges: its out-edges (both rows) and
@@ -692,6 +835,73 @@ mod tests {
         ix.index_repo(&r).unwrap();
         assert!(ix.edges_out(&main, USES).is_empty());
         assert!(ix.edges_in(&unused, USES).is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// K2 1b: `a.py` calls `load_user` before anything defines it; a
+    /// later run adds `b.py` with the definition, and the edge from the
+    /// unchanged `a.py` appears. Removing the definition again drops it.
+    #[test]
+    fn a_new_symbol_gets_edges_from_unchanged_files() {
+        let (ix, _db) = index();
+        let r = repo(
+            "newname",
+            &[
+                ("a.py", "def main():\n    return load_user(1)\n"),
+                ("c.py", "def other():\n    return 2\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        let root = canonical_root(&r).display().to_string();
+        let main = SymbolId {
+            repo: root.clone(),
+            path: "a.py".into(),
+            qualname: "main".into(),
+        };
+        assert!(
+            ix.edges_out(&main, USES).is_empty(),
+            "nothing defines it yet"
+        );
+        write(&r, &[("b.py", "def load_user(uid):\n    return uid\n")]);
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 1, "only b.py was cut: {s:?}");
+        let out = ix.edges_out(&main, USES);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(
+            out[0].dst,
+            SymbolId {
+                repo: root.clone(),
+                path: "b.py".into(),
+                qualname: "load_user".into(),
+            }
+        );
+        assert_eq!(s.edges, 1, "{s:?}");
+        // The definition goes: so does the edge into it.
+        std::fs::remove_file(r.join("b.py")).unwrap();
+        ix.index_repo(&r).unwrap();
+        assert!(ix.edges_out(&main, USES).is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// More new names than the full-text lookup is worth: every file of
+    /// the root gets the pass.
+    #[test]
+    fn many_new_names_re_run_every_file() {
+        let (ix, _db) = index();
+        let calls: String = (0..60).map(|i| format!("    fn_{i:02}_x()\n")).collect();
+        let r = repo("manynames", &[("a.py", &format!("def main():\n{calls}"))]);
+        ix.index_repo(&r).unwrap();
+        let defs: String = (0..60)
+            .map(|i| format!("def fn_{i:02}_x():\n    pass\n\n"))
+            .collect();
+        write(&r, &[("b.py", &defs)]);
+        ix.index_repo(&r).unwrap();
+        let main = SymbolId {
+            repo: canonical_root(&r).display().to_string(),
+            path: "a.py".into(),
+            qualname: "main".into(),
+        };
+        assert_eq!(ix.edges_out(&main, USES).len(), 60);
         let _ = std::fs::remove_dir_all(r);
     }
 

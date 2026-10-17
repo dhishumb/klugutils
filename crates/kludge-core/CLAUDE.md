@@ -868,6 +868,72 @@ A), `a_switch_to_an_attached_session_is_refused`,
 `probe_switcher_open_with_20_sessions` (PROBE), the glyph guard's
 `session-switch` screen.
 
+## The index's upgrade pass and git watch (`index_upgrade.rs`, 5.1)
+
+`Services::index_upgrade: Arc<IndexUpgrade>` - one per server, the
+`UpdateCheck` shape. `IndexUpgrade::new(on_run_done: RunHook)` (`RunHook
+= Arc<dyn Fn(&Index) + Send + Sync>`, called on the worker after every
+root it runs; `Services` passes a no-op today - the Notes hub notes go
+there; `hook()` hands it to the `KgIndex` handler and `!index`
+(`ChatPane::set_index_hook`, run on `!index`'s worker), so every manual
+run calls it too). Every session's `poll_async` calls `maybe_start(now,
+&index, [coder.index] watch_git)`: one lock when nothing is due.
+
+- **Upgrade.** Once a minute (`RETRY`, the injected clock; never while
+  a worker runs) `Index::stale_roots()` (off the state lock): empty ->
+  nothing (a waiting line clears); `embedder().unavailable_reason()`
+  -> `index: upgrade waiting - <reason>`, no run, again a minute later;
+  else the roots are queued as one batch (`Upgrade` when the index is
+  an older build's or a stale root is an indexed one, else `NewRoot`:
+  configured roots never indexed).
+- **Git watch.** Every `WATCH_EVERY` (30 s) each indexed root's
+  `Index::watch_targets` are stat'ed (`.git/HEAD`, the ref it names,
+  `packed-refs`); the first poll records, a change marks the root and,
+  `DEBOUNCE` (5 s) after it was seen, queues it (`Branch`). Never on a
+  file save (the chat's file watcher is separate).
+- **The worker**, `kludge-index-upgrade`: drains the queue (deduped by
+  root), `index.index_repo(root)` each (holding that root's lock, so a
+  `kludge kg index` / `!index` at the same time waits), the hook after
+  each, a log line each; when the queue is empty the batch's line.
+- **The line** (`notice(now)`), in the status row's update slot (the
+  update notice wins; `poll_async` reads it into `App::index_notice`
+  and repaints when it changes, so the row is still pure):
+  `index: upgrading to 5.1 - 2 of 5 repos (api)` /
+  `index: indexing new roots - 1 of 2 (api)` / `index: re-indexing api
+  (branch changed)` while it runs; `index upgraded to 5.1 (5 repos, 2m
+  10s)` / `index: indexed 2 new roots (..)` for `DONE_SHOWN` (30 s)
+  after; `index: upgrade waiting - <reason>` (also when a root failed).
+  `kludge server status` prints it (`ServerStatus::index`, protocol 15;
+  else `index: up to date (N roots)`, or the stale line).
+- **Off in tests**: `IndexUpgrade::new` under `cfg(test)` never starts
+  (no test session re-indexes behind its test); `live()` runs.
+- The chat's line while `needs_rebuild()` is
+  `chat::stale_index_line(Index::outdated_root_count())` (`index:
+  upgrading in the background (N repos left) - results may be partial
+  until it ends`; `STALE_INDEX_PREFIX`), on `!search` (store reads only
+  under the lock), `!index`, `kludge kg search` / `index` / `roots`.
+
+Tests (`index_upgrade::tests`, a temp store, a gated `HashEmbedder`):
+`a_version_5_store_upgrades_once_in_the_background` (two indexed roots
+at "5" and a configured one: one claim, no second claim while the gate
+holds the run, every root at "6" with its hub, the hook three times, the
+notices in order, the line gone after 30 s), `an_unavailable_embedder_
+waits_and_an_empty_store_claims_nothing`, `a_branch_change_re_indexes_
+the_root_once`; `app::session_switch_tests::the_index_notice_shares_
+the_update_slot`.
+
+`kg_cmd.rs` also has `hub [<root>|--all] [--json]` (`hub_out`: name,
+root, package, counts, languages, layout, entry points, dependencies,
+`depends on:` / `depended on by:` from the `depends` edges; JSON the
+`RepoHub`, an array for `--all`; a root never indexed is a note and
+exit 1), `deps [--json]` (`deps_out`: `api -> web  (/r/api -> /r/web)`)
+and `links <repo:path#sym> [--json]` (`links_out` over
+`notes/code_links`: rows with the path by suffix, the repo - a link
+written without one matches any - and the symbol, or every link into
+the file; `title  (line n)  id  -> [[target]]`; `parse_code_target`).
+Tests: `kg_cmd::tests::hub_deps_and_links_parse`,
+`hub_and_deps_over_two_repos`, `links_read_the_code_link_table`.
+
 ## Update check (`update_check.rs`)
 
 `Services::update: Arc<UpdateCheck>` - one per server. Every session's
