@@ -571,13 +571,28 @@ appends what `DapTrace::lines_since(dap_trace_seen)` reports to both
 (`append_log`: only the new lines, never in `render`): the protocol
 view every line, the console what the pure `console_line(raw) ->
 Option<(ConsoleKind, &str)>` keeps, as `kind.lead() + body`, with
-`dap_console_kinds` (one per row, trimmed with the doc) for the row
-painter's colours. Console mapping: `.. stdout` plain (any unknown
+`dap_console_rows: Vec<ConsoleRow { kind, segs }>` (one per row,
+trimmed with the doc) for the row painter. **Colours (5.0.2)**: a trace
+line keeps the program's SGR sequences (`kludge_dap::clean_output`);
+`console_row(kind, body)` runs `kludge_dap::sgr_segments` on a body
+with an `ESC` (others are copied: `bytes().any(|b| b == 0x1b)`), so the
+doc gets the plain text (search, copy and `cut` see it) and `segs` the
+byte ranges (shifted by the lead) as `ratatui::Style`s (`ansi_style`:
+named 0..7 `Black .. Gray`, 8..15 `DarkGray .. White`, `Index(n)`
+`Indexed(n)`, `Rgb`; bold / dim / italic / underline / reverse);
+`ConsoleRow::paint` is the row's `kind.style()` patched by each range,
+gaps at the base (stderr stays red where the program set no colour). The
+protocol view's lines are appended with their SGR removed
+(`protocol_line`). Neither doc ever holds an `ESC`: cells go to every
+attached client as they are. Console mapping: `.. stdout` plain (any unknown
 category too), `.. stderr` / `!! stderr` LightRed, `.. console` /
 `.. importa(nt)` LightMagenta, `.. telemet(ry)` dropped; `!! note` ->
 `-- body` DarkGray, except `> expr` (LightCyan) and `= expr -> value`
 (plain); `!! value` (a REPL answer, `DapTrace::log_value`) plain; `!!
-error` -> `!! body` LightRed; `>>` / `<<` left out. Run events the
+error` -> `!! body` LightRed; `>>` / `<<` and `!! debug` (housekeeping:
+the manager's every line, the editor's `Initialized` / `flushing N
+breakpoint(s)` / `dispatching configurationDone`, `DapTrace::log_debug`)
+left out - the protocol view colours `!! debug` like `!! note`. Run events the
 console names (notes): `launched <name> (<program> | module m)` /
 `attaching to ...` (`dap_note_launch`), `stopped: <reason> at
 <file>:<line>` (`dap_note_stop`; a stop without a location waits in
@@ -609,12 +624,16 @@ how to use it (`DAP_PANEL_ANNOUNCE`). Here: `EDITOR_DAP_OUTPUT_HERE`
 Tests (`dap_panel_tests`): `the_output_pane_answers_the_viewer_vocabulary`
 (both views, `t`), `the_console_shows_the_programs_output` (the mapping
 through the tab, colours, a wrapped 300-column line, `End` / `Home`),
+`the_console_keeps_the_programs_colours` (plain doc text, the cells'
+colours across lines, `38;5`, `48;2`, the stderr base, `yy` plain),
+`housekeeping_stays_out_of_the_console`,
 `a_burst_past_the_ring_rebuilds_the_output`,
 `the_console_trims_its_oldest_lines`, `hiding_the_panel_drops_its_focus`,
 `the_title_reads_in_a_narrow_pane`,
 `narrow_terminals_get_fewer_columns`, `equals_and_minus_resize_the_panel`,
 `launch_announces_the_panel_keys`, `help_here_lists_the_debug_panel_keys`,
-`debug_output_append_and_render_cost` (PROBE); `dap_console::tests`
+`debug_output_append_and_render_cost` (PROBE, with an every-line-coloured
+variant since 5.0.2); `dap_console::tests`
 (`console_line_maps_each_kind`, `the_trace_and_the_mapping_agree`);
 glyph screens `editor:debug-output` (also `@200x40`, `@70x40`,
 `@90x40`), `editor:debug-protocol` (also `@200x40`),

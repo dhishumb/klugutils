@@ -6,6 +6,48 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.2] — 2026-10-16
+
+**5.0.2** (patch): the debug console keeps the program's colours, and
+the debugger's housekeeping leaves it.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.0.2 && ./scripts/install.sh
+--upgrade && kludge server restart`. No store or config change.
+
+### Added
+
+- **The debug console shows the program's colours.** ANSI colour codes
+  (the 16 named colours, the 256 palette, true colour, bold / dim /
+  italic / underline / reverse) become cell styles over the row's own
+  colour, as VS Code's Debug Console does: a coloured banner, a log
+  level in yellow, a `rich` table. A colour left open across lines, or
+  across two output events, carries. Cursor moves, titles and other
+  escapes are still dropped, and no pane cell ever holds an escape
+  (`kludge_dap::ansi`: `clean_output` keeps SGR only, `sgr_segments`
+  turns a line into plain text plus styled ranges). The trace file keeps
+  the colour bytes (`less -R`). Plain rows cost nothing extra; coloured
+  rows about 1% (PROBE 314-317 us per line vs 311-314).
+- **`!! debug` trace lines**: the manager's and the editor's bookkeeping
+  (`session start`, `initialize sent`, `kludge-dap manager init`,
+  `flushing N breakpoint(s)`, `dispatching configurationDone`) are
+  housekeeping now - the protocol view shows them, the console does not.
+  The console is the program's output, the run notes, the REPL and
+  errors.
+- A failed start says why in the console: no adapter output to read a
+  listen address from, the adapter stopping before printing it, or a
+  refused `initialize` / `launch` / `attach` (`dap: launch failed:
+  <message>`).
+
+### Fixed
+
+- Output of one category that was still waiting for its newline when
+  another category's output arrived was logged with its escapes intact
+  (5.0.1); it is cleaned like every other line now.
+- A line started over by a carriage return kept no colour; the colour
+  in force is put back.
+
 ## [5.0.1] — 2026-10-16
 
 **5.0.1** (patch): the first day on the debugger at work, folded back

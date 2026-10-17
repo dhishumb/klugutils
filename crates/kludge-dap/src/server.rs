@@ -354,13 +354,13 @@ pub fn spawn_reader(
                     }
                 }
                 Ok(None) => {
-                    trace.log_note(&format!(
+                    trace.log_debug(&format!(
                         "adapter stdout closed (EOF) [session {session_id}]"
                     ));
                     break;
                 }
                 Err(e) => {
-                    trace.log_note(&format!(
+                    trace.log_debug(&format!(
                         "read error [session {session_id}]: {e}"
                     ));
                     break;

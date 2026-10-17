@@ -5301,7 +5301,7 @@ mod glyph_guard_tests {
         let buf = snapshot(&mut app, W, H);
         assert!(
             screen_text(&buf).contains("debug | idle | protocol | t console")
-                && screen_text(&buf).contains("!! note    kludge-dap manager init"),
+                && screen_text(&buf).contains("!! debug   kludge-dap manager init"),
             "{}",
             screen_text(&buf)
         );

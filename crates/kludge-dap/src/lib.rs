@@ -11,6 +11,7 @@
 //! messages we actually use directly rather than pulling in a
 //! third-party DAP crate.
 
+mod ansi;
 mod config;
 mod manager;
 mod protocol;
@@ -27,4 +28,5 @@ pub use manager::{
     ResolvedBreakpoint, Scope, StackFrame, Thread, Variable, debugpy_note,
 };
 pub use protocol::StoppedReason;
-pub use trace::{DapTrace, PREFIX_COLS as TRACE_PREFIX_COLS, TraceTail, clean_output};
+pub use ansi::{AnsiColor, AnsiStyle, clean_output, plain_output, sgr_segments};
+pub use trace::{DapTrace, PREFIX_COLS as TRACE_PREFIX_COLS, TraceTail};

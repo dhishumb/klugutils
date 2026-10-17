@@ -5,6 +5,13 @@
 //! and `>>` / `<<` prefixes. `t` in the focused pane switches. Both are
 //! read-only viewers (`ViewerPane`, wrapped), fed in `poll` from the same
 //! `DapTrace::lines_since` tail - only the new lines, never in `render`.
+//!
+//! The program's colours (5.0.2): a trace line keeps its SGR sequences;
+//! the console's doc gets the plain text (search, copy and `cut` see
+//! plain text) and [`ConsoleRow::segs`] the styled ranges, painted over
+//! the row's kind colour; the protocol view's lines lose them. No cell
+//! ever holds an escape: the cells go to every attached client as they
+//! are.
 
 use super::*;
 
@@ -84,9 +91,134 @@ impl ConsoleKind {
     }
 }
 
+/// A console row: its kind (the base colour) and the program's own
+/// colours over the row's text - byte ranges, empty for a row with no
+/// SGR (most rows).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConsoleRow {
+    pub(crate) kind: ConsoleKind,
+    pub(crate) segs: Vec<(usize, usize, Style)>,
+}
+
+impl ConsoleRow {
+    /// The row's colours over `text` (its doc line): the kind's style,
+    /// patched by each of the program's ranges; ranges covering the line.
+    pub(crate) fn paint(&self, text: &str) -> Vec<(usize, usize, Style)> {
+        let base = self.kind.style();
+        if self.segs.is_empty() {
+            return vec![(0, text.len(), base)];
+        }
+        let mut out = Vec::with_capacity(self.segs.len() * 2 + 1);
+        let mut at = 0;
+        for &(s, e, style) in &self.segs {
+            let (s, e) = (s.min(text.len()), e.min(text.len()));
+            if s < at || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+                continue;
+            }
+            if s > at {
+                out.push((at, s, base));
+            }
+            if e > s {
+                out.push((s, e, base.patch(style)));
+            }
+            at = e;
+        }
+        if at < text.len() {
+            out.push((at, text.len(), base));
+        }
+        out
+    }
+}
+
+/// An SGR colour as ratatui's: the 16 named ones by their ANSI number
+/// (7 is ratatui's `Gray`, 8 `DarkGray`, 15 `White`), the palette and
+/// true colour as they are.
+fn ansi_color(c: kludge_dap::AnsiColor) -> Color {
+    use kludge_dap::AnsiColor;
+    match c {
+        AnsiColor::Named(n) => match n {
+            0 => Color::Black,
+            1 => Color::Red,
+            2 => Color::Green,
+            3 => Color::Yellow,
+            4 => Color::Blue,
+            5 => Color::Magenta,
+            6 => Color::Cyan,
+            7 => Color::Gray,
+            8 => Color::DarkGray,
+            9 => Color::LightRed,
+            10 => Color::LightGreen,
+            11 => Color::LightYellow,
+            12 => Color::LightBlue,
+            13 => Color::LightMagenta,
+            14 => Color::LightCyan,
+            _ => Color::White,
+        },
+        AnsiColor::Index(n) => Color::Indexed(n),
+        AnsiColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+/// An SGR style as a ratatui patch (only what the program set).
+pub(crate) fn ansi_style(a: &kludge_dap::AnsiStyle) -> Style {
+    let mut style = Style::default();
+    if let Some(fg) = a.fg {
+        style = style.fg(ansi_color(fg));
+    }
+    if let Some(bg) = a.bg {
+        style = style.bg(ansi_color(bg));
+    }
+    for (on, m) in [
+        (a.bold, Modifier::BOLD),
+        (a.dim, Modifier::DIM),
+        (a.italic, Modifier::ITALIC),
+        (a.underline, Modifier::UNDERLINED),
+        (a.reverse, Modifier::REVERSED),
+    ] {
+        if on {
+            style = style.add_modifier(m);
+        }
+    }
+    style
+}
+
+/// A console line for `body` of `kind`: the text the doc gets (the lead
+/// and the plain body) and its row. A body with no `ESC` is copied as it
+/// is.
+pub(crate) fn console_row(kind: ConsoleKind, body: &str) -> (String, ConsoleRow) {
+    let lead = kind.lead();
+    if !body.bytes().any(|b| b == 0x1b) {
+        return (
+            format!("{lead}{body}"),
+            ConsoleRow {
+                kind,
+                segs: Vec::new(),
+            },
+        );
+    }
+    let (plain, segs) = kludge_dap::sgr_segments(body);
+    let n = lead.len();
+    let segs = segs
+        .iter()
+        .map(|(s, e, a)| (s + n, e + n, ansi_style(a)))
+        .collect();
+    (format!("{lead}{plain}"), ConsoleRow { kind, segs })
+}
+
+/// A trace line for the protocol view: its SGR (and any other escape)
+/// removed, so no cell carries one; borrowed when it has none.
+fn protocol_line(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.bytes().any(|b| b == 0x1b) {
+        std::borrow::Cow::Owned(kludge_dap::sgr_segments(raw).0)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
 /// One trace line (`[HH:MM:SS.mmm] <prefix, 10 columns> <body>`) as the
 /// console shows it: its kind and the body, or `None` for what the
-/// console leaves out (`>>` / `<<` protocol lines, telemetry).
+/// console leaves out (`>>` / `<<` protocol lines, `!! debug`
+/// housekeeping, telemetry).
 pub(crate) fn console_line(raw: &str) -> Option<(ConsoleKind, &str)> {
     let after = raw.strip_prefix('[')?;
     let after = &after[after.find("] ")? + 2..];
@@ -109,6 +241,7 @@ pub(crate) fn console_line(raw: &str) -> Option<(ConsoleKind, &str)> {
         "!! value" => Some((ConsoleKind::Value, body)),
         "!! error" => Some((ConsoleKind::Error, body)),
         "!! stderr" => Some((ConsoleKind::Stderr, body)),
+        "!! debug" => None,
         _ => None,
     }
 }
@@ -123,7 +256,7 @@ pub(crate) fn dap_log_pane(doc: JsonDoc) -> ViewerPane {
 /// Append `lines` to a view (only the new ones: O(new lines)); `rebuild`
 /// replaces it (the ring dropped lines it never saw). Past `max` the
 /// oldest go, down to `keep`, while nothing is selected or half typed;
-/// `kinds` (the console's per-row kinds) is trimmed with the doc. The
+/// `rows` (the console's per-row kinds and colours) is trimmed with the doc. The
 /// cursor follows the tail while `follow`.
 #[allow(clippy::too_many_arguments)]
 fn append_log(
@@ -133,12 +266,12 @@ fn append_log(
     rebuild: bool,
     max: usize,
     keep: usize,
-    mut kinds: Option<(&mut Vec<ConsoleKind>, Vec<ConsoleKind>)>,
+    mut rows: Option<(&mut Vec<ConsoleRow>, Vec<ConsoleRow>)>,
 ) {
     if rebuild {
         *pane = dap_log_pane(JsonDoc::plain(lines.join("\n"), "log"));
         *follow = true;
-        if let Some((k, new)) = kinds.as_mut() {
+        if let Some((k, new)) = rows.as_mut() {
             **k = std::mem::take(new);
         }
     } else {
@@ -154,7 +287,7 @@ fn append_log(
             add.push_str(line);
         }
         doc.append(&add);
-        if let Some((k, new)) = kinds.as_mut() {
+        if let Some((k, new)) = rows.as_mut() {
             k.append(new);
         }
     }
@@ -168,7 +301,7 @@ fn append_log(
         pane.view.cursor = cursor.saturating_sub(drop);
         pane.view.top = top.saturating_sub(drop);
         pane.view.keys.col = col;
-        if let Some((k, _)) = kinds.as_mut() {
+        if let Some((k, _)) = rows.as_mut() {
             k.drain(..drop.min(k.len()));
         }
     }
@@ -189,7 +322,8 @@ impl EditorTab {
 
     /// Bring the trace's new lines into both views (from `poll`, never
     /// `render`): the protocol view takes every line, the console the
-    /// ones [`console_line`] keeps, with their kinds. Output waiting for
+    /// ones [`console_line`] keeps, with their kinds and colours
+    /// ([`console_row`]); neither doc gets an escape. Output waiting for
     /// its newline longer than `DAP_PARTIAL_WAIT` is logged first.
     pub(crate) fn sync_dap_output(&mut self) -> bool {
         let Some(dap) = self.dap.as_ref() else {
@@ -203,17 +337,29 @@ impl EditorTab {
         }
         self.dap_trace_seen = tail.total;
         let mut console = Vec::new();
-        let mut kinds = Vec::new();
+        let mut rows = Vec::new();
         for raw in &tail.lines {
             if let Some((kind, body)) = console_line(raw) {
-                console.push(format!("{}{body}", kind.lead()));
-                kinds.push(kind);
+                let (line, row) = console_row(kind, body);
+                console.push(line);
+                rows.push(row);
             }
         }
+        let protocol: std::borrow::Cow<'_, [String]> =
+            if tail.lines.iter().any(|l| l.bytes().any(|b| b == 0x1b)) {
+                std::borrow::Cow::Owned(
+                    tail.lines
+                        .iter()
+                        .map(|l| protocol_line(l).into_owned())
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(&tail.lines)
+            };
         append_log(
             &mut self.dap_output,
             &mut self.dap_output_follow,
-            &tail.lines,
+            &protocol,
             tail.dropped,
             DAP_OUTPUT_MAX_LINES,
             DAP_OUTPUT_KEEP_LINES,
@@ -226,7 +372,7 @@ impl EditorTab {
             tail.dropped,
             DAP_CONSOLE_MAX_LINES,
             DAP_CONSOLE_KEEP_LINES,
-            Some((&mut self.dap_console_kinds, kinds)),
+            Some((&mut self.dap_console_rows, rows)),
         );
         true
     }
@@ -322,15 +468,15 @@ impl EditorTab {
         let keys = focused && repl.is_none();
         match self.dap_view {
             DapView::Console => {
-                let kinds = &self.dap_console_kinds;
+                let rows = &self.dap_console_rows;
                 self.dap_console.render(
                     frame,
                     inner,
                     keys,
                     false,
-                    Some(&|row, text| {
-                        let style = kinds.get(row).map_or(Style::default(), |k| k.style());
-                        vec![(0, text.len(), style)]
+                    Some(&|row, text| match rows.get(row) {
+                        Some(r) => r.paint(text),
+                        None => vec![(0, text.len(), Style::default())],
                     }),
                 );
             }
@@ -506,6 +652,8 @@ mod tests {
                 raw("!! stderr ", "adapter noise"),
                 Some((Stderr, "adapter noise")),
             ),
+            (raw("!! debug  ", "initialize sent"), None),
+            (raw("!! debug  ", "> not a repl line"), None),
             (raw(">>        ", "{\"seq\":1}"), None),
             (raw("<<        ", "{\"seq\":2}"), None),
             ("not a trace line".to_string(), None),

@@ -45,7 +45,7 @@ fn fixture_with(name: &str, debug_doc: &str, config: Config) -> Fx {
     tab.poll();
     tab.dap_output = dap_log_pane(JsonDoc::empty("log"));
     tab.dap_console = dap_log_pane(JsonDoc::empty("log"));
-    tab.dap_console_kinds.clear();
+    tab.dap_console_rows.clear();
     Fx {
         tab,
         dap,
@@ -251,7 +251,7 @@ fn the_console_shows_the_programs_output() {
             "!! exception: boom",
         ]
     );
-    assert_eq!(fx.tab.dap_console_kinds.len(), lines.len());
+    assert_eq!(fx.tab.dap_console_rows.len(), lines.len());
     assert_eq!(
         fx.tab.dap_output.doc.lines(),
         7,
@@ -298,6 +298,110 @@ fn the_console_shows_the_programs_output() {
     assert_eq!(fx.tab.dap_console.view.keys.col, 0);
 }
 
+/// The program's colours: the doc's text is plain (search and copy see
+/// plain text), the cells carry the colours - over several lines of one
+/// event (`##` on both rows), `38;5;n`, a `48;2` background - and a
+/// stderr line keeps its red base where the program set no colour.
+#[test]
+fn the_console_keeps_the_programs_colours() {
+    let mut fx = fixture("colours");
+    let t = fx.dap.trace();
+    t.log_output(
+        "stdout",
+        "\x1b[1;32m##\n##\x1b[0m done\n\x1b[38;5;208mo\x1b[48;2;1;2;3mx\x1b[0m\n",
+    );
+    t.log_output("stderr", "\x1b[31mred\x1b[0m plain\n");
+    assert!(fx.tab.poll());
+    let pane = &fx.tab.dap_console;
+    let lines: Vec<&str> = (0..pane.doc.lines()).map(|i| pane.doc.line(i)).collect();
+    assert_eq!(lines, ["##", "## done", "ox", "red plain"]);
+    assert!(!fx.tab.dap_console.doc.text.contains('\x1b'));
+    assert!(!fx.tab.dap_output.doc.text.contains('\x1b'));
+    assert!(fx.tab.dap_output.doc.text.contains(".. stdout  ## done"));
+    assert_eq!(fx.tab.dap_console_rows.len(), 4);
+
+    fx.tab.dap_panel_open = true;
+    let mut term = Terminal::new(TestBackend::new(200, 40)).unwrap();
+    term.draw(|f| fx.tab.render(f, f.area())).unwrap();
+    let buf = term.backend().buffer().clone();
+    let rows: Vec<String> = (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+        .collect();
+    assert!(!rows.join("\n").contains('\x1b'));
+    // Where a console line is drawn: its first cell, right of the
+    // pane's border (the first row whose text it is).
+    let at = |line: &str| {
+        let needle = format!("\u{2502}{line} ");
+        let y = rows
+            .iter()
+            .position(|r| r.contains(&needle))
+            .unwrap_or_else(|| panic!("{line:?} not on screen:\n{}", rows.join("\n")));
+        let x = rows[y].find(&needle).unwrap();
+        (rows[y][..x].chars().count() as u16 + 1, y as u16)
+    };
+    let green_bold = |x: u16, y: u16| {
+        let c = &buf[(x, y)];
+        assert_eq!(c.fg, Color::Green, "({x}, {y})");
+        assert!(c.modifier.contains(Modifier::BOLD), "({x}, {y})");
+    };
+    let (x, y) = at("##");
+    green_bold(x, y);
+    green_bold(x + 1, y);
+    let (x, y) = at("## done");
+    green_bold(x, y);
+    green_bold(x + 1, y);
+    let done = &buf[(x + 3, y)];
+    assert_eq!((done.fg, done.modifier), (Color::Reset, Modifier::empty()));
+    let (x, y) = at("ox");
+    assert_eq!(buf[(x, y)].fg, Color::Indexed(208));
+    assert_eq!(buf[(x + 1, y)].fg, Color::Indexed(208));
+    assert_eq!(buf[(x + 1, y)].bg, Color::Rgb(1, 2, 3));
+    assert_eq!(buf[(x, y)].bg, Color::Reset);
+    let (x, y) = at("red plain");
+    assert_eq!(buf[(x, y)].fg, Color::Red);
+    assert_eq!(buf[(x + 4, y)].fg, Color::LightRed, "the stderr base");
+
+    // `y y` on a coloured row copies its plain text.
+    feed(&mut fx.tab, " dt");
+    feed(&mut fx.tab, "gg");
+    feed(&mut fx.tab, "j");
+    feed(&mut fx.tab, "yy");
+    assert_eq!(fx.tab.registers.get(None).trim_end(), "## done");
+}
+
+/// The manager's bookkeeping (`!! debug`) is in the protocol view and
+/// not in the console; a run note is in both.
+#[test]
+fn housekeeping_stays_out_of_the_console() {
+    let mut fx = fixture("debug-lines");
+    // The manager's own start line, from before the fixture emptied the
+    // panes, is a debug line.
+    let first = fx.dap.trace().lines_since(0).lines[0].clone();
+    assert!(
+        first.contains("] !! debug   kludge-dap manager init"),
+        "{first}"
+    );
+    assert_eq!(dap_console::console_line(&first), None);
+    let t = fx.dap.trace();
+    t.log_debug("initialize sent, awaiting response via main loop");
+    t.log_note("launched api (app.py)");
+    assert!(fx.tab.poll());
+    let console: Vec<&str> = (0..fx.tab.dap_console.doc.lines())
+        .map(|i| fx.tab.dap_console.doc.line(i))
+        .collect();
+    assert_eq!(console, ["-- launched api (app.py)"]);
+    let protocol = &fx.tab.dap_output.doc.text;
+    assert!(
+        protocol.contains("!! debug   initialize sent"),
+        "{protocol}"
+    );
+    assert!(protocol.contains("!! note    launched api"), "{protocol}");
+    // Coloured like a note in the protocol view.
+    let line = fx.tab.dap_output.doc.line(0).to_string();
+    let segs = dap_trace_segs(&line);
+    assert_eq!(segs.last().unwrap().2.fg, Some(Color::LightMagenta));
+}
+
 /// More lines than the ring holds between two polls: the views are
 /// rebuilt from the ring and go to the tail.
 #[test]
@@ -314,13 +418,13 @@ fn a_burst_past_the_ring_rebuilds_the_output() {
     assert!(!fx.tab.dap_output.doc.text.contains("first"));
     assert_eq!(fx.doc_line(n - 1), "-- burst 4099");
     assert_eq!(fx.cursor(), n - 1);
-    assert_eq!(fx.tab.dap_console_kinds.len(), n);
+    assert_eq!(fx.tab.dap_console_rows.len(), n);
 }
 
 /// Past 5000 console lines the oldest go (to 4000), the kinds with them.
 /// A program's banner: block and box glyphs reach the console as they
 /// are (the attach probe normalizes them per terminal, not the pane), a
-/// coloured line loses its escapes, a progress bar's carriage returns
+/// coloured line's text is plain (its colour is in the cells), a progress bar's carriage returns
 /// leave its last state; the status line shows the banner's last line.
 #[test]
 fn the_console_shows_a_banner() {
@@ -378,7 +482,7 @@ fn the_console_trims_its_oldest_lines() {
     }
     let n = fx.tab.dap_console.doc.lines();
     assert!((4000..=5000).contains(&n), "{n}");
-    assert_eq!(fx.tab.dap_console_kinds.len(), n);
+    assert_eq!(fx.tab.dap_console_rows.len(), n);
     assert_eq!(fx.tab.dap_console.doc.line(n - 1), "line 5999");
     assert!(fx.tab.dap_output.doc.lines() <= DAP_OUTPUT_MAX_LINES);
 }
@@ -645,7 +749,13 @@ fn debug_output_append_and_render_cost() {
     // protocol line per output event, as an adapter session logs them),
     // 8000 events - past both views' trims - with each view in front;
     // and a 300-column line in every tenth event (wrapped rows).
-    for view in [DapView::Console, DapView::Protocol] {
+    // 5.0.2: the same with every line coloured (`ESC[32m..ESC[0m`).
+    for (view, sgr) in [
+        (DapView::Console, false),
+        (DapView::Protocol, false),
+        (DapView::Console, true),
+        (DapView::Protocol, true),
+    ] {
         let mut fx = fixture("probe-view");
         fx.tab.dap_panel_open = true;
         feed(&mut fx.tab, " dt");
@@ -654,10 +764,15 @@ fn debug_output_append_and_render_cost() {
         let n = 8000u32;
         let t0 = std::time::Instant::now();
         for i in 0..n {
-            let out = if i % 10 == 0 {
-                format!("{i} {long}\n")
+            let text = if i % 10 == 0 {
+                format!("{i} {long}")
             } else {
-                format!("{i} INFO:     127.0.0.1:5000 - \"GET /items HTTP/1.1\" 200 OK\n")
+                format!("{i} INFO:     127.0.0.1:5000 - \"GET /items HTTP/1.1\" 200 OK")
+            };
+            let out = if sgr {
+                format!("\x1b[32m{text}\x1b[0m\n")
+            } else {
+                format!("{text}\n")
             };
             fx.dap.trace().log_note(&format!("{i} {body}"));
             fx.dap.trace().log_output("stdout", &out);
@@ -666,9 +781,15 @@ fn debug_output_append_and_render_cost() {
         }
         let per = t0.elapsed() / n;
         println!(
-            "debug output, {view:?} in front: {n} output events (2 trace lines each), poll + render at 200x40: {per:?} per event (console {} lines, protocol {} lines kept)",
+            "debug output, {view:?} in front{}: {n} output events (2 trace lines each), poll + render at 200x40: {per:?} per event (console {} lines, protocol {} lines kept)",
+            if sgr { ", every line coloured" } else { "" },
             fx.tab.dap_console.doc.lines(),
             fx.tab.dap_output.doc.lines()
+        );
+        assert!(!fx.tab.dap_console.doc.text.contains('\x1b'));
+        assert_eq!(
+            fx.tab.dap_console_rows.iter().any(|r| !r.segs.is_empty()),
+            sgr
         );
         assert_eq!(fx.cursor(), fx.lines() - 1);
         assert!(fx.tab.dap_console.doc.lines() <= dap_console::DAP_CONSOLE_MAX_LINES);

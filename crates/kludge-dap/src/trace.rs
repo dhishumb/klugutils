@@ -13,12 +13,18 @@
 //! >>          outbound (kludge → adapter)
 //! <<          inbound  (adapter → kludge)
 //! !! stderr   adapter's stderr (chunked by line)
-//! !! note     internal note (session start, kill, etc.)
+//! !! note     a run note the editor's console shows (launched, stopped, ...)
+//! !! debug    housekeeping only the protocol view shows (session start,
+//!             initialize sent, breakpoints flushed, ...)
 //! !! error    an error kludge shows the user (an evaluation, an exception)
 //! !! value    a REPL answer (shown plain in the editor's console)
 //! .. stdout   the debuggee's output, by its DAP category (`.. stderr `,
 //!             `.. console`, `.. importa` - cut to the 10 columns)
 //! ```
+//!
+//! A `.. <category>` line keeps the program's colours (SGR sequences,
+//! `crate::ansi`) and stands alone: a style left open by the line (or
+//! the category's output) before is put back at its start.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -26,6 +32,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::ansi::{AnsiStyle, carry_lines, clean_from};
 use crate::protocol::Message;
 
 /// Last N lines of the trace kept in-memory for the editor's
@@ -46,8 +53,32 @@ pub struct DapTrace {
     /// adapter forwards the program's pipe in chunks that cut lines
     /// anywhere (and `print` writes the text and its `\n` apart), so a
     /// line is logged once it is whole - or once it has waited
-    /// ([`DapTrace::flush_partial_output`]).
-    partial: Arc<Mutex<Vec<Partial>>>,
+    /// ([`DapTrace::flush_partial_output`]). Beside it, the style each
+    /// category's output left in force (a colour set in one event and
+    /// reset in a later one).
+    partial: Arc<Mutex<Pending>>,
+}
+
+#[derive(Default)]
+struct Pending {
+    waiting: Vec<Partial>,
+    /// Per category: the SGR state after its last logged line. Reset
+    /// when the session ends (`flush_partial_output(ZERO)`).
+    styles: Vec<(String, AnsiStyle)>,
+}
+
+impl Pending {
+    fn style(&mut self, category: &str) -> &mut AnsiStyle {
+        let at = match self.styles.iter().position(|(c, _)| c == category) {
+            Some(at) => at,
+            None => {
+                self.styles
+                    .push((category.to_string(), AnsiStyle::default()));
+                self.styles.len() - 1
+            }
+        };
+        &mut self.styles[at].1
+    }
 }
 
 struct Partial {
@@ -181,8 +212,16 @@ impl DapTrace {
         }
     }
 
+    /// A run note for the user (launched, stopped, a REPL line): the
+    /// editor's console shows it.
     pub fn log_note(&self, msg: &str) {
         self.log_raw("!! note   ", msg);
+    }
+
+    /// Housekeeping (session start, requests sent, breakpoints flushed):
+    /// the protocol view shows it, the console does not.
+    pub fn log_debug(&self, msg: &str) {
+        self.log_raw("!! debug  ", msg);
     }
 
     /// An error for the user's eyes in the Output pane (a failed
@@ -214,25 +253,26 @@ impl DapTrace {
         let mut whole = String::new();
         {
             let mut p = self.partial.lock().unwrap_or_else(|e| e.into_inner());
-            for w in p.drain(..) {
+            let p = &mut *p;
+            for w in std::mem::take(&mut p.waiting) {
                 if w.category == category {
                     whole = w.text;
                 } else {
-                    self.log_raw(&output_prefix(&w.category), &w.text);
+                    self.log_output_text(p, &w.category, &w.text);
                 }
             }
             whole.push_str(text);
             if let Some(cut) = whole.rfind('\n').map(|i| i + 1)
                 && cut < whole.len()
             {
-                p.push(Partial {
+                p.waiting.push(Partial {
                     category: category.to_string(),
                     text: whole[cut..].to_string(),
                     since: Instant::now(),
                 });
                 whole.truncate(cut);
             } else if !whole.ends_with('\n') {
-                p.push(Partial {
+                p.waiting.push(Partial {
                     category: category.to_string(),
                     text: std::mem::take(&mut whole),
                     since: Instant::now(),
@@ -243,27 +283,40 @@ impl DapTrace {
             }
             // Logged under the lock: two outputs racing keep their order.
             // `lines()` drops the final newline (and keeps a blank line).
-            self.log_raw(&output_prefix(category), &clean_output(&whole));
+            self.log_output_text(p, category, &whole);
         }
+    }
+
+    /// Log one category's whole text: escapes but SGR dropped, and each
+    /// line under the style the line before left (`p.styles`).
+    fn log_output_text(&self, p: &mut Pending, category: &str, text: &str) {
+        let style = p.style(category);
+        let clean = clean_from(text, *style);
+        let body = carry_lines(&clean, style);
+        self.log_raw(&output_prefix(category), &body);
     }
 
     /// Log the output that has waited `older_than` for its newline (a
     /// prompt, a progress line); `Duration::ZERO` logs all of it (the
-    /// session ended). The editor calls it before reading the tail.
+    /// session ended, and the colours each category left in force are
+    /// forgotten). The editor calls it before reading the tail.
     pub fn flush_partial_output(&self, older_than: Duration) {
         let mut p = self.partial.lock().unwrap_or_else(|e| e.into_inner());
-        if p.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let mut i = 0;
-        while i < p.len() {
-            if now.duration_since(p[i].since) >= older_than {
-                let w = p.remove(i);
-                self.log_raw(&output_prefix(&w.category), &clean_output(&w.text));
-            } else {
-                i += 1;
+        let p = &mut *p;
+        if !p.waiting.is_empty() {
+            let now = Instant::now();
+            let mut i = 0;
+            while i < p.waiting.len() {
+                if now.duration_since(p.waiting[i].since) >= older_than {
+                    let w = p.waiting.remove(i);
+                    self.log_output_text(p, &w.category, &w.text);
+                } else {
+                    i += 1;
+                }
             }
+        }
+        if older_than.is_zero() {
+            p.styles.clear();
         }
     }
 
@@ -276,64 +329,6 @@ impl DapTrace {
         let body = serde_json::to_string(msg).unwrap_or_else(|e| format!("<encode error: {e}>"));
         self.log_raw("<<        ", &body);
     }
-}
-
-/// The program's output as text cells can show: ANSI escape sequences
-/// (colours, cursor moves, `OSC` titles) are dropped, a carriage return
-/// not followed by a newline starts its line over (a progress bar's
-/// last state is what stays), and other control characters go; `\n`
-/// and `\t` stay. A line with none of them is returned as it is. The
-/// cells of a pane are sent to every attached client as they are, so an
-/// escape left in would reach their terminals.
-pub fn clean_output(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text
-        .bytes()
-        .any(|b| b < 0x20 && b != b'\n' && b != b'\t' || b == 0x7f)
-    {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
-        match c {
-            '\x1b' => match it.next() {
-                // CSI: parameters and intermediates, then one final byte.
-                Some('[') => {
-                    for n in it.by_ref() {
-                        if ('\x40'..='\x7e').contains(&n) {
-                            break;
-                        }
-                    }
-                }
-                // OSC: up to BEL or ESC \.
-                Some(']') => {
-                    let mut esc = false;
-                    for n in it.by_ref() {
-                        if n == '\x07' || (esc && n == '\\') {
-                            break;
-                        }
-                        esc = n == '\x1b';
-                    }
-                }
-                // A two-character sequence (`ESC (B`, `ESC =`): the
-                // charset ones take one more.
-                Some('(' | ')' | '*' | '+') => {
-                    it.next();
-                }
-                _ => {}
-            },
-            '\r' => {
-                if it.peek() != Some(&'\n') {
-                    let start = out.rfind('\n').map_or(0, |i| i + 1);
-                    out.truncate(start);
-                }
-            }
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// `.. <category>` padded / cut to [`PREFIX_COLS`] characters.
@@ -447,28 +442,101 @@ mod tests {
         }
     }
 
-    /// A coloured banner: the escapes go, the glyphs stay; a progress
-    /// bar's carriage returns leave its last state; a sequence cut across
-    /// two events is still one sequence once the line is whole.
+    /// A coloured banner: the colours stay, every other escape goes, the
+    /// glyphs stay; a progress bar's carriage returns leave its last
+    /// state; a sequence cut across two events is still one sequence once
+    /// the line is whole.
     #[test]
     fn escapes_and_carriage_returns_are_cleaned() {
-        assert!(matches!(
-            clean_output("plain\tline\n"),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        assert_eq!(
-            clean_output("\x1b[1;32m\u{2588}\u{2588} READY\x1b[0m\x1b]0;title\x07 \x1b(B\x1b[2K\x1b[?25l!\n"),
-            "\u{2588}\u{2588} READY !\n"
-        );
-        assert_eq!(clean_output("a\r\nb\n"), "a\nb\n");
-        assert_eq!(clean_output(" 10%\r 50%\r100%\ndone\x07\x08\n"), "100%\ndone\n");
         let t = DapTrace::disabled();
+        t.log_output(
+            "stdout",
+            "\x1b[1;32m\u{2588} READY\x1b[0m\x1b]0;title\x07 \x1b(B\x1b[2K!\n",
+        );
         t.log_output("stdout", "\x1b[3");
         t.log_output("stdout", "1mred\x1b[0m\n");
-        assert_eq!(bodies(&t), [".. stdout  red"]);
-        t.log_output("stderr", "\x1b[33m 42%\r\x1b[33m 99%");
+        t.log_output("stderr", " 10%\r 50%\r100%\ndone\x07\n");
+        assert_eq!(
+            bodies(&t),
+            [
+                ".. stdout  \x1b[1;32m\u{2588} READY\x1b[0m !",
+                ".. stdout  \x1b[31mred\x1b[0m",
+                ".. stderr  100%",
+                ".. stderr  done",
+            ]
+        );
+        // A coloured progress line started over: its colour is kept.
+        t.log_output("stderr", "\x1b[33m 42%\r 99%");
         t.flush_partial_output(Duration::ZERO);
-        assert_eq!(bodies(&t)[1], ".. stderr   99%");
+        let last = bodies(&t).pop().unwrap();
+        assert_eq!(crate::sgr_segments(&last[PREFIX_COLS + 1..]).0, " 99%");
+        let yellow = crate::sgr_segments(&last[PREFIX_COLS + 1..]).1;
+        assert_eq!(yellow.len(), 1, "{last:?}");
+        assert_eq!(yellow[0].2.fg, Some(crate::AnsiColor::Named(3)));
+    }
+
+    /// A colour set on one line and reset lines later: every line in
+    /// between starts with it, so each trace line stands alone.
+    #[test]
+    fn a_colour_carries_across_lines() {
+        let t = DapTrace::disabled();
+        t.log_output("stdout", "\x1b[32m##\n##\n\n##\x1b[0m done\nplain\n");
+        assert_eq!(
+            bodies(&t),
+            [
+                ".. stdout  \x1b[32m##",
+                ".. stdout  \x1b[32m##",
+                ".. stdout  ",
+                ".. stdout  \x1b[32m##\x1b[0m done",
+                ".. stdout  plain",
+            ]
+        );
+    }
+
+    /// The style carries across events of one category (`print(GREEN +
+    /// "x")`, then `print("y" + RESET)`), not into another category, and
+    /// is forgotten when the session ends.
+    #[test]
+    fn a_colour_carries_across_events_of_one_category() {
+        let t = DapTrace::disabled();
+        t.log_output("stdout", "\x1b[32mx\n");
+        t.log_output("stderr", "err\n");
+        t.log_output("stdout", "y\x1b[0m\n");
+        t.log_output("stdout", "z\n");
+        t.log_output("stdout", "\x1b[1mopen\n");
+        t.flush_partial_output(Duration::ZERO);
+        t.log_output("stdout", "after\n");
+        assert_eq!(
+            bodies(&t),
+            [
+                ".. stdout  \x1b[32mx",
+                ".. stderr  err",
+                ".. stdout  \x1b[32my\x1b[0m",
+                ".. stdout  z",
+                ".. stdout  \x1b[1mopen",
+                ".. stdout  after",
+            ]
+        );
+        // A partial line logged early (another category's output came
+        // first) under a colour: the rest of the line, arriving later,
+        // is still under it.
+        t.log_output("stdout", "\x1b[31mhalf");
+        t.log_output("stderr", "e\n");
+        t.log_output("stdout", "rest\x1b[0m\n");
+        let b = bodies(&t);
+        assert_eq!(
+            b[b.len() - 3..],
+            [
+                ".. stdout  \x1b[31mhalf".to_string(),
+                ".. stderr  e".to_string(),
+                ".. stdout  \x1b[31mrest\x1b[0m".to_string(),
+            ]
+        );
+        // Other categories' waiting text is cleaned too.
+        t.log_output("console", "\x1b[2Kc");
+        t.log_output("stdout", "s\n");
+        let b = bodies(&t);
+        assert_eq!(b[b.len() - 2], ".. console c");
     }
 
     /// A piece with no newline waits: another category's output logs it

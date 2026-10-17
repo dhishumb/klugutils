@@ -244,6 +244,42 @@ logs what waited 150 ms before each read (a prompt). `log_value` writes
 `a_partial_line_waits_then_flushes`,
 `exception_info_tests::output_events_are_logged_to_the_trace`.
 
+**Trace prefixes.** `>>` sent, `<<` received, `!! stderr` the adapter
+process's stderr, `!! note` a run note the editor's console shows
+(`log_note`: launched, stopped, `> expr`, `= expr -> value`, exited,
+terminated - all from the editor), `!! debug` housekeeping only the
+protocol view shows (`log_debug`: every line the manager writes -
+`kludge-dap manager init`, `session start | ...`, `initialize sent`,
+`tcp: ...`, handshake failures - and the editor's breakpoint flush),
+`!! error`, `!! value`, `.. <category>`. Every prefix is 10 columns.
+A start that fails without an `output` event still reaches the console:
+the two silent TCP failures and a refused `initialize` / `launch` /
+`attach` (`start_failure_line`: `dap: launch failed: <message>`) go out
+through `emit_output` as stderr lines as well.
+
+**Colours (5.0.2, `ansi.rs`).** `clean_output(text)` keeps **SGR
+sequences only** (`ESC [ <digits ; :> m`) and drops every other CSI /
+OSC / two-byte sequence and control character (`\n` / `\t` stay); `\r`
+not before a newline starts the line over, and the colour in force there
+is put back (`ESC[0m` + the style). `AnsiStyle { fg, bg, bold, dim,
+italic, underline, reverse }` / `AnsiColor::{Named(0..15), Index,
+Rgb}`; `apply(params)` (`0` / empty reset, `1 2 3 4 7`, `22 23 24 27`,
+`30-37 90-97 40-47 100-107 39 49`, `38;5;n` / `48;5;n`, `38;2;r;g;b` /
+`48;2;r;g;b`, unknown ignored), `to_sgr()` (compact, empty for the
+default). `sgr_segments(line) -> (plain, Vec<(start, end, AnsiStyle)>)`
+(non-default styles, adjacent equal ones merged; every escape removed)
+is what the editor paints from; `plain_output` is the status line's
+(no colours). `DapTrace::log_output` cleans the whole text and
+`carry_lines` prepends the style a line inherits (from the line before,
+or the category's last output: `Pending::styles`, next to the waiting
+pieces under one lock; forgotten at `flush_partial_output(ZERO)`, i.e.
+when the session ends), so every trace line stands alone. The file and
+the ring keep the SGR bytes (`less -R`). No ratatui here: the editor
+maps `AnsiStyle`. Tests: `ansi::tests`, `trace::tests::
+escapes_and_carriage_returns_are_cleaned`, `a_colour_carries_across_lines`,
+`a_colour_carries_across_events_of_one_category`,
+`exception_info_tests::a_refused_start_gets_a_console_line`.
+
 **Capabilities, `setVariable`, `evaluateName`.** Right after
 `DapEvent::ExceptionFilters` the actor sends `DapEvent::Capabilities {
 set_variable }` - the `initialize` response's `supportsSetVariable`

@@ -301,13 +301,20 @@ the `debug` document and edit there.
 **Reading the output.** A launch opens the debug panel under the
 buffers, and the status line says how to use it. The Output pane shows
 the **console** first - what VS Code's Debug Console shows: the
-program's stdout as it printed it, its stderr in red, the adapter's own
-messages in magenta, kludge's notes dimmed with a `--` lead (`--
-launched api (app.py)`, `-- stopped: breakpoint at app/main.py:42`,
-`-- exited with code 0`), the REPL's `> expr` and its value, errors led
-by `!!`. `t` in the focused pane switches to the **protocol** view -
-every DAP message as one stamped line (`>>` sent, `<<` received) - and
-back; the title says which view is up (`| console | t protocol |`).
+program's stdout as it printed it, in the program's own colours (a
+coloured banner or log level keeps its colour; a colour set on one line
+holds until the program resets it, across lines and prints), its stderr
+in red where it set no colour, the adapter's own messages in magenta,
+kludge's notes dimmed with a `--` lead (`-- launched api (app.py)`, `--
+stopped: breakpoint at app/main.py:42`, `-- exited with code 0`), the
+REPL's `> expr` and its value, errors led by `!!`. Search and copy see
+the plain text. kludge's housekeeping (session start, requests sent,
+breakpoints flushed) is not in the console; it is in the **protocol**
+view as `!! debug` lines. `t` in the focused pane switches to that view
+- every DAP message as one stamped line (`>>` sent, `<<` received),
+without colours - and back; the title says which view is up (`| console
+| t protocol |`). The trace file (`~/.kludge/dap.log` when `trace` is
+on) keeps the colour codes: `less -R` shows them.
 Long lines wrap, so a log line reads whole. `<leader> d t` gives the
 Output pane the keys: it is a read-only vim view - `h j k l w b e`,
 `0` / `$` and `Home` / `End`, `gg` / `G`, counts, `PgUp` / `PgDn`, `/`

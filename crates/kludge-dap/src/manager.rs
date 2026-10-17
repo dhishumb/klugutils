@@ -507,7 +507,7 @@ pub struct DapManager {
 impl DapManager {
     pub fn new(rt: Handle, config: DebugConfig) -> Self {
         let trace = crate::trace::DapTrace::open(config.resolved_trace_path());
-        trace.log_note(&format!(
+        trace.log_debug(&format!(
             "kludge-dap manager init (trace={}, {} launch configs)",
             config.trace,
             config.launch.len()
@@ -569,7 +569,7 @@ impl DapManager {
         let debugpy = adapter_note
             .map(|n| format!(" debugpy={n}"))
             .unwrap_or_default();
-        self.trace.log_note(&format!(
+        self.trace.log_debug(&format!(
             "session start | adapter={} program={} args={:?} cwd={:?}{debugpy}",
             launch.adapter, launch.program, launch.args, launch.cwd
         ));
@@ -609,7 +609,7 @@ impl DapManager {
                         "stdout",
                         format!("pre_launch: $ {cmd}"),
                     );
-                    trace.log_note(&format!("pre_launch: {cmd}"));
+                    trace.log_debug(&format!("pre_launch: {cmd}"));
                     let mut pl = tokio::process::Command::new("sh");
                     server::apply_env(pl.as_std_mut(), &launch_for_actor.extra_env);
                     pl.arg("-c").arg(cmd);
@@ -637,7 +637,7 @@ impl DapManager {
                             }
                             if !o.status.success() {
                                 let code = o.status.code().unwrap_or(-1);
-                                trace.log_note(&format!("pre_launch exit {code}"));
+                                trace.log_debug(&format!("pre_launch exit {code}"));
                                 emit_output(
                                     &event_tx_for_actor,
                                     &trace,
@@ -649,7 +649,7 @@ impl DapManager {
                             }
                         }
                         Err(e) => {
-                            trace.log_note(&format!("pre_launch spawn error: {e}"));
+                            trace.log_debug(&format!("pre_launch spawn error: {e}"));
                             emit_output(
                                 &event_tx_for_actor,
                                 &trace,
@@ -671,7 +671,7 @@ impl DapManager {
             let server::AdapterChild { child, stdin, stdout, stderr } = match spawned {
                 Ok(c) => c,
                 Err(e) => {
-                    trace.log_note(&format!("spawn {adapter_program} failed: {e}"));
+                    trace.log_debug(&format!("spawn {adapter_program} failed: {e}"));
                     let mut msg = format!("dap: spawn {adapter_program}: {e}");
                     let adapter_name = launch_for_actor.adapter.clone();
                     let is_missing = e.kind() == std::io::ErrorKind::NotFound;
@@ -728,8 +728,14 @@ impl DapManager {
                     let stderr = match stderr {
                         Some(s) => s,
                         None => {
-                            trace.log_note(
+                            trace.log_debug(
                                 "tcp transport requested but no child stderr to read",
+                            );
+                            emit_output(
+                                &event_tx_for_actor,
+                                &trace,
+                                "stderr",
+                                "dap: no adapter output to read its listen address from".to_string(),
                             );
                             let _ = event_tx_for_actor.send(DapEvent::Terminated);
                             return;
@@ -750,12 +756,18 @@ impl DapManager {
                     {
                         Ok(Ok(a)) => a,
                         Ok(Err(_)) => {
-                            trace.log_note("tcp: stderr extractor dropped before listener line");
+                            trace.log_debug("tcp: stderr extractor dropped before listener line");
+                            emit_output(
+                                &event_tx_for_actor,
+                                &trace,
+                                "stderr",
+                                "dap: adapter stopped before printing its listen address".to_string(),
+                            );
                             let _ = event_tx_for_actor.send(DapEvent::Terminated);
                             return;
                         }
                         Err(_) => {
-                            trace.log_note(
+                            trace.log_debug(
                                 "tcp: timed out waiting for adapter to print listen address",
                             );
                             emit_output(
@@ -774,12 +786,12 @@ impl DapManager {
                     // alive so kill_on_drop tears down delve on
                     // session end.
                     drop(stdin);
-                    trace.log_note(&format!("tcp: connecting to {addr}"));
+                    trace.log_debug(&format!("tcp: connecting to {addr}"));
                     listen_addr = Some(addr.clone());
                     match server::connect_tcp(child, &addr).await {
                         Ok(io) => io,
                         Err(e) => {
-                            trace.log_note(&format!("tcp connect to {addr} failed: {e}"));
+                            trace.log_debug(&format!("tcp connect to {addr} failed: {e}"));
                             emit_output(
                                 &event_tx_for_actor,
                                 &trace,
@@ -1530,12 +1542,12 @@ async fn run_actor(
     )
     .await
     {
-        trace.log_note(&format!("initialize send failed: {e}"));
+        trace.log_debug(&format!("initialize send failed: {e}"));
         emit_output(&event_tx, &trace, "stderr", format!("initialize: {e}"));
         let _ = event_tx.send(DapEvent::Terminated);
         return;
     }
-    trace.log_note("initialize sent, awaiting response via main loop");
+    trace.log_debug("initialize sent, awaiting response via main loop");
     // What to send after the next `initialize` response. Initially
     // the config's own request (`launch` or `attach`); gets overwritten
     // when a child session boots from a `startDebugging`
@@ -1592,7 +1604,7 @@ async fn run_actor(
                             },
                         );
                         active_session_id = new_id;
-                        trace.log_note(&format!(
+                        trace.log_debug(&format!(
                             "child session {new_id} connected; parked {parked_label} \
                              (id {parked_id}; will send {request_command} after initialize)"
                         ));
@@ -1614,14 +1626,14 @@ async fn run_actor(
                         )
                         .await
                         {
-                            trace.log_note(&format!("child initialize send failed: {e}"));
+                            trace.log_debug(&format!("child initialize send failed: {e}"));
                             emit_output(&event_tx, &trace, "stderr", format!("child initialize: {e}"));
                             let _ = event_tx.send(DapEvent::Terminated);
                             break;
                         }
                     }
                     ActorInternal::ChildConnectFailed(msg) => {
-                        trace.log_note(&msg);
+                        trace.log_debug(&msg);
                         emit_output(&event_tx, &trace, "stderr", msg);
                     }
                 }
@@ -1638,7 +1650,7 @@ async fn run_actor(
                     && matches!(&msg, Message::Event { event, .. } if event == "stopped")
                 {
                     if let Some(target) = parked_sessions.remove(&source_session) {
-                        trace.log_note(&format!(
+                        trace.log_debug(&format!(
                             "auto-promote {} (id {source_session}) -> active \
                              (was id {active_session_id}); reason: stopped event",
                             target.label,
@@ -1745,12 +1757,18 @@ async fn run_actor(
                 // wait for the `initialized` event — the editor
                 // drives setBreakpoints + configurationDone from
                 // there.
-                if let Message::Response { command, success, body, .. } = &msg {
+                if let Message::Response { command, success, body, message, .. } = &msg {
                     let phase = state.lock().await.handshake;
                     if !success {
-                        trace.log_note(&format!(
+                        trace.log_debug(&format!(
                             "handshake: {command} response failure at phase {phase:?}"
                         ));
+                        // The console's only word of a refused start
+                        // (the housekeeping line above is the protocol
+                        // view's).
+                        if let Some(line) = start_failure_line(command, message.as_deref()) {
+                            emit_output(&event_tx, &trace, "stderr", line);
+                        }
                     } else if phase == HandshakePhase::SentInitialize && command == "initialize" {
                         // Capture `exceptionBreakpointFilters` so the
                         // editor can render its toggle popup. Empty
@@ -1763,7 +1781,7 @@ async fn run_actor(
                             .unwrap_or(false);
                         let filters = parse_exception_filters(body);
                         if !filters.is_empty() {
-                            trace.log_note(&format!(
+                            trace.log_debug(&format!(
                                 "initialize: {} exception filter(s)",
                                 filters.len()
                             ));
@@ -1775,7 +1793,7 @@ async fn run_actor(
                             .unwrap_or(false);
                         let _ = event_tx.send(DapEvent::Capabilities { set_variable });
                         if let Some((req_cmd, req_args)) = next_after_initialize.take() {
-                            trace.log_note(&format!(
+                            trace.log_debug(&format!(
                                 "initialize response received; sending {req_cmd}"
                             ));
                             if let Err(e) = send_request(
@@ -1787,7 +1805,7 @@ async fn run_actor(
                             )
                             .await
                             {
-                                trace.log_note(&format!("{req_cmd} send failed: {e}"));
+                                trace.log_debug(&format!("{req_cmd} send failed: {e}"));
                                 emit_output(&event_tx, &trace, "stderr", format!("{req_cmd}: {e}"));
                                 let _ = event_tx.send(DapEvent::Terminated);
                                 break;
@@ -1797,7 +1815,7 @@ async fn run_actor(
                     } else if phase == HandshakePhase::SentLaunchOrAttach
                         && (command == "launch" || command == "attach")
                     {
-                        trace.log_note(&format!(
+                        trace.log_debug(&format!(
                             "{command} response received; waiting for initialized event",
                         ));
                         // We don't transition to Initialized until
@@ -1856,7 +1874,7 @@ async fn handle_start_debugging(
         .get("configuration")
         .cloned()
         .unwrap_or(Value::Object(Default::default()));
-    trace.log_note(&format!(
+    trace.log_debug(&format!(
         "reverse-request startDebugging seq={request_seq} request={request_command}"
     ));
 
@@ -1864,13 +1882,13 @@ async fn handle_start_debugging(
     // — the adapter waits for this response before it'll spawn the
     // child target.
     if let Err(e) = send_response(state, writer, request_seq, "startDebugging", true, None, trace).await {
-        trace.log_note(&format!("startDebugging response send failed: {e}"));
+        trace.log_debug(&format!("startDebugging response send failed: {e}"));
     }
 
     let Some(addr) = listen_addr.map(str::to_string) else {
         let msg = "dap: startDebugging arrived but no TCP listen-addr saved \
                    (multi-session is only wired for TCP adapters)";
-        trace.log_note(msg);
+        trace.log_debug(msg);
         emit_output(event_tx, trace, "stderr", msg.to_string());
         return;
     };
@@ -1888,7 +1906,7 @@ async fn handle_start_debugging(
                 let (r, w) = stream.into_split();
                 let reader = tokio::io::BufReader::new(Box::new(r) as server::DapReader);
                 let writer: server::DapWriter = Box::new(w);
-                trace_c.log_note(&format!("child DAP connected to {addr}"));
+                trace_c.log_debug(&format!("child DAP connected to {addr}"));
                 let _ = internal_tx.send(ActorInternal::ChildConnected {
                     reader,
                     writer,
@@ -1918,14 +1936,14 @@ async fn reject_reverse_request(
     trace: &crate::trace::DapTrace,
     event_tx: &std_mpsc::Sender<DapEvent>,
 ) {
-    trace.log_note(&format!(
+    trace.log_debug(&format!(
         "reverse-request {command} seq={request_seq} - rejecting (not implemented)"
     ));
     let msg = format!("kludge does not implement reverse-request `{command}`");
     if let Err(e) =
         send_response(state, writer, request_seq, command, false, Some(msg.clone()), trace).await
     {
-        trace.log_note(&format!("{command} rejection send failed: {e}"));
+        trace.log_debug(&format!("{command} rejection send failed: {e}"));
     }
     emit_output(
         event_tx,
@@ -2502,6 +2520,18 @@ fn emit_output_as(
 }
 
 /// [`emit_output_as`] for kludge's own messages (a whole line).
+/// The console's line for a failed response, when the request was one
+/// that starts the session (`initialize` / `launch` / `attach`): a
+/// refused start would otherwise end with only `terminated`.
+fn start_failure_line(command: &str, message: Option<&str>) -> Option<String> {
+    matches!(command, "initialize" | "launch" | "attach").then(|| {
+        format!(
+            "dap: {command} failed: {}",
+            message.filter(|m| !m.is_empty()).unwrap_or("no message")
+        )
+    })
+}
+
 fn emit_output(
     tx: &std_mpsc::Sender<DapEvent>,
     trace: &crate::trace::DapTrace,
@@ -2977,6 +3007,23 @@ mod exception_info_tests {
         // kludge's own messages too (a rejected reverse request).
         emit_output(&tx, &trace, "stderr", "dap: nope".into());
         assert!(trace.lines_since(2).lines[0].ends_with("] .. stderr  dap: nope"));
+    }
+
+    /// A refused start says why in the console; a failed request after
+    /// it (an evaluation) is answered where it was asked.
+    #[test]
+    fn a_refused_start_gets_a_console_line() {
+        assert_eq!(
+            start_failure_line("launch", Some("program not found")).as_deref(),
+            Some("dap: launch failed: program not found")
+        );
+        assert_eq!(
+            start_failure_line("attach", Some("")).as_deref(),
+            Some("dap: attach failed: no message")
+        );
+        assert!(start_failure_line("initialize", None).is_some());
+        assert_eq!(start_failure_line("evaluate", Some("x")), None);
+        assert_eq!(start_failure_line("setBreakpoints", None), None);
     }
 
     #[test]

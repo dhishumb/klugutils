@@ -41,7 +41,7 @@ use kludge_buffer::{
 mod daily;
 mod dap_actions;
 mod dap_console;
-use dap_console::{ConsoleKind, DapView, dap_log_pane};
+use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
 mod gutter_git;
 mod lsp_ui;
@@ -226,8 +226,8 @@ pub struct EditorTab {
     /// The Output pane's console view (the default): the program's
     /// output, kludge's notes, the REPL - `dap_console::console_line`.
     dap_console: ViewerPane,
-    /// The console's kind per row (its colour), trimmed with it.
-    dap_console_kinds: Vec<ConsoleKind>,
+    /// The console's kind and colour ranges per row, trimmed with it.
+    dap_console_rows: Vec<ConsoleRow>,
     /// The console follows the tail (as `dap_output_follow`).
     dap_console_follow: bool,
     /// Which view the Output pane shows (`t` switches).
@@ -773,7 +773,7 @@ impl EditorTab {
             dap_trace_seen: 0,
             dap_output_follow: true,
             dap_console: dap_log_pane(JsonDoc::empty("log")),
-            dap_console_kinds: Vec::new(),
+            dap_console_rows: Vec::new(),
             dap_console_follow: true,
             dap_view: DapView::default(),
             dap_stop_note: None,
@@ -5345,8 +5345,8 @@ fn dap_panel_columns(width: u16) -> DapColumns {
 }
 
 /// Colour one DAP trace line for the Output pane: the timestamp dim,
-/// then a colour per prefix so `>>` / `<<` / `!! stderr` / `!! note`
-/// each pop visually. Byte ranges over `raw`, for the viewer's
+/// then a colour per prefix so `>>` / `<<` / `!! stderr` / `!! note` /
+/// `!! debug` each pop visually. Byte ranges over `raw`, for the viewer's
 /// `body_lines_with`.
 fn dap_trace_segs(raw: &str) -> Vec<(usize, usize, Style)> {
     // Format: `[HH:MM:SS.mmm] <prefix> <body>`.
@@ -5359,7 +5359,7 @@ fn dap_trace_segs(raw: &str) -> Vec<(usize, usize, Style)> {
         Style::default().fg(Color::LightCyan)
     } else if body.starts_with("!! stderr") || body.starts_with("!! error") {
         Style::default().fg(Color::LightRed)
-    } else if body.starts_with("!! note") {
+    } else if body.starts_with("!! note") || body.starts_with("!! debug") {
         Style::default().fg(Color::LightMagenta)
     } else {
         Style::default().fg(Color::Gray)
@@ -6634,7 +6634,8 @@ impl EditorTab {
     }
 
     /// Glyph-guard hook: the debug panel open with the Output pane
-    /// focused over the trace so far (the manager's start note at least).
+    /// focused over the trace so far (the manager's start line at least,
+    /// a `!! debug` line: the protocol view's, the console starts empty).
     pub fn show_sample_debug_panel(&mut self) {
         self.sync_dap_output();
         self.dap_panel_open = true;
@@ -7500,7 +7501,7 @@ impl EditorTab {
                 let paths: Vec<PathBuf> = self.breakpoints.keys().cloned().collect();
                 let trace = self.dap.as_ref().map(|d| d.trace());
                 if let Some(t) = trace.as_ref() {
-                    t.log_note(&format!(
+                    t.log_debug(&format!(
                         "editor: Initialized event received; session={} files_with_breakpoints={}",
                         if session.is_some() { "Some" } else { "None" },
                         paths.len()
@@ -7523,7 +7524,7 @@ impl EditorTab {
                             })
                             .unwrap_or_default();
                         if let Some(t) = trace.as_ref() {
-                            t.log_note(&format!(
+                            t.log_debug(&format!(
                                 "editor: flushing {} breakpoint(s) for {}",
                                 specs.len(),
                                 p.display()
@@ -7532,7 +7533,7 @@ impl EditorTab {
                         let _ = s.set_breakpoints(p.clone(), specs);
                     }
                     if let Some(t) = trace.as_ref() {
-                        t.log_note("editor: dispatching configurationDone");
+                        t.log_debug("editor: dispatching configurationDone");
                     }
                     s.configuration_done();
                 }
@@ -7703,8 +7704,8 @@ impl EditorTab {
             } => self.dap_exception_info(id, description, stack),
             DapEvent::Output { category, text } => {
                 // The console has the whole text (in `poll`); the status
-                // line shows its last line, escapes dropped.
-                let clean = kludge_dap::clean_output(&text);
+                // line shows its last line, escapes and colours dropped.
+                let clean = kludge_dap::plain_output(&text);
                 let last = clean.lines().rev().find(|l| !l.trim().is_empty());
                 if let Some(last) = last {
                     self.set_status(format!("[{category}] {last}"), StatusKind::Info);
