@@ -1804,6 +1804,12 @@ mod tests {
         .unwrap();
         assert!(j["packed"]["sections"].as_array().unwrap().len() >= 3);
         assert_eq!(j["packed"]["left_out"], 0);
+        // The shape `--json` has always had: no `anchor` (serde-skipped).
+        for s in j["packed"]["sections"].as_array().unwrap() {
+            let mut keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort();
+            assert_eq!(keys, ["body", "header", "kind", "tokens"]);
+        }
         assert!(
             j["hits"]
                 .as_array()

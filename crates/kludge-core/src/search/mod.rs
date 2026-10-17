@@ -1,7 +1,8 @@
 //! Workspace search modal — one shell overlay, reachable from every
 //! tab, that searches the workspace four ways: **Files** (fuzzy path),
-//! **Text** (grep), **Semantic** (vector search over the coder index)
-//! and **Ask** (a one-shot RAG answer with cited sources).
+//! **Text** (grep), **RAG** (the code graph's neighbourhood of the
+//! query, packed to a token budget: what the chat's RAG sends) and
+//! **Ask** (a one-shot answer over the same pack, sources cited).
 //!
 //! Per session: it lives on `App`, never on `ChatPane` / `Services`,
 //! because every result answers "for whom?". Every backend runs on a
@@ -15,9 +16,9 @@ pub mod files;
 pub mod filter;
 pub mod grep;
 pub mod index_job;
+pub mod rag;
 pub mod render;
 pub mod root;
-pub mod semantic;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -27,21 +28,21 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use kludge_agents::index::Hit;
+use kludge_kg::{Packed, Section, SectionKind};
 use kludge_tab_api::SearchMode;
 use ratatui::style::Style;
 
-pub use ask::AskDeps as SearchDeps;
 pub use ask::AskContext;
+pub use ask::AskDeps as SearchDeps;
 use ask::{AskState, should_submit};
 use files::{Ranked, Ranker, WalkMsg};
 use filter::{FilterSpec, ParsedQuery, PathFilter, parse_query};
 use grep::{GrepHit, GrepMsg};
 use index_job::IndexJob;
 use kludge_tab_api::form::{Form, FormOutcome};
+use rag::{RagFilters, RagOutcome};
 pub use root::SearchSession;
 use root::{RootForm, RootOutcome};
-use semantic::{SemFilters, SemOutcome};
 
 /// Debounce between the last keystroke and a Text search.
 pub const TEXT_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -62,12 +63,20 @@ pub enum SearchKeyOutcome {
     /// Close the modal and open this in the Editor tab.
     Open(OpenTarget),
     /// Close the modal, focus chat, and queue this Ask as context for
-    /// the session's next turn (`F2` on a finished answer).
+    /// the session's next turn (`F2` on a finished answer, or on RAG's
+    /// packed sections).
     SendToChat(AskContext),
     /// Close the modal and apply this project replace in the Editor
     /// (`Enter` in the Text-mode replace preview).
     Replace(kludge_tab_api::ReplaceSpec),
+    /// Close the modal and run this chat command on this session's chat
+    /// (`TabAction::RunChatCommand`): RAG's `w` (`!why <target>`) and
+    /// `d` (`!design <query>`).
+    RunChat(String),
 }
+
+/// The footer note `Enter` on a note section leaves.
+pub const NOTES_IN_NOTES: &str = "notes open in the Notes tab";
 
 /// Text mode's project replace: `F2` opens it over the hits. While
 /// typing, keys edit the replacement; `Enter` switches to reviewing, where
@@ -108,7 +117,7 @@ pub fn is_current(tag: u64, current: u64) -> bool {
 /// The mode after `m` in `Tab` order (`back` for `S-Tab`).
 pub fn cycle_mode(m: SearchMode, back: bool) -> SearchMode {
     use SearchMode::*;
-    let order = [Files, Text, Semantic, Ask];
+    let order = [Files, Text, Rag, Ask];
     let i = order.iter().position(|x| *x == m).unwrap_or(0);
     let n = order.len();
     order[if back { (i + n - 1) % n } else { (i + 1) % n }]
@@ -165,16 +174,19 @@ pub struct TextState {
     pub error: Option<String>,
 }
 
-/// Semantic mode's state.
+/// RAG mode's state.
 #[derive(Default)]
-pub struct SemState {
+pub struct RagState {
     /// Every answered query, for the modal's lifetime.
-    pub cache: HashMap<String, SemOutcome>,
-    pub rx: Option<Receiver<(u64, String, SemOutcome)>>,
+    pub cache: HashMap<String, RagOutcome>,
+    pub rx: Option<Receiver<(u64, String, RagOutcome)>>,
     pub fired_for: Option<String>,
     /// What's on screen: the outcome for `shown_for`.
-    pub shown: Option<SemOutcome>,
+    pub shown: Option<RagOutcome>,
     pub shown_for: Option<String>,
+    /// `shown`'s neighbourhood packed to the modal's budget (re-packed
+    /// on the UI side when either changes: microseconds).
+    pub packed: Option<Packed>,
     pub started: Option<Instant>,
     pub elapsed: Option<Duration>,
 }
@@ -211,7 +223,7 @@ pub struct SearchModal {
     last_edit: Option<Instant>,
     pub files: FilesState,
     pub text: TextState,
-    pub sem: SemState,
+    pub rag: RagState,
     pub ask: AskState,
     /// Agent Ask would use, resolved at open for the footer.
     pub ask_agent: Option<String>,
@@ -230,12 +242,21 @@ pub struct SearchModal {
     /// The form's filter with the query's tokens on top.
     effective: FilterSpec,
     filter: PathFilter,
-    /// `i` in Semantic / Ask: indexing the root.
+    /// `i` in RAG / Ask: indexing the root.
     pub indexing: Option<IndexJob>,
     /// A one-line note for the footer: the last index run, a bad root.
     pub notice: Option<String>,
+    /// A footer note for one key: the next key clears it
+    /// ([`NOTES_IN_NOTES`]).
+    pub hint: Option<String>,
     /// Text mode's project replace, while open.
     pub replace: Option<ReplaceState>,
+    /// The token budget RAG / Ask pack to: `[search] rag_budget_tokens`
+    /// (else the chat's) at open, `=` / `-` for this open only.
+    pub rag_budget: usize,
+    /// RAG: the rows have the keys (`Down` / `Up` from the query, `Esc`
+    /// back), so `j k w d = -` act instead of being typed.
+    pub rag_rows: bool,
 }
 
 impl SearchModal {
@@ -257,6 +278,7 @@ impl SearchModal {
     ) -> Self {
         let (preview_tx, preview_rx) = mpsc::channel();
         let ask_agent = deps.config.search_ask_agent().map(|a| a.name.clone());
+        let rag_budget = deps.config.search_rag_budget();
         let files = FilesState {
             walk_rx: Some(files::spawn_walk(
                 root.clone(),
@@ -280,7 +302,7 @@ impl SearchModal {
             last_edit: prefilled.then(|| now.checked_sub(Duration::from_secs(5)).unwrap_or(now)),
             files,
             text: TextState::default(),
-            sem: SemState::default(),
+            rag: RagState::default(),
             ask: AskState::default(),
             ask_agent,
             previews: HashMap::new(),
@@ -295,7 +317,10 @@ impl SearchModal {
             filter: PathFilter::default(),
             indexing: None,
             notice: None,
+            hint: None,
             replace: None,
+            rag_budget,
+            rag_rows: false,
         };
         m.reparse();
         m.fire_due(now);
@@ -327,7 +352,7 @@ impl SearchModal {
         out
     }
 
-    /// What a Text / Semantic result is cached and de-duplicated by: the
+    /// What a Text / RAG result is cached and de-duplicated by: the
     /// query (tokens included) and the form's filter.
     pub fn run_key(&self) -> String {
         format!("{}\n{}", self.query, self.session.filter.signature())
@@ -337,10 +362,58 @@ impl SearchModal {
         self.deps.config.search.exclude.clone()
     }
 
-    fn sem_filters(&self) -> SemFilters {
-        SemFilters {
+    fn rag_filters(&self) -> RagFilters {
+        RagFilters {
             spec: self.effective.clone(),
             exclude: self.exclude_patterns(),
+        }
+    }
+
+    /// Put `outcome` (for the run key `key`) on screen in RAG mode and
+    /// pack it to the budget.
+    pub fn show_rag(&mut self, key: String, outcome: RagOutcome) {
+        self.rag.shown = Some(outcome);
+        self.rag.shown_for = Some(key);
+        self.repack();
+    }
+
+    /// Re-pack the shown neighbourhood to [`SearchModal::rag_budget`].
+    fn repack(&mut self) {
+        self.rag.packed = match &self.rag.shown {
+            Some(RagOutcome::Found(n)) => Some(n.pack(self.rag_budget)),
+            _ => None,
+        };
+        if self.mode == SearchMode::Rag {
+            self.clamp_selection();
+        }
+    }
+
+    /// `=` (`up`) / `-`: move the budget a step and re-pack.
+    pub fn step_budget(&mut self, up: bool) {
+        self.rag_budget = if up {
+            rag::raise_budget(self.rag_budget)
+        } else {
+            let full = match &self.rag.shown {
+                Some(RagOutcome::Found(n)) if self.rag_budget == 0 => n.pack(0).tokens,
+                _ => 0,
+            };
+            rag::lower_budget(self.rag_budget, full)
+        };
+        self.repack();
+    }
+
+    /// RAG's packed sections on screen (`None` for degraded states).
+    pub fn rag_packed(&self) -> Option<&Packed> {
+        self.rag.packed.as_ref()
+    }
+
+    /// The section under the selection: RAG's packed one, or Ask's
+    /// source.
+    pub fn selected_section(&self) -> Option<&Section> {
+        match self.mode {
+            SearchMode::Rag => self.rag_packed()?.sections.get(self.selected),
+            SearchMode::Ask => self.ask.sources.get(self.selected),
+            _ => None,
         }
     }
 
@@ -370,7 +443,8 @@ impl SearchModal {
             used_rg,
             ..TextState::default()
         };
-        self.sem = SemState::default();
+        self.rag = RagState::default();
+        self.rag_rows = false;
         self.ask = AskState::default();
         self.generation += 1;
         self.selected = 0;
@@ -400,7 +474,7 @@ impl SearchModal {
     /// `i` means "index this root" — the results say there is no index.
     pub fn offers_index(&self) -> bool {
         match self.mode {
-            SearchMode::Semantic => matches!(self.sem.shown, Some(SemOutcome::NoIndex(_))),
+            SearchMode::Rag => matches!(self.rag.shown, Some(RagOutcome::NoIndex(_))),
             SearchMode::Ask => self.ask.no_index,
             _ => false,
         }
@@ -432,7 +506,8 @@ impl SearchModal {
                 ));
                 if done_root == self.root {
                     // Re-run: the cached "no index" answers are stale.
-                    self.sem = SemState::default();
+                    self.rag = RagState::default();
+                    self.rag_rows = false;
                     self.fire_now(now);
                     if self.ask.no_index
                         && let Some(q) = self.ask.last_asked.clone()
@@ -459,7 +534,7 @@ impl SearchModal {
                 Some(false) => "in-proc".into(),
                 None => "grep".into(),
             },
-            SearchMode::Semantic => "index".into(),
+            SearchMode::Rag => "index".into(),
             SearchMode::Ask => self
                 .ask
                 .agent
@@ -474,45 +549,60 @@ impl SearchModal {
         match self.mode {
             SearchMode::Files => self.files.ranked.len(),
             SearchMode::Text => self.text.hits.len(),
-            SearchMode::Semantic => self.sem_hits().len(),
+            SearchMode::Rag => self.rag_packed().map_or(0, |p| p.sections.len()),
             SearchMode::Ask => self.ask.sources.len(),
         }
     }
 
-    /// Semantic hits on screen (empty for degraded states).
-    pub fn sem_hits(&self) -> &[Hit] {
-        match &self.sem.shown {
-            Some(SemOutcome::Hits(h)) => h,
+    /// The neighbourhood's code hits on screen (empty for degraded
+    /// states): what the chunk sections were packed from.
+    #[cfg(test)]
+    pub fn rag_hits(&self) -> &[kludge_agents::index::Hit] {
+        match &self.rag.shown {
+            Some(RagOutcome::Found(n)) => &n.hits,
             _ => &[],
         }
     }
 
-    /// The line Semantic shows instead of hits, or `None` when there
-    /// are hits to draw. Says *why* it is empty: indexing, no embedder
+    /// The line RAG shows instead of rows, or `None` when there are rows
+    /// to draw. Says *why* it is empty: indexing, no embedder
     /// (`embeddings unavailable: ...`), the model loading, no index for
-    /// the root (`i` indexes it), or no hit passing the filters.
-    pub fn sem_message(&self) -> Option<String> {
+    /// the root (`i` indexes it), nothing passing the filters, or nothing
+    /// fitting the budget.
+    pub fn rag_message(&self) -> Option<String> {
         if let Some(job) = &self.indexing {
             return Some(format!("{}...", job.status()));
         }
-        if let Some(why) = semantic::unavailable(&self.deps.index) {
+        let short = self.parsed.text.trim().chars().count() < rag::MIN_CHARS;
+        // Rows on screen win over what the embedder says now.
+        if !short && matches!(self.rag.shown, Some(RagOutcome::Found(_))) && self.result_count() > 0
+        {
+            return None;
+        }
+        if let Some(why) = rag::unavailable(&self.deps.index) {
             return Some(why);
         }
-        if self.parsed.text.trim().chars().count() < semantic::MIN_CHARS {
-            return Some("type 3+ characters for a semantic search".into());
+        if short {
+            return Some("type 3+ characters for what the chat would send".into());
         }
         let loading = self.deps.embed.is_loading();
-        if self.sem.rx.is_some() && loading {
+        if self.rag.rx.is_some() && loading {
             return Some(kludge_agents::embeddings::LOADING_STATUS.into());
         }
-        match &self.sem.shown {
-            Some(SemOutcome::NoIndex(msg) | SemOutcome::Error(msg)) => Some(msg.clone()),
-            Some(SemOutcome::Hits(h)) if h.is_empty() => Some(if self.effective.is_empty() {
-                format!("no matches under {}", self.root.display())
-            } else {
-                format!("no matches under {} for this filter", self.root.display())
-            }),
-            Some(SemOutcome::Hits(_)) => None,
+        match &self.rag.shown {
+            Some(RagOutcome::NoIndex(msg) | RagOutcome::Error(msg)) => Some(msg.clone()),
+            Some(RagOutcome::Found(n)) if n.hits.is_empty() && n.notes.is_empty() => {
+                Some(if self.effective.is_empty() {
+                    format!("no matches under {}", self.root.display())
+                } else {
+                    format!("no matches under {} for this filter", self.root.display())
+                })
+            }
+            Some(RagOutcome::Found(_)) if self.result_count() == 0 => Some(format!(
+                "nothing fits in {} tokens (= raises the budget)",
+                self.rag_budget
+            )),
+            Some(RagOutcome::Found(_)) => None,
             None if loading => Some(kludge_agents::embeddings::LOADING_STATUS.into()),
             None => Some("embedding...".into()),
         }
@@ -538,16 +628,69 @@ impl SearchModal {
                     col: Some(h.col),
                 })
             }
-            SearchMode::Semantic => hit_target(self.sem_hits().get(i)?),
-            SearchMode::Ask => hit_target(self.ask.sources.get(i)?),
+            SearchMode::Rag | SearchMode::Ask => rag::target(self.selected_section()?),
         }
+    }
+
+    /// `Enter` on a RAG section / an Ask source: a chunk or the
+    /// definitions at the line, a hub's manifest (else its first entry
+    /// point); a note leaves [`NOTES_IN_NOTES`] in the footer.
+    fn open_section(&mut self) -> SearchKeyOutcome {
+        let Some(s) = self.selected_section() else {
+            return SearchKeyOutcome::Consumed;
+        };
+        let target = match s.kind {
+            SectionKind::Decision | SectionKind::Note => {
+                self.hint = Some(NOTES_IN_NOTES.into());
+                return SearchKeyOutcome::Consumed;
+            }
+            SectionKind::HubLayout => rag::hub_manifest(s).or_else(|| rag::target(s)),
+            SectionKind::Signature | SectionKind::Chunk => rag::target(s),
+        };
+        target.map_or(SearchKeyOutcome::Consumed, SearchKeyOutcome::Open)
+    }
+
+    /// A key while RAG's rows have the keys. `None`: not a rows key, the
+    /// modal's usual handling goes on.
+    fn rag_rows_key(&mut self, key: &KeyEvent) -> Option<SearchKeyOutcome> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+        match key.code {
+            KeyCode::Esc => self.rag_rows = false,
+            KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Char('=') => self.step_budget(true),
+            KeyCode::Char('-') => self.step_budget(false),
+            KeyCode::Char('w') => match self.selected_section().and_then(rag::why_command) {
+                Some(cmd) => return Some(SearchKeyOutcome::RunChat(cmd)),
+                None => self.hint = Some("w: on a chunk or the definitions".into()),
+            },
+            KeyCode::Char('d') => match rag::design_command(self.query_text()) {
+                Some(cmd) => return Some(SearchKeyOutcome::RunChat(cmd)),
+                None => self.hint = Some("d: type a question first".into()),
+            },
+            // Back to the query, then the usual Backspace.
+            KeyCode::Backspace => {
+                self.rag_rows = false;
+                return None;
+            }
+            KeyCode::Char('i') if self.offers_index() => return None,
+            // The rows are not the query: other characters do nothing.
+            KeyCode::Char(_) => {}
+            _ => return None,
+        }
+        Some(SearchKeyOutcome::Consumed)
     }
 
     /// True while any worker has something in flight.
     pub fn in_flight(&self) -> bool {
         self.files.walk_rx.is_some()
             || self.text.rx.is_some()
-            || self.sem.rx.is_some()
+            || self.rag.rx.is_some()
             || self.ask.spinning()
             || self.indexing.is_some()
             || !self.preview_pending.is_empty()
@@ -560,7 +703,7 @@ impl SearchModal {
         let now = Instant::now();
         let mut changed = self.poll_walk(now);
         changed |= self.poll_text();
-        changed |= self.poll_sem();
+        changed |= self.poll_rag();
         changed |= self.ask.poll();
         changed |= self.poll_previews();
         changed |= self.poll_index(now);
@@ -680,28 +823,24 @@ impl SearchModal {
         changed || done
     }
 
-    fn poll_sem(&mut self) -> bool {
-        let Some(rx) = self.sem.rx.as_ref() else {
+    fn poll_rag(&mut self) -> bool {
+        let Some(rx) = self.rag.rx.as_ref() else {
             return false;
         };
         match rx.try_recv() {
             Ok((g, q, outcome)) => {
-                self.sem.rx = None;
-                self.sem.elapsed = self.sem.started.map(|s| s.elapsed());
+                self.rag.rx = None;
+                self.rag.elapsed = self.rag.started.map(|s| s.elapsed());
                 // Always worth caching; only shown if still the query.
-                self.sem.cache.insert(q.clone(), outcome.clone());
+                self.rag.cache.insert(q.clone(), outcome.clone());
                 if is_current(g, self.generation) || q == self.run_key() {
-                    self.sem.shown = Some(outcome);
-                    self.sem.shown_for = Some(q);
-                    if self.mode == SearchMode::Semantic {
-                        self.clamp_selection();
-                    }
+                    self.show_rag(q, outcome);
                 }
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.sem.rx = None;
+                self.rag.rx = None;
                 true
             }
         }
@@ -717,7 +856,7 @@ impl SearchModal {
         changed
     }
 
-    /// Fire the debounced Text / Semantic search for the current mode if
+    /// Fire the debounced Text / RAG search for the current mode if
     /// it's due. Returns whether it started or swapped in a result.
     fn fire_due(&mut self, now: Instant) -> bool {
         match self.mode {
@@ -730,7 +869,7 @@ impl SearchModal {
                 let Some(last) = self.last_edit else {
                     return false;
                 };
-                if !semantic::due(now, last, TEXT_DEBOUNCE) {
+                if !rag::due(now, last, TEXT_DEBOUNCE) {
                     return false;
                 }
                 // Each new query drops the previous receiver (its worker
@@ -755,35 +894,28 @@ impl SearchModal {
                 self.selected = 0;
                 true
             }
-            SearchMode::Semantic => {
+            SearchMode::Rag => {
                 let key = self.run_key();
                 let q = self.parsed.text.clone();
-                if !semantic::should_fire(
-                    &q,
-                    self.last_edit,
-                    now,
-                    self.sem.fired_for.as_deref(),
-                    &key,
-                ) {
+                if !rag::should_fire(&q, self.last_edit, now, self.rag.fired_for.as_deref(), &key) {
                     return false;
                 }
-                self.sem.fired_for = Some(key.clone());
-                if let Some(hit) = self.sem.cache.get(&key) {
-                    self.sem.shown = Some(hit.clone());
-                    self.sem.shown_for = Some(key);
+                self.rag.fired_for = Some(key.clone());
+                if let Some(hit) = self.rag.cache.get(&key).cloned() {
                     self.selected = 0;
+                    self.show_rag(key, hit);
                     return true;
                 }
-                self.sem.rx = Some(semantic::spawn_query(
+                self.rag.rx = Some(rag::spawn_query(
                     self.deps.index.clone(),
                     self.root.clone(),
                     q,
                     key,
-                    self.sem_filters(),
+                    self.rag_filters(),
                     self.generation,
                 ));
-                self.sem.started = Some(now);
-                self.sem.elapsed = None;
+                self.rag.started = Some(now);
+                self.rag.elapsed = None;
                 true
             }
             SearchMode::Files | SearchMode::Ask => false,
@@ -854,13 +986,13 @@ impl SearchModal {
         {
             self.rank_files(now);
         }
-        // The Semantic cache answers a mode switch instantly.
+        self.rag_rows = false;
+        // The RAG cache answers a mode switch instantly.
         let key = self.run_key();
-        if mode == SearchMode::Semantic
-            && let Some(o) = self.sem.cache.get(&key)
+        if mode == SearchMode::Rag
+            && let Some(o) = self.rag.cache.get(&key).cloned()
         {
-            self.sem.shown = Some(o.clone());
-            self.sem.shown_for = Some(key);
+            self.show_rag(key, o);
         }
     }
 
@@ -888,7 +1020,29 @@ impl SearchModal {
         if self.replace.is_some() {
             return self.replace_key(&key);
         }
+        self.hint = None;
+        if self.mode == SearchMode::Rag
+            && self.rag_rows
+            && let Some(out) = self.rag_rows_key(&key)
+        {
+            return out;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        // RAG: an arrow from the query hands the rows the keys (it lands
+        // on the selection; the next one moves).
+        if self.mode == SearchMode::Rag
+            && !self.rag_rows
+            && !shift
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            if self.result_count() > 0 {
+                self.rag_rows = true;
+            }
+            return SearchKeyOutcome::Consumed;
+        }
         match key.code {
             KeyCode::Esc => return SearchKeyOutcome::Close,
             KeyCode::F(6) => {
@@ -923,17 +1077,25 @@ impl SearchModal {
                     self.submit_ask();
                     return SearchKeyOutcome::Consumed;
                 }
+                if matches!(self.mode, SearchMode::Rag | SearchMode::Ask) {
+                    return self.open_section();
+                }
                 return match self.selection() {
                     Some(t) => SearchKeyOutcome::Open(t),
                     None => SearchKeyOutcome::Consumed,
                 };
             }
-            // F2 on a finished Ask hands it to chat. Anywhere else it is
-            // swallowed, so the user's own F2 mapping doesn't fire under
-            // the modal.
+            // F2 on a finished Ask (or RAG's pack) hands it to chat.
+            // Anywhere else it is swallowed, so the user's own F2 mapping
+            // doesn't fire under the modal.
             KeyCode::F(2) => {
                 if self.mode == SearchMode::Ask
                     && let Some(c) = ask::chat_context(&self.ask)
+                {
+                    return SearchKeyOutcome::SendToChat(c);
+                }
+                if self.mode == SearchMode::Rag
+                    && let Some(c) = self.rag_packed().and_then(rag::chat_context)
                 {
                     return SearchKeyOutcome::SendToChat(c);
                 }
@@ -1074,7 +1236,6 @@ impl SearchModal {
             return;
         }
         match self.overlay.as_mut() {
-
             Some(Overlay::Root(f)) => f.paste(text),
             Some(Overlay::Filter(f)) => f.paste(text),
             None => {
@@ -1089,7 +1250,11 @@ impl SearchModal {
 
     /// True when `F2` would send the Ask to chat — drives the footer hint.
     pub fn can_send_to_chat(&self) -> bool {
-        self.mode == SearchMode::Ask && ask::can_send_to_chat(&self.ask)
+        match self.mode {
+            SearchMode::Ask => ask::can_send_to_chat(&self.ask),
+            SearchMode::Rag => self.rag_packed().is_some_and(|p| !p.sections.is_empty()),
+            _ => false,
+        }
     }
 
     fn submit_ask(&mut self) {
@@ -1100,11 +1265,17 @@ impl SearchModal {
     /// Ask `q` (the full query, tokens included).
     fn submit_question(&mut self, q: &str) {
         let parsed = parse_query(q);
-        let filters = SemFilters {
+        let filters = RagFilters {
             spec: self.session.filter.overlay(&parsed.tokens),
             exclude: self.exclude_patterns(),
         };
-        let job = ask::spawn_ask(self.deps.clone(), self.root.clone(), parsed.text, filters);
+        let job = ask::spawn_ask(
+            self.deps.clone(),
+            self.root.clone(),
+            parsed.text,
+            filters,
+            self.rag_budget,
+        );
         self.ask.begin(q, job);
         self.selected = 0;
         self.preview_scroll = 0;
@@ -1151,14 +1322,6 @@ fn filter_form(spec: &FilterSpec) -> Form {
         .field("include globs", &i)
         .field("exclude globs", &x)
         .field("in path", &p)
-}
-
-fn hit_target(h: &Hit) -> Option<OpenTarget> {
-    Some(OpenTarget {
-        path: semantic::hit_path(h),
-        line: Some(h.start_line),
-        col: None,
-    })
 }
 
 /// Which window of a file previews `t`: the head for a file, a window
@@ -1393,12 +1556,12 @@ mod tests {
         }
     }
 
-    /// Not a gate: Semantic query → results with whatever embedder the
+    /// Not a gate: RAG query → neighbourhood (and one pack) with whatever embedder the
     /// `config` document in the store at `KLUDGE_DB_PATH` configures,
     /// over that store's index, averaged over 5 queries after one warm-up.
     #[test]
     #[ignore]
-    fn measure_semantic_query_time() {
+    fn measure_rag_query_time() {
         let root = bench_root();
         let rt = crate::runtime::Runtime::spawn();
         let db_path = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH");
@@ -1418,7 +1581,7 @@ mod tests {
             cfg.coder.index.clone(),
         ));
         eprintln!(
-            "semantic backend={:?} chunks={}",
+            "rag backend={:?} chunks={}",
             cfg.router.embeddings.backend,
             index.chunk_count()
         );
@@ -1432,13 +1595,12 @@ mod tests {
                 t.elapsed()
             );
         }
-        let _ = semantic::run_query(
+        let _ = rag::run_query(
             &index,
             &root,
             "warm up the embedder",
-            &SemFilters::default(),
-            semantic::FETCH,
-            semantic::SHOW,
+            &RagFilters::default(),
+            rag::TOP_K,
         );
         let qs = [
             "where is the leader key resolved",
@@ -1448,28 +1610,43 @@ mod tests {
             "parse ripgrep output",
         ];
         let mut total = Duration::ZERO;
+        let mut packs = Duration::ZERO;
         for q in qs {
             let t = Instant::now();
-            let rx = semantic::spawn_query(
+            let rx = rag::spawn_query(
                 index.clone(),
                 root.clone(),
                 q.into(),
                 q.into(),
-                SemFilters::default(),
+                RagFilters::default(),
                 1,
             );
             let (_, _, out) = rx.recv().unwrap();
             let dt = t.elapsed();
             total += dt;
             let n = match &out {
-                SemOutcome::Hits(h) => {
-                    format!("{} hits, top {:?}", h.len(), h.first().map(|h| &h.path))
+                RagOutcome::Found(n) => {
+                    // The UI-side cost per `=` / `-`: one pack.
+                    let t = Instant::now();
+                    let p = n.pack(cfg.search_rag_budget());
+                    let pt = t.elapsed();
+                    packs += pt;
+                    format!(
+                        "{} hits, {} sections, pack {pt:?}, top {:?}",
+                        n.hits.len(),
+                        p.sections.len(),
+                        n.hits.first().map(|h| &h.path)
+                    )
                 }
-                SemOutcome::NoIndex(m) | SemOutcome::Error(m) => m.clone(),
+                RagOutcome::NoIndex(m) | RagOutcome::Error(m) => m.clone(),
             };
-            eprintln!("  {q:?}: {dt:?} · {n}");
+            eprintln!("  {q:?}: {dt:?} | {n}");
         }
-        eprintln!("semantic mean={:?}", total / qs.len() as u32);
+        eprintln!(
+            "rag mean={:?} pack mean={:?}",
+            total / qs.len() as u32,
+            packs / qs.len() as u32
+        );
     }
 
     #[test]
@@ -1478,7 +1655,7 @@ mod tests {
         assert_eq!(cycle_mode(Files, false), Text);
         assert_eq!(cycle_mode(Ask, false), Files);
         assert_eq!(cycle_mode(Files, true), Ask);
-        assert_eq!(cycle_mode(Semantic, true), Text);
+        assert_eq!(cycle_mode(Rag, true), Text);
     }
 
     /// Plan test 4: after the query changes, results tagged with the
@@ -1579,20 +1756,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(m.text.hits.len(), 3);
-        m.text.hits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        m.text
+            .hits
+            .sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
         assert_eq!(m.handle_key(key(KeyCode::F(2))), SearchKeyOutcome::Consumed);
-        assert!(m.replace.is_some(), "F2 opens the replace line in Text mode");
+        assert!(
+            m.replace.is_some(),
+            "F2 opens the replace line in Text mode"
+        );
         for c in "bar(".chars() {
             m.handle_key(key(KeyCode::Char(c)));
         }
         let r = m.replace.as_ref().unwrap();
-        assert_eq!(r.preview("foo(1)").as_deref(), Some("bar(1)"), "literal query, old -> new");
+        assert_eq!(
+            r.preview("foo(1)").as_deref(),
+            Some("bar(1)"),
+            "literal query, old -> new"
+        );
         // Typing: Space is text. Enter switches to reviewing.
         m.handle_key(key(KeyCode::Enter));
         assert!(m.replace.as_ref().unwrap().reviewing);
         m.handle_key(key(KeyCode::Down));
         m.handle_key(key(KeyCode::Char('t')));
-        assert!(m.replace.as_ref().unwrap().excluded.contains(&1), "t excludes the hit");
+        assert!(
+            m.replace.as_ref().unwrap().excluded.contains(&1),
+            "t excludes the hit"
+        );
         let SearchKeyOutcome::Replace(spec) = m.handle_key(key(KeyCode::Enter)) else {
             panic!("Enter applies");
         };
@@ -1602,9 +1791,20 @@ mod tests {
         let rows: Vec<(String, Vec<usize>)> = spec
             .files
             .iter()
-            .map(|f| (f.path.file_name().unwrap().to_string_lossy().into_owned(), f.rows.clone()))
+            .map(|f| {
+                (
+                    f.path.file_name().unwrap().to_string_lossy().into_owned(),
+                    f.rows.clone(),
+                )
+            })
             .collect();
-        assert_eq!(rows, vec![("a.txt".to_string(), vec![0]), ("b.txt".to_string(), vec![0])]);
+        assert_eq!(
+            rows,
+            vec![
+                ("a.txt".to_string(), vec![0]),
+                ("b.txt".to_string(), vec![0])
+            ]
+        );
         // Esc backs out of reviewing, then closes the replace line.
         let mut m2 = m;
         m2.handle_key(key(KeyCode::Esc));
@@ -1650,6 +1850,155 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A RAG modal over `dir` showing [`rag::sample_neighbourhood`] for
+    /// the query `retry client`.
+    fn rag_modal(dir: &Path) -> SearchModal {
+        let mut m = modal(dir.to_path_buf(), SearchMode::Rag);
+        typed(&mut m, "retry client");
+        let n = rag::sample_neighbourhood(dir);
+        m.show_rag(m.run_key(), RagOutcome::Found(Box::new(n)));
+        m
+    }
+
+    fn kinds(m: &SearchModal) -> Vec<SectionKind> {
+        m.rag_packed()
+            .unwrap()
+            .sections
+            .iter()
+            .map(|s| s.kind)
+            .collect()
+    }
+
+    #[test]
+    fn rag_rows_are_the_packed_sections_and_the_budget_repacks() {
+        let dir = test_dir("rag-rows");
+        let mut m = rag_modal(&dir);
+        assert_eq!(m.rag_budget, m.deps.config.search_rag_budget());
+        assert_eq!(
+            kinds(&m),
+            [
+                SectionKind::Decision,
+                SectionKind::Chunk,
+                SectionKind::Chunk
+            ]
+        );
+        assert_eq!(m.result_count(), 3);
+        assert_eq!(m.rag_message(), None);
+        let rows = rag::rows(m.rag_packed().unwrap(), rag::BODY_LINES);
+        assert_eq!(
+            rows[0].text,
+            "[decision] Decision: retries are capped at 3 (linked)"
+        );
+        assert!(rows[1].text.starts_with("  Retry a failed GET"));
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            rows.iter()
+                .any(|r| r.text == format!("[chunk] {name}/src/client.py:40-51 method Client.get")),
+            "{rows:?}"
+        );
+        // Typed while the query has the keys: `j`, `=`, `w` are text.
+        typed(&mut m, " j=w");
+        assert_eq!(m.query, "retry client j=w");
+        set_query(&mut m, "retry client");
+        m.show_rag(
+            m.run_key(),
+            RagOutcome::Found(Box::new(rag::sample_neighbourhood(&dir))),
+        );
+        // `Down` hands the rows the keys; `j` / `k` move by section.
+        m.handle_key(key(KeyCode::Down));
+        assert!(m.rag_rows);
+        assert_eq!(m.selected, 0);
+        m.handle_key(key(KeyCode::Char('j')));
+        m.handle_key(key(KeyCode::Char('j')));
+        m.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(m.selected, 2);
+        m.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(m.selected, 1);
+        assert_eq!(m.query, "retry client", "rows keys are not typed");
+
+        // `-` / `=` re-pack at once and the footer follows.
+        let full = m.rag_packed().unwrap().clone();
+        let footer = |m: &SearchModal| rag::footer(m.rag_packed().unwrap(), m.rag_budget);
+        m.rag_budget = 600;
+        m.repack();
+        let at_600 = footer(&m);
+        m.handle_key(key(KeyCode::Char('-')));
+        assert_eq!(m.rag_budget, rag::BUDGET_FLOOR);
+        m.handle_key(key(KeyCode::Char('=')));
+        assert_eq!(m.rag_budget, 1000);
+        assert!(footer(&m).contains("of 1000"), "{}", footer(&m));
+        assert_ne!(footer(&m), at_600);
+        // A budget under the chunks: only the note fits, the rest is
+        // left out and the footer says so.
+        let note = full.sections[0].tokens;
+        m.rag_budget = note;
+        m.repack();
+        assert_eq!(kinds(&m), [SectionKind::Decision]);
+        assert!(
+            footer(&m).ends_with(&format!("of {note}, 2 left out")),
+            "{}",
+            footer(&m)
+        );
+        assert_eq!(m.selected, 0, "the selection is clamped");
+        // `Esc` gives the query the keys back; the next `Esc` closes.
+        assert_eq!(m.handle_key(key(KeyCode::Esc)), SearchKeyOutcome::Consumed);
+        assert!(!m.rag_rows);
+        assert_eq!(m.handle_key(key(KeyCode::Esc)), SearchKeyOutcome::Close);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rag_enter_why_design_and_f2() {
+        let dir = test_dir("rag-keys");
+        let mut m = rag_modal(&dir);
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        // Enter on the note: stays, says where notes open.
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter)),
+            SearchKeyOutcome::Consumed
+        );
+        assert_eq!(m.hint.as_deref(), Some(NOTES_IN_NOTES));
+        m.handle_key(key(KeyCode::Down));
+        // `w` on the note: nothing to ask why about.
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('w'))),
+            SearchKeyOutcome::Consumed
+        );
+        assert!(m.hint.is_some());
+        m.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(m.selected_section().unwrap().kind, SectionKind::Chunk);
+        // Enter on the chunk: the file at the chunk's first line.
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter)),
+            SearchKeyOutcome::Open(OpenTarget {
+                path: dir.join("src/client.py"),
+                line: Some(40),
+                col: None,
+            })
+        );
+        // `w`: the editor's `<leader> t w` string for that symbol.
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('w'))),
+            SearchKeyOutcome::RunChat(format!("!why {name}:src/client.py#Client.get"))
+        );
+        // `d`: the question (filter tokens out) to `!design`.
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('d'))),
+            SearchKeyOutcome::RunChat("!design retry client".into())
+        );
+        // F2: the pack as context, labelled with its summary.
+        let p = m.rag_packed().unwrap().clone();
+        assert!(m.can_send_to_chat());
+        assert_eq!(
+            m.handle_key(key(KeyCode::F(2))),
+            SearchKeyOutcome::SendToChat(AskContext {
+                label: format!("RAG ({})", p.summary()),
+                body: p.text(),
+            })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn ask_enter_submits_once_then_opens_a_source() {
         let dir = test_dir("ask");
@@ -1669,15 +2018,27 @@ mod tests {
         );
         assert_eq!(m.ask.last_asked.as_deref(), Some("why"));
         // Same question again with a source selected opens it.
-        m.ask.sources = vec![Hit {
-            repo_root: dir.display().to_string(),
-            path: "x.rs".into(),
-            start_line: 7,
-            end_line: 9,
-            score: 0.5,
-            snippet: String::new(),
-            ..Default::default()
-        }];
+        m.ask.sources = vec![
+            Section {
+                kind: SectionKind::Chunk,
+                header: "--- d/x.rs:7-9 ---".into(),
+                body: String::new(),
+                tokens: 5,
+                anchor: Some(kludge_kg::Anchor {
+                    repo_root: dir.display().to_string(),
+                    path: "x.rs".into(),
+                    line: 7,
+                    symbol: String::new(),
+                }),
+            },
+            Section {
+                kind: SectionKind::Decision,
+                header: "--- note: Decision: x (decision) ---".into(),
+                body: "y".into(),
+                tokens: 5,
+                anchor: None,
+            },
+        ];
         match m.handle_key(key(KeyCode::Enter)) {
             SearchKeyOutcome::Open(t) => {
                 assert_eq!(t.path, dir.join("x.rs"));
@@ -1685,6 +2046,13 @@ mod tests {
             }
             other => panic!("expected Open, got {other:?}"),
         }
+        // A note source stays (it opens in Notes) and says so.
+        m.selected = 1;
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter)),
+            SearchKeyOutcome::Consumed
+        );
+        assert_eq!(m.hint.as_deref(), Some(NOTES_IN_NOTES));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1779,8 +2147,8 @@ mod tests {
         }
     }
 
-    fn sem_paths(m: &SearchModal) -> Vec<String> {
-        let mut v: Vec<String> = m.sem_hits().iter().map(|h| h.path.clone()).collect();
+    fn rag_paths(m: &SearchModal) -> Vec<String> {
+        let mut v: Vec<String> = m.rag_hits().iter().map(|h| h.path.clone()).collect();
         v.sort();
         v
     }
@@ -1812,10 +2180,10 @@ mod tests {
             ),
             (link.join("src"), vec!["src/a.rs"]),
         ] {
-            let mut m = modal_over(&s, root.clone(), SearchMode::Semantic);
+            let mut m = modal_over(&s, root.clone(), SearchMode::Rag);
             typed(&mut m, "alpha");
-            settle(&mut m, |m| m.sem.shown.is_some());
-            assert_eq!(sem_paths(&m), want, "root {root:?}: {:?}", m.sem_message());
+            settle(&mut m, |m| m.rag.shown.is_some());
+            assert_eq!(rag_paths(&m), want, "root {root:?}: {:?}", m.rag_message());
         }
         let _ = std::fs::remove_file(link);
         let _ = std::fs::remove_dir_all(real);
@@ -1828,15 +2196,15 @@ mod tests {
             crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
         let dir = test_dir("sem-empty");
         write_tree(&dir, &[("a.rs", "fn a() {}\n")]);
-        let mut m = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Rag);
         assert_eq!(
-            m.sem_message().as_deref(),
-            Some("type 3+ characters for a semantic search")
+            m.rag_message().as_deref(),
+            Some("type 3+ characters for what the chat would send")
         );
         typed(&mut m, "where");
-        settle(&mut m, |m| m.sem.shown.is_some());
+        settle(&mut m, |m| m.rag.shown.is_some());
         let want = format!("no index for {} (press i to index it)", dir.display());
-        assert_eq!(m.sem_message(), Some(want));
+        assert_eq!(m.rag_message(), Some(want));
         assert!(m.offers_index());
 
         // The model loading: a query in flight while it loads.
@@ -1846,13 +2214,13 @@ mod tests {
         ));
         let s2 =
             crate::app::test_support::test_services_with_embed(Default::default(), slow.clone());
-        let mut m2 = modal_over(&s2, dir.clone(), SearchMode::Semantic);
+        let mut m2 = modal_over(&s2, dir.clone(), SearchMode::Rag);
         typed(&mut m2, "where");
         slow.begin_load();
         let (_tx, rx) = mpsc::channel();
-        m2.sem.rx = Some(rx);
+        m2.rag.rx = Some(rx);
         assert_eq!(
-            m2.sem_message().as_deref(),
+            m2.rag_message().as_deref(),
             Some("embeddings: loading model...")
         );
 
@@ -1866,9 +2234,9 @@ mod tests {
             Default::default(),
             Arc::new(EmbeddingClient::new(cfg)),
         );
-        let m3 = modal_over(&s3, dir.clone(), SearchMode::Semantic);
+        let m3 = modal_over(&s3, dir.clone(), SearchMode::Rag);
         assert_eq!(
-            m3.sem_message().as_deref(),
+            m3.rag_message().as_deref(),
             Some("embeddings unavailable: embeddings disabled by config")
         );
         #[cfg(feature = "bundled-embeddings")]
@@ -1883,8 +2251,8 @@ mod tests {
                 Default::default(),
                 Arc::new(EmbeddingClient::new(cfg)),
             );
-            let msg = modal_over(&s4, dir.clone(), SearchMode::Semantic)
-                .sem_message()
+            let msg = modal_over(&s4, dir.clone(), SearchMode::Rag)
+                .rag_message()
                 .unwrap();
             assert!(msg.starts_with("embeddings unavailable: "), "{msg}");
             assert!(msg.contains("kludge fetch-models"), "{msg}");
@@ -1892,11 +2260,11 @@ mod tests {
 
         // Indexed, but nothing passes the filter.
         s.index.index_repo(&dir).unwrap();
-        let mut m5 = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        let mut m5 = modal_over(&s, dir.clone(), SearchMode::Rag);
         typed(&mut m5, "where t:py");
-        settle(&mut m5, |m| m.sem.shown.is_some());
+        settle(&mut m5, |m| m.rag.shown.is_some());
         assert_eq!(
-            m5.sem_message(),
+            m5.rag_message(),
             Some(format!(
                 "no matches under {} for this filter",
                 dir.display()
@@ -1917,7 +2285,7 @@ mod tests {
                 ("src/b.rs", "fn beta() {}\n"),
             ],
         );
-        let mut m = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Rag);
         typed(&mut m, "alpha");
         settle(&mut m, |m| m.offers_index());
         m.handle_key(key(KeyCode::Char('i')));
@@ -1925,7 +2293,7 @@ mod tests {
         assert!(m.indexing.is_some());
         let mut saw_progress = false;
         settle(&mut m, |m| {
-            m.indexing.is_none() && matches!(m.sem.shown, Some(SemOutcome::Hits(_)))
+            m.indexing.is_none() && matches!(m.rag.shown, Some(RagOutcome::Found(_)))
         });
         // The footer line, as a job reports it.
         let mut job = IndexJob::spawn(s.index.clone(), dir.clone());
@@ -1940,7 +2308,7 @@ mod tests {
         }
         assert!(saw_progress || job.progress.total == 2);
         assert_eq!(job.status(), "indexing 2/2 files");
-        assert_eq!(sem_paths(&m), vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(rag_paths(&m), vec!["src/a.rs", "src/b.rs"]);
         assert!(
             m.notice
                 .as_deref()
@@ -1978,7 +2346,13 @@ mod tests {
         settle(&mut m, |m| {
             m.indexing.is_none() && !m.ask.spinning() && !m.ask.sources.is_empty()
         });
-        assert_eq!(m.ask.sources[0].path, "src/a.rs");
+        let chunk = m
+            .ask
+            .sources
+            .iter()
+            .find(|s| s.kind == SectionKind::Chunk)
+            .expect("a chunk source");
+        assert_eq!(chunk.anchor.as_ref().unwrap().path, "src/a.rs");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2225,19 +2599,19 @@ mod tests {
             crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
         let dir = monorepo();
         s.index.index_repo(&dir).unwrap();
-        let mut m = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Rag);
         typed(&mut m, "charge t:py !g:*_test.py");
-        settle(&mut m, |m| m.sem.shown.is_some());
+        settle(&mut m, |m| m.rag.shown.is_some());
         assert_eq!(
-            sem_paths(&m),
+            rag_paths(&m),
             vec!["services/a/app.py", "services/b/main.py"]
         );
         set_query(&mut m, "charge g:services/b/**");
         settle(&mut m, |m| {
-            m.sem.shown_for.as_deref() == Some(m.run_key().as_str())
+            m.rag.shown_for.as_deref() == Some(m.run_key().as_str())
         });
         assert_eq!(
-            sem_paths(&m),
+            rag_paths(&m),
             vec!["services/b/lib.rs", "services/b/main.py"]
         );
         let _ = std::fs::remove_dir_all(dir);

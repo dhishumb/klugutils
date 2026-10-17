@@ -1,6 +1,8 @@
-//! Ask mode of the workspace search modal: retrieve from the coder
-//! index, build a numbered-sources prompt, and stream a one-shot agent
-//! answer into the modal.
+//! Ask mode of the workspace search modal: retrieve the code graph's
+//! neighbourhood of the question (the RAG mode's retrieval, `rag::
+//! run_query`), pack it to the modal's budget, number the sections as
+//! sources in the prompt, and stream a one-shot agent answer into the
+//! modal.
 //!
 //! Deliberately **not** routed through `ChatPane`: that would take the
 //! shared chat lock and put this session's question into every attached
@@ -18,22 +20,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kludge_agents::{AgentEvent, AgentRegistry, UserMsg, index::Hit, index::Index};
+use kludge_agents::{AgentEvent, AgentRegistry, UserMsg, index::Index};
 use kludge_config::{AgentConfig, Config};
+use kludge_kg::{Packed, Section};
 use kludge_tab_api::SessionCtx;
 
-use kludge_agents::index::{canonical_root, is_under};
+use super::rag::{RagFilters, RagOutcome, run_query, title};
 
-use super::semantic::{
-    SemFilters, embedding_error, filter_to_root, hit_filter, no_index_message, unavailable,
-};
-
-/// Most sources put in front of the agent.
+/// The neighbourhood's `top_k` for an Ask.
 pub const ASK_HITS: usize = 8;
 /// Most lines per source snippet.
 pub const SNIPPET_LINES: usize = 60;
-/// Hits fetched before the root filter (×4, as for Semantic).
-const ASK_FETCH: usize = ASK_HITS * 4;
 /// Upper bound on one answer.
 const ASK_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -47,10 +44,12 @@ pub fn should_submit(query: &str, last_asked: Option<&str>) -> bool {
     !q.is_empty() && last_asked.map(str::trim) != Some(q)
 }
 
-/// The prompt for one Ask: the question, then at most [`ASK_HITS`]
-/// numbered `[n] path:start-end` snippets of at most [`SNIPPET_LINES`]
-/// lines each, then the instruction to answer concisely and cite `[n]`.
-pub fn build_ask_prompt(question: &str, hits: &[Hit]) -> String {
+/// The prompt for one Ask: the question, then the packed sections as
+/// numbered sources - `[n] <header>` (`rag::title`: `note: Decision: X
+/// (decision, linked)`, `definitions`, `repo: api`, `api/x.py:4-9 method
+/// X`) and the body, at most [`SNIPPET_LINES`] lines - then the
+/// instruction to answer concisely and cite `[n]`.
+pub fn build_ask_prompt(question: &str, packed: &Packed) -> String {
     let mut out = String::new();
     out.push_str(
         "Answer a question about this codebase using only the numbered sources below.\n\n",
@@ -58,20 +57,9 @@ pub fn build_ask_prompt(question: &str, hits: &[Hit]) -> String {
     out.push_str("Question: ");
     out.push_str(question.trim());
     out.push_str("\n\nSources:\n");
-    for (i, h) in hits.iter().take(ASK_HITS).enumerate() {
-        let lines: Vec<&str> = h.snippet.lines().take(SNIPPET_LINES).collect();
-        let end = h
-            .start_line
-            .saturating_add(lines.len().saturating_sub(1) as u32)
-            .min(h.end_line.max(h.start_line));
-        out.push_str(&format!(
-            "\n[{}] {}:{}-{}\n",
-            i + 1,
-            h.path,
-            h.start_line,
-            end
-        ));
-        for l in lines {
+    for (i, s) in packed.sections.iter().enumerate() {
+        out.push_str(&format!("\n[{}] {}\n", i + 1, title(s)));
+        for l in s.body.lines().take(SNIPPET_LINES) {
             out.push_str(l);
             out.push('\n');
         }
@@ -88,8 +76,8 @@ pub fn build_ask_prompt(question: &str, hits: &[Hit]) -> String {
 pub enum AskMsg {
     /// Which agent is answering.
     Agent(String),
-    /// The retrieved sources, in prompt order.
-    Sources(Vec<Hit>),
+    /// The packed sections, in prompt order (`[n]` is index + 1).
+    Sources(Vec<Section>),
     Token(String),
     Done,
     Error(String),
@@ -126,13 +114,15 @@ pub struct AskDeps {
     pub ctx: SessionCtx,
 }
 
-/// Retrieve (filtered by `filters`), prompt and stream an answer for
-/// `question` (filter tokens already parsed out) on a std thread.
+/// Retrieve (filtered by `filters`, packed to `budget`), prompt and
+/// stream an answer for `question` (filter tokens already parsed out)
+/// on a std thread.
 pub fn spawn_ask(
     deps: AskDeps,
     root: std::path::PathBuf,
     question: String,
-    filters: SemFilters,
+    filters: RagFilters,
+    budget: usize,
 ) -> AskJob {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -145,8 +135,8 @@ pub fn spawn_ask(
         if tx.send(AskMsg::Agent(agent.name.clone())).is_err() {
             return;
         }
-        let hits = match retrieve(&deps, &root, &question, &filters) {
-            Ok(h) => h,
+        let packed = match retrieve(&deps.index, &root, &question, &filters, budget) {
+            Ok(p) => p,
             Err(Retrieval::NoIndex(msg)) => {
                 let _ = tx.send(AskMsg::NoIndex(msg));
                 return;
@@ -156,8 +146,8 @@ pub fn spawn_ask(
                 return;
             }
         };
-        let prompt = build_ask_prompt(&question, &hits);
-        if tx.send(AskMsg::Sources(hits)).is_err() || flag.load(Ordering::Relaxed) {
+        let prompt = build_ask_prompt(&question, &packed);
+        if tx.send(AskMsg::Sources(packed.sections)).is_err() || flag.load(Ordering::Relaxed) {
             return;
         }
         stream_answer(
@@ -179,38 +169,28 @@ enum Retrieval {
     Failed(String),
 }
 
+/// The question's neighbourhood under `root` ([`ASK_HITS`] hits, the RAG
+/// mode's filtering), packed to `budget`.
 fn retrieve(
-    deps: &AskDeps,
+    index: &Index,
     root: &Path,
     question: &str,
-    filters: &SemFilters,
-) -> Result<Vec<Hit>, Retrieval> {
-    if let Some(msg) = unavailable(&deps.index) {
-        return Err(Retrieval::Failed(msg));
-    }
-    let canon = canonical_root(root);
-    if deps.index.covering_root(&canon).is_none() {
-        return Err(Retrieval::NoIndex(no_index_message(root)));
-    }
-    let accept = hit_filter(&canon, filters);
-    let res = if deps.config.coder.multihop_retrieval {
-        deps.index
-            .search_multihop(question, ASK_FETCH)
-            .map(|hits| filter_to_root(hits, &canon, ASK_HITS, &*accept))
-    } else {
-        deps.index
-            .search_where(question, ASK_HITS, ASK_FETCH, &|h| {
-                is_under(&h.abs_path(), &canon) && accept(h)
-            })
+    filters: &RagFilters,
+    budget: usize,
+) -> Result<Packed, Retrieval> {
+    let n = match run_query(index, root, question, filters, ASK_HITS) {
+        RagOutcome::Found(n) => n,
+        RagOutcome::NoIndex(msg) => return Err(Retrieval::NoIndex(msg)),
+        RagOutcome::Error(msg) => return Err(Retrieval::Failed(msg)),
     };
-    let kept = res.map_err(|e| Retrieval::Failed(embedding_error(&e)))?;
-    if kept.is_empty() {
+    let packed = n.pack(budget);
+    if packed.sections.is_empty() {
         return Err(Retrieval::Failed(format!(
             "no indexed sources under {} match",
             root.display()
         )));
     }
-    Ok(kept)
+    Ok(packed)
 }
 
 /// Stream just the answer for a ready-made `prompt` (no retrieval) on a
@@ -314,7 +294,8 @@ pub enum AskStatus {
 pub struct AskState {
     pub last_asked: Option<String>,
     pub agent: Option<String>,
-    pub sources: Vec<Hit>,
+    /// The packed sections the prompt numbered, `[n]` = index + 1.
+    pub sources: Vec<Section>,
     pub answer: String,
     /// A degraded-state line (no index / no agent), shown in the results.
     pub message: Option<String>,
@@ -425,7 +406,8 @@ pub fn can_send_to_chat(st: &AskState) -> bool {
 }
 
 /// The context F2 queues for this session's next chat turn: the
-/// question, the answer, and each cited source as `[n] path:start-end`.
+/// question, the answer, and each source as `[n] <title>`; or (RAG
+/// mode) the packed sections.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskContext {
     pub label: String,
@@ -442,8 +424,8 @@ pub fn chat_context(st: &AskState) -> Option<AskContext> {
     let mut body = format!("Question: {q}\n\nAnswer:\n{}\n", st.answer.trim_end());
     if !st.sources.is_empty() {
         body.push_str("\nSources:\n");
-        for (i, h) in st.sources.iter().enumerate() {
-            body.push_str(&format!("[{}] {}:{}-{}\n", i + 1, h.path, h.start_line, h.end_line));
+        for (i, s) in st.sources.iter().enumerate() {
+            body.push_str(&format!("[{}] {}\n", i + 1, title(s)));
         }
     }
     Some(AskContext {
@@ -456,41 +438,61 @@ pub fn chat_context(st: &AskState) -> Option<AskContext> {
 mod tests {
     use super::*;
 
-    fn hit(i: usize, lines: usize) -> Hit {
-        Hit {
-            repo_root: "/r".into(),
-            path: format!("src/f{i}.rs"),
-            start_line: 10,
-            end_line: 10 + lines as u32 - 1,
-            score: 0.5,
-            snippet: (0..lines)
+    fn chunk(i: usize, lines: usize) -> Section {
+        Section {
+            kind: kludge_kg::SectionKind::Chunk,
+            header: format!("--- r/src/f{i}.rs:10-{}  function f{i} ---", 10 + lines - 1),
+            body: (0..lines)
                 .map(|l| format!("line {l}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            ..Default::default()
+            tokens: 10,
+            anchor: None,
         }
     }
 
-    /// Plan test 7.
+    fn packed(sections: Vec<Section>) -> Packed {
+        Packed {
+            sections,
+            ..Packed::default()
+        }
+    }
+
+    /// Plan test 7, over the pack: every section is a numbered source
+    /// `[n] <title>`, bodies cut at 60 lines.
     #[test]
-    fn the_prompt_numbers_caps_and_includes_the_question() {
-        let hits: Vec<Hit> = (0..12).map(|i| hit(i, 100)).collect();
-        let p = build_ask_prompt("where is the leader resolved?", &hits);
+    fn the_prompt_numbers_the_sections_and_includes_the_question() {
+        let mut sections = vec![Section {
+            kind: kludge_kg::SectionKind::Decision,
+            header: "--- note: Decision: retries (decision, linked) ---".into(),
+            body: "Retry GETs three times.".into(),
+            tokens: 10,
+            anchor: None,
+        }];
+        sections.extend((0..3).map(|i| chunk(i, 100)));
+        let p = build_ask_prompt("where is the leader resolved?", &packed(sections));
         assert!(p.contains("where is the leader resolved?"));
-        for n in 1..=8 {
+        assert!(
+            p.contains(
+                "\n[1] note: Decision: retries (decision, linked)\nRetry GETs three times.\n"
+            ),
+            "{p}"
+        );
+        for n in 2..=4 {
             assert!(
-                p.contains(&format!("\n[{n}] src/f{}.rs:10-69\n", n - 1)),
+                p.contains(&format!(
+                    "\n[{n}] r/src/f{}.rs:10-109 function f{}\n",
+                    n - 2,
+                    n - 2
+                )),
                 "[{n}] missing:\n{p}"
             );
         }
-        assert!(!p.contains("[9]"), "more than 8 hits:\n{p}");
+        assert!(!p.contains("[5]"), "{p}");
         // 60 lines each: line 59 is in, line 60 is not.
-        assert_eq!(p.matches("line 59\n").count(), 8);
+        assert_eq!(p.matches("line 59\n").count(), 3);
         assert_eq!(p.matches("line 60\n").count(), 0);
         assert!(p.contains("Cite the sources you use as [n]"), "{p}");
-        // A short snippet keeps its own range.
-        let p = build_ask_prompt("q", &[hit(0, 3)]);
-        assert!(p.contains("[1] src/f0.rs:10-12\n"), "{p}");
     }
 
     /// Plan test 8.
@@ -504,7 +506,7 @@ mod tests {
         assert!(should_submit("how now", Some("how")));
     }
 
-    fn done(answer: &str, sources: Vec<Hit>) -> AskState {
+    fn done(answer: &str, sources: Vec<Section>) -> AskState {
         AskState {
             last_asked: Some("where is it?".into()),
             answer: answer.into(),
@@ -516,7 +518,7 @@ mod tests {
 
     #[test]
     fn send_to_chat_only_once_a_real_answer_is_done() {
-        assert!(can_send_to_chat(&done("in app.rs [1]", vec![hit(0, 3)])));
+        assert!(can_send_to_chat(&done("in app.rs [1]", vec![chunk(0, 3)])));
         // Idle / streaming / failed: no.
         assert!(!can_send_to_chat(&AskState::default()));
         let mut st = done("partial", vec![]);
@@ -534,13 +536,24 @@ mod tests {
 
     #[test]
     fn the_chat_context_carries_question_answer_and_source_refs() {
-        let st = done("It is in f0 [1] and f1 [2].", vec![hit(0, 3), hit(1, 5)]);
+        let st = done(
+            "It is in f0 [1] and f1 [2].",
+            vec![chunk(0, 3), chunk(1, 5)],
+        );
         let c = chat_context(&st).expect("sendable");
         assert_eq!(c.label, "search ask: where is it?");
         assert!(c.body.contains("Question: where is it?"), "{}", c.body);
         assert!(c.body.contains("It is in f0 [1] and f1 [2]."), "{}", c.body);
-        assert!(c.body.contains("[1] src/f0.rs:10-12\n"), "{}", c.body);
-        assert!(c.body.contains("[2] src/f1.rs:10-14\n"), "{}", c.body);
+        assert!(
+            c.body.contains("[1] r/src/f0.rs:10-12 function f0\n"),
+            "{}",
+            c.body
+        );
+        assert!(
+            c.body.contains("[2] r/src/f1.rs:10-14 function f1\n"),
+            "{}",
+            c.body
+        );
         let mut st = st;
         st.status = AskStatus::Working;
         assert!(chat_context(&st).is_none());

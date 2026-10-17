@@ -1170,7 +1170,28 @@ impl App {
                 });
                 self.focus_chat();
             }
+            SearchKeyOutcome::RunChat(cmd) => {
+                // RAG's `w` / `d`: what `TabAction::RunChatCommand` does,
+                // on this session's view.
+                self.search = None;
+                self.run_chat_command(&cmd);
+            }
         }
+    }
+
+    /// Run a `!command` on this session's chat view, the chat brought
+    /// into view (`TabAction::RunChatCommand`, the search modal's `w` /
+    /// `d`).
+    fn run_chat_command(&mut self, cmd: &str) {
+        // Auto-expand chat so the user sees the resulting transcript
+        // without having to hunt for it. `focus_chat` cycles to the
+        // pre-collapsed state too, which is what we want when the chord
+        // fires from elsewhere.
+        self.focus_chat();
+        self.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external(cmd, &mut self.chat_view);
     }
 
     /// Bring tab `idx` forward, building it on its first visit. Every tab
@@ -1748,18 +1769,7 @@ impl App {
                 through,
                 run,
             } => self.ship_pipeline(&files, through, run),
-            TabAction::RunChatCommand(cmd) => {
-                // Auto-expand chat so the user sees the
-                // resulting transcript without having to
-                // hunt for it. `focus_chat` cycles to the
-                // pre-collapsed state too, which is what we
-                // want when the chord fires from elsewhere.
-                self.focus_chat();
-                self.chat
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .run_command_external(&cmd, &mut self.chat_view);
-            }
+            TabAction::RunChatCommand(cmd) => self.run_chat_command(&cmd),
         }
         Ok(())
     }
@@ -3263,8 +3273,14 @@ fn global_help_sections() -> Vec<HelpSection> {
         HelpSection {
             title: "Workspace search",
             bindings: vec![
-                ("type", "Edit the query (every printable key, j/k included)"),
-                ("Tab / S-Tab", "Cycle Files | Text | Semantic | Ask, keeping the query"),
+                (
+                    "type",
+                    "Edit the query (every printable key, j/k included, until RAG's rows have the keys)",
+                ),
+                (
+                    "Tab / S-Tab",
+                    "Cycle Files | Text | RAG | Ask, keeping the query",
+                ),
                 ("Up / Down | PgUp / PgDn", "Move the selection"),
                 ("S-Up / S-Down", "Scroll the preview"),
                 ("Enter", "Open the selection in the Editor at its line"),
@@ -3285,7 +3301,7 @@ fn global_help_sections() -> Vec<HelpSection> {
                     "Filter form: types, include globs, exclude globs, path prefix (kept for the session)",
                 ),
                 (
-                    "i (Semantic / Ask)",
+                    "i (RAG / Ask)",
                     "When it says 'no index for <root>': index the root, then re-run",
                 ),
                 (
@@ -3295,6 +3311,8 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("Esc", "Close the modal"),
             ],
         },
+        // RAG mode: what the chat would send, and acting on it.
+        kludge_tab_api::here_section("Workspace search - RAG", crate::search::rag::RAG_HERE),
         HelpSection {
             title: "Session switcher",
             bindings: vec![
@@ -3923,14 +3941,17 @@ mod search_tests {
         }
         m.ask.last_asked = Some("where is the leader?".into());
         m.ask.answer = "In resolve_leader [1].".into();
-        m.ask.sources = vec![kludge_agents::index::Hit {
-            repo_root: "/r".into(),
-            path: "src/app.rs".into(),
-            start_line: 40,
-            end_line: 72,
-            score: 0.9,
-            snippet: "fn resolve_leader() {}".into(),
-            ..Default::default()
+        m.ask.sources = vec![kludge_kg::Section {
+            kind: kludge_kg::SectionKind::Chunk,
+            header: "--- r/src/app.rs:40-72  function resolve_leader ---".into(),
+            body: "fn resolve_leader() {}".into(),
+            tokens: 12,
+            anchor: Some(kludge_kg::Anchor {
+                repo_root: "/r".into(),
+                path: "src/app.rs".into(),
+                line: 40,
+                symbol: "resolve_leader".into(),
+            }),
         }];
         m.ask.status = status;
     }
@@ -3959,7 +3980,10 @@ mod search_tests {
         assert!(label.contains("where is the leader?"), "{label}");
         assert!(body.contains("Question: where is the leader?"), "{body}");
         assert!(body.contains("In resolve_leader [1]."), "{body}");
-        assert!(body.contains("[1] src/app.rs:40-72"), "{body}");
+        assert!(
+            body.contains("[1] r/src/app.rs:40-72 function resolve_leader"),
+            "{body}"
+        );
 
         assert!(b.chat_view.pending_attachments().is_empty(), "B sees nothing queued");
         let now = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
@@ -3987,6 +4011,57 @@ mod search_tests {
         press(&mut app, KeyCode::F(2), NONE);
         assert!(app.search.is_some());
         assert!(!app.chat_focused);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// RAG's `d` / `w` close the modal and run the command on this
+    /// session's chat (the chat comes into view; the line lands in the
+    /// transcript); `F2` queues the pack on this view only.
+    #[test]
+    fn rag_keys_run_chat_commands_and_f2_queues_the_pack() {
+        let dir = crate::search::test_dir("rag-app");
+        let s = test_services();
+        let mut a = test_app(s.clone(), dir.clone());
+        let b = test_app(s.clone(), dir.clone());
+        let open = |app: &mut App| {
+            press(app, KeyCode::F(3), NONE);
+            let m = app.search.as_mut().expect("modal");
+            while m.mode != SearchMode::Rag {
+                m.handle_key(crossterm::event::KeyEvent::new(KeyCode::Tab, NONE));
+            }
+            for c in "retry client".chars() {
+                m.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char(c), NONE));
+            }
+            let n = crate::search::rag::sample_neighbourhood(&m.root);
+            m.show_rag(
+                m.run_key(),
+                crate::search::rag::RagOutcome::Found(Box::new(n)),
+            );
+        };
+        open(&mut a);
+        press(&mut a, KeyCode::Down, NONE);
+        let before = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
+        press(&mut a, KeyCode::Char('d'), NONE);
+        assert!(a.search.is_none(), "d closes the modal");
+        assert!(a.chat_focused, "the chat comes into view");
+        let after = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
+        assert!(after > before, "!design ran on the chat");
+
+        a.chat_focused = false;
+        open(&mut a);
+        press(&mut a, KeyCode::F(2), NONE);
+        assert!(a.search.is_none());
+        let q = a.chat_view.pending_attachments();
+        assert_eq!(q.len(), 1);
+        let Attachment::Text { label, body } = &q[0] else {
+            panic!("expected a text attachment");
+        };
+        assert!(label.starts_with("RAG (2 snippets"), "{label}");
+        assert!(body.contains("(decision, linked) ---"), "{body}");
+        assert!(
+            b.chat_view.pending_attachments().is_empty(),
+            "B sees nothing queued"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6368,14 +6443,14 @@ mod glyph_guard_tests {
         }
         out.push(("search:filter-form".into(), snapshot(&mut app, W, H)));
         press(&mut app, KeyCode::Esc, NONE);
-        // Semantic: no index for the root, then indexing it (`i`).
+        // RAG: no index for the root, then indexing it (`i`).
         if let Some(m) = app.search.as_mut() {
-            m.mode = SearchMode::Semantic;
-            m.sem.shown = Some(crate::search::semantic::SemOutcome::NoIndex(
-                crate::search::semantic::no_index_message(&m.root),
+            m.mode = SearchMode::Rag;
+            m.rag.shown = Some(crate::search::rag::RagOutcome::NoIndex(
+                crate::search::rag::no_index_message(&m.root),
             ));
         }
-        out.push(("search:semantic-empty".into(), snapshot(&mut app, W, H)));
+        out.push(("search:rag-empty".into(), snapshot(&mut app, W, H)));
         if let Some(m) = app.search.as_mut() {
             let mut job = crate::search::index_job::IndexJob::stub(m.root.clone());
             job.progress = kludge_agents::index::IndexProgress {
@@ -6385,6 +6460,43 @@ mod glyph_guard_tests {
             m.indexing = Some(job);
         }
         out.push(("search:indexing".into(), snapshot(&mut app, W, H)));
+        // RAG: a packed neighbourhood (a decision note, two chunks), the
+        // rows with the keys; then Ask over the same pack, answered.
+        if let Some(m) = app.search.as_mut() {
+            m.indexing = None;
+            m.mode = SearchMode::Rag;
+            m.query = "retry client".into();
+            m.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char(' '), NONE));
+            m.handle_key(crossterm::event::KeyEvent::new(KeyCode::Backspace, NONE));
+            let n = crate::search::rag::sample_neighbourhood(&m.root);
+            m.show_rag(
+                m.run_key(),
+                crate::search::rag::RagOutcome::Found(Box::new(n)),
+            );
+            m.handle_key(crossterm::event::KeyEvent::new(KeyCode::Down, NONE));
+            m.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char('j'), NONE));
+        }
+        {
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(
+                text.contains("[decision]") && text.contains("[chunk]"),
+                "{text}"
+            );
+            assert!(text.contains("= / - budget"), "{text}");
+            out.push(("search:rag".into(), buf));
+        }
+        if let Some(m) = app.search.as_mut() {
+            let p = m.rag_packed().cloned().unwrap_or_default();
+            m.mode = SearchMode::Ask;
+            m.rag_rows = false;
+            m.selected = 1;
+            m.ask.last_asked = Some("retry client".into());
+            m.ask.answer = "Client.get retries three times [1] [2].".into();
+            m.ask.sources = p.sections;
+            m.ask.status = crate::search::ask::AskStatus::Done;
+        }
+        out.push(("search:ask".into(), snapshot(&mut app, W, H)));
         // Text mode's replace preview (F2), reviewing, one hit excluded.
         if let Some(m) = app.search.as_mut() {
             m.indexing = None;
@@ -6431,6 +6543,7 @@ mod glyph_guard_tests {
                 header: header.into(),
                 body: "x".into(),
                 tokens: 40,
+                anchor: None,
             };
             let packed = Packed {
                 sections: vec![
@@ -6571,8 +6684,10 @@ mod glyph_guard_tests {
             "palette",
             "search",
             "search:chips",
-            "search:semantic-empty",
+            "search:rag-empty",
             "search:indexing",
+            "search:rag",
+            "search:ask",
             "search:replace",
             "editor:picker",
             "editor:popup",

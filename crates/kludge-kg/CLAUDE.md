@@ -34,7 +34,7 @@ server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 | `manifests.rs` | `parse(rel, text) -> Manifest { path, package, deps, entries }` for `Cargo.toml` / `pyproject.toml` / `requirements*.txt` / `package.json` / `go.mod`; `pep508`, `normalize` |
 | `walk.rs` | `Excludes` (`[search] exclude` + `.kludge/search-ignore`), shared with the search modal |
 | `code_links.rs` | `notes/code_links` (moved from kludge-tab-api in 5.2; `kludge_tab_api::code_links` re-exports it): key / value encoding, `lookup`, the Notes targets. Pure |
-| `neighbourhood.rs` | K3: `NeighbourhoodOpts`, `Neighbourhood`, `NoteRef`, `NoteHit`, `Index::neighbourhood`, `pack` -> `Packed` (`Section`, `SectionKind`), `provenance`, `links`, `to_json`, `est_tokens`, `is_decision`, `note_snippet` |
+| `neighbourhood.rs` | K3: `NeighbourhoodOpts`, `Neighbourhood`, `NoteRef`, `NoteHit`, `Index::neighbourhood`, `with_hits` / `retain_hits`, `pack` -> `Packed` (`Section`, `SectionKind`, `Anchor`), `provenance`, `links`, `to_json`, `est_tokens`, `is_decision`, `note_snippet` |
 | `why.rs` | K3: `Index::why(sym, note_rows, uses_cap) -> WhyData { symbol, decisions, notes: Vec<NoteMention>, used_by, uses }`; `Index::why_file(repo_root, rel, symbols, note_rows, uses_cap) -> WhyFileData { repo, rel, symbols, decisions, term, notes, used_by, uses }` (the chat's `!why <path>`) (store reads only; git is the caller's) |
 | `probe.rs` | the ignored timing probes |
 
@@ -261,6 +261,21 @@ cut at `MAX_CHUNK_LINES` 60 with `... (N more lines)`). Within each kind
 the order is `notes` / `hits`' order, so `with_hits(ranked)` (the chat's
 recency blend) steers the chunks. `per_repo` counts the chunk sections
 per repo name (the egress line); `Packed::text()` / `summary()`.
+Each `Section` carries `anchor: Option<Anchor { repo_root, path, line,
+symbol }>` (the search modal's `Enter` / `w`): a chunk's hit (its
+`start_line`, `Hit.symbol`), the signature section's first symbol (its
+`start`, qualname), a hub's first dep manifest else first entry point
+(line 1; empty path when it has neither); `None` for a note.
+`#[serde(skip)]`, so `kg neighbourhood --json`'s `packed` keeps
+`{kind, header, body, tokens}` (test
+`sections_carry_anchors_and_retain_hits_prunes_the_rest`, and the CLI's
+`neighbourhood_and_why_over_a_fixture`).
+`with_hits(hits)` replaces the hits and re-derives **nothing**;
+`retain_hits(keep, limit)` filters them (in order, at most `limit`) and
+drops what only the dropped hits brought - symbols no kept chunk holds
+whole or names, `uses` edges touching no kept symbol, `linked` rows into
+dropped code, hubs of repos no kept hit is in - keeping the notes near
+the query (the search modal's root / include / exclude filters).
 `to_json` (the CLI's `--json`): hits
 (with `symbol_lines`), symbols, uses as `{src: {repo, path, qualname},
 kind, dst, w}`, linked, notes, hubs, provenance; scores rounded to four

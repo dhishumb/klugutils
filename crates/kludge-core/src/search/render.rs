@@ -10,7 +10,9 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 
-use super::{SearchModal, semantic::SemOutcome};
+use kludge_kg::SectionKind;
+
+use super::SearchModal;
 
 const ACCENT: Color = Color::LightCyan;
 const HIT_BG: Color = Color::Indexed(237);
@@ -119,7 +121,7 @@ fn chips_line(m: &SearchModal, width: u16) -> Line<'static> {
     for (i, (mode, label)) in [
         (SearchMode::Files, "Files"),
         (SearchMode::Text, "Text"),
-        (SearchMode::Semantic, "Semantic"),
+        (SearchMode::Rag, "RAG"),
         (SearchMode::Ask, "Ask"),
     ]
     .into_iter()
@@ -165,13 +167,22 @@ fn query_line(m: &SearchModal) -> Line<'static> {
         SearchMode::Ask => " ? ",
         _ => " > ",
     };
+    // RAG's rows have the keys: the query is dimmed, not being typed.
+    let q_style = if m.mode == SearchMode::Rag && m.rag_rows {
+        Style::default().fg(Color::DarkGray)
+    } else {
+        Style::default().bold()
+    };
     let mut spans = vec![
         Span::styled(prompt, Style::default().fg(ACCENT).bold()),
-        Span::styled(m.query.clone(), Style::default().bold()),
+        Span::styled(m.query.clone(), q_style),
     ];
     // Text mode's replace line rides after the query: `=> replacement`.
     if let Some(r) = &m.replace {
-        spans.push(Span::styled("  => ", Style::default().fg(Color::LightYellow).bold()));
+        spans.push(Span::styled(
+            "  => ",
+            Style::default().fg(Color::LightYellow).bold(),
+        ));
         spans.push(Span::styled(r.text.clone(), Style::default().bold()));
     }
     Line::from(spans)
@@ -220,14 +231,18 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
             };
             (count, timing)
         }
-        SearchMode::Semantic => {
-            let count = format!("{} hits", m.sem_hits().len());
-            let timing = if m.sem.rx.is_some() && m.deps.embed.is_loading() {
+        SearchMode::Rag => {
+            // The pack's own line: `summary | ~T of B tokens, L left out`.
+            let count = match m.rag_packed() {
+                Some(p) => super::rag::footer(p, m.rag_budget),
+                None => format!("0 sections | budget {}", m.rag_budget),
+            };
+            let timing = if m.rag.rx.is_some() && m.deps.embed.is_loading() {
                 format!("{} {}", spin(), kludge_agents::embeddings::LOADING_STATUS)
-            } else if m.sem.rx.is_some() {
+            } else if m.rag.rx.is_some() {
                 format!("{} embedding", spin())
             } else {
-                m.sem.elapsed.map(ms).unwrap_or_default()
+                m.rag.elapsed.map(ms).unwrap_or_default()
             };
             (count, timing)
         }
@@ -241,37 +256,67 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
             (count, timing)
         }
     };
-    // Indexing (`i`) and its outcome outrank the mode's own timing.
-    let timing = match (&m.indexing, &m.notice) {
-        (Some(job), _) => format!("{} {}", spin(), job.status()),
-        (None, Some(n)) => n.clone(),
-        (None, None) => timing,
+    // A one-key note, then indexing (`i`) and its outcome, outrank the
+    // mode's own timing.
+    let timing = match (&m.hint, &m.indexing, &m.notice) {
+        (Some(h), _, _) => h.clone(),
+        (None, Some(job), _) => format!("{} {}", spin(), job.status()),
+        (None, None, Some(n)) => n.clone(),
+        (None, None, None) => timing,
     };
-    let left = format!(" {count} | {} | {timing}", m.backend());
-    let keys = if let Some(r) = &m.replace {
-        if r.reviewing {
-            "t exclude | Up/Down select | Enter apply | Esc edit "
+    let left = if m.mode == SearchMode::Rag {
+        if timing.is_empty() {
+            format!(" {count}")
         } else {
-            "type replacement ($1 groups) | Enter review | Esc cancel "
+            format!(" {count} | {timing}")
         }
+    } else {
+        format!(" {count} | {} | {timing}", m.backend())
+    };
+    let keys: String = if let Some(r) = &m.replace {
+        if r.reviewing {
+            "t exclude | Up/Down select | Enter apply | Esc edit ".into()
+        } else {
+            "type replacement ($1 groups) | Enter review | Esc cancel ".into()
+        }
+    } else if m.mode == SearchMode::Rag {
+        super::rag::footer_keys(m.rag_rows)
     } else if m.mode == SearchMode::Text && !m.text.hits.is_empty() {
-        "F2 replace | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
+        "F2 replace | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close ".into()
     } else if m.can_send_to_chat() {
         "F2 send to chat | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
+            .into()
     } else {
-        "Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
+        "Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close ".into()
     };
-    Line::from(footer_spans(left, keys, width as usize))
+    let width = width as usize;
+    // RAG's first two hints (`= / - budget | w why` in the rows) stay:
+    // a long summary is cut for them instead.
+    let left = if m.mode == SearchMode::Rag {
+        let room = width.saturating_sub(first_hints(&keys).chars().count() + 1);
+        fit(&left, room)
+    } else {
+        left
+    };
+    Line::from(footer_spans(left, &keys, width))
+}
+
+/// The first two ` | `-separated hints of `keys`, with the trailing space.
+fn first_hints(keys: &str) -> String {
+    let parts: Vec<&str> = keys.trim_end().split(" | ").collect();
+    format!("{} ", parts[..parts.len().min(2)].join(" | "))
 }
 
 /// The footer's stats on the left and key hints on the right. The
 /// spelled-out hints run longer than the old arrow glyphs did, so when
-/// they don't fit the scroll hint goes first, then all of them.
-fn footer_spans(left: String, keys: &'static str, width: usize) -> Vec<Span<'static>> {
+/// they don't fit the scroll hint goes first, then all but the first two
+/// hints, then all of them.
+fn footer_spans(left: String, keys: &str, width: usize) -> Vec<Span<'static>> {
     const SCROLL: &str = "S-Up/Down scroll | ";
     let used = left.chars().count();
     let short = keys.replace(SCROLL, "");
-    let keys = [keys.to_string(), short]
+    let first_two = first_hints(&short);
+    let keys = [keys.to_string(), short, first_two]
         .into_iter()
         .find(|k| used + k.chars().count() < width);
     let mut spans = vec![Span::styled(left, Style::default().fg(Color::Gray))];
@@ -315,12 +360,26 @@ fn render_replace_rows(m: &SearchModal, r: &super::ReplaceState, frame: &mut Fra
             };
             let dim = if out { Color::DarkGray } else { Color::Gray };
             Line::from(vec![
-                Span::styled(mark, base.fg(if out { Color::DarkGray } else { Color::LightGreen })),
+                Span::styled(
+                    mark,
+                    base.fg(if out {
+                        Color::DarkGray
+                    } else {
+                        Color::LightGreen
+                    }),
+                ),
                 Span::styled(loc, base.fg(ACCENT)),
                 Span::styled("  ", base),
                 Span::styled(fit(&old, half), base.fg(dim)),
                 Span::styled(" -> ", base.fg(Color::DarkGray)),
-                Span::styled(fit(&new, half), base.fg(if out { Color::DarkGray } else { Color::LightYellow })),
+                Span::styled(
+                    fit(&new, half),
+                    base.fg(if out {
+                        Color::DarkGray
+                    } else {
+                        Color::LightYellow
+                    }),
+                ),
             ])
         })
         .collect();
@@ -328,7 +387,6 @@ fn render_replace_rows(m: &SearchModal, r: &super::ReplaceState, frame: &mut Fra
 }
 
 fn message(frame: &mut Frame, area: Rect, text: &str) {
-
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!(" {text}"),
@@ -422,27 +480,15 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                 })
                 .collect()
         }
-        SearchMode::Semantic => match &m.sem.shown {
-            _ if m.sem_message().is_some() => {
-                return message(frame, area, &m.sem_message().unwrap_or_default());
+        SearchMode::Rag => {
+            if let Some(msg) = m.rag_message() {
+                return message(frame, area, &msg);
             }
-            Some(SemOutcome::Hits(hits)) => hits
-                .iter()
-                .map(|h| {
-                    Line::from(vec![
-                        Span::styled(
-                            format!("{:.2} ", h.score),
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Span::styled(
-                            fit(&h.row_label(), w.saturating_sub(5)),
-                            Style::default().fg(ACCENT),
-                        ),
-                    ])
-                })
-                .collect(),
-            _ => return message(frame, area, "embedding..."),
-        },
+            return match m.rag_packed() {
+                Some(p) => render_rag_rows(m, p, frame, area),
+                None => message(frame, area, "embedding..."),
+            };
+        }
         SearchMode::Ask => {
             if let Some(job) = &m.indexing {
                 return message(frame, area, &format!("{}...", job.status()));
@@ -464,11 +510,15 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                 .sources
                 .iter()
                 .enumerate()
-                .map(|(i, h)| {
+                .map(|(i, s)| {
+                    let n = format!("[{}] ", i + 1);
+                    let t = format!("[{}] ", super::rag::tag(s.kind));
+                    let room = w.saturating_sub(n.chars().count() + t.chars().count());
                     Line::from(vec![
-                        Span::styled(format!("[{}] ", i + 1), Style::default().fg(Color::Yellow)),
+                        Span::styled(n, Style::default().fg(Color::Yellow)),
+                        Span::styled(t, Style::default().fg(tag_color(s.kind))),
                         Span::styled(
-                            fit(&h.row_label(), w.saturating_sub(5)),
+                            fit(&super::rag::row_title(s), room),
                             Style::default().fg(ACCENT),
                         ),
                     ])
@@ -494,6 +544,60 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// A section tag's colour: notes warm, code cool.
+fn tag_color(kind: SectionKind) -> Color {
+    match kind {
+        SectionKind::Decision => Color::LightYellow,
+        SectionKind::Note => Color::Yellow,
+        SectionKind::Signature => Color::LightMagenta,
+        SectionKind::HubLayout => Color::LightGreen,
+        SectionKind::Chunk => Color::LightBlue,
+    }
+}
+
+/// RAG's rows: each packed section's `[tag] title` header (the selected
+/// one reversed) and its first body lines, two spaces in, never more
+/// than the pane holds; scrolled so the selected header stays in view.
+fn render_rag_rows(m: &SearchModal, p: &kludge_kg::Packed, frame: &mut Frame, area: Rect) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    let body = super::rag::BODY_LINES.min(h.saturating_sub(1));
+    let rows = super::rag::rows(p, body);
+    let at = rows
+        .iter()
+        .position(|r| r.header && r.section == m.selected)
+        .unwrap_or(0);
+    let top = scroll_top(at, rows.len(), h);
+    let lines: Vec<Line<'static>> = rows
+        .iter()
+        .skip(top)
+        .take(h)
+        .map(|r| {
+            let sel = r.section == m.selected;
+            if !r.header {
+                let fg = if sel { Color::Gray } else { Color::DarkGray };
+                return Line::from(Span::styled(fit(&r.text, w), Style::default().fg(fg)));
+            }
+            let kind = p.sections[r.section].kind;
+            let (tag, title) = r.text.split_once(' ').unwrap_or((r.text.as_str(), ""));
+            let line = Line::from(vec![
+                Span::styled(tag.to_string(), Style::default().fg(tag_color(kind)).bold()),
+                Span::raw(" "),
+                Span::styled(
+                    fit(title, w.saturating_sub(tag.chars().count() + 1)),
+                    Style::default().fg(ACCENT),
+                ),
+            ]);
+            if sel {
+                line.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                line
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 /// First visible row so `selected` stays on screen, centred when it can.
 pub fn scroll_top(selected: usize, total: usize, height: usize) -> usize {
     if total <= height || height == 0 {
@@ -509,7 +613,13 @@ fn render_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
     if m.mode == SearchMode::Ask {
         return render_ask_preview(m, frame, area);
     }
-    let Some(target) = m.selection() else { return };
+    let Some(target) = m.selection() else {
+        // A RAG note (or a hub with no file): the section itself.
+        if let Some(s) = m.selected_section() {
+            render_section_text(s, m.preview_scroll, frame, area);
+        }
+        return;
+    };
     let Some((pv, line)) = m.current_preview() else {
         return message(frame, area, "loading preview...");
     };
@@ -552,6 +662,26 @@ fn render_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines), rows[1]);
 }
 
+/// A packed section as text: its title, then its body, wrapped.
+fn render_section_text(s: &kludge_kg::Section, scroll: u16, frame: &mut Frame, area: Rect) {
+    let mut lines = vec![Line::from(Span::styled(
+        super::rag::title(s),
+        Style::default().fg(tag_color(s.kind)).bold(),
+    ))];
+    lines.extend(s.body.lines().map(|l| {
+        Line::from(Span::styled(
+            l.to_string(),
+            Style::default().fg(Color::Gray),
+        ))
+    }));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        area,
+    );
+}
+
 fn render_ask_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let super::ask::AskStatus::Failed(e) = &m.ask.status {
@@ -572,19 +702,13 @@ fn render_ask_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
             lines.push(Line::from(l.to_string()));
         }
     }
-    if let Some(h) = m.ask.sources.get(m.selected) {
+    if let Some(s) = m.ask.sources.get(m.selected) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!(
-                "── [{}] {}:{}-{}",
-                m.selected + 1,
-                h.path,
-                h.start_line,
-                h.end_line
-            ),
+            format!("── [{}] {}", m.selected + 1, super::rag::title(s)),
             Style::default().fg(ACCENT).bold(),
         )));
-        for l in h.snippet.lines() {
+        for l in s.body.lines() {
             lines.push(Line::from(Span::styled(
                 l.to_string(),
                 Style::default().fg(Color::Gray),

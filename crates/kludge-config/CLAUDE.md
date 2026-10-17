@@ -152,6 +152,11 @@ no-op.
   `Index::set_search_exclude` at startup and on reload.
   `search_exclude_is_empty_by_default_and_parses` keeps the default,
   the commented example and parsing in agreement.
+  `rag_budget_tokens` (default `0` = `[chat] rag_budget_tokens`): the
+  token budget the modal's RAG / Ask modes pack the graph neighbourhood
+  to at open (`=` / `-` change it for that open, never saved);
+  `Config::search_rag_budget()` resolves the fallback. Test:
+  `search_rag_budget_falls_back_to_the_chats`.
 - `[ui]` — shell-wide look. `overlay_background` (default `"none"`:
   overlays sit on the terminal's own background like every tab) is an
   optional `#rrggbb` fill every popup / overlay gets, for transparent

@@ -217,8 +217,10 @@ pub enum SearchMode {
     Files,
     /// Grep: `rg` when on `$PATH`, the in-process walker otherwise.
     Text,
-    /// Vector search over the coder index, filtered to the workspace.
-    Semantic,
+    /// The code graph's neighbourhood of the query (decision notes,
+    /// definitions, hubs, chunks), packed to a token budget - what the
+    /// chat's RAG would send.
+    Rag,
     /// A one-shot RAG answer with numbered, cited sources.
     Ask,
 }

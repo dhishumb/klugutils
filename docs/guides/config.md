@@ -142,7 +142,7 @@ to hand-edit. See [`init`](#init) below.
 [routes]  # rule-router patterns → agent name lists
 [editor]  # editor tab, plus the detached-session cache shed
 [lsp]     # language-server lifecycle
-[search]  # workspace search modal: Ask agent, exclusions
+[search]  # workspace search modal: Ask agent, exclusions, RAG budget
 [ui]      # overlay background, tab order, quit confirm, update check
 [files]   # the Files tab: trash, starting sort
 [profiles] # the profile (KEY=value set) a session starts on
@@ -419,6 +419,7 @@ The workspace search modal (`<leader> f` / `<leader> /` / `F3`).
 | ----------- | -------- | ------- | ------ |
 | `ask_agent` | string   | `""`    | The `[[agents]]` entry that answers Ask mode (one-shot, off the chat transcript). Empty = the chat's default agent |
 | `exclude`   | [string] | `[]`    | Paths the modal's Files and Text modes and `!index` skip, on top of `.gitignore`. Gitignore syntax relative to the root being searched: `target/` is any directory named target, `/build` only the root's, `*.lock` any lock file, `!keep.lock` re-includes |
+| `rag_budget_tokens` | int | `0` | The token budget the RAG and Ask modes pack the code graph's neighbourhood to when the modal opens; `=` / `-` in RAG's rows change it by 500 for that open only. `0` = `[chat] rag_budget_tokens` |
 
 ```toml
 [search]

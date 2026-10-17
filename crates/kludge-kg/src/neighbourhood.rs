@@ -109,6 +109,21 @@ pub enum SectionKind {
     Chunk,
 }
 
+/// Where a packed section points in the code (the search modal's
+/// `Enter` / `w`). Never serialized, so `--json` stays as it was.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Anchor {
+    /// The canonical root.
+    pub repo_root: String,
+    /// Repo-relative; empty for a hub with neither a manifest nor an
+    /// entry point.
+    pub path: String,
+    /// 1-based.
+    pub line: usize,
+    /// The qualname the section is about; empty for a file / window.
+    pub symbol: String,
+}
+
 /// One packed piece: a header line and its body.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Section {
@@ -116,6 +131,11 @@ pub struct Section {
     pub header: String,
     pub body: String,
     pub tokens: usize,
+    /// A chunk's hit (its start line, the symbol it reports), the first
+    /// definition of the signature section, a hub's first manifest /
+    /// entry point; `None` for a note.
+    #[serde(skip)]
+    pub anchor: Option<Anchor>,
 }
 
 /// A neighbourhood cut to a budget.
@@ -204,6 +224,47 @@ impl Neighbourhood {
     /// chat's recency blend); the pack follows it.
     pub fn with_hits(mut self, hits: Vec<Hit>) -> Self {
         self.hits = hits;
+        self
+    }
+
+    /// The same neighbourhood with only the hits `keep` accepts, in
+    /// order, at most `limit` (0 = all) - and without what only the
+    /// dropped hits brought: their symbols (the ones a kept chunk holds
+    /// whole or names stay), the `uses` edges touching no kept symbol,
+    /// the links into dropped code and the hubs of repos no kept hit is
+    /// in. The notes near the query stay (the question found them, not
+    /// the code). [`Neighbourhood::with_hits`] re-derives nothing; this
+    /// is the one to filter with.
+    pub fn retain_hits(mut self, keep: &dyn Fn(&Hit) -> bool, limit: usize) -> Self {
+        self.hits.retain(|h| keep(h));
+        if limit > 0 {
+            self.hits.truncate(limit);
+        }
+        let hits = &self.hits;
+        self.symbols.retain(|s| {
+            hits.iter().any(|h| {
+                h.repo_root == s.repo
+                    && h.path == s.path
+                    && ((s.start >= h.start_line && s.end <= h.end_line)
+                        || h.symbol.as_deref() == Some(s.qualname.as_str()))
+            })
+        });
+        let ids: Vec<SymbolId> = self.symbols.iter().map(SymbolId::of).collect();
+        self.uses
+            .retain(|e| ids.contains(&e.src) || ids.contains(&e.dst));
+        let symbols = &self.symbols;
+        self.linked.retain(|l| {
+            if l.symbol.is_empty() {
+                hits.iter()
+                    .any(|h| h.repo_name() == l.repo && h.path == l.path)
+            } else {
+                symbols.iter().any(|s| {
+                    repo_name(&s.repo) == l.repo && s.path == l.path && s.qualname == l.symbol
+                })
+            }
+        });
+        self.hubs
+            .retain(|hub| hits.iter().any(|h| h.repo_root == hub.root));
         self
     }
 
@@ -344,10 +405,19 @@ impl Neighbourhood {
                     )
                 })
                 .collect();
-            candidates.push(section(
-                SectionKind::Signature,
-                "--- definitions ---".to_string(),
-                body.join("\n"),
+            let first = &self.symbols[0];
+            candidates.push(anchored(
+                section(
+                    SectionKind::Signature,
+                    "--- definitions ---".to_string(),
+                    body.join("\n"),
+                ),
+                Anchor {
+                    repo_root: first.repo.clone(),
+                    path: first.path.clone(),
+                    line: first.start as usize,
+                    symbol: first.qualname.clone(),
+                },
             ));
         }
         // (4) each touched hub's package + layout.
@@ -382,10 +452,25 @@ impl Neighbourhood {
                 body.push_str(l);
                 body.push('\n');
             }
-            candidates.push(section(
-                SectionKind::HubLayout,
-                format!("--- repo: {} ---", h.name),
-                body,
+            let path = h
+                .deps
+                .iter()
+                .map(|d| d.manifest.clone())
+                .find(|m| !m.is_empty())
+                .or_else(|| h.entry_points.first().map(|(p, _)| p.clone()))
+                .unwrap_or_default();
+            candidates.push(anchored(
+                section(
+                    SectionKind::HubLayout,
+                    format!("--- repo: {} ---", h.name),
+                    body,
+                ),
+                Anchor {
+                    repo_root: h.root.clone(),
+                    path,
+                    line: 1,
+                    symbol: String::new(),
+                },
             ));
         }
         // (5) chunk bodies in rank order, cut at MAX_CHUNK_LINES.
@@ -394,7 +479,15 @@ impl Neighbourhood {
                 Some(l) => format!("--- {}/{}  {l} ---", h.repo_name(), h.location()),
                 None => format!("--- {}/{} ---", h.repo_name(), h.location()),
             };
-            candidates.push(section(SectionKind::Chunk, header, cut_lines(&h.snippet)));
+            candidates.push(anchored(
+                section(SectionKind::Chunk, header, cut_lines(&h.snippet)),
+                Anchor {
+                    repo_root: h.repo_root.clone(),
+                    path: h.path.clone(),
+                    line: h.start_line as usize,
+                    symbol: h.symbol.clone().unwrap_or_default(),
+                },
+            ));
         }
 
         let mut out = Packed::default();
@@ -537,7 +630,13 @@ fn section(kind: SectionKind, header: String, body: String) -> Section {
         header,
         body,
         tokens,
+        anchor: None,
     }
+}
+
+fn anchored(mut s: Section, a: Anchor) -> Section {
+    s.anchor = Some(a);
+    s
 }
 
 /// The first [`MAX_CHUNK_LINES`] lines, then `... (N more lines)`.
@@ -1222,6 +1321,87 @@ pub(crate) mod tests {
                 .all(|h| h.repo_root == web.display().to_string())
         );
         assert_eq!(only.hubs.len(), 1);
+        let _ = (std::fs::remove_dir_all(api), std::fs::remove_dir_all(web));
+    }
+
+    /// The anchors `pack` fills (a chunk's hit, the first definition, a
+    /// hub's manifest), none on a note, and none in the JSON;
+    /// `retain_hits` drops what only the dropped hits brought.
+    #[test]
+    fn sections_carry_anchors_and_retain_hits_prunes_the_rest() {
+        let (ix, _db, api, web) = fixture();
+        let n = ix
+            .neighbourhood(
+                "UserRepo.find load the user row, retry the client get",
+                &NeighbourhoodOpts::default(),
+            )
+            .unwrap();
+        let all = n.pack(0);
+        for s in &all.sections {
+            match s.kind {
+                SectionKind::Decision | SectionKind::Note => assert!(s.anchor.is_none()),
+                _ => assert!(s.anchor.is_some(), "{s:?}"),
+            }
+        }
+        let chunk = all
+            .sections
+            .iter()
+            .find(|s| s.kind == SectionKind::Chunk)
+            .unwrap();
+        let a = chunk.anchor.as_ref().unwrap();
+        assert_eq!(a.repo_root, n.hits[0].repo_root);
+        assert_eq!(a.path, n.hits[0].path);
+        assert_eq!(a.line, n.hits[0].start_line as usize);
+        assert_eq!(a.symbol, "UserRepo.find");
+        let sig = all
+            .sections
+            .iter()
+            .find(|s| s.kind == SectionKind::Signature)
+            .unwrap();
+        let a = sig.anchor.as_ref().unwrap();
+        assert_eq!(
+            (a.path.as_str(), a.line, a.symbol.as_str()),
+            (
+                n.symbols[0].path.as_str(),
+                n.symbols[0].start as usize,
+                n.symbols[0].qualname.as_str()
+            )
+        );
+        // The JSON shape: kind / header / body / tokens, no anchor.
+        let j = serde_json::to_value(&all).unwrap();
+        for s in j["sections"].as_array().unwrap() {
+            let mut keys: Vec<&str> = s.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort();
+            assert_eq!(keys, ["body", "header", "kind", "tokens"]);
+        }
+
+        // Only `web`'s hits: `api`'s symbols, edges, link and hub go.
+        let web_root = web.display().to_string();
+        let only = n.clone().retain_hits(&|h: &Hit| h.repo_root == web_root, 0);
+        assert!(!only.hits.is_empty());
+        assert!(only.hits.iter().all(|h| h.repo_root == web_root));
+        assert!(
+            only.symbols.iter().all(|s| s.repo == web_root),
+            "{:?}",
+            only.symbols
+        );
+        assert!(!only.symbols.iter().any(|s| s.qualname == "UserRepo.find"));
+        assert!(
+            only.uses
+                .iter()
+                .all(|e| e.src.repo == web_root || e.dst.repo == web_root)
+        );
+        assert!(only.linked.is_empty(), "{:?}", only.linked);
+        assert_eq!(only.hubs.len(), 1);
+        assert_eq!(only.hubs[0].root, web_root);
+        assert_eq!(only.notes.len(), n.notes.len(), "the notes stay");
+        // The limit cuts in order.
+        let one = n.clone().retain_hits(&|_| true, 1);
+        assert_eq!(one.hits.len(), 1);
+        assert_eq!(
+            (&one.hits[0].path, one.hits[0].start_line),
+            (&n.hits[0].path, n.hits[0].start_line)
+        );
         let _ = (std::fs::remove_dir_all(api), std::fs::remove_dir_all(web));
     }
 

@@ -35,7 +35,8 @@ pub use embedder::{Embedder, HashEmbedder};
 pub use hub::{Dep, REPOS_TABLE, RepoHub, watch_targets};
 pub use index::{Hit, INDEX_VERSION, Index, IndexProgress, IndexStats};
 pub use neighbourhood::{
-    Neighbourhood, NeighbourhoodOpts, NoteHit, NoteRef, Packed, Section, SectionKind, est_tokens,
+    Anchor, Neighbourhood, NeighbourhoodOpts, NoteHit, NoteRef, Packed, Section, SectionKind,
+    est_tokens,
 };
 pub use symbols::{Lang, Symbol, SymbolKind, lang_of, scan};
 pub use why::{NoteMention, WhyData, WhyFileData};

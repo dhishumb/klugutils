@@ -357,6 +357,10 @@ pub struct SearchConfig {
     /// `!index` walk skip (on top of `.gitignore` and the root's own
     /// `.kludge/search-ignore`). Empty by default.
     pub exclude: Vec<String>,
+    /// The token budget the modal's RAG and Ask modes pack the graph
+    /// neighbourhood to at open (`=` / `-` change it per open). `0` =
+    /// `[chat] rag_budget_tokens`.
+    pub rag_budget_tokens: usize,
 }
 
 /// Role-keyed routing overrides. `[policy.roles.<role>]` pins both
@@ -1834,6 +1838,10 @@ ask_agent = ""
 # directory named target, `/build` only the root's, `!keep.lock`
 # re-includes. A repo can add its own in .kludge/search-ignore.
 # exclude = ["target/", "*.lock", "node_modules/"]
+# Tokens the RAG / Ask modes pack the code graph's neighbourhood to (the
+# chat's packer; = / - in the modal change it for that open). 0 = the
+# [chat] rag_budget_tokens.
+rag_budget_tokens = 0
 
 # Shell-wide look.
 [ui]
@@ -2007,6 +2015,15 @@ impl Config {
             return self.agent(want);
         }
         self.default_agent().and_then(|n| self.agent(&n))
+    }
+
+    /// The search modal's starting RAG budget: `[search]
+    /// rag_budget_tokens`, else (`0`) `[chat] rag_budget_tokens`.
+    pub fn search_rag_budget(&self) -> usize {
+        match self.search.rag_budget_tokens {
+            0 => self.chat.rag_budget_tokens,
+            n => n,
+        }
     }
 
     /// Return the name of the agent the chat should default to when no
@@ -2387,6 +2404,19 @@ mod tests {
         assert_eq!(cfg.search_ask_agent().map(|a| a.name.as_str()), Some("echo"));
         cfg.search.ask_agent = "nope".into();
         assert!(cfg.search_ask_agent().is_none());
+    }
+
+    #[test]
+    fn search_rag_budget_falls_back_to_the_chats() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert_eq!(cfg.search.rag_budget_tokens, 0);
+        assert_eq!(cfg.search_rag_budget(), cfg.chat.rag_budget_tokens);
+        let cfg: Config =
+            toml::from_str("[search]\nrag_budget_tokens = 3500\n[chat]\nrag_budget_tokens = 900\n")
+                .unwrap();
+        assert_eq!(cfg.search_rag_budget(), 3500);
+        let cfg: Config = toml::from_str("[chat]\nrag_budget_tokens = 900\n").unwrap();
+        assert_eq!(cfg.search_rag_budget(), 900);
     }
 
     #[test]

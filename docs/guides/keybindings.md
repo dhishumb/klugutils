@@ -725,21 +725,39 @@ See [settings.md](settings.md); `?` opens on **Here:
 
 `F3` / `<leader> f` (Files) and `<leader> /` (Text) open one modal that
 searches the workspace four ways — **Files** (fuzzy path), **Text**
-(grep: `rg` if installed, else in-process), **Semantic** (vector search
-over the coder index) and **Ask** (a one-shot answer citing indexed
-sources); `Tab` / `S-Tab` switch mode and keep the query.
+(grep: `rg` if installed, else in-process), **RAG** (the code graph's
+neighbourhood of the query, packed to a token budget: what the chat's
+RAG would send) and **Ask** (a one-shot answer over the same pack,
+sources cited); `Tab` / `S-Tab` switch mode and keep the query.
 
 | Key | Action |
 | --- | --- |
 | type / `Backspace` | Edit the query |
-| `Tab` / `S-Tab` | Cycle Files / Text / Semantic / Ask |
-| `Up` / `Down`, `PgUp` / `PgDn` | Move the selection; `S-Up` / `S-Down` scroll the preview |
-| `Enter` | Open in the Editor at the line (Ask: send the question first) |
+| `Tab` / `S-Tab` | Cycle Files / Text / RAG / Ask |
+| `Up` / `Down`, `PgUp` / `PgDn` | Move the selection; `S-Up` / `S-Down` scroll the preview. In RAG the first one hands the rows the keys (below) |
+| `Enter` | Open in the Editor at the line (Ask: send the question first). RAG / Ask: a chunk or the definitions at the line, a repo hub's manifest; a note stays (`notes open in the Notes tab`) |
 | `F6` | Search another folder: a path, `~/...`, or relative to the current root (`..` works); `Up` / `Down` recall this session's last 8 roots |
 | `F7` | Filter form: types, include globs, exclude globs, path prefix — kept for the session |
-| `i` | When Semantic / Ask says `no index for <root> (press i to index it)`: index it, with `indexing N/M files` in the footer, then re-run |
-| `F2` | (Ask) send the finished answer to chat as context. (Text) project replace: type the replacement (`$1` groups), `Enter` reviews the `old -> new` preview, `t` excludes / includes a hit, `Enter` applies in the Editor (open buffers one undo each, other files written; `N files, M replacements`), `Esc` steps back |
-| `Esc` | Close |
+| `i` | When RAG / Ask says `no index for <root> (press i to index it)`: index it, with `indexing N/M files` in the footer, then re-run |
+| `F2` | (Ask) send the finished answer to chat as context. (RAG) send the packed sections as context, labelled `RAG (<summary>)`. (Text) project replace: type the replacement (`$1` groups), `Enter` reviews the `old -> new` preview, `t` excludes / includes a hit, `Enter` applies in the Editor (open buffers one undo each, other files written; `N files, M replacements`), `Esc` steps back |
+| `Esc` | Close (RAG rows: back to the query first) |
+
+**RAG mode** shows what the chat would retrieve for the question - the
+same `Index::neighbourhood` and packer the chat's RAG, `!agent` and
+`kludge kg neighbourhood` use: one row per packed section, in pack
+order (`[decision]` / `[note]` notes, `[def] definitions`, `[hub]
+<repo>`, `[chunk] repo/path:start-end kind qualname`), each followed by
+its first body lines; the footer is the pack's summary and `~T tokens
+of B, L left out`. Every printable key is query text until `Down` /
+`Up` hands the rows the keys; then:
+
+| Key (RAG rows) | Action |
+| --- | --- |
+| `j` / `k` | Move by section |
+| `=` / `-` | Raise / lower the token budget by 500 (floor 500) and re-pack; for this open only - `[search] rag_budget_tokens` (else `[chat] rag_budget_tokens`) is where it starts |
+| `w` | On a chunk or the definitions: close and run `!why <repo>:<path>#<symbol>` in the chat (what the editor's `<leader> t w` runs) |
+| `d` | Close and run `!design <query>` in the chat |
+| `Esc` / `Backspace` | Back to the query |
 
 Filter tokens in the query narrow every mode and show as chips in the
 header: `t:py` / `t:rs` (file types — rg's names), `g:services/billing/**`
@@ -750,7 +768,7 @@ without matches the file name.
 
 `[search] exclude = ["target/", "*.lock", "node_modules/"]` and a
 per-repo `.kludge/search-ignore` (both gitignore syntax) keep paths out
-of Files, Text and `!index`. When Semantic or Ask comes back empty the
+of Files, Text and `!index`. When RAG or Ask comes back empty the
 modal says why: no index for the root, the model loading, or
 `embeddings unavailable: <reason>` (missing bundled model files name
 `kludge fetch-models`). `:grep --root <dir> <pattern>` opens Text mode

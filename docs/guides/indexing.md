@@ -115,8 +115,9 @@ index `fts_kg_chunks` (path, symbol, content).
 
 ## Hybrid search
 
-`Index::search(query, k)` (and `search_where`, which the search modal's
-Semantic / Ask views filter through):
+`Index::search(query, k)` (and `search_where` / `search_where_vec`, which
+`Index::neighbourhood` - the chat's RAG and the search modal's RAG / Ask
+views - starts from):
 
 1. the vector list: cosine top `4k` (sqlite-vec's exact KNN);
 2. the full-text list: `fts_kg_chunks` top `4k` (BM25; symbol 8, path
@@ -278,7 +279,8 @@ about 24 ms a chunk against 96 ms for the old windows, 5.5x the chunks
   search (`top_k`, `step_top_k`).
 - Notes' Related section shows the code chunks nearest a note, named by
   their symbol.
-- The search modal's Semantic and Ask views (`<leader> f`, `Tab`).
+- The search modal's RAG and Ask views (`<leader> f`, `Tab`): the graph
+  neighbourhood the chat would send, packed to a budget.
 - `kludge kg` for scripts and other tools.
 
 See [`docs/CODER.md`](../CODER.md) for the coder plan and

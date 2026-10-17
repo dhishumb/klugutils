@@ -222,13 +222,14 @@ normalised to the best one, recency blended on top (never the cosine:
 a full-text-only hit has cosine 0), then `rag_body` adds chunks under
 `--- repo/path:start-end  kind qualname ---` headers until the next
 would pass `[chat] rag_budget_tokens` (`est_tokens` = chars / 3.5,
-rounded up); none fits -> no attachment. The search modal's
-`filter_to_root` sorts by fused, then cosine; its Semantic / Ask rows
-and the `!agent` retrieval lines use `Hit::row_label`. Tests:
+rounded up); none fits -> no attachment. The search modal's RAG / Ask
+modes pack the same neighbourhood (`search::rag::filter_to_root` keeps
+the neighbourhood's order); the `!agent` retrieval lines use
+`Hit::row_label`. Tests:
 `chat::kg_chat_tests` (budget + symbol header, fused-then-recency order,
 the row format, `!index --all` / `!search` / the stale line through a
 real pane, RAG over an index leads with the named symbol),
-`search::semantic::tests::the_root_filter_keeps_the_hybrid_order`.
+`search::rag::tests::the_root_filter_keeps_the_neighbourhood_order`.
 
 **The chat retrieves along the graph (K3, 5.2; `docs/plans/kg-slice-3.md`
 sections 2-4, 6b).** Everything goes through `Index::neighbourhood` +
@@ -1096,9 +1097,14 @@ the_update_notice_shows_until_dismissed`, glyph screen
 ## Workspace search (`<leader> f` · `<leader> /` · `F3`)
 
 `crates/kludge-core/src/search/`. One shell overlay, reachable from
-every tab, that searches the workspace four ways. It's `App::search:
+every tab, that searches the workspace four ways (Files, Text, RAG,
+Ask). It's `App::search:
 Option<SearchModal>` beside `palette` / `help` — **per session**, never
-on `ChatPane` / `Services`: every result answers "for whom?".
+on `ChatPane` / `Services`: every result answers "for whom?". Its RAG
+mode is the one in-app view of the code graph as the chat sees it:
+the same `Index::neighbourhood` + `Neighbourhood::pack` the chat's RAG,
+`!agent` and `kludge kg neighbourhood` use, with keys that act on the
+rows (open, `!why`, `!design`, to chat).
 
 **Opening.** `<leader> f` (Files) and `<leader> /` (Text) — the shell
 resolves them through its `Leader`; the editor, which owns the leader
@@ -1119,7 +1125,7 @@ a `kludge_tab_api::form` with one field): an absolute path, `~` / `~/x`
 relative to the current root, `..` folded lexically (`resolve_root`,
 one `stat`); `Up` / `Down` walk the session's recent roots (last 8,
 most recent first); `Enter` calls `SearchModal::set_root` (restarts the
-walk, drops Text / Semantic / Ask results, re-runs the query); a bad
+walk, drops Text / RAG / Ask results, re-runs the query); a bad
 path keeps the form open with the reason in its title; `Esc` cancels.
 
 **Per-session memory.** `SearchSession { recent_roots, filter }` lives
@@ -1134,7 +1140,7 @@ and the in-process grep skip them in `filter_entry` (and `.git`); `rg`
 gets `--ignore-file <that file>` and `--glob !<pat>` per config
 pattern, run with `current_dir(root)`, and every hit is re-checked;
 the shared `Index` gets the patterns via `set_search_exclude` (at
-`Services::with_embed` and in `sync_config`) for `!index`, and Semantic
+`Services::with_embed` and in `sync_config`) for `!index`, and RAG / Ask
 drops hits in excluded paths at query time too.
 
 **Include filters** (`search/filter.rs`). Query tokens — whitespace
@@ -1152,42 +1158,88 @@ aliases rg's `rust`); an unknown type matches nothing and its chip
 reads `t:x?`. Files ranks the filtered view (`FilesState::view`,
 rebuilt — and the `Ranker` cache reset — when the filter signature or
 the walk length changes); Text filters hits before the 500 cap (`in:`
-also narrows rg's search path); Semantic / Ask filter inside
-`Index::search_where`. Results are cached / de-duplicated by
+also narrows rg's search path); RAG / Ask filter the neighbourhood
+(`rag::filter_to_root` -> `Neighbourhood::retain_hits`, see below). Results are cached / de-duplicated by
 `run_key()` = query (tokens included) + the form's signature.
 
 | Mode | Backend | Fires |
 | --- | --- | --- |
 | Files | `ignore` walk (gitignore-aware, files only, `.git` skipped, cap 200k), streamed in batches from a std thread at open; `nucleo-matcher` ranks top 200 with match indices | every keystroke, in-process |
 | Text | `search/grep.rs` (moved from the editor): `rg` if on `$PATH`, else `ignore` + `regex`. A query that isn't a valid regex is a literal (`rg -F` / `regex::escape`). Cap 500 hits | debounced 150 ms |
-| Semantic | `Index::search_where(q, 30, 120, accept)` on a std thread: one embed, the vector search widened ×4 per round (to 4000) until 30 hits pass — under the canonical root by path components (`is_under`, so a symlinked / `/private/var` / trailing-slash / subfolder root matches), the include filters and the exclusions. Cosine score shown. Cached by `run_key()` for the modal's lifetime | debounced 400 ms, ≥ 3 chars |
-| Ask | `search_where` (or `search_multihop` then the same filter, per `[coder] multihop_retrieval`), top 8 → `build_ask_prompt` (`[n] path:start-end` snippets, ≤ 60 lines each) → a one-shot `Session` from the shared `Services::agents_registry` (`[search] ask_agent`, else the default agent) | Enter only |
+| RAG | `rag::run_query` on a std thread (`kludge-search-rag`): `Index::neighbourhood(q, { top_k: rag::TOP_K (10), repo })` - one embed for the code and the notes - with `repo` = the canonical root when it is an indexed root (exact), else every repo and `FETCH_FACTOR` (4x) the hits; then `rag::filter_to_root` = `Neighbourhood::retain_hits(is_under root && include filters && exclusions, TOP_K)`. The outcome (`RagOutcome::Found(Box<Neighbourhood>)` / `NoIndex` / `Error`) is cached by `run_key()` for the modal's lifetime; the UI side packs it (`SearchModal::show_rag` / `repack`: `n.pack(rag_budget)`, microseconds) whenever the shown query or the budget changes | debounced 400 ms, ≥ 3 chars |
+| Ask | the same `rag::run_query` (`ASK_HITS` 8 as `top_k`), packed to the modal's budget → `build_ask_prompt(question, &Packed)` (each section a source: `[n] <rag::title>` then its body, ≤ 60 lines) → a one-shot `Session` from the shared `Services::agents_registry` (`[search] ask_agent`, else the default agent). `[coder] multihop_retrieval` is no longer read here (it was ignored by the index since 5.0) | Enter only |
 
 | Key | Action |
 | --- | --- |
-| printable keys, `Backspace` | Edit the query (`j`/`k`/`q`/digits/Space included) |
-| `Tab` / `S-Tab` | Cycle Files \| Text \| Semantic \| Ask, keeping the query |
-| `Up` / `Down` \| `PgUp` / `PgDn` | Move the selection |
+| printable keys, `Backspace` | Edit the query (`j`/`k`/`q`/digits/Space included - in RAG until the rows have the keys) |
+| `Tab` / `S-Tab` | Cycle Files \| Text \| RAG \| Ask, keeping the query (`cycle_mode`; the RAG slot is the old Semantic one) |
+| `Up` / `Down` \| `PgUp` / `PgDn` | Move the selection. In RAG the first one from the query only hands the rows the keys (`SearchModal::rag_rows`) |
 | `S-Up` / `S-Down` | Scroll the preview |
-| `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source |
+| `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source. RAG / Ask (`open_section`): a chunk or the definitions at the anchor's line, a hub's manifest in its root (`rag::hub_manifest`: `Cargo.toml` / `pyproject.toml` / `package.json` / `go.mod` / `requirements.txt`, a few `stat`s on the key press) else the anchor (its first dep manifest / entry point), else nothing; a note is `Consumed` with the footer note `notes open in the Notes tab` (`SearchModal::hint`, cleared by the next key) |
 | `F2` (Ask) | Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn |
+| `F2` (RAG) | With a pack on screen: `SendToChat(AskContext { label: "RAG (<Packed::summary>)", body: Packed::text() })` - the same queue as Ask's |
 | `F2` (Text) | Project replace (`SearchModal::replace: Option<ReplaceState>`): a `=> replacement` after the query; typing edits it (`$1` groups; regex-crate syntax), `Enter` reviews - the results become `+`/`-` `old -> new` rows, `t` excludes / includes the selected hit (was `Space`: no binding takes the leader key), `Enter` returns `SearchKeyOutcome::Replace(ReplaceSpec)` and the shell calls the Editor's `Tab::apply_replace` and brings it forward; `Esc` steps back (review -> typing -> closed). `R` was the plan's key, but every printable key is query text in this modal. Test: `text_mode_replace_previews_excludes_and_builds_the_spec`; glyph screen `search:replace` |
 | `F6` | Root form: search another folder (see **The root**) |
 | `F7` | Filter form: types / include globs / exclude globs / path prefix |
-| `i` (Semantic / Ask) | Only while the results say `no index for <root> (press i to index it)`: index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
-| `Esc` | Close |
+| `i` (RAG / Ask) | Only while the results say `no index for <root> (press i to index it)`: index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
+| `Esc` | Close (RAG rows: back to the query first) |
 
 The modal owns **every** key while open (checked in
 `handle_event_inner` right after the palette), so `q`, digits, the
 leader, F-keys and modified keys don't leak to the shell or the tab.
 There are no Ctrl or Alt bindings.
 
+**RAG mode (`search/rag.rs`) - what the chat would send.** Rows are
+the packed sections in pack order (`rag::rows`): a header row `[tag]
+title` - `[decision] Decision: retries are capped at 3 (linked)` (the
+`(decision)` dropped, ` (linked)` kept), `[note] Onboarding`, `[def]
+definitions`, `[hub] api`, `[chunk] api/src/client.py:40-71 method
+Client.get` (`rag::row_title` over `rag::title`, the header without its
+`--- ` frame and the double space) - then at most `BODY_LINES` (6, and
+never more than the pane holds) body lines two spaces in and `  ...
+(N more lines)`. Left-out sections are not drawn; the footer counts
+them. The selection is a section (`selected` indexes `Packed::
+sections`); the preview pane shows the anchored file at its line, or a
+note's / anchor-less hub's text. Footer left: `rag::footer` = `<Packed::
+summary()> | ~T tokens of B, L left out` (`(no cap)` for budget 0) then
+the timing / note; right: `rag::footer_keys` (`= / - budget | w why | d
+design | F2 to chat | Enter open | Esc back / close` in the rows, `Down /
+Up rows | F2 to chat | Tab mode | Enter open | Esc back / close` in the
+query), the first two kept when the line is tight (the summary is cut
+for them). The keys come from one `HereKey` table, `rag::RAG_HERE`,
+which is also the `?` modal's "Workspace search - RAG" section
+(`global_help_sections`; the modal itself owns `?` as query text).
+
+*Rows focus.* Every printable key is query text in this modal, so `j k w
+d = -` cannot act while the query has the keys (typing `how` must not
+fire `w`). `Down` / `Up` / `PgUp` / `PgDn` from the query sets
+`SearchModal::rag_rows` (when there are rows; the query dims); then
+`rag_rows_key`: `j` / `k` move by section, `=` / `-` step the budget
+(`step_budget`: +500 / -500, floor `BUDGET_FLOOR` 500; from 0 = no cap,
+`-` goes to the step under the whole pack; per open, never saved;
+`SearchModal::rag_budget` starts at `Config::search_rag_budget()` =
+`[search] rag_budget_tokens`, else `[chat] rag_budget_tokens`), `w` on a
+chunk or the definitions returns `SearchKeyOutcome::RunChat("!why
+<repo>:<path>#<qualname>")` (`rag::why_command`: the anchor's repo name
+- the root's last component -, path and symbol through `code_links::
+link_text`, exactly what the editor's `<leader> t w` posts; a chunk
+without a symbol gives `!why <repo>:<path>`, as the editor does for a
+file), `d` returns `RunChat("!design <query text>")` (filter tokens out;
+an empty query leaves a footer note), `Esc` / `Backspace` give the query
+the keys back, other characters do nothing; `Enter`, `F2`, `F6`, `F7`,
+`Tab`, `i` (no index) work as in the query. The shell closes the modal on
+`RunChat` and runs it like `TabAction::RunChatCommand` (`App::
+run_chat_command`: focus chat, `run_command_external` on this session's
+view). Degraded lines (`rag_message`, below), plus
+`nothing fits in B tokens (= raises the budget)`; rows on screen win
+over a later embedder state.
+
 **Ask → chat (`F2`).** `ask::can_send_to_chat` is true only for a
 finished answer: status `Done` (not `Working`, not `Failed`), not a
 degraded-state line, non-empty. Then `F2` returns
 `SearchKeyOutcome::SendToChat(AskContext)` — label `search ask: <q>`,
 body `Question: …` / `Answer: …` / `Sources:` with one `[n]
-path:start-end` per cited hit — and the shell closes the modal, pushes
+<rag::title>` per source — and the shell closes the modal, pushes
 it as an `Attachment::Text` onto **this session's** `ChatView` queue
 (`ChatView::queue_attachment`, the `@`-picker's queue) and focuses the
 chat input, which shows `[1 attachment(s) queued …]`. It never touches
@@ -1219,19 +1271,19 @@ modes, still streaming, failed) `F2` is swallowed, so the user's own
   which only knows the built-in kinds.
 
 **Degraded states** are one-line messages in the results pane that say
-*why* it is empty — `SearchModal::sem_message` for Semantic, in this
+*why* it is empty — `SearchModal::rag_message` for RAG, in this
 order: `indexing N/M files...`; `embeddings unavailable: <reason>`
 (`EmbeddingClient::unavailable_reason`: a disabled backend's message —
 missing bundled model files name `kludge fetch-models` — or the lazy
-model's failed load); `type 3+ characters ...`; `embeddings: loading
+model's failed load; rows already on screen for a 3+ character query win); `type 3+ characters ...`; `embeddings: loading
 model...` (a query in flight while the model loads); `no index for
 <root> (press i to index it)` (no indexed root covers this one —
-`Index::covering_root`); `no matches under <root> [for this filter]`.
+`Index::covering_root`); `no matches under <root> [for this filter]` (no hit and no note); `nothing fits in B tokens (= raises the budget)`.
 Ask shows the same no-index line (`AskMsg::NoIndex`, `ask.no_index`)
 and "no agent for Ask | set [search] ask_agent". A missing `rg`
 silently falls back and the footer says `in-proc`.
 
-**The Semantic root bug (fixed after v3.15.1).** `Index` kept one `repo_meta` row
+**The Semantic (now RAG) root bug (fixed after v3.15.1).** `Index` kept one `repo_meta` row
 for every root, so `index_repo(B)` swept every chunk of root A as
 stale — index the Editor's project after the chat's cwd and the first
 was gone. And the modal kept a hit only when `repo_root ==
@@ -1250,10 +1302,10 @@ the panel is under 100 columns; footer: count | backend (`nucleo` /
 (`indexed N file(s), M chunk(s) added` / `index failed: ...`) or a
 `--root:` note. The `F6` / `F7` forms draw centred over the panel.
 Glyph-guard screens: `search`, `search:chips`, `search:root-form`,
-`search:filter-form`, `search:semantic-empty`, `search:indexing`.
+`search:filter-form`, `search:rag-empty`, `search:indexing`, `search:rag` (a packed neighbourhood - a linked decision note and two chunks, `rag::sample_neighbourhood` - with the rows focused), `search:ask` (an answer over that pack).
 
 Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
-`should_fire`, `is_current`, `filter_to_root`, `parse_query`,
+`should_fire`, `is_current`, `filter_to_root`, `rag::rows` / `footer` / `raise_budget` / `lower_budget` / `target` / `why_command` / `design_command` / `chat_context` / `RAG_HERE` + `footer_keys`, `parse_query`,
 `PathFilter`, `resolve_root`, `SearchSession::remember`, `build_ask_prompt`,
 `should_submit`, `can_send_to_chat`, `chat_context`, `kludge_tab_api::leader`)
 are unit-tested; `app.rs`'s
@@ -1262,7 +1314,7 @@ are unit-tested; `app.rs`'s
 two-session isolation, Ask → `F2` → chat (queued on this view only),
 and `grep_root_and_the_search_session_outlive_one_open`; `search::tests`
 drive a `SearchModal` over isolated services with a fake embedder for
-the empty states, `i`, `F6`, `F7`, tokens on a monorepo fixture (Files
+the empty states, `i`, `F6`, `F7`, the RAG rows / budget / `Enter` / `w` / `d` / `F2` (`rag_rows_are_the_packed_sections_and_the_budget_repacks`, `rag_enter_why_design_and_f2`; the shell side `rag_keys_run_chat_commands_and_f2_queues_the_pack`), tokens on a monorepo fixture (Files
 and Text with both `rg` and in-process) and exclusions. `measure_idle_redraws_with_the_modal_open`
 (`#[ignore]`) runs the real session loop against a counting frontend.
 `measure_idle_cpu_with_every_tab_built` (`#[ignore]`, run alone in
@@ -1412,7 +1464,7 @@ workspace file list for code links, once) and `kludge-notes-import`, and
 `kludge-update-check` (once a day), the Files tab's
 `kludge-bookmark-{read,save}` and `kludge-files-size`,
 `kludge-chat-prepare`, `kludge-chat-retrieve`, `kludge-pty-reader` and
-the search modal's `kludge-search-{walk,grep,semantic,ask,preview}`
+the search modal's `kludge-search-{walk,grep,rag,ask,preview}`
 (`search::spawn_named`). Foreign ones: `notify-rs fsevents loop` (the
 coder index's file watcher, once a project is indexed) and unnamed
 libdispatch workqueue threads macOS parks in any process.
