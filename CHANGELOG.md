@@ -12,6 +12,18 @@ The first cut, built and tuned on a four-monitor desk over 2026-10-10 and
 
 ### Added
 
+- **dwm's master and stack.** `layout master` (`alt+d`) turns the
+  focused container into one big window with the rest stacked beside it,
+  `h_master`, or on top of a row of them, `v_master`; `alt+d` again
+  flips between the two and `alt+shift+e` goes back to tiles. The
+  master takes `[layout] master_ratio` of the space (0.55) until `alt+←`
+  `alt+→` move the split; `alt+↑` `alt+↓` trade height within the
+  stack. The movement keys keep their meaning: `alt+shift+h` from the
+  stack makes that window the master, as dwm's zoom does, `alt+shift+j`
+  `alt+shift+k` reorder the stack, and `alt+h/j/k/l` cross the split by
+  geometry. A new window still opens after the focused one. The split
+  is saved with the layout; `balance-sizes` puts it back to the default.
+  `[layout] default = "h_master"` makes every new workspace start that way.
 - **A quieter overview.** The title line listed every key and the list
   repeated what it could show: a window count beside a monitor whose
   windows were listed under it, a `workspace 1` line under a monitor with

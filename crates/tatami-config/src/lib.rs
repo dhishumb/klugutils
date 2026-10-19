@@ -183,6 +183,8 @@ pub struct LayoutConfig {
     pub default: Layout,
     /// How much of each hidden accordion window peeks out, in points.
     pub accordion_padding: u32,
+    /// The master window's share of a master layout until it is resized.
+    pub master_ratio: f32,
 }
 
 impl Default for LayoutConfig {
@@ -190,6 +192,7 @@ impl Default for LayoutConfig {
         LayoutConfig {
             default: Layout::HTiles,
             accordion_padding: 30,
+            master_ratio: 0.55,
         }
     }
 }
@@ -533,6 +536,7 @@ outer = { top = 10, bottom = 8, left = 8, right = 8 }
 [layout]
 default = "v_accordion"
 accordion_padding = 20
+master_ratio = 0.6
 [workspaces]
 model = "shared"
 names = ["1","2","3","web"]
@@ -567,6 +571,7 @@ preset = "tatami"
         assert_eq!(cfg.gaps.outer.top, 10);
         assert_eq!(cfg.layout.default, Layout::VAccordion);
         assert_eq!(cfg.layout.accordion_padding, 20);
+        assert_eq!(cfg.layout.master_ratio, 0.6);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::Shared);
         assert_eq!(cfg.workspaces.persistent, ["web"]);
         let fa = &cfg.workspaces.monitor_force_assignment;

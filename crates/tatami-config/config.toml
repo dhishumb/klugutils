@@ -18,8 +18,9 @@ inner = 8                    # between neighbouring windows
 outer = 8                    # between the windows and the screen edge; or { top = 8, bottom = 8, left = 8, right = 8 }
 
 [layout]
-default = "h_tiles"          # a new workspace's layout: h_tiles | v_tiles | h_accordion | v_accordion
+default = "h_tiles"          # a new workspace's layout: h_tiles | v_tiles | h_accordion | v_accordion | h_master | v_master
 accordion_padding = 30       # how much of each hidden accordion window peeks out, in points
+master_ratio = 0.55          # the master window's share of a master layout, until you resize it
 
 [workspaces]
 model = "per-monitor"        # each monitor has its own 1..9; "shared" = AeroSpace's one pool

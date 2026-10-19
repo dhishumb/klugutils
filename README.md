@@ -65,6 +65,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+e` | flip: this window and its neighbour, side by side ↔ stacked (press again to undo) |
 | `alt+shift+e` | the whole container: horizontal ↔ vertical |
 | `alt+a` | accordion: horizontal ↔ vertical |
+| `alt+d` | master and stack, as in dwm: master left ↔ master on top |
 | `alt+/` | pin the which-key sheet |
 | `alt+o` | overview on the main monitor, an outline of monitors: `↑↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses; `Enter` or a letter focuses a window; `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧1-9` to that workspace; `/` searches windows and keys (`Enter` on a key runs it), `?` lists the keys |
 | `alt+w` | **workspaces**: `h`/`l` prev/next, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `1-9` |
@@ -97,8 +98,9 @@ inner = 8
 outer = 8                      # or { top = 8, bottom = 8, left = 8, right = 8 }
 
 [layout]
-default = "h_tiles"            # h_tiles | v_tiles | h_accordion | v_accordion
+default = "h_tiles"            # h_tiles | v_tiles | h_accordion | v_accordion | h_master | v_master
 accordion_padding = 30
+master_ratio = 0.55            # the master window's share, until you resize it
 
 [workspaces]
 model = "per-monitor"          # or "shared" (AeroSpace semantics)

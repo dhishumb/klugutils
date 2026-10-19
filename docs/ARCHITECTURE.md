@@ -177,9 +177,18 @@ rule's `workspace` creates and targets that workspace.
 
 **Tree** (`core/src/tree.rs`). One `SlotMap` arena for all workspace
 roots, so moving a window between workspaces is a re-link. Containers
-carry a `Layout` (tiles or accordion, H or V), children with `f32`
-weights, and an `mru` child (which accordion child is raised, where
-`move` descends). Leaves are `Window(id)` or `Pending(spec)`, a restore
+carry a `Layout` (tiles, accordion or master, H or V), children with
+`f32` weights, an `mru` child (which accordion child is raised, where
+`move` descends) and, for a master container, an optional `ratio`
+(the master's share once resized; `None` is the configured default).
+In a master container the first child is the master and the rest are
+the stack, a row across the layout's axis: `step` says which siblings
+lie in a direction (the master faces the whole stack, a stack child
+faces the master, and the stack is ordered the other way), and
+`neighbor`, `move_leaf`, `join_with` and `resize` go through it, so
+moving a stack window toward the master swaps the two (dwm's zoom) and
+a resize across the split moves the split instead of trading weights.
+Leaves are `Window(id)` or `Pending(spec)`, a restore
 placeholder that takes space but emits no placement. `normalize`
 drops empty containers (never the root), flattens single-child ones,
 splices a child with its parent's layout into the parent while keeping
@@ -189,8 +198,11 @@ child arrives.
 
 **Layout** (`layout::compute(tree, root, &Params, &mut out)`). One
 pass into the caller's reused vector. `Params` holds the visible area,
-gaps, focused leaf, accordion padding and `min: MinOf` (each window's
-known minimum size). Tiles share their length by weight, water-filling:
+gaps, focused leaf, accordion padding, the default master ratio and
+`min: MinOf` (each window's known minimum size). A master container
+splits its length by the ratio (the master never below its minimum, the
+stack keeping its own when both fit) and tiles the stack across the
+split like any row. Tiles share their length by weight, water-filling:
 a child that would fall below its minimum is clamped there and the rest
 share what is left, until stable; whole points, the last unclamped
 child absorbing the rounding. If the minimums alone exceed the space,

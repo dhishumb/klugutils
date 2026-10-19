@@ -159,6 +159,8 @@ pub struct Reactor<P: Platform> {
     keys: KeyState,
     gaps: Gaps,
     pad: f64,
+    /// A master container's split until it is resized (`layout.master_ratio`).
+    master_ratio: f64,
     now: Instant,
 
     tree: Tree,
@@ -442,6 +444,7 @@ impl<P: Platform> Reactor<P> {
             p: platform,
             gaps: gaps_of(&config),
             pad: f64::from(config.layout.accordion_padding),
+            master_ratio: f64::from(config.layout.master_ratio),
             cfg: config,
             keymap,
             keys,
@@ -872,6 +875,7 @@ impl<P: Platform> Reactor<P> {
         }
         self.gaps = gaps_of(&config);
         self.pad = f64::from(config.layout.accordion_padding);
+        self.master_ratio = f64::from(config.layout.master_ratio);
         self.cfg = config;
         self.resolve_forced();
         self.relayout_all();
@@ -3046,6 +3050,7 @@ impl<P: Platform> Reactor<P> {
             gaps: &self.gaps,
             focused: focus_leaf,
             accordion_padding: self.pad,
+            master_ratio: self.master_ratio,
             min: &min,
         };
         layout::compute(&self.tree, root, &params, &mut out);

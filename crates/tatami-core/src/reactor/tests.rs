@@ -795,6 +795,39 @@ fn layout_cycles_to_the_first_argument_that_changes_something() {
 }
 
 #[test]
+fn layout_master_puts_the_first_window_beside_a_stack_of_the_rest() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.a", "b", 300.0),
+            win("com.a", "c", 600.0),
+        ],
+    );
+    t.focus(h[0]);
+    t.ok("layout master");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 550.0, H));
+    assert_eq!(t.frame(h[1]), r(550.0, 0.0, 450.0, 400.0));
+    assert_eq!(t.frame(h[2]), r(550.0, 400.0, 450.0, 400.0));
+    // The split is the configured default until resized, and a resize
+    // from the stack side moves it the other way.
+    t.focus(h[2]);
+    t.ok("resize width +100");
+    assert_eq!(t.frame(h[0]).w, 450.0);
+    assert_eq!(t.frame(h[2]), r(450.0, 400.0, 550.0, 400.0));
+    // `move left` from the stack makes the window the master.
+    t.ok("move left");
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, 450.0, H));
+    assert_eq!(t.frame(h[0]), r(450.0, 400.0, 550.0, 400.0));
+    // `layout master` again changes nothing; `tiles` goes back.
+    assert!(t.run("layout master").ok);
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, 450.0, H));
+    t.ok("layout tiles");
+    assert_eq!(t.frame(h[2]).h, H);
+    assert_eq!(t.frame(h[0]).h, H);
+}
+
+#[test]
 fn accordion_raises_back_to_front_with_the_focused_window_last() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],
@@ -1018,6 +1051,7 @@ fn saved_two(first: SavedWindow, second: SavedWindow) -> SavedState {
             workspaces: vec![SavedWorkspace {
                 name: "1".into(),
                 root: SavedNode::Container {
+                    ratio: None,
                     layout: Layout::HTiles,
                     weight: 1.0,
                     children: vec![
@@ -1134,6 +1168,7 @@ fn shape(n: &SavedNode) -> String {
             layout,
             weight,
             children,
+            ..
         } => {
             let inner: Vec<String> = children.iter().map(shape).collect();
             format!("{layout}:{weight:.2}[{}]", inner.join(", "))

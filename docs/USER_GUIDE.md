@@ -104,9 +104,18 @@ The log is `~/.local/state/tatami/log/tatamid.log` under launchd
 
 Each monitor shows one **workspace**; each workspace is a **tree** of
 tiles. A container in the tree lays its children out as side-by-side
-tiles (`h_tiles`), stacked tiles (`v_tiles`) or an accordion (all
-children on top of each other, with a sliver of each neighbour showing).
+tiles (`h_tiles`), stacked tiles (`v_tiles`), an accordion (all
+children on top of each other, with a sliver of each neighbour showing)
+or dwm's master and stack (`h_master`: the first window takes the left
+`master_ratio` of the space, the rest share a column beside it;
+`v_master` puts the master on top and the rest in a row below).
 Windows share a container's space by weight, equal unless you resize.
+
+In a master layout the keys keep their meaning: `alt+shift+h` from the
+stack makes that window the master (dwm's zoom), `alt+shift+j`/`k`
+reorder the stack, `alt+←`/`→` move the split, and `alt+↑`/`↓` trade
+height within the stack. `[layout] default = "h_master"` makes every new
+workspace start that way.
 
 Every tatami action applies to the **monitor under the mouse pointer**.
 macOS's own idea of which app is focused is unreliable on a multi-monitor
@@ -142,6 +151,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+f` | fullscreen toggle (fills the monitor; the others stay laid out behind) |
 | `alt+t` | floating ↔ tiling |
 | `alt+a` | accordion: horizontal ↔ vertical; `alt+shift+e` goes back to tiles |
+| `alt+d` | master and stack, as in dwm: master on the left ↔ on top; `alt+shift+e` goes back to tiles |
 | `alt+1` … `alt+9` | workspace N on the monitor under the pointer |
 | `alt+shift+1` … `9` | move the tile to workspace N and follow it |
 | `alt+tab` | the previous workspace |

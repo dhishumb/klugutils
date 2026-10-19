@@ -126,6 +126,7 @@ mod tests {
                     name: "1".into(),
                     root: SavedNode::Container {
                         layout: Layout::HTiles,
+                        ratio: None,
                         weight: 1.0,
                         children: vec![],
                     },

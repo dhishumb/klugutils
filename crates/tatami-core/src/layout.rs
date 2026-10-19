@@ -1,7 +1,7 @@
 //! Tree -> window rectangles. One pass, O(nodes), no allocation beyond the
 //! caller's reusable output vector.
 
-use tatami_protocol::{Axis, Rect, Size};
+use tatami_protocol::{Axis, Layout, Rect, Size};
 
 use crate::ids::{NodeId, WindowId};
 use crate::tree::{Leaf, NodeKind, Tree};
@@ -53,6 +53,8 @@ pub struct Params<'a> {
     pub gaps: &'a Gaps,
     pub focused: Option<NodeId>,
     pub accordion_padding: f64,
+    /// A master container's split until it is resized.
+    pub master_ratio: f64,
     pub min: MinOf<'a>,
 }
 
@@ -60,6 +62,7 @@ struct Ctx<'a> {
     inner: f64,
     focused: Option<NodeId>,
     pad: f64,
+    ratio: f64,
     min: MinOf<'a>,
 }
 
@@ -81,8 +84,17 @@ fn min_len(tree: &Tree, node: NodeId, axis: Axis, inner: f64, min: MinOf<'_>) ->
             if children.is_empty() {
                 return 0.0;
             }
-            let kids = children.iter().map(|&c| min_len(tree, c, axis, inner, min));
-            if !layout.is_accordion() && layout.axis() == axis {
+            let mut kids = children.iter().map(|&c| min_len(tree, c, axis, inner, min));
+            if layout.is_master() && children.len() > 1 {
+                // The master beside the stack, or the master above the
+                // stack's row.
+                let master = kids.next().unwrap_or(0.0);
+                if layout.axis() == axis {
+                    master + inner + kids.fold(0.0, f64::max)
+                } else {
+                    master.max(kids.sum::<f64>() + inner * (children.len() - 2) as f64)
+                }
+            } else if !layout.is_accordion() && layout.axis() == axis {
                 kids.sum::<f64>() + inner * (children.len() - 1) as f64
             } else {
                 kids.fold(0.0, f64::max)
@@ -152,6 +164,16 @@ fn tile_spans(
     (out, true)
 }
 
+/// The axis a layout's row of tiles runs along: a master layout's stack
+/// runs across the split.
+fn row_axis(layout: Layout) -> Axis {
+    if layout.is_master() {
+        layout.axis().other()
+    } else {
+        layout.axis()
+    }
+}
+
 fn span(r: &Rect, axis: Axis) -> (f64, f64) {
     match axis {
         Axis::H => (r.x, r.w),
@@ -176,6 +198,36 @@ fn with_span(r: Rect, axis: Axis, start: f64, len: f64) -> Rect {
 
 fn weight(tree: &Tree, id: NodeId) -> f64 {
     f64::from(tree.node(id).weight).max(1e-3)
+}
+
+/// A master container's two areas: the master's rect and the stack's,
+/// split along the layout's axis by the container's ratio. The master
+/// never goes below its minimum; the stack keeps its own minimum when
+/// both fit.
+fn master_split(tree: &Tree, id: NodeId, rect: Rect, ctx: &Ctx) -> (Rect, Rect) {
+    let layout = tree.layout_of(id);
+    let axis = layout.axis();
+    let kids = tree.children(id);
+    let ratio = tree.ratio_of(id).map(f64::from).unwrap_or(ctx.ratio);
+    let (start, len) = span(&rect, axis);
+    let avail = (len - ctx.inner).max(0.0);
+    let m_min = min_len(tree, kids[0], axis, ctx.inner, ctx.min);
+    let s_min = kids[1..]
+        .iter()
+        .map(|&c| min_len(tree, c, axis, ctx.inner, ctx.min))
+        .fold(0.0, f64::max);
+    let m_len = (avail * ratio)
+        .round()
+        .min((avail - s_min).max(m_min))
+        .max(m_min);
+    let master = with_span(rect, axis, start, m_len);
+    let stack = with_span(
+        rect,
+        axis,
+        start + m_len + ctx.inner,
+        (len - m_len - ctx.inner).max(0.0),
+    );
+    (master, stack)
 }
 
 /// AeroSpace's accordion offsets: the raised child leaves `pad` on each side
@@ -229,6 +281,7 @@ pub fn compute(tree: &Tree, root: NodeId, p: &Params<'_>, out: &mut Vec<Placemen
         inner: p.gaps.inner,
         focused: p.focused,
         pad: p.accordion_padding,
+        ratio: p.master_ratio,
         min: p.min,
     };
     place(tree, root, p.gaps.outer.apply(p.area), 0, &ctx, out);
@@ -264,32 +317,51 @@ fn place(tree: &Tree, id: NodeId, rect: Rect, z: u16, ctx: &Ctx, out: &mut Vec<P
                     let dz = u16::try_from(dz).unwrap_or(u16::MAX);
                     place(tree, c, r, z.saturating_add(dz), ctx, out);
                 }
+            } else if layout.is_master() && n > 1 {
+                let (master, stack) = master_split(tree, id, rect, ctx);
+                place(tree, children[0], master, z, ctx, out);
+                place_row(tree, id, &children[1..], stack, z, ctx, out);
             } else {
-                let (spans, overlap) =
-                    tile_spans(tree, children, axis, start, len, ctx.inner, ctx.min);
-                // Overlapping tiles stack like an accordion: the focused
-                // one (or the container's most recent) on top.
-                let raised = if overlap {
-                    Some(raised_index(tree, id, children, ctx.focused))
-                } else {
-                    None
-                };
-                for (i, (&c, (pos, l))) in children.iter().zip(spans).enumerate() {
-                    let dz = match raised {
-                        Some(r) if i != r => u16::try_from(1 + i.abs_diff(r)).unwrap_or(u16::MAX),
-                        _ => 0,
-                    };
-                    place(
-                        tree,
-                        c,
-                        with_span(rect, axis, pos, l),
-                        z.saturating_add(dz),
-                        ctx,
-                        out,
-                    );
-                }
+                place_row(tree, id, children, rect, z, ctx, out);
             }
         }
+    }
+}
+
+/// Tile `kids` of `container` within `rect`: a tiles container's children
+/// along its axis, a master container's stack across it.
+fn place_row(
+    tree: &Tree,
+    container: NodeId,
+    kids: &[NodeId],
+    rect: Rect,
+    z: u16,
+    ctx: &Ctx,
+    out: &mut Vec<Placement>,
+) {
+    let axis = row_axis(tree.layout_of(container));
+    let (start, len) = span(&rect, axis);
+    let (spans, overlap) = tile_spans(tree, kids, axis, start, len, ctx.inner, ctx.min);
+    // Overlapping tiles stack like an accordion: the focused one (or the
+    // container's most recent) on top.
+    let raised = if overlap {
+        Some(raised_index(tree, container, kids, ctx.focused))
+    } else {
+        None
+    };
+    for (i, (&c, (pos, l))) in kids.iter().zip(spans).enumerate() {
+        let dz = match raised {
+            Some(r) if i != r => u16::try_from(1 + i.abs_diff(r)).unwrap_or(u16::MAX),
+            _ => 0,
+        };
+        place(
+            tree,
+            c,
+            with_span(rect, axis, pos, l),
+            z.saturating_add(dz),
+            ctx,
+            out,
+        );
     }
 }
 
@@ -301,16 +373,21 @@ pub fn node_rect(tree: &Tree, root: NodeId, prm: &Params<'_>, node: NodeId) -> O
     }
     let (p, i) = tree.index_in_parent(node)?;
     let pr = node_rect(tree, root, prm, p)?;
-    let (gaps, focused, accordion_padding, min) =
-        (prm.gaps, prm.focused, prm.accordion_padding, prm.min);
+    let ctx = Ctx {
+        inner: prm.gaps.inner,
+        focused: prm.focused,
+        pad: prm.accordion_padding,
+        ratio: prm.master_ratio,
+        min: prm.min,
+    };
     let layout = tree.layout_of(p);
     let kids = tree.children(p);
     let n = kids.len();
     let axis = layout.axis();
     let (start, len) = span(&pr, axis);
     if layout.is_accordion() {
-        let raised = raised_index(tree, p, kids, focused);
-        let (lead, trail) = accordion_insets(i, n, raised, accordion_padding);
+        let raised = raised_index(tree, p, kids, ctx.focused);
+        let (lead, trail) = accordion_insets(i, n, raised, ctx.pad);
         return Some(with_span(
             pr,
             axis,
@@ -318,7 +395,17 @@ pub fn node_rect(tree: &Tree, root: NodeId, prm: &Params<'_>, node: NodeId) -> O
             (len - lead - trail).max(0.0),
         ));
     }
-    let (pos, l) = tile_spans(tree, kids, axis, start, len, gaps.inner, min).0[i];
+    if layout.is_master() && n > 1 {
+        let (master, stack) = master_split(tree, p, pr, &ctx);
+        if i == 0 {
+            return Some(master);
+        }
+        let axis = row_axis(layout);
+        let (start, len) = span(&stack, axis);
+        let (pos, l) = tile_spans(tree, &kids[1..], axis, start, len, ctx.inner, ctx.min).0[i - 1];
+        return Some(with_span(stack, axis, pos, l));
+    }
+    let (pos, l) = tile_spans(tree, kids, axis, start, len, ctx.inner, ctx.min).0[i];
     Some(with_span(pr, axis, pos, l))
 }
 
@@ -336,7 +423,6 @@ pub fn fullscreen_rect(monitor_visible: Rect, gaps: &Gaps, no_outer_gaps: bool) 
 mod tests {
     use super::*;
     use crate::tree::tests::wids;
-    use tatami_protocol::Layout;
 
     fn run(
         t: &Tree,
@@ -352,6 +438,7 @@ mod tests {
             gaps,
             focused,
             accordion_padding: pad,
+            master_ratio: 0.55,
             min: &|_| None,
         };
         compute(t, root, &p, &mut out);
@@ -381,6 +468,7 @@ mod tests {
             gaps: &g,
             focused: None,
             accordion_padding: 0.0,
+            master_ratio: 0.55,
             min: &min,
         };
         compute(&t, root, &p, &mut out);
@@ -413,6 +501,7 @@ mod tests {
             gaps: &g,
             focused: None,
             accordion_padding: 0.0,
+            master_ratio: 0.55,
             min: &min,
         };
         compute(&t, root, &p, &mut out);
@@ -458,7 +547,7 @@ mod tests {
         let b = t.insert_window(root, Some(a), ws[1]);
         let sizes = |_: NodeId| Some(900.0);
         // 1:1 -> grow b by 300px of 900 => 1:2
-        assert!(t.resize(b, Axis::H, 150.0, &sizes));
+        assert!(t.resize(b, Axis::H, 150.0, &sizes, 0.55));
         let out = run(
             &t,
             root,
@@ -630,7 +719,7 @@ mod tests {
         t.split(b, tatami_protocol::action::SplitArg::Vertical);
         let c = t.insert_window(root, Some(b), ws[2]);
         t.insert_window(root, Some(c), ws[3]);
-        t.resize(a, Axis::H, 77.0, &|_| Some(1000.0));
+        t.resize(a, Axis::H, 77.0, &|_| Some(1000.0), 0.55);
         let area = Rect::new(3.0, 30.0, 1001.0, 777.0);
         let g = gaps(9.0, 5.0);
         let out = run(&t, root, area, &g, None, 0.0);
@@ -645,6 +734,7 @@ mod tests {
                         gaps: &g,
                         focused: None,
                         accordion_padding: 0.0,
+                        master_ratio: 0.55,
                         min: &|_| None
                     },
                     leaf
@@ -661,12 +751,93 @@ mod tests {
                 gaps: &g,
                 focused: None,
                 accordion_padding: 0.0,
+                master_ratio: 0.55,
                 min: &|_| None,
             },
             v,
         )
         .unwrap();
         assert_eq!(vr.right(), area.right() - 5.0);
+    }
+
+    /// `h_master[a, b, c]` with its windows named by index.
+    fn master(n: usize, layout: Layout) -> (Tree, NodeId, Vec<NodeId>, Vec<WindowId>) {
+        let ws = wids(n);
+        let mut t = Tree::new();
+        let root = t.new_root(layout);
+        let mut last = None;
+        let leaves = ws
+            .iter()
+            .map(|&w| {
+                let l = t.insert_window(root, last, w);
+                last = Some(l);
+                l
+            })
+            .collect();
+        (t, root, leaves, ws)
+    }
+
+    #[test]
+    fn master_takes_its_ratio_and_the_rest_stack_beside_it() {
+        let (t, root, _, _) = master(3, Layout::HMaster);
+        let area = Rect::new(0.0, 0.0, 900.0, 600.0);
+        let out = run(&t, root, area, &gaps(10.0, 0.0), None, 0.0);
+        // 890 usable across; 0.55 of it rounds to 490.
+        assert_eq!(out[0].rect, Rect::new(0.0, 0.0, 490.0, 600.0));
+        assert_eq!(out[1].rect, Rect::new(500.0, 0.0, 400.0, 295.0));
+        assert_eq!(out[2].rect, Rect::new(500.0, 305.0, 400.0, 295.0));
+        assert!(out.iter().all(|p| p.z == 0));
+    }
+
+    #[test]
+    fn a_lone_master_fills_the_container_and_v_master_stacks_below() {
+        let (t, root, _, _) = master(1, Layout::HMaster);
+        let area = Rect::new(0.0, 0.0, 900.0, 600.0);
+        let out = run(&t, root, area, &gaps(10.0, 0.0), None, 0.0);
+        assert_eq!(out[0].rect, area);
+        let (mut t, root, _, _) = master(3, Layout::VMaster);
+        t.set_ratio(root, Some(0.5));
+        let out = run(&t, root, area, &Gaps::default(), None, 0.0);
+        assert_eq!(out[0].rect, Rect::new(0.0, 0.0, 900.0, 300.0));
+        assert_eq!(out[1].rect, Rect::new(0.0, 300.0, 450.0, 300.0));
+        assert_eq!(out[2].rect, Rect::new(450.0, 300.0, 450.0, 300.0));
+    }
+
+    #[test]
+    fn master_node_rects_agree_with_compute_and_feed_resize() {
+        let (mut t, root, l, _) = master(3, Layout::HMaster);
+        let area = Rect::new(0.0, 0.0, 1000.0, 600.0);
+        let g = gaps(10.0, 0.0);
+        let p = Params {
+            area,
+            gaps: &g,
+            focused: None,
+            accordion_padding: 0.0,
+            master_ratio: 0.55,
+            min: &|_| None,
+        };
+        for pl in run(&t, root, area, &g, None, 0.0) {
+            let leaf = t.leaf_of_window(root, pl.window).unwrap();
+            assert_eq!(node_rect(&t, root, &p, leaf), Some(pl.rect));
+        }
+        // Widening a stack window narrows the master; 100 of 1000 is 0.1.
+        let sizes = |_: NodeId| Some(1000.0);
+        assert!(t.resize(l[1], Axis::H, 100.0, &sizes, 0.55));
+        let out = run(&t, root, area, &g, None, 0.0);
+        assert!(
+            (out[0].rect.w - 990.0 * 0.45).abs() <= 1.0,
+            "{}",
+            out[0].rect.w
+        );
+        // Heights trade within the stack and leave the master alone.
+        assert!(t.resize(l[1], Axis::V, 100.0, &|_| Some(600.0), 0.55));
+        let out = run(&t, root, area, &g, None, 0.0);
+        assert_eq!(out[0].rect.h, 600.0);
+        assert!(out[1].rect.h > out[2].rect.h + 150.0);
+        assert!(
+            !t.resize(l[0], Axis::V, 100.0, &|_| Some(600.0), 0.55),
+            "the master has nothing to trade height with"
+        );
     }
 
     #[test]

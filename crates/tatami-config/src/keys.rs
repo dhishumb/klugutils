@@ -442,6 +442,7 @@ pub fn command_words(a: &Action) -> String {
                     LayoutArg::Tiling => "tiling",
                     LayoutArg::Tiles => "tiles",
                     LayoutArg::Accordion => "accordion",
+                    LayoutArg::Master => "master",
                     LayoutArg::Horizontal => "horizontal",
                     LayoutArg::Vertical => "vertical",
                     LayoutArg::Exact(l) => l.name(),

@@ -677,11 +677,14 @@ impl<P: Platform> Reactor<P> {
                 };
                 let cur = self.tree.layout_of(self.tree.container_of(leaf));
                 let new = match arg {
-                    LayoutArg::Tiles => cur
-                        .is_accordion()
-                        .then(|| Layout::HTiles.with_axis(cur.axis())),
+                    LayoutArg::Tiles => {
+                        (!cur.is_tiles()).then(|| Layout::HTiles.with_axis(cur.axis()))
+                    }
                     LayoutArg::Accordion => {
                         (!cur.is_accordion()).then(|| Layout::HAccordion.with_axis(cur.axis()))
+                    }
+                    LayoutArg::Master => {
+                        (!cur.is_master()).then(|| Layout::HMaster.with_axis(cur.axis()))
                     }
                     LayoutArg::Horizontal => {
                         (cur.axis() != Axis::H).then(|| cur.with_axis(Axis::H))
@@ -808,6 +811,7 @@ impl<P: Platform> Reactor<P> {
             gaps: &self.gaps,
             focused: focus,
             accordion_padding: self.pad,
+            master_ratio: self.master_ratio,
             min: &min,
         };
         while let Some(n) = cur {
@@ -822,7 +826,7 @@ impl<P: Platform> Reactor<P> {
             ResizeDelta::Set(x) => x - sizes.first().map(|s| s.1).unwrap_or(x),
         };
         let lookup = |n: NodeId| sizes.iter().find(|s| s.0 == n).map(|s| s.1);
-        if !self.tree.resize(leaf, axis, d, &lookup) {
+        if !self.tree.resize(leaf, axis, d, &lookup, self.master_ratio) {
             return Err("cannot resize further".to_string());
         }
         self.relayout_of(id);

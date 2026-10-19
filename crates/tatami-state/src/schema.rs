@@ -51,6 +51,9 @@ pub enum SavedNode {
         layout: Layout,
         #[serde(default = "one")]
         weight: f32,
+        /// A master container's split, once resized.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratio: Option<f32>,
         children: Vec<SavedNode>,
     },
     Window {
@@ -136,15 +139,20 @@ mod tests {
           "monitors": [{ "uuid": "u1", "frame": {"x":0,"y":0,"w":100,"h":100}, "active": "1",
             "workspaces": [{ "name": "1", "root": { "layout": "h_tiles", "children": [
                { "window": { "bundle_id": "a.b", "title": "t" } },
-               { "weight": 2.0, "layout": "v_accordion", "children": [] } ] } }] }] }"#;
+               { "weight": 2.0, "layout": "v_accordion", "children": [] },
+               { "layout": "h_master", "ratio": 0.6, "children": [] } ] } }] }] }"#;
         let s: SavedState = serde_json::from_str(json).unwrap();
         let ws = &s.monitors[0].workspaces[0];
         match &ws.root {
             SavedNode::Container { children, .. } => {
                 assert!(matches!(children[0], SavedNode::Window { weight, .. } if weight == 1.0));
                 assert!(
-                    matches!(children[1], SavedNode::Container { weight, .. } if weight == 2.0)
+                    matches!(children[1], SavedNode::Container { weight, ratio: None, .. } if weight == 2.0)
                 );
+                assert!(matches!(
+                    children[2],
+                    SavedNode::Container { layout: Layout::HMaster, ratio: Some(r), .. } if r == 0.6
+                ));
             }
             _ => panic!("root must be a container"),
         }

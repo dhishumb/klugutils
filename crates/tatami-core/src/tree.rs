@@ -19,6 +19,18 @@ use crate::ids::{NodeId, WindowId};
 /// at about 70% of its row no matter how often you pressed resize.
 const MIN_SHARE: f64 = 0.02;
 
+/// A master split stops here from either edge; the master and the stack
+/// both stay usable.
+const MIN_RATIO: f64 = 0.1;
+
+/// What `Tree::resize` adjusts, found by `band`.
+enum Band {
+    /// A master container's split; `master` says which side grows.
+    Ratio { master: bool },
+    /// The weights of these children of the container.
+    Weights(std::ops::Range<usize>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leaf {
     Window(WindowId),
@@ -46,6 +58,9 @@ pub struct Node {
     pub parent: Option<NodeId>,
     /// Share of the parent's axis, relative to the siblings' weights.
     pub weight: f32,
+    /// A master container's split: the master's share of the axis. `None`
+    /// until a resize, meaning the configured default.
+    pub ratio: Option<f32>,
     /// Created by `split` with a single child: normalize must not flatten
     /// it before the second child arrives. Cleared on the second attach.
     pub sticky: bool,
@@ -78,6 +93,7 @@ impl Tree {
             kind,
             parent: None,
             weight: 1.0,
+            ratio: None,
             sticky: false,
         })
     }
@@ -193,6 +209,17 @@ impl Tree {
         self.container_layout(node)
             .or_else(|| self.parent(node).and_then(|p| self.container_layout(p)))
             .unwrap_or(Layout::HTiles)
+    }
+
+    /// A master container's split, if it has been resized.
+    pub fn ratio_of(&self, node: NodeId) -> Option<f32> {
+        self.nodes.get(node).and_then(|n| n.ratio)
+    }
+
+    pub fn set_ratio(&mut self, node: NodeId, ratio: Option<f32>) {
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.ratio = ratio;
+        }
     }
 
     pub fn mru_of(&self, container: NodeId) -> Option<NodeId> {
@@ -455,23 +482,58 @@ impl Tree {
 
     // ---- navigation ----------------------------------------------------
 
-    /// Nearest ancestor-or-self of `leaf` that has a sibling in `dir` within
-    /// a parent laid out along `dir`'s axis: `(parent, sibling)`.
-    fn sibling_in_dir(&self, leaf: NodeId, dir: Dir) -> Option<(NodeId, NodeId)> {
+    /// The children of `parent` that lie in `dir` from its `i`th child, as
+    /// a range of indices: the next sibling in a row along `dir`'s axis.
+    /// In a master layout the master faces the whole stack across the
+    /// split, a stack child faces the master, and the stack is a row the
+    /// other way; nothing lies beyond the master away from the stack.
+    fn step(&self, parent: NodeId, i: usize, dir: Dir) -> Option<std::ops::Range<usize>> {
+        let layout = self.layout_of(parent);
+        let n = self.children(parent).len();
+        let next = |i: usize, lo: usize| {
+            i.checked_add_signed(dir.sign() as isize)
+                .filter(|&j| j < n && j >= lo)
+        };
+        if !layout.is_master() {
+            return (layout.axis() == dir.axis())
+                .then(|| next(i, 0))
+                .flatten()
+                .map(|j| j..j + 1);
+        }
+        let toward_stack = dir.sign() > 0;
+        if layout.axis() == dir.axis() {
+            match (i, toward_stack) {
+                (0, true) if n > 1 => Some(1..n),
+                (0, _) => None,
+                (_, true) => None,
+                (_, false) => Some(0..1),
+            }
+        } else if i == 0 {
+            None
+        } else {
+            next(i, 1).map(|j| j..j + 1)
+        }
+    }
+
+    /// Nearest ancestor-or-self of `leaf` with siblings in `dir`:
+    /// `(parent, the range of those siblings)`.
+    fn siblings_in_dir(&self, leaf: NodeId, dir: Dir) -> Option<(NodeId, std::ops::Range<usize>)> {
         let mut cur = leaf;
         loop {
             let (p, i) = self.index_in_parent(cur)?;
-            if self.layout_of(p).axis() == dir.axis() {
-                let kids = self.children(p);
-                let j = i
-                    .checked_add_signed(dir.sign() as isize)
-                    .filter(|&j| j < kids.len());
-                if let Some(j) = j {
-                    return Some((p, kids[j]));
-                }
+            if let Some(r) = self.step(p, i, dir) {
+                return Some((p, r));
             }
             cur = p;
         }
+    }
+
+    /// The one sibling `move` or `join-with` works against: the near end
+    /// of what `siblings_in_dir` found.
+    fn sibling_in_dir(&self, leaf: NodeId, dir: Dir) -> Option<(NodeId, NodeId)> {
+        let (p, r) = self.siblings_in_dir(leaf, dir)?;
+        let j = if dir.sign() > 0 { r.start } else { r.end - 1 };
+        Some((p, self.children(p)[j]))
     }
 
     /// First (or last) leaf of a subtree.
@@ -495,14 +557,20 @@ impl Tree {
         dir: Dir,
         frames: &impl Fn(WindowId) -> Option<Rect>,
     ) -> Option<NodeId> {
-        let (_, target) = self.sibling_in_dir(leaf, dir)?;
-        let fallback = self.edge_leaf(target, dir.sign() > 0);
+        let (p, range) = self.siblings_in_dir(leaf, dir)?;
+        let targets = &self.children(p)[range];
+        let near = if dir.sign() > 0 {
+            targets[0]
+        } else {
+            targets[targets.len() - 1]
+        };
+        let fallback = self.edge_leaf(near, dir.sign() > 0);
         let Some(here) = self.window_of(leaf).and_then(frames) else {
             return fallback;
         };
         // (leaf, overlaps, distance, overlap)
         let mut best: Option<(NodeId, bool, f64, f64)> = None;
-        self.for_each_leaf(target, &mut |l| {
+        let mut consider = |l: NodeId| {
             let Some(r) = self.window_of(l).and_then(frames) else {
                 return;
             };
@@ -536,7 +604,10 @@ impl Tree {
             if better {
                 best = Some((l, ov, dist, overlap));
             }
-        });
+        };
+        for &t in targets {
+            self.for_each_leaf(t, &mut consider);
+        }
         best.map(|b| b.0).or(fallback)
     }
 
@@ -568,24 +639,22 @@ impl Tree {
         let axis = dir.axis();
         let positive = dir.sign() > 0;
 
-        if self.layout_of(parent).axis() == axis {
-            let kids = self.children(parent);
-            if let Some(j) = idx
-                .checked_add_signed(dir.sign() as isize)
-                .filter(|&j| j < kids.len())
-            {
-                let sib = kids[j];
-                if self.is_leaf(sib) {
-                    self.kids_mut(parent).swap(idx, j);
-                } else {
-                    let (dest, at) = self.deep_move_in_target(sib, axis, positive);
-                    self.detach(leaf);
-                    let w = self.avg_weight(dest);
-                    self.attach(dest, at, leaf, w);
-                    self.normalize(root);
-                }
-                return true;
+        if let Some(r) = self.step(parent, idx, dir) {
+            // A stack window moved toward the master trades places with
+            // it (dwm's zoom); the master moved toward the stack takes the
+            // top of it.
+            let j = if positive { r.start } else { r.end - 1 };
+            let sib = self.children(parent)[j];
+            if self.is_leaf(sib) {
+                self.kids_mut(parent).swap(idx, j);
+            } else {
+                let (dest, at) = self.deep_move_in_target(sib, axis, positive);
+                self.detach(leaf);
+                let w = self.avg_weight(dest);
+                self.attach(dest, at, leaf, w);
+                self.normalize(root);
             }
+            return true;
         }
 
         // Hop out: the first ancestor X (from the parent up) whose own
@@ -738,32 +807,68 @@ impl Tree {
         true
     }
 
+    /// What a resize of `p`'s child `a` along `axis` changes: the weights
+    /// of a run of siblings, or a master container's split.
+    fn band(&self, p: NodeId, a: NodeId, axis: Axis) -> Option<Band> {
+        let l = self.layout_of(p);
+        let kids = self.children(p);
+        let n = kids.len();
+        if l.is_accordion() || n < 2 {
+            return None;
+        }
+        if !l.is_master() {
+            return (l.axis() == axis).then_some(Band::Weights(0..n));
+        }
+        let i = kids.iter().position(|&k| k == a)?;
+        if l.axis() == axis {
+            Some(Band::Ratio { master: i == 0 })
+        } else if i >= 1 && n > 2 {
+            Some(Band::Weights(1..n))
+        } else {
+            None
+        }
+    }
+
     /// Grow (or shrink, negative `delta_px`) the nearest ancestor-or-self of
     /// `leaf` whose parent tiles along `axis` and has siblings. Siblings
     /// give up the space evenly; nobody drops below `MIN_SHARE` of the
-    /// parent. `sizes` reports a node's current length along `axis`.
+    /// parent. Across a master split the split moves instead, from
+    /// `default_ratio` the first time. `sizes` reports a node's current
+    /// length along `axis`.
     pub fn resize(
         &mut self,
         leaf: NodeId,
         axis: Axis,
         delta_px: f64,
         sizes: &impl Fn(NodeId) -> Option<f64>,
+        default_ratio: f64,
     ) -> bool {
         let mut a = leaf;
-        let p = loop {
+        let (p, band) = loop {
             let Some(p) = self.parent(a) else {
                 return false;
             };
-            let l = self.layout_of(p);
-            if l.axis() == axis && !l.is_accordion() && self.children(p).len() > 1 {
-                break p;
+            if let Some(b) = self.band(p, a, axis) {
+                break (p, b);
             }
             a = p;
         };
         let Some(total_px) = sizes(p).filter(|&t| t > 0.0) else {
             return false;
         };
-        let kids = self.children(p);
+        let kids: Vec<NodeId> = match band {
+            Band::Ratio { master } => {
+                let cur = self.nodes[p].ratio.map(f64::from).unwrap_or(default_ratio);
+                let d = delta_px / total_px * if master { 1.0 } else { -1.0 };
+                let new = (cur + d).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+                if (new - cur).abs() < 1e-6 {
+                    return false;
+                }
+                self.nodes[p].ratio = Some(new as f32);
+                return true;
+            }
+            Band::Weights(r) => self.children(p)[r].to_vec(),
+        };
         let n = kids.len();
         let sum: f64 = kids.iter().map(|&k| f64::from(self.nodes[k].weight)).sum();
         let min_w = MIN_SHARE * sum;
@@ -780,7 +885,7 @@ impl Tree {
             return false;
         }
         let share = d / (n - 1) as f64;
-        for k in self.children(p).to_vec() {
+        for k in kids {
             let n = &mut self.nodes[k];
             let w = f64::from(n.weight) + if k == a { d } else { -share };
             n.weight = w as f32;
@@ -837,7 +942,7 @@ impl Tree {
         self.nodes[root].sticky = false;
     }
 
-    /// All weights back to 1.0.
+    /// All weights back to 1.0 and every master split to the default.
     pub fn balance(&mut self, root: NodeId) {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -845,6 +950,7 @@ impl Tree {
                 continue;
             };
             n.weight = 1.0;
+            n.ratio = None;
             if let NodeKind::Container { children, .. } = &n.kind {
                 stack.extend_from_slice(children);
             }
@@ -1083,6 +1189,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn master_moves_zoom_and_reorder_the_stack() {
+        let ws = wids(3);
+        let mut t = Tree::new();
+        let root = t.new_root(HMaster);
+        let a = t.insert_window(root, None, ws[0]);
+        let b = t.insert_window(root, Some(a), ws[1]);
+        let c = t.insert_window(root, Some(b), ws[2]);
+        // The bottom of the stack moved toward the master becomes it.
+        assert!(t.move_leaf(c, Dir::Left));
+        assert_eq!(show(&t, root, &ws), "h_master[c, b, a]");
+        // Up and down reorder the stack; its top has nothing above.
+        assert!(t.move_leaf(a, Dir::Up));
+        assert_eq!(show(&t, root, &ws), "h_master[c, a, b]");
+        assert!(t.move_leaf(b, Dir::Up));
+        assert_eq!(show(&t, root, &ws), "h_master[c, b, a]");
+        // The master moved toward the stack takes its top.
+        assert!(t.move_leaf(c, Dir::Right));
+        assert_eq!(show(&t, root, &ws), "h_master[b, c, a]");
+        assert!(!t.move_leaf(b, Dir::Left), "nothing beyond the master");
+        assert!(
+            !t.move_leaf(c, Dir::Right),
+            "a stack window only goes up or down"
+        );
+    }
+
+    #[test]
+    fn master_neighbours_cross_the_split_by_geometry() {
+        let ws = wids(3);
+        let mut t = Tree::new();
+        let root = t.new_root(HMaster);
+        let a = t.insert_window(root, None, ws[0]);
+        let b = t.insert_window(root, Some(a), ws[1]);
+        let c = t.insert_window(root, Some(b), ws[2]);
+        let mut out = Vec::new();
+        let gaps = crate::layout::Gaps::default();
+        let p = crate::layout::Params {
+            area: Rect::new(0.0, 0.0, 1000.0, 800.0),
+            gaps: &gaps,
+            focused: None,
+            accordion_padding: 0.0,
+            master_ratio: 0.55,
+            min: &|_| None,
+        };
+        crate::layout::compute(&t, root, &p, &mut out);
+        let frames = |w: WindowId| out.iter().find(|p| p.window == w).map(|p| p.rect);
+        assert_eq!(t.neighbor(a, Dir::Right, &frames), Some(b));
+        assert_eq!(t.neighbor(b, Dir::Down, &frames), Some(c));
+        assert_eq!(t.neighbor(c, Dir::Up, &frames), Some(b));
+        assert_eq!(t.neighbor(c, Dir::Left, &frames), Some(a));
+        assert_eq!(t.neighbor(a, Dir::Down, &frames), None);
+        assert_eq!(t.neighbor(b, Dir::Right, &frames), None);
+    }
+
+    #[test]
     fn move_hops_out_to_the_grandparent() {
         let ws = wids(3);
         let mut t = Tree::new();
@@ -1183,6 +1343,7 @@ pub(crate) mod tests {
             gaps: &gaps,
             focused: None,
             accordion_padding: 0.0,
+            master_ratio: 0.55,
             min: &|_| None,
         };
         crate::layout::compute(&t, root, &p, &mut out);
@@ -1254,12 +1415,12 @@ pub(crate) mod tests {
         let v1 = t.parent(l[0]).unwrap();
         let sizes = |_: NodeId| Some(1000.0);
         // Width: a's parent is v (wrong axis), so v1 itself grows inside root.
-        assert!(t.resize(l[0], Axis::H, 100.0, &sizes));
+        assert!(t.resize(l[0], Axis::H, 100.0, &sizes, 0.55));
         assert!((t.node(v1).weight - 1.2).abs() < 1e-6);
         let v2 = t.children(root)[1];
         assert!((t.node(v2).weight - 0.8).abs() < 1e-6);
         // Height: a itself grows inside v1.
-        assert!(t.resize(l[0], Axis::V, -100.0, &sizes));
+        assert!(t.resize(l[0], Axis::V, -100.0, &sizes, 0.55));
         assert!((t.node(l[0]).weight - 0.8).abs() < 1e-6);
         assert!((t.node(l[1]).weight - 1.2).abs() < 1e-6);
     }
@@ -1268,7 +1429,7 @@ pub(crate) mod tests {
     fn resize_clamps_to_min_share_and_reports_noop() {
         let (mut t, _, l, _) = row(3);
         let sizes = |_: NodeId| Some(900.0);
-        assert!(t.resize(l[0], Axis::H, 10_000.0, &sizes));
+        assert!(t.resize(l[0], Axis::H, 10_000.0, &sizes, 0.55));
         let w: Vec<f64> = l.iter().map(|&x| f64::from(t.node(x).weight)).collect();
         let floor = MIN_SHARE * 3.0;
         assert!(
@@ -1277,11 +1438,11 @@ pub(crate) mod tests {
         );
         assert!((w.iter().sum::<f64>() - 3.0).abs() < 1e-5);
         assert!(
-            !t.resize(l[0], Axis::H, 50.0, &sizes),
+            !t.resize(l[0], Axis::H, 50.0, &sizes, 0.55),
             "already at the limit"
         );
         assert!(
-            !t.resize(l[0], Axis::V, 50.0, &sizes),
+            !t.resize(l[0], Axis::V, 50.0, &sizes, 0.55),
             "no ancestor along V"
         );
     }

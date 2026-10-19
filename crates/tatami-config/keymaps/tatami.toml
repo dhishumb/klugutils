@@ -62,6 +62,7 @@
 "alt+e" = "flip"                                 # this window + its neighbour: side by side ↔ stacked
 "alt+shift+e" = "layout tiles horizontal vertical" # the whole container
 "alt+a" = "layout accordion horizontal vertical"
+"alt+d" = "layout master horizontal vertical"    # dwm: one master window, the rest stacked beside it
 # Explicit splits, i3-style: wrap the focused window in a container so the
 # next window (or a move into it) lands below (`v`) or beside (`b`) it.
 "alt+v" = "split vertical"

@@ -198,6 +198,7 @@ impl<P: Platform> Reactor<P> {
             } => SavedNode::Container {
                 layout: *layout,
                 weight,
+                ratio: node.ratio,
                 children: children.iter().map(|&c| self.save_node(c)).collect(),
             },
             NodeKind::Leaf(Leaf::Window(id)) => SavedNode::Window {
@@ -286,9 +287,11 @@ impl<P: Platform> Reactor<P> {
             SavedNode::Container {
                 layout,
                 weight,
+                ratio,
                 children,
             } => {
                 let c = self.tree.push_container(parent, *layout, *weight);
+                self.tree.set_ratio(c, *ratio);
                 for ch in children {
                     self.build(c, ch, ws, focus, idx, session);
                 }
@@ -354,9 +357,13 @@ impl<P: Platform> Reactor<P> {
                 let mut idx = 0;
                 match &sw.root {
                     SavedNode::Container {
-                        layout, children, ..
+                        layout,
+                        ratio,
+                        children,
+                        ..
                     } if self.tree.children(root).is_empty() => {
                         self.tree.set_layout(root, *layout);
+                        self.tree.set_ratio(root, *ratio);
                         for c in children {
                             self.build(root, c, ws, sw.focused, &mut idx, &mut session);
                         }
