@@ -1704,7 +1704,7 @@ fn requests_ping_quit_exec_and_daemon_words() {
     assert!(
         res.as_ref()
             .unwrap()
-            .starts_with(&format!("{}\npong", env!("CARGO_PKG_VERSION"))),
+            .starts_with(&format!("{}\npong", tatami_protocol::VERSION)),
         "{res:?}"
     );
 }

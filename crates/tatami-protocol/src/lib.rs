@@ -24,3 +24,8 @@ pub use sock::{socket_dir, socket_path};
 
 /// Bumped whenever `Request`, `Response` or `IpcEvent` change shape.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The release plus the commit it was built from: `1.0.0 (db350f2)`, a
+/// `+` after the hash when the tree had uncommitted changes, the bare
+/// number outside a git checkout (`build.rs`).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), env!("TATAMI_BUILD_SUFFIX"));

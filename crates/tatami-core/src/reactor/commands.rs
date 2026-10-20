@@ -362,7 +362,7 @@ impl<P: Platform> Reactor<P> {
             Action::Ping => Ok(Reply {
                 text: format!(
                     "pong: tatamid {}, Accessibility {}, {} windows on {} workspaces",
-                    env!("CARGO_PKG_VERSION"),
+                    tatami_protocol::VERSION,
                     if self.trusted {
                         "granted"
                     } else {
@@ -373,12 +373,12 @@ impl<P: Platform> Reactor<P> {
                 ),
                 data: Some(json!({
                     "trusted": self.trusted,
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": tatami_protocol::VERSION,
                     "windows": self.wins.len(),
                     "workspaces": self.workspaces.len(),
                 })),
             }),
-            Action::Version => Ok(Reply::text(env!("CARGO_PKG_VERSION"))),
+            Action::Version => Ok(Reply::text(tatami_protocol::VERSION)),
             Action::DebugSetFrame { handle, rect } => {
                 let h = WindowHandle(*handle);
                 self.p

@@ -14,7 +14,7 @@ use tatami_protocol::{
     IpcEvent, PROTOCOL_VERSION, Request, Response, read_frame, socket_path, write_frame,
 };
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = tatami_protocol::VERSION;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

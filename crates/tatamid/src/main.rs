@@ -35,7 +35,7 @@ use tatami_state::SavedState;
 
 use ipc::IpcMsg;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = tatami_protocol::VERSION;
 /// Layout changes are saved this long after the last one settles.
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// And in any case this often, when the bytes changed.

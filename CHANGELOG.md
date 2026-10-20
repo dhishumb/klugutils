@@ -12,6 +12,13 @@ The first cut, built and tuned on a four-monitor desk over 2026-10-10 and
 
 ### Added
 
+- **A version you can read.** Every build said `0.1.0`, so a Mac could
+  not tell whether it had last week's daemon or today's. `tatami
+  --version`, `tatami ping` and the daemon's log now say the release
+  and the commit it was built from, `1.0.0 (db350f2)`, with a `+` after
+  the hash when the tree had uncommitted changes. From here the number
+  moves: patch for fixes, minor for features, major for anything that
+  changes what a config or a saved layout means.
 - **dwm's master and stack.** `layout master` (`alt+d`) turns the
   focused container into one big window with the rest stacked beside it,
   `h_master`, or on top of a row of them, `v_master`; `alt+d` again
