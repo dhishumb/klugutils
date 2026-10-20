@@ -11,7 +11,7 @@ pub mod paths;
 pub mod schema;
 pub mod store;
 
-pub use desk::{DeskInfo, desk_id_of, desk_name, list_desks};
+pub use desk::{DeskInfo, desk_id_of, desk_name, list_desks, prune_desks};
 pub use matcher::{MatchInput, score};
 pub use paths::{
     desk_path, desks_dir, legacy_checkpoints_dir, profile_path, profiles_dir, state_dir, state_path,

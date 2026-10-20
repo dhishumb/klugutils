@@ -40,6 +40,8 @@ const VERSION: &str = tatami_protocol::VERSION;
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// And in any case this often, when the bytes changed.
 const AUTOSAVE_PERIOD: Duration = Duration::from_secs(5);
+/// A desk not seen for this long is forgotten when another is filed.
+const DESK_KEEP_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Everything the main thread can be asked to do from another thread.
 pub enum MainMsg {
@@ -885,9 +887,15 @@ impl Daemon {
                 // A dock or undock: file the desk we left, bring back the
                 // one we are on if it was ever saved.
                 Outcome::DeskChanged { from, saved, to } => {
-                    match file_desk(&from, *saved) {
-                        Ok(name) => tracing::info!("desk {from} ({name}) filed"),
-                        Err(e) => tracing::warn!("desk {from} not filed: {e}"),
+                    match saved.map(|s| file_desk(&from, *s)) {
+                        Some(Ok(name)) => tracing::info!("desk {from} ({name}) filed"),
+                        Some(Err(e)) => tracing::warn!("desk {from} not filed: {e}"),
+                        None => tracing::info!("desk {from} stood briefly; not filed"),
+                    }
+                    for id in
+                        tatami_state::prune_desks(&tatami_state::desks_dir(), DESK_KEEP_FOR, &to)
+                    {
+                        tracing::info!("desk {id} not seen for 30 days; forgotten");
                     }
                     let back = tatami_state::desk_path(&to).filter(|p| p.exists());
                     match back.map(|p| tatami_state::load(&p)) {

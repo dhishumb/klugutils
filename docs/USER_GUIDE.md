@@ -421,9 +421,11 @@ A **desk** is the set of monitors connected right now, and each desk
 keeps its own layout in `~/.local/state/tatami/desks/<id>.json`. The
 file is written along with every save, so it is always the latest
 arrangement for that set. Unplug a monitor (or dock elsewhere) and two
-things happen: the layout you just left is filed under its desk, and if
+things happen: the layout you just left is filed under its desk (if it
+has a file already, or you were on it for at least a minute: a lead
+plugged in a moment after the dock leaves nothing behind), and if
 the desk you are now on was ever saved, its layout is applied to the
-windows that exist. Coming home puts the home arrangement back; going to
+windows that exist. A desk not seen for thirty days is forgotten. Coming home puts the home arrangement back; going to
 work puts the work one back. Nothing is launched by a desk switch, so an
 app you quit at work is not brought back by plugging in at home; the
 daemon's start-up restore still relaunches as before. On a desk never
@@ -435,10 +437,10 @@ from then on. At start-up, if the monitors present are not the
 ones `state.json` was saved on but their desk has a file, that file is
 restored instead.
 
-The menu bar item lists every saved desk under **Profiles** as
-`Default · <monitors>`, the present one checked; picking one applies
-its layout to the monitors present (a desk saved on three monitors maps
-onto two by uuid, then name, then size). From a shell:
+Desks switch by themselves and are not listed in the menu bar item,
+whose **Profiles** section holds only the layouts you saved by name.
+From a shell (a desk restored onto fewer monitors maps by uuid, then
+name, then size):
 
 ```sh
 tatami desk list                  # id, name (monitors left to right), when saved; * = present

@@ -1500,14 +1500,16 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
     assert_eq!(t.r.desk_id(), home);
     assert_eq!(t.r.desk_name(), "2 monitors: Display m1, Display m2");
 
-    // Undock: the layout as it was, m2 included, goes to the daemon.
+    // Undock after a morning's work: the layout as it was, m2 included,
+    // goes to the daemon.
+    t.elapse(super::DESK_FILE_AFTER);
     t.replug(vec![mon("m1", 0.0)]);
     let filed = t
         .out
         .iter()
         .find_map(|o| match o {
             Outcome::DeskChanged { from, saved, to } if from == &home && to == &work => {
-                Some(saved.clone())
+                saved.clone()
             }
             _ => None,
         })
@@ -1533,6 +1535,37 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
         !t.calls().iter().any(|c| matches!(c, FakeCall::Launch(_))),
         "a desk switch launches nothing"
     );
+}
+
+#[test]
+fn a_desk_left_within_a_minute_is_not_filed_unless_it_has_a_file() {
+    // The HDMI lead goes in a moment after the dock: the dock-only set
+    // is a desk for a few seconds and used to be filed every time.
+    let (mut t, _) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
+    );
+    let brief = tatami_state::desk_id_of(&["m1", "m2"]);
+    t.replug(vec![mon("m1", 0.0), mon("m2", W), mon("m3", 2.0 * W)]);
+    let saved = |t: &T| {
+        t.out.iter().find_map(|o| match o {
+            Outcome::DeskChanged { from, saved, .. } if from == &brief => Some(saved.is_some()),
+            _ => None,
+        })
+    };
+    assert_eq!(saved(&t), Some(false), "a brief desk is not filed");
+    t.out.clear();
+    // Back to it and away again at once: a desk the daemon has on file
+    // is brought up to date regardless.
+    t.r.set_desks(vec![tatami_state::DeskInfo {
+        id: brief.clone(),
+        name: String::new(),
+        monitors: 2,
+        saved_at: String::new(),
+    }]);
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    t.replug(vec![mon("m1", 0.0)]);
+    assert_eq!(saved(&t), Some(true), "a filed desk is refiled");
 }
 
 #[test]
@@ -1680,17 +1713,14 @@ fn the_menu_lists_profiles_desks_first_with_the_present_one_checked() {
             saved_at: String::new(),
         },
     ]);
+    // Desks switch by themselves; the menu lists only named profiles.
     let menu = t.r.menu_items();
-    let mine = menu
-        .iter()
-        .find(|m| m.command == ["desk", "restore", &here])
-        .expect("present desk listed");
-    assert!(mine.checked);
-    let other = menu
-        .iter()
-        .find(|m| m.command == ["desk", "restore", "0123456789abcdef"])
-        .unwrap();
-    assert!(!other.checked && other.title == "Default · 3 monitors: A, B, C");
+    assert!(
+        !menu
+            .iter()
+            .any(|m| m.command.first().map(String::as_str) == Some("desk")),
+        "no desk rows in the menu"
+    );
     let args: Vec<String> = vec!["desk".into(), "list".into()];
     let (resp, out) = t.r.handle_request(&args, t.now);
     assert!(resp.ok && out.contains(&Outcome::Desk(tatami_protocol::DeskCmd::List)));

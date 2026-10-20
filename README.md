@@ -137,9 +137,9 @@ Any command you can bind, you can run: `tatami focus left`,
 Names follow AeroSpace. Plus:
 
 - `tatami profile save [name]` / `restore <name>` / `list` / `delete <name>`
-  (the menu's Profiles section: the Default ones are the desks)
-- `tatami desk list` / `restore <id>`: one layout per set of monitors,
-  switched automatically on a dock or undock, also from the menu
+  (the menu's Profiles section)
+- `tatami desk list` / `restore <id>` / `delete <id>`: one layout per set
+  of monitors, switched automatically on a dock or undock
 - `tatami subscribe workspace focus mode` streams JSON lines (for
   sketchybar and friends; `--all` for every topic)
 - `tatami ping` reports version, Accessibility, window and workspace counts

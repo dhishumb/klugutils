@@ -64,11 +64,13 @@ pub enum Outcome {
     /// `desk …` from a key or the menu; the daemon owns the files.
     Desk(tatami_protocol::DeskCmd),
     /// The set of monitors changed: `saved` is the layout the desk `from`
-    /// had the moment before, for the daemon to file; `to` is the desk
-    /// now present, whose saved layout the daemon restores if it has one.
+    /// had the moment before, for the daemon to file (`None` for a desk
+    /// that was never filed and lasted under `DESK_FILE_AFTER`); `to` is
+    /// the desk now present, whose saved layout the daemon restores if it
+    /// has one.
     DeskChanged {
         from: String,
-        saved: Box<SavedState>,
+        saved: Option<Box<SavedState>>,
         to: String,
     },
 }
@@ -85,6 +87,10 @@ const DRAG_SETTLE: Duration = Duration::from_millis(200);
 /// each half-connected set a desk of its own, filed and restored in turn.
 /// The last change this long ago is the one acted on.
 const SCREENS_SETTLE: Duration = Duration::from_secs(2);
+/// A desk left sooner than this since it appeared is not filed unless it
+/// has a file already: a dock whose HDMI lead goes in a moment after the
+/// dock itself, or a monitor that blinks, is not a desk anyone arranged.
+const DESK_FILE_AFTER: Duration = Duration::from_secs(60);
 const FLASH_FOR: Duration = Duration::from_millis(2500);
 /// How long the overview's highlight rests on a window before its hidden
 /// workspace is shown: long enough to arrow past, short enough to feel
@@ -248,8 +254,10 @@ pub struct Reactor<P: Platform> {
     trusted: bool,
     /// The launchd agent is installed (the daemon tells us; the menu shows it).
     start_at_login: bool,
-    /// Saved desks, for the menu (the daemon reads the files).
+    /// Saved desks (the daemon reads the files): which ones have a file.
     desks: Vec<tatami_state::DeskInfo>,
+    /// When the present desk appeared (`DESK_FILE_AFTER`).
+    desk_since: Instant,
     /// Named profiles, for the menu (the daemon reads the files).
     profiles: Vec<String>,
     dirty: bool,
@@ -499,6 +507,7 @@ impl<P: Platform> Reactor<P> {
             prompt: None,
             start_at_login: false,
             desks: Vec::new(),
+            desk_since: now,
             profiles: Vec::new(),
             drag: None,
             unmanageable: Vec::new(),
@@ -546,7 +555,7 @@ impl<P: Platform> Reactor<P> {
         self.start_at_login
     }
 
-    /// The saved desks, for the menu; the daemon lists the files.
+    /// The saved desks; the daemon lists the files.
     pub fn set_desks(&mut self, desks: Vec<tatami_state::DeskInfo>) {
         if self.desks != desks {
             self.desks = desks;
@@ -1027,19 +1036,11 @@ impl<P: Platform> Reactor<P> {
             }
         }
         rows.push(MenuItem::separator());
-        // Profiles: the default ones are the desks, one layout per set of
-        // monitors kept by itself, the present one checked; then the
-        // named ones. Picking any applies its layout to the monitors
-        // present.
+        // Profiles: the named layouts the user saved. Desks (one layout
+        // per set of monitors) switch by themselves and are not listed; a
+        // dock that lit its monitors one by one once filled this menu
+        // with sets that never existed.
         rows.push(MenuItem::header("Profiles"));
-        let here = self.desk_id();
-        for d in &self.desks {
-            let mut item =
-                MenuItem::action(format!("Default · {}", d.name), &["desk", "restore", &d.id]);
-            item.checked = d.id == here;
-            item.indent = 1;
-            rows.push(item);
-        }
         for name in &self.profiles {
             let mut item = MenuItem::action(name.clone(), &["profile", "restore", name]);
             item.indent = 1;
@@ -2204,7 +2205,15 @@ impl<P: Platform> Reactor<P> {
             .map(|s| s.uuid)
             .collect();
         let changing = !now_present.is_empty() && tatami_state::desk_id_of(&now_present) != before;
-        let leaving = changing.then(|| Box::new(self.snapshot()));
+        // Filed when it has a file to bring up to date, or stood long
+        // enough to have been arranged.
+        let filing = changing
+            && (self.desks.iter().any(|d| d.id == before)
+                || self.now.duration_since(self.desk_since) >= DESK_FILE_AFTER);
+        let saved = filing.then(|| Box::new(self.snapshot()));
+        if changing {
+            self.desk_since = self.now;
+        }
         self.sync_screens();
         // A desk never saved has nothing for the daemon to hand back; it
         // starts the way the config says a window should.
@@ -2242,9 +2251,13 @@ impl<P: Platform> Reactor<P> {
         self.gc();
         self.status_dirty = true;
         self.dirty = true;
-        if let Some(saved) = leaving {
+        if changing {
             let to = self.desk_id();
-            tracing::info!(from = %saved.desk_name(), to = %self.desk_name(), "desk changed");
+            tracing::info!(
+                to = %self.desk_name(),
+                filed = saved.is_some(),
+                "desk changed"
+            );
             self.out.push(Outcome::DeskChanged {
                 from: before,
                 saved,

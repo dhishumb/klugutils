@@ -6,6 +6,17 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **Desks look after themselves.** The menu's Profiles section listed
+  every desk as `Default · <monitors>`, so a week of docking showed
+  twenty sets of monitors with no way to clear them from the menu. The
+  menu now lists only the profiles you saved by name. A desk is filed
+  when you leave it only if it has a file already or stood for a
+  minute, so a lead plugged in a moment after the dock leaves nothing
+  behind; a desk not seen for thirty days is forgotten. `tatami desk
+  list` still shows what is on file.
+
 ### Fixed
 
 - **A dock is one desk change, not four.** A dock lights its monitors
