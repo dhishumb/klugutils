@@ -6,9 +6,13 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
-The first cut, built and tuned on a four-monitor desk over 2026-10-10 and
-2026-10-11. Nothing is tagged yet; install from `main` with
-`./scripts/install.sh`.
+## [1.0.0] - 2026-10-19
+
+The first release: built and tuned on a four-monitor desk from
+2026-10-10, a daily driver on two Macs since 2026-10-16. Install with
+`./scripts/install.sh`; releases are tagged `v1.0.0` and so on, and
+`scripts/install.sh --upgrade` moves a running daemon to a new build
+without touching a window.
 
 ### Added
 

@@ -156,4 +156,12 @@ scripts/install.sh --upgrade                                                    
 - One focused commit per change after the loop passes. Subject:
   `scope: lowercase summary` (`core:`, `platform:`, `keys:`, `daemon:`,
   `cli:`, `docs:`). Body says why.
+- Releases are semver from 1.0.0: patch for fixes, minor for features,
+  major when a config or a saved layout changes meaning. A release is
+  one commit `release: X.Y.Z` that bumps `[workspace.package] version`
+  in `Cargo.toml` and turns the `[Unreleased]` changelog section into
+  `## [X.Y.Z] - date` (leaving an empty `[Unreleased]` above it), tagged
+  `vX.Y.Z` and pushed with `git push --follow-tags`. The commit hash is
+  stamped into the binaries by `tatami-protocol/build.rs`; nothing to
+  edit for a build.
 - Comments explain why, at the density of the surrounding code.

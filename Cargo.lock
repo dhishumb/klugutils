@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "tatami"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-config"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dirs",
  "serde",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -643,14 +643,14 @@ dependencies = [
 
 [[package]]
 name = "tatami-keymap"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "tatami-platform"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-state"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "tatamid"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "dispatch2",
