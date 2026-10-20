@@ -677,6 +677,10 @@ pub struct Window {
     /// zoom. Persisted; `layout master` toggles it, any other preset
     /// clears it.
     pub master: bool,
+    /// dwm's nmaster: how many panes the master column holds while
+    /// `master` is set. Starts from `[layout] masters` when the tiling
+    /// comes on; `masters +` / `masters -` move it. Never below 1.
+    pub masters: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -697,6 +701,7 @@ impl Window {
             floating_visible: false,
             preset: None,
             master: false,
+            masters: 1,
         }
     }
 
@@ -705,18 +710,30 @@ impl Window {
     /// broadcasts, so no caller has to remember it.
     fn retile(&mut self) {
         if self.master {
-            self.tree.retile_master();
+            self.tree.retile_master(self.nmaster());
         }
     }
 
-    /// Put a pane into the tree: as the master in a master-layout window,
-    /// else split off `anchor` in `dir`. False if `anchor` isn't tiled.
+    fn nmaster(&self) -> usize {
+        usize::from(self.masters.max(1))
+    }
+
+    /// Put a pane into the tree: into the dwm order of a master-layout
+    /// window — at the head (the master) unless `[layout] new_pane =
+    /// "stack"` sends it to the bottom — else split off `anchor` in
+    /// `dir`. False if `anchor` isn't tiled.
     fn place(&mut self, anchor: PaneId, new: PaneId, dir: SplitDir) -> bool {
         if self.master {
             if !self.leaves().contains(&anchor) {
                 return false;
             }
-            self.tree.insert_master(new);
+            // Re-read per arrival, like `[shell]` per spawn, so a config
+            // edit applies to the next pane without bouncing the daemon.
+            let cfg = ply_config::load(&ply_config::default_path());
+            match cfg.layout.new_pane {
+                ply_config::NewPane::Master => self.tree.insert_master(new, self.nmaster()),
+                ply_config::NewPane::Stack => self.tree.insert_last(new, self.nmaster()),
+            }
             true
         } else {
             self.tree.split(anchor, new, dir)
@@ -803,6 +820,7 @@ impl Window {
                 .collect(),
             floating_visible: self.floating_visible,
             master: self.master,
+            masters: self.masters,
         }
     }
 }
@@ -1477,6 +1495,7 @@ impl Mux {
                     floating_visible: w.floating_visible,
                     preset: None,
                     master: w.master,
+                    masters: w.masters.max(1),
                 }
             })
             .collect()
@@ -3061,8 +3080,13 @@ pub async fn apply_layout_preset(
         w.master = !w.master;
         w.preset = None;
         if w.master {
-            w.tree.make_master(focused);
-            w.tree.retile_master();
+            w.masters = ply_config::load(&ply_config::default_path())
+                .layout
+                .masters
+                .max(1);
+            let n = w.nmaster();
+            w.tree.make_master(focused, n);
+            w.tree.retile_master(n);
             w.zoomed = None;
         }
         layout_changed(&mut s, storage).await;
@@ -3104,7 +3128,8 @@ pub async fn promote_pane(
         anyhow::bail!("a floating pane has no place in the tiling; embed it first");
     }
     let moved = if w.master {
-        w.tree.promote(pane)
+        let n = w.nmaster();
+        w.tree.promote(pane, n)
     } else {
         match w.leaves().first().copied() {
             Some(head) => w.tree.swap(pane, head),
@@ -3116,6 +3141,32 @@ pub async fn promote_pane(
         s.set_focus(conn, pane);
         layout_changed(&mut s, storage).await;
     }
+    Ok(())
+}
+
+/// dwm's incnmaster: the client's window keeps `delta` more (or fewer)
+/// panes in its master column, never fewer than one. Only meaningful
+/// in dwm tiling, so elsewhere it says so rather than silently storing
+/// a number nothing shows.
+pub async fn inc_masters(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    delta: i32,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let wi = s.active_for(conn);
+    let w = &mut s.windows[wi];
+    if !w.master {
+        anyhow::bail!("masters: the tab isn't in dwm tiling; `layout master` first");
+    }
+    let n = (i32::from(w.masters) + delta).clamp(1, i32::from(u16::MAX)) as u16;
+    if n == w.masters {
+        return Ok(());
+    }
+    w.masters = n;
+    w.zoomed = None;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -3172,6 +3223,7 @@ mod tests {
             floating: Vec::new(),
             floating_visible: false,
             master: false,
+            masters: 1,
         };
         let layout = LayoutSnapshot {
             tree: to_wire(&tree),

@@ -638,6 +638,8 @@ pub struct WindowRender<'a> {
     pub sync: bool,
     /// The active tab is in dwm master tiling.
     pub master: bool,
+    /// Its master column's pane count; the chip shows it when not one.
+    pub masters: u16,
     pub zoomed: bool,
     /// Path of the first file staged via copy-mode `d` for the two-file
     /// diff. Shown in the title strip so the user has a visible marker
@@ -1652,7 +1654,11 @@ impl Renderer {
                 chips.push(("SYNC".into(), false));
             }
             if win.master {
-                chips.push(("MASTER".into(), false));
+                let label = match win.masters {
+                    0 | 1 => "MASTER".to_string(),
+                    n => format!("MASTER×{n}"),
+                };
+                chips.push((label, false));
             }
             if !chips.is_empty() {
                 let g = text.len();

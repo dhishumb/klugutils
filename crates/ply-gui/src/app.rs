@@ -838,6 +838,9 @@ struct State {
     sync_on: bool,
     /// The active tab keeps itself in dwm master shape (MASTER chip).
     master_on: bool,
+    /// Its master column's pane count (dwm's nmaster), shown on the chip
+    /// when it isn't one.
+    masters: u16,
     /// Active window's floating panes (window-cell rects) and layer state.
     floats: Vec<(PaneId, ply_mux::Rect)>,
     floating_visible: bool,
@@ -1164,6 +1167,7 @@ impl ApplicationHandler<UserEvent> for App {
             zoomed: None,
             sync_on: false,
             master_on: false,
+            masters: 1,
             floats: Vec::new(),
             floating_visible: false,
             keymap: Keymap::from_config(&self.config.keys),
@@ -2153,6 +2157,7 @@ impl State {
         self.zoomed = active.and_then(|w| w.zoomed);
         self.sync_on = active.map(|w| w.sync).unwrap_or(false);
         self.master_on = active.map(|w| w.master).unwrap_or(false);
+        self.masters = active.map(|w| w.masters).unwrap_or(1);
         self.floats = active
             .map(|w| {
                 w.floating
@@ -2657,6 +2662,7 @@ impl State {
             tabs: &tabs,
             sync: self.sync_on,
             master: self.master_on,
+            masters: self.masters,
             zoomed: self.zoomed.is_some(),
             diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
             key_mode: self.key_mode.as_deref(),
@@ -3334,6 +3340,9 @@ impl State {
                     Err(e) => return Some(e),
                 };
                 let _ = self.commands.send(ClientMsg::PromotePane { pane: p });
+            }
+            Action::Masters(delta) => {
+                let _ = self.commands.send(ClientMsg::IncMasters { delta });
             }
             Action::NewFloatingPane => {
                 let _ = self.commands.send(ClientMsg::NewFloatingPane);
@@ -6208,6 +6217,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "dwm tiling: a master pane, the rest stacked beside it",
             desc: "⌘p t  toggles it for the tab (MASTER chip) — new panes take the master spot, closing one closes the gap; ⌘← ⌘→ set the master's share; float (⌘p f) to take a pane out of it",
+        },
+        HintChip {
+            key: "More / fewer master panes (dwm's nmaster)",
+            desc: "⌘p =  ⌘p -  — the first n panes share the master column; `[layout] masters = 2` starts tabs that way, `new_pane = \"stack\"` sends new panes below instead of to master",
         },
         HintChip {
             key: "Promote the pane to master (dwm zoom)",

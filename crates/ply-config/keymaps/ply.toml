@@ -129,9 +129,13 @@ ctrl_shift_alias = true
 "m" = ["move pane to", "normal"]
 "space" = ["layout next", "normal"]
 # dwm: `t` tiles the tab around a master pane (toggle); `p` promotes the
-# focused pane to master, as ⌘⏎ does without the group chord.
+# focused pane to master, as ⌘⏎ does without the group chord; `=` / `-`
+# are dwm's incnmaster, one more / one fewer pane in the master column.
 "t" = ["layout master", "normal"]
 "p" = ["promote", "normal"]
+"=" = ["masters +", "normal"]
+"+" = ["masters +", "normal"]
+"-" = ["masters -", "normal"]
 "r" = "mode resize"
 "w" = "mode move"
 

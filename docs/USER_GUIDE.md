@@ -241,6 +241,7 @@ column on the right, and re-tiles itself after every change:
 | ------------------------------------- | ------------------ | --------------- |
 | Turn it on / off for the tab          | `layout master`    | `⌘p t`          |
 | Promote the focused pane to master    | `promote`          | `⌘⏎` · `⌘p p`   |
+| More / fewer master panes (nmaster)   | `masters +` / `-`  | `⌘p =` · `⌘p -` |
 | Master's share of the width           | `resize left/right`| `⌘←` `⌘→`       |
 | Reorder within the stack              | `move pane up/down`| `⌘p w` then `j` `k` |
 | Take a pane out of the tiling / back  | `float` / `embed`  | `⌘p f`          |
@@ -253,6 +254,21 @@ pane instead (dwm's zoom); outside the master layout it swaps the pane
 with the first one in the tree. Stacked panes (`stack`) move as one
 unit. The flag is per tab, shows as a MASTER chip in the title strip,
 survives a daemon restart, and any one-shot `layout …` turns it off.
+
+`masters +` / `masters -` are dwm's nmaster: the first *n* panes of
+the order share the master column (two editors over a stack of
+shells), never fewer than one, and with no more panes than masters
+the column is the whole tab. The chip reads `MASTER×2`; the count is
+saved with the tab. Two `[layout]` keys in `config.toml` tune the
+mode, read by the daemon per operation so an edit applies to the next
+pane:
+
+```toml
+[layout]
+new_pane = "master"   # "stack": a new pane goes to the bottom of the
+                      # stack and the master stays put (dwm's attachbottom)
+masters = 1           # master panes a tab starts with when ⌘p t turns it on
+```
 
 ## Working with sessions
 
@@ -373,6 +389,7 @@ stack next | stack prev
 layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
 layout master         toggle dwm tiling for the tab: a master pane left, the rest stacked right
 promote | master      make the pane the master (dwm zoom); from the master, the next pane takes over
+masters + | masters - one more / one fewer pane in the master column (dwm's nmaster)
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>
 sessions              session picker

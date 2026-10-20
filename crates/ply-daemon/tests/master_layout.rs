@@ -1,6 +1,8 @@
 // dwm-style master tiling: `layout master` keeps a tab in master shape
-// through splits, promotes, closes and floats, and the flag survives a
-// daemon restart.
+// through splits, promotes, closes and floats, `masters +` widens the
+// master column (dwm's nmaster), the flag and the count survive a
+// daemon restart, and `[layout]` in the config picks where a new pane
+// lands.
 
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -26,11 +28,20 @@ fn short_tempdir(tag: &str) -> std::path::PathBuf {
 }
 
 async fn spawn_daemon(tmp: &std::path::Path) -> (Child, std::path::PathBuf) {
+    spawn_daemon_with(tmp, &[]).await
+}
+
+/// `extra` is more environment for the daemon (a `PLY_CONFIG`, say).
+async fn spawn_daemon_with(
+    tmp: &std::path::Path,
+    extra: &[(&str, &std::path::Path)],
+) -> (Child, std::path::PathBuf) {
     std::fs::create_dir_all(tmp).unwrap();
     let child = Command::new(bin_path())
         .env("XDG_RUNTIME_DIR", tmp)
         .env("PLY_STATE_DIR", tmp)
         .env("PLY_NO_RC", "1")
+        .envs(extra.iter().copied())
         .env_remove("HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -112,19 +123,21 @@ fn leaves(t: &TreeNode) -> Vec<PaneId> {
     }
 }
 
-/// `master | (stack / stack / …)`: a vertical root whose left side is a
-/// leaf and whose right side is only horizontal splits of leaves.
-fn master_shaped(t: &TreeNode) -> bool {
-    fn column(t: &TreeNode) -> bool {
+/// dwm's tile with `n` masters: a vertical root whose left side is a
+/// column of exactly `n` leaves and whose right side is a column of the
+/// rest — or one column when there are no more than `n` leaves. A
+/// column is a chain of horizontal splits of leaves.
+fn master_shaped(t: &TreeNode, n: usize) -> bool {
+    fn column(t: &TreeNode) -> Option<usize> {
         match t {
             TreeNode::Split {
                 dir: SplitDir::Horizontal,
                 a,
                 b,
                 ..
-            } => matches!(**a, TreeNode::Leaf(_)) && column(b),
-            TreeNode::Leaf(_) => true,
-            _ => false,
+            } if matches!(**a, TreeNode::Leaf(_)) => column(b).map(|k| k + 1),
+            TreeNode::Leaf(_) => Some(1),
+            _ => None,
         }
     }
     match t {
@@ -133,9 +146,8 @@ fn master_shaped(t: &TreeNode) -> bool {
             a,
             b,
             ..
-        } => matches!(**a, TreeNode::Leaf(_)) && column(b),
-        TreeNode::Leaf(_) => true,
-        _ => false,
+        } => column(a) == Some(n) && column(b).is_some(),
+        t => column(t).is_some_and(|k| k <= n),
     }
 }
 
@@ -174,7 +186,7 @@ async fn master_layout_tiles_like_dwm_and_persists() {
         split(&mut w, p1, SplitDir::Vertical).await;
         let l = wait_layout(&mut r, |l| leaves(&l.tree).len() == 3).await;
         let p2 = l.focused;
-        assert!(!master_shaped(&l.tree));
+        assert!(!master_shaped(&l.tree, 1));
 
         // Toggle on: the focused pane leads, the rest keep their order.
         write_frame(
@@ -186,7 +198,7 @@ async fn master_layout_tiles_like_dwm_and_persists() {
         .await
         .unwrap();
         let l = wait_layout(&mut r, |l| l.windows[0].master).await;
-        assert!(master_shaped(&l.tree), "{:?}", l.tree);
+        assert!(master_shaped(&l.tree, 1), "{:?}", l.tree);
         assert_eq!(leaves(&l.tree), vec![p2, p0, p1]);
         assert_eq!(l.focused, p2);
 
@@ -196,7 +208,7 @@ async fn master_layout_tiles_like_dwm_and_persists() {
         let p3 = l.focused;
         assert_eq!(master_of(&l), p3);
         assert_eq!(leaves(&l.tree), vec![p3, p2, p0, p1]);
-        assert!(master_shaped(&l.tree), "{:?}", l.tree);
+        assert!(master_shaped(&l.tree, 1), "{:?}", l.tree);
 
         // Promote from the stack: it leads, the others shift down.
         write_frame(&mut w, &ClientMsg::PromotePane { pane: p0 })
@@ -219,7 +231,7 @@ async fn master_layout_tiles_like_dwm_and_persists() {
             .unwrap();
         let l = wait_layout(&mut r, |l| leaves(&l.tree).len() == 3).await;
         assert_eq!(leaves(&l.tree), vec![p0, p2, p1]);
-        assert!(master_shaped(&l.tree), "{:?}", l.tree);
+        assert!(master_shaped(&l.tree, 1), "{:?}", l.tree);
 
         // Float a stack pane (frozen out of the tiling), then embed it
         // again: it comes back as the master, like any arrival.
@@ -229,13 +241,13 @@ async fn master_layout_tiles_like_dwm_and_persists() {
         let l = wait_layout(&mut r, |l| leaves(&l.tree).len() == 2).await;
         assert_eq!(leaves(&l.tree), vec![p0, p1]);
         assert_eq!(l.windows[0].floating.len(), 1);
-        assert!(master_shaped(&l.tree));
+        assert!(master_shaped(&l.tree, 1));
         write_frame(&mut w, &ClientMsg::FloatPane { pane: p2 })
             .await
             .unwrap();
         let l = wait_layout(&mut r, |l| leaves(&l.tree).len() == 3).await;
         assert_eq!(leaves(&l.tree), vec![p2, p0, p1]);
-        assert!(master_shaped(&l.tree), "{:?}", l.tree);
+        assert!(master_shaped(&l.tree, 1), "{:?}", l.tree);
 
         // A one-shot preset turns the mode off; toggling brings it back.
         write_frame(
@@ -256,19 +268,43 @@ async fn master_layout_tiles_like_dwm_and_persists() {
         .await
         .unwrap();
         let l = wait_layout(&mut r, |l| l.windows[0].master).await;
-        assert!(master_shaped(&l.tree), "{:?}", l.tree);
+        assert!(master_shaped(&l.tree, 1), "{:?}", l.tree);
+        assert_eq!(l.windows[0].masters, 1);
+        let order = leaves(&l.tree);
+
+        // dwm's incnmaster: two masters share the left column, the one
+        // pane left over is the stack; the order doesn't move.
+        write_frame(&mut w, &ClientMsg::IncMasters { delta: 1 })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows[0].masters == 2).await;
+        assert!(master_shaped(&l.tree, 2), "{:?}", l.tree);
+        assert!(!master_shaped(&l.tree, 1), "{:?}", l.tree);
+        assert_eq!(leaves(&l.tree), order);
+        // Never below one.
+        write_frame(&mut w, &ClientMsg::IncMasters { delta: -5 })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows[0].masters == 1).await;
+        assert!(master_shaped(&l.tree, 1), "{:?}", l.tree);
+        // Back to two for the restart below.
+        write_frame(&mut w, &ClientMsg::IncMasters { delta: 1 })
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| l.windows[0].masters == 2).await;
     })
     .await;
     let _ = child.kill();
     let _ = child.wait();
     res.expect("timed out");
 
-    // Restart: the flag and the shape come back from disk.
+    // Restart: the flag, the count and the shape come back from disk.
     let (mut child2, sock) = spawn_daemon(&tmp).await;
     let res2 = timeout(Duration::from_secs(20), async {
         let (_r, _w, l) = attach(&sock, "m").await;
         assert!(l.windows[0].master, "master flag not persisted");
-        assert!(master_shaped(&l.tree), "{:?}", l.tree);
+        assert_eq!(l.windows[0].masters, 2, "master count not persisted");
+        assert!(master_shaped(&l.tree, 2), "{:?}", l.tree);
         // A restore hands out fresh ids, so only the shape carries over.
         assert_eq!(leaves(&l.tree).len(), 3);
     })
@@ -277,4 +313,56 @@ async fn master_layout_tiles_like_dwm_and_persists() {
     let _ = child2.wait();
     let _ = std::fs::remove_dir_all(&tmp);
     res2.expect("restart timed out");
+}
+
+/// `[layout] new_pane = "stack"` sends arrivals to the bottom of the
+/// order instead of the master spot, and `masters` is the count a tab
+/// starts with.
+#[tokio::test]
+async fn config_picks_where_new_panes_land() {
+    let tmp = short_tempdir("dc");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = tmp.join("config.toml");
+    std::fs::write(&cfg, "[layout]\nnew_pane = \"stack\"\nmasters = 2\n").unwrap();
+    let (mut child, sock) = spawn_daemon_with(&tmp, &[("PLY_CONFIG", cfg.as_path())]).await;
+    let res = timeout(Duration::from_secs(40), async {
+        let (mut r, mut w, l0) = attach(&sock, "c").await;
+        let p0 = l0.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::ApplyLayout {
+                preset: Some(LayoutPreset::Master),
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows[0].master).await;
+        assert_eq!(l.windows[0].masters, 2, "[layout] masters not applied");
+
+        // Two masters, two panes: one column, the new pane below.
+        split(&mut w, p0, SplitDir::Vertical).await;
+        let l = wait_layout(&mut r, |l| leaves(&l.tree).len() == 2).await;
+        let p1 = l.focused;
+        assert_eq!(leaves(&l.tree), vec![p0, p1]);
+        assert!(master_shaped(&l.tree, 2), "{:?}", l.tree);
+        // The third goes to the stack; the masters stay where they were.
+        split(&mut w, p0, SplitDir::Horizontal).await;
+        let l = wait_layout(&mut r, |l| leaves(&l.tree).len() == 3).await;
+        let p2 = l.focused;
+        assert_eq!(leaves(&l.tree), vec![p0, p1, p2]);
+        assert!(master_shaped(&l.tree, 2), "{:?}", l.tree);
+        // Promote still works on the order: p2 leads.
+        write_frame(&mut w, &ClientMsg::PromotePane { pane: p2 })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| leaves(&l.tree)[0] == p2).await;
+        assert_eq!(leaves(&l.tree), vec![p2, p0, p1]);
+        assert!(master_shaped(&l.tree, 2), "{:?}", l.tree);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
 }

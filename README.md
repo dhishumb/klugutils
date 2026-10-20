@@ -281,6 +281,7 @@ chords still work.
 | `f` `v` `c`    | Float ⇄ embed / stack ⇄ unstack / rename pane  |
 | `b` `m`        | Break pane to new tab / move pane to…          |
 | `t` `p`        | dwm master tiling (toggle) / promote to master  |
+| `=` `-`        | More / fewer master panes (dwm's nmaster)      |
 | `r` `w`        | Resize mode / move mode (sticky)               |
 | `Space`        | Next layout                                    |
 
@@ -372,8 +373,13 @@ master spot and the old master heads the stack; closing a pane closes
 the gap; `promote` (`⌘⏎`, `⌘p p`) is dwm's zoom and moves the focused
 pane to master (from the master, the next pane takes over). `⌘←` `⌘→`
 set the master's share, `⌘p w` with `hjkl` reorders, `float` takes a
-pane out of the tiling and `embed` brings it back as master. A MASTER
-chip shows in the title strip; any one-shot `layout` turns it off.
+pane out of the tiling and `embed` brings it back as master. `masters
++` / `masters -` (`⌘p =` / `⌘p -`) are dwm's nmaster: the first *n*
+panes share the master column. A MASTER chip shows in the title strip
+(`MASTER×2` with two masters); any one-shot `layout` turns it off.
+`[layout] new_pane = "stack"` in config.toml sends new panes to the
+bottom of the stack instead, and `masters = 2` is the count a tab
+starts with.
 
 ### Sessions
 
@@ -667,6 +673,10 @@ osc52_read = true              # answer OSC 52 clipboard queries (nvim paste ove
 [shell]
 # program = "/opt/homebrew/bin/fish"   # default: $SHELL
 login = true                   # `-l`; default true on macOS, false elsewhere
+
+[layout]                       # dwm tiling (`layout master`, ⌘p t)
+new_pane = "master"            # "stack": new panes go below, the master stays
+masters = 1                    # master panes a tab starts with (⌘p = / ⌘p -)
 
 [ai]
 default = "ollama"

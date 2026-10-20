@@ -20,6 +20,37 @@ pub struct Config {
     pub bell: Bell,
     pub keys: Keys,
     pub clipboard: Clipboard,
+    pub layout: Layout,
+}
+
+/// `[layout]`: how dwm tiling (`layout master`) treats a tab. Read by
+/// the daemon, per operation, so an edit applies to the next pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// Where a new pane lands in a master-layout tab: `Master` takes the
+    /// master spot and pushes the old master into the stack (dwm's
+    /// default); `Stack` goes to the bottom of the stack and leaves the
+    /// master alone (dwm's attachbottom patch).
+    pub new_pane: NewPane,
+    /// How many master panes a tab starts with when `layout master`
+    /// turns the tiling on (dwm's nmaster). `masters +` / `masters -`
+    /// change it per tab afterwards.
+    pub masters: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewPane {
+    Master,
+    Stack,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            new_pane: NewPane::Master,
+            masters: 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +382,7 @@ impl Default for Config {
             },
             mouse: Mouse::default(),
             clipboard: Clipboard::default(),
+            layout: Layout::default(),
             shell: Shell::default(),
             scrollback: Scrollback::default(),
             bell: Bell::default(),
@@ -386,6 +418,14 @@ struct RawConfig {
     keys: Option<toml::Value>,
     #[serde(default)]
     clipboard: RawClipboard,
+    #[serde(default)]
+    layout: RawLayout,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawLayout {
+    new_pane: Option<String>,
+    masters: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -651,6 +691,16 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(b) = raw.clipboard.osc52_read {
         cfg.clipboard.osc52_read = b;
+    }
+    if let Some(s) = raw.layout.new_pane.as_deref() {
+        match s.to_ascii_lowercase().as_str() {
+            "master" => cfg.layout.new_pane = NewPane::Master,
+            "stack" | "bottom" => cfg.layout.new_pane = NewPane::Stack,
+            other => tracing::warn!(new_pane = other, "unknown layout.new_pane; keeping master"),
+        }
+    }
+    if let Some(n) = raw.layout.masters {
+        cfg.layout.masters = n.max(1);
     }
     if let Some(n) = raw.scrollback.lines {
         cfg.scrollback.lines = n.clamp(100, 200_000);
@@ -1306,6 +1356,25 @@ preset = "zellij"
         assert_eq!(cfg.font.size, 16.0);
         assert_eq!(cfg.theme.bg, [0x10, 0x10, 0x10]);
         assert_eq!(cfg.theme.fg, [0xee, 0xee, 0xee]);
+    }
+
+    #[test]
+    fn parses_layout_section() {
+        let dir = std::env::temp_dir().join(format!("ply-cfg-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[layout]\nnew_pane = \"stack\"\nmasters = 2\n").unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.layout.new_pane, NewPane::Stack);
+        assert_eq!(cfg.layout.masters, 2);
+        // Unknown words keep the default; zero masters is one.
+        std::fs::write(&path, "[layout]\nnew_pane = \"sideways\"\nmasters = 0\n").unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.layout.new_pane, NewPane::Master);
+        assert_eq!(cfg.layout.masters, 1);
+        std::fs::write(&path, "[font]\nsize = 15\n").unwrap();
+        assert_eq!(load(&path).layout, Layout::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

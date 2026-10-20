@@ -419,6 +419,14 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     }
                 }
             }
+            ClientMsg::IncMasters { delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::inc_masters(s, &storage, delta, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
 
             ClientMsg::StackPane { pane } => {
                 if let Some(s) = &session {

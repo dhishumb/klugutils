@@ -199,6 +199,9 @@ pub enum Action {
     StackPrev,
     /// dwm's zoom: the focused pane becomes the master (first) pane.
     Promote,
+    /// dwm's incnmaster: `masters +` / `masters -` grow or shrink the
+    /// tab's master column by that many panes.
+    Masters(i32),
     Nop,
     /// `restart` — explains what `restart now` does, and does nothing.
     Restart,
@@ -305,6 +308,8 @@ impl Action {
             StackNext => "stack next".into(),
             StackPrev => "stack prev".into(),
             Promote => "promote to master".into(),
+            Masters(d) if *d > 0 => "more master panes".into(),
+            Masters(_) => "fewer master panes".into(),
             Fonts => "font picker".into(),
             Font(_) => "font".into(),
             FontSize(self::FontSize::Set(t)) => format!("font size {}", *t as f32 / 10.0),
@@ -344,6 +349,8 @@ pub enum ParseError {
     BadLayout,
     #[error("usage: rename <new-session-name> | rename pane | rename tab")]
     BadRename,
+    #[error("usage: masters + | masters - | masters +2 (dwm tiling only)")]
+    BadMasters,
     #[error("usage: new <session-name> | new pane | new tab")]
     BadNew,
     #[error("usage: tab <1-9> | tab next|prev|new|close")]
@@ -354,6 +361,25 @@ pub enum ParseError {
     BadScroll,
     #[error("usage: font size <points> | font size +1 | font size -1 | font bigger|smaller|reset")]
     BadFontSize,
+}
+
+/// The step after `masters`: `+`, `-`, `+2`, `-1`, `more`, `fewer`. Read
+/// from the raw line, as `font size -1` is, because the word split
+/// drops the `-`. Only steps — a bare count is likely a typo for one.
+fn masters_arg(input: &str, verb: &str) -> Result<i32, ParseError> {
+    let lowered = input.to_ascii_lowercase();
+    let at = lowered.find(verb).ok_or(ParseError::BadMasters)?;
+    let rest = lowered[at + verb.len()..].trim();
+    match rest {
+        "+" | "more" | "inc" => Ok(1),
+        "-" | "fewer" | "less" | "dec" => Ok(-1),
+        _ if rest.starts_with('+') || rest.starts_with('-') => rest
+            .parse::<i32>()
+            .ok()
+            .filter(|d| *d != 0)
+            .ok_or(ParseError::BadMasters),
+        _ => Err(ParseError::BadMasters),
+    }
 }
 
 fn dir_arg(s: &str) -> Option<Direction> {
@@ -461,6 +487,9 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["promote"] | ["promote", "pane"] | ["master"] | ["to", "master"] | ["make", "master"] => {
             Promote
         }
+        ["more", "masters"] => Masters(1),
+        ["fewer", "masters"] | ["less", "masters"] => Masters(-1),
+        [verb @ ("masters" | "nmaster"), ..] => Masters(masters_arg(input, verb)?),
         ["move", "float", arg] => MoveFloat(dir_arg(arg).ok_or(ParseError::BadFocus)?),
         ["resize", "float", "grow"] | ["grow", "float"] => ResizeFloatGrow,
         ["resize", "float", "shrink"] | ["shrink", "float"] => ResizeFloatShrink,
@@ -587,6 +616,7 @@ stack next | stack prev   show another member of the stack
 layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
 layout master         toggle dwm tiling for the tab: a master pane left, the rest stacked right
 promote | master      make the pane the master (dwm zoom); from the master, the next pane takes over
+masters + | masters - one more / one fewer pane in the master column (dwm's nmaster)
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>
 sessions              session picker
@@ -657,6 +687,22 @@ mod tests {
         assert_eq!(parse("layout bogus"), Err(ParseError::BadLayout));
         assert!(COMMAND_REFERENCE.contains("\nlayout master "));
         assert!(COMMAND_REFERENCE.contains("\npromote "));
+    }
+
+    #[test]
+    fn masters_takes_a_signed_step() {
+        assert_eq!(parse("masters +").unwrap(), Action::Masters(1));
+        assert_eq!(parse("masters -").unwrap(), Action::Masters(-1));
+        assert_eq!(parse("masters +2").unwrap(), Action::Masters(2));
+        assert_eq!(parse("nmaster -1").unwrap(), Action::Masters(-1));
+        assert_eq!(parse("more masters").unwrap(), Action::Masters(1));
+        assert_eq!(parse("fewer masters").unwrap(), Action::Masters(-1));
+        assert_eq!(parse("masters"), Err(ParseError::BadMasters));
+        assert_eq!(parse("masters 2"), Err(ParseError::BadMasters));
+        assert_eq!(parse("masters +0"), Err(ParseError::BadMasters));
+        assert_eq!(Action::Masters(1).label(), "more master panes");
+        assert_eq!(Action::Masters(-1).label(), "fewer master panes");
+        assert!(COMMAND_REFERENCE.contains("\nmasters + "));
     }
 
     #[test]

@@ -420,20 +420,23 @@ impl PaneTree {
         out
     }
 
-    /// dwm's tile: the first unit is the master and takes a `ratio` share
-    /// on the left; the rest share the right column evenly. One unit is
-    /// the whole window.
-    pub fn master(mut units: Vec<PaneTree>, ratio: f32) -> PaneTree {
+    /// dwm's tile: the first `nmaster` units are the masters and share a
+    /// `ratio`-wide column on the left evenly; the rest share the right
+    /// column. When there are no more units than masters, the master
+    /// column is the whole window, as in dwm. `nmaster` is at least 1.
+    pub fn master(units: Vec<PaneTree>, nmaster: usize, ratio: f32) -> PaneTree {
         assert!(!units.is_empty(), "master() needs at least one unit");
-        if units.len() == 1 {
-            return units.pop().expect("one unit");
+        let nmaster = nmaster.max(1);
+        if units.len() <= nmaster {
+            return even(units, SplitDir::Horizontal);
         }
-        let head = units.remove(0);
+        let mut masters = units;
+        let stack = masters.split_off(nmaster);
         PaneTree::Split {
             dir: SplitDir::Vertical,
             ratio,
-            a: Box::new(head),
-            b: Box::new(even(units, SplitDir::Horizontal)),
+            a: Box::new(even(masters, SplitDir::Horizontal)),
+            b: Box::new(even(stack, SplitDir::Horizontal)),
         }
     }
 
@@ -450,69 +453,81 @@ impl PaneTree {
         }
     }
 
-    /// Whether this is `master(units, _)` for some unit order: a unit, or
-    /// a vertical root whose left side is a unit and whose right side is
-    /// a chain of horizontal splits ending in a unit. Shape only — the
+    /// Whether this is `master(units, nmaster, _)` for some unit order:
+    /// one column when there are no more units than masters, else a
+    /// vertical root whose left side is a column of exactly `nmaster`
+    /// units and whose right side is a column of the rest. A column is a
+    /// chain of horizontal splits ending in a unit. Shape only — the
     /// ratios can be anything, so a resized stack stays resized.
-    pub fn is_master_shaped(&self) -> bool {
-        fn is_unit(t: &PaneTree) -> bool {
-            !matches!(t, PaneTree::Split { .. })
-        }
-        fn is_column(t: &PaneTree) -> bool {
+    pub fn is_master_shaped(&self, nmaster: usize) -> bool {
+        /// How many units a column holds; None if `t` isn't one.
+        fn column_len(t: &PaneTree) -> Option<usize> {
             match t {
                 PaneTree::Split {
                     dir: SplitDir::Horizontal,
                     a,
                     b,
                     ..
-                } => is_unit(a) && is_column(b),
-                t => is_unit(t),
+                } if !matches!(**a, PaneTree::Split { .. }) => column_len(b).map(|n| n + 1),
+                PaneTree::Split { .. } => None,
+                _ => Some(1),
             }
         }
+        let nmaster = nmaster.max(1);
         match self {
             PaneTree::Split {
                 dir: SplitDir::Vertical,
                 a,
                 b,
                 ..
-            } => is_unit(a) && is_column(b),
-            // A horizontal root is what closing the master leaves behind.
-            PaneTree::Split { .. } => false,
-            _ => true,
+            } => column_len(a) == Some(nmaster) && column_len(b).is_some(),
+            // A lone column is in shape only while every unit in it is a
+            // master; a horizontal root with more is what closing the
+            // master leaves behind.
+            t => column_len(t).is_some_and(|n| n <= nmaster),
         }
     }
 
     /// Put the tree in master shape, keeping unit order and the master's
     /// share. A tree already in shape is left alone, ratios and all —
     /// so this can run after every change without undoing a resize.
-    pub fn retile_master(&mut self) {
-        if !self.is_master_shaped() {
-            *self = Self::master(self.units(), self.master_ratio());
+    pub fn retile_master(&mut self, nmaster: usize) {
+        if !self.is_master_shaped(nmaster) {
+            *self = Self::master(self.units(), nmaster, self.master_ratio());
         }
     }
 
     /// Add `new` as the master: it leads the order, the old master heads
     /// the stack. What dwm does with a new window.
-    pub fn insert_master(&mut self, new: PaneId) {
+    pub fn insert_master(&mut self, new: PaneId, nmaster: usize) {
         let mut units = self.units();
         units.insert(0, PaneTree::Leaf(new));
-        *self = Self::master(units, self.master_ratio());
+        *self = Self::master(units, nmaster, self.master_ratio());
+    }
+
+    /// Add `new` at the end of the order: the bottom of the stack, or
+    /// the last master while the master column has room. dwm's
+    /// attachbottom patch, for people who want the master left alone.
+    pub fn insert_last(&mut self, new: PaneId, nmaster: usize) {
+        let mut units = self.units();
+        units.push(PaneTree::Leaf(new));
+        *self = Self::master(units, nmaster, self.master_ratio());
     }
 
     /// Make the unit holding `pane` the master, the rest keeping their
     /// order. False if the pane isn't tiled here.
-    pub fn make_master(&mut self, pane: PaneId) -> bool {
-        self.move_unit_to_front(pane, false)
+    pub fn make_master(&mut self, pane: PaneId, nmaster: usize) -> bool {
+        self.move_unit_to_front(pane, false, nmaster)
     }
 
     /// dwm's zoom: `make_master`, except that a pane which already is the
     /// master hands the spot to the next one in the stack. False if the
     /// pane isn't tiled here or there is nothing to promote over.
-    pub fn promote(&mut self, pane: PaneId) -> bool {
-        self.move_unit_to_front(pane, true)
+    pub fn promote(&mut self, pane: PaneId, nmaster: usize) -> bool {
+        self.move_unit_to_front(pane, true, nmaster)
     }
 
-    fn move_unit_to_front(&mut self, pane: PaneId, zoom: bool) -> bool {
+    fn move_unit_to_front(&mut self, pane: PaneId, zoom: bool, nmaster: usize) -> bool {
         let mut units = self.units();
         let Some(i) = units.iter().position(|u| crate::leaves(u).contains(&pane)) else {
             return false;
@@ -523,7 +538,7 @@ impl PaneTree {
         }
         let unit = units.remove(i);
         units.insert(0, unit);
-        *self = Self::master(units, self.master_ratio());
+        *self = Self::master(units, nmaster, self.master_ratio());
         true
     }
 
@@ -636,12 +651,12 @@ mod tests {
         assert!(t.split(PaneId(1), PaneId(2), SplitDir::Vertical));
         assert!(t.split(PaneId(2), PaneId(3), SplitDir::Horizontal));
         assert!(t.push_stacked(PaneId(3), PaneId(4)));
-        assert!(t.is_master_shaped(), "1 | (2 / [3 4]) is master shaped");
+        assert!(t.is_master_shaped(1), "1 | (2 / [3 4]) is master shaped");
         // A sideways split in the stack is not.
         assert!(t.split(PaneId(2), PaneId(5), SplitDir::Vertical));
-        assert!(!t.is_master_shaped());
-        t.retile_master();
-        assert!(t.is_master_shaped());
+        assert!(!t.is_master_shaped(1));
+        t.retile_master(1);
+        assert!(t.is_master_shaped(1));
         assert_eq!(
             crate::leaves(&t),
             vec![PaneId(1), PaneId(2), PaneId(5), PaneId(3), PaneId(4)]
@@ -661,20 +676,20 @@ mod tests {
 
         // Resizing the master moves the root ratio; a re-tile keeps it.
         assert!(t.resize(PaneId(5), SplitDir::Vertical, 0.1));
-        t.retile_master();
+        t.retile_master(1);
         assert!((t.master_ratio() - 0.6).abs() < 1e-4);
         // A stack resize is kept too: the shape didn't change.
         assert!(t.resize(PaneId(2), SplitDir::Horizontal, 0.1));
         let before = format!("{t:?}");
-        t.retile_master();
+        t.retile_master(1);
         assert_eq!(format!("{t:?}"), before);
 
         // New pane → master, old master heads the stack; ratio kept.
-        t.insert_master(PaneId(6));
+        t.insert_master(PaneId(6), 1);
         assert_eq!(crate::leaves(&t)[..3], [PaneId(6), PaneId(1), PaneId(2)]);
         assert!((t.master_ratio() - 0.6).abs() < 1e-4);
         // Promote from the stack: it leads, the rest shift down in order.
-        assert!(t.promote(PaneId(3)));
+        assert!(t.promote(PaneId(3), 1));
         assert_eq!(
             crate::leaves(&t),
             vec![
@@ -687,23 +702,73 @@ mod tests {
             ]
         );
         // Promote the master itself: the next unit takes over (dwm zoom).
-        assert!(t.promote(PaneId(3)));
+        assert!(t.promote(PaneId(3), 1));
         assert_eq!(crate::leaves(&t)[..3], [PaneId(6), PaneId(3), PaneId(4)]);
         // make_master never swaps away: the master stays.
-        assert!(t.make_master(PaneId(6)));
+        assert!(t.make_master(PaneId(6), 1));
         assert_eq!(crate::leaves(&t)[0], PaneId(6));
-        assert!(!t.promote(PaneId(99)));
+        assert!(!t.promote(PaneId(99), 1));
         // Closing the master re-tiles with the next in line.
         assert!(t.close(PaneId(6)));
-        assert!(!t.is_master_shaped() || crate::leaves(&t)[0] == PaneId(3));
-        t.retile_master();
+        assert!(!t.is_master_shaped(1) || crate::leaves(&t)[0] == PaneId(3));
+        t.retile_master(1);
         assert_eq!(crate::leaves(&t)[0], PaneId(3));
-        assert!(t.is_master_shaped());
+        assert!(t.is_master_shaped(1));
         // One unit left is still "in shape".
         let mut one = PaneTree::single(PaneId(1));
-        one.retile_master();
+        one.retile_master(1);
         assert!(matches!(one, PaneTree::Leaf(PaneId(1))));
-        assert!(!one.promote(PaneId(1)));
+        assert!(!one.promote(PaneId(1), 1));
+    }
+
+    #[test]
+    fn master_layout_with_two_masters_and_attach_at_bottom() {
+        // dwm's nmaster: the first two units share the master column.
+        let mut t = PaneTree::single(PaneId(1));
+        t.insert_master(PaneId(2), 2);
+        // Two units, two masters: one column, no stack yet.
+        assert_eq!(crate::leaves(&t), vec![PaneId(2), PaneId(1)]);
+        assert!(t.is_master_shaped(2));
+        assert!(!t.is_master_shaped(1), "a column of two is not one master");
+        t.insert_master(PaneId(3), 2);
+        assert!(t.is_master_shaped(2));
+        assert!(!t.is_master_shaped(1));
+        let l = t.layout(Rect::new(0, 0, 100, 30));
+        let rect = |p: u64| l.iter().find(|(id, _)| *id == PaneId(p)).unwrap().1;
+        // Masters stacked on the left at the 0.6 share, the one stack
+        // pane full height on the right.
+        assert_eq!((rect(3).x, rect(3).y, rect(3).w), (0, 0, 60));
+        assert_eq!((rect(2).x, rect(2).w), (0, 60));
+        assert!(rect(2).y > 0);
+        assert_eq!((rect(1).x, rect(1).h), (60, 30));
+        // Raising nmaster re-tiles into one column; lowering it splits
+        // the column again, order kept.
+        t.retile_master(3);
+        assert!(matches!(
+            t,
+            PaneTree::Split {
+                dir: SplitDir::Horizontal,
+                ..
+            }
+        ));
+        assert_eq!(crate::leaves(&t), vec![PaneId(3), PaneId(2), PaneId(1)]);
+        t.retile_master(1);
+        assert!(t.is_master_shaped(1));
+        assert_eq!(crate::leaves(&t), vec![PaneId(3), PaneId(2), PaneId(1)]);
+        // Zoom with two masters: the first master hands over to the next.
+        assert!(t.promote(PaneId(3), 2));
+        assert_eq!(crate::leaves(&t), vec![PaneId(2), PaneId(3), PaneId(1)]);
+        // attachbottom: the new pane goes last, the masters stay put.
+        t.insert_last(PaneId(4), 2);
+        assert_eq!(
+            crate::leaves(&t),
+            vec![PaneId(2), PaneId(3), PaneId(1), PaneId(4)]
+        );
+        assert!(t.is_master_shaped(2));
+        let mut one = PaneTree::single(PaneId(1));
+        one.insert_last(PaneId(2), 1);
+        assert_eq!(crate::leaves(&one), vec![PaneId(1), PaneId(2)]);
+        assert!(one.is_master_shaped(1));
     }
 
     #[test]

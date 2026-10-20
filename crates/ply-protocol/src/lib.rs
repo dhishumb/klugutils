@@ -16,8 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// 10 = per-tab pane lists in SessionInfo; 11 = MovePaneTo; 12 = sized and
 /// sequenced pane output (PaneResized before every replay); 13 = UpgradeDaemon;
 /// 14 = master layout (`WindowSnapshot::master`, `LayoutPreset::Master`,
-/// PromotePane).
-pub const PROTOCOL_VERSION: u32 = 14;
+/// PromotePane). 15 = dwm's nmaster (`WindowSnapshot::masters`,
+/// IncMasters).
+pub const PROTOCOL_VERSION: u32 = 15;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,6 +84,15 @@ pub struct WindowSnapshot {
     /// new panes become the master, closing one re-tiles the rest.
     #[serde(default)]
     pub master: bool,
+    /// How many panes the master column holds in dwm tiling (dwm's
+    /// nmaster): the first `masters` panes of the order share the left
+    /// column, the rest the right. 1 unless raised with `masters +`.
+    #[serde(default = "one")]
+    pub masters: u16,
+}
+
+fn one() -> u16 {
+    1
 }
 
 /// tmux-style preset arrangements for a window's tiled panes.
@@ -411,6 +421,12 @@ pub enum ClientMsg {
     /// In any other window it swaps with the first pane of the tree.
     PromotePane {
         pane: PaneId,
+    },
+    /// dwm's incnmaster: grow or shrink the master column of the client's
+    /// window by `delta` panes (never below one). The daemon replies
+    /// `Error` when the window isn't in dwm tiling.
+    IncMasters {
+        delta: i32,
     },
 }
 

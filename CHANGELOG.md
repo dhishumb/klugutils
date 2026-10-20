@@ -4,6 +4,28 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **More than one master pane (dwm's nmaster).** The master column held
+  exactly one pane; two editors side by side over a stack of shells
+  meant leaving the mode. `masters +` / `masters -` (`⌘p =` / `⌘p -`)
+  grow and shrink the master column of the tab one pane at a time,
+  never below one: the first *n* panes of the order share the left
+  column, the rest the stack, and with no more panes than masters the
+  column is the whole tab, as in dwm. The order is untouched, so a
+  pane promoted is still the first master and zoom from the first
+  master still hands over to the next. The chip reads `MASTER×2`. The
+  count is saved per tab and survives a restart. Protocol 15; layouts
+  saved by 2.2.0 load with one master.
+- **`[layout]` in config.toml.** `new_pane = "stack"` sends a new pane
+  (a split, an embedded float, a pane moved in) to the bottom of the
+  stack instead of the master spot — dwm's attachbottom patch, for
+  keeping the master where it is. `masters = 2` is the count a tab
+  starts with when `layout master` turns the tiling on. Both are read
+  by the daemon per operation, so an edit applies to the next pane.
+
 ## [2.2.0] — 2026-10-19
 
 ### Added

@@ -201,7 +201,11 @@ The daemon's `Session` holds:
   *units* (leaves and whole stacks, in order) only when the shape is
   off — so a resized stack keeps its ratios. Arrivals go through
   `Window::place`, which inserts at the head (the master) in this mode
-  and splits off the anchor otherwise.
+  — or at the tail when `[layout] new_pane = "stack"` — and splits off
+  the anchor otherwise. `Window::masters` is dwm's nmaster: the shape
+  check and the rebuild take it, so the first *n* units form the left
+  column; it is set from `[layout] masters` when the mode comes on and
+  moved by `IncMasters`.
 - `client_focus: HashMap<conn, PaneId>` — per attached client. The
   session's `active` / `Window::focused` are the default (last
   activity) used for new attaches and persistence; every op takes the

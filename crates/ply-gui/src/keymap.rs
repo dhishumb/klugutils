@@ -864,6 +864,19 @@ extends = "ply"
                 Some(&[Action::Promote, Action::Mode("normal".into())][..]),
                 "{preset}"
             );
+            // dwm's incnmaster: = and + grow the master column, - shrinks.
+            for key in ["=", "+"] {
+                assert_eq!(
+                    km.lookup(Some("panes"), &c(key)),
+                    Some(&[Action::Masters(1), Action::Mode("normal".into())][..]),
+                    "{preset} {key}"
+                );
+            }
+            assert_eq!(
+                km.lookup(Some("panes"), &c("-")),
+                Some(&[Action::Masters(-1), Action::Mode("normal".into())][..]),
+                "{preset}"
+            );
         }
         // And the sheet spells them out.
         let km = Keymap::preset("ply");
@@ -878,6 +891,8 @@ extends = "ply"
                 .iter()
                 .any(|e| e.key == "P" && e.desc == "promote to master")
         );
+        assert!(panes.iter().any(|e| e.desc == "more master panes"));
+        assert!(panes.iter().any(|e| e.desc == "fewer master panes"));
     }
 
     #[test]
