@@ -671,6 +671,12 @@ pub struct Window {
     pub floating_visible: bool,
     /// Last preset applied via `layout`, so `layout next` can cycle.
     pub preset: Option<ply_protocol::LayoutPreset>,
+    /// dwm tiling. While set, `retile` keeps the tree in master shape
+    /// after every change: a new pane (split, embed, move-in) becomes
+    /// the master, closing one closes the gap, and `promote` is dwm's
+    /// zoom. Persisted; `layout master` toggles it, any other preset
+    /// clears it.
+    pub master: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -690,6 +696,30 @@ impl Window {
             floating: Vec::new(),
             floating_visible: false,
             preset: None,
+            master: false,
+        }
+    }
+
+    /// Keep a master-layout window in shape. Runs from `apply_layout`,
+    /// which every mutation path reaches before it persists or
+    /// broadcasts, so no caller has to remember it.
+    fn retile(&mut self) {
+        if self.master {
+            self.tree.retile_master();
+        }
+    }
+
+    /// Put a pane into the tree: as the master in a master-layout window,
+    /// else split off `anchor` in `dir`. False if `anchor` isn't tiled.
+    fn place(&mut self, anchor: PaneId, new: PaneId, dir: SplitDir) -> bool {
+        if self.master {
+            if !self.leaves().contains(&anchor) {
+                return false;
+            }
+            self.tree.insert_master(new);
+            true
+        } else {
+            self.tree.split(anchor, new, dir)
         }
     }
 
@@ -772,6 +802,7 @@ impl Window {
                 })
                 .collect(),
             floating_visible: self.floating_visible,
+            master: self.master,
         }
     }
 }
@@ -1067,7 +1098,7 @@ impl Session {
         } else {
             w.focused
         };
-        if !w.tree.split(anchor, id, SplitDir::Vertical) {
+        if !w.place(anchor, id, SplitDir::Vertical) {
             anyhow::bail!("couldn't place the pane in tab {}", wi + 1);
         }
         w.focused = id;
@@ -1151,7 +1182,10 @@ impl Session {
     /// Resize every window's visible panes to the session rect. All
     /// windows, not just the active one: attached clients may be looking
     /// at different windows of the same session.
-    pub async fn apply_layout(&self) {
+    pub async fn apply_layout(&mut self) {
+        for w in &mut self.windows {
+            w.retile();
+        }
         for w in &self.windows {
             for (pane_id, r) in w.effective_layout(self.rect()) {
                 if let Some(p) = self.panes.get(&pane_id) {
@@ -1442,6 +1476,7 @@ impl Mux {
                     floating,
                     floating_visible: w.floating_visible,
                     preset: None,
+                    master: w.master,
                 }
             })
             .collect()
@@ -2255,7 +2290,7 @@ pub async fn split_pane(
             .floating
             .push(FloatPane { pane: new_id, rect });
         s.windows[wi].floating_visible = true;
-    } else if !s.windows[wi].tree.split(from, new_id, dir) {
+    } else if !s.windows[wi].place(from, new_id, dir) {
         anyhow::bail!("split: pane {from} not found");
     }
     s.panes.insert(new_id, Arc::new(pane));
@@ -2384,7 +2419,7 @@ pub async fn stack_pane(
     }
     s.windows[wi].zoomed = None;
     s.set_focus(conn, pane);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2418,7 +2453,7 @@ pub async fn new_stacked_pane(
     s.panes.insert(new_id, Arc::new(pane));
     s.windows[wi].zoomed = None;
     s.set_focus(conn, new_id);
-    layout_changed(&s, &storage).await;
+    layout_changed(&mut s, &storage).await;
     Ok(())
 }
 
@@ -2438,7 +2473,7 @@ pub async fn stack_cycle(
     let n = panes.len() as i32;
     let next = panes[((active as i32 + delta).rem_euclid(n)) as usize];
     s.set_focus(conn, next);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2492,7 +2527,7 @@ pub async fn detach_client(session: &Arc<Mutex<Session>>, storage: &Arc<Storage>
 }
 
 /// Broadcast the layout after a window-level change and persist it.
-async fn layout_changed(s: &Session, storage: &Storage) {
+async fn layout_changed(s: &mut Session, storage: &Storage) {
     s.apply_layout().await;
     persist(storage, s);
     let _ = s.events_tx.send(SessionEvent::Layout);
@@ -2520,7 +2555,7 @@ pub async fn new_window(
     s.windows.push(Window::new(name, new_id));
     let last = s.windows.len() - 1;
     s.set_active(conn, last);
-    layout_changed(&s, &storage).await;
+    layout_changed(&mut s, &storage).await;
     Ok(())
 }
 
@@ -2603,7 +2638,7 @@ pub async fn move_pane_to(
         if let Err(e2) = src.adopt_pane(moved, back, label) {
             tracing::error!(error = %e2, %pane, "move failed and the pane could not be put back");
         }
-        layout_changed(&src, &storage).await;
+        layout_changed(&mut src, &storage).await;
         return Err(e);
     }
 
@@ -2611,15 +2646,15 @@ pub async fn move_pane_to(
     //    event; only a pane arriving from *elsewhere* needs its screen
     //    replayed — its new clients have never seen it.
     if same_session {
-        let s = from.lock().await;
-        layout_changed(&s, &storage).await;
+        let mut s = from.lock().await;
+        layout_changed(&mut s, &storage).await;
     } else {
         {
-            let s = from.lock().await;
-            layout_changed(&s, &storage).await;
+            let mut s = from.lock().await;
+            layout_changed(&mut s, &storage).await;
         }
-        let s = to.lock().await;
-        layout_changed(&s, &storage).await;
+        let mut s = to.lock().await;
+        layout_changed(&mut s, &storage).await;
         let _ = s.events_tx.send(SessionEvent::PaneAdopted(pane));
     }
     Ok(())
@@ -2674,7 +2709,7 @@ pub async fn close_window(
         }
         s.pane_names.remove(&id);
     }
-    layout_changed(&s, &storage).await;
+    layout_changed(&mut s, &storage).await;
     Ok(())
 }
 
@@ -2689,7 +2724,7 @@ pub async fn focus_window(
         anyhow::bail!("no window {index}");
     }
     s.set_active(conn, index);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2703,7 +2738,7 @@ pub async fn cycle_window(
     let n = s.windows.len() as i32;
     let ni = ((s.active_for(conn) as i32 + delta).rem_euclid(n)) as usize;
     s.set_active(conn, ni);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2775,7 +2810,7 @@ pub async fn toggle_zoom(
         Some(target)
     };
     s.set_focus(conn, target);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2819,7 +2854,7 @@ pub async fn break_pane(
     s.windows.push(Window::new(name, pane));
     let last = s.windows.len() - 1;
     s.set_active(conn, last);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2857,7 +2892,7 @@ pub async fn swap_pane(
     };
     if s.windows[wi].tree.swap(pane, other) {
         s.set_focus(conn, pane);
-        layout_changed(&s, storage).await;
+        layout_changed(&mut s, storage).await;
     }
     Ok(())
 }
@@ -2887,7 +2922,7 @@ pub async fn toggle_floating(
     if let Some(p) = next {
         s.set_focus(conn, p);
     }
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2923,7 +2958,7 @@ pub async fn float_pane(
                         }
                     })
                     .unwrap_or(SplitDir::Vertical);
-                w.tree.split(a, pane, dir);
+                w.place(a, pane, dir);
             }
             None => w.tree = PaneTree::single(pane),
         }
@@ -2943,7 +2978,7 @@ pub async fn float_pane(
         w.zoomed = None;
     }
     s.set_focus(conn, pane);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
@@ -2973,7 +3008,7 @@ pub async fn new_floating_pane(
     });
     w.floating_visible = true;
     s.set_focus(conn, new_id);
-    layout_changed(&s, &storage).await;
+    layout_changed(&mut s, &storage).await;
     Ok(())
 }
 
@@ -3001,13 +3036,15 @@ pub async fn move_float(
     let nw = (r.w as i32 + dw as i32).max(4) as u16;
     let nh = (r.h as i32 + dh as i32).max(2) as u16;
     f.rect = Window::clamp_float(Rect::new(nx, ny, nw, nh), rect);
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
     Ok(())
 }
 
 /// Rearrange the client's window in a preset shape. `None` cycles to the
 /// preset after the last one applied. For the main-* shapes the focused
-/// pane becomes the main pane.
+/// pane becomes the main pane. `Master` is the sticky dwm mode instead:
+/// it toggles, with the focused pane as the master when it comes on,
+/// and any one-shot shape turns it off again.
 pub async fn apply_layout_preset(
     session: &Arc<Mutex<Session>>,
     storage: &Arc<Storage>,
@@ -3020,6 +3057,18 @@ pub async fn apply_layout_preset(
     let focused = s.focused_for(conn);
     let w = &mut s.windows[wi];
     let preset = preset.unwrap_or_else(|| w.preset.map(LP::next).unwrap_or(LP::ALL[0]));
+    if preset == LP::Master {
+        w.master = !w.master;
+        w.preset = None;
+        if w.master {
+            w.tree.make_master(focused);
+            w.tree.retile_master();
+            w.zoomed = None;
+        }
+        layout_changed(&mut s, storage).await;
+        return Ok(());
+    }
+    w.master = false;
     w.preset = Some(preset);
     let mut ls = w.leaves();
     if ls.len() < 2 {
@@ -3032,7 +3081,41 @@ pub async fn apply_layout_preset(
     }
     w.tree = PaneTree::from_preset(&ls, preset);
     w.zoomed = None;
-    layout_changed(&s, storage).await;
+    layout_changed(&mut s, storage).await;
+    Ok(())
+}
+
+/// dwm's zoom. In a master-layout window `pane` moves to the head of
+/// the order (or, if it is the master already, the next pane takes
+/// over); elsewhere it swaps with the first pane of the tree. Focus
+/// follows the pane either way.
+pub async fn promote_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    let w = &mut s.windows[wi];
+    if w.is_floating(pane) {
+        anyhow::bail!("a floating pane has no place in the tiling; embed it first");
+    }
+    let moved = if w.master {
+        w.tree.promote(pane)
+    } else {
+        match w.leaves().first().copied() {
+            Some(head) => w.tree.swap(pane, head),
+            None => false,
+        }
+    };
+    if moved {
+        w.zoomed = None;
+        s.set_focus(conn, pane);
+        layout_changed(&mut s, storage).await;
+    }
     Ok(())
 }
 
@@ -3088,6 +3171,7 @@ mod tests {
             sync: false,
             floating: Vec::new(),
             floating_visible: false,
+            master: false,
         };
         let layout = LayoutSnapshot {
             tree: to_wire(&tree),

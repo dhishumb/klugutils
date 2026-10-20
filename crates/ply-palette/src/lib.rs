@@ -197,6 +197,8 @@ pub enum Action {
     NewStackedPane,
     StackNext,
     StackPrev,
+    /// dwm's zoom: the focused pane becomes the master (first) pane.
+    Promote,
     Nop,
     /// `restart` — explains what `restart now` does, and does nothing.
     Restart,
@@ -302,6 +304,7 @@ impl Action {
             NewStackedPane => "new stacked pane".into(),
             StackNext => "stack next".into(),
             StackPrev => "stack prev".into(),
+            Promote => "promote to master".into(),
             Fonts => "font picker".into(),
             Font(_) => "font".into(),
             FontSize(self::FontSize::Set(t)) => format!("font size {}", *t as f32 / 10.0),
@@ -335,7 +338,9 @@ pub enum ParseError {
     BadFocus,
     #[error("usage: resize left|right|up|down|grow|shrink")]
     BadResize,
-    #[error("usage: layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next")]
+    #[error(
+        "usage: layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next|master"
+    )]
     BadLayout,
     #[error("usage: rename <new-session-name> | rename pane | rename tab")]
     BadRename,
@@ -453,6 +458,9 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["new", "stacked", "pane"] | ["stacked"] | ["stack", "new"] => NewStackedPane,
         ["stack", "next"] | ["stack", "down"] => StackNext,
         ["stack", "prev"] | ["stack", "previous"] | ["stack", "up"] => StackPrev,
+        ["promote"] | ["promote", "pane"] | ["master"] | ["to", "master"] | ["make", "master"] => {
+            Promote
+        }
         ["move", "float", arg] => MoveFloat(dir_arg(arg).ok_or(ParseError::BadFocus)?),
         ["resize", "float", "grow"] | ["grow", "float"] => ResizeFloatGrow,
         ["resize", "float", "shrink"] | ["shrink", "float"] => ResizeFloatShrink,
@@ -577,6 +585,8 @@ stack | unstack       stack the pane with its sibling / split it back out
 new stacked pane      spawn a shell stacked on the focused pane
 stack next | stack prev   show another member of the stack
 layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
+layout master         toggle dwm tiling for the tab: a master pane left, the rest stacked right
+promote | master      make the pane the master (dwm zoom); from the master, the next pane takes over
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>
 sessions              session picker
@@ -632,6 +642,21 @@ mod tests {
             Err(ParseError::Unknown("restart".into()))
         );
         assert!(COMMAND_REFERENCE.contains("restart now"));
+    }
+
+    #[test]
+    fn master_layout_and_promote() {
+        assert_eq!(
+            parse("layout master").unwrap(),
+            Action::Layout("master".into())
+        );
+        assert_eq!(parse("layout DWM").unwrap(), Action::Layout("dwm".into()));
+        assert_eq!(parse("promote").unwrap(), Action::Promote);
+        assert_eq!(parse("master").unwrap(), Action::Promote);
+        assert_eq!(parse("to master").unwrap(), Action::Promote);
+        assert_eq!(parse("layout bogus"), Err(ParseError::BadLayout));
+        assert!(COMMAND_REFERENCE.contains("\nlayout master "));
+        assert!(COMMAND_REFERENCE.contains("\npromote "));
     }
 
     #[test]

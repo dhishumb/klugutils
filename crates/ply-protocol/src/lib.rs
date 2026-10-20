@@ -14,8 +14,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
 /// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes; 9 = SplitPaneIn;
 /// 10 = per-tab pane lists in SessionInfo; 11 = MovePaneTo; 12 = sized and
-/// sequenced pane output (PaneResized before every replay); 13 = UpgradeDaemon.
-pub const PROTOCOL_VERSION: u32 = 13;
+/// sequenced pane output (PaneResized before every replay); 13 = UpgradeDaemon;
+/// 14 = master layout (`WindowSnapshot::master`, `LayoutPreset::Master`,
+/// PromotePane).
+pub const PROTOCOL_VERSION: u32 = 14;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,6 +78,11 @@ pub struct WindowSnapshot {
     /// Whether the floating layer is shown.
     #[serde(default)]
     pub floating_visible: bool,
+    /// dwm-style tiling: the tree is kept in master shape (one pane on
+    /// the left, the rest stacked on the right) across every change —
+    /// new panes become the master, closing one re-tiles the rest.
+    #[serde(default)]
+    pub master: bool,
 }
 
 /// tmux-style preset arrangements for a window's tiled panes.
@@ -91,9 +98,14 @@ pub enum LayoutPreset {
     MainHorizontal,
     /// A near-square grid.
     Tiled,
+    /// Not a one-shot shape like the others: toggles the window's sticky
+    /// dwm tiling (see `WindowSnapshot::master`). Appended last — postcard
+    /// encodes variants by index.
+    Master,
 }
 
 impl LayoutPreset {
+    /// The one-shot shapes `layout next` cycles through.
     pub const ALL: [LayoutPreset; 5] = [
         LayoutPreset::EvenHorizontal,
         LayoutPreset::EvenVertical,
@@ -109,18 +121,25 @@ impl LayoutPreset {
             LayoutPreset::MainVertical => "main-vertical",
             LayoutPreset::MainHorizontal => "main-horizontal",
             LayoutPreset::Tiled => "tiled",
+            LayoutPreset::Master => "master",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.to_ascii_lowercase().replace('_', "-");
+        if s == "master" || s == "dwm" {
+            return Some(LayoutPreset::Master);
+        }
         Self::ALL.iter().copied().find(|p| p.name() == s)
     }
 
-    /// The preset after this one, wrapping.
+    /// The preset after this one, wrapping. `Master` is outside the
+    /// cycle: `next` from it starts the one-shot shapes over.
     pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+        match Self::ALL.iter().position(|p| *p == self) {
+            Some(i) => Self::ALL[(i + 1) % Self::ALL.len()],
+            None => Self::ALL[0],
+        }
     }
 }
 
@@ -386,6 +405,13 @@ pub enum ClientMsg {
     /// when the swap fails before the exec; otherwise `Ack`, and then this
     /// connection ends as the old image goes — reconnect and re-attach.
     UpgradeDaemon,
+    /// dwm's zoom: make `pane` the master of its window. In a master-layout
+    /// window the pane moves to the head of the order and the rest shift
+    /// down; if it already is the master, the next pane takes its place.
+    /// In any other window it swaps with the first pane of the tree.
+    PromotePane {
+        pane: PaneId,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

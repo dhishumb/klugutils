@@ -280,6 +280,7 @@ chords still work.
 | `x` `z`        | Close pane / zoom                              |
 | `f` `v` `c`    | Float ⇄ embed / stack ⇄ unstack / rename pane  |
 | `b` `m`        | Break pane to new tab / move pane to…          |
+| `t` `p`        | dwm master tiling (toggle) / promote to master  |
 | `r` `w`        | Resize mode / move mode (sticky)               |
 | `Space`        | Next layout                                    |
 
@@ -363,6 +364,16 @@ two paths opens the same viewer.
 main-horizontal | tiled` rearranges the window's tiles (the focused
 pane becomes the main pane); `layout next` cycles through them, which
 is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
+
+**dwm tiling**: `layout master` (`⌘p t`) makes the tab keep itself in
+dwm's shape — a master pane on the left, every other pane stacked on
+the right — through every change, not just once. A new pane takes the
+master spot and the old master heads the stack; closing a pane closes
+the gap; `promote` (`⌘⏎`, `⌘p p`) is dwm's zoom and moves the focused
+pane to master (from the master, the next pane takes over). `⌘←` `⌘→`
+set the master's share, `⌘p w` with `hjkl` reorders, `float` takes a
+pane out of the tiling and `embed` brings it back as master. A MASTER
+chip shows in the title strip; any one-shot `layout` turns it off.
 
 ### Sessions
 

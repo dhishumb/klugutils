@@ -411,6 +411,14 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     crate::mux::apply_layout_preset(s, &storage, preset, conn_id).await?;
                 }
             }
+            ClientMsg::PromotePane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::promote_pane(s, &storage, pane, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
 
             ClientMsg::StackPane { pane } => {
                 if let Some(s) = &session {

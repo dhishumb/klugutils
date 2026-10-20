@@ -838,6 +838,49 @@ extends = "ply"
     }
 
     #[test]
+    fn master_layout_chords_resolve_in_every_preset() {
+        use ply_palette::Action;
+        let c = |s: &str| KeyChord::parse(s).unwrap();
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            // ⌘⏎ is a direct chord in both: zellij extends ply.
+            assert_eq!(
+                km.lookup(None, &c("cmd+enter")),
+                Some(&[Action::Promote][..]),
+                "{preset}"
+            );
+            assert_eq!(
+                km.lookup(Some("panes"), &c("t")),
+                Some(
+                    &[
+                        Action::Layout("master".into()),
+                        Action::Mode("normal".into())
+                    ][..]
+                ),
+                "{preset}"
+            );
+            assert_eq!(
+                km.lookup(Some("panes"), &c("p")),
+                Some(&[Action::Promote, Action::Mode("normal".into())][..]),
+                "{preset}"
+            );
+        }
+        // And the sheet spells them out.
+        let km = Keymap::preset("ply");
+        let panes = km.which_key(Some("panes"));
+        assert!(
+            panes
+                .iter()
+                .any(|e| e.key == "T" && e.desc == "layout master")
+        );
+        assert!(
+            panes
+                .iter()
+                .any(|e| e.key == "P" && e.desc == "promote to master")
+        );
+    }
+
+    #[test]
     fn which_key_top_level_drops_cmd_and_marks_prefixes() {
         let km = Keymap::preset("ply");
         let top = km.which_key(None);

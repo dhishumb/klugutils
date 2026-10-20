@@ -45,6 +45,30 @@ struct LayoutSnapshotV3 {
     cwds: std::collections::HashMap<PaneId, String>,
 }
 
+/// Window shape before the master layout (protocol 6–13).
+#[derive(serde::Deserialize)]
+struct WindowSnapshotV6 {
+    name: String,
+    tree: ply_protocol::TreeNode,
+    focused: PaneId,
+    zoomed: Option<PaneId>,
+    sync: bool,
+    floating: Vec<ply_protocol::FloatSnapshot>,
+    floating_visible: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct LayoutSnapshotV6 {
+    tree: ply_protocol::TreeNode,
+    focused: PaneId,
+    cols: u16,
+    rows: u16,
+    pane_names: std::collections::HashMap<PaneId, String>,
+    cwds: std::collections::HashMap<PaneId, String>,
+    windows: Vec<WindowSnapshotV6>,
+    active: usize,
+}
+
 /// Window shape before floating panes.
 #[derive(serde::Deserialize)]
 struct WindowSnapshotV5 {
@@ -99,6 +123,33 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
     {
         return Ok(with_windows(snap));
     }
+    if let Ok((v6, rest)) = postcard::take_from_bytes::<LayoutSnapshotV6>(bytes)
+        && rest.is_empty()
+    {
+        return Ok(with_windows(LayoutSnapshot {
+            tree: v6.tree,
+            focused: v6.focused,
+            cols: v6.cols,
+            rows: v6.rows,
+            pane_names: v6.pane_names,
+            cwds: v6.cwds,
+            windows: v6
+                .windows
+                .into_iter()
+                .map(|w| ply_protocol::WindowSnapshot {
+                    name: w.name,
+                    tree: w.tree,
+                    focused: w.focused,
+                    zoomed: w.zoomed,
+                    sync: w.sync,
+                    floating: w.floating,
+                    floating_visible: w.floating_visible,
+                    master: false,
+                })
+                .collect(),
+            active: v6.active,
+        }));
+    }
     if let Ok((v5, rest)) = postcard::take_from_bytes::<LayoutSnapshotV5>(bytes)
         && rest.is_empty()
     {
@@ -120,6 +171,7 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
                     sync: w.sync,
                     floating: Vec::new(),
                     floating_visible: false,
+                    master: false,
                 })
                 .collect(),
             active: v5.active,
@@ -164,6 +216,7 @@ fn with_windows(mut snap: LayoutSnapshot) -> LayoutSnapshot {
             sync: false,
             floating: Vec::new(),
             floating_visible: false,
+            master: false,
         });
         snap.active = 0;
     }
@@ -350,6 +403,76 @@ mod tests {
         assert_eq!(snap.cols, 80);
         assert!(snap.cwds.is_empty());
         assert_eq!(snap.windows.len(), 1, "v1 decodes as one window");
+    }
+
+    /// A layout saved by a plyd from before the master flag (two tabs,
+    /// one with a float) comes back whole, with the flag off.
+    #[test]
+    fn decodes_v6_layout_without_master_flag() {
+        #[derive(serde::Serialize)]
+        struct W {
+            name: String,
+            tree: ply_protocol::TreeNode,
+            focused: PaneId,
+            zoomed: Option<PaneId>,
+            sync: bool,
+            floating: Vec<ply_protocol::FloatSnapshot>,
+            floating_visible: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct L {
+            tree: ply_protocol::TreeNode,
+            focused: PaneId,
+            cols: u16,
+            rows: u16,
+            pane_names: std::collections::HashMap<PaneId, String>,
+            cwds: std::collections::HashMap<PaneId, String>,
+            windows: Vec<W>,
+            active: usize,
+        }
+        let win = |n: u64, float: bool| W {
+            name: n.to_string(),
+            tree: ply_protocol::TreeNode::Leaf(PaneId(n)),
+            focused: PaneId(n),
+            zoomed: None,
+            sync: n == 2,
+            floating: if float {
+                vec![ply_protocol::FloatSnapshot {
+                    pane: PaneId(9),
+                    x: 1,
+                    y: 2,
+                    w: 30,
+                    h: 10,
+                }]
+            } else {
+                Vec::new()
+            },
+            floating_visible: float,
+        };
+        let v6 = L {
+            tree: ply_protocol::TreeNode::Leaf(PaneId(1)),
+            focused: PaneId(1),
+            cols: 80,
+            rows: 24,
+            pane_names: Default::default(),
+            cwds: Default::default(),
+            windows: vec![win(1, false), win(2, true)],
+            active: 1,
+        };
+        let bytes = postcard::to_allocvec(&v6).unwrap();
+        let snap = decode_layout(&bytes).unwrap();
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.active, 1);
+        assert!(snap.windows[1].sync);
+        assert_eq!(snap.windows[1].floating.len(), 1);
+        assert!(snap.windows[1].floating_visible);
+        assert!(snap.windows.iter().all(|w| !w.master));
+        // And the current shape round-trips with the flag.
+        let mut snap = snap;
+        snap.windows[0].master = true;
+        let bytes = postcard::to_allocvec(&snap).unwrap();
+        let back = decode_layout(&bytes).unwrap();
+        assert!(back.windows[0].master && !back.windows[1].master);
     }
 
     #[derive(serde::Serialize)]

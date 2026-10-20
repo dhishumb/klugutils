@@ -636,6 +636,8 @@ pub struct WindowRender<'a> {
     pub tabs: &'a [TabLabel],
     /// Active window state shown in the strip meta.
     pub sync: bool,
+    /// The active tab is in dwm master tiling.
+    pub master: bool,
     pub zoomed: bool,
     /// Path of the first file staged via copy-mode `d` for the two-file
     /// diff. Shown in the title strip so the user has a visible marker
@@ -1648,6 +1650,9 @@ impl Renderer {
             }
             if win.sync {
                 chips.push(("SYNC".into(), false));
+            }
+            if win.master {
+                chips.push(("MASTER".into(), false));
             }
             if !chips.is_empty() {
                 let g = text.len();

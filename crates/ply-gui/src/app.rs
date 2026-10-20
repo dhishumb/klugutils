@@ -836,6 +836,8 @@ struct State {
     /// Active window's zoomed pane and sync flag.
     zoomed: Option<PaneId>,
     sync_on: bool,
+    /// The active tab keeps itself in dwm master shape (MASTER chip).
+    master_on: bool,
     /// Active window's floating panes (window-cell rects) and layer state.
     floats: Vec<(PaneId, ply_mux::Rect)>,
     floating_visible: bool,
@@ -1161,6 +1163,7 @@ impl ApplicationHandler<UserEvent> for App {
             notice: None,
             zoomed: None,
             sync_on: false,
+            master_on: false,
             floats: Vec::new(),
             floating_visible: false,
             keymap: Keymap::from_config(&self.config.keys),
@@ -2149,6 +2152,7 @@ impl State {
         let active = snapshot.windows.get(snapshot.active);
         self.zoomed = active.and_then(|w| w.zoomed);
         self.sync_on = active.map(|w| w.sync).unwrap_or(false);
+        self.master_on = active.map(|w| w.master).unwrap_or(false);
         self.floats = active
             .map(|w| {
                 w.floating
@@ -2652,6 +2656,7 @@ impl State {
             session: self.current_session.as_deref(),
             tabs: &tabs,
             sync: self.sync_on,
+            master: self.master_on,
             zoomed: self.zoomed.is_some(),
             diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
             key_mode: self.key_mode.as_deref(),
@@ -3322,6 +3327,13 @@ impl State {
                     Err(e) => return Some(e),
                 };
                 let _ = self.commands.send(ClientMsg::FloatPane { pane: p });
+            }
+            Action::Promote => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::PromotePane { pane: p });
             }
             Action::NewFloatingPane => {
                 let _ = self.commands.send(ClientMsg::NewFloatingPane);
@@ -6192,6 +6204,14 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Cycle the tiling layout",
             desc: "⌘p Space  — or `layout tiled|main-vertical|…` in the palette",
+        },
+        HintChip {
+            key: "dwm tiling: a master pane, the rest stacked beside it",
+            desc: "⌘p t  toggles it for the tab (MASTER chip) — new panes take the master spot, closing one closes the gap; ⌘← ⌘→ set the master's share; float (⌘p f) to take a pane out of it",
+        },
+        HintChip {
+            key: "Promote the pane to master (dwm zoom)",
+            desc: "⌘⏎  · ⌘p p  — from the master itself, the next pane takes over; outside dwm tiling it swaps with the first pane",
         },
     ];
     static TABS: &[HintChip] = &[

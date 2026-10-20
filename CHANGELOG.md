@@ -4,6 +4,30 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **dwm tiling per tab.** The layout presets were one-shot: `layout
+  main-vertical` arranged what was there, and the next split went
+  wherever you split, so a tab drifted out of shape within minutes.
+  `layout master` (`⌘p t`) is sticky, the way dwm tiles a workspace:
+  one master pane on the left, every other pane stacked in a column on
+  the right, re-tiled after every change. A new pane — a split, an
+  embedded float, a pane moved in from another tab — becomes the
+  master and the old master heads the stack; closing a pane closes the
+  gap, and closing the master hands the spot to the first of the
+  stack. `promote` (`⌘⏎`, `⌘p p`) is dwm's zoom: the focused pane moves
+  to master, and from the master itself the next pane takes over;
+  outside the mode it swaps the pane with the first in the tree. `⌘←`
+  `⌘→` set the master's share and it is kept across re-tiles, as is a
+  resized stack. `⌘p w` reorders, `float` takes a pane out of the
+  tiling and `embed` brings it back as master; stacked panes move as
+  one unit. A MASTER chip shows in the title strip, the flag is saved
+  per tab and survives a daemon restart, and any one-shot `layout …`
+  turns it off. Protocol 14; layouts saved by older daemons load as
+  before with the flag off.
+
 ## [2.1.0] — 2026-10-17
 
 ### Added

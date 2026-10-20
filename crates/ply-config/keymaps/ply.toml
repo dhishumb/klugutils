@@ -32,7 +32,9 @@ ctrl_shift_alias = true
 # every minute — splitting, closing, moving focus, resizing, zooming.
 # ⌘z fullscreens the focused pane and ⌘n cycles panes; the zoom follows
 # focus, so ⌘z then ⌘n walks the tab one pane at a time, each full screen.
-# Alt is left alone for window managers like AeroSpace.
+# ⌘⏎ is dwm's zoom: the focused pane takes the master spot (⌘p t turns
+# the master layout on for the tab). Alt is left alone for window
+# managers like AeroSpace.
 
 "cmd+?" = "help"
 "cmd+/" = "help"
@@ -48,6 +50,7 @@ ctrl_shift_alias = true
 "cmd+w" = "close pane"
 "cmd+z" = "zoom"
 "cmd+n" = "focus next"
+"cmd+enter" = "promote"
 "cmd+r" = "rename pane"
 "cmd+h" = "focus left"
 "cmd+j" = "focus down"
@@ -125,6 +128,10 @@ ctrl_shift_alias = true
 # the picker opens and asks where.
 "m" = ["move pane to", "normal"]
 "space" = ["layout next", "normal"]
+# dwm: `t` tiles the tab around a master pane (toggle); `p` promotes the
+# focused pane to master, as ⌘⏎ does without the group chord.
+"t" = ["layout master", "normal"]
+"p" = ["promote", "normal"]
 "r" = "mode resize"
 "w" = "mode move"
 

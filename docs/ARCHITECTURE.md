@@ -194,6 +194,14 @@ The daemon's `Session` holds:
   and a `floating` list of `(PaneId, Rect)` drawn above the tree
   when `floating_visible`. A pane belongs to exactly one window,
   either in its tree or its floating list.
+- `Window::master` — dwm tiling. The tree stays the source of truth;
+  `Session::apply_layout` (which every mutation path reaches before it
+  persists or broadcasts) calls `Window::retile`, and
+  `PaneTree::retile_master` rebuilds the tree in master shape from its
+  *units* (leaves and whole stacks, in order) only when the shape is
+  off — so a resized stack keeps its ratios. Arrivals go through
+  `Window::place`, which inserts at the head (the master) in this mode
+  and splits off the anchor otherwise.
 - `client_focus: HashMap<conn, PaneId>` — per attached client. The
   session's `active` / `Window::focused` are the default (last
   activity) used for new attaches and persistence; every op takes the

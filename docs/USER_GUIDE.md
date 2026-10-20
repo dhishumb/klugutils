@@ -230,6 +230,30 @@ focused pane becomes the main pane in the main-* shapes. `layout
 next` cycles through them — `Ctrl+p Space` in the zellij preset,
 which stays in pane mode so you can keep tapping.
 
+### dwm tiling (master layout)
+
+Those are one-shot: the next split goes wherever you split. `layout
+master` (`⌘p t`) is sticky instead, the way dwm tiles a workspace. The
+tab keeps one master pane on the left and stacks everything else in a
+column on the right, and re-tiles itself after every change:
+
+| What                                  | Palette            | Keys            |
+| ------------------------------------- | ------------------ | --------------- |
+| Turn it on / off for the tab          | `layout master`    | `⌘p t`          |
+| Promote the focused pane to master    | `promote`          | `⌘⏎` · `⌘p p`   |
+| Master's share of the width           | `resize left/right`| `⌘←` `⌘→`       |
+| Reorder within the stack              | `move pane up/down`| `⌘p w` then `j` `k` |
+| Take a pane out of the tiling / back  | `float` / `embed`  | `⌘p f`          |
+
+A new pane (a split, an embedded float, a pane moved in from another
+tab) becomes the master and the old master heads the stack. Closing a
+pane closes the gap; closing the master hands the spot to the first
+pane of the stack. `promote` from the master itself promotes the next
+pane instead (dwm's zoom); outside the master layout it swaps the pane
+with the first one in the tree. Stacked panes (`stack`) move as one
+unit. The flag is per tab, shows as a MASTER chip in the title strip,
+survives a daemon restart, and any one-shot `layout …` turns it off.
+
 ## Working with sessions
 
 `⌘o` (zellij: `Ctrl+o w`, palette: `sessions`) opens the session
@@ -347,6 +371,8 @@ stack | unstack       stack the pane with its sibling / split it back out
 new stacked pane      spawn a shell stacked on the focused pane
 stack next | stack prev
 layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
+layout master         toggle dwm tiling for the tab: a master pane left, the rest stacked right
+promote | master      make the pane the master (dwm zoom); from the master, the next pane takes over
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>
 sessions              session picker
