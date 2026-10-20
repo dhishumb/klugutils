@@ -236,7 +236,9 @@ next monitor, merging it with a same-named workspace there. `alt+m`
 `H`…`L` move one tile onto the monitor in that direction.
 
 Unplug a monitor and the layout you had is filed under that set of
-monitors (a **desk**, see "Layouts that survive a restart"); its
+monitors (a **desk**, see "Layouts that survive a restart"); a dock
+that lights its monitors one by one counts once, after they have been
+still for two seconds. Its
 workspaces move onto the main monitor meanwhile, unless the smaller desk
 has a saved layout of its own, which is then applied. On a desk never
 saved, every app gets a workspace to itself with its windows tiled

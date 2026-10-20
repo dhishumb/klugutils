@@ -80,6 +80,11 @@ pub enum Outcome {
 const APP_SCAN_EVERY: Duration = Duration::from_secs(3);
 /// A hand-dragged tile is acted on this long after its last move event.
 const DRAG_SETTLE: Duration = Duration::from_millis(200);
+/// A dock brings its monitors up one at a time, over a second or more,
+/// and macOS reports each as a screen change. Acting on every one made
+/// each half-connected set a desk of its own, filed and restored in turn.
+/// The last change this long ago is the one acted on.
+const SCREENS_SETTLE: Duration = Duration::from_secs(2);
 const FLASH_FOR: Duration = Duration::from_millis(2500);
 /// How long the overview's highlight rests on a window before its hidden
 /// workspace is shown: long enough to arrow past, short enough to feel
@@ -224,6 +229,8 @@ pub struct Reactor<P: Platform> {
     overview_peek_raised: bool,
     /// When the highlight has rested long enough to peek.
     overview_peek_at: Option<Instant>,
+    /// When the pending screen change is acted on (`SCREENS_SETTLE`).
+    screens_at: Option<Instant>,
     /// The picked window's monitor: its peek is kept, the rest undone.
     overview_keep: Option<MonitorId>,
     /// The key list is shown under the outline (`?`).
@@ -486,6 +493,7 @@ impl<P: Platform> Reactor<P> {
             overview_peek_focus: None,
             overview_peek_raised: false,
             overview_peek_at: None,
+            screens_at: None,
             overview_keep: None,
             overview_help: false,
             prompt: None,
@@ -641,7 +649,7 @@ impl<P: Platform> Reactor<P> {
                     }
                 }
             }
-            PlatformEvent::ScreensChanged => self.on_screens_changed(),
+            PlatformEvent::ScreensChanged => self.screens_at = Some(self.now + SCREENS_SETTLE),
             // A menu row may chain commands with a `;` word (`focus-monitor
             // 2 ; workspace 3`); the chain stops at the first failure.
             PlatformEvent::Command(args) => {
@@ -815,6 +823,10 @@ impl<P: Platform> Reactor<P> {
             self.rescan_new_apps();
         }
         self.settle_drag();
+        if self.screens_at.is_some_and(|t| t <= now) {
+            self.screens_at = None;
+            self.on_screens_changed();
+        }
         if self.overview_peek_at.is_some_and(|t| t <= now) {
             self.overview_peek_at = None;
             self.overview_peek();
@@ -850,6 +862,7 @@ impl<P: Platform> Reactor<P> {
             fl,
             dr,
             pk,
+            self.screens_at,
             Some(self.next_app_scan),
         ]
         .into_iter()
@@ -3146,6 +3159,7 @@ impl<P: Platform> Reactor<P> {
     /// remember the size the app insists on.
     fn verify_frames(&mut self) {
         let now = self.now;
+        let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
         let mut regrow: Vec<WorkspaceId> = Vec::new();
         let mut i = 0;
         while i < self.txs.len() {
@@ -3171,6 +3185,15 @@ impl<P: Platform> Reactor<P> {
                 && (actual.w - m.w.frame.w).abs() <= MATCH_EPS
                 && (actual.h - m.w.frame.h).abs() <= MATCH_EPS;
             if actual.approx_eq(&tx.target, MATCH_EPS) {
+                m.w.frame = actual;
+                m.w.expected = None;
+                self.txs.swap_remove(i);
+            } else if parking::is_parked(&tx.target, &mons) {
+                // A parking write asks for the window's own size off the
+                // edge of its monitor, and macOS clamps a window taller
+                // than that screen (a laptop after undocking) to fit. That
+                // says nothing about what the app accepts; the window is
+                // hidden, so wherever it landed is fine.
                 m.w.frame = actual;
                 m.w.expected = None;
                 self.txs.swap_remove(i);

@@ -6,6 +6,23 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **A dock is one desk change, not four.** A dock lights its monitors
+  one at a time, a second or so apart, and each half-connected set was
+  taken as a desk of its own: the layout was filed and restored at every
+  step, windows jumped through each intermediate arrangement, and a day
+  of docking left a list of desks that never existed. A screen change is
+  now acted on once the screens have been still for two seconds. The
+  leftovers go with `tatami desk delete <id>`, which the CLI help now
+  lists.
+- **Undocking no longer makes windows refuse to resize.** Parking a
+  window taller than the laptop screen had macOS cut it to fit, and
+  tatami read that as the app refusing the frame: the cut height became
+  the window's minimum, and on the laptop nothing would split or resize
+  again until the daemon restarted. A parking write is accepted wherever
+  it lands; only a visible frame can make a window stubborn.
+
 ## [1.0.0] - 2026-10-19
 
 The first release: built and tuned on a four-monitor desk from

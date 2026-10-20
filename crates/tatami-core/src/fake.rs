@@ -22,6 +22,9 @@ pub struct Behaviour {
     pub min_size: Option<Size>,
     /// Sizes are floored to multiples of this (terminal cells).
     pub grid: Option<f64>,
+    /// Sizes above this are cut to it, as macOS cuts a window to its
+    /// screen.
+    pub max_size: Option<Size>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +107,10 @@ fn accept(b: &Behaviour, cur: Rect, req: Rect) -> Rect {
     if let Some(m) = b.min_size {
         r.w = r.w.max(m.w);
         r.h = r.h.max(m.h);
+    }
+    if let Some(m) = b.max_size {
+        r.w = r.w.min(m.w);
+        r.h = r.h.min(m.h);
     }
     r
 }

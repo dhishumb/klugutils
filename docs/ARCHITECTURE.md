@@ -308,7 +308,9 @@ layout pulls tiled strays back; a floating stray is not moved.
 (`CGDisplayCreateUUIDFromDisplayID`), made unique by `distinct_screens`
 when identical panels share one (`#2`, `#3`… left to right, so the
 suffix repeats on every connection); `MonitorId`s live only while it
-is connected; order is left to right by `frame.x`. `on_screens_changed`
+is connected; order is left to right by `frame.x`. A screen change
+is acted on `SCREENS_SETTLE` (2 s) after the last one, since a dock
+reports its monitors one at a time. `on_screens_changed` then
 ignores an empty screen list (display sleep), refreshes matched
 monitors, gives new ones a workspace, moves a removed monitor's
 workspaces hidden to the leftmost remaining one (per-monitor name

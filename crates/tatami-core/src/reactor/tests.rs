@@ -148,6 +148,22 @@ impl T {
         panic!("timers never settle");
     }
 
+    /// Let `d` pass and run what came due.
+    fn elapse(&mut self, d: Duration) {
+        self.now += d;
+        let o = self.r.on_timer(self.now);
+        self.out.extend(o);
+        self.pump();
+    }
+
+    /// Change the screens and wait out the settle, as a dock would.
+    fn replug(&mut self, screens: Vec<MonitorInfo>) {
+        self.fake().set_screens(screens);
+        self.pump();
+        self.elapse(super::SCREENS_SETTLE);
+        self.settle();
+    }
+
     fn event(&mut self, e: PlatformEvent) {
         let o = self.r.on_platform_event(e, self.now);
         self.out.extend(o);
@@ -1404,14 +1420,73 @@ fn removed_monitor_merges_its_workspace_into_the_remaining_one() {
         vec![mon("m1", 0.0), mon("m2", W)],
         &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
     );
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0)]);
     assert_eq!(t.r.order.len(), 1);
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
     assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
     assert!(t.broadcasts().contains(&IpcEvent::MonitorsChanged {
         monitors: vec!["m1".into()]
     }));
+}
+
+#[test]
+fn monitors_arriving_one_at_a_time_are_one_desk_change() {
+    // A dock lit its monitors a second apart, and each half-connected
+    // set became a desk: filed, restored, and left behind as a file.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", 300.0)],
+    );
+    let all = tatami_state::desk_id_of(&["m1", "m2", "m3"]);
+    t.fake().set_screens(vec![mon("m1", 0.0), mon("m2", W)]);
+    t.pump();
+    t.elapse(Duration::from_millis(1200));
+    assert_eq!(t.r.order.len(), 1, "nothing happens while screens change");
+    t.fake()
+        .set_screens(vec![mon("m1", 0.0), mon("m2", W), mon("m3", 2.0 * W)]);
+    t.pump();
+    t.elapse(Duration::from_millis(1200));
+    assert_eq!(t.r.order.len(), 1, "the second change restarts the clock");
+    t.elapse(Duration::from_millis(900));
+    t.settle();
+    assert_eq!(t.r.order.len(), 3);
+    let changes: Vec<&Outcome> = t
+        .out
+        .iter()
+        .filter(|o| matches!(o, Outcome::DeskChanged { .. }))
+        .collect();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(matches!(changes[0], Outcome::DeskChanged { to, .. } if *to == all));
+    assert_eq!(
+        t.frame(h[0]).w,
+        500.0,
+        "the laptop's pair is still tiled there"
+    );
+}
+
+#[test]
+fn a_parked_window_cut_down_by_a_small_screen_is_not_stubborn() {
+    // Undocked, a 1064pt-tall window parked on the laptop came back 950
+    // tall: macOS fits a window to its screen. That was taken as the app
+    // refusing, 950 became its minimum height, and nothing on the laptop
+    // would split or resize again.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.fake().set_behaviour(
+        h[0],
+        Behaviour {
+            max_size: Some(Size { w: W, h: H - 100.0 }),
+            ..Behaviour::default()
+        },
+    );
+    t.focus(h[0]);
+    t.ok("workspace 2");
+    t.settle();
+    let id = t.r.by_handle[&h[0]];
+    assert!(is_parked(&t.frame(h[0]), &[r(0.0, 0.0, W, H)]));
+    assert_eq!(t.r.wins[id].w.stubborn, None);
 }
 
 #[test]
@@ -1426,8 +1501,7 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
     assert_eq!(t.r.desk_name(), "2 monitors: Display m1, Display m2");
 
     // Undock: the layout as it was, m2 included, goes to the daemon.
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0)]);
     let filed = t
         .out
         .iter()
@@ -1444,8 +1518,7 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
     t.out.clear();
 
     // Dock again: the daemon is told, and hands the filed layout back.
-    t.fake().set_screens(vec![mon("m1", 0.0), mon("m2", W)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
     assert!(t.out.iter().any(|o| matches!(
         o,
         Outcome::DeskChanged { from, to, .. } if from == &work && to == &home
@@ -1481,8 +1554,7 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
     let mut t = start(f, cfg_own(), None);
     let m1 = t.mon_id("m1");
     t.focus(h[0]);
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0)]);
     let ws = |t: &T, i: usize| t.r.wins[t.r.by_handle[&h[i]]].ws;
     assert_eq!(ws(&t, 1), ws(&t, 2), "both b windows share a workspace");
     assert!(
@@ -1512,8 +1584,7 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
         monitors: 1,
         saved_at: String::new(),
     }]);
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0)]);
     assert_eq!(
         t.frame(h[0]),
         r(0.0, 0.0, 500.0, H),
@@ -2725,8 +2796,7 @@ fn two_displays_sharing_a_uuid_are_two_monitors() {
     assert_eq!(t.frame(h[1]), r(W, 0.0, W, H), "b fills the right twin");
     // The same pair again is the same desk: nothing folds or moves.
     let desk = t.r.desk_id();
-    t.fake().set_screens(vec![twin(0.0), twin(W)]);
-    t.settle();
+    t.replug(vec![twin(0.0), twin(W)]);
     assert_eq!(t.r.desk_id(), desk, "the desk id is stable");
     assert_eq!(t.r.order.len(), 2);
     assert_eq!(t.frame(h[1]), r(W, 0.0, W, H), "b stays on the right twin");
