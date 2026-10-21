@@ -401,7 +401,7 @@ included. Bare keys only.
 | Indent       | `>>` / `<<`, `3>>`, `>j`, visual `>` / `<` |
 | Small edits  | `r{c}`, `~`, `P`, `J` / `gJ` |
 | Redo         | `U` (`Ctrl+R` too, if it reaches kludge) |
-| Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip` `gcG`), visual `gc` |
+| Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip` `gcG`), visual `gc`; a file with no known syntax says `no comment syntax for <file>` |
 | Surround     | `ys{motion}{char}` (`ysiw)` `ysiw(` `ysiwt` + tag), `yss{char}`, `cs{old}{new}` (`cs"'` `cst<p>`), `ds{char}`, visual `S{char}` |
 | More objects | `ip` / `ap` paragraph, `it` / `at` tag, `ia` / `aa` argument (`dip` `cit` `daa`) |
 | Substitute   | `:s/pat/rep/[g][c][i]`, `:%s`, `:'<,'>s` (`:` from visual), `:N,Ms`; Rust regex, `&` / `\1` in rep; `c` asks `y/n/a/q/l` |

@@ -2582,7 +2582,7 @@ impl Buffer {
             self.paint_cursor_column(frame.buffer_mut(), layout[0]);
         }
 
-        let modeline = self.modeline(focused);
+        let modeline = fit_modeline(self.modeline(focused), layout[1].width as usize);
         let modeline_w = modeline.width() as u16;
         frame.render_widget(Paragraph::new(modeline), layout[1]);
         if real_cursor {
@@ -2807,6 +2807,36 @@ impl Buffer {
 
         Line::from(spans)
     }
+}
+
+/// The span of `modeline`'s path: after the mode badge and its gap.
+const MODELINE_PATH_SPAN: usize = 2;
+
+/// Shorten the modeline's path from the left (`...` + its tail, never
+/// less than the file name) when the line is wider than `width`, so what
+/// follows it - the position, a status message, the `:` line - stays on
+/// screen. A long absolute path (the daemon's cwd is not the user's) used
+/// to push `no comment syntax for ...` off the pane.
+fn fit_modeline(mut line: Line<'static>, width: usize) -> Line<'static> {
+    let over = line.width().saturating_sub(width);
+    if over == 0 {
+        return line;
+    }
+    let Some(span) = line.spans.get_mut(MODELINE_PATH_SPAN) else {
+        return line;
+    };
+    let path: Vec<char> = span.content.chars().collect();
+    let name = path
+        .iter()
+        .rposition(|c| *c == '/')
+        .map_or(path.len(), |i| path.len() - i - 1);
+    let keep = path.len().saturating_sub(over + 3).max(name);
+    if keep + 3 >= path.len() {
+        return line;
+    }
+    let tail: String = path[path.len() - keep..].iter().collect();
+    span.content = format!("...{tail}").into();
+    line
 }
 
 /// Render `path` relative to the current working directory when possible —

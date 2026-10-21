@@ -168,7 +168,7 @@ daily::Extras`. The logic lives in pure modules with their own tests;
 | --- | --- |
 | `indent.rs` | `plan_enter(row, col, unit, ext)` (Enter: copy indent, +1 after `{ ( [` / `:` in py/yaml, `{|}` -> three lines, blank-row indent dropped), `open_line_indent` (`o` / `O`), `indent_unit` (tab vs `detect_indent_width` spaces) |
 | `pairs.rs` | `on_char(c, prev, next, ext, next_is_auto) -> Pair / StepOver / Plain`, `on_backspace`; `'` skipped after a word char and in `rs`; Markdown pairs only `` ` `` |
-| `comment.rs` | `style_for(scope, ext)`: table keyed by syntect scope (`source.rust` -> `//`), extension fallback; `toggle(lines, style)` (all commented -> uncomment, else comment at min indent; blank lines untouched; HTML / CSS wrap per line) |
+| `comment.rs` | `style_for(scope, ext)`: table keyed by syntect scope (`source.rust` -> `//`; case-insensitive, a prefix matches only at a `.`, so `source.c++` has its own row), extension fallback; `style_for_path(scope, path)` adds the whole file name (`style_for_name`: `Jenkinsfile*` -> `//`; `Dockerfile*` `Containerfile` `Makefile` `GNUmakefile` `.env*` `.gitignore` `.bashrc` `.zshrc` `.profile` ... -> `#`); `toggle(lines, style)` (all commented -> uncomment, else comment at min indent; blank lines untouched; HTML / CSS wrap per line) |
 | `surround.rs` | `delimiters` (opener pads, closer tight, `b B r a` aliases, tags), `add`, `delete_pair`, `replace_pair`, `quote_positions` |
 | `textobj.rs` | `KObject::{Paragraph, Tag, Argument}` -> edtui `Span`; `elements` (tag matcher, quotes / comments aware), `enclosing_element` |
 | `substitute.rs` | `parse` (`:s` / `%` / `'<,'>` / `N,M` / `.,$`, flags `g c i`, any delimiter, empty pattern = last `/`), `hits`, `expand` (`&`, `\1`, `\r`), `apply` |
@@ -193,6 +193,25 @@ Wiring, in `buffer.rs`:
   on `Esc`). On in every buffer (`BufferOpts::vim_full`, set by
   `installed`); `set_auto_edit(indent, pairs)` / `set_opts` opt out -
   the Editor follows `[editor] auto_indent` / `auto_pairs`.
+- **Comments** (`comment_rows`): the scope is the render's grammar, or
+  before a first render the same resolution `refresh_syntax` runs
+  (extension, whole file name, first line); then `style_for(scope,
+  syntax_ext)`, then `style_for_path(None, path)` (the file-name rule).
+  None -> status `no comment syntax for <file name>`, text untouched.
+  Languages: `//` Rust, C / C++ / Obj-C, C#, JS / TS (`mjs` `cjs`),
+  Go, Java, Kotlin, Swift, Scala, Dart, Zig, proto, Groovy (`gradle`,
+  `Jenkinsfile`), PHP, SCSS / Sass / Less, JSON / JSONC / JSON5 (VS
+  Code's `//`); `#` Python, shell / fish, TOML, YAML, Ruby, Perl, R,
+  Julia, Elixir, PowerShell, CMake, Makefile, Dockerfile, Nix,
+  Terraform / HCL, GraphQL, nginx, `.properties`, `.env`, `.gitignore`;
+  `--` Lua, SQL, Haskell, Elm; `;` Lisp / Clojure / Scheme, INI (`.cfg`
+  too: its grammar is INI), asm; `%` TeX, Erlang, MATLAB; `"` vim;
+  `<!-- -->` HTML / XML / Markdown / Vue; `/* */` CSS. The modeline
+  shortens its path from the left (`fit_modeline`) when the line is
+  wider than the pane, so the message is never pushed off. Tests:
+  `comment::tests`, `daily_tests::every_comment_form_per_language`,
+  `gcc_by_file_name`, `gcc_without_a_syntax_names_the_file`,
+  `the_comment_status_survives_a_long_path_in_a_narrow_pane`.
 - **New commands** (`Command::Comment`, `Surround*`, `KOperate`,
   `SelectK`, `Mark`, `GotoMark`, `MacroStart` / `MacroPlay`,
   `DiagJump`, `References`) go to `run_daily`. Each edit takes one

@@ -39,7 +39,7 @@ format_on_save = false   # or true, or ["rs", "py"]
 
 | Keys | What |
 | --- | --- |
-| `gcc`, `gc{motion}`, visual `gc` | Toggle line comments. If every non-blank line in the range is commented, uncomment; else comment at the range's smallest indent. The comment syntax comes from the file's grammar (`//`, `#`, `--`, `;`, `%`; HTML / XML / Markdown wrap each line in `<!-- -->`, CSS in `/* */`). |
+| `gcc`, `gc{motion}`, visual `gc` | Toggle line comments. If every non-blank line in the range is commented, uncomment; else comment at the range's smallest indent. The comment syntax comes from the file's grammar, then its extension, then its name (`Jenkinsfile` `//`; `Dockerfile`, `Makefile`, `.env*`, `.gitignore` `#`): `//`, `#`, `--`, `;`, `%`; HTML / XML / Markdown wrap each line in `<!-- -->`, CSS in `/* */`. A file with none says `no comment syntax for <file>` on the modeline. |
 | `ys{motion}{char}`, `yss{char}` | Surround. An opening bracket pads (`ysiw(` -> `( word )`), a closing one doesn't (`ysiw)` -> `(word)`); `t` or `<` takes a tag (`ysiwtem>` -> `<em>word</em>`). |
 | `cs{old}{new}`, `ds{char}`, visual `S{char}` | Change / delete the surrounding pair; `cst<p>` swaps the enclosing tag. |
 | `ip` `ap`, `it` `at`, `ia` `aa` | Paragraph, HTML / XML element (innermost first, `2it` goes out), function argument (around: with its comma). With `d c y v`, `gc` and surround. |

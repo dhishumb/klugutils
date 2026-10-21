@@ -615,18 +615,30 @@ impl Buffer {
     }
 
     fn comment_rows(&mut self, a: usize, b: usize) {
+        // The grammar the render resolved; before a first render, the
+        // same resolution `refresh_syntax` runs (extension, whole file
+        // name, first line), so `Dockerfile` / `Makefile` work at once.
         let scope = self
             .syntax_cache
             .syntax()
-            .map(|s| s.scope.to_string())
             .or_else(|| {
                 self.syntax_ext
                     .as_deref()
                     .and_then(crate::syntax::syntax_for_ext)
-                    .map(|s| s.scope.to_string())
-            });
-        let Some(style) = comment::style_for(scope.as_deref(), self.syntax_ext.as_deref()) else {
-            self.set_status_info("no comment syntax for this file");
+                    .or_else(|| {
+                        let first: String = self.row_chars(0).iter().collect();
+                        crate::syntax::syntax_for(&self.path, &first)
+                    })
+            })
+            .map(|s| s.scope.to_string());
+        let style = comment::style_for(scope.as_deref(), self.syntax_ext.as_deref())
+            .or_else(|| comment::style_for_path(None, &self.path));
+        let Some(style) = style else {
+            let name = self.path.file_name().map_or_else(
+                || self.path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            self.set_status_info(&format!("no comment syntax for {name}"));
             return;
         };
         let b = b.min(self.editor.lines.len().saturating_sub(1));

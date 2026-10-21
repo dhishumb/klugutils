@@ -11003,3 +11003,6 @@ mod chat_from_editor_tests {
         a_turn_keeps_the_prompt(true);
     }
 }
+#[cfg(test)]
+#[path = "app_comment_tests.rs"]
+mod editor_comment_tests;

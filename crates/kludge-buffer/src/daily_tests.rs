@@ -168,6 +168,133 @@ fn gcc_and_gc_motion_per_language() {
     assert_eq!(b.text(), "  <!-- <p>x</p> -->");
 }
 
+/// Every comment form the help lists, per language the owner edits:
+/// `gcc`, `3gcc`, `gcip`, `gcG`, `Vjgc`, and `gcc` on a commented line.
+#[test]
+fn every_comment_form_per_language() {
+    let src = "a\n  b\nc\n\nd";
+    for (ext, l) in [
+        ("py", "#"),
+        ("sh", "#"),
+        ("rs", "//"),
+        ("js", "//"),
+        ("yaml", "#"),
+        ("toml", "#"),
+    ] {
+        let case = |keys: &str, want: String| {
+            let mut b = buf(src, ext);
+            feed(&mut b, keys);
+            assert_eq!(b.text(), want, "{ext}: {keys}");
+            assert!(
+                b.status.is_none(),
+                "{ext}: {keys}: {:?}",
+                b.status.as_ref().map(|s| &s.0)
+            );
+        };
+        case("gcc", format!("{l} a\n  b\nc\n\nd"));
+        case("3gcc", format!("{l} a\n{l}   b\n{l} c\n\nd"));
+        case("gcip", format!("{l} a\n{l}   b\n{l} c\n\nd"));
+        case("gcG", format!("{l} a\n{l}   b\n{l} c\n\n{l} d"));
+        case("jVjgc", format!("a\n{l}   b\n{l} c\n\nd"));
+        case("gcGgcG", src.to_string());
+        let mut b = buf(&format!("{l} a\n{l} b"), ext);
+        feed(&mut b, "gcj");
+        assert_eq!(b.text(), "a\nb", "{ext}: uncomment");
+    }
+}
+
+/// Files whose name, not their extension, says the language.
+#[test]
+fn gcc_by_file_name() {
+    for (name, want) in [
+        ("Jenkinsfile", "// x"),
+        ("Dockerfile", "# x"),
+        ("Containerfile", "# x"),
+        ("Makefile", "# x"),
+        (".env.local", "# x"),
+        (".gitignore", "# x"),
+        ("build.gradle", "// x"),
+        ("a.groovy", "// x"),
+        ("a.ps1", "# x"),
+    ] {
+        let p = std::path::Path::new(name);
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_lowercase);
+        let mut b = Buffer::scratch_with_text("[t]".into(), "x", ext);
+        b.path = p.to_path_buf();
+        feed(&mut b, "gcc");
+        assert_eq!(
+            b.text(),
+            want,
+            "{name}: {:?}",
+            b.status.as_ref().map(|s| &s.0)
+        );
+    }
+}
+
+#[test]
+fn gcc_without_a_syntax_names_the_file() {
+    let mut b = Buffer::scratch_with_text("[t]".into(), "x", Some("zzz".into()));
+    b.path = std::path::PathBuf::from("/tmp/foo.zzz");
+    feed(&mut b, "gcc");
+    assert_eq!(b.text(), "x");
+    assert_eq!(
+        b.status.as_ref().map(|s| s.0.as_str()),
+        Some("no comment syntax for foo.zzz")
+    );
+}
+
+/// The message stays on screen when the modeline's path is long (under
+/// the daemon it is often absolute): the path gives way from the left.
+#[test]
+fn the_comment_status_survives_a_long_path_in_a_narrow_pane() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut b = Buffer::scratch_with_text("[t]".into(), "x", Some("zzz".into()));
+    b.path = std::path::PathBuf::from(
+        "/Users/someone/work/a-long-project-name/src/package/module/foo.zzz",
+    );
+    feed(&mut b, "gcc");
+    let mut term = Terminal::new(TestBackend::new(70, 6)).unwrap();
+    term.draw(|f| {
+        let a = f.area();
+        b.render_with_focus(f, a, true);
+    })
+    .unwrap();
+    let screen = term.backend().buffer().clone();
+    let rows: Vec<String> = (0..screen.area.height)
+        .map(|y| {
+            (0..screen.area.width)
+                .map(|x| screen[(x, y)].symbol())
+                .collect()
+        })
+        .collect();
+    let modeline = rows
+        .iter()
+        .find(|r| r.contains("NORMAL"))
+        .expect("modeline");
+    assert!(
+        modeline.contains("no comment syntax for foo.zzz"),
+        "{modeline}"
+    );
+    assert!(
+        modeline.contains("...") && modeline.contains("foo.zzz  1:1"),
+        "{modeline}"
+    );
+
+    // A short path is left alone.
+    assert_eq!(
+        fit_modeline(
+            Line::from(vec![Span::raw("a"), Span::raw(" "), Span::raw("p/q.rs")]),
+            80
+        )
+        .spans[2]
+            .content,
+        "p/q.rs"
+    );
+}
+
 #[test]
 fn visual_gc_mixed_ranges_and_indent() {
     let mut b = buf("# a\nb", "py");

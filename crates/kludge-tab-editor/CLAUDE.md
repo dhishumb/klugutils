@@ -174,7 +174,7 @@ them, not just this tab.
 | Indent       | `>>` / `<<` with a count, visual `>` / `<`; one `tab_width` of spaces, a tab in a tab-indented file |
 | Small edits  | `r{c}` (`3rx`), `~` (`3~`), `P`, `J` (vim join, one space) / `gJ` (no space) |
 | Redo         | `U` (Helix-style; vim's line-undo `U` is dropped). `Ctrl+R` still works if it gets through. |
-| Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip`), visual `gc` |
+| Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip` `gcG`), visual `gc`; the syntax by grammar, extension, then file name (`Jenkinsfile` `//`, `Dockerfile` / `Makefile` / `.env` `#`); none -> `no comment syntax for <file>` in the modeline. List: `kludge-buffer` CLAUDE.md. Tests: `daily_tests::gcc_*`, kludge-core `app::editor_comment_tests` (through the shell: `3gcc` is a count, not a tab jump) |
 | Surround     | `ys{motion}{char}`, `yss{char}`, `cs{old}{new}`, `ds{char}`, visual `S{char}`; `t` / `<` take a tag |
 | More objects | `ip` / `ap`, `it` / `at`, `ia` / `aa` (kludge-buffer `textobj.rs`) |
 | Substitute   | `:s` `:%s` `:'<,'>s` `:N,Ms`, flags `g c i` (`c` asks `y/n/a/q/l`) |

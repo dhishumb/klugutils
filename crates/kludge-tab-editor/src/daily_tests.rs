@@ -859,3 +859,49 @@ fn a_stop_posts_activate_tab() {
         "the debug help names the stop"
     );
 }
+
+// ---- comments through the tab (`gcc`, `3gcc`, `gcip`) ------------------------
+
+/// Open `name` holding `text` in a fresh tab, feed `ks` in normal mode;
+/// the buffer's text and its status line after.
+fn comment_through_tab(name: &str, text: &str, ks: &str) -> (String, String) {
+    let mut f = fixture(&format!("gc-{}", name.replace('.', "_")), None);
+    let p = f.dir.join(name);
+    fs::write(&p, text).unwrap();
+    f.tab.open_path(&p);
+    keys(&mut f.tab, ks);
+    let out = (active_text(&f.tab), buf_status(&f.tab));
+    let _ = fs::remove_dir_all(&f.dir);
+    out
+}
+
+#[test]
+fn gcc_comments_a_python_file_through_the_tab() {
+    let src = "def f():\n    a = 1\n    b = 2\n\nx = 3\n";
+    let (t, s) = comment_through_tab("m.py", src, "gcc");
+    assert_eq!(t, "# def f():\n    a = 1\n    b = 2\n\nx = 3\n");
+    assert_eq!(s, "", "nothing alarming on the status line");
+    let (t, _) = comment_through_tab("m.py", src, "3gcc");
+    assert_eq!(t, "# def f():\n#     a = 1\n#     b = 2\n\nx = 3\n");
+    let (t, _) = comment_through_tab("m.py", src, "gcip");
+    assert_eq!(t, "# def f():\n#     a = 1\n#     b = 2\n\nx = 3\n");
+    let (t, _) = comment_through_tab("m.py", src, "jVjgc");
+    assert_eq!(t, "def f():\n    # a = 1\n    # b = 2\n\nx = 3\n");
+    let (t, _) = comment_through_tab("m.py", src, "gcGgcG");
+    assert_eq!(t, src, "a second gcG uncomments");
+}
+
+#[test]
+fn gcc_comments_extension_less_build_files() {
+    let (t, s) = comment_through_tab("Jenkinsfile", "pipeline {\n  agent any\n}\n", "gcc");
+    assert_eq!(t, "// pipeline {\n  agent any\n}\n", "status: {s}");
+    let (t, s) = comment_through_tab("Dockerfile", "FROM alpine\nRUN ls\n", "2gcc");
+    assert_eq!(t, "# FROM alpine\n# RUN ls\n", "status: {s}");
+}
+
+#[test]
+fn gcc_on_an_unknown_file_says_why() {
+    let (t, s) = comment_through_tab("foo.zzz", "a\n", "gcc");
+    assert_eq!(t, "a\n");
+    assert_eq!(s, "no comment syntax for foo.zzz");
+}
