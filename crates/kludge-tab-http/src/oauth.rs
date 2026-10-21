@@ -653,13 +653,39 @@ impl HttpTab {
         match self.preset_config_for(&self.auth.preset.clone()) {
             Some(Err(e)) => self.set_status(e, StatusKind::Error),
             _ => self.set_status(
-                format!("token preset: {name} (f fetches, o clears)"),
+                format!("token preset: {name} (f gets a token, o clears)"),
                 StatusKind::Info,
             ),
         }
+        self.fill_preset_memo();
     }
 
-    /// `f` with a preset set: fetch its token now (past the cache).
+    /// The memo's entry for the request's preset, filled from the shared
+    /// cache when this session has none (a restart, another session): one
+    /// store get per key per token generation - a miss is kept as `0`
+    /// ("no token") until the generation moves. Whether it learnt an
+    /// expiry (the rows change). Called from `poll` and when the preset
+    /// or the request changes; never from `render`.
+    pub(crate) fn fill_preset_memo(&mut self) -> bool {
+        if self.auth.preset.trim().is_empty() {
+            return false;
+        }
+        let Some(Ok(cfg)) = self.preset_config_for(&self.auth.preset.clone()) else {
+            return false;
+        };
+        let key = cfg.cache_key();
+        if self.preset_memo.contains_key(&key) {
+            return false;
+        }
+        let exp = cached_token(&*self.kv, &key)
+            .filter(|t| !t.access_token.is_empty())
+            .map_or(0, |t| t.expires_at);
+        self.preset_memo.insert(key, exp);
+        exp != 0
+    }
+
+    /// `f` with a preset set: its token now - the cached one while it is
+    /// good (as a send would), else a fresh one. `o` then `f` forces one.
     pub(crate) fn fetch_preset_token(&mut self) {
         if self.preset_rx.is_some() {
             self.set_status("preset: fetch already in flight".into(), StatusKind::Info);
@@ -679,11 +705,11 @@ impl HttpTab {
         self.preset_rx = Some(rx);
         let kv = self.kv.clone();
         self.set_status(
-            format!("preset {}: fetching a token", cfg.name()),
+            format!("preset {}: getting a token", cfg.name()),
             StatusKind::Info,
         );
         self.rt.spawn(async move {
-            let r = preset_token(&cfg, kv, true)
+            let r = preset_token(&cfg, kv, false)
                 .await
                 .map(|(_, out)| out)
                 .map_err(|e| format!("preset {}: {e}", cfg.name()));
@@ -746,8 +772,14 @@ impl HttpTab {
                 let exp = exp_text(out.expires_at, now_secs());
                 self.preset_memo
                     .insert(out.cache_key.clone(), out.expires_at);
+                let what = if out.fetched { "fetched" } else { "cached" };
+                let exp = if exp.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({exp})")
+                };
                 self.set_status(
-                    format!("preset {}: token fetched ({exp})", out.name),
+                    format!("preset {}: token {what}{exp}", out.name),
                     StatusKind::Info,
                 );
                 true

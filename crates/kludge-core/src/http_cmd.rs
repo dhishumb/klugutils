@@ -20,8 +20,10 @@
 //! (`kludge_tab_http::run_headless`): scripts, checks, iterations, the
 //! data file's rows as `{{vars}}`, bail - prints a line per step, writes
 //! the report (JUnit XML, or JSON for `.json`) and exits 1 when a step
-//! failed. It reads the store directly (read-only: no cookie, profile or
-//! history write), so it works with or without a server.
+//! failed. It reads the store directly (no cookie, profile or history
+//! write; a token preset's token goes to the shared `http/oauth_tokens`
+//! cache, as on any send - SQLite's busy timeout orders that write with a
+//! running server's), so it works with or without a server.
 
 use std::path::PathBuf;
 use std::sync::Arc;

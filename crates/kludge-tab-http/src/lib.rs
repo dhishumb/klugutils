@@ -2384,6 +2384,7 @@ impl HttpTab {
         self.dirty = false;
         let label = format!("{}/{}", self.collections[col].name, r.name);
         self.set_status(format!("loaded: {label}"), StatusKind::Info);
+        self.fill_preset_memo();
     }
 
     fn save_current(&mut self) {
@@ -5390,7 +5391,10 @@ impl Tab for HttpTab {
         // result is sent, so the memo it fills must not be dropped after.
         let tokens = self.sync_token_generation();
         let send = self.drain_send();
-        let oauth = self.drain_oauth() | self.drain_preset() | tokens;
+        // After the send / `f` drains (their outcome fills the memo
+        // itself): the request's preset expiry from the shared cache when
+        // this session has not seen it - once per key per token generation.
+        let oauth = self.drain_oauth() | self.drain_preset() | tokens | self.fill_preset_memo();
         let ws = self.drain_ws();
         let env = self.merge_envs();
         let prof = self.drain_prof_io();
@@ -5677,8 +5681,8 @@ impl Tab for HttpTab {
                     "Headers" | "Params" => {
                         if REQUEST_TABS[self.request_tab] == "Headers" && self.preset_row_focus {
                             v.push(("t/Enter", "token preset: off / next"));
-                            v.push(("f", "fetch the preset token"));
-                            v.push(("o", "clear tokens"));
+                            v.push(("f", "the preset token (cached while good)"));
+                            v.push(("o", "clear tokens (o then f: a new one)"));
                             v.push(("j", "the headers"));
                         }
                         v.push(("j/k", "row"));
@@ -5740,9 +5744,9 @@ impl Tab for HttpTab {
                                 if self.on_auth_preset_row() {
                                     v.push(("Left/Right", "previous/next preset"));
                                 }
-                                v.push(("f", "fetch"));
+                                v.push(("f", "fetch (a preset: cached while good)"));
                                 v.push(("g", "auth url"));
-                                v.push(("o", "clear"));
+                                v.push(("o", "clear (o then f: a new token)"));
                             }
                         }
                     }
@@ -6138,10 +6142,24 @@ impl Tab for HttpTab {
                     ("(Auth OAuth) Enter", "Cycle grant / preset, toggle PKCE (on its row)"),
                     ("(Auth Preset token) Left / Right", "Previous / next token preset (on its row)"),
                     ("(Headers token preset row) t / Enter", "Token preset: off / next"),
+                    (
+                        "(Headers token preset row) f",
+                        "The preset's token: the cached one while it is good, else a new one",
+                    ),
+                    (
+                        "(Headers token preset row) o",
+                        "Clear the cached tokens; o then f fetches a new one",
+                    ),
                     ("(Settings) t / Enter", "Toggle Follow redirects (on its row)"),
-                    ("(Auth OAuth) f", "Fetch token (any grant)"),
+                    (
+                        "(Auth OAuth) f",
+                        "Fetch token (any grant); with a preset: its cached token while it is good, else a new one",
+                    ),
                     ("(Auth OAuth) g", "Generate auth URL -> clipboard (AuthCode)"),
-                    ("(Auth OAuth) o", "Clear stored access / refresh tokens"),
+                    (
+                        "(Auth OAuth) o",
+                        "Clear stored access / refresh tokens (and the preset's cached one; o then f fetches a new one)",
+                    ),
                     ("(Scripts) j/k", "Switch pre / post"),
                     (
                         "(Scripts) e / Enter",
@@ -7600,7 +7618,7 @@ impl HttpTab {
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            "f fetch token (the preset's when set) | g generate auth URL (AuthCode) | o clear tokens",
+            "f fetch token (a preset's: cached while good) | g generate auth URL (AuthCode) | o clear tokens (o then f: a new one)",
             Style::default().fg(Color::DarkGray).italic(),
         )));
         lines

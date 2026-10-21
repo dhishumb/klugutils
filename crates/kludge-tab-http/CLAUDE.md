@@ -756,7 +756,18 @@ fetched }>` - never the token; `note_preset` puts the expiry in the
 per-session `preset_memo` and the status suffix (`| JWT preset token`
 / `... fetched`). `preset_memo` is dropped when `tokens_generation()`
 moves (`sync_token_generation`, at the top of `poll` - before the
-drains, since a fetch bumps the generation before its result is sent). The token never reaches the
+drains, since a fetch bumps the generation before its result is sent).
+**The memo is filled from the store** (`fill_preset_memo`): when it has
+no entry for the request's preset's cache key, one `cached_token` get
+puts the row's `expires_at` there (`0` = no token, a remembered miss),
+so the rows show `token exp in ..` / `expired` after a restart or in a
+second session. It runs after the drains in `poll` (a send's outcome
+fills the memo first), in `cycle_preset` and `load_request` - never in
+`render`; once per key per token generation (a write from another
+process does not move this one's generation: a remembered miss stays
+until something here writes or clears). Per poll with a preset set it
+costs the preset's resolution and cache-key hash (~5-20 us, `#[ignore]`
+`probe_preset_memo_cost_per_poll`). The token never reaches the
 collection row, the strip, history, the status or a `Debug` (the
 `CachedToken` / `PresetOutcome` / `kludge_oauth` `Debug`s are
 hand-written); `yc` leaves it out.
@@ -776,7 +787,11 @@ that row - `on_auth_preset_row` - before they step the sub-tab): off ->
 every option -> off, wrapping; an unconfigured one is chosen too and
 the status line says `preset Azure: set AZURE_OAUTH_CLIENT_ID in the
 HTTP profile` (the row stays one line). `f` with a preset set ->
-`fetch_preset_token` (past the cache, `preset_rx`), `o` ->
+`fetch_preset_token` (`preset_token(cfg, kv, false)` on `preset_rx`:
+the cached token while it is good, as a send - `preset JWT: token cached
+(exp in 52m)` / `token fetched (exp in 59m)`; it used to force a
+fetch, so every `f` minted a new token). **`o` then `f` forces a new
+one.** `o` ->
 `clear_request_tokens` (the auth's tokens, the manual and preset cache
 rows - `forget_tokens` - and the manual config's in-flight memo,
 `forget_inflight`). Headers: `preset_row_visible()` (a preset set,
@@ -786,7 +801,7 @@ Authorization  Bearer ********  (JWT preset)` (the display name; +
 ...)` (the discovered presets).
 `handle_preset_row_key` runs first in `handle_request_key` on Headers:
 `k` at row 0 sets `preset_row_focus`; on the row `t` / `Enter` cycle, `f`
-fetches, `o` clears, `j` leaves, `k` / sub-tab keys pass (so
+gets the token (cached while good), `o` clears, `j` leaves, `k` / sub-tab keys pass (so
 `request_at_top` - row 0 *and* the row focused - goes to the URL bar),
 `a` leaves and adds, the rest are swallowed. Not a slot field (view
 state). Bruno: `to_bru` writes `kludge:oauth_preset: <name>` into
@@ -801,7 +816,7 @@ add ...` wording and an undefined stored preset; scrolling with 14
 presets and a narrow pane; `preset_window`; the Headers row appears /
 cycles / disables, lists discovered presets and `k` / `j` around it; a send through
 `serve`'s fake token endpoint + API for a discovered `JWT_OAUTH_*` set - `Bearer` injected, reused on the
-second send, re-fetched inside the margin, `o` clears, `f` fetches, a
+second send, re-fetched inside the margin, `o` clears, `f` reuses, a
 401 with the secret echoed is masked, a missing key fails the send, and
 no `tok-` / secret on the TestBackend screen, the status, history,
 collections or the strip; the preset saved with the request, not its
@@ -809,7 +824,18 @@ token; Bruno `to_bru` / `parse_bru` and an `export_folder` -> `read`
 round trip; the `env::var` grep guard; the manual config cache shared
 by two tabs; service accounts extending a template `B2B` are exactly
 the picker's `B2B Admin` / `B2B Reader`, configured, the admin's user
-resolved), kludge-core's glyph guard `http:auth-preset-row` /
+resolved; reuse until expiry: `f` twice is one token request and says
+`token cached`, `o` then `f` fetches - on the Auth row and the Headers
+row (`f_reuses_the_cached_token_and_o_then_f_fetches_a_new_one`); a new
+tab over the same store shows the expiry before any send, its send makes
+no token request, a stored token gone stale reads `expired` and the next
+send fetches (`a_second_session_reuses_the_stored_token_and_shows_its_expiry`);
+a remembered miss costs one store read for 100 polls and 5 renders,
+bounded by the generation moves (`the_memo_reads_the_store_once_per_generation_not_per_poll`,
+a counting `KvStore`); a 3-step folder run is one token request, a second
+run none (`a_runner_run_shares_one_preset_token_across_its_steps_and_runs`);
+`run_headless` stores what it fetched and reuses it, and a tab built
+afterwards does too (`the_headless_runner_stores_and_reuses_the_preset_token`)), kludge-core's glyph guard `http:auth-preset-row` /
 `http:headers-virtual-auth` (`show_preset_sample`).
 
 ## HTTP pass 2

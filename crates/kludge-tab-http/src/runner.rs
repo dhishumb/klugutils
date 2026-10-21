@@ -1345,7 +1345,9 @@ impl HeadlessOutcome {
 
 /// Run `opts.target` headless on `rt` against the store `kv`: the same
 /// steps, scripts, checks, iterations, data and bail as the tab's runner.
-/// Nothing is written back (no cookie jar, profile or token update).
+/// Nothing is written back (no cookie jar or profile update), except
+/// a token preset's token: the shared cache (`http/oauth_tokens`) as on
+/// any send, so the next run - or the tab - reuses it.
 pub fn run_headless(
     kv: Arc<dyn kludge_storage::KvStore>,
     rt: tokio::runtime::Handle,

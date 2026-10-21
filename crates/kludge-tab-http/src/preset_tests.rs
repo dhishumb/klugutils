@@ -417,12 +417,12 @@ fn a_send_injects_reuses_refreshes_and_o_clears_the_preset_token() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(seen.lock().unwrap().last().unwrap(), "Bearer tok-3-zz");
 
-    // `f` fetches past the cache.
+    // `f` takes the cached token while it is good (`o` then `f` forces).
     keys(&mut t, "f");
     assert!(settle(&mut t, |t| t.preset_rx.is_none()));
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(
-        status(&t).contains("preset JWT: token fetched (exp in "),
+        status(&t).contains("preset JWT: token cached (exp in "),
         "{}",
         status(&t)
     );
@@ -646,4 +646,446 @@ fn manual_oauth_tokens_share_the_cache_by_config_hash() {
     assert!(settle(&mut t2, |t| t.send_rx.is_none()));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(t2.auth.oauth.access_token, "m-2");
+}
+
+// ---- reuse until expiry: `f`, a restart / second session, the runners ----
+
+/// A fake token endpoint (`/token`: counts its calls, answers
+/// `tok-<n>-zz` for an hour) and a fake API recording the `Authorization`
+/// each call carried.
+fn token_and_api() -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (c2, s2) = (calls.clone(), seen.clone());
+    let base = serve(move |req, s| {
+        if req.path.starts_with("/token") {
+            let n = c2.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = format!(r#"{{"access_token":"tok-{n}-zz","expires_in":3600}}"#);
+            respond(s, 200, "application/json", &body);
+        } else {
+            s2.lock()
+                .unwrap()
+                .push(req.header("authorization").unwrap_or("").to_string());
+            respond(s, 200, "application/json", r#"{"ok":true}"#);
+        }
+    });
+    (base, calls, seen)
+}
+
+/// The `JWT` preset against `token_url`, as profile vars.
+fn jwt_vars(token_url: &str) -> Vec<(&str, &str)> {
+    let mut vars = JWT_OK.to_vec();
+    vars.push(("JWT_OAUTH_URL", token_url));
+    vars
+}
+
+/// Seed the `dev` profile of `kv` with `vars`.
+fn seed_profile(kv: &Arc<dyn KvStore>, vars: &[(&str, &str)]) {
+    let store = EnvStore::new(kv.clone());
+    store.seed_defaults().unwrap();
+    let mut dev = store.load("dev").unwrap().unwrap();
+    for (k, v) in vars {
+        dev.set(Section::Http, k, v);
+    }
+    store.save(&dev).unwrap();
+}
+
+/// A new tab over `kv` (a restart, or another session) on profile `dev`.
+fn tab_over(rt: &tokio::runtime::Runtime, kv: &Arc<dyn KvStore>) -> HttpTab {
+    let mut t = HttpTab::new(
+        kv.clone(),
+        rt.handle().clone(),
+        &kludge_tab_api::SessionCtx::default(),
+    );
+    t.profile_changed("dev");
+    assert!(settle(&mut t, |t| !t.env_loading()));
+    t
+}
+
+/// A store with the `JWT` preset and collection `api`, folder `flow`:
+/// `s1`..`s3`, each on the preset against `base/api/<i>`.
+fn flow_store(base: &str) -> Arc<dyn KvStore> {
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let token_url = format!("{base}/token");
+    seed_profile(&kv, &jwt_vars(&token_url));
+    let mut c = crate::Collection {
+        name: "api".into(),
+        folders: vec!["flow".into()],
+        ..crate::Collection::default()
+    };
+    for i in 1..=3 {
+        let mut r = crate::import::blank_request(&format!("s{i}"), "GET");
+        r.folder = "flow".into();
+        r.url = format!("{base}/api/{i}");
+        r.auth.preset = "JWT".into();
+        c.requests.push(r);
+    }
+    crate::import::save_row(&*kv, &c).unwrap();
+    kv
+}
+
+/// The screen row holding `needle`.
+fn row_of(sc: &str, needle: &str) -> String {
+    row_and_next(sc, needle).0
+}
+
+/// `f` takes the cached token while it is good - as a send does - and
+/// says so; `o` then `f` fetches a new one. On the Auth row and the
+/// Headers preset row alike; the token never shows.
+#[test]
+fn f_reuses_the_cached_token_and_o_then_f_fetches_a_new_one() {
+    let rt = net_rt();
+    let (base, calls, _) = token_and_api();
+    let token_url = format!("{base}/token");
+    let (mut t, kv) = preset_tab(&rt, &jwt_vars(&token_url));
+    t.auth.preset = "JWT".into();
+    sub_tab(&mut t, "Auth");
+    t.auth.kind = AuthKind::OAuth2;
+    t.auth_cursor = 1;
+    let f = |t: &mut HttpTab| {
+        keys(t, "f");
+        assert!(settle(t, |t| t.preset_rx.is_none()), "the fetch finished");
+    };
+
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        status(&t).starts_with("preset JWT: token fetched (exp in "),
+        "{}",
+        status(&t)
+    );
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the second f reuses");
+    assert!(
+        status(&t).starts_with("preset JWT: token cached (exp in "),
+        "{}",
+        status(&t)
+    );
+    let sc = screen(&mut t, 160, 40);
+    let row = row_of(&sc, "Preset token");
+    assert!(row.contains("[JWT]  token exp in "), "{row}");
+
+    // `o` then `f`: a new token.
+    keys(&mut t, "o");
+    assert!(
+        status(&t).contains("cleared tokens (1 cached)"),
+        "{}",
+        status(&t)
+    );
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "o then f fetches");
+    assert!(status(&t).contains("token fetched"), "{}", status(&t));
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // The Headers preset row: the same.
+    sub_tab(&mut t, "Headers");
+    t.preset_row_focus = true;
+    f(&mut t);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "f on the Headers row reuses"
+    );
+    assert!(status(&t).contains("token cached"), "{}", status(&t));
+    keys(&mut t, "o");
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(status(&t).contains("token fetched"), "{}", status(&t));
+
+    // Only the expiry anywhere: never the token.
+    let sc = screen(&mut t, 160, 40);
+    assert!(!sc.contains("tok-"), "{sc}");
+    assert!(!status(&t).contains("tok-"));
+    assert!(!format!("{:?}", t.preset_memo).contains("tok-"));
+    for table in [crate::TREE_HISTORY, crate::TREE_COLLECTIONS, "http/tabs"] {
+        for (_, v) in kv.iter(table, 0, usize::MAX).unwrap() {
+            assert!(!String::from_utf8_lossy(&v).contains("tok-"), "{table}");
+        }
+    }
+}
+
+/// A restart (or a second session): a new tab over the same store shows
+/// the stored token's expiry before any send, and its first send takes
+/// that token - no request to the token endpoint. A stored token that
+/// expired reads `expired` and the next send fetches.
+#[test]
+fn a_second_session_reuses_the_stored_token_and_shows_its_expiry() {
+    let rt = net_rt();
+    let (base, calls, seen) = token_and_api();
+    let token_url = format!("{base}/token");
+    let (mut t, kv) = preset_tab(&rt, &jwt_vars(&token_url));
+    t.url = format!("{base}/api");
+    t.auth.kind = AuthKind::OAuth2;
+    t.auth.preset = "JWT".into();
+    t.dirty = true;
+    t.save_current();
+    t.send_request();
+    assert!(settle(&mut t, |t| t.send_rx.is_none()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // The new tab restores the strip (r1 open) and its first poll fills
+    // the memo from the store - no send has run in it.
+    let mut t2 = tab_over(&rt, &kv);
+    t2.open_request_tab(0, 0);
+    assert_eq!(t2.auth.preset, "JWT");
+    sub_tab(&mut t2, "Auth");
+    t2.auth_cursor = 1;
+    let sc = screen(&mut t2, 160, 40);
+    let row = row_of(&sc, "Preset token");
+    assert!(row.contains("[JWT]  token exp in "), "{row}");
+    // Choosing the preset fills it too, with no poll in between.
+    t2.preset_memo.clear();
+    t2.auth.preset.clear();
+    keys(&mut t2, "e");
+    assert_eq!(t2.auth.preset, "JWT");
+    let sc = screen(&mut t2, 160, 40);
+    let row = row_of(&sc, "Preset token");
+    assert!(row.contains("[JWT]  token exp in "), "{row}");
+    sub_tab(&mut t2, "Headers");
+    let sc = screen(&mut t2, 160, 40);
+    let row = row_of(&sc, "Authorization");
+    assert!(row.contains("(JWT preset)  token exp in "), "{row}");
+    assert!(!sc.contains("tok-"), "{sc}");
+
+    t2.send_request();
+    assert!(settle(&mut t2, |t| t.send_rx.is_none()));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the second session took the stored token"
+    );
+    assert_eq!(seen.lock().unwrap().last().unwrap(), "Bearer tok-1-zz");
+    assert!(
+        status(&t2).ends_with("| JWT preset token"),
+        "{}",
+        status(&t2)
+    );
+
+    // The stored token expires (written elsewhere: the generation moves):
+    // the row re-reads it, says so, and the next send fetches.
+    let cfg = PresetConfig::from_profile("JWT", &t2.active_env_vars_map()).unwrap();
+    let key = cfg.cache_key();
+    let mut c = cached_token(&*kv, &key).unwrap();
+    c.expires_at = now_secs() - 5;
+    store_token(&*kv, &key, &c);
+    assert!(settle(&mut t2, |t| t.preset_memo.get(&key) == Some(&c.expires_at)));
+    let sc = screen(&mut t2, 160, 40);
+    let row = row_of(&sc, "Authorization");
+    assert!(row.contains("(JWT preset)  token expired"), "{row}");
+    t2.send_request();
+    assert!(settle(&mut t2, |t| t.send_rx.is_none()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.lock().unwrap().last().unwrap(), "Bearer tok-2-zz");
+}
+
+/// A `KvStore` over [`MemKv`] that counts reads of the token table.
+#[derive(Default)]
+struct CountingKv {
+    inner: MemKv,
+    token_gets: AtomicUsize,
+}
+
+impl KvStore for CountingKv {
+    fn get(&self, t: &str, k: &[u8]) -> kludge_storage::StorageResult<Option<Vec<u8>>> {
+        if t == crate::oauth::TOKENS_TABLE {
+            self.token_gets.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.get(t, k)
+    }
+    fn put(&self, t: &str, k: &[u8], v: &[u8]) -> kludge_storage::StorageResult<()> {
+        self.inner.put(t, k, v)
+    }
+    fn delete(&self, t: &str, k: &[u8]) -> kludge_storage::StorageResult<()> {
+        self.inner.delete(t, k)
+    }
+    fn iter(
+        &self,
+        t: &str,
+        skip: usize,
+        limit: usize,
+    ) -> kludge_storage::StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.inner.iter(t, skip, limit)
+    }
+    fn iter_keys(
+        &self,
+        t: &str,
+        skip: usize,
+        limit: usize,
+    ) -> kludge_storage::StorageResult<Vec<Vec<u8>>> {
+        self.inner.iter_keys(t, skip, limit)
+    }
+    fn len(&self, t: &str) -> kludge_storage::StorageResult<usize> {
+        self.inner.len(t)
+    }
+    fn clear(&self, t: &str) -> kludge_storage::StorageResult<()> {
+        self.inner.clear(t)
+    }
+    fn tables(&self) -> kludge_storage::StorageResult<Vec<String>> {
+        self.inner.tables()
+    }
+    fn flush(&self) -> kludge_storage::StorageResult<()> {
+        self.inner.flush()
+    }
+}
+
+/// The memo is filled from the store on a state change, not per poll or
+/// per render: a miss is remembered (one read), and only a token write
+/// (the generation moving) reads again - then the row shows the expiry.
+#[test]
+fn the_memo_reads_the_store_once_per_generation_not_per_poll() {
+    let rt = net_rt();
+    let counting = Arc::new(CountingKv::default());
+    let kv: Arc<dyn KvStore> = counting.clone();
+    seed_profile(&kv, JWT_OK);
+    let mut t = tab_with_requests(&rt, kv.clone(), 1);
+    t.profile_changed("dev");
+    assert!(settle(&mut t, |t| !t.env_loading()));
+    t.open_request_tab(0, 0);
+    sub_tab(&mut t, "Headers");
+    let gen0 = crate::oauth::tokens_generation();
+    let before = counting.token_gets.load(Ordering::SeqCst);
+    t.auth.preset = "JWT".into();
+    for _ in 0..100 {
+        t.poll();
+    }
+    for _ in 0..5 {
+        screen(&mut t, 160, 40);
+    }
+    let reads = counting.token_gets.load(Ordering::SeqCst) - before;
+    // Another test's token write moves the process-wide generation, and
+    // each move may cost one read: bound by it, never by a fixed count.
+    let moves = (crate::oauth::tokens_generation() - gen0) as usize;
+    assert!(
+        (1..=1 + moves).contains(&reads),
+        "{reads} reads for 100 polls and 5 renders ({moves} generation moves)"
+    );
+    let row = row_of(&screen(&mut t, 160, 40), "Authorization");
+    assert!(!row.contains("token "), "no token yet: {row}");
+
+    // A token lands in the store (another session of this server): the
+    // next poll reads it once and the row shows it.
+    let cfg = PresetConfig::from_profile("JWT", &t.active_env_vars_map()).unwrap();
+    let key = cfg.cache_key();
+    let exp = now_secs() + 3000;
+    store_token(
+        &*kv,
+        &key,
+        &crate::oauth::CachedToken {
+            access_token: "tok-x-zz".into(),
+            refresh_token: String::new(),
+            expires_at: exp,
+            fetched_at: now_secs(),
+        },
+    );
+    assert!(settle(&mut t, |t| t.preset_memo.get(&key) == Some(&exp)));
+    let row = row_of(&screen(&mut t, 160, 40), "Authorization");
+    assert!(row.contains("(JWT preset)  token exp in "), "{row}");
+    assert!(!row.contains("tok-"), "{row}");
+}
+
+/// The tab's runner over a 3-step folder sharing the preset: one token
+/// request for the run, none for a second run.
+#[test]
+fn a_runner_run_shares_one_preset_token_across_its_steps_and_runs() {
+    let rt = net_rt();
+    let (base, calls, seen) = token_and_api();
+    let kv = flow_store(&base);
+    let mut t = tab_over(&rt, &kv);
+    for run in 1..=2 {
+        t.start_run(crate::tree::TreeTarget::Folder(0, "flow".into()));
+        assert!(settle(&mut t, |t| !t.runner.running()), "{}", status(&t));
+        let r = t.runner.runs.last().unwrap();
+        assert_eq!(r.tally(), (3, 0), "run {run}: {}", status(&t));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "run {run}: one token request in all"
+        );
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 6);
+    assert!(seen.iter().all(|a| a == "Bearer tok-1-zz"), "{seen:?}");
+}
+
+/// `kludge http run`'s engine over the same store: the token it fetches
+/// is stored (a second headless run and a tab built afterwards take it),
+/// and a good stored token means no token request at all.
+#[test]
+fn the_headless_runner_stores_and_reuses_the_preset_token() {
+    let rt = net_rt();
+    let (base, calls, seen) = token_and_api();
+    let kv = flow_store(&base);
+    let opts = crate::HeadlessRun {
+        target: "api/flow".into(),
+        profile: "dev".into(),
+        iterations: 1,
+        cwd: std::env::temp_dir(),
+        ..crate::HeadlessRun::default()
+    };
+    let out = crate::run_headless(kv.clone(), rt.handle().clone(), &opts).unwrap();
+    assert_eq!(out.tally(), (3, 0), "{}", out.text());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one fetch for three steps");
+    assert!(!out.text().contains("tok-"), "{}", out.text());
+
+    // Stored: the next headless run takes it.
+    let out = crate::run_headless(kv.clone(), rt.handle().clone(), &opts).unwrap();
+    assert_eq!(out.tally(), (3, 0), "{}", out.text());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the second run reused it");
+
+    // And a tab built afterwards (the TUI after `kludge http run`) too.
+    let mut t = tab_over(&rt, &kv);
+    t.open_request_tab(0, 0);
+    t.send_request();
+    assert!(settle(&mut t, |t| t.send_rx.is_none()));
+    assert!(status(&t).ends_with("| JWT preset token"), "{}", status(&t));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 7);
+    assert!(seen.iter().all(|a| a == "Bearer tok-1-zz"), "{seen:?}");
+}
+
+/// Probe: what the memo check adds to every `poll` once the memo holds
+/// the key (resolve the preset, hash its cache key, one map lookup) - and
+/// a whole `poll` with and without a preset set.
+/// `cargo test -p kludge-tab-http --release probe_preset_memo -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn probe_preset_memo_cost_per_poll() {
+    let rt = net_rt();
+    let (mut t, _) = preset_tab(&rt, JWT_OK);
+    let n = 20_000u32;
+    let per = |t: &mut HttpTab, f: &dyn Fn(&mut HttpTab)| {
+        for _ in 0..1000 {
+            f(t);
+        }
+        let s = std::time::Instant::now();
+        for _ in 0..n {
+            f(t);
+        }
+        s.elapsed().as_nanos() / u128::from(n)
+    };
+    let off = per(&mut t, &|t| {
+        t.poll();
+    });
+    t.auth.preset = "JWT".into();
+    t.fill_preset_memo();
+    let fill = per(&mut t, &|t| {
+        t.fill_preset_memo();
+    });
+    let on = per(&mut t, &|t| {
+        t.poll();
+    });
+    let resolve = per(&mut t, &|t| {
+        let _ = t.preset_config_for("JWT");
+    });
+    let vars = per(&mut t, &|t| {
+        let _ = t.active_env_vars_map();
+    });
+    let fill2 = per(&mut t, &|t| {
+        t.fill_preset_memo();
+    });
+    println!(
+        "fill_preset_memo (memo hit): {fill} ns, again {fill2} ns (resolve {resolve} ns, vars map {vars} ns); poll: {off} ns without a preset, {on} ns with one"
+    );
 }

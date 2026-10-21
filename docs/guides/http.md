@@ -526,9 +526,9 @@ For Authorization Code, the flow is paste-back:
 | `Enter` / `e` / `Right` (on Preset token) | Next [token preset](#token-presets) (off first, wrapping); `Left` the previous |
 | `Enter` (on PKCE)      | Toggle PKCE on / off                                    |
 | `e` / `Enter`          | Edit the cursor field                                   |
-| `f`                    | Fetch token (any grant; the preset's when one is set)  |
+| `f`                    | Fetch token (any grant). With a preset: its cached token while it is good, else a new one (`o` then `f` forces a new one) |
 | `g`                    | Generate auth URL → clipboard (Authorization code)     |
-| `o`                    | Clear stored access / refresh tokens and their cache rows |
+| `o`                    | Clear stored access / refresh tokens and their cache rows (the preset's too) |
 
 Stored tokens are saved with the request (the `http/collections`
 table) and apply on subsequent kludge runs. Press `o` to clear them when
@@ -706,9 +706,10 @@ Two places pick the preset for a request (they set the same thing):
   on an empty table) moves onto it, `j` back to the headers, `k` again
   to the URL bar. `t` (or `Enter`) enables / cycles / disables the preset; it
   reads `[x] Authorization  Bearer ********  (JWT preset)` - the token is
-  never drawn - with `token exp in 54m` once this session has seen it.
-  Off, it lists the presets: `(token preset off - Enter: Azure / B2B /
-  ...)`. `f` fetches, `o` clears.
+  never drawn - with `token exp in 54m` (or `token expired`) whenever
+  the shared cache holds one, also right after a server restart or in
+  another session. Off, it lists the presets: `(token preset off -
+  Enter: Azure / B2B / ...)`. `f` gets the token, `o` clears.
 
 With a preset set, the request's own auth is replaced: a send fetches
 the preset's token on the worker when there is none or it is within 30 s
@@ -721,9 +722,13 @@ fails before the request goes out with the reason
 the HTTP profile`, `preset JWT: token endpoint answered 401 (token
 endpoint: invalid_client: ...)` with any secret the server echoed
 masked). The status line adds `| JWT preset token` (cached) or `| JWT
-preset token fetched`. `f` (Auth tab or the virtual row) fetches a fresh
-token past the cache; `o` clears the request's tokens and the cache
-entry.
+preset token fetched`. **A token is reused until it expires** - by every
+send, the runner's steps, `kludge http run`, other sessions and the next
+server start (the cache is in the store). `f` (Auth tab or the virtual
+row) gets the token the same way a send would: the cached one while it
+is good (`preset JWT: token cached (exp in 52m)`), else a new one
+(`preset JWT: token fetched (exp in 59m)`). To force a new token, `o`
+(clears the request's tokens and the cache entry) then `f`.
 
 The token is kept only in the shared cache table `http/oauth_tokens`
 (key: the prefix plus a SHA-256 of every resolved input - secrets and
