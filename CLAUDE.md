@@ -478,7 +478,7 @@ input or inline terminal, and a zellij user deletes them.
 | `i`            | Focus chat input                        |
 | `<leader> i`   | Focus chat input - every tab, an editor buffer included |
 | `Esc`          | Defocus chat input → return to tab      |
-| `<leader> c`   | Cycle chat: collapsed → normal → maximized (alias: `\`) |
+| `<leader> c`   | Cycle chat: collapsed → normal → maximized, and focus its input when shown (`Esc` gives the keys back; alias: `\` where the tab is not typing) |
 | `<leader> s`   | Cycle inline terminal: hidden → normal → maximized (alias: `` ` ``) |
 | `<leader> p` | Profile picker: `@` on this session's app profile, `Enter` sets it, `Esc` cancels (the editor answers it too; its previous pane is `<leader> b`). Palette: "Set app profile..." everywhere, "Set HTTP profile..." (a pin) in the HTTP tab |
 | `!`            | Suspend to `$SHELL` (exit shell to return) |

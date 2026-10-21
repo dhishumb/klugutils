@@ -309,8 +309,9 @@ impl std::ops::DerefMut for TabSlot {
 }
 
 
-/// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Chat-pane visibility. `<leader> c` / `\` cycle Collapsed → Normal →
+/// Maximized, focusing the input when shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatState {
     Collapsed,
     Normal,
@@ -1965,6 +1966,7 @@ impl App {
                         frame,
                         main,
                         self.chat_focused,
+                        self.leader.key(),
                         &mut self.chat_view,
                     )
                 });
@@ -2026,6 +2028,7 @@ impl App {
                     frame,
                     bottom,
                     self.chat_focused,
+                    self.leader.key(),
                     &mut self.chat_view,
                 )
             });
@@ -2752,16 +2755,17 @@ impl App {
         }
     }
 
-    /// `\` — cycle chat: Collapsed → Normal → Maximized → Collapsed.
+    /// `<leader> c` / `\` — cycle chat: Collapsed → Normal → Maximized →
+    /// Collapsed. Showing it (Normal, Maximized) focuses its input - the
+    /// user opened the chat to type, and `Esc` hands the keys back;
+    /// collapsing it unfocuses.
     fn cycle_chat_state(&mut self) {
         self.chat_state = match self.chat_state {
             ChatState::Collapsed => ChatState::Normal,
             ChatState::Normal => ChatState::Maximized,
             ChatState::Maximized => ChatState::Collapsed,
         };
-        if self.chat_state == ChatState::Collapsed {
-            self.chat_focused = false;
-        }
+        self.chat_focused = self.chat_state != ChatState::Collapsed;
         // Bringing chat forward: hide the terminal layer so chat is visible.
         if self.terminal.is_some() && self.terminal_state != TerminalState::Hidden {
             self.terminal_state = TerminalState::Hidden;
@@ -3244,7 +3248,7 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("Esc", "Defocus chat or terminal -> return to tab"),
                 (
                     "<leader> c",
-                    "Cycle chat: collapsed -> normal -> maximized (also `\\`)",
+                    "Cycle chat: collapsed -> normal -> maximized, focusing its input when shown (Esc gives the keys back); also `\\` where the tab is not typing",
                 ),
                 (
                     "<leader> s",
@@ -6587,6 +6591,10 @@ mod glyph_guard_tests {
 
         press(&mut app, KeyCode::Char('\\'), NONE);
         out.push(("chat".into(), snapshot(&mut app, W, H)));
+        // Unfocused: the title names `<leader> i`.
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.chat_focused);
+        out.push(("chat:unfocused".into(), snapshot(&mut app, W, H)));
 
         // `!design`'s counts line, waiting for `y` (K3).
         {
@@ -9117,6 +9125,16 @@ mod uniform_leader_tests {
         let before = app.chat_state;
         chord(app, 'c');
         assert!(app.chat_state != before, "<leader> c");
+        // Shown with the keys (collapsed without): `Esc` gives them back.
+        assert_eq!(
+            app.chat_focused,
+            app.chat_state != ChatState::Collapsed,
+            "<leader> c"
+        );
+        if app.chat_focused {
+            press(app, KeyCode::Esc, NONE);
+            assert!(!app.chat_focused);
+        }
         chord(app, 'i');
         assert!(app.chat_focused, "<leader> i");
         press(app, KeyCode::Esc, NONE);
@@ -10631,5 +10649,357 @@ mod f5_empty_state_tests {
         let s = shot(&mut app);
         assert!(!s.contains("pick a launch config"), "{s}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The chat's `> ` input from the Editor tab with a file open: every
+/// way in (`<leader> i`, `<leader> c`, `\`, a user `F2 = chat.focus`)
+/// leaves the chat focused with its prompt drawn and the terminal
+/// cursor on it - before a turn, after one and with the chat maximized
+/// - and `Esc` hands the keys back to the editor in the mode it had.
+#[cfg(test)]
+mod chat_from_editor_tests {
+    use super::test_support::*;
+    use super::*;
+    use kludge_tab_api::cursor::CursorProbe;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const W: u16 = 120;
+    const H: u16 = 40;
+
+    struct NoTty;
+
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    /// One drawn frame: its rows and where the terminal cursor is.
+    struct Shot {
+        rows: Vec<String>,
+        cursor: Option<(u16, u16)>,
+    }
+
+    impl Shot {
+        fn dump(&self) -> String {
+            self.rows.join("\n")
+        }
+
+        /// The chat's title row.
+        fn chat_title(&self) -> Option<(u16, &str)> {
+            self.rows
+                .iter()
+                .enumerate()
+                .find(|(_, r)| r.contains(" chat ("))
+                .map(|(y, r)| (y as u16, r.as_str()))
+        }
+
+        /// The chat's `> ` input row: below its title, just inside the
+        /// left border.
+        fn prompt_row(&self) -> Option<u16> {
+            let (top, _) = self.chat_title()?;
+            self.rows
+                .iter()
+                .enumerate()
+                .skip(top as usize + 1)
+                .find(|(_, r)| r.starts_with("\u{2502}> "))
+                .map(|(y, _)| y as u16)
+        }
+    }
+
+    fn shot(app: &mut App) -> Shot {
+        let mut t = ratatui::Terminal::new(CursorProbe::new(W, H)).unwrap();
+        t.draw(|f| app.render(f)).unwrap();
+        let cursor = t.backend_mut().cursor();
+        let buf = t.backend().buffer();
+        let rows = (0..H)
+            .map(|y| (0..W).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect();
+        Shot { rows, cursor }
+    }
+
+    /// What the session loop does between keys: the tabs' posted
+    /// actions (the editor's leader chords), then the async drain.
+    fn step(app: &mut App) {
+        app.perform_pending_actions(&mut NoTty).unwrap();
+        app.poll_async();
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        press(app, code, NONE);
+        step(app);
+    }
+
+    fn typed(app: &mut App, s: &str) {
+        for c in s.chars() {
+            key(app, KeyCode::Char(c));
+        }
+    }
+
+    fn input(app: &App) -> String {
+        app.chat_view.input().to_string()
+    }
+
+    /// The Editor in front with a real file open in a buffer.
+    fn editor_app(config: Config) -> (App, std::path::PathBuf) {
+        let dir = crate::search::test_dir("chat-from-editor");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "hello\nworld\n").unwrap();
+        let mut app = test_app(test_services_with(config), dir.clone());
+        let idx = *app.roles.get(&TabRole::Editor).expect("editor tab");
+        app.tab_mut(idx).open_path(&file);
+        app.activate(idx);
+        step(&mut app);
+        (app, dir)
+    }
+
+    fn quiet() -> Config {
+        let mut c = Config::default();
+        c.agents.clear();
+        c
+    }
+
+    /// The chat has the keys: titled focused, its `> ` row drawn and
+    /// the terminal cursor after the typed input on that row.
+    #[track_caller]
+    fn assert_chat_has_keys(app: &mut App, what: &str) {
+        assert!(app.chat_focused, "{what}: chat focused");
+        let s = shot(app);
+        let (_, title) = s
+            .chat_title()
+            .unwrap_or_else(|| panic!("{what}: no chat pane\n{}", s.dump()));
+        assert!(title.contains("chat (focused)"), "{what}: {title}");
+        let y = s
+            .prompt_row()
+            .unwrap_or_else(|| panic!("{what}: no `> ` row\n{}", s.dump()));
+        let typed = input(app);
+        assert_eq!(
+            s.cursor,
+            Some((1 + 2 + typed.chars().count() as u16, y)),
+            "{what}: the cursor after `> {typed}`\n{}",
+            s.dump()
+        );
+    }
+
+    /// `Esc` hands the keys back: chat unfocused, the editor in normal
+    /// mode (no terminal cursor) and its text untouched.
+    #[track_caller]
+    fn assert_back_in_normal_mode(app: &mut App, what: &str) {
+        key(app, KeyCode::Esc);
+        assert!(!app.chat_focused, "{what}: Esc unfocuses");
+        let s = shot(app);
+        assert_eq!(
+            s.cursor,
+            None,
+            "{what}: the editor is in normal mode\n{}",
+            s.dump()
+        );
+        assert!(
+            s.rows.iter().any(|r| r.contains("hello")),
+            "{what}\n{}",
+            s.dump()
+        );
+        assert!(
+            !s.rows
+                .iter()
+                .any(|r| r.contains("hiworld") || r.contains("hihello")),
+            "{what}: nothing typed into the buffer\n{}",
+            s.dump()
+        );
+    }
+
+    #[test]
+    fn leader_i_focuses_the_chat_from_an_editor_buffer() {
+        let (mut app, dir) = editor_app(quiet());
+        assert_eq!(app.chat_state, ChatState::Collapsed);
+        typed(&mut app, " i");
+        assert_chat_has_keys(&mut app, "<leader> i");
+        typed(&mut app, "hi");
+        assert_eq!(input(&app), "hi");
+        assert_chat_has_keys(&mut app, "<leader> i, typed");
+        assert_back_in_normal_mode(&mut app, "<leader> i");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn leader_c_opens_the_chat_with_the_keys_from_an_editor_buffer() {
+        let (mut app, dir) = editor_app(quiet());
+        assert_eq!(app.chat_state, ChatState::Collapsed);
+        typed(&mut app, " c");
+        assert_eq!(app.chat_state, ChatState::Normal);
+        assert_chat_has_keys(&mut app, "<leader> c");
+        typed(&mut app, "hi");
+        assert_eq!(input(&app), "hi", "typed into the chat, not the buffer");
+        assert_back_in_normal_mode(&mut app, "<leader> c");
+        // Again from Normal: maximized, with the keys.
+        typed(&mut app, " c");
+        assert_eq!(app.chat_state, ChatState::Maximized);
+        assert_chat_has_keys(&mut app, "<leader> c to maximized");
+        key(&mut app, KeyCode::Esc);
+        // And a third time: collapsed, the keys the editor's.
+        typed(&mut app, " c");
+        assert_eq!(app.chat_state, ChatState::Collapsed);
+        assert!(!app.chat_focused);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `\\` is a plain-key shell built-in like `i` / `q` / `` ` ``: a
+    /// tab that is not typing gets it as the chat cycle (the editor with
+    /// no buffer), an editor buffer keeps it (`<leader> c` is the chord
+    /// that works there).
+    #[test]
+    fn backslash_opens_the_chat_where_the_tab_is_not_typing() {
+        let (mut app, dir) = editor_app(quiet());
+        key(&mut app, KeyCode::Char('\\'));
+        assert_eq!(app.chat_state, ChatState::Collapsed, "a buffer keeps `\\`");
+        assert!(!app.chat_focused);
+
+        let dir2 = crate::search::test_dir("chat-from-empty-editor");
+        let mut empty = test_app(test_services_with(quiet()), dir2.clone());
+        let idx = *empty.roles.get(&TabRole::Editor).expect("editor tab");
+        empty.activate(idx);
+        step(&mut empty);
+        assert!(!empty.tabs[idx].captures_input(), "no buffer: not typing");
+        key(&mut empty, KeyCode::Char('\\'));
+        assert_eq!(empty.chat_state, ChatState::Normal, "`\\` cycles the chat");
+        assert_chat_has_keys(&mut empty, "\\");
+        typed(&mut empty, "hi");
+        assert_eq!(input(&empty), "hi");
+        key(&mut empty, KeyCode::Esc);
+        assert!(!empty.chat_focused);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    /// The unfocused title names the chord that reaches the input with
+    /// the session's real leader - not a bare `i`, which an editor
+    /// buffer takes as insert mode.
+    #[test]
+    fn the_unfocused_title_names_the_leader_chord() {
+        let (mut app, dir) = editor_app(quiet());
+        typed(&mut app, " c");
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.chat_state, ChatState::Normal);
+        let s = shot(&mut app);
+        let (_, title) = s.chat_title().expect("chat shown");
+        assert!(title.contains(" chat (Space i) | route: "), "{title}");
+        assert!(!title.contains("chat (i)"), "{title}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let mut config = quiet();
+        config.editor.leader = ",".into();
+        let (mut app, dir) = editor_app(config);
+        typed(&mut app, ",c");
+        assert!(app.chat_focused, "<leader> c with a `,` leader");
+        key(&mut app, KeyCode::Esc);
+        let s = shot(&mut app);
+        let (_, title) = s.chat_title().expect("chat shown");
+        assert!(title.contains(" chat (, i) | route: "), "{title}");
+        typed(&mut app, ",i");
+        assert_chat_has_keys(&mut app, "<leader> i, as the title says");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_user_f2_focuses_the_chat_from_insert_mode() {
+        let (mut app, dir) = editor_app(quiet());
+        app.keymap = KeyMap::parse("[global]\n\"F2\" = \"chat.focus\"\n").0;
+        typed(&mut app, "iab");
+        let ins = shot(&mut app)
+            .cursor
+            .expect("insert mode places the cursor");
+        key(&mut app, KeyCode::F(2));
+        assert_chat_has_keys(&mut app, "F2 from insert");
+        typed(&mut app, "hi");
+        assert_eq!(input(&app), "hi");
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.chat_focused);
+        let s = shot(&mut app);
+        assert_eq!(
+            s.cursor,
+            Some(ins),
+            "still in insert mode, cursor where it was\n{}",
+            s.dump()
+        );
+        typed(&mut app, "c");
+        let s = shot(&mut app);
+        assert!(
+            s.rows.iter().any(|r| r.contains("abchello")),
+            "{}",
+            s.dump()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn echo_config() -> Config {
+        let mut c = quiet();
+        c.agents.push(kludge_config::AgentConfig {
+            name: "echo-a".into(),
+            kind: "echo".into(),
+            ..Default::default()
+        });
+        c
+    }
+
+    /// Send `text` from the focused chat and pump until the echo agent's
+    /// answer is in the transcript and nothing is in flight.
+    fn send_and_finish(app: &mut App, text: &str) {
+        typed(app, text);
+        key(app, KeyCode::Enter);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            step(app);
+            let done = {
+                let chat = app.chat.lock().unwrap_or_else(|e| e.into_inner());
+                chat.in_flight_agents().is_empty()
+                    && !app.chat_view.has_pending_work()
+                    && chat.transcript_contains(text)
+                    && chat.transcript_len() >= 2
+            };
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the echo turn never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn a_turn_keeps_the_prompt(maximize: bool) {
+        let (mut app, dir) = editor_app(echo_config());
+        typed(&mut app, " i");
+        if maximize {
+            app.chat_state = ChatState::Maximized;
+        }
+        assert_chat_has_keys(&mut app, "before the turn");
+        send_and_finish(&mut app, "ping-1");
+        assert_eq!(input(&app), "", "the sent line is cleared");
+        let s = shot(&mut app);
+        assert!(
+            s.rows.iter().any(|r| r.contains("you said: ping-1")),
+            "the echo's answer on screen\n{}",
+            s.dump()
+        );
+        assert_chat_has_keys(&mut app, "after the turn");
+        typed(&mut app, "x");
+        assert_eq!(input(&app), "x", "the next key is the chat's");
+        assert_chat_has_keys(&mut app, "typing after the turn");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_finished_turn_keeps_the_prompt_and_the_keys() {
+        a_turn_keeps_the_prompt(false);
+    }
+
+    #[test]
+    fn a_finished_turn_keeps_the_prompt_maximized() {
+        a_turn_keeps_the_prompt(true);
     }
 }

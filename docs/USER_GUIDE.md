@@ -146,7 +146,7 @@ These work from any tab when no widget is capturing input.
 | `F3`           | Workspace search (Files · Text · Semantic · Ask) — works from anywhere |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
-| `\`            | Cycle chat pane: collapsed → normal → maximized     |
+| `\`            | Cycle chat pane: collapsed → normal → maximized, focusing its input when shown (`<leader> c` in an editor buffer) |
 | `` ` ``        | Cycle inline pty terminal: hidden → normal → maximized (state preserved) |
 | `!`            | Suspend kludge to `$SHELL`; exit shell to come back |
 

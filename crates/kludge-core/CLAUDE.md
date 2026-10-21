@@ -754,6 +754,17 @@ painted cursor hidden). Per session by construction: it is in each
 session's `WireBackend`. Tests: `app::cursor_tests` (editor insert ->
 chat -> palette -> back; an overlay with no input hides it).
 
+Showing the chat gives it the keys: `cycle_chat_state` (`<leader> c`,
+`\`, keymap `chat.cycle`) focuses the input on Collapsed -> Normal and
+Normal -> Maximized and unfocuses on the way back to Collapsed (through
+5.5.0 it showed the pane unfocused, titled `chat (i)`, and in an editor
+buffer `i` is insert mode - the prompt never got the cursor). The
+unfocused title names the real way in, `chat (<leader> i)` with the
+session's leader (`ChatPane::render` takes it). `\` is a plain-key
+built-in like `i`: an editor buffer keeps it. Tests:
+`app::chat_from_editor_tests` (every way in from a buffer, a finished
+echo turn, maximized, `Esc` back to the editor's mode).
+
 ## Command palette (`F4`)
 
 `End this session` (keymap action `session.end`) ends the session for

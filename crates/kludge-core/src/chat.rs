@@ -874,11 +874,15 @@ impl ChatPane {
         self.drain_kg(view);
     }
 
+    /// Draw the pane: transcript, liveness line and the `> ` input row.
+    /// `leader` is the session's `<leader>` key, named in the unfocused
+    /// title as the way back to the input (`chat (Space i)`).
     pub fn render(
         &mut self,
         frame: &mut Frame,
         area: Rect,
         focused: bool,
+        leader: char,
         view: &mut ChatView,
     ) {
         let border_style = if focused {
@@ -914,7 +918,10 @@ impl ChatPane {
             )
         } else {
             Span::styled(
-                format!(" chat (i) | route: {route_label}{usage_label} "),
+                format!(
+                    " chat ({} i) | route: {route_label}{usage_label} ",
+                    kludge_tab_api::leader_label(leader)
+                ),
                 Style::default().fg(Color::DarkGray),
             )
         };

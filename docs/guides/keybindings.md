@@ -37,7 +37,7 @@ the old bar back across the top (and drops the status row).
 | `<leader> i`   | Focus chat input — from every tab, an editor buffer included |
 | `<leader> f` / `<leader> /` | Workspace search modal, Files / Text mode — every tab |
 | `Esc`          | Leave chat / terminal focus                         |
-| `<leader> c`   | Cycle chat pane: collapsed → normal → maximized (alias: `\`) |
+| `<leader> c`   | Cycle chat pane: collapsed → normal → maximized, and focus its input when shown — `Esc` gives the keys back (alias: `\` where the tab is not typing; an editor buffer keeps `\`) |
 | `<leader> s`   | Cycle inline pty terminal: hidden → normal → maximized, state preserved (alias: `` ` ``) |
 | `<leader> p` | Profile picker: `@` = this terminal's app profile, `Enter` sets it, `Esc` cancels (also in an editor buffer; F4 > "Set app profile...", and in the HTTP tab "Set HTTP profile..." pins one for `{{KEY}}`) |
 | `!`            | Suspend kludge to `$SHELL`                          |
