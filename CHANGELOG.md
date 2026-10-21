@@ -30,6 +30,14 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **A laptop carried to a new desk spreads out.** Plugging the work
+  laptop into the home monitors for the first time took the two work
+  monitors away and brought three new ones in one change, and every
+  work workspace folded onto the leftmost remaining screen, the laptop's
+  own: windows piled on top of each other there while the big monitors
+  sat empty. Monitors that leave and monitors that arrive in the same
+  change now pair up left to right, so the work layouts land on the new
+  monitors; only what is left over folds onto the first screen.
 - **A dock is one desk change, not four.** A dock lights its monitors
   one at a time, a second or so apart, and each half-connected set was
   taken as a desk of its own: the layout was filed and restored at every

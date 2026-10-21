@@ -257,8 +257,10 @@ Unplug a monitor and the layout you had is filed under that set of
 monitors (a **desk**, see "Layouts that survive a restart"); a dock
 that lights its monitors one by one counts once, after they have been
 still for two seconds. Its
-workspaces move onto the main monitor meanwhile, unless the smaller desk
-has a saved layout of its own, which is then applied. On a desk never
+workspaces move onto the leftmost remaining monitor meanwhile, unless
+the smaller desk has a saved layout of its own, which is then applied.
+Swap one dock for another and the monitors pair up left to right: the
+layout from work's left monitor lands on home's left one. On a desk never
 saved, every app gets a workspace to itself with its windows tiled
 together, the way macOS groups windows by app: the laptop alone shows
 one app at a time, `alt+1`…`alt+9` between them, and nine is plenty.

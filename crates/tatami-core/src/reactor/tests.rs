@@ -1450,6 +1450,38 @@ fn enable_off_releases_windows_and_on_takes_them_back() {
 }
 
 #[test]
+fn a_laptop_carried_to_another_desk_spreads_its_monitors_across_the_new_ones() {
+    // The work laptop on the home dock for the first time: the two work
+    // monitors vanish and three home monitors arrive in one change. The
+    // work layouts used to fold onto the leftmost remaining screen, the
+    // laptop's own, piling every window there while the big monitors sat
+    // empty. They pair up left to right instead.
+    let (mut t, h) = setup(
+        vec![mon("lap", 0.0), mon("w1", W), mon("w2", 2.0 * W)],
+        &[
+            win("com.a", "a", 1200.0),
+            win("com.b", "b", 1300.0),
+            win("com.c", "c", 2200.0),
+        ],
+    );
+    assert_eq!(t.frame(h[2]), r(2.0 * W, 0.0, W, H));
+    t.replug(vec![
+        mon("lap", 0.0),
+        mon("h1", W),
+        mon("h2", 2.0 * W),
+        mon("h3", 3.0 * W),
+    ]);
+    assert_eq!(t.r.order.len(), 4);
+    assert_eq!(t.frame(h[0]), r(W, 0.0, 500.0, H), "w1's pair lands on h1");
+    assert_eq!(t.frame(h[1]), r(W + 500.0, 0.0, 500.0, H));
+    assert_eq!(
+        t.frame(h[2]),
+        r(2.0 * W, 0.0, W, H),
+        "w2's window lands on h2"
+    );
+}
+
+#[test]
 fn removed_monitor_merges_its_workspace_into_the_remaining_one() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0), mon("m2", W)],

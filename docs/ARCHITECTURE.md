@@ -313,8 +313,10 @@ is acted on `SCREENS_SETTLE` (2 s) after the last one, since a dock
 reports its monitors one at a time. `on_screens_changed` then
 ignores an empty screen list (display sleep), refreshes matched
 monitors, gives new ones a workspace, moves a removed monitor's
-workspaces hidden to the leftmost remaining one (per-monitor name
-clashes merge their windows), recomputes parking corners and forced
+workspaces to the monitor that arrived in the same change at the same
+rank from the left (a dock swap), else hidden to the leftmost remaining
+one (per-monitor name clashes merge their windows), recomputes parking
+corners and forced
 assignments, relays out everything, broadcasts `monitors` and marks
 the state dirty. Re-attaching a display does not bring its old
 workspaces back; a profile restore does.

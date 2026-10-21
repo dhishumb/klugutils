@@ -2160,25 +2160,40 @@ impl<P: Platform> Reactor<P> {
                 }
             }
         }
-        let removed: Vec<MonitorId> = self
+        // The monitors that left, left to right as they stood.
+        let mut gone: Vec<(f64, MonitorId)> = self
             .monitors
-            .keys()
-            .filter(|id| !seen.contains(id))
+            .iter()
+            .filter(|(id, _)| !seen.contains(id))
+            .map(|(id, m)| (m.info.frame.x, id))
             .collect();
-        for id in removed.iter() {
-            self.monitors.remove(*id);
+        gone.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, id) in &gone {
+            self.monitors.remove(id);
         }
         self.reorder_monitors();
         let layout = self.cfg.layout.default;
-        for &id in self.order.clone().iter().filter(|m| added.contains(m)) {
+        let arrived: Vec<MonitorId> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|m| added.contains(m))
+            .collect();
+        for &id in &arrived {
             self.model.add_monitor(
                 id,
                 &mut creator(&mut self.tree, &mut self.workspaces, layout),
             );
         }
+        // A dock swap: the monitors that left and the ones that arrived in
+        // the same change pair up left to right, so a laptop carried from
+        // one desk to another spreads its workspaces across the new
+        // monitors instead of piling them all onto the leftmost screen,
+        // which at home is the laptop's own. Any left over fold there.
         let fallback = self.order[0];
-        for id in removed {
-            for rh in self.model.remove_monitor(id, fallback) {
+        for (i, (_, id)) in gone.into_iter().enumerate() {
+            let into = arrived.get(i).copied().unwrap_or(fallback);
+            for rh in self.model.remove_monitor(id, into) {
                 match rh.merge_into {
                     Some(into) => self.merge_ws(rh.ws, into),
                     None => {
