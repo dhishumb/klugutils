@@ -174,6 +174,16 @@ struct DetailView {
     body: String,
     /// The body as a read-only vim viewer (`kludge_buffer::viewer`).
     pane: ViewerPane,
+    /// A row of a `MASKED` table: its masked form, and whether `r`
+    /// revealed the real value (shown in `body` then). `None` elsewhere.
+    secret: Option<Secret>,
+}
+
+/// A masked row's detail: the masked text (what the chat sees, always)
+/// and whether the real value is on screen.
+struct Secret {
+    masked: String,
+    revealed: bool,
 }
 
 impl DetailView {
@@ -182,7 +192,42 @@ impl DetailView {
             pane: ViewerPane::text(&body),
             key_label,
             body,
+            secret: None,
         }
+    }
+
+    /// A masked table's row, masked.
+    fn masked(key_label: String, masked: String) -> Self {
+        let mut d = Self::new(key_label, masked.clone());
+        d.secret = Some(Secret {
+            masked,
+            revealed: false,
+        });
+        d
+    }
+
+    /// Show `body` instead (the viewer starts over on it).
+    fn set_body(&mut self, body: String) {
+        self.pane = ViewerPane::text(&body);
+        self.body = body;
+    }
+
+    /// Back to the masked form, when revealed.
+    fn remask(&mut self) {
+        if let Some(s) = self.secret.as_mut()
+            && s.revealed
+        {
+            s.revealed = false;
+            let masked = s.masked.clone();
+            self.set_body(masked);
+        }
+    }
+
+    /// `masked` / `revealed` for a masked table's row, else nothing.
+    fn secret_state(&self) -> Option<&'static str> {
+        self.secret
+            .as_ref()
+            .map(|s| if s.revealed { "revealed" } else { "masked" })
     }
 }
 
@@ -1001,10 +1046,61 @@ impl DbTab {
             ));
             return;
         };
-        self.detail = Some(DetailView::new(
-            render_key(&key),
-            decode_value(&self.entries.tree_name, &value),
-        ));
+        let table = self.entries.tree_name.as_str();
+        let body = decode_value(table, &value);
+        self.detail = Some(if MASKED.contains(&table) {
+            DetailView::masked(render_key(&key), body)
+        } else {
+            DetailView::new(render_key(&key), body)
+        });
+    }
+
+    /// The selected entry's key (browse mode).
+    fn selected_key(&self) -> Option<Vec<u8>> {
+        let indices = self.filtered_entry_indices();
+        indices
+            .get(self.entry_cursor)
+            .and_then(|&i| self.entries.keys.get(i))
+            .cloned()
+    }
+
+    /// `r` on a masked table's row: the real value in the detail, or
+    /// back to the masked form. Whether the key was this (a masked
+    /// table's row in browse mode); anywhere else `r` stays inert. The
+    /// value goes to the viewer only - never the status line.
+    fn toggle_reveal(&mut self) -> bool {
+        if self.vector.is_some() || !MASKED.contains(&self.entries.tree_name.as_str()) {
+            return false;
+        }
+        let revealed = match self.detail.as_ref().and_then(|d| d.secret.as_ref()) {
+            Some(s) => s.revealed,
+            None => return false,
+        };
+        if revealed {
+            self.remask();
+            return true;
+        }
+        let value = self
+            .selected_key()
+            .and_then(|k| self.kv.get(&self.entries.tree_name, &k).ok().flatten());
+        let Some(value) = value else {
+            self.last_status = Some("r: the row is gone".into());
+            return true;
+        };
+        if let Some(d) = self.detail.as_mut() {
+            d.set_body(decode_plain(&value));
+            if let Some(s) = d.secret.as_mut() {
+                s.revealed = true;
+            }
+        }
+        true
+    }
+
+    /// A revealed row goes back to masked (the detail was left).
+    fn remask(&mut self) {
+        if let Some(d) = self.detail.as_mut() {
+            d.remask();
+        }
     }
 
     fn jump_to_focused_chunk(&mut self) {
@@ -1236,8 +1332,13 @@ impl DbTab {
             return;
         };
         let v = &d.pane.view;
+        // A masked table's row says which form is shown (and copied).
+        let state = d
+            .secret_state()
+            .map(|s| format!(" {s} "))
+            .unwrap_or_default();
         let title = format!(
-            " {}  L{}/{} {} ",
+            " {}  L{}/{} {} {state}",
             d.key_label,
             v.cursor + 1,
             d.pane.doc.lines(),
@@ -1260,8 +1361,11 @@ impl DbTab {
             match key.code {
                 KeyCode::Char('h') | KeyCode::Left if d.pane.at_left_edge() => {
                     self.focus = Pane::Entries;
+                    self.remask();
                     return true;
                 }
+                // Not in the viewer vocabulary: a masked row's reveal.
+                KeyCode::Char('r') if d.secret.is_some() => return self.toggle_reveal(),
                 KeyCode::Enter => {
                     self.start_edit();
                     return true;
@@ -1277,6 +1381,7 @@ impl DbTab {
                 if key.code == KeyCode::Esc {
                     if d.pane.view.search.take().is_none() {
                         self.focus = Pane::Entries;
+                        self.remask();
                     }
                     return true;
                 }
@@ -1325,13 +1430,25 @@ impl DbTab {
             }
             None => {}
         }
-        match self.focus {
-            Pane::Trees => "j/k move  Enter open  D drop  C compact  / filter  v search  ? help",
-            Pane::Entries => {
+        let secret = self.detail.as_ref().and_then(DetailView::secret_state);
+        match (self.focus, secret) {
+            (Pane::Trees, _) => {
+                "j/k move  Enter open  D drop  C compact  / filter  v search  ? help"
+            }
+            (Pane::Entries, None) => {
                 "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
             }
-            Pane::Detail => {
+            (Pane::Entries, Some(_)) => {
+                "j/k move  Enter open  r reveal  e edit  d delete  D drop  C compact  / filter  ? help"
+            }
+            (Pane::Detail, None) => {
                 "vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help"
+            }
+            (Pane::Detail, Some("revealed")) => {
+                "revealed  r mask  vim keys (read-only)  v/V y copy  / search  h back  F1 help"
+            }
+            (Pane::Detail, Some(_)) => {
+                "masked  r reveal  vim keys (read-only)  v/V y copy  / search  h back  F1 help"
             }
         }
     }
@@ -1401,6 +1518,11 @@ impl Tab for DbTab {
 
     fn name(&self) -> &str {
         "DB"
+    }
+
+    /// A detached session: a revealed secret goes back to masked.
+    fn shed_caches(&mut self) {
+        self.remask();
     }
 
     /// Merge key pages and vector-search results here, every loop —
@@ -1612,7 +1734,18 @@ impl Tab for DbTab {
                 (false, Pane::Entries) => self.focus = Pane::Detail,
                 (false, Pane::Detail) => {}
             },
+            // A masked table's row: its detail, revealed. Elsewhere inert.
+            KeyCode::Char('r') if self.focus == Pane::Entries => {
+                let masked = self.detail.as_ref().is_some_and(|d| d.secret.is_some());
+                if masked && self.toggle_reveal() {
+                    self.focus = Pane::Detail;
+                }
+            }
             _ => {}
+        }
+        // A reveal lasts while its detail has the keys.
+        if self.focus != Pane::Detail {
+            self.remask();
         }
     }
 
@@ -1631,6 +1764,7 @@ impl Tab for DbTab {
             ("Enter (vec)", "open in editor"),
             ("R", "refresh"),
             ("e", "edit row (:w saves)"),
+            ("r", "reveal a secret row"),
             ("d", "delete row (confirm)"),
             ("D", "drop table (type its name)"),
             ("C", "compact table"),
@@ -1682,6 +1816,10 @@ impl Tab for DbTab {
                         "Esc / :q / :q!",
                         "Close the editor (a clean one; :q! discards edits)",
                     ),
+                    (
+                        "r (Entries / Detail)",
+                        "Reveal / re-mask a secret row's values (cloud/creds, cloud/valkey, http/oauth_tokens): masked, strings show as ******** with the shape and expiry; revealed, the real JSON to copy (v V y Y); leaving the detail re-masks",
+                    ),
                 ],
             },
             HelpSection {
@@ -1721,9 +1859,12 @@ impl Tab for DbTab {
         }
         let mut attachments: Vec<Attachment> = Vec::new();
         if let Some(d) = self.detail.as_ref() {
+            // A revealed secret stays on the screen: the chat gets the
+            // masked form.
+            let body = d.secret.as_ref().map_or(&d.body, |s| &s.masked);
             attachments.push(Attachment::Text {
                 label: format!("db entry: {}", d.key_label),
-                body: d.body.clone(),
+                body: body.clone(),
             });
         }
         Some(ChatContext {
@@ -1845,17 +1986,156 @@ fn render_key(key: &[u8]) -> String {
 }
 
 fn decode_value(tree_name: &str, value: &[u8]) -> String {
+    decode_value_at(tree_name, value, unix_now())
+}
+
+/// [`decode_value`] at `now` (unix seconds): a masked table's value is
+/// [`mask_secret`]ed, any other decodes as it is.
+fn decode_value_at(tree_name: &str, value: &[u8], now: i64) -> String {
     if MASKED.contains(&tree_name) {
-        let how = if tree_name == kludge_storage::HTTP_OAUTH_TOKENS_TABLE {
-            "`o` on the request in the HTTP tab clears it"
-        } else {
-            "`kludge cloud logout` removes it"
-        };
-        return format!(
-            "{MASKED_VALUE}\n\n(secret: {} bytes, not shown; {how})",
-            value.len()
-        );
+        return mask_secret(tree_name, value, now);
     }
+    decode_plain(value)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The note under a masked table's value: how to see it, how it goes.
+fn secret_note(tree_name: &str) -> &'static str {
+    if tree_name == kludge_storage::HTTP_OAUTH_TOKENS_TABLE {
+        "secret: r reveals, o on the request in the HTTP tab clears it"
+    } else if tree_name == kludge_storage::CLOUD_VALKEY_TABLE {
+        "secret: r reveals, kludge cloud valkey rm removes it"
+    } else {
+        "secret: r reveals, kludge cloud logout removes it"
+    }
+}
+
+/// A secret table's value with no secret in it: JSON keeps its shape
+/// (keys, numbers, booleans, null) with every string `********` and
+/// the timestamps explained against `now`; anything else is the mask
+/// and its size. Then a blank line and the note.
+fn mask_secret(tree_name: &str, value: &[u8], now: i64) -> String {
+    let note = secret_note(tree_name);
+    match serde_json::from_slice::<serde_json::Value>(value) {
+        Ok(v) => format!("{}\n\n({note})", masked_json(&v, now)),
+        Err(_) => format!("{MASKED_VALUE}\n\n({note}; {} bytes)", value.len()),
+    }
+}
+
+/// Integer fields read as unix seconds (when they look like a date).
+const TIME_FIELDS: [&str; 4] = ["expires_at", "fetched_at", "expiry", "expires"];
+
+/// `v` pretty-printed (2 spaces) with every string `********`; a
+/// [`TIME_FIELDS`] value gets a `// exp in 52m` / `// 7m ago` comment.
+fn masked_json(v: &serde_json::Value, now: i64) -> String {
+    let mut lines: Vec<(String, Option<String>)> = Vec::new();
+    mask_lines(v, String::new(), 0, None, now, &mut lines);
+    lines
+        .into_iter()
+        .map(|(text, comment)| match comment {
+            Some(c) => format!("{text} // {c}"),
+            None => text,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Push `v`'s lines (each `(text, comment)`), the first after `head`
+/// (the indent and `"key": `); `field` is the key it sits under.
+fn mask_lines(
+    v: &serde_json::Value,
+    head: String,
+    depth: usize,
+    field: Option<&str>,
+    now: i64,
+    out: &mut Vec<(String, Option<String>)>,
+) {
+    use serde_json::Value;
+    let pad = |d: usize| "  ".repeat(d);
+    // The children's lines, commas between them.
+    let children = |items: Vec<(String, Option<&str>, &Value)>,
+                    out: &mut Vec<(String, Option<String>)>| {
+        let n = items.len();
+        for (i, (h, f, child)) in items.into_iter().enumerate() {
+            mask_lines(child, h, depth + 1, f, now, out);
+            if i + 1 < n
+                && let Some(last) = out.last_mut()
+            {
+                last.0.push(',');
+            }
+        }
+    };
+    match v {
+        Value::Object(map) if map.is_empty() => out.push((format!("{head}{{}}"), None)),
+        Value::Array(a) if a.is_empty() => out.push((format!("{head}[]"), None)),
+        Value::Object(map) => {
+            out.push((format!("{head}{{"), None));
+            let items = map
+                .iter()
+                .map(|(k, c)| {
+                    let key = serde_json::to_string(k).unwrap_or_default();
+                    (format!("{}{key}: ", pad(depth + 1)), Some(k.as_str()), c)
+                })
+                .collect();
+            children(items, out);
+            out.push((format!("{}}}", pad(depth)), None));
+        }
+        Value::Array(a) => {
+            out.push((format!("{head}["), None));
+            let items = a.iter().map(|c| (pad(depth + 1), None, c)).collect();
+            children(items, out);
+            out.push((format!("{}]", pad(depth)), None));
+        }
+        Value::String(_) => out.push((format!("{head}\"{MASKED_VALUE}\""), None)),
+        Value::Number(n) => {
+            let comment = field
+                .filter(|f| TIME_FIELDS.contains(f))
+                .and_then(|f| n.as_i64().map(|t| (f, t)))
+                .filter(|(_, t)| (1_000_000_000..=100_000_000_000).contains(t))
+                .map(|(f, t)| time_comment(f, t, now));
+            out.push((format!("{head}{n}"), comment));
+        }
+        Value::Bool(b) => out.push((format!("{head}{b}"), None)),
+        Value::Null => out.push((format!("{head}null"), None)),
+    }
+}
+
+/// `exp in 52m` / `expired 3m ago` for an expiry, `7m ago` / `in 2m`
+/// for `fetched_at`.
+fn time_comment(field: &str, t: i64, now: i64) -> String {
+    let d = t - now;
+    match (field == "fetched_at", d > 0) {
+        (false, true) => format!("exp in {}", span(d)),
+        (false, false) => format!("expired {} ago", span(-d)),
+        (true, true) => format!("in {}", span(d)),
+        (true, false) => format!("{} ago", span(-d)),
+    }
+}
+
+/// `45s`, `52m`, `2h 5m`, `3d 4h`.
+fn span(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3_600 => format!("{}m", s / 60),
+        3_600..86_400 => match (s / 3_600, s % 3_600 / 60) {
+            (h, 0) => format!("{h}h"),
+            (h, m) => format!("{h}h {m}m"),
+        },
+        _ => match (s / 86_400, s % 86_400 / 3_600) {
+            (d, 0) => format!("{d}d"),
+            (d, h) => format!("{d}d {h}h"),
+        },
+    }
+}
+
+/// A value as it is: pretty JSON, else text, else a hex preview.
+fn decode_plain(value: &[u8]) -> String {
     // Try JSON first — the bulk of kludge's persisted state is JSON.
     // Pretty-print it for readability.
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(value)
@@ -1897,6 +2177,130 @@ fn hex_preview(bytes: &[u8], max: usize) -> String {
         out.push_str(&format!("... ({} more bytes)\n", bytes.len() - take));
     }
     out
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    use kludge_storage::{CLOUD_CREDS_TABLE, HTTP_OAUTH_TOKENS_TABLE};
+
+    const EXP: i64 = 1_792_345_678;
+    const NOW: i64 = EXP - 52 * 60;
+
+    /// An OAuth token row: the shape, `********` for each string, the
+    /// expiry and fetch times explained, the note.
+    #[test]
+    fn an_oauth_token_shows_its_shape_and_times() {
+        let fetched = NOW - 7 * 60;
+        let raw = format!(
+            r#"{{"access_token":"at-SECRET-1","expires_at":{EXP},"fetched_at":{fetched},"refresh_token":"rt-SECRET-2"}}"#
+        );
+        let out = mask_secret(HTTP_OAUTH_TOKENS_TABLE, raw.as_bytes(), NOW);
+        assert_eq!(
+            out,
+            format!(
+                "{{\n  \"access_token\": \"********\",\n  \"expires_at\": {EXP}, // exp in 52m\n  \"fetched_at\": {fetched}, // 7m ago\n  \"refresh_token\": \"********\"\n}}\n\n(secret: r reveals, o on the request in the HTTP tab clears it)"
+            )
+        );
+        assert!(!out.contains("SECRET"));
+        // Through the table check, at a given time.
+        assert_eq!(
+            decode_value_at(HTTP_OAUTH_TOKENS_TABLE, raw.as_bytes(), NOW),
+            out
+        );
+        assert_eq!(
+            decode_value_at("t", raw.as_bytes(), NOW),
+            decode_plain(raw.as_bytes())
+        );
+    }
+
+    /// Nested objects and arrays recurse; strings anywhere are masked,
+    /// numbers / booleans / null stay; the layout is serde_json's pretty
+    /// one with the strings swapped.
+    #[test]
+    fn nested_json_masks_every_string() {
+        let raw = br#"{"a":[1,"x-SECRET",{"b":"y-SECRET","c":false}],"d":null,"e":{},"f":[],"g":{"h":[["i-SECRET"]],"n":2.5}}"#;
+        let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let got = masked_json(&v, NOW);
+        assert!(!got.contains("SECRET"), "{got}");
+        fn swap(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::String(s) => *s = MASKED_VALUE.into(),
+                serde_json::Value::Array(a) => a.iter_mut().for_each(swap),
+                serde_json::Value::Object(m) => m.values_mut().for_each(swap),
+                _ => {}
+            }
+        }
+        let mut want = v.clone();
+        swap(&mut want);
+        assert_eq!(got, serde_json::to_string_pretty(&want).unwrap());
+        assert!(got.contains("\"c\": false") && got.contains("\"d\": null"));
+        assert!(got.contains("\"n\": 2.5") && got.contains("\"e\": {}"));
+        // A bare string is masked too.
+        assert_eq!(
+            masked_json(&serde_json::json!("SECRET"), NOW),
+            "\"********\""
+        );
+    }
+
+    /// Future, past and not-a-timestamp numbers.
+    #[test]
+    fn expiry_comments_only_for_timestamps() {
+        let (past, old, later, soon) = (
+            NOW - 180,
+            NOW - (3 * 86_400 + 4 * 3_600),
+            NOW + 2 * 3_600 + 5 * 60,
+            NOW + 120,
+        );
+        let raw = format!(
+            r#"{{"a_expires_at":{EXP},"expired":{{"expires_at":{past}}},"expires":{old},"expiry":{later},"fetched_at":{soon},"float":{{"expires_at":1792345678.5}},"small":{{"expires_at":3600}},"str":{{"expires_at":"{EXP}"}}}}"#,
+        );
+        let out = mask_secret(CLOUD_CREDS_TABLE, raw.as_bytes(), NOW);
+        for want in [
+            // Not one of the fields: no comment.
+            format!("\"a_expires_at\": {EXP},\n"),
+            format!("\"expires_at\": {past} // expired 3m ago\n"),
+            format!("\"expires\": {old}, // expired 3d 4h ago\n"),
+            format!("\"expiry\": {later}, // exp in 2h 5m\n"),
+            format!("\"fetched_at\": {soon}, // in 2m\n"),
+            // Not a timestamp: a float, too small, a string.
+            "\"expires_at\": 1792345678.5\n".to_string(),
+            "\"expires_at\": 3600\n".to_string(),
+            "\"expires_at\": \"********\"\n".to_string(),
+        ] {
+            assert!(out.contains(&want), "{want} in {out}");
+        }
+        assert_eq!(out.matches("//").count(), 4, "{out}");
+        assert!(out.ends_with("\n\n(secret: r reveals, kludge cloud logout removes it)"));
+    }
+
+    /// A value that is not JSON: the old one-line mask with its size.
+    #[test]
+    fn non_json_is_the_mask_and_its_size() {
+        assert_eq!(
+            mask_secret(CLOUD_CREDS_TABLE, b"plain-SECRET", NOW),
+            "********\n\n(secret: r reveals, kludge cloud logout removes it; 12 bytes)"
+        );
+        let out = mask_secret(kludge_storage::CLOUD_VALKEY_TABLE, &[0xff, 0, 1], NOW);
+        assert!(out.starts_with("********\n\n(secret: r reveals, kludge cloud valkey rm"));
+    }
+
+    #[test]
+    fn spans_read_like_a_clock() {
+        for (s, want) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (3_599, "59m"),
+            (3_600, "1h"),
+            (3_660, "1h 1m"),
+            (86_400, "1d"),
+            (90_000, "1d 1h"),
+        ] {
+            assert_eq!(span(s), want);
+        }
+        assert_eq!(time_comment("expires_at", NOW, NOW), "expired 0s ago");
+    }
 }
 
 fn pane_block(title: &str, focused: bool) -> Block<'static> {
@@ -2535,6 +2939,140 @@ mod write_tests {
         keys(&mut t, "0h");
         assert!(t.focus == Pane::Entries);
     }
+
+    /// An `http/oauth_tokens` row (the HTTP tab's `CachedToken` shape)
+    /// over a store, the tab's registers in memory.
+    fn oauth_tab(rt: &tokio::runtime::Runtime) -> (DbTab, Registers, String) {
+        let now = unix_now();
+        let raw = format!(
+            r#"{{"access_token":"at-SECRET-xyz","refresh_token":"rt-SECRET-abc","expires_at":{},"fetched_at":{}}}"#,
+            now + 3_000,
+            now - 60
+        );
+        let table = kludge_storage::HTTP_OAUTH_TOKENS_TABLE;
+        let kv = Arc::new(RecKv::with(&[(table, &["preset-1", "preset-2"])]));
+        kv.put(table, b"preset-1", raw.as_bytes()).unwrap();
+        let mut t = tab(rt, kv);
+        let regs = Registers::in_memory();
+        t.set_registers(regs.clone());
+        (t, regs, raw)
+    }
+
+    /// No byte of a secret on screen, in the status line or what the
+    /// chat would get.
+    fn assert_masked(t: &mut DbTab) {
+        let s = screen(t);
+        assert!(!s.contains("SECRET"), "{s}");
+        assert!(s.contains("********") && s.contains("exp in"), "{s}");
+        assert!(!format!("{:?}", t.last_status).contains("SECRET"));
+        assert_chat_masked(t);
+    }
+
+    fn assert_chat_masked(t: &DbTab) {
+        for a in t.chat_context().map(|c| c.attachments).unwrap_or_default() {
+            if let Attachment::Text { body, .. } = a {
+                assert!(!body.contains("SECRET"), "{body}");
+            }
+        }
+    }
+
+    /// The owner's ask: a stored OAuth token shows masked (its shape and
+    /// expiry), `r` reveals it, `Y` copies the real JSON, `r` again /
+    /// leaving the detail masks it; `r` in the entries opens it revealed.
+    #[test]
+    fn r_reveals_a_masked_row_while_its_detail_is_open() {
+        let rt = rt();
+        let (mut t, regs, raw) = oauth_tab(&rt);
+        keys(&mut t, "\n\n");
+        assert!(t.focus == Pane::Detail);
+        assert_masked(&mut t);
+        let s = screen(&mut t);
+        assert!(s.contains(" masked ") && s.contains("r reveal"), "{s}");
+        // `r`: the real value, the title says so; nothing leaks.
+        key(&mut t, 'r');
+        let s = screen(&mut t);
+        assert!(
+            s.contains("at-SECRET-xyz") && s.contains("rt-SECRET-abc"),
+            "{s}"
+        );
+        assert!(s.contains(" revealed ") && s.contains("r mask"), "{s}");
+        assert!(!format!("{:?}", t.last_status).contains("SECRET"));
+        assert_chat_masked(&t);
+        // `Y`: the whole revealed JSON, as it decodes.
+        key(&mut t, 'Y');
+        assert_eq!(regs.get(None), decode_plain(raw.as_bytes()));
+        assert!(regs.get(None).contains("at-SECRET-xyz"));
+        assert!(!format!("{:?}", t.last_status).contains("SECRET"));
+        // `V y` copies a revealed line.
+        keys(&mut t, "ggjVy");
+        assert!(
+            regs.get(None).contains("at-SECRET-xyz"),
+            "{}",
+            regs.get(None)
+        );
+        // `r` again: masked.
+        key(&mut t, 'r');
+        assert_masked(&mut t);
+        // Revealed, then `Esc` back to the entries: masked; `Enter` opens
+        // it masked.
+        key(&mut t, 'r');
+        assert!(screen(&mut t).contains("at-SECRET-xyz"));
+        key(&mut t, '\x1b');
+        assert!(t.focus == Pane::Entries);
+        assert_masked(&mut t);
+        key(&mut t, '\n');
+        assert!(t.focus == Pane::Detail);
+        assert_masked(&mut t);
+        // `h` at column 0 leaves it too.
+        keys(&mut t, "r0h");
+        assert!(t.focus == Pane::Entries);
+        assert_masked(&mut t);
+        // `r` in the entries: the detail, already revealed.
+        key(&mut t, 'r');
+        assert!(t.focus == Pane::Detail);
+        assert!(screen(&mut t).contains("at-SECRET-xyz"));
+        // Moving to another entry (through the entries) masks.
+        keys(&mut t, "\x1bj");
+        assert!(t.detail.as_ref().unwrap().body.starts_with("{"));
+        assert!(!screen(&mut t).contains("SECRET"));
+        keys(&mut t, "k");
+        assert_masked(&mut t);
+        // Edit stays refused on the table, revealed or not.
+        keys(&mut t, "\nr\n");
+        assert!(t.edit.is_none());
+        assert!(
+            t.last_status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("not editable: secret OAuth tokens")),
+            "{:?}",
+            t.last_status
+        );
+        // A detached session's shed masks it.
+        t.shed_caches();
+        assert_masked(&mut t);
+    }
+
+    /// `r` on a table that is not masked does nothing, in either pane.
+    #[test]
+    fn r_on_a_plain_table_changes_nothing() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k1"])]));
+        let mut t = tab(&rt, kv);
+        key(&mut t, '\n');
+        let before = t.detail.as_ref().unwrap().body.clone();
+        key(&mut t, 'r');
+        assert!(t.focus == Pane::Entries, "r opened nothing");
+        key(&mut t, '\n');
+        key(&mut t, 'r');
+        assert!(t.focus == Pane::Detail);
+        let d = t.detail.as_ref().unwrap();
+        assert!(d.secret.is_none());
+        assert_eq!(d.body, before);
+        assert_eq!(d.pane.doc.text, before);
+        assert!(t.last_status.is_none(), "{:?}", t.last_status);
+        let s = screen(&mut t);
+        assert!(!s.contains("masked") && !s.contains("revealed"), "{s}");
+    }
     /// The footer row names the keys from every pane and prompt, and
     /// says `F1` (not `?`) while a prompt is typing.
     #[test]
@@ -2612,6 +3150,7 @@ mod write_tests {
             "/",
             "v",
             "M (browse)",
+            "r (Entries / Detail)",
             "?",
         ] {
             assert!(
@@ -2986,6 +3525,11 @@ const DB_ENTRIES_HERE: &[kludge_tab_api::HereKey] = &[
     ("D / C", "drop / compact", "Drop / compact the table"),
     ("/", "filter", "Prefix filter on the keys"),
     ("M", "more", "Load the next 100 keys"),
+    (
+        "r",
+        "reveal",
+        "Reveal / re-mask a secret row's values (cloud/creds, http/oauth_tokens)",
+    ),
 ];
 
 const DB_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
@@ -3017,6 +3561,11 @@ const DB_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
         "Edit the row's text (JSON pretty); :w saves through its owner",
     ),
     ("D / C", "drop / compact", "Drop / compact the table"),
+    (
+        "r",
+        "reveal",
+        "Reveal / re-mask a secret row's values (cloud/creds, http/oauth_tokens)",
+    ),
 ];
 
 const DB_DETAIL_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[

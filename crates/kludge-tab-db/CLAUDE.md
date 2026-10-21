@@ -36,6 +36,48 @@ shows the payload (the embedding is not shown). `e` is still refused
 for both (see the row editor), `d` deletes a row (a note leaves the
 full-text index with it).
 
+## Masked tables (`r` reveals)
+
+`kludge_storage::MASKED_TABLES` (`cloud/creds`, `cloud/valkey`,
+`http/oauth_tokens`) list their keys and counts, but the Detail shows
+the **shape, not the secrets**: `decode_value_at(table, value, now)`
+(`decode_value` passes the clock) -> `mask_secret` -> `masked_json`,
+pure: the JSON pretty-printed (2 spaces, serde_json's layout) with every
+string value `"********"` - numbers, booleans, null shown, objects /
+arrays recursed, keys kept. An integer under `expires_at` / `fetched_at`
+/ `expiry` / `expires` between 10^9 and 10^11 (unix seconds) gets a
+comment on its line: `"expires_at": 1792345678, // exp in 52m` /
+`// expired 3m ago`, `"fetched_at": ..., // 7m ago` (`time_comment`,
+`span`). Then a blank line and the note (`secret_note`): `(secret: r
+reveals, o on the request in the HTTP tab clears it)` for
+`http/oauth_tokens`, `... kludge cloud valkey rm removes it` for
+`cloud/valkey`, `... kludge cloud logout removes it` for `cloud/creds`.
+A value that is not JSON is `********` and the note with its byte count.
+No byte of a string value is in the masked text.
+
+`r` reveals: in the Detail of a masked row (`DetailView::secret`, a
+`Secret { masked, revealed }`) it swaps the body for the real value
+(`decode_plain`, read from the store again: pretty JSON, else text,
+else hex) and back; in the Entries pane it opens the detail already
+revealed (`toggle_reveal`). The revealed body is the plain JSON with no
+note, so `Y` / `v` / `V` + `y` copy exactly the value; the state is in
+the detail's title (` key  L1/6 read-only  masked ` / `revealed`) and
+the footer (`masked  r reveal ...` / `revealed  r mask ...`). A reveal
+lasts while that detail has the keys: `h` at column 0 / `Esc` / any
+key that leaves the Detail (`handle_event` re-masks whenever focus is
+not on it), moving to another entry (a new `DetailView`), a reload, and
+`shed_caches` (a detached session) all mask it. `r` is handled before
+the viewer sees it, and only on a masked row; elsewhere it stays inert
+(it is not in `viewer::EDIT_KEYS`). The revealed text goes to the
+screen and the registers only: `chat_context` attaches `Secret::masked`,
+nothing reaches `last_status` or a log, nothing is written. `e` /
+`Enter` stay refused on `cloud/creds` / `http/oauth_tokens`
+(`refused_table`). Tests: `mask_tests` (shape, nesting, the expiry
+comments, non-JSON, `span`), `write_tests::r_reveals_a_masked_row_while_its_detail_is_open`,
+`r_on_a_plain_table_changes_nothing`,
+`poll_tests::stored_cloud_credentials_are_masked`; the glyph guard's
+`db:detail-masked` / `db:detail-revealed`.
+
 ## Keybindings
 
 | Key            | Action                                  |
@@ -56,6 +98,7 @@ full-text index with it).
 | `D`            | Drop the focused table: a `Form` wanting its name typed (rows), a y/n (empty); `PROTECTED` (`config/docs`, `env/profiles`) refused with a pointer to `kludge db drop --force` |
 | `C`            | Compact the focused table (`KvStore::compact`) |
 | `e` (Entries) / `Enter` (Detail) | Edit the row's text in the vim buffer (below) |
+| `r` (Entries / Detail) | A masked table's row (`cloud/creds`, `cloud/valkey`, `http/oauth_tokens`): reveal / re-mask its values; from Entries the detail opens revealed. Inert elsewhere |
 | Detail pane    | A read-only vim viewer over the value (below): motions, counts, `v` / `V` + `y`, `yy`, `Y`, `/` `?` `n` `N`, `za` / `zM` / `zR`; `h` at column 0 / `Esc` back to Entries |
 
 ## The Detail pane is a vim viewer
@@ -84,8 +127,9 @@ footer), per pane and prompt:
 | State | Footer |
 | ----- | ------ |
 | Trees | `j/k move  Enter open  D drop  C compact  / filter  v search  ? help` |
-| Entries | `j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help` |
+| Entries | `j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help` (a masked table: `r reveal` after `Enter open`) |
 | Detail | `vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help` |
+| Detail, masked row | `masked  r reveal  vim keys (read-only)  v/V y copy  / search  h back  F1 help` (`revealed  r mask ...` once revealed) |
 | Detail `/` typing | `type to search the value  Enter search  Esc cancel  F1 help` |
 | `e` row editor | `:w save  :wq save + close  :q close  :q! discard  Esc close (clean)  F1 help` |
 | vector results | `j/k move  Enter open in Editor  M more  Esc close  ? help` |

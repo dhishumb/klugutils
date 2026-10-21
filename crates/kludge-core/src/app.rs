@@ -4953,6 +4953,59 @@ mod glyph_guard_tests {
             );
             out.push(("db:filter-footer".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
+            // A stored OAuth token (the HTTP tab's cache): its detail
+            // masked - the shape, `********`, the expiry - then revealed
+            // with `r`.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let token = format!(
+                r#"{{"access_token":"guard-at-token","refresh_token":"guard-rt-token","expires_at":{},"fetched_at":{}}}"#,
+                now + 3_000,
+                now - 60
+            );
+            app.services
+                .kv
+                .put(
+                    kludge_storage::HTTP_OAUTH_TOKENS_TABLE,
+                    b"guard-preset",
+                    token.as_bytes(),
+                )
+                .unwrap();
+            press(&mut app, KeyCode::Char('R'), NONE);
+            press(&mut app, KeyCode::Char('h'), NONE);
+            press(&mut app, KeyCode::Char('g'), NONE);
+            for _ in 0..64 {
+                if screen_text(&snapshot(&mut app, W, H)).contains(" http/oauth_tokens ") {
+                    break;
+                }
+                press(&mut app, KeyCode::Char('j'), NONE);
+            }
+            let _ = settle(&mut app, 3, |t| {
+                t.contains(" http/oauth_tokens  | 1 entries")
+            });
+            press(&mut app, KeyCode::Char('l'), NONE);
+            press(&mut app, KeyCode::Char('l'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("\"access_token\": \"********\"")
+                    && t.contains("exp in")
+                    && t.contains(" masked ")
+                    && !t.contains("guard-at-token"),
+                "{t}"
+            );
+            out.push(("db:detail-masked".into(), buf));
+            press(&mut app, KeyCode::Char('r'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("guard-at-token") && t.contains(" revealed "),
+                "{t}"
+            );
+            out.push(("db:detail-revealed".into(), buf));
+            // Back to the entries (masked again): digits switch views.
+            press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Char('1'), NONE);
         }
 
