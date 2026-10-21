@@ -6,6 +6,87 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.6.0] — 2026-10-21
+
+**5.6.0** (minor): ACP agents (Copilot, claude-code-acp, aider) speak
+newline-delimited JSON-RPC, as the protocol says - the old
+`Content-Length` framing left `initialize` hanging on both sides. OAuth
+preset tokens are reused on `f` too, and the Auth row shows the cached
+token's expiry after a restart. The DB view reveals a masked row (`r`)
+so a stored token can be read and copied. Opening the chat gives it
+the keys, the editor's `gcc` / `gc{motion}` know every file type the
+owner works in, and stage all works from the Git review view.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.6.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** No store, index
+or config change; a token cached by 5.5 is reused as it is.
+
+### Fixed
+
+- **ACP transport** (`kludge-agents`): each JSON-RPC message is one
+  compact JSON value and a `\n`, in both directions; blank lines and
+  lines that are not JSON on the agent's stdout (a startup banner) are
+  skipped instead of ending the session. `copilot --acp` (CLI 1.0.101)
+  completes `initialize` and `session/new` with it; the old LSP-style
+  `Content-Length` framing never did. `docs/AGENTS.md` and the config
+  guide say so.
+- **OAuth preset tokens are reused on `f` too** (`kludge-tab-http`): a
+  send, a runner run, `kludge http run` and a second session already
+  took the cached token while it had more than 30 s left; `f` did not -
+  it minted a new one on every press. Now `f` says `preset X: token
+  cached (exp in 52m)` and fetches only past the margin; `o` then `f`
+  forces a new one. The Auth preset row and the Headers `Authorization`
+  row read the expiry from the store when this session has not fetched
+  yet (one KV read per token generation, about 15 us), so a token
+  cached before a restart shows as cached instead of as nothing.
+- **Opening the chat gives it the keys** (`kludge-core`): `<leader> c`
+  from an editor buffer showed the pane and left the keys in the
+  buffer, and its title said `chat (i)` - insert mode there. Now
+  showing the chat (`<leader> c`, `\` where the tab is not typing, the
+  palette, keymap `chat.cycle`) focuses its input, Normal and
+  Maximized alike; collapsing gives the keys back, so does `Esc`. The
+  unfocused title names the chord that works everywhere: `chat (Space
+  i)`. `<leader> i`, a user `F2 = chat.focus` from insert mode and the
+  prompt after a finished turn were already right.
+- **Comments in the editor** (`kludge-buffer`, `kludge-tab-editor`):
+  `gcc` / `3gcc` / `gc{motion}` / visual `gc` were right for Python,
+  JS, Rust, YAML, TOML and shell at every level (buffer, tab, shell);
+  what failed was the file type. Groovy (`.groovy`, `.gradle`,
+  `Jenkinsfile`), `.env`, `.gitignore`, `Containerfile`, C++, Kotlin,
+  PowerShell, CMake, Julia, GraphQL, JSON5 and more had no comment
+  style, so nothing happened - and the `no comment syntax` message sat
+  behind the path on the modeline, cut off under the daemon's long
+  absolute paths. Now `comment::style_for_path` resolves the grammar's
+  scope (case-insensitive, prefix at a `.`), then the extension, then
+  the file name (`Jenkinsfile*` `//`; `Dockerfile*`, `Makefile`,
+  `.env*`, `.bashrc`... `#`); the status reads `no comment syntax for
+  <name>`; and a modeline wider than the pane shortens its path from
+  the left (`...tail`) so the status stays visible.
+- **Stage all in the Git tab** (`kludge-tab-git`): the Status pane's
+  `+` / `U` were right through every shell layer, with or without a
+  SHIFT tag. What had no stage-all was the full-tab review view
+  (`Enter` on a Status file), which staged hunk by hunk only: now its
+  file list takes `s` / `u` for the whole file under the cursor and
+  `+` / `U` stage / unstage everything from either column, the review
+  re-lists on the same file and the Status pane refreshes; a review
+  over a commit, range, stash or PR says `staging works on work-tree
+  reviews only`. `U` in a repo with no commit yet failed (`restore
+  --staged` and `reset HEAD` need a HEAD) - `rm --cached` is the third
+  fallback. `+` reports `staged all (N files)`; a `=` arriving with
+  SHIFT counts as `+`.
+
+### Changed
+
+- **DB view** (`kludge-tab-db`): a masked table's row (`cloud/creds`,
+  `cloud/valkey`, `http/oauth_tokens`) shows its JSON with every string
+  `********` and the timestamps explained (`// exp in 52m`, `// 7m
+  ago`); `r` reveals the values and re-masks, from the entries list
+  too, for as long as that detail is open, so `y` / `Y` copy the token.
+  The title says `masked` / `revealed`; the chat context stays masked;
+  editing stays refused.
+
 ## [5.5.0] — 2026-10-17
 
 **5.5.0** (minor): the workspace search modal's Semantic mode becomes
