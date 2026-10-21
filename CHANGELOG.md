@@ -15,7 +15,9 @@ All notable changes to tatami will be documented here. Format adapted from
   default = "h_tiles"` for i3's equal columns, `[workspaces] new_window
   = "own-workspace"` for a workspace per new window. `[layout] attach =
   "stack"` keeps the master and puts a new window atop the stack
-  instead. A config that names these settings is unaffected.
+  instead. `scripts/install.sh` moves a config whose lines still carry
+  the template's own comment along with the defaults; a line you
+  rewrote is a choice and stays.
 
 - **Desks look after themselves.** The menu's Profiles section listed
   every desk as `Default · <monitors>`, so a week of docking showed
