@@ -50,7 +50,8 @@ attachments─┤              │
 ## Decisions (locked in)
 
 1. **ACP wire format** — shim per agent that translates to a kludge-internal
-   `AgentEvent` stream. Generic ACP transport (JSON-RPC 2.0, LSP-style
+   `AgentEvent` stream. Generic ACP transport (newline-delimited JSON-RPC
+   2.0 over stdio: one compact JSON value per line, not LSP's
    `Content-Length` framing) lives in `agents::acp`; per-agent shims live
    alongside (`agents::shims::*`).
 2. **Router default** — `mode = "rules"` with `default_routing = "auto"`.
@@ -199,7 +200,8 @@ pub enum UserMsg {
 }
 ```
 
-ACP transport (JSON-RPC 2.0 + Content-Length framing) lives in
+ACP transport (newline-delimited JSON-RPC 2.0: one JSON value per `\n`-ended
+line, no embedded newline) lives in
 `agents::acp::AcpClient`. Per-agent shims map kludge events to whatever the
 specific agent emits.
 
@@ -228,7 +230,8 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
   echoed back so we exercise the streaming path end-to-end.
 
 ### Phase 1 — single ACP agent (DONE)
-- Generic `AcpClient` (Content-Length framing, JSON-RPC 2.0).
+- Generic `AcpClient` (newline-delimited JSON-RPC 2.0; the first cut used
+  LSP's `Content-Length` framing, which ACP agents do not speak - fixed after 5.5.0).
 - Lazy session spawn; cached; killed on app exit (`Drop` on Session).
 - Streaming `session/update` notifications routed to `AgentEvent::Token`.
 - One configured ACP agent (`claude` by default) selectable via `!route`.

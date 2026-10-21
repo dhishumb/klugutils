@@ -262,8 +262,8 @@ timeout_ms  = 30000
 system_prompt = "Wrap structured plans in <plan>...</plan> JSON."
 ```
 
-The `command` binary must speak ACP (JSON-RPC 2.0 over stdio with
-LSP-style `Content-Length` framing) and accept `initialize` /
+The `command` binary must speak ACP (JSON-RPC 2.0 over stdio,
+newline-delimited: one JSON message per line) and accept `initialize` /
 `session/new` / `session/prompt` / `session/cancel`.
 
 ## `[routes]`

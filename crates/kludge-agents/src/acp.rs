@@ -1,6 +1,8 @@
 //! Phase-1 ACP transport. Spawns the configured agent binary, speaks
-//! JSON-RPC 2.0 over stdio with LSP-style `Content-Length` framing, and
-//! routes streamed `session/update` notifications back as `AgentEvent`s.
+//! JSON-RPC 2.0 over stdio as newline-delimited JSON - the ACP stdio
+//! transport: one compact JSON value per line, `\n`-terminated, with no
+//! embedded newline (not LSP's `Content-Length` framing) - and routes
+//! streamed `session/update` notifications back as `AgentEvent`s.
 //!
 //! This is intentionally generic. Per-agent quirks (different update
 //! shapes, custom capability negotiation) live in shims layered over this
@@ -10,8 +12,8 @@ use std::process::Stdio;
 use std::sync::mpsc;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 use kludge_tab_api::SessionCtx;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc as tmpsc;
@@ -237,33 +239,30 @@ async fn run_acp_loop(
     Ok(())
 }
 
-struct Writer {
-    stdin: ChildStdin,
+/// The agent's stdin: one compact JSON value per line.
+struct Writer<W> {
+    out: W,
 }
 
-impl Writer {
-    fn new(stdin: ChildStdin) -> Self {
-        Self { stdin }
+impl<W: AsyncWrite + Unpin> Writer<W> {
+    fn new(out: W) -> Self {
+        Self { out }
     }
 
+    /// One JSON-RPC message as `<compact json>\n`, no header. `to_vec`
+    /// never pretty-prints and escapes a newline inside a string, so the
+    /// line has no embedded newline.
     async fn send(&mut self, value: &Value) -> Result<(), String> {
-        let payload = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        let header = format!("Content-Length: {}\r\n\r\n", payload.len());
-        self.stdin
-            .write_all(header.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        self.stdin
-            .write_all(&payload)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.stdin.flush().await.map_err(|e| e.to_string())?;
+        let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        self.out.write_all(&line).await.map_err(|e| e.to_string())?;
+        self.out.flush().await.map_err(|e| e.to_string())?;
         Ok(())
     }
 }
 
-async fn read_loop(
-    stdout: ChildStdout,
+async fn read_loop<R: AsyncRead + Unpin>(
+    stdout: R,
     resp_tx: tmpsc::UnboundedSender<Value>,
     event_tx: mpsc::Sender<AgentEvent>,
 ) {
@@ -282,34 +281,30 @@ async fn read_loop(
     }
 }
 
-async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>, String> {
-    let mut content_length: Option<usize> = None;
+/// The next JSON-RPC message: one line, one JSON value (`\n` or `\r\n`
+/// ended). Blank lines and lines that are not JSON - a stray print on
+/// the agent's stdout at startup, invalid UTF-8 included - are skipped;
+/// EOF is `None`. Bytes, not `read_line`: a non-UTF-8 line would be an
+/// error there and end the read loop.
+async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<Value>, String> {
+    let mut line = Vec::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         let n = reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .await
             .map_err(|e| e.to_string())?;
         if n == 0 {
             return Ok(None);
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
-            break;
+            continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = Some(
-                rest.trim()
-                    .parse::<usize>()
-                    .map_err(|e| format!("bad Content-Length: {e}"))?,
-            );
+        if let Ok(value) = serde_json::from_slice::<Value>(trimmed) {
+            return Ok(Some(value));
         }
     }
-    let len = content_length.ok_or_else(|| "missing Content-Length".to_string())?;
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
-    let value: Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
-    Ok(Some(value))
 }
 
 fn handle_message(
@@ -414,4 +409,109 @@ fn json_rpc_request(id: u64, method: &str, params: Value) -> Value {
         "method": method,
         "params": params,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn written(value: &Value) -> Vec<u8> {
+        let mut writer = Writer::new(Vec::<u8>::new());
+        writer.send(value).await.expect("send");
+        writer.out
+    }
+
+    #[tokio::test]
+    async fn send_writes_one_compact_line_with_no_header() {
+        let req = json_rpc_request(1, "initialize", serde_json::json!({ "protocolVersion": 1 }));
+        let bytes = written(&req).await;
+        let mut expected = serde_json::to_vec(&req).unwrap();
+        expected.push(b'\n');
+        assert_eq!(bytes, expected);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("Content-Length"), "{text}");
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        assert!(text.ends_with('\n'));
+    }
+
+    #[tokio::test]
+    async fn a_newline_inside_a_string_stays_on_one_line() {
+        let req = json_rpc_request(
+            3,
+            "session/prompt",
+            serde_json::json!({ "prompt": [{ "type": "text", "text": "line one\nline two\r\n" }] }),
+        );
+        let text = String::from_utf8(written(&req).await).unwrap();
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        assert!(text.contains("line one\\nline two\\r\\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn read_message_takes_one_value_per_line() {
+        let input: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\n   \r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}\n";
+        let mut reader = BufReader::new(input);
+        let first = read_message(&mut reader).await.unwrap().expect("first");
+        assert_eq!(first["id"], 1);
+        let second = read_message(&mut reader).await.unwrap().expect("second");
+        assert_eq!(second["id"], 2);
+        assert_eq!(second["result"]["sessionId"], "s");
+        assert_eq!(read_message(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_message_skips_a_line_that_is_not_json() {
+        let input: &[u8] = b"Copilot starting up...\n{not json either\n\xff\xfe binary noise\n{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n";
+        let mut reader = BufReader::new(input);
+        let msg = read_message(&mut reader).await.unwrap().expect("message");
+        assert_eq!(msg["id"], 7);
+        assert_eq!(read_message(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_message_at_eof_is_none() {
+        let mut reader = BufReader::new(&b""[..]);
+        assert_eq!(read_message(&mut reader).await.unwrap(), None);
+        // A last line without its newline still counts as a message.
+        let mut reader = BufReader::new(&b"{\"id\":1,\"result\":{}}"[..]);
+        assert_eq!(read_message(&mut reader).await.unwrap().unwrap()["id"], 1);
+        assert_eq!(read_message(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn writer_and_reader_round_trip() {
+        let (client, agent) = tokio::io::duplex(4096);
+        let mut writer = Writer::new(client);
+        let req = json_rpc_request(
+            5,
+            "session/new",
+            serde_json::json!({ "cwd": "/tmp/x y", "mcpServers": [], "note": "a\nb" }),
+        );
+        writer.send(&req).await.unwrap();
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": "s" },
+        });
+        writer.send(&cancel).await.unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(agent);
+        assert_eq!(read_message(&mut reader).await.unwrap(), Some(req));
+        assert_eq!(read_message(&mut reader).await.unwrap(), Some(cancel));
+        assert_eq!(read_message(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_loop_routes_responses_and_session_updates() {
+        let input: &[u8] = b"banner line\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hello\"}}}}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1,\"message\":\"no\"}}\n";
+        let (resp_tx, mut resp_rx) = tmpsc::unbounded_channel::<Value>();
+        let (event_tx, event_rx) = mpsc::channel::<AgentEvent>();
+        read_loop(input, resp_tx, event_tx).await;
+
+        let init = wait_for_result(&mut resp_rx, 1).await.unwrap();
+        assert_eq!(init["protocolVersion"], 1);
+        assert!(wait_for_result(&mut resp_rx, 2).await.is_err());
+        let events: Vec<AgentEvent> = event_rx.try_iter().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], AgentEvent::Token(t) if t == "hello"));
+    }
 }
