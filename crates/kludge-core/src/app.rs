@@ -11006,3 +11006,233 @@ mod chat_from_editor_tests {
 #[cfg(test)]
 #[path = "app_comment_tests.rs"]
 mod editor_comment_tests;
+
+
+/// The Git tab's Status keys through the shell, the way a terminal
+/// sends them (`+` plain and with SHIFT, `U` with SHIFT): on a fixture
+/// repo with two modified tracked files and an untracked one, each key's
+/// effect on disk and on screen. Every op that writes the index waits
+/// for the tab to settle first (a refresh's `git status` takes
+/// `index.lock`). Skipped without `git`.
+#[cfg(test)]
+mod git_status_key_tests {
+    use super::test_support::*;
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+    fn git(dir: &Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// `a.txt` and `b.txt` committed then modified, `c.txt` untracked;
+    /// `None` (with a note) without `git`.
+    fn fixture(tag: &str) -> Option<PathBuf> {
+        let dir = crate::search::test_dir(tag);
+        if git(&dir, &["init", "-q", "-b", "main"]).is_none() {
+            eprintln!("skipped: no git");
+            return None;
+        }
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        git(&dir, &["add", "."])?;
+        git(&dir, &["commit", "-q", "-m", "init"])?;
+        std::fs::write(dir.join("a.txt"), "a changed\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b changed\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+        Some(dir)
+    }
+
+    fn git_tab(app: &mut App) -> &mut GitTab {
+        let i = app.roles[&TabRole::Git];
+        app.tab_mut(i)
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<GitTab>())
+            .expect("the Git tab")
+    }
+
+    /// Tick the way `App::run` does until the Git tab has nothing in
+    /// flight. 60 s is a hang-catcher, not the assertion.
+    fn settle(app: &mut App) {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            app.poll_async();
+            if git_tab(app).settled() {
+                return;
+            }
+            assert!(Instant::now() < end, "the Git tab never settled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn staged(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = git(dir, &["diff", "--cached", "--name-only"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn screen(app: &mut App) -> String {
+        let buf = snapshot(app, 160, 50);
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    fn on_git(tag: &str) -> Option<(App, PathBuf)> {
+        let dir = fixture(tag)?;
+        let mut app = test_app(test_services(), dir.clone());
+        app.set_active(app.roles[&TabRole::Git]);
+        settle(&mut app);
+        Some((app, dir))
+    }
+
+    const ALL: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
+
+    #[test]
+    fn plus_stages_all_and_u_unstages_all_through_the_shell() {
+        let Some((mut app, dir)) = on_git("git-plus") else {
+            return;
+        };
+        let s = screen(&mut app);
+        assert!(s.contains("staged 0 | unstaged 2 | untracked 1"), "{s}");
+
+        press(&mut app, KeyCode::Char('+'), NONE);
+        settle(&mut app);
+        assert_eq!(staged(&dir), ALL, "plain +");
+        let s = screen(&mut app);
+        assert!(s.contains("staged 3 | unstaged 0 | untracked 0"), "{s}");
+        assert!(s.contains("staged all (3 files)"), "{s}");
+
+        press(&mut app, KeyCode::Char('U'), SHIFT);
+        settle(&mut app);
+        assert!(staged(&dir).is_empty(), "U");
+        let s = screen(&mut app);
+        assert!(s.contains("staged 0 | unstaged 2 | untracked 1"), "{s}");
+        assert!(s.contains("unstaged all"), "{s}");
+
+        // A terminal that tags the shifted punctuation with SHIFT.
+        press(&mut app, KeyCode::Char('+'), SHIFT);
+        settle(&mut app);
+        assert_eq!(staged(&dir), ALL, "+ with SHIFT");
+
+        press(&mut app, KeyCode::Char('U'), SHIFT);
+        settle(&mut app);
+        assert!(staged(&dir).is_empty());
+
+        // ... and one that reports the unshifted key.
+        press(&mut app, KeyCode::Char('='), SHIFT);
+        settle(&mut app);
+        assert_eq!(staged(&dir), ALL, "= with SHIFT");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_status_pane_keys_through_the_shell() {
+        let Some((mut app, dir)) = on_git("git-status-keys") else {
+            return;
+        };
+        // `s` / `u`: the cursor file (the first row, a tracked one).
+        press(&mut app, KeyCode::Char('s'), NONE);
+        settle(&mut app);
+        let first = staged(&dir);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0] == "a.txt" || first[0] == "b.txt", "{first:?}");
+        assert!(screen(&mut app).contains("staged 1 | unstaged 1 | untracked 1"));
+        press(&mut app, KeyCode::Char('u'), NONE);
+        settle(&mut app);
+        assert!(staged(&dir).is_empty());
+
+        // `o`: the cursor file in the Editor.
+        press(&mut app, KeyCode::Char('o'), NONE);
+        match git_tab(&mut app).take_pending_action() {
+            Some(TabAction::OpenAt { path, .. }) => {
+                assert!(path.ends_with(&first[0]), "{path:?}")
+            }
+            Some(_) => panic!("o posted another action"),
+            None => panic!("o posted nothing"),
+        }
+
+        // `c`: the commit editor; `ZQ` aborts it.
+        press(&mut app, KeyCode::Char('c'), NONE);
+        assert!(git_tab(&mut app).captures_input(), "c opened the editor");
+        assert!(screen(&mut app).contains("commit | main"));
+        press(&mut app, KeyCode::Esc, NONE);
+        press(&mut app, KeyCode::Char('Z'), SHIFT);
+        press(&mut app, KeyCode::Char('Q'), SHIFT);
+        settle(&mut app);
+        assert!(!git_tab(&mut app).captures_input(), "ZQ closed it");
+
+        // `d` then `y`: discard the cursor file.
+        press(&mut app, KeyCode::Char('d'), NONE);
+        assert!(screen(&mut app).contains("y/N"));
+        press(&mut app, KeyCode::Char('y'), NONE);
+        settle(&mut app);
+        let body = std::fs::read_to_string(dir.join(&first[0])).unwrap();
+        assert!(!body.contains("changed"), "{body}");
+        assert!(screen(&mut app).contains("staged 0 | unstaged 1 | untracked 1"));
+
+        // `d` then `n` keeps it.
+        press(&mut app, KeyCode::Char('d'), NONE);
+        press(&mut app, KeyCode::Char('n'), NONE);
+        settle(&mut app);
+        assert!(screen(&mut app).contains("staged 0 | unstaged 1 | untracked 1"));
+
+        // `+`, then `A`: amend HEAD with everything, message kept.
+        press(&mut app, KeyCode::Char('+'), NONE);
+        settle(&mut app);
+        press(&mut app, KeyCode::Char('A'), SHIFT);
+        settle(&mut app);
+        assert!(staged(&dir).is_empty(), "amended");
+        let log = git(&dir, &["log", "--format=%s"]).unwrap();
+        assert_eq!(log.trim(), "init", "{log}");
+        let tree = git(&dir, &["ls-tree", "--name-only", "HEAD"]).unwrap();
+        assert!(tree.contains("c.txt"), "{tree}");
+
+        // `Enter`: the review view over the work tree.
+        std::fs::write(dir.join("a.txt"), "a again\n").unwrap();
+        press(&mut app, KeyCode::Char('R'), SHIFT);
+        settle(&mut app);
+        press(&mut app, KeyCode::Enter, NONE);
+        settle(&mut app);
+        assert!(git_tab(&mut app).captures_input(), "the review is open");
+        assert!(screen(&mut app).contains("a.txt"));
+
+        // ... where `+` and `U` stage / unstage everything too.
+        press(&mut app, KeyCode::Char('+'), SHIFT);
+        settle(&mut app);
+        assert_eq!(staged(&dir), ["a.txt"]);
+        assert!(screen(&mut app).contains("staged all (1 file)"));
+        press(&mut app, KeyCode::Char('U'), SHIFT);
+        settle(&mut app);
+        assert!(staged(&dir).is_empty());
+        assert!(git_tab(&mut app).captures_input(), "the review stays open");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

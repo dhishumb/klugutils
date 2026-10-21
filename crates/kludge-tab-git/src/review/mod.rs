@@ -135,6 +135,17 @@ pub enum Cmd {
         patch: String,
         what: String,
     },
+    /// `s` / `u` in the file list: stage / unstage the whole file
+    /// (`git add` / `git restore --staged`; a rename names both paths).
+    StageFile {
+        paths: Vec<String>,
+        unstage: bool,
+    },
+    /// `+` / `U`: stage / unstage everything (`git add -A` /
+    /// `git restore --staged .`).
+    StageAll {
+        unstage: bool,
+    },
     /// Persist `viewed`.
     SaveViewed,
     /// Re-list and re-diff everything.
@@ -185,6 +196,9 @@ pub struct ReviewUi {
     last_search: Option<(String, bool)>,
     pub message: Option<String>,
     select_path: Option<String>,
+    /// Where the list cursor lands when `select_path` is no longer listed
+    /// (a file staged out of an unstaged review): the same row, clamped.
+    pub select_fallback: Option<usize>,
     /// A reload's fold state by path (`collapsed`), applied to the files
     /// still listed; `None` on a first open (every file but the selected
     /// one starts collapsed).
@@ -237,6 +251,7 @@ impl ReviewUi {
             last_search: None,
             message: None,
             select_path,
+            select_fallback: None,
             keep_folds: None,
             wanted: Vec::new(),
             split: false,
@@ -529,11 +544,13 @@ impl ReviewUi {
             .map(|s| s.entry.path.as_str())
             .collect();
         self.list_hints = render::name_hints(&paths);
+        let last = self.doc.sections.len().saturating_sub(1);
+        let fallback = self.select_fallback.take().map_or(0, |i| i.min(last));
         let sel = self
             .select_path
             .take()
             .and_then(|p| self.doc.sections.iter().position(|s| s.entry.path == p))
-            .unwrap_or(0);
+            .unwrap_or(fallback);
         // Only the file the list starts on is open; the others are their
         // headers until a jump opens them. A reload keeps what it can.
         let keep = self.keep_folds.take();
@@ -1183,6 +1200,15 @@ impl ReviewUi {
             };
         }
         self.message = None;
+        // `+` / `U` from either column, an emptied review included; not
+        // as the second key of a chord or a count.
+        if self.pending.is_none() && !self.keys.is_pending() {
+            match key.code {
+                KeyCode::Char('+') => return self.stage_all(false).into_iter().collect(),
+                KeyCode::Char('U') => return self.stage_all(true).into_iter().collect(),
+                _ => {}
+            }
+        }
         match self.focus {
             Focus::List => self.list_key(key.code),
             Focus::Diff => self.diff_key(key),
@@ -1222,9 +1248,55 @@ impl ReviewUi {
             }
             KeyCode::Char('c') if n > 0 => self.set_collapsed(Some(self.list_cursor), None),
             KeyCode::Char('t') => self.toggle_split(),
+            KeyCode::Char(c @ ('s' | 'u')) => {
+                return self.stage_file(c == 'u').into_iter().collect();
+            }
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Whether whole-file / everything staging applies: a work-tree
+    /// review. Otherwise says so and answers false.
+    fn can_stage_files(&mut self) -> bool {
+        if self.target.worktree_staged().is_some() {
+            return true;
+        }
+        self.message =
+            Some("staging works on work-tree reviews only (Enter on a Status file)".into());
+        false
+    }
+
+    /// `s` / `u` in the file list: the whole file under the list cursor.
+    fn stage_file(&mut self, unstage: bool) -> Option<Cmd> {
+        if !self.can_stage_files() {
+            return None;
+        }
+        let entry = &self.doc.sections.get(self.list_cursor)?.entry;
+        let mut paths = vec![entry.path.clone()];
+        paths.extend(entry.old_path.clone());
+        self.message = Some(format!(
+            "{} {}...",
+            if unstage { "unstaging" } else { "staging" },
+            entry.path
+        ));
+        Some(Cmd::StageFile { paths, unstage })
+    }
+
+    /// `+` / `U`, from either column: stage / unstage everything.
+    fn stage_all(&mut self, unstage: bool) -> Option<Cmd> {
+        if !self.can_stage_files() {
+            return None;
+        }
+        self.message = Some(
+            if unstage {
+                "unstaging all..."
+            } else {
+                "staging all..."
+            }
+            .into(),
+        );
+        Some(Cmd::StageAll { unstage })
     }
 
     /// The selection as viewer positions (rows are global), with its kind.
@@ -1539,6 +1611,14 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "s / u",
         "Stage / unstage the hunk (work-tree reviews; `u` in the staged review)",
+    ),
+    (
+        "s / u (list)",
+        "Stage / unstage the whole file under the cursor (work-tree reviews; git add / git restore --staged)",
+    ),
+    (
+        "+ / U",
+        "Stage all / unstage all (git add -A / git restore --staged .; work-tree reviews, list or diff)",
     ),
     (
         "V (or v) then s / u",

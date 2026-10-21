@@ -512,7 +512,8 @@ Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 | `]` / `[` (Diff)         | Next / previous hunk                    |
 | `za` / `zM` / `zR` (Diff)| Toggle fold / fold all / unfold all     |
 | `gb` (Diff)              | Blame popup for the file under cursor   |
-| `+` / `U`                | Stage all / unstage all                 |
+| `+` / `U`                | Stage all / unstage all (Status, and the work-tree review from either column) |
+| `s` / `u` (review list)  | Stage / unstage the whole file under the cursor (work-tree review) |
 | `c`                      | Commit — inline kludge-editor on `.git/COMMIT_EDITMSG`; `:wq` runs `git commit -F`, `:q!` aborts |
 | `a` / `A` (Status)       | Amend HEAD editing its message / keeping it (`--no-edit`); asks when HEAD is pushed |
 | `y` / `o` (Status)       | Copy the path / open the file in the Editor |

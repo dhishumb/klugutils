@@ -576,6 +576,12 @@ const CAPITAL_ALLOW: &[(&str, &str, &str)] = &[
         "KeyCode::Char('A') => ReviewEvent::Approve,",
         "pending",
     ),
+    // `U` unstage all, as in the Status pane (either review column).
+    (
+        "kludge-tab-git/src/review/mod.rs",
+        "KeyCode::Char('U') => return self.stage_all(true).into_iter().collect(),",
+        "pending",
+    ),
     (
         "kludge-tab-git/src/review/mod.rs",
         "KeyCode::Char('R') => ReviewEvent::RequestChanges,",

@@ -725,6 +725,12 @@ impl GitTab {
             .spawn(gitcmd::with_child_env(self.ctx.child_env(), fut));
     }
 
+    /// Nothing in flight and no Preview load pending: an op that writes
+    /// the index cannot meet a refresh's `index.lock` (tests settle on it).
+    pub fn settled(&self) -> bool {
+        self.in_flight == 0 && self.pending_auto_diff.is_none()
+    }
+
     pub fn new(
         rt: tokio::runtime::Handle,
         config: Arc<Config>,
@@ -963,6 +969,9 @@ impl GitTab {
                             file,
                             result,
                         } => self.merge_review_applied(token, file, result),
+                        GitOutcome::ReviewStaged { token, result } => {
+                            self.merge_review_staged(token, result)
+                        }
                         GitOutcome::Refreshed {
                             mut branches,
                             status,
@@ -3347,6 +3356,24 @@ impl GitTab {
                     .map(|s| s.entry.path.clone());
                 self.open_review(target, select);
             }
+            ReviewCmd::StageFile { paths, unstage } => self.run_review_stage(async move {
+                let mut msg = String::new();
+                for p in paths {
+                    msg = if unstage {
+                        gitcmd::unstage(repo.clone(), p).await?
+                    } else {
+                        gitcmd::stage(repo.clone(), p).await?
+                    };
+                }
+                Ok(msg)
+            }),
+            ReviewCmd::StageAll { unstage } => self.run_review_stage(async move {
+                if unstage {
+                    gitcmd::unstage_all(repo).await
+                } else {
+                    gitcmd::stage_all(repo).await
+                }
+            }),
             ReviewCmd::Comment { anchor, suggestion } => {
                 self.start_inline_comment(&repo, anchor, suggestion)
             }
@@ -3386,6 +3413,55 @@ impl GitTab {
                 });
             }
         }
+    }
+
+    /// A whole-file / everything stage write from the review, on the
+    /// worker; `ReviewStaged` re-lists the review and refreshes Status.
+    fn run_review_stage(
+        &mut self,
+        op: impl std::future::Future<Output = Result<String, String>> + Send + 'static,
+    ) {
+        let Some(token) = self.review.as_ref().map(|u| u.token) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.spawn_git(async move {
+            let result = op.await;
+            let _ = tx.send(GitOutcome::ReviewStaged { token, result });
+        });
+    }
+
+    /// A review stage write landed: re-list the review on the same file
+    /// (or the same row, when the file left the list) and column, with
+    /// git's message, and refresh the Status pane.
+    fn merge_review_staged(&mut self, token: u64, result: Result<String, String>) {
+        let msg = match result {
+            Ok(msg) => msg,
+            Err(e) => {
+                match self.review.as_mut().filter(|u| u.token == token) {
+                    Some(ui) => ui.message = Some(e),
+                    None => self.last_status_msg = Some(e),
+                }
+                return;
+            }
+        };
+        self.last_status_msg = Some(msg.clone());
+        if let Some(ui) = self.review.as_ref().filter(|u| u.token == token) {
+            let (target, focus, row) = (ui.target.clone(), ui.focus, ui.list_cursor);
+            let select = match focus {
+                review::Focus::List => ui.doc.sections.get(row),
+                review::Focus::Diff => ui.doc.sections.get(ui.current_section()),
+            }
+            .map(|s| s.entry.path.clone());
+            self.open_review(target, select);
+            if let Some(ui) = self.review.as_mut() {
+                ui.select_fallback = Some(row);
+                ui.focus = focus;
+                ui.message = Some(msg);
+            }
+        }
+        self.dispatch(GitOp::Refresh);
     }
 
     /// A confirmed `d` in the review: reverse-apply `patch` to the work
@@ -4833,6 +4909,17 @@ impl Tab for GitTab {
         if !key.is_press() {
             return;
         }
+        // Some terminals report Shift+= as `=` with SHIFT, not `+`: it is
+        // a `+` (stage all) everywhere in the tab, typed text included.
+        let plus;
+        let event = if key.code == KeyCode::Char('=') && key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            plus = Event::Key(KeyEvent::new(KeyCode::Char('+'), key.modifiers));
+            &plus
+        } else {
+            event
+        };
+        let Event::Key(key) = event else { return };
 
         // Body modal (commit / PR body) intercepts everything — keys go
         // to its inner kludge editor. Quit outcomes drive finalize.
@@ -11324,6 +11411,206 @@ mod review_tab_tests {
         fn pipe_id(self) -> String {
             ReviewTarget::Commit(self).id()
         }
+    }
+
+    /// `a.txt` / `b.txt` modified, `c.txt` untracked, the tab settled on
+    /// the three Status rows.
+    fn three_changes(tag: &str) -> Option<(PathBuf, GitTab)> {
+        let d = repo(tag)?;
+        std::fs::write(d.join("a.txt"), "a changed\n").unwrap();
+        std::fs::write(d.join("b.txt"), "b changed\n").unwrap();
+        std::fs::write(d.join("c.txt"), "c\n").unwrap();
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(wait(&mut t, 60, |t| t.status.len() == 3 && t.settled()));
+        Some((d, t))
+    }
+
+    fn staged_names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = git(d, &["diff", "--cached", "--name-only"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn press_mod(t: &mut GitTab, c: char, m: KeyModifiers) {
+        t.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), m)));
+    }
+
+    fn review_msg(t: &GitTab) -> String {
+        t.review
+            .as_ref()
+            .and_then(|r| r.message.clone())
+            .unwrap_or_default()
+    }
+
+    fn review_paths(t: &GitTab) -> Vec<String> {
+        t.review.as_ref().map_or(Vec::new(), |r| {
+            r.doc
+                .sections
+                .iter()
+                .map(|s| s.entry.path.clone())
+                .collect()
+        })
+    }
+
+    /// Settled, and the review (if any) listed.
+    fn idle(t: &GitTab) -> bool {
+        t.settled()
+            && t.review
+                .as_ref()
+                .is_none_or(|r| r.phase == review::Phase::Ready)
+    }
+
+    const ALL: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
+
+    /// `+` stages everything and says how much, `U` unstages it, the
+    /// Status title counts follow; SHIFT-tagged and `=`-with-SHIFT
+    /// spellings of `+` work too.
+    #[test]
+    fn plus_and_u_stage_and_unstage_all_in_the_status_pane() {
+        let Some((d, mut t)) = three_changes("plus") else {
+            return;
+        };
+        press(&mut t, '+');
+        assert!(wait(&mut t, 60, idle));
+        assert_eq!(staged_names(&d), ALL);
+        assert_eq!(t.last_status_msg.as_deref(), Some("staged all (3 files)"));
+        assert!(
+            t.status_title(80)
+                .contains("staged 3 | unstaged 0 | untracked 0")
+        );
+
+        press_mod(&mut t, 'U', KeyModifiers::SHIFT);
+        assert!(wait(&mut t, 60, idle));
+        assert!(staged_names(&d).is_empty());
+        assert_eq!(t.last_status_msg.as_deref(), Some("unstaged all"));
+        assert!(t.status_title(80).contains("staged 0 | unstaged 2 | untracked 1"));
+
+        press_mod(&mut t, '+', KeyModifiers::SHIFT);
+        assert!(wait(&mut t, 60, idle));
+        assert_eq!(staged_names(&d), ALL, "+ with SHIFT");
+        press(&mut t, 'U');
+        assert!(wait(&mut t, 60, idle));
+        press_mod(&mut t, '=', KeyModifiers::SHIFT);
+        assert!(wait(&mut t, 60, idle));
+        assert_eq!(staged_names(&d), ALL, "= with SHIFT is +");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// `U` in a repo with no commit yet (no HEAD to restore from).
+    #[test]
+    fn u_unstages_all_before_the_first_commit() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("kludge-git-unborn-{nanos}"));
+        std::fs::create_dir_all(&d).unwrap();
+        if git(&d, &["init", "-q", "-b", "main"]).is_none() {
+            return;
+        }
+        std::fs::write(d.join("x.txt"), "x\n").unwrap();
+        git(&d, &["add", "x.txt"]).unwrap();
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(wait(&mut t, 60, |t| t.status.len() == 1 && t.settled()));
+        press(&mut t, 'U');
+        assert!(wait(&mut t, 60, idle));
+        assert!(staged_names(&d).is_empty(), "{:?}", t.last_status_msg);
+        assert_eq!(t.last_status_msg.as_deref(), Some("unstaged all"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The review over the work tree stages whole files from the list
+    /// (`s` / `u`) and everything from either column (`+` / `U`), then
+    /// re-lists itself and refreshes Status; a commit review refuses.
+    #[test]
+    fn the_review_stages_whole_files_and_everything() {
+        let Some((d, mut t)) = three_changes("review-files") else {
+            return;
+        };
+        enter(&mut t);
+        assert!(wait(&mut t, 60, |t| review_ready(t) && idle(t)));
+        assert_eq!(
+            t.review.as_ref().unwrap().target,
+            ReviewTarget::Worktree { staged: false }
+        );
+        assert_eq!(review_paths(&t), ALL);
+        press(&mut t, 'h');
+        assert_eq!(t.review.as_ref().unwrap().focus, review::Focus::List);
+        assert!(screen(&mut t).contains("s/u stage file"));
+
+        // `s` on the list's first file: that file, whole.
+        press(&mut t, 's');
+        assert!(wait(&mut t, 60, |t| idle(t) && review_paths(t).len() == 2));
+        assert_eq!(staged_names(&d), ["a.txt"]);
+        let ui = t.review.as_ref().unwrap();
+        assert_eq!(ui.focus, review::Focus::List, "the list keeps the keys");
+        assert_eq!(ui.list_cursor, 0, "the same row: the next file");
+        assert_eq!(review_paths(&t), ["b.txt", "c.txt"]);
+        assert_eq!(review_msg(&t), "staged a.txt");
+        assert!(
+            t.status_title(80)
+                .contains("staged 1 | unstaged 1 | untracked 1")
+        );
+
+        // `+` stages the rest; the unstaged review is empty.
+        press(&mut t, '+');
+        assert!(wait(&mut t, 60, |t| idle(t) && review_paths(t).is_empty()));
+        assert_eq!(staged_names(&d), ALL);
+        assert_eq!(review_msg(&t), "staged all (3 files)");
+        assert!(t.status_title(80).contains("staged 3 | unstaged 0 | untracked 0"));
+
+        // An emptied review still answers `U` / `+`.
+        press_mod(&mut t, 'U', KeyModifiers::SHIFT);
+        assert!(wait(&mut t, 60, |t| idle(t) && review_paths(t).len() == 3));
+        assert!(staged_names(&d).is_empty());
+        press(&mut t, '+');
+        assert!(wait(&mut t, 60, |t| idle(t) && review_paths(t).is_empty()));
+        assert_eq!(staged_names(&d), ALL);
+
+        // The staged review: `u` in the list unstages that file, `U` in
+        // the diff everything.
+        press(&mut t, 'q');
+        enter(&mut t);
+        assert!(wait(&mut t, 60, |t| review_ready(t) && idle(t)));
+        assert_eq!(
+            t.review.as_ref().unwrap().target,
+            ReviewTarget::Worktree { staged: true }
+        );
+        press(&mut t, 'h');
+        press(&mut t, 'u');
+        assert!(wait(&mut t, 60, |t| idle(t) && review_paths(t).len() == 2));
+        assert_eq!(staged_names(&d), ["b.txt", "c.txt"]);
+        assert_eq!(review_msg(&t), "unstaged a.txt");
+        press(&mut t, 'l');
+        assert_eq!(t.review.as_ref().unwrap().focus, review::Focus::Diff);
+        press_mod(&mut t, 'U', KeyModifiers::SHIFT);
+        assert!(wait(&mut t, 60, |t| idle(t) && review_paths(t).is_empty()));
+        assert!(staged_names(&d).is_empty());
+        assert_eq!(review_msg(&t), "unstaged all");
+        assert!(
+            t.status_title(80)
+                .contains("staged 0 | unstaged 2 | untracked 1")
+        );
+
+        // A commit review: the keys say why they do nothing.
+        press(&mut t, 'q');
+        press(&mut t, 'L');
+        enter(&mut t);
+        assert!(wait(&mut t, 60, |t| review_ready(t) && idle(t)));
+        for c in ['+', 'U'] {
+            press(&mut t, c);
+            assert!(review_msg(&t).contains("work-tree reviews only"), "{c}");
+        }
+        press(&mut t, 'h');
+        press(&mut t, 's');
+        assert!(review_msg(&t).contains("work-tree reviews only"));
+        assert!(wait(&mut t, 60, idle));
+        assert!(staged_names(&d).is_empty());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     // End to end: Enter on a Status file, J, s stages that hunk.

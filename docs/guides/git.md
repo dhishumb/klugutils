@@ -71,7 +71,7 @@ cursor.
 | `h` / `l` | Preview -> the left pane you were last in / left column -> Preview (three columns: column to column) |
 | `j` / `k` | Move the cursor |
 | `Enter` | Review what's under the cursor (Status file, Log commit, PR, stash); on a branch, check it out |
-| `s` / `u` / `d`, `+` / `U` | Stage / unstage / discard the file; stage all / unstage all |
+| `s` / `u` / `d`, `+` / `U` | Stage / unstage / discard the file; stage all (the status line says `staged all (N files)`) / unstage all |
 | `c` | Commit (inline editor, LLM draft) |
 | `P` / `p` | Push / pull popup |
 | `H` / `T` | PR popup (create / approve / comment / threads) / stash popup |
@@ -314,6 +314,8 @@ viewed marks, search — works the same either way.
 | `y` | Yank the line |
 | `s` / `u` | Stage the hunk (unstaged review) / unstage it (staged review) |
 | `V`, then `s` / `u` | Stage / unstage only the selected lines |
+| `s` / `u` (file list) | Stage / unstage the whole file under the cursor (a review of the work tree) |
+| `+` / `U` | Stage all / unstage all, from the list or the diff (a review of the work tree); the review re-lists and Status refreshes |
 | `d`, `V` then `d` | Discard the hunk / the selected lines from the work tree (unstaged review; y/N; the index is untouched) |
 | `t` | Unified / side by side (remembered for the session) |
 | `h` / `l` | File list / diff; in split, scroll both halves sideways (`h` at the left edge goes to the list) |

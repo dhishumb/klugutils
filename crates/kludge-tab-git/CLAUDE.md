@@ -285,6 +285,23 @@ selection keeps unselected removals as context going forward (and
 unselected additions as context in reverse), and interleaves the
 selected pairs so `b -> B` lands where `b` was.
 
+Whole files and everything: in a work-tree review (`ReviewTarget::
+Worktree`, either side) `s` / `u` in the **file list** stage / unstage
+the file under the list cursor (`Cmd::StageFile { paths, unstage }`,
+the old path too for a rename) and `+` / `U` stage / unstage everything
+from either column (`Cmd::StageAll`; handled in `ReviewUi::handle_key`
+ahead of the columns, so an emptied review still answers them). The tab
+runs them on the worker with the Status pane's own `gitcmd::stage` /
+`unstage` / `stage_all` / `unstage_all` (`run_review_stage`), and
+`GitOutcome::ReviewStaged` re-lists the review (`merge_review_staged`:
+same file, else the same row - `ReviewUi::select_fallback` - same
+column, git's message in the footer) and refreshes Status. Any other
+review says `staging works on work-tree reviews only`. Tests:
+`review_tab_tests::the_review_stages_whole_files_and_everything`,
+`plus_and_u_stage_and_unstage_all_in_the_status_pane`,
+`u_unstages_all_before_the_first_commit`; through the shell,
+kludge-core `git_status_key_tests`.
+
 ### Viewed marks
 
 Per `(repo root, target id, path)`; stored in KV table
@@ -312,6 +329,8 @@ write it just queued.
 | `o` | Open in the Editor at the new-side line (`TabAction::OpenAt`) |
 | `v` / `V`, `y`, `yy`, `Y` | Select chars / rows and yank them (the cursor back at the start); the line; the whole review |
 | `s` / `u`, `V` (or `v`) | Stage / unstage the hunk or the selected lines |
+| `s` / `u` (list) | Stage / unstage the whole file under the list cursor (`Cmd::StageFile`: `git add` / `git restore --staged`, both paths of a rename) |
+| `+` / `U` (list or diff) | Stage all / unstage all (`Cmd::StageAll`, the Status pane's `git add -A` / `restore --staged .`) |
 | `d`, `V` then `d` | Discard the hunk / lines from the work tree (unstaged review, `y/N`) |
 | `h` (column 0) / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it and expands it |
 | `t` | Unified / side by side (remembered for the session; unified under a 120-col diff pane) |
@@ -643,8 +662,8 @@ via one `git rev-parse --git-path ...` per refresh; the header shows
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
 | `s` / `u`      | Stage / unstage the file at the cursor  |
-| `+`            | Stage all (`git add -A`) - was `A` before v3.23 |
-| `U`            | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`) |
+| `+`            | Stage all (`git add -A`) - was `A` before v3.23; the status line says `staged all (N files)`. A terminal that reports Shift+= as `=` with SHIFT gets `+` too (normalised at the top of `handle_event`) |
+| `U`            | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`, then - no commit yet - `git rm -r --cached .`) |
 | `d`            | Discard (`y/N`). Tracked -> `git restore`; untracked -> delete (the prompt says `delete untracked`) |
 | `c`            | Commit - an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` with an LLM draft. `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts |
 | `W` (any pane but the Preview) | The ship pipeline (below) over the modified files |

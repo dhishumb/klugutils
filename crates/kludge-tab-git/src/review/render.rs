@@ -143,15 +143,18 @@ fn footer_hints(ui: &ReviewUi) -> &'static str {
         _ if ui.focus == Focus::List && ui.pr().is_some() => {
             "j/k file  Enter/l open  v viewed  A/R/C submit review  q close"
         }
+        _ if ui.focus == Focus::List && ui.target.worktree_staged().is_some() => {
+            "j/k file  Enter/l open  s/u stage file  +/U stage all  v viewed  c collapse  q close"
+        }
         _ if ui.focus == Focus::List => "j/k file  Enter/l open  v viewed  c collapse  q close",
         _ if ui.pr().is_some() => {
             "j/k  J/K hunk  ]f/[f file  c comment  s suggest  V select  d drop draft  A/R/C approve / request changes / comment  o open  t split  q close"
         }
         _ if ui.doc.split() => {
-            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  m viewed  o open  s/u stage  v/V y copy  / search  h/l scroll  t unified  q close"
+            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  m viewed  o open  s/u stage  +/U all  v/V y copy  / search  h/l scroll  t unified  q close"
         }
         _ => {
-            "j/k w/b/e  J/K hunk  ]f/[f file  zc/zo fold  x more context  m viewed  o open  s/u stage  v/V y copy  / search  t split  h list  q close"
+            "j/k w/b/e  J/K hunk  ]f/[f file  zc/zo fold  x more context  m viewed  o open  s/u stage  +/U all  v/V y copy  / search  t split  h list  q close"
         }
     }
 }

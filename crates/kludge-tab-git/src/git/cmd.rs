@@ -418,6 +418,12 @@ pub enum GitOutcome {
         file: usize,
         result: Result<(String, Option<crate::review::FileEntry>), String>,
     },
+    /// A review-view whole-file or stage-all / unstage-all write finished:
+    /// the review re-lists, the Status pane refreshes.
+    ReviewStaged {
+        token: u64,
+        result: Result<String, String>,
+    },
     /// The ship pipeline's commands resolved.
     ShipCommands {
         token: u64,
@@ -675,14 +681,28 @@ pub async fn unstage(repo: PathBuf, path: String) -> Result<String, String> {
     Ok(format!("unstaged {path}"))
 }
 
+/// `git add -A`; says how many files are staged afterwards.
 pub async fn stage_all(repo: PathBuf) -> Result<String, String> {
     run_git(&repo, &["add", "-A"]).await?;
-    Ok("staged all".to_string())
+    let out = run_git(&repo, &["diff", "--cached", "--name-only", "-z"]).await?;
+    let n = out.split('\0').filter(|p| !p.is_empty()).count();
+    Ok(format!(
+        "staged all ({n} file{})",
+        if n == 1 { "" } else { "s" }
+    ))
 }
 
+/// Unstage everything: `restore --staged .`, else `reset HEAD`, else
+/// (no commit yet, so no HEAD) `rm -r --cached .`.
 pub async fn unstage_all(repo: PathBuf) -> Result<String, String> {
-    if run_git(&repo, &["restore", "--staged", "."]).await.is_err() {
-        run_git(&repo, &["reset", "HEAD"]).await?;
+    if run_git(&repo, &["restore", "--staged", "."]).await.is_err()
+        && run_git(&repo, &["reset", "-q", "HEAD"]).await.is_err()
+    {
+        run_git(
+            &repo,
+            &["rm", "-r", "-q", "--cached", "--ignore-unmatch", "."],
+        )
+        .await?;
     }
     Ok("unstaged all".to_string())
 }
