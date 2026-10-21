@@ -32,7 +32,9 @@ fn cfg() -> Config {
     let mut c = Config::default();
     c.gaps.inner = 0;
     c.gaps.outer = Outer::all(0);
-    // Most tests exercise tiling within one workspace.
+    // Most tests exercise i3-style tiling within one workspace; the
+    // shipped defaults (dwm's master and stack) have tests of their own.
+    c.layout.default = Layout::HTiles;
     c.workspaces.new_window = tatami_config::NewWindow::Tile;
     c
 }
@@ -333,6 +335,39 @@ fn new_window_goes_after_the_focused_one_and_takes_focus() {
     assert_eq!(t.frame(n), r(250.0, 0.0, 250.0, H));
     assert_eq!(t.frame(h[2]), r(750.0, 0.0, 250.0, H));
     assert_eq!(t.focused(), Some(n));
+}
+
+#[test]
+fn in_a_master_layout_a_new_window_becomes_the_master() {
+    // dwm's attach, the shipped default: the newcomer takes the master
+    // area and the old master heads the stack. `attach = "stack"` keeps
+    // the master and puts the newcomer atop the stack.
+    let run = |attach: tatami_config::Attach| {
+        let (f, h) = fake_with(
+            vec![mon("m1", 0.0)],
+            &[win("com.a", "a", 0.0), win("com.a", "b", 300.0)],
+        );
+        let mut c = Config::default();
+        c.gaps.inner = 0;
+        c.gaps.outer = Outer::all(0);
+        c.layout.attach = attach;
+        let mut t = start(f, c, None);
+        assert_eq!(t.frame(h[0]), r(0.0, 0.0, 550.0, H), "a is the master");
+        t.focus(h[0]);
+        let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+        let n = t.fake().add_window(pid, "new", r(10.0, 10.0, 100.0, 100.0));
+        t.settle();
+        assert_eq!(t.focused(), Some(n));
+        (t.order(), t.frame(n), t.frame(h[0]))
+    };
+    let (order, new, a) = run(tatami_config::Attach::Master);
+    assert_eq!(order, ["new", "a", "b"]);
+    assert_eq!(new, r(0.0, 0.0, 550.0, H));
+    assert_eq!(a, r(550.0, 0.0, 450.0, 400.0));
+    let (order, new, a) = run(tatami_config::Attach::Stack);
+    assert_eq!(order, ["a", "new", "b"]);
+    assert_eq!(a, r(0.0, 0.0, 550.0, H));
+    assert_eq!(new, r(550.0, 0.0, 450.0, 400.0));
 }
 
 #[test]

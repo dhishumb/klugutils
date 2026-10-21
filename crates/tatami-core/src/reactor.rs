@@ -172,6 +172,8 @@ pub struct Reactor<P: Platform> {
     pad: f64,
     /// A master container's split until it is resized (`layout.master_ratio`).
     master_ratio: f64,
+    /// A new window in a master layout becomes the master (`layout.attach`).
+    attach_master: bool,
     now: Instant,
 
     tree: Tree,
@@ -460,6 +462,7 @@ impl<P: Platform> Reactor<P> {
             gaps: gaps_of(&config),
             pad: f64::from(config.layout.accordion_padding),
             master_ratio: f64::from(config.layout.master_ratio),
+            attach_master: config.layout.attach == tatami_config::Attach::Master,
             cfg: config,
             keymap,
             keys,
@@ -898,6 +901,7 @@ impl<P: Platform> Reactor<P> {
         self.gaps = gaps_of(&config);
         self.pad = f64::from(config.layout.accordion_padding);
         self.master_ratio = f64::from(config.layout.master_ratio);
+        self.attach_master = config.layout.attach == tatami_config::Attach::Master;
         self.cfg = config;
         self.resolve_forced();
         self.relayout_all();
@@ -2697,7 +2701,15 @@ impl<P: Platform> Reactor<P> {
         match m.w.kind {
             WindowKind::Tiled => {
                 let after = if after_focused { w.focused } else { None };
-                let leaf = self.tree.insert_window(w.root, after, id);
+                // dwm's attach: in a master layout the newcomer is the
+                // master and the old master heads the stack.
+                let master = after
+                    .map(|f| self.tree.container_of(f))
+                    .filter(|&c| self.attach_master && self.tree.layout_of(c).is_master());
+                let leaf = match master {
+                    Some(c) => self.tree.insert_window_first(c, id),
+                    None => self.tree.insert_window(w.root, after, id),
+                };
                 m.leaf = Some(leaf);
                 if after_focused {
                     w.prev_focused = w.focused;

@@ -8,6 +8,15 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Changed
 
+- **dwm out of the box.** New workspaces start as master and stack
+  (`h_master`), a new window opens in the visible workspace and becomes
+  the master, with the old master at the top of the stack, as dwm's
+  attach does. Two settings bring the old shapes back: `[layout]
+  default = "h_tiles"` for i3's equal columns, `[workspaces] new_window
+  = "own-workspace"` for a workspace per new window. `[layout] attach =
+  "stack"` keeps the master and puts a new window atop the stack
+  instead. A config that names these settings is unaffected.
+
 - **Desks look after themselves.** The menu's Profiles section listed
   every desk as `Default · <monitors>`, so a week of docking showed
   twenty sets of monitors with no way to clear them from the menu. The

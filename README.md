@@ -98,9 +98,10 @@ inner = 8
 outer = 8                      # or { top = 8, bottom = 8, left = 8, right = 8 }
 
 [layout]
-default = "h_tiles"            # h_tiles | v_tiles | h_accordion | v_accordion | h_master | v_master
-accordion_padding = 30
+default = "h_master"           # dwm's master and stack; "h_tiles" for i3's equal columns
+attach = "master"              # a new window becomes the master; "stack" puts it atop the stack
 master_ratio = 0.55            # the master window's share, until you resize it
+accordion_padding = 30
 
 [workspaces]
 model = "per-monitor"          # or "shared" (AeroSpace semantics)

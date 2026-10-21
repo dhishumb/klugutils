@@ -312,6 +312,15 @@ impl Tree {
         self.insert_leaf(root, after, Leaf::Window(w))
     }
 
+    /// First child of `container`: in a master layout, the new master, the
+    /// old one pushed to the top of the stack (dwm's attach).
+    pub fn insert_window_first(&mut self, container: NodeId, w: WindowId) -> NodeId {
+        let weight = self.avg_weight(container);
+        let id = self.alloc(NodeKind::Leaf(Leaf::Window(w)));
+        self.attach(container, 0, id, weight);
+        id
+    }
+
     pub fn insert_pending(&mut self, root: NodeId, after: Option<NodeId>, spec: u32) -> NodeId {
         self.insert_leaf(root, after, Leaf::Pending(spec))
     }

@@ -17,16 +17,19 @@ editor = ""                  # "Edit config" opens the file with this command (e
 inner = 8                    # between neighbouring windows
 outer = 8                    # between the windows and the screen edge; or { top = 8, bottom = 8, left = 8, right = 8 }
 
+# dwm out of the box: one master window, the rest stacked beside it, and a
+# new window becomes the master. For i3's shape instead: default = "h_tiles".
 [layout]
-default = "h_tiles"          # a new workspace's layout: h_tiles | v_tiles | h_accordion | v_accordion | h_master | v_master
-accordion_padding = 30       # how much of each hidden accordion window peeks out, in points
+default = "h_master"         # a new workspace's layout: h_master | v_master | h_tiles | v_tiles | h_accordion | v_accordion
+attach = "master"            # a new window in a master layout becomes the master; "stack" puts it atop the stack
 master_ratio = 0.55          # the master window's share of a master layout, until you resize it
+accordion_padding = 30       # how much of each hidden accordion window peeks out, in points
 
 [workspaces]
 model = "per-monitor"        # each monitor has its own 1..9; "shared" = AeroSpace's one pool
 names = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
 persistent = []              # workspaces kept when empty (others are forgotten when you leave them)
-new_window = "own-workspace" # a new window fills its own workspace; "tile" opens it beside the focused one
+new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own
 # Shared model only, AeroSpace's syntax: pin a workspace to a monitor.
 # [workspaces.monitor-force-assignment]
 # "1" = "main"

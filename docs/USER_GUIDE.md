@@ -171,20 +171,38 @@ mode means shift and `=`.
 
 ## Working with tiles
 
-**A new window gets its own workspace** on the monitor it opens on: the
-lowest of `1`…`9` with nothing in it, which tatami switches to, so the
-window fills the screen. Ten VS Code windows land on `1`…`9` and the
-tenth tiles into the visible one. Tiling is then a deliberate act: move a
-window into another's workspace (`alt+shift+8` moves the focused one to
-8 and follows it; `alt+m` `8` moves it without following) and the two
-share that screen. An empty workspace is forgotten when you leave it, so
-its number is free again. `alt+o` is the map of it all.
+**Out of the box tatami tiles like dwm.** A workspace is a master
+window with the rest stacked beside it, and a new window becomes the
+master, pushing the old one to the top of the stack. `alt+shift+h` on
+a stack window makes it the master; `alt+←`/`→` move the split.
 
-`new_window = "tile"` under `[workspaces]` restores i3's habit: a new
-window opens beside the focused tile in the visible workspace. In that
-mode `alt+v` first makes it open below instead (`alt+b`: beside, when
-the container is a column); the split takes effect for the next window.
-On an existing neighbour use `alt+e`.
+Two other shapes are a config edit away, under `[layout]` and
+`[workspaces]`:
+
+```toml
+[layout]
+default = "h_tiles"          # i3: equal columns, a new window beside the focused one
+```
+
+```toml
+[workspaces]
+new_window = "own-workspace" # a new window gets a workspace of its own
+```
+
+With `own-workspace` a new window takes the lowest of `1`…`9` with
+nothing in it, which tatami switches to, so it fills the screen. Ten VS
+Code windows land on `1`…`9` and the tenth tiles into the visible one.
+Tiling is then a deliberate act: move a window into another's workspace
+(`alt+shift+8` moves the focused one to 8 and follows it; `alt+m` `8`
+moves it without following) and the two share that screen. An empty
+workspace is forgotten when you leave it, so its number is free again.
+`alt+o` is the map of it all.
+
+In the i3 shape, `alt+v` first makes the next window open below instead
+(`alt+b`: beside, when the container is a column); the split takes
+effect for the next window. On an existing neighbour use `alt+e`. In a
+master layout `attach = "stack"` keeps the master where it is and puts
+a new window at the top of the stack.
 
 **Flip** (`alt+e`) is the one-key split. In a row of four, it takes the
 focused tile and its right-hand neighbour (left, if none) and stacks the
@@ -244,7 +262,8 @@ has a saved layout of its own, which is then applied. On a desk never
 saved, every app gets a workspace to itself with its windows tiled
 together, the way macOS groups windows by app: the laptop alone shows
 one app at a time, `alt+1`…`alt+9` between them, and nine is plenty.
-With `new_window = "tile"` the workspaces merge by name instead. Plug
+That is with `new_window = "own-workspace"`; by default the workspaces
+merge by name instead. Plug
 the monitor back in and the filed layout returns. Monitors
 are identified by their hardware UUID, so this survives a reboot.
 
@@ -521,7 +540,7 @@ Workspace names of your own and ones that are never forgotten:
 [workspaces]
 names = ["web", "code", "chat", "4", "5"]
 persistent = ["chat"]
-new_window = "tile"          # default "own-workspace": each new window on its own
+new_window = "own-workspace" # default "tile": a new window joins the visible workspace
 ```
 
 ## The CLI and scripting
