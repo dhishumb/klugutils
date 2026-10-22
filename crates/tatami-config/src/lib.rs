@@ -206,10 +206,12 @@ impl Default for LayoutConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum Attach {
     /// It becomes the master; the old master goes to the top of the
-    /// stack (dwm).
-    #[default]
+    /// stack (dwm's attach).
     Master,
-    /// The top of the stack; the master stays (dwm's attachaside).
+    /// The top of the stack; the master stays (dwm's attachaside). The
+    /// default: a window that appears on its own, a test opening a file,
+    /// a link opening in the browser, must not take the master away.
+    #[default]
     Stack,
 }
 
@@ -523,7 +525,7 @@ mod tests {
             }
         );
         assert_eq!(cfg.layout.default, Layout::HMaster);
-        assert_eq!(cfg.layout.attach, Attach::Master);
+        assert_eq!(cfg.layout.attach, Attach::Stack);
         assert_eq!(cfg.workspaces.new_window, NewWindow::Tile);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::PerMonitor);
         assert_eq!(cfg.workspaces.names.len(), 9);
@@ -555,7 +557,7 @@ outer = { top = 10, bottom = 8, left = 8, right = 8 }
 default = "v_accordion"
 accordion_padding = 20
 master_ratio = 0.6
-attach = "stack"
+attach = "master"
 [workspaces]
 model = "shared"
 names = ["1","2","3","web"]
@@ -591,7 +593,7 @@ preset = "tatami"
         assert_eq!(cfg.layout.default, Layout::VAccordion);
         assert_eq!(cfg.layout.accordion_padding, 20);
         assert_eq!(cfg.layout.master_ratio, 0.6);
-        assert_eq!(cfg.layout.attach, Attach::Stack);
+        assert_eq!(cfg.layout.attach, Attach::Master);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::Shared);
         assert_eq!(cfg.workspaces.persistent, ["web"]);
         let fa = &cfg.workspaces.monitor_force_assignment;

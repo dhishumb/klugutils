@@ -6,6 +6,26 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **A new window no longer takes the master.** With `attach = "master"`
+  as the default, anything that opened a window, a test suite opening
+  files in TextEdit, a link opening in the browser, became the master
+  and pushed yours aside. The default is `attach = "stack"`: a new
+  window goes to the top of the stack and the master stays yours.
+  `alt+shift+h` on a stack window still makes it the master, and
+  `attach = "master"` under `[layout]` brings dwm's own habit back. The
+  installer moves a template-default line along.
+
+### Fixed
+
+- **Only a key moves the pointer.** With `mouse_follows_focus` on, every
+  focus macOS reported dragged the pointer to that window's monitor,
+  including windows that appeared on their own and a close handing
+  focus on, so a test opening files on the big monitor kept taking the
+  cursor away. The pointer now follows the focus keys and overview
+  picks only, as the option says.
+
 ## [1.1.0] - 2026-10-22
 
 dwm's shape by default, desks that look after themselves, and a week of

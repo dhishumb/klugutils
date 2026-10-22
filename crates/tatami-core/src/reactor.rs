@@ -795,7 +795,7 @@ impl<P: Platform> Reactor<P> {
         if let Some(id) = self.overview_pick.take()
             && self.wins.contains_key(id)
         {
-            self.focus_window(id);
+            self.focus_by_key(id);
         }
         let mut q = std::mem::take(&mut self.key_queue);
         for a in &q {
@@ -2976,11 +2976,19 @@ impl<P: Platform> Reactor<P> {
         if relayout {
             self.relayout(ws);
         }
-        let (m, frame) = (
-            self.ws_monitor(ws),
-            self.wins[id].w.expected.unwrap_or(self.wins[id].w.frame),
-        );
-        self.pointer_to(m, Some(frame));
+    }
+
+    /// `focus_window` for a key or a pick: the pointer comes along to the
+    /// window's monitor (`mouse_follows_focus`), so the next chord acts
+    /// where focus went. Focus that macOS reports on its own, a window
+    /// that appeared, a close handing focus on, never moves the pointer:
+    /// that is the user's hand, not ours.
+    fn focus_by_key(&mut self, id: WindowId) {
+        self.focus_window(id);
+        if let Some(m) = self.wins.get(id) {
+            let (ws, frame) = (m.ws, m.w.expected.unwrap_or(m.w.frame));
+            self.pointer_to(self.ws_monitor(ws), Some(frame));
+        }
     }
 
     /// Bring the pointer to monitor `m` (into `around`, else the monitor's
@@ -3071,13 +3079,6 @@ impl<P: Platform> Reactor<P> {
         if self.note_focused(id) {
             self.relayout(ws);
         }
-        // Cmd-tab onto another monitor: bring the pointer, so the next chord
-        // acts where focus went. A click is already under the pointer.
-        let (m, frame) = (
-            self.ws_monitor(ws),
-            self.wins[id].w.expected.unwrap_or(self.wins[id].w.frame),
-        );
-        self.pointer_to(m, Some(frame));
     }
 
     // ---- workspaces ------------------------------------------------------------

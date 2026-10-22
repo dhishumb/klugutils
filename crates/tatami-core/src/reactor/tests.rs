@@ -2399,6 +2399,32 @@ fn raising_a_window_that_no_longer_exists_forgets_it_instead() {
 }
 
 #[test]
+fn only_a_key_brings_the_pointer_along() {
+    // A test suite opening files in TextEdit on the big monitor dragged
+    // the pointer there on every window; a focus macOS reports on its
+    // own is not a reason to move the user's hand.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", W + 100.0)],
+    );
+    let on_m1 = tatami_protocol::Point { x: 100.0, y: 100.0 };
+    t.fake().set_mouse(on_m1);
+    t.focus(h[1]);
+    assert_eq!(
+        crate::platform::Platform::mouse_location(t.fake()),
+        Some(on_m1),
+        "focus reported by macOS leaves the pointer alone"
+    );
+    t.focus(h[0]);
+    t.ok("focus right");
+    let p = crate::platform::Platform::mouse_location(t.fake()).unwrap();
+    assert!(
+        p.x >= W,
+        "a focus key brings the pointer to the window's monitor"
+    );
+}
+
+#[test]
 fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
     let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let (res, out) = t.r.run_actions(

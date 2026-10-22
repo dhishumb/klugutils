@@ -17,11 +17,11 @@ editor = ""                  # "Edit config" opens the file with this command (e
 inner = 8                    # between neighbouring windows
 outer = 8                    # between the windows and the screen edge; or { top = 8, bottom = 8, left = 8, right = 8 }
 
-# dwm out of the box: one master window, the rest stacked beside it, and a
-# new window becomes the master. For i3's shape instead: default = "h_tiles".
+# dwm out of the box: one master window, the rest stacked beside it. For
+# i3's shape instead: default = "h_tiles".
 [layout]
 default = "h_master"         # a new workspace's layout: h_master | v_master | h_tiles | v_tiles | h_accordion | v_accordion
-attach = "master"            # a new window in a master layout becomes the master; "stack" puts it atop the stack
+attach = "stack"             # a new window goes to the top of the stack, the master stays; "master" makes it the master (dwm)
 master_ratio = 0.55          # the master window's share of a master layout, until you resize it
 accordion_padding = 30       # how much of each hidden accordion window peeks out, in points
 

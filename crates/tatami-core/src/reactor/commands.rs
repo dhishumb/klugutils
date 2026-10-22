@@ -47,7 +47,7 @@ impl<P: Platform> Reactor<P> {
                     .get(&WindowHandle(*h))
                     .copied()
                     .ok_or_else(|| format!("no window {h}"))?;
-                self.focus_window(id);
+                self.focus_by_key(id);
                 ok()
             }
             Action::FocusDfs { next } => {
@@ -56,7 +56,7 @@ impl<P: Platform> Reactor<P> {
                 let t = self
                     .dfs_window(leaf, *next, true)
                     .ok_or("no other window")?;
-                self.focus_window(t);
+                self.focus_by_key(t);
                 ok()
             }
             Action::FocusBackAndForth => {
@@ -64,7 +64,7 @@ impl<P: Platform> Reactor<P> {
                     .prev_focused
                     .filter(|&p| self.wins.contains_key(p))
                     .ok_or("no previous window")?;
-                self.focus_window(p);
+                self.focus_by_key(p);
                 ok()
             }
             Action::Move { dir } => self.cmd_move(*dir),
@@ -546,7 +546,7 @@ impl<P: Platform> Reactor<P> {
             None => self.default_focus(),
         };
         if let Some(t) = target {
-            self.focus_window(t);
+            self.focus_by_key(t);
             return ok();
         }
         match self.monitor_in(dir) {
@@ -626,7 +626,7 @@ impl<P: Platform> Reactor<P> {
         self.relayout(from);
         self.relayout(to);
         if follow {
-            self.focus_window(id);
+            self.focus_by_key(id);
         } else if was_focused {
             match next {
                 Some(n) => self.focus_window(n),

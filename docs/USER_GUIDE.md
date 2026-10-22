@@ -173,9 +173,9 @@ mode means shift and `=`.
 ## Working with tiles
 
 **Out of the box tatami tiles like dwm.** A workspace is a master
-window with the rest stacked beside it, and a new window becomes the
-master, pushing the old one to the top of the stack. `alt+shift+h` on
-a stack window makes it the master; `alt+←`/`→` move the split.
+window with the rest stacked beside it. A new window goes to the top of
+the stack and the master stays yours: `alt+shift+h` on a stack window
+makes it the master, `alt+←`/`→` move the split.
 
 Two other shapes are a config edit away, under `[layout]` and
 `[workspaces]`:
@@ -202,8 +202,9 @@ workspace is forgotten when you leave it, so its number is free again.
 In the i3 shape, `alt+v` first makes the next window open below instead
 (`alt+b`: beside, when the container is a column); the split takes
 effect for the next window. On an existing neighbour use `alt+e`. In a
-master layout `attach = "stack"` keeps the master where it is and puts
-a new window at the top of the stack.
+master layout `attach = "master"` under `[layout]` gives dwm's own
+habit instead: a new window becomes the master and the old master goes
+to the top of the stack.
 
 **Flip** (`alt+e`) is the one-key split. In a row of four, it takes the
 focused tile and its right-hand neighbour (left, if none) and stacks the

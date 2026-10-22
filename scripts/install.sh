@@ -354,12 +354,16 @@ migrate_config() {
         sed -i '' -E 's|^default = "h_tiles" +# .*|default = "h_master"         # dwm: one master window, the rest stacked beside it; "h_tiles" for i3 columns|' "$f"
         changed=1
     fi
+    if grep -qE '^attach = "master" +# .*"stack" puts it atop the stack' "$f"; then
+        sed -i '' -E 's|^attach = "master" +# .*|attach = "stack"             # a new window goes to the top of the stack, the master stays; "master" makes it the master (dwm)|' "$f"
+        changed=1
+    fi
     if grep -qE '^new_window = "own-workspace" +# .*"tile" opens it beside' "$f"; then
         sed -i '' -E 's|^new_window = "own-workspace" +# .*|new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own|' "$f"
         changed=1
     fi
     if (( changed )); then
-        ok "moved $f to the dwm defaults (default = \"h_master\", new_window = \"tile\"); edit it back for i3"
+        ok "moved $f to the current defaults (h_master, attach = \"stack\", new_window = \"tile\"); edit it back for i3"
     fi
 }
 

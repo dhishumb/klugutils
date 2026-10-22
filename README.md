@@ -99,7 +99,7 @@ outer = 8                      # or { top = 8, bottom = 8, left = 8, right = 8 }
 
 [layout]
 default = "h_master"           # dwm's master and stack; "h_tiles" for i3's equal columns
-attach = "master"              # a new window becomes the master; "stack" puts it atop the stack
+attach = "stack"               # a new window tops the stack, the master stays; "master" makes it the master
 master_ratio = 0.55            # the master window's share, until you resize it
 accordion_padding = 30
 
