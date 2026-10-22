@@ -6,6 +6,40 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.6.1] — 2026-10-21
+
+**5.6.1** (patch): expired OAuth tokens leave the store. A stale
+`http/oauth_tokens` row is deleted - or, when it carries a refresh
+token, kept with the expired access token wiped - at server start,
+every five minutes while an HTTP tab is open, and the moment a send or
+`f` finds it stale.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.6.1 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The first
+start sweeps the rows 5.5 and earlier left behind.
+
+### Fixed
+
+- **Expired tokens are not persisted** (`kludge-tab-http`): a row whose
+  token is past its margin (`expires_at - 30 s`, or 60 s after fetch
+  for one with no expiry) is removed; one with a refresh token keeps
+  only that - a manual authorization-code config can get a new access
+  token from it alone, and the next send does. The sweep
+  (`oauth::prune_expired`) runs in `startup_services` (one log line
+  when anything went), from the HTTP tab's `poll` at most once per five
+  minutes per process, and on the row itself before a fetch replaces
+  it, so a failed fetch leaves no expired token behind (a row whose
+  fetch is in flight is skipped; a row that cannot be parsed goes too).
+  The store is compacted after a delete. A stale manual row lends its
+  refresh token to the send only when the request has none of its own.
+- **The Auth row's cached expiry after a restart** (5.6.0) was filled
+  on the poll before the profile landed, so a restored request showed
+  no expiry until something else re-read the profile - and the test for
+  it failed alone every time. The memo now fills right after the
+  profile merges, and when the request strip is restored.
+
 ## [5.6.0] — 2026-10-21
 
 **5.6.0** (minor): ACP agents (Copilot, claude-code-acp, aider) speak
