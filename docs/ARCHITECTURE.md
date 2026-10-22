@@ -171,8 +171,8 @@ passes to the app rather than vanish. `KeyState` applies `mode`,
 Color Meter); the first match wins, so a user rule replaces the
 built-in. `ignore` drops the window. Subrole must be `AXStandardWindow`
 (or `AXDialog` if a rule matched). Native fullscreen is left alone
-until it exits; a float rule or a non-settable `AXSize` floats; the
-rest tile, after the focused leaf (at start-up, left to right). A
+until it exits; a float rule floats; the rest tile, after the focused
+leaf (at start-up, left to right). A
 rule's `workspace` creates and targets that workspace.
 
 **Tree** (`core/src/tree.rs`). One `SlotMap` arena for all workspace
@@ -412,8 +412,11 @@ A restore (start-up, or `profile restore`) is a session:
    expire `restore.timeout_s` (60 s) after its last sign of life and
    their placeholders are pruned. The session ends at zero pending.
 
-A window that floats by rule or size stays floating even when saved in
-a tiled slot. A snapshot taken mid-session keeps the pending specs.
+A window that floats by rule stays floating even when saved in a tiled
+slot, and a window saved floating comes back as a tile unless it floats
+now (by rule, or the user's `alt+t` within the session): layouts saved
+before 1.0 recorded launch-time floats. A snapshot taken mid-session
+keeps the pending specs.
 Profiles are the same schema in `profiles/<name>.json` (`auto-<secs>`
 when unnamed), handled by the daemon: the CLI path is answered there
 directly, and a key or menu `profile` reaches it as `Outcome::Profile`.

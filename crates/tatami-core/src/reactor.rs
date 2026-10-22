@@ -3265,6 +3265,12 @@ impl<P: Platform> Reactor<P> {
                 continue;
             };
             let Some(actual) = self.p.window_frame(m.w.handle) else {
+                // Unreadable (the app is busy, or the window is going):
+                // nothing is known, so nothing is expected. Left set, the
+                // expectation made every later layout believe this frame
+                // had been asked for and skip the write; a window whose
+                // unpark fell here stayed parked until a restart.
+                m.w.expected = None;
                 self.txs.swap_remove(i);
                 continue;
             };

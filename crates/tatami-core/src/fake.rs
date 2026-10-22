@@ -28,6 +28,8 @@ pub struct Behaviour {
     /// This many frame writes fail with an AX error first, as an app still
     /// launching answers.
     pub error_writes: u8,
+    /// This many frame reads answer nothing first.
+    pub unreadable_frames: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +283,14 @@ impl Platform for FakePlatform {
     }
 
     fn window_frame(&self, w: WindowHandle) -> Option<Rect> {
+        let mut st = self.st.borrow_mut();
+        if let Ok(win) = st.window(w)
+            && win.behaviour.unreadable_frames > 0
+        {
+            win.behaviour.unreadable_frames -= 1;
+            return None;
+        }
+        drop(st);
         self.frame(w)
     }
 

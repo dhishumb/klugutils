@@ -8,6 +8,10 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Changed
 
+- **`alt+d` always gives the dwm shape.** It cycled master left, then
+  master on top, so a second press turned the stack into a row. `alt+d`
+  is the tall master on the left with the rest stacked beside it, every
+  time; `alt+shift+d` is the wide master on top.
 - **dwm out of the box.** New workspaces start as master and stack
   (`h_master`), a new window opens in the visible workspace and becomes
   the master, with the old master at the top of the stack, as dwm's
@@ -30,6 +34,19 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **A window whose unpark could not be checked no longer stays parked.**
+  When the frame read during verification answered nothing (the app
+  busy, the window on its way out) the transaction was dropped but the
+  requested on-screen frame was left as the expectation. Every later
+  layout compared against it, took the unpark as already asked for, and
+  skipped the write, so the window sat parked off-screen until the
+  daemon restarted. Nothing read means nothing expected; the next layout
+  writes again. Found and fixed on the work Mac.
+- **An old layout cannot re-float your windows.** Desks and profiles
+  saved before 1.0 recorded windows floated on a launch-time answer, and
+  switching docks restored such a desk with every window floating again.
+  A window saved floating comes back as a tile unless it floats now, by
+  a rule or your own `alt+t` in this session.
 - **A new window is a tile. Always.** An app still launching answers
   Accessibility with errors, so its first window could say its size was
   not settable, or refuse the first frame write, and tatami took it at

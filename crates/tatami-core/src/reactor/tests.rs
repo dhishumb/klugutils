@@ -2210,6 +2210,66 @@ fn restore_keeps_a_rule_floated_window_floating_even_from_a_tiled_slot() {
 }
 
 #[test]
+fn a_window_saved_floating_comes_back_tiled_unless_it_floats_now() {
+    // A desk filed before 1.0 had every window floating on a launch-time
+    // answer; restoring it re-floated the whole desk at work.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.term", "shell", 0.0), win("com.b", "b", 500.0)],
+    );
+    let mut saved = saved_two(saved_win("com.term", "shell"), saved_win("com.x", "x"));
+    let ws = &mut saved.monitors[0].workspaces[0];
+    if let SavedNode::Container { children, .. } = &mut ws.root {
+        children.pop();
+    }
+    ws.floating.push(tatami_state::SavedFloating {
+        window: saved_win("com.b", "b"),
+        frame: r(100.0, 100.0, 300.0, 300.0),
+    });
+    let mut t = start(f, cfg(), Some(saved));
+    t.settle();
+    let b = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[b].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    assert_eq!(t.frame(h[1]).w, 500.0);
+}
+
+#[test]
+fn a_frame_that_cannot_be_read_during_verify_is_asked_for_again() {
+    // Bruno at work: its unpark write was ignored and the read that
+    // should have caught it answered nothing. The expectation stayed,
+    // every later layout thought the unpark had been asked for, and the
+    // window stayed parked until the daemon restarted.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.focus(h[0]);
+    t.ok("workspace 2");
+    assert!(is_parked(&t.frame(h[1]), &[r(0.0, 0.0, W, H)]));
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            ignore_frames: true,
+            unreadable_frames: 1,
+            ..Behaviour::default()
+        },
+    );
+    t.ok("workspace 1");
+    assert!(
+        is_parked(&t.frame(h[1]), &[r(0.0, 0.0, W, H)]),
+        "the unpark was lost"
+    );
+    t.fake().set_behaviour(h[1], Behaviour::default());
+    t.ok("balance-sizes");
+    assert_eq!(
+        t.frame(h[1]),
+        r(500.0, 0.0, 500.0, H),
+        "the next layout writes again"
+    );
+}
+
+#[test]
 fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
     let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let (res, out) = t.r.run_actions(

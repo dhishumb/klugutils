@@ -152,7 +152,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+f` | fullscreen toggle (fills the monitor; the others stay laid out behind) |
 | `alt+t` | floating ↔ tiling |
 | `alt+a` | accordion: horizontal ↔ vertical; `alt+shift+e` goes back to tiles |
-| `alt+d` | master and stack, as in dwm: master on the left ↔ on top; `alt+shift+e` goes back to tiles |
+| `alt+d` / `alt+shift+d` | master and stack, as in dwm: a tall master on the left with the rest stacked beside it / a wide master on top with the rest in a row; `alt+shift+e` goes back to tiles |
 | `alt+1` … `alt+9` | workspace N on the monitor under the pointer |
 | `alt+shift+1` … `9` | move the tile to workspace N and follow it |
 | `alt+tab` | the previous workspace |

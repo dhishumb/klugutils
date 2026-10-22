@@ -551,6 +551,14 @@ impl<P: Platform> Reactor<P> {
                 self.wins[id].w.kind = WindowKind::Tiled;
                 self.attach(id, ws, false);
             }
+            // Saved floating, but a tile now (a rule or the user's own
+            // `alt+t` would have it floating already): tiled. Layouts
+            // saved before 1.0 recorded windows floated on a launch-time
+            // answer, and honouring them re-floated a whole desk.
+            None if self.wins[id].w.kind != WindowKind::Floating => {
+                self.wins[id].w.kind = WindowKind::Tiled;
+                self.attach(id, ws, false);
+            }
             None => {
                 let area = self
                     .monitors
@@ -558,7 +566,6 @@ impl<P: Platform> Reactor<P> {
                     .map(|m| m.info.visible)
                     .unwrap_or_default();
                 let r = fit_into(spec.float.unwrap_or(self.wins[id].w.frame), &area);
-                self.wins[id].w.kind = WindowKind::Floating;
                 if self.model.is_visible(ws) {
                     self.request_frame(id, r);
                 } else {
