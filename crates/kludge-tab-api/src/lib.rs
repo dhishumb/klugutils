@@ -25,6 +25,7 @@ pub mod leader;
 pub mod overlay;
 pub mod paste;
 pub mod profile_grid;
+pub mod valkey;
 pub mod whichkey;
 pub use cursor::{
     cursor_mark, place_cursor, place_cursor_at_col, place_cursor_at_mark, spans_width,
@@ -37,6 +38,7 @@ pub use leader::{
 };
 pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
+pub use valkey::{MockValkeyReader, ValkeyReader};
 pub use whichkey::{
     WK_COL_GAP, WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, sort_key, which_key_layout,
     which_key_rows, wk_transition,

@@ -537,6 +537,13 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
         spec("http", "HTTP", TabRole::Other),
         Box::new(|s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
             let mut http = HttpTab::new(s.kv.clone(), s.rt.clone(), ctx);
+            #[cfg(feature = "tab-cloud")]
+            let mut http = http.with_valkey(Arc::new(crate::valkey_reader::CloudValkeyReader::new(
+                s.cloud.clone(),
+                s.kv.clone(),
+                s.rt.clone(),
+                ctx.clone(),
+            )));
             http.config_changed(config);
             Box::new(http) as Box<dyn Tab>
         }),

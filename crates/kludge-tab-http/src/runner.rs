@@ -1282,6 +1282,9 @@ pub struct HeadlessRun {
     pub bail: bool,
     /// Relative paths (the data file, scripts' `bru.cwd()`) resolve here.
     pub cwd: std::path::PathBuf,
+    /// `[http.providers]`: the providers collection's shared variable
+    /// comes from here when the collection's copy is empty.
+    pub providers: Option<kludge_config::ProvidersConfig>,
 }
 
 /// A finished headless run.
@@ -1361,6 +1364,9 @@ pub fn run_headless(
         opts.profile.trim().to_string()
     };
     tab.load_profiles_now(&profile)?;
+    if let Some(p) = &opts.providers {
+        tab.providers_fill_headless(p);
+    }
     let target = tab.resolve_run_target(&opts.target)?;
     let data = match &opts.data {
         Some(p) => {

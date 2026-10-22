@@ -40,6 +40,8 @@ mod session_switch;
 mod sysmon;
 mod term;
 mod update_check;
+#[cfg(feature = "tab-cloud")]
+mod valkey_reader;
 mod whichkey;
 
 use std::sync::Arc;

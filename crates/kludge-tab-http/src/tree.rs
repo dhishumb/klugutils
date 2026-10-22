@@ -694,6 +694,13 @@ impl HttpTab {
         if self.coll_vars_key(key) {
             return true;
         }
+        // The providers block above the tree (`providers.rs`).
+        if self.providers.cursor.is_some() {
+            return self.providers_key(key);
+        }
+        if !self.coll_vars_focused() && self.providers_key(key) {
+            return true;
+        }
         match key.code {
             KeyCode::Char('c') => self.start_clone(),
             KeyCode::Char('r') => self.start_tree_rename(),

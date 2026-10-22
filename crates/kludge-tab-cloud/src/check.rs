@@ -506,7 +506,7 @@ async fn probe_lambda(env: &CloudEnv, b: &Backends, access: &Access) -> Line {
 
 /// The env an `ELASTICACHE_CACHES` row connects with: IAM auth as
 /// `VALKEY_USER` (`shared`'s when the profile has none), else said.
-fn aws_env(env: &CloudEnv, row: &AwsRow) -> Result<CloudEnv, String> {
+pub fn aws_env(env: &CloudEnv, row: &AwsRow) -> Result<CloudEnv, String> {
     let user = env
         .get("VALKEY_USER")
         .map(str::trim)

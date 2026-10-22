@@ -118,6 +118,7 @@ mod pass2_tests;
 mod preset_tests;
 mod popup;
 mod profiles;
+mod providers;
 mod resp_tools;
 mod response;
 mod runner;
@@ -1310,6 +1311,8 @@ pub struct HttpTab {
     tree: TreeState,
     /// The collection-vars grid under the tree.
     coll_vars: Option<coll_vars::CollVars>,
+    /// The sidebar's providers checkbox and list (`[http.providers]`).
+    providers: providers::ProvidersState,
     /// This session's app profile (the tab bar's, whose `env` part the
     /// session's processes get), from `Tab::profile_changed`.
     app_profile: String,
@@ -1619,6 +1622,7 @@ impl HttpTab {
             clip: Box::new(profiles::SystemClip),
             tree: TreeState::new(),
             coll_vars: None,
+            providers: providers::ProvidersState::default(),
             app_profile: kludge_storage::DEFAULT_PROFILES[0].to_string(),
             http_override: None,
             focused: Pane::Sidebar,
@@ -2255,6 +2259,10 @@ impl HttpTab {
                     ),
                 }
             }
+            Pane::Sidebar if self.providers.cursor.is_some() => (
+                "Here: providers",
+                HttpHere::Table(providers::HTTP_PROVIDERS_HERE),
+            ),
             Pane::Sidebar if self.coll_vars_focused() => ("Here: collection vars", HttpHere::Pane),
             Pane::Sidebar => ("Here: Collections tree", HttpHere::Table(HTTP_TREE_HERE)),
             Pane::Url => ("Here: URL bar", HttpHere::Pane),
@@ -3685,6 +3693,9 @@ impl HttpTab {
         if secret && value.is_some() {
             value = Some(MASK.to_string());
         }
+        // A long value (the providers' security context) is cut, never
+        // drawn whole on the footer.
+        let value = value.map(|v| crate::providers::cut(&v, 80));
         Some((name, value))
     }
 
@@ -5406,6 +5417,7 @@ impl Tab for HttpTab {
         self.tree.watch_linked = config.http.watch_linked;
         self.history_body_kb = config.http.history_body_kb;
         self.apply_tree_start(config.http.tree_start);
+        self.providers_config(&config.http.providers);
     }
 
 
@@ -5436,7 +5448,7 @@ impl Tab for HttpTab {
         self.maybe_prune_tokens();
         let others = self.drain_background_sends();
         let run = self.drain_run();
-        let tools = self.drain_resp_tools();
+        let tools = self.drain_resp_tools() | self.poll_providers();
         let tick = self.stream_tick() || self.run_tick();
         self.save_strip_if_quiet();
         // Another session (or the Settings tab, or a CLI import through
@@ -5966,6 +5978,7 @@ impl Tab for HttpTab {
                     ("Esc", "Stop editing / cancel prompt"),
                 ],
             },
+            HttpTab::providers_help(),
             HelpSection {
                 title: "HTTP - sidebar",
                 bindings: vec![
@@ -6336,6 +6349,7 @@ impl HttpTab {
             self.render_cookies(frame, inner);
             return;
         }
+        let inner = self.render_providers(frame, inner);
 
         let vars_h = self.coll_vars_height(inner.height.saturating_sub(1));
         let split = Layout::vertical([
@@ -6373,7 +6387,7 @@ impl HttpTab {
                 .iter()
                 .map(|r| ListItem::new(self.row_line(*r)))
                 .collect();
-            let highlight = if self.focused == Pane::Sidebar {
+            let highlight = if self.focused == Pane::Sidebar && self.providers.cursor.is_none() {
                 Style::default()
                     .bg(Color::LightMagenta)
                     .fg(Color::Black)

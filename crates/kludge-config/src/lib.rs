@@ -102,6 +102,8 @@ pub struct HttpConfig {
     /// Each history entry keeps the response body up to this many KB
     /// (`http/history_body`); 0 keeps none.
     pub history_body_kb: usize,
+    /// `[http.providers]`: the providers list in the sidebar.
+    pub providers: ProvidersConfig,
 }
 
 impl Default for HttpConfig {
@@ -110,7 +112,64 @@ impl Default for HttpConfig {
             watch_linked: false,
             tree_start: TreeStart::default(),
             history_body_kb: 256,
+            providers: ProvidersConfig::default(),
         }
+    }
+}
+
+/// `[http.providers]` - the HTTP sidebar's providers checkbox: provider
+/// names and sample bodies read from Valkey, saved as requests to one
+/// `runprovider` endpoint. Off while `url`, `valkey` or `prefix` is empty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvidersConfig {
+    /// The runprovider endpoint (`{{VAR}}` allowed, resolved at send).
+    pub url: String,
+    /// A Valkey connection alias (the Cloud tab's connections, the
+    /// profile's `[aws]` caches) or a bare `redis://` / `rediss://` URL.
+    pub valkey: String,
+    /// The key prefix the providers live under (`adaptv2:dev:`).
+    pub prefix: String,
+    /// The field (in a hash) or key suffix holding a provider's sample
+    /// request body.
+    pub schema_field: String,
+    /// The HTTP collection the provider requests are saved to.
+    pub collection: String,
+    /// The collection-level header every provider request inherits, as
+    /// `<header>: {{<header>}}`.
+    pub header: String,
+    /// The shared security context (a long JSON string): the `providers`
+    /// collection's variable `<header>`, so every provider request sends
+    /// it unless the request sets the header itself.
+    pub security_context: String,
+}
+
+impl Default for ProvidersConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            valkey: String::new(),
+            prefix: String::new(),
+            schema_field: "schema".into(),
+            collection: "providers".into(),
+            header: "security_context".into(),
+            security_context: String::new(),
+        }
+    }
+}
+
+impl ProvidersConfig {
+    /// The required keys still empty, in `url, valkey, prefix` order.
+    pub fn missing(&self) -> Vec<&'static str> {
+        [
+            ("url", &self.url),
+            ("valkey", &self.valkey),
+            ("prefix", &self.prefix),
+        ]
+        .into_iter()
+        .filter(|(_, v)| v.trim().is_empty())
+        .map(|(k, _)| k)
+        .collect()
     }
 }
 
@@ -1775,6 +1834,34 @@ tree_start = "collapsed"
 # 0 keeps none.
 history_body_kb = 256
 
+# The sidebar's [ ] providers checkbox: m on it lists the providers under
+# `prefix` on the Valkey connection `valkey`; Enter on one saves a request
+# to `url` in the `collection` collection, its body the provider's sample
+# (`schema_field`) with every string blanked. Off while url, valkey or
+# prefix is empty.
+[http.providers]
+# The runprovider endpoint ({{VAR}} allowed, resolved at send).
+url = ""
+# A Valkey connection alias (the Cloud tab's Valkey view, or an [aws] cache
+# of the profile) or a redis:// / rediss:// URL.
+valkey = ""
+# The key prefix the providers live under, e.g. "adaptv2:dev:".
+prefix = ""
+# The hash field (or `<prefix><name>:<field>` key) holding the sample body.
+schema_field = "schema"
+# The collection the provider requests are saved to.
+collection = "providers"
+# The collection-level header every provider request inherits, sent as
+# `security_context: {{security_context}}`; a request header of the same
+# name overrides it for that request.
+header = "security_context"
+# The shared security context: the value of {{security_context}} (the
+# providers collection's variable, refreshed from here). A long JSON fits
+# in a multi-line literal string - paste it between the quotes, in the
+# Settings tab's raw mode or `kludge config edit`:
+#   security_context = '''{"user": "...", "entitlements": [...]}'''
+security_context = ""
+
 # Cloud tab - Valkey / S3 / DynamoDB / Vault / Lambda, with the active profile's
 # credentials (AWS_REGION + AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or
 # CLOUD_LOGIN_CMD, a credential-process command; VALKEY_URL for Valkey;
@@ -2462,6 +2549,39 @@ mod tests {
             assert_eq!(cfg.http.tree_start, want);
         }
         assert!(toml::from_str::<Config>("[http]\ntree_start = \"sideways\"\n").is_err());
+    }
+
+    #[test]
+    fn http_providers_default_off_and_parse() {
+        let d = ProvidersConfig::default();
+        assert_eq!(Config::default().http.providers, d);
+        let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert_eq!(shipped.http.providers, d, "DEFAULT_TOML = the struct");
+        assert_eq!(d.missing(), vec!["url", "valkey", "prefix"]);
+        assert_eq!(
+            (d.schema_field.as_str(), d.collection.as_str()),
+            ("schema", "providers")
+        );
+        assert_eq!(d.header, "security_context");
+        // An older document without the table loads.
+        let cfg: Config = toml::from_str("[http]\nhistory_body_kb = 8\n").unwrap();
+        assert_eq!(cfg.http.providers, d);
+        let cfg: Config = toml::from_str(
+            "[http.providers]\nurl = \"{{BASE}}/runprovider\"\nvalkey = \"dev\"\nprefix = \"adaptv2:dev:\"\n",
+        )
+        .unwrap();
+        let p = &cfg.http.providers;
+        assert!(p.missing().is_empty());
+        assert_eq!(p.prefix, "adaptv2:dev:");
+        assert_eq!(p.schema_field, "schema", "the rest defaulted");
+        assert_eq!(
+            ProvidersConfig {
+                prefix: " ".into(),
+                ..p.clone()
+            }
+            .missing(),
+            vec!["prefix"]
+        );
     }
 
     #[test]

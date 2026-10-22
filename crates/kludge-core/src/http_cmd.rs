@@ -58,8 +58,15 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             result
         }
         Some("run") => {
-            let (opts, report) = parse_run(&args[1..])?;
+            let (mut opts, report) = parse_run(&args[1..])?;
             let cli = crate::config_cmd::open_store()?;
+            // The providers collection's shared variable, when its copy is
+            // empty (`[http.providers] security_context`).
+            let snap = crate::config_hub::load_snapshot(
+                &cli.store,
+                &crate::config_hub::Overrides::from_env(),
+            );
+            opts.providers = Some(snap.config.http.providers.clone());
             let code = execute_run(cli.kv.clone(), rt, &opts, report.as_deref())?;
             if code != 0 {
                 std::process::exit(code);
