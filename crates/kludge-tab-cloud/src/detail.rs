@@ -157,6 +157,22 @@ impl KvTable {
             .collect();
     }
 
+    /// What names row `i` across a re-read: the member of a set / zset
+    /// (its index or score may move), else the left column (field,
+    /// index, stream id).
+    pub fn ident(&self, i: usize) -> String {
+        let (left, value) = &self.rows[i];
+        match self.kind.as_str() {
+            "set" | "zset" => value.clone(),
+            _ => left.clone(),
+        }
+    }
+
+    /// The row [`KvTable::ident`] names, if the table still has it.
+    pub fn find(&self, ident: &str) -> Option<usize> {
+        (0..self.rows.len()).find(|&i| self.ident(i) == ident)
+    }
+
     /// The row on doc line `line`, if that line is one.
     pub fn row_at(&self, line: usize) -> Option<usize> {
         line.checked_sub(TABLE_HEAD)
@@ -213,6 +229,8 @@ impl KvTable {
 #[derive(Debug)]
 struct Zoom {
     field: String,
+    /// The row's [`KvTable::ident`]: a re-read zooms the same row.
+    ident: String,
     doc: Arc<JsonDoc>,
     view: DocView,
 }
@@ -223,6 +241,62 @@ struct PathFilter {
     path: String,
     doc: Option<Arc<JsonDoc>>,
     rx: Option<mpsc::Receiver<Result<JsonDoc, String>>>,
+    /// Re-run on a re-read value: `doc` is the old result, shown until
+    /// the new one lands, and the view keeps its place then.
+    rerun: bool,
+}
+
+/// `path` over `src` on a `kludge-cloud-filter` thread.
+fn spawn_filter(
+    path: &str,
+    src: Arc<JsonDoc>,
+) -> Result<mpsc::Receiver<Result<JsonDoc, String>>, String> {
+    let segs = json::parse_path(path).map_err(|e| format!("filter {path}: {e}"))?;
+    let (tx, rx) = mpsc::channel();
+    let p = path.to_string();
+    std::thread::Builder::new()
+        .name("kludge-cloud-filter".into())
+        .spawn(move || {
+            let r = match json::value_range(&src.text, &segs) {
+                Some((a, b)) => Ok(JsonDoc::build(&src.text[a..b], &[])),
+                None => Err(format!("filter {p}: no such path")),
+            };
+            let _ = tx.send(r);
+        })
+        .map_err(|e| format!("filter: {e}"))?;
+    Ok(rx)
+}
+
+/// `old`'s place on `doc` (a re-read of the same value): the cursor,
+/// scroll, column, closed folds, a `/` search (its hits found again), a
+/// `v` / `V` selection, a half-typed `/` and full size - clamped to the
+/// new text.
+fn carry_view(old: &DocView, doc: &JsonDoc) -> DocView {
+    let last = doc.lines().saturating_sub(1);
+    let mut view = DocView::for_doc(doc, old.full);
+    // A closed fold stays closed where a fold still starts.
+    view.folds.closed = old.folds.closed.clone();
+    let (ranges, source) = (view.folds.ranges.clone(), view.folds.source);
+    view.folds.set_ranges(ranges, source);
+    view.hidden = view.folds.hidden_rows();
+    let cursor = view.hidden.snap(old.cursor.min(last));
+    view.cursor = cursor;
+    if let Some(s) = &old.search {
+        // Finds the hits again; the place is put back below.
+        view.search_dir(doc, &s.query, s.back);
+        view.cursor = cursor;
+    }
+    view.top = view.hidden.snap(old.top.min(cursor));
+    view.hscroll = old.hscroll;
+    view.input = old.input.clone();
+    view.input_back = old.input_back;
+    let mut keys = old.keys.clone();
+    if let Some(sel) = keys.sel.as_mut() {
+        sel.anchor.row = view.hidden.snap(sel.anchor.row.min(last));
+    }
+    keys.clamp(&view.lines(doc), cursor);
+    view.keys = keys;
+    view
 }
 
 /// More of an S3 object to read: where the next range starts.
@@ -379,12 +453,14 @@ impl Detail {
         };
         let (left, value) = &t.rows[i];
         let field = format!("{} {left}", t.cols.0);
+        let ident = t.ident(i);
         let doc = Arc::new(JsonDoc::build(value, &[]));
         let view = std::mem::replace(&mut self.view, DocView::for_doc(&doc, true));
         let old = std::mem::replace(&mut self.doc, doc);
         let note = format!("{field}: Esc back to the table");
         self.zoom = Some(Zoom {
             field,
+            ident,
             doc: old,
             view,
         });
@@ -432,22 +508,22 @@ impl Detail {
         self.filter = None;
     }
 
-    /// Can the value be read again in place (the watch, `R` from the
-    /// keys)? Not while something on it would be lost: loading, a prompt,
-    /// a `.` filter, a zoomed row, a selection or a half-typed key.
+    /// Can the value be read again in place (`R`, the watch)? Whenever
+    /// it is not still loading: [`Detail::keep_view`] carries every
+    /// state over.
     pub fn rereadable(&self) -> bool {
         !self.loading
-            && !self.typing()
-            && self.filter.is_none()
-            && self.zoom.is_none()
-            && self.view.keys.sel.is_none()
-            && !self.view.keys.is_pending()
     }
 
     /// A re-read of the same value (`old` the detail it replaces): keep
-    /// the place - the table's row filter, the cursor, scroll, column,
-    /// full size and a `/` search (its hits found again).
-    pub fn keep_view(&mut self, old: &Detail) {
+    /// the place on the new value - the table's row filter, a zoomed row
+    /// (the same field / index / member, its new value), the `.` path
+    /// filter (re-run on the new value; the old result stays shown until
+    /// it lands), a half-typed `.` / `/`, and the view ([`carry_view`]:
+    /// cursor, scroll, column, folds, search, selection, full size).
+    /// Returns a note when part of it could not be kept (the zoomed row
+    /// is gone).
+    pub fn keep_view(&mut self, old: &Detail) -> Option<String> {
         if let (Some(t), Some(o)) = (self.table.as_mut(), old.table.as_ref())
             && !o.filter.is_empty()
         {
@@ -455,23 +531,48 @@ impl Detail {
             self.doc = Arc::new(t.doc());
         }
         self.show_raw = old.show_raw && self.raw.is_some();
-        let doc = self.base_doc();
-        let last = doc.lines().saturating_sub(1);
-        let mut view = DocView::for_doc(&doc, old.view.full);
-        let cursor = old.view.cursor.min(last);
-        view.cursor = cursor;
-        if let Some(s) = &old.view.search {
-            // Finds the hits again; the place is put back below.
-            view.search_dir(&doc, &s.query, s.back);
-            view.cursor = cursor;
+        self.filter_input = old.filter_input.clone();
+        if let Some(z) = &old.zoom {
+            let table_doc = self.doc.clone();
+            let table_view = carry_view(&z.view, &table_doc);
+            let row = self.table.as_ref().and_then(|t| {
+                let i = t.find(&z.ident)?;
+                let (left, value) = &t.rows[i];
+                Some((format!("{} {left}", t.cols.0), value.clone()))
+            });
+            let Some((field, value)) = row else {
+                // The row went away: back on the table, in its place.
+                self.view = table_view;
+                return Some(format!("{}: gone from the value", z.field));
+            };
+            self.doc = Arc::new(JsonDoc::build(&value, &[]));
+            self.zoom = Some(Zoom {
+                field,
+                ident: z.ident.clone(),
+                doc: table_doc,
+                view: table_view,
+            });
         }
-        view.top = old.view.top.min(cursor);
-        view.hscroll = old.view.hscroll;
-        let mut keys = old.view.keys.clone();
-        keys.sel = None;
-        keys.clamp(&view.lines(&doc), cursor);
-        view.keys = keys;
-        self.view = view;
+        let mut note = None;
+        if let Some(f) = &old.filter {
+            match spawn_filter(&f.path, self.base_doc()) {
+                Ok(rx) => {
+                    self.filter = Some(PathFilter {
+                        path: f.path.clone(),
+                        doc: f.doc.clone(),
+                        rx: Some(rx),
+                        rerun: true,
+                    });
+                    if let Some(d) = &f.doc {
+                        self.view = carry_view(&old.view, d);
+                        return None;
+                    }
+                }
+                Err(e) => note = Some(e),
+            }
+        }
+        self.view = carry_view(&old.view, &self.base_doc());
+        note
     }
 
     /// What is on screen: the `.` filter's doc, else raw or plain.
@@ -509,7 +610,16 @@ impl Detail {
             Err(mpsc::TryRecvError::Disconnected) => Err("filter: the worker stopped".into()),
         };
         f.rx = None;
+        let rerun = std::mem::take(&mut f.rerun);
         match r {
+            // A re-read's filter: the new result in place, no note (the
+            // place kept, as for the value).
+            Ok(doc) if rerun => {
+                let doc = Arc::new(doc);
+                self.view = carry_view(&self.view, &doc);
+                f.doc = Some(doc);
+                Some(Ok(String::new()))
+            }
             Ok(doc) => {
                 let path = f.path.clone();
                 let doc = Arc::new(doc);
@@ -518,6 +628,14 @@ impl Detail {
                     f.doc = Some(doc);
                 }
                 Some(Ok(format!("filter {path}")))
+            }
+            // The path is gone from the new value: the filter stays (a
+            // later read may bring it back), the body says so.
+            Err(e) if rerun => {
+                let doc = Arc::new(JsonDoc::plain(format!("({e} in this value)"), "txt"));
+                self.view = carry_view(&self.view, &doc);
+                f.doc = Some(doc);
+                Some(Err(e))
             }
             Err(e) => {
                 self.filter = None;
@@ -532,32 +650,17 @@ impl Detail {
             self.clear_filter();
             return DetailAct::Note("filter cleared".into());
         }
-        let segs = match json::parse_path(&path) {
-            Ok(s) => s,
-            Err(e) => return DetailAct::Error(format!("filter {path}: {e}")),
-        };
-        let src = self.base_doc();
-        let (tx, rx) = mpsc::channel();
-        let p = path.clone();
-        let started = std::thread::Builder::new()
-            .name("kludge-cloud-filter".into())
-            .spawn(move || {
-                let r = match json::value_range(&src.text, &segs) {
-                    Some((a, b)) => Ok(JsonDoc::build(&src.text[a..b], &[])),
-                    None => Err(format!("filter {p}: no such path")),
-                };
-                let _ = tx.send(r);
-            });
-        match started {
-            Ok(_) => {
+        match spawn_filter(&path, self.base_doc()) {
+            Ok(rx) => {
                 self.filter = Some(PathFilter {
                     path,
                     doc: None,
                     rx: Some(rx),
+                    rerun: false,
                 });
                 DetailAct::None
             }
-            Err(e) => DetailAct::Error(format!("filter: {e}")),
+            Err(e) => DetailAct::Error(e),
         }
     }
 

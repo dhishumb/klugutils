@@ -998,12 +998,23 @@ prefix (`SCAN MATCH <glob_escape(prefix)>*`, focus Middle) and opens
 the node's ancestors (a node found through a filter stays in view).
 `h` / `Left` on the left (`View::left_back`) collapses the node, or its
 drawn parent (cursor to it). The left title counts the top-level rows.
+The tree **follows a re-read** (`R`, a watch tick): the `KvScan` merge
+of a `keep` listing records `prune = (pattern, the keys listed before
+that the first page lacks)`; each appended page of that pattern takes
+its keys out; once the listing is complete (`cursor == 0`) the rest are
+gone - `forget_keys` takes them out of `seen` (`*  all keys`), the
+tree (`remove_from_tree`: counts down, a node at 0 removed) and the
+badges. An incomplete re-read prunes nothing until paged to the end (a
+later page may hold the keys). `rebuild_left` keeps the cursor's row by
+identity (`left_row_for`); a node that is no row any more goes to the
+row it merged into (its one child's), else its parent, up to `*` -
+never the first connection.
 Tests: `tests::tree::the_tree_counts_every_segment` (`a:` 3 -> `b:` 2,
 `c:` 1, `q:` 1, merged chains, a merged run under a parent),
 `the_namespace_tree_in_the_valkey_view` (expand, `SCAN MATCH a:b:*`
 lists exactly its keys, `h`, `/`), the glyph guard's
 `cloud:valkey-tree` / `-tree-expanded`; probe `measure_namespace_tree`
-(10k keys).
+(10k keys); `tests::refresh::a_gone_namespace_leaves_the_tree_and_the_cursor_goes_up`.
 
 ## Valkey pipelining and the pool (`valkey.rs`, `views/valkey.rs`)
 
@@ -1027,9 +1038,9 @@ lists exactly its keys, `h`, `/`), the glyph guard's
   yet (`badge_job`; before the first frame a screenful is 50 rows);
   `valkey::meta_batch` sends it as one pipeline (`meta_fast`) on the list
   connection. Read badges are kept for the list's lifetime
-  (`ValkeyView::meta`, used when rows are rebuilt; `R` clears them; a
-  watch tick marks them `stale` instead: the rows on screen are asked
-  again while the old badges stay drawn).
+  (`ValkeyView::meta`, used when rows are rebuilt; `R` and a watch tick
+  mark them `stale`: the rows on screen are asked again while the old
+  badges stay drawn - nothing blanks; a gone key's badge is dropped).
 - **The detail**: a cursor move in the keys (`moved(Middle)`) sets
   `preview = (now + PREVIEW_DELAY (120 ms), key)`; `wanted` asks for it
   once due (`request_detail(key, focus = false)`; `Enter` asks at once
@@ -1072,25 +1083,67 @@ no login waited on) - never from `render`, and never in the background
 (`polls_in_background` stays `false`, so a watch is not serviced while
 another tab is in front and resumes on return). Once `now >= next`:
 `next = now + every` (a pause owes one tick, not a backlog); with
-`base.loading > 0` or a page in flight the tick is skipped; else
-`rescan()` (the SCAN with `keep = (pattern, selected key)` - the merge
-of that pattern's non-append page keeps the pane's cursor index and
-`top`, then `select_row`s the key by name, so a gone key leaves the
-cursor on its row; the `/` filter stays, being the pane's), not while a
-value search is up (its hits are row indexes), and `reread_detail()`
-(the open key's `KvInspect` with `reread = Some(request)`: the old
-detail stays drawn, the merge builds the new one and calls
-`Detail::keep_view(old)` - the table's row filter, cursor, top, column,
-hscroll, full size, a `/` search re-run; only when
-`Detail::rereadable()`: not loading / typing / a `.` filter / a zoomed
-row / a selection / a pending key, and no preview due). `R` in the
-keys uses the same two (the SCAN and the open value in place); `R` in
-the detail re-reads in place when it can, else as before (`loading`).
-Leaving the view (`switch`) sets `watch = None`; a connect resets the
-whole view. Tests: `tests::watch::*` (the tick with `valkey_watch_due_now`
-and the mock's `set_live` / `scan_hold` semaphore - never a sleep),
+`base.loading > 0` or a page in flight the tick is skipped; else it
+runs **what `R` in the keys runs** (below): `refresh_keys()` and
+`reread_detail(false)`. Leaving the view (`switch`) sets `watch =
+None`; a connect resets the whole view. Tests: `tests::watch::*` (the
+tick with `valkey_watch_due_now` and the mock's `set_live` /
+`scan_hold` semaphore - never a sleep; `a_tick_rereads_a_filtered_value_and_keeps_the_hits`),
 kludge-core `cloud_login_tests::the_valkey_watch_ticks_only_with_the_tab_in_front`,
 the glyph guard's `cloud:valkey-watch`.
+
+### Refresh levels (`R`, `ValkeyView::refresh`)
+
+`R` never moves the focus, a cursor, a scroll position, a `/` filter, the
+SCAN pattern (the namespace in force), the expanded nodes or the open
+value and its view. Each pane refreshes its own level:
+
+1. **Keys (middle)** - `refresh_keys()`: `stale` = every badge read (no
+   `meta.clear()`), then `rescan()` (`keep = pattern`). The `KvScan`
+   merge of that non-append first page: `set_rows_with(.., keep)` keeps
+   the pane's cursor index and `top`, then `select_row`s the key by name
+   (a gone key leaves the cursor on its row); the `/` filter is the
+   pane's and stays; a value search's hits (row indexes) are carried by
+   key name to the new rows (`set_only`); the tree follows (`prune`,
+   see the tree section). Plus `reread_detail(false)` for the open value.
+   Paging is unchanged: a re-read lists the first page (`G` / `m` go on
+   from there).
+2. **Detail** - `reread_detail(true)` (`force`: even with a preview due):
+   `Job::KvInspect` with `reread = Some(request)`; the old detail stays
+   drawn (`rereadable()` is only `!loading` now - a `loading` detail is
+   never put in place of a shown value), and the merge builds the new
+   one and calls `Detail::keep_view(old)`: the table's row filter on the
+   new rows, a zoomed row by `KvTable::ident` (field / index / stream
+   id; a set / zset's member) with its new value (gone: back on the
+   table, note `<field>: gone from the value`), the `.` path filter
+   re-run on the new value on a `kludge-cloud-filter` thread
+   (`PathFilter::rerun`: the old result shown until the new one lands,
+   which keeps the place; a path the new value lacks keeps the filter
+   with `(filter <p>: no such path in this value)` as the body), a
+   half-typed `.` / `/`, and `carry_view` (cursor, top, column,
+   hscroll, closed folds, the `/` search found again, a `v` / `V`
+   selection, full size, clamped). A gone key (`TYPE` = `none`) is the
+   one change: title `<key>  (key gone)`, status `<key>: (key gone)`
+   (`KEY_GONE`, once).
+3. **Left (connections + tree)** - `CloudTab` sets `conns_wanted` and
+   `env_wanted` (the stored connections and the profile are read
+   again), then the view does level 1. Nothing changed -> nothing else:
+   `adopt_env` resets only on a `PROFILE_KEYS` change, and
+   `merge_conns` drops the pick only when it is neither stored nor an
+   `[aws]` row (`aws_row`). Through v5.7.0 it looked for an `[aws]` pick
+   (`aws:<name>`, the profile's `ELASTICACHE_CACHES`, never stored) in
+   the store, so every connection re-read (`R` on the left, any
+   `connections::generation()` move) reconnected to the profile's own
+   connection and reset the view - the "refresh resets everything" report.
+
+Tests: `tests::refresh::*` (each pane against a mock whose data
+changed: focus / cursors / top / filter / pattern / expansions kept,
+badges never blank after the SCAN merged, tree counts shrink, one SCAN
+per `R` and no connect (`valkey_epoch`), the detail's `.` filter, row
+filter, search and zoom re-applied, `(key gone)`), kludge-core
+`cloud_login_tests::r_in_each_valkey_pane_keeps_the_focus_and_the_cursor`
+(through the shell, an `[aws]` connection, a connection stored
+meanwhile), the glyph guard's `cloud:valkey-key-gone`.
 
 ## The CloudHub (`hub.rs`): shared per server
 
@@ -1293,7 +1346,8 @@ backward); `F1` opens help there.
   `AdaptView::diff`), `A` (Valkey middle: `open_in_adapt`), `s`,
   `w` (Valkey middle: `toggle_watch`, see "Watch"),
   `R` (`refresh(focus)`; S3 / DynamoDB / Lambda left and Adapt also invalidate
-  the hub's list cache), `D`, `P`, `?` (Valkey); then `list_key` (which
+  the hub's list cache; Valkey: "Refresh levels" under "Watch"), `D`,
+  `P`, `?` (Valkey); then `list_key` (which
   calls `View::moved` after a cursor move; `h` on the left is
   `View::left_back`) or `detail_key` (Adapt: `Back` -> `pop_drill`
   first; Lambda: `v` / `V` / `Y` over the environment table, a yank ->
@@ -1492,7 +1546,7 @@ target/probe`): `measure_open_tab_with_mocks`,
 (<= 1 ms per keystroke on 10k rows), `measure_two_mb_object_detail`
 (< 50 ms), `measure_adapt_view` (`A` to the Provider section drawn:
 median 5.5 ms, max 13; a 2 MB README in Cache: median 27 ms, max 28),
-`measure_namespace_tree` (10k keys: median 3.5 ms, max 4.8),
+`measure_namespace_tree` (10k keys: median 3.5 ms, max 4.8; the `R` merge over 10k listed, 1000 gone and 1000 new: median 3.7 ms, max 4.0 - 2.8 ms before the tree followed the listing),
 `measure_pipelined_badges_and_detail` (above), `measure_vault_tree`.
 Vault (plan `cloud-vault-view.md`): `vault::tests` (test 1:
 `the_login_request_is_signed_and_encoded` - the canonical request,

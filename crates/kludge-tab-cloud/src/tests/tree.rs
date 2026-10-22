@@ -178,4 +178,33 @@ fn measure_namespace_tree() {
         times[times.len() / 2],
         times[times.len() - 1]
     );
+    // `R` over the same 10k listed: the re-read's merge (the keys pane's
+    // rows, the tree following the listing - 1000 keys gone, 1000 new).
+    use crate::views::View;
+    let page = |keys: Vec<String>| Outcome::KvScan {
+        pattern: "*".into(),
+        page: crate::valkey::ScanPage { cursor: 0, keys },
+        append: false,
+    };
+    let mut fresh: Vec<String> = keys.iter().skip(1000).cloned().collect();
+    fresh.extend((0..1000).map(|i| format!("new:{i:04}")));
+    fresh.sort();
+    let mut times = Vec::new();
+    for _ in 0..15 {
+        let mut v = crate::views::valkey::ValkeyView::default();
+        let mut all = keys.clone();
+        all.sort();
+        v.merge(page(all));
+        let _ = v.refresh(Focus::Middle);
+        let t0 = Instant::now();
+        v.merge(page(fresh.clone()));
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(v.listed().len(), 10_000);
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    eprintln!(
+        "TREE 10k keys: R merge median {:.2} ms max {:.2} ms",
+        times[times.len() / 2],
+        times[times.len() - 1]
+    );
 }

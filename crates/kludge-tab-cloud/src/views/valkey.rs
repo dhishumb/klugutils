@@ -13,6 +13,13 @@
 //! then shows only the hits. `w` in the keys watches them: every `[cloud]
 //! valkey_watch_secs` the SCAN runs again and the open value is read
 //! again, the cursor kept on its key by name ([`ValkeyView::watch_tick`]).
+//! `R` refreshes the level of the pane it is pressed in and moves
+//! nothing: the keys pane SCANs its pattern again (cursor by key name,
+//! badges kept drawn until read again, the tree following the listing)
+//! and re-reads the open value in place; the detail re-reads its value in
+//! place (filters, zoom, search and place re-applied); the left pane
+//! does the keys' level after the tab re-read the connections and the
+//! profile.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -29,6 +36,9 @@ use crate::valkey::{Typed, badge};
 /// A cursor move in the key list opens the detail after this long
 /// without another move (scrolling past keys reads none of them).
 pub const PREVIEW_DELAY: Duration = Duration::from_millis(120);
+
+/// The detail's title and the status when the open key no longer exists.
+pub const KEY_GONE: &str = "(key gone)";
 
 /// The badges' screenful before the first frame (the pane's height is
 /// known after one).
@@ -120,6 +130,31 @@ pub fn add_to_tree(nodes: &mut BTreeMap<String, NsNode>, key: &str) {
     {
         n.direct += 1;
     }
+}
+
+/// Take `key` out of `nodes` (it is gone): a node left with no key goes.
+pub fn remove_from_tree(nodes: &mut BTreeMap<String, NsNode>, key: &str) {
+    if let Some(i) = key.rfind(':')
+        && let Some(n) = nodes.get_mut(&key[..=i])
+    {
+        n.direct = n.direct.saturating_sub(1);
+    }
+    for (i, _) in key.match_indices(':') {
+        let p = &key[..=i];
+        if let Some(n) = nodes.get_mut(p) {
+            n.count = n.count.saturating_sub(1);
+            if n.count == 0 {
+                nodes.remove(p);
+            }
+        }
+    }
+}
+
+/// The prefix one segment up (`a:b:` -> `a:`; a top-level node -> `*`).
+fn parent_prefix(p: &str) -> &str {
+    p.strip_suffix(':')
+        .and_then(|s| s.rfind(':'))
+        .map_or("*", |i| &p[..=i])
 }
 
 /// The tree's rows in order (the nodes' prefixes sort into a preorder):
@@ -244,7 +279,8 @@ pub struct ValkeyView {
     /// The key the detail pane is for.
     open_key: Option<String>,
     /// `TYPE` / `TTL` read per key, for the list's lifetime (scrolling
-    /// back reads nothing again; `R` forgets them).
+    /// back reads nothing again; `R` and a watch tick mark them `stale`:
+    /// drawn until read again; a key gone takes its badge along).
     meta: HashMap<String, (String, i64)>,
     /// Keys whose badges are asked (in a batch not answered yet).
     asked: HashSet<String>,
@@ -261,11 +297,16 @@ pub struct ValkeyView {
     /// A re-read's pattern: when that SCAN answers, the cursor stays on
     /// the key it is on then, by name (the same row when the key is gone).
     keep: Option<String>,
-    /// Badges read before a watch tick: asked again for the rows on
-    /// screen, the old ones drawn meanwhile.
+    /// Badges read before a re-read (`R`, a watch tick): asked again for
+    /// the rows on screen, the old ones drawn meanwhile.
     stale: HashSet<String>,
     /// The detail request that re-reads the open value in place.
     reread: Option<u64>,
+    /// After a re-read's first page: the keys listed before under that
+    /// pattern which it lacked. Each later page of the pattern takes its
+    /// keys out; once the listing is complete the rest are gone and leave
+    /// the tree.
+    prune: Option<(String, HashSet<String>)>,
 }
 
 impl Default for ValkeyView {
@@ -301,6 +342,7 @@ impl Default for ValkeyView {
             keep: None,
             stale: HashSet::new(),
             reread: None,
+            prune: None,
         }
     }
 }
@@ -353,12 +395,24 @@ impl ValkeyView {
         self.scan()
     }
 
-    /// The open value read again in place (cursor, scroll, search kept),
-    /// unless the detail is in a state a re-read would lose or a newer
-    /// key is about to open.
-    fn reread_detail(&mut self) -> Option<Job> {
+    /// The keys' level (`R` in the keys or the left pane, a watch tick):
+    /// the pattern in force SCANned again, the cursor to stay on its key
+    /// by name; the badges read so far stay drawn and are asked again for
+    /// the rows on screen.
+    fn refresh_keys(&mut self) -> Job {
+        self.stale.extend(self.meta.keys().cloned());
+        self.rescan()
+    }
+
+    /// The open value read again in place ([`Detail::keep_view`]: its
+    /// filters, zoom, search and place re-applied on the new value).
+    /// Not while it is still loading, nor - unless `force` (`R` in the
+    /// detail) - while a cursor move's newer key is about to open.
+    fn reread_detail(&mut self, force: bool) -> Option<Job> {
         let key = self.open_key.clone()?;
-        if self.preview.is_some() || !self.base.detail.as_ref().is_some_and(Detail::rereadable) {
+        if (self.preview.is_some() && !force)
+            || !self.base.detail.as_ref().is_some_and(Detail::rereadable)
+        {
             return None;
         }
         self.detail_req += 1;
@@ -395,9 +449,9 @@ impl ValkeyView {
         }
     }
 
-    /// The watch's work at `now`: once due, the SCAN again (not while a
-    /// value search's hits are shown) and the open value, unless a
-    /// request is still in flight - then the tick is skipped. The next
+    /// The watch's work at `now`: once due, the keys' level and the open
+    /// value - what `R` in the keys runs - unless a request is still in
+    /// flight - then the tick is skipped. The next
     /// tick is `every` after this one (a long pause owes one tick, not a
     /// backlog).
     pub fn watch_tick(&mut self, now: Instant) -> Vec<Job> {
@@ -411,12 +465,8 @@ impl ValkeyView {
         if self.base.loading > 0 || self.base.paging {
             return Vec::new();
         }
-        let mut jobs = Vec::new();
-        if self.vsearch.is_none() {
-            self.stale.extend(self.meta.keys().cloned());
-            jobs.push(self.rescan());
-        }
-        if let Some(j) = self.reread_detail() {
+        let mut jobs = vec![self.refresh_keys()];
+        if let Some(j) = self.reread_detail(false) {
             jobs.push(j);
         }
         jobs
@@ -557,21 +607,48 @@ impl ValkeyView {
         self.visible = visible;
         self.base.left.set_rows_with(rows, hay, true);
         self.apply_tree_filter();
-        // Keep the cursor's row; with none yet, start on the first
-        // connection rather than a section header.
-        let at = sel
-            .and_then(|s| self.ns_rows.iter().position(|n| *n == s))
-            .or_else(|| {
-                self.ns_rows
-                    .iter()
-                    .position(|n| matches!(n, LeftRow::Conn(_)))
-            });
+        // Keep the cursor's row (a namespace gone: its nearest node still
+        // drawn); with none yet, start on the first connection rather
+        // than a section header.
+        let at = sel.and_then(|s| self.left_row_for(&s)).or_else(|| {
+            self.ns_rows
+                .iter()
+                .position(|n| matches!(n, LeftRow::Conn(_)))
+        });
         if let Some(i) = at {
             self.base.left.select_row(i);
         }
     }
 
-    fn add_keys(&mut self, keys: &[String]) {
+    /// Where the left row `sel` is now. A namespace node that is no row
+    /// any more: the row it was merged into (its one child's), else its
+    /// parent's, up to `*`.
+    fn left_row_for(&self, sel: &LeftRow) -> Option<usize> {
+        if let Some(i) = self.ns_rows.iter().position(|n| n == sel) {
+            return Some(i);
+        }
+        let LeftRow::Ns(prefix) = sel else {
+            return None;
+        };
+        let mut p = prefix.as_str();
+        while p != "*" {
+            if self.namespaces.contains_key(p)
+                && let Some(i) = self
+                    .ns_rows
+                    .iter()
+                    .position(|r| matches!(r, LeftRow::Ns(q) if q != "*" && q.starts_with(p)))
+            {
+                return Some(i);
+            }
+            p = parent_prefix(p);
+        }
+        self.ns_rows
+            .iter()
+            .position(|r| matches!(r, LeftRow::Ns(q) if q == "*"))
+    }
+
+    /// Count `keys` into the tree; whether it grew.
+    fn count_keys(&mut self, keys: &[String]) -> bool {
         let mut grew = false;
         for k in keys {
             if self.seen.insert(k.clone()) {
@@ -579,7 +656,25 @@ impl ValkeyView {
                 grew = true;
             }
         }
-        if grew || self.ns_rows.is_empty() {
+        grew
+    }
+
+    /// `keys` are gone: out of the tree and the badges; whether any was in.
+    fn forget_keys(&mut self, keys: &HashSet<String>) -> bool {
+        let mut shrank = false;
+        for k in keys {
+            if self.seen.remove(k) {
+                remove_from_tree(&mut self.namespaces, k);
+                shrank = true;
+            }
+            self.meta.remove(k);
+            self.stale.remove(k);
+        }
+        shrank
+    }
+
+    fn add_keys(&mut self, keys: &[String]) {
+        if self.count_keys(keys) || self.ns_rows.is_empty() {
             self.rebuild_left();
         }
     }
@@ -593,6 +688,14 @@ impl ValkeyView {
             .is_empty()
             .then(|| self.visible.clone());
         self.base.left.set_only(only);
+    }
+
+    /// Tests: the expanded nodes (sorted), the badges read, the open key.
+    #[cfg(test)]
+    pub(crate) fn probe(&self) -> (Vec<String>, usize, Option<String>) {
+        let mut e: Vec<String> = self.expanded.iter().cloned().collect();
+        e.sort();
+        (e, self.meta.len(), self.open_key.clone())
     }
 
     /// The tree rows (tests and the probe).
@@ -911,26 +1014,23 @@ impl View for ValkeyView {
         }
     }
 
+    /// `R`: the pane's level, nothing moved. The detail: its value again
+    /// in place. The keys (and the left pane, after the tab's connection
+    /// and profile re-read): the keys' level and the open value in place.
     fn refresh(&mut self, f: Focus) -> Act {
-        match (f, &self.open_key) {
-            (Focus::Detail, Some(k)) => {
-                let k = k.clone();
-                match self.reread_detail() {
-                    Some(j) => Act::Run(j),
-                    None => Act::Run(self.request_detail(k, true)),
-                }
-            }
-            _ => {
-                self.meta.clear();
-                self.asked.clear();
-                self.stale.clear();
-                let scan = Act::Run(self.rescan());
-                // The open value is read again too (in place).
-                match (f, self.reread_detail()) {
-                    (Focus::Middle, Some(j)) => Act::Batch(vec![scan, Act::Run(j)]),
-                    _ => scan,
-                }
-            }
+        if f == Focus::Detail
+            && let Some(k) = self.open_key.clone()
+        {
+            return match self.reread_detail(true) {
+                Some(j) => Act::Run(j),
+                // Still loading: ask again (nothing on screen to keep).
+                None => Act::Run(self.request_detail(k, true)),
+            };
+        }
+        let scan = Act::Run(self.refresh_keys());
+        match self.reread_detail(false) {
+            Some(j) => Act::Batch(vec![scan, Act::Run(j)]),
+            None => scan,
         }
     }
 
@@ -1052,10 +1152,61 @@ impl View for ValkeyView {
                     .then(|| self.base.mid.selected().and_then(|i| self.keys.get(i)))
                     .flatten()
                     .cloned();
-                self.add_keys(&page.keys);
+                // The tree follows a re-read: what this pattern listed
+                // before and the fresh listing lacks is gone - once the
+                // listing is complete (a later page may still hold it).
+                if keep {
+                    let fresh: HashSet<&str> = page.keys.iter().map(String::as_str).collect();
+                    let missing = self
+                        .keys
+                        .iter()
+                        .filter(|k| !fresh.contains(k.as_str()))
+                        .cloned()
+                        .collect();
+                    self.prune = Some((pattern.clone(), missing));
+                } else if !append {
+                    self.prune = None;
+                } else if let Some((p, missing)) = self.prune.as_mut()
+                    && *p == pattern
+                {
+                    for k in &page.keys {
+                        missing.remove(k);
+                    }
+                }
+                let mut tree = self.count_keys(&page.keys);
+                if page.cursor == 0
+                    && let Some((p, missing)) = self.prune.take()
+                    && p == pattern
+                {
+                    tree |= self.forget_keys(&missing);
+                }
+                // A value search's hits follow their keys to the new rows.
+                let hits: Option<HashSet<String>> = keep
+                    .then(|| {
+                        let v = self.vsearch.as_ref()?;
+                        Some(
+                            v.hits
+                                .iter()
+                                .filter_map(|&i| self.keys.get(i).cloned())
+                                .collect(),
+                        )
+                    })
+                    .flatten();
+                let search = if keep { self.vsearch.take() } else { None };
                 self.set_keys(page.keys, append, keep);
+                if let (Some(mut v), Some(h)) = (search, hits) {
+                    v.hits = h
+                        .iter()
+                        .filter_map(|k| self.index.get(k).copied())
+                        .collect();
+                    self.base.mid.set_only(Some(v.hits.clone()));
+                    self.vsearch = Some(v);
+                }
                 if let Some(&i) = at.as_ref().and_then(|k| self.index.get(k)) {
                     self.base.mid.select_row(i);
+                }
+                if tree || self.ns_rows.is_empty() {
+                    self.rebuild_left();
                 }
                 self.cursor = page.cursor;
                 self.base.loaded = true;
@@ -1087,24 +1238,31 @@ impl View for ValkeyView {
             {
                 let meta = meta_line(&typed);
                 let full = self.base.detail.as_ref().is_some_and(|d| d.view.full);
+                let gone = typed.kind == "none";
+                let key = typed.key.clone();
                 let mut d = Detail::with_arc(typed.key, Some(meta), doc);
                 if let Some(t) = table {
                     d = d.with_table(t);
                 }
                 d.view.full = full;
-                // A re-read (the watch, `R`): the place in the value stays;
-                // dropped when the detail got busy meanwhile (a `/` being
-                // typed, a selection), which it would throw away.
-                if self.reread.take() == Some(request)
-                    && let Some(old) = self.base.detail.as_ref()
-                {
-                    if !old.rereadable() {
-                        return Act::None;
-                    }
-                    d.keep_view(old);
+                let reread = self.reread.take() == Some(request);
+                let mut note = None;
+                if gone {
+                    // The one change a re-read makes to the view.
+                    let was = self
+                        .base
+                        .detail
+                        .as_ref()
+                        .is_some_and(|o| o.title.ends_with(KEY_GONE));
+                    d.title = format!("{key}  {KEY_GONE}");
+                    note = (!was).then(|| format!("{key}: {KEY_GONE}"));
+                } else if reread && let Some(old) = self.base.detail.as_ref() {
+                    // A re-read (`R`, the watch): the place in the value
+                    // stays, filters and zoom re-applied on the new value.
+                    note = d.keep_view(old);
                 }
                 self.base.detail = Some(d);
-                Act::None
+                note.map_or(Act::None, Act::Note)
             }
             Outcome::KvMore { key, shape, next } if self.open_key.as_deref() == Some(&key) => {
                 if let Some(d) = self.base.detail.as_mut() {

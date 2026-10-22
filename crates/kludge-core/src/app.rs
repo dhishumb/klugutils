@@ -3844,6 +3844,147 @@ mod cloud_login_tests {
         assert!(cloud(&mut app).1.valkey_watching());
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// `R` through the shell in each Valkey pane, connected to an `[aws]`
+    /// row: the focus, the cursors and the connection stay (no connect),
+    /// one SCAN for the keys' and the left pane's level, none for the
+    /// detail's. The left pane's `R` re-reads the stored connections
+    /// (one was added meanwhile, as `kludge cloud valkey add` would): that
+    /// read dropped the `[aws]` pick and reset the view through v5.7.0.
+    #[test]
+    fn r_in_each_valkey_pane_keeps_the_focus_and_the_cursor() {
+        use kludge_tab_cloud::connections::{ConnAuth, ConnStore, ValkeyConn};
+        use kludge_tab_cloud::views::Focus;
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        let dir = crate::search::test_dir("cloud-refresh");
+        let services = test_services();
+        let mocks = Mocks::sample();
+        let mut app = test_app(services.clone(), dir.clone());
+        let (idx, tab) = cloud(&mut app);
+        let env = kludge_tab_cloud::mock::configured_env("refresh").with_overrides(
+            &[],
+            vec![
+                (
+                    "ELASTICACHE_CACHES".into(),
+                    "orders=cache-1.x.cache.amazonaws.com:6379".into(),
+                ),
+                ("VALKEY_USER".into(), "app".into()),
+            ],
+        );
+        tab.install_for_tests(mocks.backends(), env);
+        let scans = |m: &Mocks| {
+            m.kv.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|c| c.starts_with("SCAN "))
+                .count()
+        };
+        let until = |app: &mut App, what: &dyn Fn(&mut App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !what(app) {
+                app.poll_async();
+                assert!(Instant::now() < deadline, "never happened");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let idle = |a: &mut App, n: usize| scans(&mocks) >= n && cloud(a).1.in_flight() == 0;
+        app.activate(idx);
+        until(&mut app, &|a| idle(a, 1));
+        // Connect the [aws] row.
+        press(&mut app, KeyCode::Char('['), NONE);
+        press(&mut app, KeyCode::Char('g'), NONE);
+        until(&mut app, &|a| {
+            let at = cloud(a).1.valkey_place(Focus::Left).0;
+            at.as_deref() == Some("aws:orders") || {
+                press(a, KeyCode::Char('j'), NONE);
+                false
+            }
+        });
+        press(&mut app, KeyCode::Enter, NONE);
+        until(&mut app, &|a| idle(a, 2));
+        let (_, conn, epoch) = cloud(&mut app).1.valkey_place(Focus::Middle);
+        assert_eq!(conn.as_deref(), Some("aws:orders"));
+        // The keys: a cursor, a value open, back in the keys.
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        until(&mut app, &|a| {
+            idle(a, 2) && cloud(a).1.detail_rows().is_some()
+        });
+        press(&mut app, KeyCode::Char('['), NONE);
+        let place = |a: &mut App, f: Focus| {
+            let t = cloud(a).1;
+            (t.focus(), t.pane_state(f), t.valkey_place(f))
+        };
+        let before = place(&mut app, Focus::Middle);
+        assert_eq!(before.0, Focus::Middle);
+        let n = scans(&mocks);
+        press(&mut app, KeyCode::Char('R'), NONE);
+        until(&mut app, &|a| idle(a, n + 1));
+        assert_eq!(place(&mut app, Focus::Middle), before, "R in the keys");
+        assert_eq!(scans(&mocks), n + 1);
+
+        // The detail: its value again, no SCAN.
+        press(&mut app, KeyCode::Char(']'), NONE);
+        assert_eq!(cloud(&mut app).1.focus(), Focus::Detail);
+        press(&mut app, KeyCode::Char('R'), NONE);
+        until(&mut app, &|a| cloud(a).1.in_flight() == 0);
+        assert_eq!(cloud(&mut app).1.focus(), Focus::Detail);
+        assert_eq!(scans(&mocks), n + 1, "R in the detail runs no SCAN");
+        assert_eq!(
+            cloud(&mut app).1.valkey_place(Focus::Middle),
+            before.2,
+            "R in the detail"
+        );
+
+        // The left pane, on a namespace node, a connection stored meanwhile.
+        press(&mut app, KeyCode::Char('['), NONE);
+        press(&mut app, KeyCode::Char('['), NONE);
+        until(&mut app, &|a| {
+            let at = cloud(a).1.valkey_place(Focus::Left).0;
+            at.as_deref() == Some("user:") || {
+                press(a, KeyCode::Char('j'), NONE);
+                false
+            }
+        });
+        // The new connection is a row above the tree: the left cursor stays
+        // on its node by name (one row down), the keys' cursor where it was.
+        let row = |a: &mut App| {
+            let t = cloud(a).1;
+            (
+                t.focus(),
+                t.valkey_place(Focus::Left),
+                t.pane_state(Focus::Left).map(|(c, _)| c),
+                t.pane_state(Focus::Middle),
+            )
+        };
+        let before = row(&mut app);
+        ConnStore::new(services.kv.clone())
+            .save(
+                &ValkeyConn::from_url("local", "redis://10.1.1.1:7000", ConnAuth::Manual).unwrap(),
+            )
+            .unwrap();
+        press(&mut app, KeyCode::Char('R'), NONE);
+        until(&mut app, &|a| {
+            idle(a, n + 2) && cloud(a).1.valkey_connections().len() == 1
+        });
+        let after = row(&mut app);
+        assert_eq!(
+            (after.0, &after.1, after.2, after.3),
+            (before.0, &before.1, before.2.map(|c| c + 1), before.3),
+            "R in the left pane"
+        );
+        let (_, conn, after) = cloud(&mut app).1.valkey_place(Focus::Left);
+        assert_eq!(
+            (conn.as_deref(), after),
+            (Some("aws:orders"), epoch),
+            "no connect"
+        );
+        assert_eq!(scans(&mocks), n + 2, "one SCAN");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
@@ -5779,7 +5920,7 @@ mod glyph_guard_tests {
             // Three panes per view: every pane focused, the prompts, the
             // value search, the detail's states, the export chooser, an
             // overwrite confirm, the write confirm and put form.
-            let _mocks = install(&mut app, configured_env("dev"), true);
+            let mocks = install(&mut app, configured_env("dev"), true);
             press(&mut app, KeyCode::Char('1'), NONE);
             out.push((
                 "cloud:valkey-middle".into(),
@@ -5876,6 +6017,22 @@ mod glyph_guard_tests {
             );
             out.push(("cloud:valkey-watch".into(), buf));
             press(&mut app, KeyCode::Char('w'), NONE);
+            // `R` on a value gone from the server: the title and the status
+            // say so (the one change a re-read makes to the view).
+            let mut gone = mocks.kv.keys.clone();
+            gone.remove("profile:1");
+            mocks.kv.set_live(gone);
+            press(&mut app, KeyCode::Char('R'), NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("profile:1: (key gone)"));
+            assert!(
+                screen_text(&buf).contains("profile:1  (key gone)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-key-gone".into(), buf));
+            mocks.kv.set_live(mocks.kv.keys.clone());
+            press(&mut app, KeyCode::Char('R'), NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("role  | admin"));
             press(&mut app, KeyCode::Char('/'), NONE);
             type_str(&mut app, "user");
             out.push((

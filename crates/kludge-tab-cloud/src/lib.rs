@@ -810,10 +810,14 @@ impl CloudTab {
                     None => {}
                 }
                 self.conns = list;
-                // The picked one went away: back to the profile's own.
+                // The picked one went away: back to the profile's own. An
+                // `[aws]` row is the profile's (`aws_rows`), never a stored
+                // one: looking for it in the store reset the view on every
+                // re-read (`R` in the left pane) while one was in use.
                 if let Some(n) = &self.valkey_conn
                     && n != PROFILE_CONN
                     && !self.conns.iter().any(|c| c.name == *n)
+                    && self.aws_row(n).is_none()
                 {
                     self.valkey_conn = None;
                     self.reset_valkey();
@@ -1134,6 +1138,19 @@ impl CloudTab {
     #[doc(hidden)]
     pub fn valkey_watching(&self) -> bool {
         self.valkey.watch.is_some()
+    }
+
+    /// Tests: the Valkey view's row under the cursor of pane `f` (a key,
+    /// a namespace prefix or a connection name), the connection in use,
+    /// and how many connects this session made (a connect resets the
+    /// view).
+    #[doc(hidden)]
+    pub fn valkey_place(&self, f: Focus) -> (Option<String>, Option<String>, u64) {
+        (
+            self.valkey.copy_row(f),
+            self.valkey.connected.clone(),
+            self.valkey_epoch,
+        )
     }
 
     /// Tests: make the Valkey watch's next tick due now (the clock is the
@@ -2076,8 +2093,10 @@ impl CloudTab {
                     }
                 }
                 if v == ViewId::Valkey && focus == Focus::Left {
-                    // Another process (the CLI) may have added one; the
-                    // `[aws]` rows are the profile's: read it again.
+                    // The left pane's level: another process (the CLI) may
+                    // have added a connection; the `[aws]` rows are the
+                    // profile's: read both again (an unchanged read changes
+                    // nothing), then the keys' level below.
                     self.conns_wanted = true;
                     self.env_wanted = true;
                 }
@@ -2886,6 +2905,8 @@ impl Tab for CloudTab {
                 .and_then(|d| d.poll())
             {
                 match r {
+                    // A re-read's filter lands silently (empty).
+                    Ok(n) if n.is_empty() => {}
                     Ok(n) => self.note = Some(n),
                     Err(e) => self.error = Some(e),
                 }
@@ -3055,7 +3076,7 @@ impl Tab for CloudTab {
                     ),
                     (
                         "R",
-                        "Re-read the pane's level (Valkey keys: the open value too)",
+                        "Re-read the pane's level, nothing moved (Valkey keys: the SCAN and the open value; detail: the value in place; left: connections, profile, keys)",
                     ),
                     (
                         "w (Valkey keys)",
@@ -3415,7 +3436,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "R",
         "re-read",
-        "Re-read the connections and the profile (its ELASTICACHE_CACHES), re-read the keys",
+        "The connections and the profile (its ELASTICACHE_CACHES), then the keys and the open value; the connection, cursors, expanded nodes and pattern stay",
     ),
     ("] / [", "panes", "Next / previous pane"),
     ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
@@ -3442,7 +3463,11 @@ const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Export the listed keys {key, type, ttl, value}",
     ),
     ("h / [", "connections", "The left pane"),
-    ("R", "re-read", "SCAN again, and the open value"),
+    (
+        "R",
+        "re-read",
+        "New keys: SCAN the pattern again (cursor on its key, filter and badges kept) and the open value in place",
+    ),
     (
         "w",
         "watch",
@@ -3931,6 +3956,11 @@ const CLOUD_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
         ". (table)",
         "filter rows",
         "A Valkey table: only the rows whose field / index / score / id holds the text",
+    ),
+    (
+        "R",
+        "re-read",
+        "The value again; Valkey: in place, the . filter, row filter, zoom, search and place re-applied ((key gone) when it is)",
     ),
     (
         "h at col 0 / Backspace / Esc",

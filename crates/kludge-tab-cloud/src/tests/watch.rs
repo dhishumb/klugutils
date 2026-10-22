@@ -1,6 +1,7 @@
-//! The Valkey view's `w` watch: a tick re-runs the SCAN and re-reads the
-//! open value, the cursor kept on its key by name; nothing starts while a
-//! request is in flight; `w` / leaving the view stops it; `0` refuses.
+//! The Valkey view's `w` watch: a tick runs what `R` in the keys runs (the
+//! SCAN, the open value read again in place), the cursor kept on its key
+//! by name; nothing starts while a request is in flight; `w` / leaving
+//! the view stops it; `0` refuses.
 //! The clock is the test's: a tick is made due, never slept for.
 
 use std::collections::BTreeMap;
@@ -314,4 +315,43 @@ fn the_tick_follows_its_interval() {
     );
     assert_eq!(v.toggle_watch(five, late), "watch off");
     assert!(!v.mid_title().contains("watch"));
+}
+
+/// The tick runs `R`'s code: a `.`-filtered value is read again in place
+/// (through v5.7.0 the tick skipped a filtered detail), and a value
+/// search's hits follow their keys through the tick's SCAN (it used to
+/// skip the SCAN while hits were shown).
+#[test]
+fn a_tick_rereads_a_filtered_value_and_keeps_the_hits() {
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    settle(&mut t);
+    for _ in 0..4 {
+        press(&mut t, KeyCode::Char('j'));
+    }
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    typ(&mut t, ".name\n");
+    let shown = |t: &CloudTab| t.valkey.base.detail.as_ref().unwrap().shown_text();
+    until(&mut t, |t| shown(t) == "\"Ada\"");
+    press(&mut t, KeyCode::Char('['));
+    press(&mut t, KeyCode::Char('w'));
+    assert!(t.valkey_watching());
+    // A value search: the keys whose value holds "ada" (case folded).
+    typ(&mut t, "?ada\n");
+    settle(&mut t);
+    let hits = t.valkey.listed();
+    assert!(hits.contains(&"user:1".to_string()), "{hits:?}");
+    let mut live = mocks.kv.keys.clone();
+    str_key(&mut live, "user:1", r#"{"name":"Ada B","lang":"de"}"#);
+    str_key(&mut live, "aaa:new", "no match");
+    mocks.kv.set_live(live);
+    let n = scans(&mocks);
+    t.valkey_watch_due_now();
+    t.poll();
+    settle(&mut t);
+    assert_eq!(scans(&mocks), n + 1, "the tick's SCAN with hits shown");
+    assert_eq!(t.valkey.listed(), hits, "the hits, by key");
+    until(&mut t, |t| shown(t) == "\"Ada B\"");
+    assert!(t.valkey.base.detail.as_ref().is_some_and(|d| !d.loading));
 }

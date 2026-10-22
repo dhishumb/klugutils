@@ -2733,3 +2733,6 @@ mod lambda;
 
 /// The Valkey view's `w` watch and `R` re-reading the open value.
 mod watch;
+
+/// The Valkey view's `R` per pane: each refreshes its own level.
+mod refresh;

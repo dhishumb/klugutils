@@ -402,7 +402,7 @@ to list at all the view says so and points at `n`.
 | `n` | Add one, its section prefilled from the cursor (`manual` when it is on neither): in `[aws]` an `ELASTICACHE_CACHES` entry `[alias=]host[:port]` appended to the active profile (no row stored); in `[manual]` a stored connection |
 | `e` | `[manual]`: edit it in the same form, prefilled; the password shows as `********` and is kept unless you change it. A profile `[aws]` entry: edit it (alias, host, port). On `profile`, open the profile in the Settings tab |
 | `d` | Remove the stored connection / the profile entry (`y` confirms) |
-| `R` | Re-read the stored list (a CLI change from another terminal) and the profile (its `ELASTICACHE_CACHES`) |
+| `R` | Re-read the stored list (a CLI change from another terminal) and the profile (its `ELASTICACHE_CACHES`), then the keys - nothing moves and the connection in use stays (see [Refreshing](#refreshing-r)) |
 
 The form:
 
@@ -563,7 +563,7 @@ configured service fails, or when nothing is configured at all; else 0.
 | `A` | In the Valkey keys: the [Adapt](#adapt) view on the provider whose hash is under the cursor - its only way in. A key whose hash has no `metadata.provider_id` says `A: not an Adapt provider hash (no metadata.provider_id)` and stays. `Esc` on the sections (nothing to close) or `[` from them goes back to Valkey |
 | `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
 | `s` | Export what the focused pane shows (see [Export](#export)) |
-| `R` | Re-read the focused pane's level (the detail: the open key / object; the Valkey keys: the SCAN and the open value, in place) |
+| `R` | Re-read the focused pane's level (the detail: the open key / object; the Valkey keys: the SCAN and the open value, in place; Valkey: see [Refreshing](#refreshing-r)) |
 | `Esc` | Stop what is running first: an export, a value search, `G`'s loading. Otherwise the pane's own `Esc` |
 | `D` / `P` | Delete / put (see [Writes](#writes)) |
 | `F1` | Help (in the Valkey lists a plain `?` is the value search, in the detail the backward search; `F1` and `<leader> ?` still open help) |
@@ -600,11 +600,15 @@ a deep single path is not five presses. `Enter` / `l` on a collapsed
 node expands it; on an open or leaf node it lists the keys under that
 whole prefix in the middle (`SCAN MATCH adaptv2:rest:*`). `h` collapses.
 `/` searches every node, open or not. `*  all keys` stays first. The
-counts are of the keys the SCANs returned (no extra SCAN).
+counts are of the keys the SCANs returned (no extra SCAN); after an
+`R` (or a watch tick) the keys the pattern listed before and the fresh
+listing lacks leave the tree once that listing is complete, so a count
+shrinks and an emptied node goes (a cursor on it moves to its parent).
 
 In the keys pane the type / TTL badges are read for the rows **on
 screen** (one round trip per screenful, remembered while the list
-lives; `R` reads them again), and moving the cursor shows the key's
+lives; `R` reads them again, the old ones drawn until the new ones
+answer), and moving the cursor shows the key's
 value in the detail once it rests (120 ms) - on its own connection, so a
 far-away server's detail is not queued behind badges.
 
@@ -612,17 +616,29 @@ far-away server's detail is not queued behind badges.
 
 For data that changes fast, `w` in the Valkey keys turns on a **watch**:
 every `[cloud] valkey_watch_secs` (5) seconds the view runs the SCAN
-again (same `MATCH`, filter kept) and, when a value is open in the
-detail, reads that value again. The cursor stays on its key by name (on
-the same row when the key is gone), the detail keeps its line, scroll
-and `/` search. The keys' title says `watch 5s`; `w` again (or leaving
-the view or the connection) stops it. It is not synchronous: a tick is
-skipped while the last one's request is still out, a value with a `.`
-filter, a zoomed row or a selection is not read again (the keys still
-are), and a value search's hits are not re-scanned. Only while the
+again and, when a value is open in the detail, reads that value again
+in place - exactly what `R` in the keys does (see
+[Refreshing](#refreshing-r)). The keys' title says `watch 5s`; `w`
+again (or leaving the view or the connection) stops it. It is not
+synchronous: a tick is skipped while the last one's request is still
+out, and a value about to be replaced by a cursor move's preview is not
+read again. Only while the
 Valkey view is in front: with another tab in front nothing is read, and
 the watch picks up again on return. `valkey_watch_secs = 0` turns the
 toggle off (`w` says so). In the detail `w` stays the word motion.
+
+### Refreshing (`R`)
+
+`R` in the Valkey view refreshes the level of the pane it is pressed in,
+and moves nothing: the focus, every cursor and scroll position, the `/`
+filters, the `SCAN MATCH` pattern (the namespace in force), the
+expanded nodes and the open value with its view all stay.
+
+| Pane | `R` reads again |
+| --- | --- |
+| Keys (middle) | **New keys**: the pattern in force SCANned again (one SCAN; the first page, as on entry). The cursor stays on its key by name (a gone key: the same row); badges stay drawn until read again; a value search's hits follow their keys; the tree follows the listing. The open value is read again in place |
+| Detail (right) | **This key's value**, in place: the `.` path filter, the row filter, a zoomed row (the same field / index / member), a `/` search, the cursor, scroll, column, folds, a selection and full size are re-applied on the new value. Only a gone key changes the view: the title and the status say `(key gone)`. A zoomed row that went away goes back to the table and says so; a `.` path the new value lacks keeps the filter and says `no such path` |
+| Left (connections + tree) | The stored connections and the profile (`[aws]` rows: its `ELASTICACHE_CACHES`), then what the keys pane's `R` does. When neither changed nothing else happens - no reconnect, the connection in use stays, `[aws]` ones included |
 
 ### The detail (right)
 
