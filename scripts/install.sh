@@ -464,14 +464,20 @@ hot_swap_daemon() {
     local running pid exe dir status i=0
     [[ -n "$PREV_PLYD_VERSION" ]] || return 1
     version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE" || return 1
-    running="$(plyd_pids)"
+    # Only daemons running the installed binary count: a leftover test
+    # plyd from `target/debug` (integration tests spawn them) must not
+    # make the user's one look like one of several.
+    running=""
+    for pid in $(plyd_pids); do
+        exe="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+        [[ "$exe" == "$BIN_DIR/plyd" ]] && running+="$pid"$'\n'
+    done
+    running="${running%$'\n'}"
     [[ -n "$running" && "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" == "1" ]] || return 1
     pid="$running"
     if printf '%s\n' "$PREV_STALE_PIDS" | grep -qx "$pid"; then
         return 1   # running something older than the last install
     fi
-    exe="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
-    [[ "$exe" == "$BIN_DIR/plyd" ]] || return 1
     dir="$(ply_runtime_dir)"
     rm -f "$dir/swap-status"
     info "switching the running daemon (pid $pid) to the new build in place…"

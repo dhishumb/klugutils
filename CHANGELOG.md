@@ -17,6 +17,15 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Fixed
 
+- **Leaked test daemons no longer block the hot-swap.** The installer
+  hot-swaps the running daemon only when it is the one plyd on the
+  machine, and it counted every process named plyd, including
+  `target/debug/plyd` left behind by an integration test whose
+  assertion failed before it killed its daemon. With seven of those
+  around, three installs in a row marked the real daemon stale and
+  left the window on the old build, until a newer `ply ls` tripped the
+  daemon's own upgrade and stranded that window. Only daemons running
+  the installed binary count now.
 - **The font picker only offers fonts that can draw text.** macOS ships
   `GB18030 Bitmap`, monospaced and upright but with no outlines, and
   the picker listed it after Courier New; stepping onto it previewed a
