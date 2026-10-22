@@ -42,6 +42,7 @@ postcard = { version = "1", features = ["use-std"] }
 winit = "0.30"
 wgpu = "22"
 glyphon = "0.6"
+ttf-parser = "0.20"
 # The locale cosmic-text's own `FontSystem::new` would pick; we build the
 # font systems ourselves (render.rs, `FontDb`) and must match it.
 sys-locale = "0.3"

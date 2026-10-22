@@ -3056,6 +3056,11 @@ impl State {
                 self.blink_anchor = Instant::now();
             }
             Action::Font(family) => {
+                if !crate::render::family_usable(&family) {
+                    return Some(format!(
+                        "font {family:?} is not installed; `fonts` lists what is"
+                    ));
+                }
                 self.apply_font(&family, self.font_size, self.font_line_height);
                 let saved = ply_config::save_font_family(&self.config_path, &family);
                 self.save_choice(format!("font {family}"), saved);

@@ -4,6 +4,18 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The font picker only offers fonts that can draw text.** macOS ships
+  `GB18030 Bitmap`, monospaced and upright but with no outlines, and
+  the picker listed it after Courier New; stepping onto it previewed a
+  window of unreadable blocks. The picker and `font <name>` now require
+  an outline for `M`, which also drops icon fonts, and `font <name>`
+  for a family that is not installed says so instead of handing the
+  window to the fallback.
+
 ## [2.4.0] — 2026-10-21
 
 ### Changed

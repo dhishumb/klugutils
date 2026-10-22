@@ -105,6 +105,64 @@ fn has_upright_face(db: &fontdb::Database, family: &str) -> bool {
     })
 }
 
+/// Whether a face can draw text: it has an outline for `M`. Icon fonts
+/// have no `M`, and bitmap-only fonts (`GB18030 Bitmap` ships with
+/// macOS, flagged monospaced) have no outlines at all; both are
+/// unreadable as a terminal font, and the picker stepped through them.
+fn is_text_face(db: &fontdb::Database, id: fontdb::ID) -> bool {
+    struct Seen(bool);
+    impl ttf_parser::OutlineBuilder for Seen {
+        fn move_to(&mut self, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn line_to(&mut self, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn close(&mut self) {}
+    }
+    db.with_face_data(id, |data, index| {
+        let Ok(face) = ttf_parser::Face::parse(data, index) else {
+            return false;
+        };
+        let Some(gid) = face.glyph_index('M') else {
+            return false;
+        };
+        let mut seen = Seen(false);
+        face.outline_glyph(gid, &mut seen).is_some() && seen.0
+    })
+    .unwrap_or(false)
+}
+
+/// Whether `family` can be used on screen: an upright face that draws
+/// text. The picker lists only such families, and `font <name>` refuses
+/// the rest instead of handing the window to a fallback.
+pub fn family_usable(family: &str) -> bool {
+    let fonts = font_db_scan();
+    fonts.base.faces().any(|f| {
+        f.style == fontdb::Style::Normal
+            && f.families.iter().any(|(name, _)| name == family)
+            && is_text_face(&fonts.base, f.id)
+    })
+}
+
+/// The shared database as scanned, whatever family is current.
+fn font_db_scan() -> Arc<FontDb> {
+    let slot = FONT_DB.read().unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some(fonts) => fonts.clone(),
+        None => {
+            drop(slot);
+            font_db("")
+        }
+    }
+}
+
 /// `family` if its upright face is installed, else the platform
 /// monospace (`""`), with a warning. One leftover `MesloLGS NF
 /// Italic.ttf` made that family look installed; every row then shaped in
@@ -120,24 +178,24 @@ fn installed_family(family: &str) -> &str {
     ""
 }
 
-/// Every installed monospace family with an upright face, sorted, for
-/// the font picker. Read from the scan the renderer already did
-/// (`FontDb::base`, flags untouched), so it costs nothing; empty before
-/// the first frame.
+/// Every installed monospace family with an upright face that draws
+/// text, sorted, for the font picker. Read from the scan the renderer
+/// already did (`FontDb::base`, flags untouched); the outline check
+/// opens one file per family, once per picker.
 pub fn monospace_families() -> Vec<String> {
-    let slot = FONT_DB.read().unwrap_or_else(|e| e.into_inner());
-    let Some(fonts) = slot.as_ref() else {
-        return Vec::new();
-    };
-    let mut v: Vec<String> = fonts
+    let fonts = font_db_scan();
+    let mut v: Vec<(String, fontdb::ID)> = fonts
         .base
         .faces()
         .filter(|f| f.monospaced && f.style == fontdb::Style::Normal)
-        .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
+        .filter_map(|f| f.families.first().map(|(name, _)| (name.clone(), f.id)))
         .collect();
-    v.sort();
-    v.dedup();
-    v
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v.dedup_by(|a, b| a.0 == b.0);
+    v.into_iter()
+        .filter(|(_, id)| is_text_face(&fonts.base, *id))
+        .map(|(name, _)| name)
+        .collect()
 }
 
 thread_local! {
@@ -4445,6 +4503,22 @@ mod tests {
         for (i, (got, exp)) in visible_words.iter().zip(want.iter()).enumerate() {
             assert_eq!(got, exp, "span #{i} mismatch");
         }
+    }
+
+    #[test]
+    fn picker_lists_only_fonts_that_draw_text() {
+        // macOS ships `GB18030 Bitmap`, monospaced with no outlines: the
+        // picker previewed it as the family after Courier New and the
+        // window turned to unreadable blocks.
+        let families = monospace_families();
+        assert!(families.contains(&SNAP_FAMILY.to_string()), "{families:?}");
+        assert!(
+            !families.iter().any(|f| f.contains("Bitmap")),
+            "{families:?}"
+        );
+        assert!(family_usable(SNAP_FAMILY));
+        assert!(!family_usable("GB18030 Bitmap"));
+        assert!(!family_usable("Ply No Such Family"));
     }
 
     #[test]
