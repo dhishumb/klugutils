@@ -3755,6 +3755,62 @@ mod cloud_login_tests {
         assert!(String::from_utf8_lossy(&row).contains("ASIA1"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// The Valkey view's `w` watch ticks only while the Cloud tab is in
+    /// front: the shell does not poll it in the background, so an overdue
+    /// tick waits, and runs once the tab is in front again.
+    #[test]
+    fn the_valkey_watch_ticks_only_with_the_tab_in_front() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let dir = crate::search::test_dir("cloud-watch");
+        let services = test_services();
+        let mocks = Mocks::sample();
+        let mut app = test_app(services, dir.clone());
+        let (idx, tab) = cloud(&mut app);
+        tab.install_for_tests(
+            mocks.backends(),
+            kludge_tab_cloud::mock::configured_env("watch"),
+        );
+        let scans = |m: &Mocks| {
+            m.kv.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|c| c.starts_with("SCAN "))
+                .count()
+        };
+        let until = |app: &mut App, what: &dyn Fn(&mut App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !what(app) {
+                app.poll_async();
+                assert!(Instant::now() < deadline, "never happened");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        app.activate(idx);
+        until(&mut app, &|a| {
+            scans(&mocks) >= 1 && cloud(a).1.in_flight() == 0
+        });
+        let tab = cloud(&mut app).1;
+        tab.handle_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('w'),
+            KeyModifiers::NONE,
+        )));
+        assert!(tab.valkey_watching(), "{}", tab.status_text());
+        let n = scans(&mocks);
+        // Another tab in front: the overdue tick does not run.
+        app.set_active(if idx == 0 { 1 } else { 0 });
+        cloud(&mut app).1.valkey_watch_due_now();
+        for _ in 0..10 {
+            app.poll_async();
+        }
+        assert_eq!(scans(&mocks), n, "no tick while the tab is not in front");
+        // In front again: it runs.
+        app.activate(idx);
+        until(&mut app, &|_| scans(&mocks) == n + 1);
+        assert!(cloud(&mut app).1.valkey_watching());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
@@ -5776,6 +5832,17 @@ mod glyph_guard_tests {
             let buf = settle(&mut app, 3, |t| t.contains("role  | admin"));
             out.push(("cloud:valkey".into(), buf));
             press(&mut app, KeyCode::Char('h'), NONE);
+            // `w` in the keys: the watch's title and status.
+            press(&mut app, KeyCode::Char('w'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("watch 5s")
+                    && screen_text(&buf).contains("watch: every 5s (w stops)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-watch".into(), buf));
+            press(&mut app, KeyCode::Char('w'), NONE);
             press(&mut app, KeyCode::Char('/'), NONE);
             type_str(&mut app, "user");
             out.push((

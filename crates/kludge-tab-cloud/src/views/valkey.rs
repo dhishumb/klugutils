@@ -10,7 +10,9 @@
 //! server-side `MATCH` (a bare word `*word*`, inside the namespace) with
 //! the local filter kept on top. `?` searches the values of the listed
 //! keys (at most `[cloud] value_search_max_keys`) on a worker; the middle
-//! then shows only the hits.
+//! then shows only the hits. `w` in the keys watches them: every `[cloud]
+//! valkey_watch_secs` the SCAN runs again and the open value is read
+//! again, the cursor kept on its key by name ([`ValkeyView::watch_tick`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -31,6 +33,14 @@ pub const PREVIEW_DELAY: Duration = Duration::from_millis(120);
 /// The badges' screenful before the first frame (the pane's height is
 /// known after one).
 const FIRST_SCREEN: usize = 50;
+
+/// `w`: the keys (and the open value) read again every `every`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    pub every: Duration,
+    /// When the next tick is due.
+    pub next: Instant,
+}
 
 /// A `?` value search.
 #[derive(Debug)]
@@ -246,6 +256,16 @@ pub struct ValkeyView {
     preview: Option<(Instant, String)>,
     pub vsearch: Option<ValueSearch>,
     vgen: u64,
+    /// `w`: on while `Some` (this session's view only).
+    pub watch: Option<Watch>,
+    /// A re-read's pattern: when that SCAN answers, the cursor stays on
+    /// the key it is on then, by name (the same row when the key is gone).
+    keep: Option<String>,
+    /// Badges read before a watch tick: asked again for the rows on
+    /// screen, the old ones drawn meanwhile.
+    stale: HashSet<String>,
+    /// The detail request that re-reads the open value in place.
+    reread: Option<u64>,
 }
 
 impl Default for ValkeyView {
@@ -277,6 +297,10 @@ impl Default for ValkeyView {
             preview: None,
             vsearch: None,
             vgen: 0,
+            watch: None,
+            keep: None,
+            stale: HashSet::new(),
+            reread: None,
         }
     }
 }
@@ -321,6 +345,81 @@ impl ValkeyView {
             pattern: self.pattern.clone(),
             append: false,
         }
+    }
+
+    /// The SCAN again, the cursor to stay on its key by name.
+    fn rescan(&mut self) -> Job {
+        self.keep = Some(self.pattern.clone());
+        self.scan()
+    }
+
+    /// The open value read again in place (cursor, scroll, search kept),
+    /// unless the detail is in a state a re-read would lose or a newer
+    /// key is about to open.
+    fn reread_detail(&mut self) -> Option<Job> {
+        let key = self.open_key.clone()?;
+        if self.preview.is_some() || !self.base.detail.as_ref().is_some_and(Detail::rereadable) {
+            return None;
+        }
+        self.detail_req += 1;
+        self.reread = Some(self.detail_req);
+        Some(Job::KvInspect {
+            key,
+            request: self.detail_req,
+        })
+    }
+
+    /// `w`: watch the keys every `every` (from `now`), or stop. Returns
+    /// the status note.
+    pub fn toggle_watch(&mut self, every: Duration, now: Instant) -> String {
+        if self.watch.take().is_some() {
+            return "watch off".into();
+        }
+        self.watch = Some(Watch {
+            every,
+            next: now + every,
+        });
+        format!("watch: every {}s (w stops)", every.as_secs())
+    }
+
+    /// `[cloud] valkey_watch_secs` changed: a running watch follows (`None`
+    /// = 0: it stops).
+    pub fn set_watch_every(&mut self, every: Option<Duration>) {
+        match (every, self.watch.as_mut()) {
+            (Some(e), Some(w)) if w.every != e => {
+                w.next = w.next.checked_sub(w.every).map_or(w.next, |t| t + e);
+                w.every = e;
+            }
+            (None, Some(_)) => self.watch = None,
+            _ => {}
+        }
+    }
+
+    /// The watch's work at `now`: once due, the SCAN again (not while a
+    /// value search's hits are shown) and the open value, unless a
+    /// request is still in flight - then the tick is skipped. The next
+    /// tick is `every` after this one (a long pause owes one tick, not a
+    /// backlog).
+    pub fn watch_tick(&mut self, now: Instant) -> Vec<Job> {
+        let Some(w) = self.watch.as_mut() else {
+            return Vec::new();
+        };
+        if now < w.next {
+            return Vec::new();
+        }
+        w.next = now + w.every;
+        if self.base.loading > 0 || self.base.paging {
+            return Vec::new();
+        }
+        let mut jobs = Vec::new();
+        if self.vsearch.is_none() {
+            self.stale.extend(self.meta.keys().cloned());
+            jobs.push(self.rescan());
+        }
+        if let Some(j) = self.reread_detail() {
+            jobs.push(j);
+        }
+        jobs
     }
 
     /// The connections to list (`entries`) and the one in use. With
@@ -518,7 +617,7 @@ impl ValkeyView {
         }
     }
 
-    fn set_keys(&mut self, keys: Vec<String>, append: bool) {
+    fn set_keys(&mut self, keys: Vec<String>, append: bool, keep: bool) {
         let base = if append { self.keys.len() } else { 0 };
         if !append {
             self.keys.clear();
@@ -540,7 +639,7 @@ impl ValkeyView {
         if append {
             self.base.mid.extend_with(rows, hay);
         } else {
-            self.base.mid.set_rows_with(rows, hay, false);
+            self.base.mid.set_rows_with(rows, hay, keep);
         }
     }
 
@@ -549,6 +648,7 @@ impl ValkeyView {
     /// never behind them.
     pub fn request_detail(&mut self, key: String, focus: bool) -> Job {
         self.preview = None;
+        self.reread = None;
         for c in self.badge_cancels.drain(..) {
             c.store(true, Ordering::Relaxed);
         }
@@ -582,7 +682,9 @@ impl ValkeyView {
             .skip(p.top)
             .take(h)
             .filter_map(|&i| self.keys.get(i))
-            .filter(|k| !self.meta.contains_key(*k) && !self.asked.contains(*k))
+            .filter(|k| {
+                (!self.meta.contains_key(*k) || self.stale.contains(*k)) && !self.asked.contains(*k)
+            })
             .cloned()
             .collect();
         if keys.is_empty() {
@@ -813,12 +915,21 @@ impl View for ValkeyView {
         match (f, &self.open_key) {
             (Focus::Detail, Some(k)) => {
                 let k = k.clone();
-                Act::Run(self.request_detail(k, true))
+                match self.reread_detail() {
+                    Some(j) => Act::Run(j),
+                    None => Act::Run(self.request_detail(k, true)),
+                }
             }
             _ => {
                 self.meta.clear();
                 self.asked.clear();
-                Act::Run(self.scan())
+                self.stale.clear();
+                let scan = Act::Run(self.rescan());
+                // The open value is read again too (in place).
+                match (f, self.reread_detail()) {
+                    (Focus::Middle, Some(j)) => Act::Batch(vec![scan, Act::Run(j)]),
+                    _ => scan,
+                }
             }
         }
     }
@@ -934,8 +1045,18 @@ impl View for ValkeyView {
                 page,
                 append,
             } if pattern == self.pattern => {
+                // A re-read: the key under the cursor now (it may have moved
+                // while the SCAN ran) stays under it.
+                let keep = !append && self.keep.take().is_some_and(|p| p == pattern);
+                let at = keep
+                    .then(|| self.base.mid.selected().and_then(|i| self.keys.get(i)))
+                    .flatten()
+                    .cloned();
                 self.add_keys(&page.keys);
-                self.set_keys(page.keys, append);
+                self.set_keys(page.keys, append, keep);
+                if let Some(&i) = at.as_ref().and_then(|k| self.index.get(k)) {
+                    self.base.mid.select_row(i);
+                }
                 self.cursor = page.cursor;
                 self.base.loaded = true;
                 // The badges follow for the rows on screen (`wanted`).
@@ -948,6 +1069,7 @@ impl View for ValkeyView {
                 }
                 for (k, t, ttl) in meta {
                     self.asked.remove(&k);
+                    self.stale.remove(&k);
                     if let Some(&i) = self.index.get(&k) {
                         self.base.mid.set_label(i, key_row(&k, Some(&t), Some(ttl)));
                     }
@@ -970,6 +1092,17 @@ impl View for ValkeyView {
                     d = d.with_table(t);
                 }
                 d.view.full = full;
+                // A re-read (the watch, `R`): the place in the value stays;
+                // dropped when the detail got busy meanwhile (a `/` being
+                // typed, a selection), which it would throw away.
+                if self.reread.take() == Some(request)
+                    && let Some(old) = self.base.detail.as_ref()
+                {
+                    if !old.rereadable() {
+                        return Act::None;
+                    }
+                    d.keep_view(old);
+                }
                 self.base.detail = Some(d);
                 Act::None
             }
@@ -1045,6 +1178,9 @@ impl View for ValkeyView {
         if let Some(v) = &self.vsearch {
             let state = if v.running { "..." } else { "" };
             t.push_str(&format!("  ?{}: {} hits{state}", v.query, v.hits.len()));
+        }
+        if let Some(w) = &self.watch {
+            t.push_str(&format!("  watch {}s", w.every.as_secs()));
         }
         t
     }

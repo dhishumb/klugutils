@@ -432,6 +432,48 @@ impl Detail {
         self.filter = None;
     }
 
+    /// Can the value be read again in place (the watch, `R` from the
+    /// keys)? Not while something on it would be lost: loading, a prompt,
+    /// a `.` filter, a zoomed row, a selection or a half-typed key.
+    pub fn rereadable(&self) -> bool {
+        !self.loading
+            && !self.typing()
+            && self.filter.is_none()
+            && self.zoom.is_none()
+            && self.view.keys.sel.is_none()
+            && !self.view.keys.is_pending()
+    }
+
+    /// A re-read of the same value (`old` the detail it replaces): keep
+    /// the place - the table's row filter, the cursor, scroll, column,
+    /// full size and a `/` search (its hits found again).
+    pub fn keep_view(&mut self, old: &Detail) {
+        if let (Some(t), Some(o)) = (self.table.as_mut(), old.table.as_ref())
+            && !o.filter.is_empty()
+        {
+            t.set_filter(&o.filter);
+            self.doc = Arc::new(t.doc());
+        }
+        self.show_raw = old.show_raw && self.raw.is_some();
+        let doc = self.base_doc();
+        let last = doc.lines().saturating_sub(1);
+        let mut view = DocView::for_doc(&doc, old.view.full);
+        let cursor = old.view.cursor.min(last);
+        view.cursor = cursor;
+        if let Some(s) = &old.view.search {
+            // Finds the hits again; the place is put back below.
+            view.search_dir(&doc, &s.query, s.back);
+            view.cursor = cursor;
+        }
+        view.top = old.view.top.min(cursor);
+        view.hscroll = old.view.hscroll;
+        let mut keys = old.view.keys.clone();
+        keys.sel = None;
+        keys.clamp(&view.lines(&doc), cursor);
+        view.keys = keys;
+        self.view = view;
+    }
+
     /// What is on screen: the `.` filter's doc, else raw or plain.
     pub fn doc(&self) -> Arc<JsonDoc> {
         if let Some(d) = self.filter.as_ref().and_then(|f| f.doc.clone()) {

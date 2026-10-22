@@ -134,7 +134,8 @@ no-op.
   `value_search_max_keys` (default 2000): how many listed keys the
   Valkey `?` value search reads; `lambda_log_lines` (default 200): how
   many of a function's last log lines the Lambda view's Logs section
-  reads. Read
+  reads; `valkey_watch_secs` (default 5, 0 = off): the Valkey `w`
+  watch's interval (test `cloud_defaults_and_valkey_watch_secs`). Read
   through `Tab::config_changed` (kludge-core calls it once when it
   builds the tab).
 - `[lsp]` — `idle_shutdown_minutes` (10; 0 = never). `LspConfig::

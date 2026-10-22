@@ -97,9 +97,26 @@ pub struct MockKv {
     /// credentials came along - `<label> creds` / `<label> nocreds` (the
     /// connection tests read it).
     pub targets: Mutex<Vec<String>>,
+    /// Tests: the keyspace from now on, in place of `keys` (a server whose
+    /// data changes: [`MockKv::set_live`]).
+    pub live: Mutex<Option<BTreeMap<String, (MockValue, i64)>>>,
+    /// Tests: every `SCAN` waits for a permit of this first (a request
+    /// held in flight until the test adds one).
+    pub scan_hold: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl MockKv {
+    /// Tests: serve `keys` from now on (`SCAN`, `TYPE`, the values).
+    pub fn set_live(&self, keys: BTreeMap<String, (MockValue, i64)>) {
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
+    }
+
+    /// The keyspace served now (`live`, else `keys`).
+    fn with_keys<R>(&self, f: impl FnOnce(&BTreeMap<String, (MockValue, i64)>) -> R) -> R {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        f(live.as_ref().unwrap_or(&self.keys))
+    }
+
     fn note_target(&self, a: &Access) {
         let label = match crate::valkey::target_from_env(&a.env) {
             Ok(t) => t.label(),
@@ -159,6 +176,7 @@ impl MockKv {
             calls: Mutex::new(Vec::new()),
             get_delay: None,
             targets: Mutex::new(Vec::new()),
+            ..MockKv::default()
         }
     }
 
@@ -237,11 +255,12 @@ impl MockKv {
             calls: Mutex::new(Vec::new()),
             get_delay: None,
             targets: Mutex::new(Vec::new()),
+            ..MockKv::default()
         }
     }
 
-    fn val(&self, key: &str) -> Option<&MockValue> {
-        self.keys.get(key).map(|(v, _)| v)
+    fn val(&self, key: &str) -> Option<MockValue> {
+        self.with_keys(|k| k.get(key).map(|(v, _)| v.clone()))
     }
 }
 
@@ -261,30 +280,41 @@ impl KvBrowser for MockKv {
         self.note_target(_a);
         let from = cursor as usize;
         let n = count.max(1) as usize;
-        let keys = self
-            .keys
-            .keys()
-            .skip(from)
-            .take(n)
-            .filter(|k| glob(pattern, k))
-            .cloned()
-            .collect();
-        let next = if from + n >= self.keys.len() {
+        let (keys, len) = self.with_keys(|all| {
+            let keys = all
+                .keys()
+                .skip(from)
+                .take(n)
+                .filter(|k| glob(pattern, k))
+                .cloned()
+                .collect();
+            (keys, all.len())
+        });
+        let next = if from + n >= len {
             0
         } else {
             (from + n) as u64
         };
-        ready(Ok(ScanPage { cursor: next, keys }))
+        let page = Ok(ScanPage { cursor: next, keys });
+        match self.scan_hold.clone() {
+            Some(hold) => Box::pin(async move {
+                if let Ok(p) = hold.acquire().await {
+                    p.forget();
+                }
+                page
+            }),
+            None => ready(page),
+        }
     }
 
     fn key_type<'a>(&'a self, _a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<String>> {
         log(&self.calls, format!("TYPE {key}"));
-        let t = self.val(key).map_or("none", MockValue::kind);
+        let t = self.val(key).as_ref().map_or("none", MockValue::kind);
         ready(Ok(t.into()))
     }
 
     fn ttl<'a>(&'a self, _a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<i64>> {
-        ready(Ok(self.keys.get(key).map_or(-2, |(_, t)| *t)))
+        ready(Ok(self.with_keys(|k| k.get(key).map_or(-2, |(_, t)| *t))))
     }
 
     fn get<'a>(&'a self, _a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<Option<Vec<u8>>>> {
@@ -1448,6 +1478,7 @@ pub fn adapt_mocks(n: usize, readme: usize) -> Mocks {
             calls: Mutex::new(Vec::new()),
             get_delay: None,
             targets: Mutex::new(Vec::new()),
+            ..MockKv::default()
         }),
         s3: Arc::new(MockS3::sample()),
         ddb: Arc::new(ddb),

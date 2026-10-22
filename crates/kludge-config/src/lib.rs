@@ -140,6 +140,9 @@ pub struct CloudConfig {
     /// The Lambda view's Logs section reads a function's last this many
     /// log lines (CloudWatch Logs `FilterLogEvents`).
     pub lambda_log_lines: usize,
+    /// The Valkey view's `w` watch re-reads the keys (and the open
+    /// value) every this many seconds. `0` = the toggle is off.
+    pub valkey_watch_secs: u64,
 }
 
 impl Default for CloudConfig {
@@ -148,6 +151,7 @@ impl Default for CloudConfig {
             allow_writes: false,
             value_search_max_keys: 2000,
             lambda_log_lines: 200,
+            valkey_watch_secs: 5,
         }
     }
 }
@@ -1782,6 +1786,10 @@ value_search_max_keys = 2000
 # The Lambda view's Logs section shows a function's last this many log
 # lines (CloudWatch Logs; R in the section reads them again).
 lambda_log_lines = 200
+# `w` in the Valkey view's keys watches them: every this many seconds
+# the SCAN runs again and the open value is read again (only while the
+# view is in front). 0 turns the toggle off.
+valkey_watch_secs = 5
 
 # Notes tab.
 [notes]
@@ -2540,6 +2548,28 @@ mod tests {
         assert_eq!(d.idle_unload_minutes, 5);
         assert_eq!(cfg.router.embeddings.threads, 4);
         assert_eq!(d.threads, 4);
+    }
+
+    /// `[cloud]`: the struct and DEFAULT_TOML agree; `valkey_watch_secs`
+    /// (5, 0 = off) parses.
+    #[test]
+    fn cloud_defaults_and_valkey_watch_secs() {
+        let d = Config::default();
+        assert_eq!(d.cloud.valkey_watch_secs, 5);
+        assert!(!d.cloud.allow_writes);
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        assert_eq!(cfg.cloud.valkey_watch_secs, d.cloud.valkey_watch_secs);
+        assert_eq!(cfg.cloud.allow_writes, d.cloud.allow_writes);
+        assert_eq!(
+            cfg.cloud.value_search_max_keys,
+            d.cloud.value_search_max_keys
+        );
+        assert_eq!(cfg.cloud.lambda_log_lines, d.cloud.lambda_log_lines);
+        let off: Config = toml::from_str("[cloud]\nvalkey_watch_secs = 0\n").unwrap();
+        assert_eq!(off.cloud.valkey_watch_secs, 0);
+        let two: Config = toml::from_str("[cloud]\nvalkey_watch_secs = 2\n").unwrap();
+        assert_eq!(two.cloud.valkey_watch_secs, 2);
+        assert_eq!(two.cloud.value_search_max_keys, 2000, "the rest default");
     }
 
     /// `[files]` (trash on, sort by name) and the `[ui]` update check (on,

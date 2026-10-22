@@ -1027,7 +1027,9 @@ lists exactly its keys, `h`, `/`), the glyph guard's
   yet (`badge_job`; before the first frame a screenful is 50 rows);
   `valkey::meta_batch` sends it as one pipeline (`meta_fast`) on the list
   connection. Read badges are kept for the list's lifetime
-  (`ValkeyView::meta`, used when rows are rebuilt; `R` clears them).
+  (`ValkeyView::meta`, used when rows are rebuilt; `R` clears them; a
+  watch tick marks them `stale` instead: the rows on screen are asked
+  again while the old badges stay drawn).
 - **The detail**: a cursor move in the keys (`moved(Middle)`) sets
   `preview = (now + PREVIEW_DELAY (120 ms), key)`; `wanted` asks for it
   once due (`request_detail(key, focus = false)`; `Enter` asks at once
@@ -1052,6 +1054,43 @@ lists exactly its keys, `h`, `/`), the glyph guard's
   over SSCANs, a gone key), `tests::pipeline::badges_are_one_batch_per_screenful_and_cached`,
   `a_settled_cursor_opens_the_detail_and_a_newer_one_wins`,
   `a_detail_request_cancels_the_pending_badges`.
+
+## Watch (`w`, `views/valkey.rs`)
+
+`w` in the Valkey keys (middle pane only: in the detail `w` is the
+viewer's word motion, so it is not bound there) toggles
+`ValkeyView::watch: Option<Watch { every, next }>` - per-session view
+state, never on the `CloudHub`. `every` is `[cloud] valkey_watch_secs`
+(5; `CloudTab::valkey_watch_secs` from `config_changed`, which also
+moves a running watch to a new interval or stops it at 0); `0` refuses
+the toggle (`watch is off: [cloud] valkey_watch_secs = 0`), so does an
+unconfigured view (`watch: not connected`). Notes `watch: every 5s (w
+stops)` / `watch off`; `mid_title` ends `  watch 5s`.
+`ValkeyView::watch_tick(now)` is called from `CloudTab::poll` only (with
+the other `wanted` work: the Valkey view in front, configured, listed,
+no login waited on) - never from `render`, and never in the background
+(`polls_in_background` stays `false`, so a watch is not serviced while
+another tab is in front and resumes on return). Once `now >= next`:
+`next = now + every` (a pause owes one tick, not a backlog); with
+`base.loading > 0` or a page in flight the tick is skipped; else
+`rescan()` (the SCAN with `keep = (pattern, selected key)` - the merge
+of that pattern's non-append page keeps the pane's cursor index and
+`top`, then `select_row`s the key by name, so a gone key leaves the
+cursor on its row; the `/` filter stays, being the pane's), not while a
+value search is up (its hits are row indexes), and `reread_detail()`
+(the open key's `KvInspect` with `reread = Some(request)`: the old
+detail stays drawn, the merge builds the new one and calls
+`Detail::keep_view(old)` - the table's row filter, cursor, top, column,
+hscroll, full size, a `/` search re-run; only when
+`Detail::rereadable()`: not loading / typing / a `.` filter / a zoomed
+row / a selection / a pending key, and no preview due). `R` in the
+keys uses the same two (the SCAN and the open value in place); `R` in
+the detail re-reads in place when it can, else as before (`loading`).
+Leaving the view (`switch`) sets `watch = None`; a connect resets the
+whole view. Tests: `tests::watch::*` (the tick with `valkey_watch_due_now`
+and the mock's `set_live` / `scan_hold` semaphore - never a sleep),
+kludge-core `cloud_login_tests::the_valkey_watch_ticks_only_with_the_tab_in_front`,
+the glyph guard's `cloud:valkey-watch`.
 
 ## The CloudHub (`hub.rs`): shared per server
 
@@ -1090,7 +1129,7 @@ Adapt sections / items / detail and Adapt "not configured" (its
 credentials; `Esc` / `[` back), the Vault applications / tree / secret
 / `a` prompt, the Lambda functions / sections / environment / logs /
 detail - titled `Here: <pane>`. The Valkey
-keys' table lists `A`. In the Valkey view a bare `?` is still
+keys' table lists `A` and `w` (watch). In the Valkey view a bare `?` is still
 the value search (from the lists; in the detail it searches the value
 backward); `F1` opens help there.
 
@@ -1252,6 +1291,7 @@ backward); `F1` opens help there.
   pending viewer keys (`detail_key`); then `1`..`5`, `[` on the Adapt
   sections (`leave_adapt`), `]` / `[`, `d` (Adapt items / detail:
   `AdaptView::diff`), `A` (Valkey middle: `open_in_adapt`), `s`,
+  `w` (Valkey middle: `toggle_watch`, see "Watch"),
   `R` (`refresh(focus)`; S3 / DynamoDB / Lambda left and Adapt also invalidate
   the hub's list cache), `D`, `P`, `?` (Valkey); then `list_key` (which
   calls `View::moved` after a cursor move; `h` on the left is

@@ -53,7 +53,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kludge_storage::{EnvProfile, EnvStore, KvStore};
@@ -363,6 +363,8 @@ pub struct CloudTab {
     value_search_max: usize,
     /// `[cloud] lambda_log_lines`.
     lambda_log_lines: usize,
+    /// `[cloud] valkey_watch_secs` (0: `w` is refused).
+    valkey_watch_secs: u64,
     /// The running export's cancel flag (`Esc`).
     export_cancel: Option<Arc<AtomicBool>>,
     view: ViewId,
@@ -474,6 +476,7 @@ impl CloudTab {
             allow_writes: false,
             value_search_max: kludge_config::CloudConfig::default().value_search_max_keys,
             lambda_log_lines: kludge_config::CloudConfig::default().lambda_log_lines,
+            valkey_watch_secs: kludge_config::CloudConfig::default().valkey_watch_secs,
             export_cancel: None,
             view: ViewId::Valkey,
             adapt_from: ViewId::Valkey,
@@ -1118,6 +1121,47 @@ impl CloudTab {
         self.value_search_max = n;
     }
 
+    /// `[cloud] valkey_watch_secs` (`config_changed`; tests): a running
+    /// watch follows, 0 stops it.
+    #[doc(hidden)]
+    pub fn set_valkey_watch_secs(&mut self, secs: u64) {
+        self.valkey_watch_secs = secs;
+        self.valkey
+            .set_watch_every((secs > 0).then(|| Duration::from_secs(secs)));
+    }
+
+    /// Tests: is the Valkey watch on?
+    #[doc(hidden)]
+    pub fn valkey_watching(&self) -> bool {
+        self.valkey.watch.is_some()
+    }
+
+    /// Tests: make the Valkey watch's next tick due now (the clock is the
+    /// test's, never slept on).
+    #[doc(hidden)]
+    pub fn valkey_watch_due_now(&mut self) {
+        if let Some(w) = self.valkey.watch.as_mut() {
+            w.next = Instant::now();
+        }
+    }
+
+    /// `w` in the Valkey keys: watch them (and the open value), or stop.
+    fn toggle_watch(&mut self) {
+        self.error = None;
+        if self.valkey.watch.is_none() {
+            if self.valkey_watch_secs == 0 {
+                self.note = Some("watch is off: [cloud] valkey_watch_secs = 0".into());
+                return;
+            }
+            if !self.configured(ViewId::Valkey) {
+                self.note = Some("watch: not connected".into());
+                return;
+            }
+        }
+        let every = Duration::from_secs(self.valkey_watch_secs.max(1));
+        self.note = Some(self.valkey.toggle_watch(every, Instant::now()));
+    }
+
     /// The status row's text (tests).
     pub fn status_text(&self) -> String {
         self.status_line()
@@ -1719,6 +1763,10 @@ impl CloudTab {
         if self.view == ViewId::Lambda && v != ViewId::Lambda {
             self.lambda.leave_env();
         }
+        if self.view == ViewId::Valkey && v != ViewId::Valkey {
+            // The watch is the view's in front: leaving it stops it.
+            self.valkey.watch = None;
+        }
         self.view = v;
         self.note = None;
     }
@@ -2005,6 +2053,11 @@ impl CloudTab {
             // `metadata.provider_id`) - the view's only way in.
             KeyCode::Char('A') if focus == Focus::Middle && v == ViewId::Valkey => {
                 return self.open_in_adapt();
+            }
+            // The Valkey keys: watch them (the detail's `w` is its word
+            // motion).
+            KeyCode::Char('w') if focus == Focus::Middle && v == ViewId::Valkey => {
+                return self.toggle_watch();
             }
             KeyCode::Char('s') => {
                 let a = self.view_ref(v).export(focus);
@@ -2863,6 +2916,14 @@ impl Tab for CloudTab {
                 self.run(job);
                 changed = true;
             }
+            // `w`: the Valkey watch's tick (only here, so only while the
+            // view is in front and the tab polls - never in the background).
+            if v == ViewId::Valkey {
+                for job in self.valkey.watch_tick(Instant::now()) {
+                    self.run(job);
+                    changed = true;
+                }
+            }
         }
         changed
             || self.in_flight() > 0
@@ -2888,6 +2949,7 @@ impl Tab for CloudTab {
         self.value_search_max = config.cloud.value_search_max_keys.max(1);
         self.lambda_log_lines = config.cloud.lambda_log_lines.max(1);
         self.lambda.set_log_lines(self.lambda_log_lines);
+        self.set_valkey_watch_secs(config.cloud.valkey_watch_secs);
     }
 
     fn profile_changed(&mut self, name: &str) {
@@ -2991,7 +3053,14 @@ impl Tab for CloudTab {
                         "s",
                         "Export what the pane shows (asks for a path and a format)",
                     ),
-                    ("R", "Re-read the pane's level"),
+                    (
+                        "R",
+                        "Re-read the pane's level (Valkey keys: the open value too)",
+                    ),
+                    (
+                        "w (Valkey keys)",
+                        "Watch: SCAN and the open value again every [cloud] valkey_watch_secs (5 s; w stops, leaving the view too)",
+                    ),
                     (
                         "Esc",
                         "Cancel a running export / search / load; clear a filter",
@@ -3373,7 +3442,12 @@ const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
         "Export the listed keys {key, type, ttl, value}",
     ),
     ("h / [", "connections", "The left pane"),
-    ("R", "re-read", "SCAN again"),
+    ("R", "re-read", "SCAN again, and the open value"),
+    (
+        "w",
+        "watch",
+        "Re-read the keys and the open value every [cloud] valkey_watch_secs (w stops)",
+    ),
     (
         "A",
         "adapt",

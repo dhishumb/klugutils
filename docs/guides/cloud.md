@@ -563,7 +563,7 @@ configured service fails, or when nothing is configured at all; else 0.
 | `A` | In the Valkey keys: the [Adapt](#adapt) view on the provider whose hash is under the cursor - its only way in. A key whose hash has no `metadata.provider_id` says `A: not an Adapt provider hash (no metadata.provider_id)` and stays. `Esc` on the sections (nothing to close) or `[` from them goes back to Valkey |
 | `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
 | `s` | Export what the focused pane shows (see [Export](#export)) |
-| `R` | Re-read the focused pane's level (the detail: the open key / object) |
+| `R` | Re-read the focused pane's level (the detail: the open key / object; the Valkey keys: the SCAN and the open value, in place) |
 | `Esc` | Stop what is running first: an export, a value search, `G`'s loading. Otherwise the pane's own `Esc` |
 | `D` / `P` | Delete / put (see [Writes](#writes)) |
 | `F1` | Help (in the Valkey lists a plain `?` is the value search, in the detail the backward search; `F1` and `<leader> ?` still open help) |
@@ -577,6 +577,7 @@ configured service fails, or when nothing is configured at all; else 0.
 | `h` / `Left` / `Backspace` | Middle: up a prefix (S3); at the top, back to the left pane. The parent's cursor and scroll come back. Valkey left: collapse the namespace node (or its parent) |
 | `/` | Filter, live as you type: buckets / tables / namespaces by name, S3 prefixes and objects by name, DynamoDB items by **any attribute's text**, Valkey keys by name. `Enter` keeps it (shown in the title), `Esc` clears it. Valkey: `Enter` also makes it the server-side `SCAN MATCH` (a bare word is `*word*` inside the namespace; `user:*` as written), with the local filter kept on top. DynamoDB items: `Enter` on a **condition expression** (`status = "active" AND age > 30`) scans the table with it as a `FilterExpression` instead (see [DynamoDB queries](#dynamodb-queries-and-filter-expressions)) |
 | `?` | Valkey: search the **values** of the listed keys (`Enter` starts it) |
+| `w` | Valkey keys: watch them - see [Watching keys](#watching-keys-w) |
 | `G` | Middle: to the end, and keep loading pages until there are no more (`Esc` stops; 100,000 rows at most) |
 | `m` | Middle: the next page now. Reaching the end of the list loads it too (DynamoDB: `n` too) |
 | `Q` | DynamoDB items: the query form (see below) |
@@ -606,6 +607,22 @@ screen** (one round trip per screenful, remembered while the list
 lives; `R` reads them again), and moving the cursor shows the key's
 value in the detail once it rests (120 ms) - on its own connection, so a
 far-away server's detail is not queued behind badges.
+
+### Watching keys (`w`)
+
+For data that changes fast, `w` in the Valkey keys turns on a **watch**:
+every `[cloud] valkey_watch_secs` (5) seconds the view runs the SCAN
+again (same `MATCH`, filter kept) and, when a value is open in the
+detail, reads that value again. The cursor stays on its key by name (on
+the same row when the key is gone), the detail keeps its line, scroll
+and `/` search. The keys' title says `watch 5s`; `w` again (or leaving
+the view or the connection) stops it. It is not synchronous: a tick is
+skipped while the last one's request is still out, a value with a `.`
+filter, a zoomed row or a selection is not read again (the keys still
+are), and a value search's hits are not re-scanned. Only while the
+Valkey view is in front: with another tab in front nothing is read, and
+the watch picks up again on return. `valkey_watch_secs = 0` turns the
+toggle off (`w` says so). In the detail `w` stays the word motion.
 
 ### The detail (right)
 
@@ -1118,6 +1135,7 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
 | A Valkey value on a table row | 80 characters (`Enter` shows it whole) |
 | A DynamoDB query page | the form's `limit` (100), one request (`n` more) |
 | `?` value search | `[cloud] value_search_max_keys` keys (2000) |
+| `w` watch | the first SCAN page and the open value every `[cloud] valkey_watch_secs` (5 s) |
 | An Adapt provider | 100 versions, 50 installs (newest first, one page) |
 | A DynamoDB page | 1000 items (up to 20 requests) |
 | `G` | stops at 100,000 rows (`G` again goes on) |

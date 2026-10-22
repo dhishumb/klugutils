@@ -488,6 +488,7 @@ profile's `[http]` part (`_timeout_ms`, `_client_cert`, `_ca_cert`,
 | Key            | Type | Default | Effect |
 | -------------- | ---- | ------- | ------ |
 | `allow_writes` | bool | `false` | Let the Cloud tab put and delete (`P` / `D`: an S3 object, a DynamoDB item). Off, it is read-only and says so when you try; on, every write still asks `y/n`. Applies live on a reload |
+| `valkey_watch_secs` | integer | `5` | `w` in the Valkey keys watches them: every this many seconds the SCAN runs again and the open value is read again (only while the view is in front). `0` turns the toggle off. Applies live on a reload |
 
 The credentials and endpoints are not config: they come from the active
 profile's `env` part (`AWS_REGION`, `AWS_ACCESS_KEY_ID`, ...); Valkey

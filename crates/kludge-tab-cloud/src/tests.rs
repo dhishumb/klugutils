@@ -2730,3 +2730,6 @@ mod aws;
 
 /// The Lambda view over `MockLambda` (plan `cloud-lambda-view.md`).
 mod lambda;
+
+/// The Valkey view's `w` watch and `R` re-reading the open value.
+mod watch;
