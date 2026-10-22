@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub mod bookmarks;
@@ -41,6 +41,18 @@ use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 const PREVIEW_BYTE_LIMIT: u64 = 256 * 1024;
 const PREVIEW_LINE_LIMIT: usize = 500;
 const IMAGE_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
+/// How often `poll` stats the directory and the previewed file.
+const DISK_CHECK: Duration = Duration::from_secs(1);
+
+/// A path's `(mtime, len)` (`None` when it can't be stat'ed): the
+/// directory's moves when an entry is added, removed or renamed, a
+/// file's when it is rewritten.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp_of(path: &Path) -> Stamp {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
 
 pub struct ExplorerTab {
     cwd: PathBuf,
@@ -120,6 +132,19 @@ pub struct ExplorerTab {
     markdown_viewer: String,
     /// An `O` launch in flight; its report lands in `poll`.
     launch: Option<Launch>,
+    /// The last disk check (`poll`, at most once per `DISK_CHECK`; tests
+    /// reset it to `None`).
+    disk_check_at: Option<Instant>,
+    /// `cwd` and its parent as the listings last read them.
+    cwd_stamp: Stamp,
+    parent_stamp: Stamp,
+    /// The previewed path and its stamp when the preview was read.
+    preview_stamp: Option<(PathBuf, Stamp)>,
+    /// Test hooks: how many times the listing / the preview was read.
+    #[cfg(test)]
+    listing_reads: usize,
+    #[cfg(test)]
+    preview_reads: usize,
 }
 
 /// The listing's order after "directories first".
@@ -456,6 +481,14 @@ impl ExplorerTab {
             ctx: session,
             markdown_viewer: String::new(),
             launch: None,
+            disk_check_at: None,
+            cwd_stamp: None,
+            parent_stamp: None,
+            preview_stamp: None,
+            #[cfg(test)]
+            listing_reads: 0,
+            #[cfg(test)]
+            preview_reads: 0,
         };
         tab.refresh();
         tab
@@ -562,39 +595,169 @@ impl ExplorerTab {
         self.update_preview();
     }
 
+    /// `R`: re-read the listing, the parent pane and the preview. The
+    /// next disk check is a second away: everything was just read.
     fn refresh(&mut self) {
+        self.disk_check_at = Some(Instant::now());
+        self.reread_listing();
+        self.sizes.clear_done();
+        self.update_preview();
+    }
+
+    /// Re-read `cwd` (sort and filter re-applied, the cursor kept by
+    /// name, else clamped) and the parent pane; the preview is the
+    /// caller's. Stamps are taken before the reads, so a change landing
+    /// during one is seen by the next check.
+    fn reread_listing(&mut self) {
+        #[cfg(test)]
+        {
+            self.listing_reads += 1;
+        }
         let keep = self.cursor_name();
         let at = self.cursor;
+        self.cwd_stamp = stamp_of(&self.cwd);
         self.all = list_dir_full(&self.cwd, self.show_hidden);
         self.sort_all();
         self.apply_filter();
         if !self.select_name(keep.as_deref()) {
             self.cursor = at.min(self.entries.len().saturating_sub(1));
         }
-        self.sizes.clear_done();
+        self.reread_parent();
+        if self.cursor >= self.entries.len() {
+            self.cursor = self.entries.len().saturating_sub(1);
+        }
+        self.marked.retain(|p| p.exists());
+    }
+
+    /// The parent pane: `cwd`'s parent listed, `cwd` selected in it.
+    fn reread_parent(&mut self) {
         if let Some(parent) = self.cwd.parent() {
+            self.parent_stamp = stamp_of(parent);
             self.parent_entries = list_dir(parent, self.show_hidden);
             self.parent_selected = self.cwd.file_name().and_then(|n| {
                 let name = n.to_string_lossy();
                 self.parent_entries.iter().position(|e| e.name == name)
             });
         } else {
+            self.parent_stamp = None;
             self.parent_entries.clear();
             self.parent_selected = None;
         }
-        if self.cursor >= self.entries.len() {
-            self.cursor = self.entries.len().saturating_sub(1);
+    }
+
+    /// Follow the disk (from `poll`, at most once per `DISK_CHECK`): a
+    /// stat of `cwd`, its parent and the previewed path; a moved stamp
+    /// re-reads that listing or the preview (keeping its scroll). Held
+    /// while the inline edit, the bulk rename or a prompt is open - the
+    /// stamps stay old, so the first check after it closes catches up.
+    /// Whether anything was re-read.
+    fn check_disk(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .disk_check_at
+            .is_some_and(|t| now.duration_since(t) < DISK_CHECK)
+        {
+            return false;
         }
-        self.marked.retain(|p| p.exists());
+        self.disk_check_at = Some(now);
+        if self.edit.is_some() || self.bulk.is_some() || self.prompt.is_some() {
+            return false;
+        }
+        let mut changed = false;
+        if stamp_of(&self.cwd) != self.cwd_stamp {
+            let before = self.current_path();
+            self.reread_listing();
+            if self.current_path() != before {
+                // The entry under the cursor went: preview its successor.
+                self.preview_focus = false;
+                if !self.preview_shed {
+                    self.update_preview();
+                }
+            }
+            changed = true;
+        } else if let Some(parent) = self.cwd.parent()
+            && stamp_of(parent) != self.parent_stamp
+        {
+            self.reread_parent();
+            changed = true;
+        }
+        // A shed preview is re-read by the next render anyway.
+        if !self.preview_shed
+            && let Some((path, stamp)) = self.preview_stamp.as_ref()
+            && self.current_path().as_ref() == Some(path)
+            && stamp_of(path) != *stamp
+            && !self.preview_held()
+        {
+            self.reload_preview();
+            changed = true;
+        }
+        changed
+    }
+
+    /// The focused preview is mid-key (a count, a chord, a `/` query) or
+    /// selecting: a re-read now would drop that, so it waits.
+    fn preview_held(&self) -> bool {
+        match &self.preview {
+            Preview::Text(tp) if self.preview_focus => {
+                let pane = tp.front();
+                pane.busy() || pane.view.selecting()
+            }
+            _ => false,
+        }
+    }
+
+    /// Re-read the preview of the same file, keeping where its viewer
+    /// was (the cursor and scroll clamped to the new text; a markdown
+    /// file stays rendered or raw, on the same source line).
+    fn reload_preview(&mut self) {
+        let kept = match &self.preview {
+            Preview::Text(tp) => {
+                let v = &tp.front().view;
+                let line = tp
+                    .md
+                    .as_ref()
+                    .filter(|_| !tp.raw)
+                    .map(|md| md.rendered().source_of_row(v.cursor));
+                Some((v.cursor, v.top, v.hscroll, v.keys.col, tp.raw, line))
+            }
+            _ => None,
+        };
         self.update_preview();
+        let (Some((cursor, top, hscroll, col, raw, line)), Preview::Text(tp)) =
+            (kept, &mut self.preview)
+        else {
+            return;
+        };
+        if raw && tp.md.is_some() {
+            tp.toggle_raw();
+        }
+        match (line, tp.md.as_mut()) {
+            (Some(line), Some(md)) if !tp.raw => md.follow_source_line(line),
+            _ => {
+                let pane = tp.front_mut();
+                let last = pane.doc.lines().saturating_sub(1);
+                let v = &mut pane.view;
+                v.cursor = cursor.min(last);
+                v.top = top.min(v.cursor);
+                v.hscroll = hscroll;
+                v.keys.col = col.min(pane.doc.line(v.cursor).chars().count().saturating_sub(1));
+            }
+        }
     }
 
     fn update_preview(&mut self) {
+        #[cfg(test)]
+        {
+            self.preview_reads += 1;
+        }
         let Some(entry) = self.entries.get(self.cursor) else {
             self.preview = Preview::Empty;
+            self.preview_stamp = None;
             return;
         };
         let path = self.cwd.join(&entry.name);
+        // Taken before the read: a write during it shows at the next check.
+        self.preview_stamp = Some((path.clone(), stamp_of(&path)));
         if entry.is_dir {
             self.preview = Preview::Dir(list_dir(&path, self.show_hidden));
             return;
@@ -1690,6 +1853,8 @@ impl Tab for ExplorerTab {
         changed |= self.bookmarks.poll();
         let running = self.sizes.running();
         changed |= running || std::mem::replace(&mut self.sizes_was_running, running);
+        // The directory and the preview follow the disk.
+        changed |= self.check_disk();
         changed | self.edit.as_mut().is_some_and(Buffer::sync_shared)
     }
 
@@ -4044,5 +4209,187 @@ mod pass_tests {
             total.as_secs_f64() * 1e3 / 9.0
         );
         assert!(worst < Duration::from_secs(10));
+    }
+
+    /// Another writer's change, with an mtime no clock tick can hide.
+    fn touch_later(path: &Path, secs: u64) {
+        let t = SystemTime::now() + Duration::from_secs(secs);
+        fs::File::open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    /// One disk check now (the 1 s gate reset, as a second passing).
+    fn poll_due(tab: &mut ExplorerTab) -> bool {
+        tab.disk_check_at = None;
+        tab.poll()
+    }
+
+    fn preview_text(tab: &ExplorerTab) -> String {
+        match &tab.preview {
+            Preview::Text(tp) => tp.pane.doc.text.clone(),
+            _ => panic!("not a text preview"),
+        }
+    }
+
+    /// A file another program creates in `cwd` is listed on the next due
+    /// poll with the cursor on the same entry; a deleted one goes and the
+    /// cursor clamps. Before the check is due nothing is read.
+    #[test]
+    fn the_listing_follows_files_added_and_removed() {
+        let mut f = fx("disk-list", &[("b.txt", "b"), ("d.txt", "d")]);
+        let work = f.dir.join("work");
+        cursor_to(&mut f.tab, "d.txt");
+        f.tab.disk_check_at = Some(Instant::now());
+        fs::write(work.join("a.txt"), "a").unwrap();
+        touch_later(&work, 10);
+        assert!(!f.tab.poll(), "not due yet");
+        assert_eq!(names(&f.tab), ["b.txt", "d.txt"]);
+        assert!(poll_due(&mut f.tab));
+        assert_eq!(names(&f.tab), ["a.txt", "b.txt", "d.txt"]);
+        assert_eq!(f.tab.cursor_name().as_deref(), Some("d.txt"));
+        assert_eq!(preview_text(&f.tab), "d");
+
+        fs::remove_file(work.join("d.txt")).unwrap();
+        touch_later(&work, 20);
+        assert!(poll_due(&mut f.tab));
+        assert_eq!(names(&f.tab), ["a.txt", "b.txt"]);
+        assert_eq!(f.tab.cursor, 1, "clamped to the last entry");
+        assert_eq!(preview_text(&f.tab), "b", "the successor is previewed");
+    }
+
+    /// The previewed text file rewritten: the preview shows the new text,
+    /// the viewer's cursor kept (clamped when the file got shorter).
+    #[test]
+    fn the_preview_follows_its_file() {
+        let long: String = (0..100).map(|i| format!("old {i}\n")).collect();
+        let mut f = fx("disk-preview", &[("a.txt", &long)]);
+        let file = f.dir.join("work").join("a.txt");
+        assert!(preview_text(&f.tab).starts_with("old 0"));
+        if let Preview::Text(tp) = &mut f.tab.preview {
+            tp.pane.view.cursor = 50;
+            tp.pane.view.top = 40;
+        }
+        let new: String = (0..120).map(|i| format!("new line {i}\n")).collect();
+        fs::write(&file, &new).unwrap();
+        touch_later(&file, 10);
+        assert!(poll_due(&mut f.tab));
+        assert!(preview_text(&f.tab).starts_with("new line 0"));
+        let Preview::Text(tp) = &f.tab.preview else {
+            unreachable!()
+        };
+        assert_eq!(
+            (tp.pane.view.cursor, tp.pane.view.top),
+            (50, 40),
+            "scroll kept"
+        );
+
+        fs::write(&file, "short\nfile\n").unwrap();
+        touch_later(&file, 20);
+        assert!(poll_due(&mut f.tab));
+        assert_eq!(preview_text(&f.tab), "short\nfile");
+        let Preview::Text(tp) = &f.tab.preview else {
+            unreachable!()
+        };
+        assert_eq!(tp.pane.view.cursor, 1, "clamped to the new last line");
+        assert!(tp.pane.view.top <= 1);
+    }
+
+    /// Nothing changed: 50 due checks re-read neither the listing nor the
+    /// preview (three stats each) and ask for no redraw.
+    #[test]
+    fn an_unchanged_directory_costs_no_re_read() {
+        let mut f = fx("disk-idle", &[("a.txt", "a"), ("b.txt", "b")]);
+        fs::create_dir_all(f.dir.join("work").join("sub")).unwrap();
+        keys(&mut f.tab, "R");
+        let (lists, previews) = (f.tab.listing_reads, f.tab.preview_reads);
+        for _ in 0..50 {
+            assert!(!poll_due(&mut f.tab));
+        }
+        assert_eq!(f.tab.listing_reads, lists, "no listing re-read");
+        assert_eq!(f.tab.preview_reads, previews, "no preview re-read");
+        // A directory preview follows its directory the same way.
+        cursor_to(&mut f.tab, "sub");
+        fs::write(f.dir.join("work").join("sub").join("x.txt"), "x").unwrap();
+        touch_later(&f.dir.join("work").join("sub"), 10);
+        assert!(poll_due(&mut f.tab));
+        assert!(matches!(&f.tab.preview, Preview::Dir(v) if v.len() == 1));
+        assert_eq!(f.tab.listing_reads, lists, "only the preview was read");
+    }
+
+    /// The inline edit (and a prompt) hold the listing; once it closes the
+    /// next due check catches up.
+    #[test]
+    fn the_inline_edit_and_a_prompt_hold_the_listing() {
+        let mut f = fx("disk-edit", &[("a.txt", "hello\n")]);
+        let work = f.dir.join("work");
+        keys(&mut f.tab, "I");
+        assert!(f.tab.edit.is_some());
+        fs::write(work.join("new.txt"), "n").unwrap();
+        touch_later(&work, 10);
+        assert!(!poll_due(&mut f.tab));
+        assert_eq!(names(&f.tab), ["a.txt"]);
+        keys(&mut f.tab, "\x1b");
+        assert!(f.tab.edit.is_none(), "a clean Esc closes");
+        assert!(poll_due(&mut f.tab));
+        assert_eq!(names(&f.tab), ["a.txt", "new.txt"]);
+
+        keys(&mut f.tab, "a");
+        assert!(f.tab.prompt.is_some());
+        fs::write(work.join("other.txt"), "o").unwrap();
+        touch_later(&work, 20);
+        assert!(!poll_due(&mut f.tab));
+        assert_eq!(names(&f.tab).len(), 2);
+        keys(&mut f.tab, "\x1b");
+        assert!(poll_due(&mut f.tab));
+        assert_eq!(names(&f.tab), ["a.txt", "new.txt", "other.txt"]);
+        // The filter is kept across a refresh.
+        keys(&mut f.tab, "fnew\n");
+        fs::write(work.join("new2.txt"), "n").unwrap();
+        touch_later(&work, 30);
+        assert!(poll_due(&mut f.tab));
+        assert_eq!(names(&f.tab), ["new.txt", "new2.txt"]);
+    }
+
+    /// `R` still re-reads by hand, cursor kept by name.
+    #[test]
+    fn capital_r_rereads_by_hand() {
+        let mut f = fx("disk-r", &[("b.txt", "b")]);
+        let lists = f.tab.listing_reads;
+        fs::write(f.dir.join("work").join("a.txt"), "a").unwrap();
+        keys(&mut f.tab, "R");
+        assert_eq!(names(&f.tab), ["a.txt", "b.txt"]);
+        assert_eq!(f.tab.cursor_name().as_deref(), Some("b.txt"));
+        assert_eq!(f.tab.listing_reads, lists + 1);
+    }
+
+    /// Measurement: a due `poll` on a 2000-entry directory - the stat-only
+    /// path (nothing changed) and the refresh path once (PROBE lines).
+    #[test]
+    #[ignore]
+    fn probe_disk_check_2000_entries() {
+        let dir = base("probe-disk");
+        for i in 0..2000 {
+            fs::write(dir.join("work").join(format!("file-{i:04}.txt")), "x").unwrap();
+        }
+        let mut f = fx_in(dir, &[], None);
+        let work = f.dir.join("work");
+        assert_eq!(f.tab.entries.len(), 2000);
+        // `fx_in` made `home` beside `work` after the first read: settle.
+        poll_due(&mut f.tab);
+        const N: u32 = 10_000;
+        let t = Instant::now();
+        for _ in 0..N {
+            f.tab.disk_check_at = None;
+            assert!(!f.tab.poll());
+        }
+        let idle = t.elapsed();
+        touch_later(&work, 10);
+        let t = Instant::now();
+        assert!(poll_due(&mut f.tab));
+        let refresh = t.elapsed();
+        eprintln!(
+            "PROBE files disk check 2000 entries: unchanged {:.0} ns per poll; refresh {:.2} ms",
+            idle.as_nanos() as f64 / N as f64,
+            refresh.as_secs_f64() * 1e3
+        );
     }
 }

@@ -32,9 +32,19 @@ focused one.
 | `-`           | Back to the previous directory                        |
 | `L`           | Follow the symlink under the cursor to its target     |
 | `.`           | Show / hide dotfiles and dot-directories (hidden files); the status line says which, and the middle pane's title ends in ` +hidden` while they are shown |
-| `R`           | Refresh listing                                       |
+| `R`           | Refresh listing (it also follows the disk by itself)  |
 
 `~` stays the shell's system popup, so home is `gh` (yazi's key).
+
+The listing and the preview follow the disk: when another program adds,
+removes or renames a file in the directory shown, or rewrites the file
+being previewed, the tab updates within a second - the cursor stays on
+the same entry (or the nearest one when it went), the filter stays, and
+a text preview keeps its scroll. It is one `stat` of the directory, its
+parent and the previewed file per second, nothing more. It waits while
+the inline edit (`I`), the bulk rename or a prompt is open and catches
+up when that closes. A file's content changing does not re-read the
+listing, so a modified / size sort re-orders on `R`.
 
 ## Filter and sort
 

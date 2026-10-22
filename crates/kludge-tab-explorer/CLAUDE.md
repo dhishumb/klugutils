@@ -24,7 +24,7 @@ listing for directories).
 | `z`            | Size of the entry or the marked ones, on a worker; `Esc` stops |
 | `L`            | Follow the symlink under the cursor     |
 | `.`            | Show / hide dotfiles and dot-directories (`show_hidden`): status `hidden files: shown` / `hidden`, and the middle pane's title ends in ` +hidden` while on (`short_title_max` shortens the path to keep it in view). Its Here row sits after `f` / `s` |
-| `R`            | Re-read directory                       |
+| `R`            | Re-read directory (the disk check does it by itself) |
 | `E`            | Alias for `Enter` — open in kludge Editor tab |
 | `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
 | `e`            | Open highlighted file in `$EDITOR` (your nvim / vim / etc.) |
@@ -63,6 +63,38 @@ reload keeps an `s` the user pressed. A chord's first key (`g`, `b`,
 `'`) is `pending: Option<Pending>`; while it, the filter prompt, a
 prompt or the bulk buffer is up the tab `captures_input`, so the second
 key never reaches the shell's `q` / `i` / `~`.
+
+## Following the disk
+
+Same shape as the editor's disk check (`kludge-buffer/src/disk.rs`):
+one stat per second, no watcher thread, nothing in `render`.
+`Tab::poll` calls `check_disk`, gated by `disk_check_at` (`DISK_CHECK`
+1 s; tests reset it to `None`). It stats `cwd`, its parent and the
+previewed path and compares each `Stamp` (`(mtime, len)`) with the one
+taken *before* the last read (`cwd_stamp` / `parent_stamp` in
+`reread_listing` / `reread_parent`, `preview_stamp` in
+`update_preview`). A moved `cwd` stamp runs `reread_listing` (what `R`
+does minus the preview and `sizes.clear_done`: sort, filter, cursor by
+name, parent pane, marks pruned) and re-previews only when the cursor's
+path changed; a moved parent stamp re-reads the parent pane; a moved
+preview stamp (a file, or a directory preview's directory) runs
+`reload_preview`, which keeps the viewer's cursor / top / column
+clamped to the new text (markdown: rendered or raw, the same source
+line). Held - stamps left old, so the first check after catches up -
+while `edit`, `bulk` or a `prompt` is open; the preview alone waits
+while the focused viewer is mid-key or selecting (`preview_held`). A
+shed preview is left to the next render. `R` is `refresh` =
+`reread_listing` + `sizes.clear_done` + `update_preview`; it also sets
+`disk_check_at` to now (everything was just read), so a fresh tab owes
+no redraw for a second - kludge-core's `git_results_merge_on_loop_ticks_*`
+baseline relies on that while `$TMPDIR` (its parent pane) churns. PROBE (2000
+entries, release): unchanged 4.8 us per due poll, a refresh 4.8 ms.
+Tests (`pass_tests`): `the_listing_follows_files_added_and_removed`,
+`the_preview_follows_its_file`, `an_unchanged_directory_costs_no_re_read`
+(`listing_reads` / `preview_reads`, test-only counters),
+`the_inline_edit_and_a_prompt_hold_the_listing`,
+`capital_r_rereads_by_hand`, `probe_disk_check_2000_entries`
+(`#[ignore]`).
 
 ## Marks, trash, bulk rename
 
