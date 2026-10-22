@@ -85,6 +85,11 @@ scripts/install.sh --upgrade                                                    
   owners too, per-app `AXApplicationActivated` is observed, and before
   any chord or command runs `follow_mouse()` makes the pointer's monitor
   the focused one. Don't "fix" focus by trusting one source again.
+- The terminate notification is not delivered for every quit either (a
+  quit and relaunch of the same bundle, a re-exec). `sweep_dead_apps`
+  asks the kernel (`app_alive`, `kill(pid, 0)`) on every rescan and app
+  launch, and a `NoWindow` answer to any call (AX -25212) forgets the
+  window in `finish`. A ghost tile is worse than a missed window.
 - A new standard window is always a tile; only a rule floats one. An
   app still launching says its size is not settable and errors on frame
   writes, and taking either as "cannot be tiled" left windows floating

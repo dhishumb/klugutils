@@ -34,6 +34,14 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **No more ghosts after a quit and relaunch.** When an app quit and came
+  straight back, the quit was not always reported, so its dead pid stayed
+  in the app list and its old window stayed a tile: the new window tiled
+  beside a ghost at half width, closing the ghost failed with AX error
+  -25212, and only a restart cleared it. Tracked pids are now checked
+  against the kernel on every rescan and on every app launch, and a
+  window any call reports as no longer existing is forgotten on the
+  spot. Reported from the work Mac.
 - **A window whose unpark could not be checked no longer stays parked.**
   When the frame read during verification answered nothing (the app
   busy, the window on its way out) the transaction was dropped but the

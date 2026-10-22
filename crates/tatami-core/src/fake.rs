@@ -201,6 +201,21 @@ impl FakePlatform {
         handle
     }
 
+    /// The process dies without a terminate notification (a re-exec, a
+    /// quit the workspace never reported): its windows go with it and
+    /// every call about them fails.
+    pub fn kill_app(&self, pid: i32) {
+        let mut st = self.st.borrow_mut();
+        st.apps.retain(|a| a.pid != pid);
+        st.windows.retain(|w| w.info.pid != pid);
+        st.observed.retain(|&p| p != pid);
+    }
+
+    /// The window is gone and nobody said so: every call about it fails.
+    pub fn vanish_window(&self, w: WindowHandle) {
+        self.st.borrow_mut().windows.retain(|x| x.info.handle != w);
+    }
+
     /// The window closes on its own (user or app).
     pub fn remove_window(&self, w: WindowHandle) {
         let mut st = self.st.borrow_mut();
@@ -270,6 +285,10 @@ impl Platform for FakePlatform {
 
     fn running_apps(&self) -> Vec<AppInfo> {
         self.st.borrow().apps.clone()
+    }
+
+    fn app_alive(&self, pid: i32) -> bool {
+        self.st.borrow().apps.iter().any(|a| a.pid == pid)
     }
 
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {

@@ -2270,6 +2270,61 @@ fn a_frame_that_cannot_be_read_during_verify_is_asked_for_again() {
 }
 
 #[test]
+fn a_relaunched_app_leaves_no_ghost_behind() {
+    // plyterm at work: quit and relaunched before the workspace reported
+    // the quit. The dead pid stayed in the app list and its window as a
+    // tile, so the new window tiled beside a ghost at half width.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let old_pid = t.r.wins[t.r.by_handle[&h[1]]].w.pid;
+    t.fake().kill_app(old_pid);
+    let pid = t.fake().add_app("com.b", "B");
+    let n = t
+        .fake()
+        .add_window(pid, "b again", r(10.0, 10.0, 100.0, 100.0));
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&h[1]), "the ghost is gone");
+    assert!(!t.r.apps.contains_key(&old_pid), "and so is its pid");
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    assert_eq!(
+        t.frame(n).w,
+        500.0,
+        "the new window has b's half, not a third"
+    );
+}
+
+#[test]
+fn a_dead_app_is_swept_on_the_periodic_rescan() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let pid = t.r.wins[t.r.by_handle[&h[1]]].w.pid;
+    t.fake().kill_app(pid);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&h[1]));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a has the monitor again");
+}
+
+#[test]
+fn a_write_to_a_window_that_no_longer_exists_forgets_it() {
+    // AX -25212 on a ghost: the element is invalid, the window is gone.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.fake().vanish_window(h[1]);
+    // Any layout that writes to it: a resize moves both frames.
+    t.focus(h[0]);
+    t.ok("resize width +100");
+    assert!(!t.r.by_handle.contains_key(&h[1]));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+}
+
+#[test]
 fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
     let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let (res, out) = t.r.run_actions(

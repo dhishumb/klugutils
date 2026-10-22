@@ -32,7 +32,7 @@ use crate::layout::{self, Gaps, Insets, Placement};
 use crate::parking::{self, Corner};
 use crate::platform::{
     AppInfo, KeyDisposition, MenuItem, Mods, MonitorInfo, OverlayContent, OverlayRow, Platform,
-    PlatformEvent, RawKeyEvent, SetOrder, WindowInfo, distinct_screens,
+    PlatformError, PlatformEvent, RawKeyEvent, SetOrder, WindowInfo, distinct_screens,
 };
 use crate::tree::Tree;
 use crate::window::{Window, WindowKind};
@@ -257,6 +257,9 @@ pub struct Reactor<P: Platform> {
     overview_peek_at: Option<Instant>,
     /// When the pending screen change is acted on (`SCREENS_SETTLE`).
     screens_at: Option<Instant>,
+    /// Windows a call just said no longer exist (`NoWindow`); forgotten
+    /// in `finish`, after the pass that found them.
+    gone: Vec<WindowId>,
     /// The picked window's monitor: its peek is kept, the rest undone.
     overview_keep: Option<MonitorId>,
     /// The key list is shown under the outline (`?`).
@@ -522,6 +525,7 @@ impl<P: Platform> Reactor<P> {
             overview_peek_raised: false,
             overview_peek_at: None,
             screens_at: None,
+            gone: Vec::new(),
             overview_keep: None,
             overview_help: false,
             prompt: None,
@@ -978,6 +982,12 @@ impl<P: Platform> Reactor<P> {
 
     /// Apply deferred overlay/status/mode changes and hand back outcomes.
     fn finish(&mut self) -> Vec<Outcome> {
+        while let Some(id) = self.gone.pop() {
+            if let Some(m) = self.wins.get(id) {
+                tracing::info!(app = %m.w.app_name, title = %m.w.title, "window no longer exists; forgetting it");
+                self.forget_window(id);
+            }
+        }
         if let Some(ch) = self.overlay_pending.take() {
             self.apply_overlay(ch);
         }
@@ -1357,9 +1367,15 @@ impl<P: Platform> Reactor<P> {
         if let Some(h) = self.wins.get(w).map(|m| m.w.handle)
             && let Err(e) = self.p.close(h)
         {
-            tracing::info!(window = ?h, "overview: close failed: {e}");
-            self.flash = Some((format!("close: {e}"), self.now + FLASH_FOR));
-            self.status_dirty = true;
+            if matches!(e, PlatformError::NoWindow) {
+                // Already gone (AX -25212): a ghost. Forgetting it is the
+                // close the user asked for.
+                self.gone.push(w);
+            } else {
+                tracing::info!(window = ?h, "overview: close failed: {e}");
+                self.flash = Some((format!("close: {e}"), self.now + FLASH_FOR));
+                self.status_dirty = true;
+            }
         }
         self.overview_rebuild(None);
     }
@@ -2509,7 +2525,28 @@ impl<P: Platform> Reactor<P> {
 
     /// Observe and adopt only apps we have not seen; cheap enough to run
     /// every few seconds (one window-server query, AX only for new pids).
+    /// Forget apps whose process is gone. The terminate notification is
+    /// not delivered for every quit, and the rescans only ever add.
+    fn sweep_dead_apps(&mut self) {
+        let mut pids: Vec<i32> = self.apps.keys().copied().collect();
+        pids.extend(self.wins.values().map(|m| m.w.pid));
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            if !self.p.app_alive(pid) {
+                let name = self
+                    .apps
+                    .get(&pid)
+                    .map(|a| a.info.name.clone())
+                    .unwrap_or_default();
+                tracing::info!(pid, app = %name, "app is gone without a terminate notification; forgetting its windows");
+                self.on_app_terminated(pid);
+            }
+        }
+    }
+
     fn rescan_new_apps(&mut self) {
+        self.sweep_dead_apps();
         let new: Vec<AppInfo> = self
             .p
             .running_apps()
@@ -2553,6 +2590,9 @@ impl<P: Platform> Reactor<P> {
     }
 
     fn on_app_launched(&mut self, info: AppInfo) {
+        // A relaunch of a bundle whose quit was never reported: its old
+        // pid is dead and its old windows are ghosts.
+        self.sweep_dead_apps();
         let pid = info.pid;
         self.observe(info);
         for w in self.p.app_windows(pid) {
@@ -3195,6 +3235,13 @@ impl<P: Platform> Reactor<P> {
             .set_window_frame(m.w.handle, rect, SetOrder::PosSizePos)
         {
             Ok(()) => false,
+            Err(PlatformError::NoWindow) => {
+                // The element is invalid: the window is gone and nobody
+                // said so. Forgotten once this pass is over.
+                m.w.expected = None;
+                self.gone.push(id);
+                return false;
+            }
             Err(e) => {
                 // The app is busy (launching, usually): try again later.
                 tracing::debug!(app = %m.w.app_name, title = %m.w.title, "frame write failed ({e}); retrying");
@@ -3311,6 +3358,11 @@ impl<P: Platform> Reactor<P> {
                             t.attempt = 1;
                             t.deadline = now + VERIFY_AFTER[0];
                         }
+                        Err(PlatformError::NoWindow) => {
+                            self.gone.push(tx.win);
+                            self.txs.swap_remove(i);
+                            continue;
+                        }
                         Err(_) => {
                             t.errors += 1;
                             t.deadline = now + ERROR_RETRY[usize::from(t.errors) - 1];
@@ -3336,6 +3388,11 @@ impl<P: Platform> Reactor<P> {
                     Ok(()) => {
                         t.deadline = now + VERIFY_AFTER[usize::from(t.attempt)];
                         t.attempt += 1;
+                    }
+                    Err(PlatformError::NoWindow) => {
+                        self.gone.push(tx.win);
+                        self.txs.swap_remove(i);
+                        continue;
                     }
                     Err(_) => {
                         t.errors = 1;

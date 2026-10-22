@@ -263,6 +263,16 @@ impl Platform for MacPlatform {
         apps::running_apps()
     }
 
+    /// `kill(pid, 0)`: sends nothing, only asks whether the pid exists.
+    /// AppKit is not asked: it keeps a stale record for a re-exec'd app
+    /// and has none for its live pid.
+    fn app_alive(&self, pid: i32) -> bool {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        pid > 0 && matches!(kill(Pid::from_raw(pid), None), Ok(()) | Err(Errno::EPERM))
+    }
+
     /// Only windows on the current Space are visible to `AXWindows`.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {
         if pid <= 0 {

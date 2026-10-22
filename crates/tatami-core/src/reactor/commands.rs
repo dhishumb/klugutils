@@ -11,6 +11,7 @@ use tatami_protocol::{
 use super::{CmdResult, Outcome, OverviewItem, Reactor, Reply, creator, fit_into};
 use crate::ids::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout;
+use crate::platform::PlatformError;
 use crate::platform::{Platform, SetOrder};
 use crate::window::WindowKind;
 use crate::workspace::{ModelKind, match_monitor_pattern, monitor_in_dir, monitor_next_prev};
@@ -214,8 +215,10 @@ impl<P: Platform> Reactor<P> {
                 let ws = self.current_ws()?;
                 let keep = self.focused;
                 for id in self.ws_windows(ws) {
-                    if Some(id) != keep {
-                        let _ = self.p.close(self.wins[id].w.handle);
+                    if Some(id) != keep
+                        && let Err(PlatformError::NoWindow) = self.p.close(self.wins[id].w.handle)
+                    {
+                        self.gone.push(id);
                     }
                 }
                 ok()

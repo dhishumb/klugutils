@@ -210,6 +210,16 @@ each child keeps its minimum and they overlap evenly, first at the left
 edge, last at the right, so nothing leaves the monitor. Minimums never
 touch weights. Accordions offset by `accordion_padding`, stack by `z`.
 
+**Liveness.** The workspace's terminate notification misses a quit and
+relaunch of the same bundle and a re-exec, and the rescans only add,
+so `sweep_dead_apps` (every `APP_SCAN_EVERY`, and first thing in
+`on_app_launched`) asks the kernel about every tracked pid
+(`Platform::app_alive`, `kill(pid, 0)`; AppKit is not asked, it keeps a
+stale record for a re-exec'd app) and runs the terminate path for the
+dead. A `PlatformError::NoWindow` (AX -25212, the element is invalid)
+from a frame write or a close queues the window in `gone`, forgotten in
+`finish` after the pass that found it.
+
 **Frame transactions** (`request_frame`, `verify_frames`). A request
 within 1 pt of the current or pending frame is skipped. Every write is
 `SetOrder::PosSizePos`, read back at 40, 90 and 250 ms and rewritten on

@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+nix = { workspace = true }
 tatami-core = { workspace = true }
 tatami-protocol = { workspace = true }
 tracing = { workspace = true }

@@ -239,6 +239,11 @@ pub trait Platform {
     /// callers go through `distinct_screens`.
     fn screens(&self) -> Vec<MonitorInfo>;
     fn running_apps(&self) -> Vec<AppInfo>;
+    /// Whether the process still exists. The terminate notification is
+    /// not delivered for every quit (an app that re-execs itself, a quit
+    /// and relaunch of the same bundle), and a window of a dead pid kept
+    /// as a tile is a ghost that takes half the screen.
+    fn app_alive(&self, pid: i32) -> bool;
     /// Windows of one app, in no particular order. Only windows worth
     /// managing are returned (role `AXWindow`); the reactor filters by subrole.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo>;
