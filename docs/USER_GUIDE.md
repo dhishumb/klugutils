@@ -232,14 +232,15 @@ which stays in pane mode so you can keep tapping.
 
 ### dwm tiling (master layout)
 
-Those are one-shot: the next split goes wherever you split. `layout
-master` (`⌘p t`) is sticky instead, the way dwm tiles a workspace. The
-tab keeps one master pane on the left and stacks everything else in a
-column on the right, and re-tiles itself after every change:
+Those are one-shot: the next split goes wherever you split. dwm
+tiling is sticky, the way dwm tiles a workspace, and it is how a tab
+starts. The tab keeps one master pane on the left and stacks
+everything else in a column on the right, and re-tiles itself after
+every change:
 
 | What                                  | Palette            | Keys            |
 | ------------------------------------- | ------------------ | --------------- |
-| Turn it on / off for the tab          | `layout master`    | `⌘p t`          |
+| Turn it off / on for the tab          | `layout master`    | `⌘p t`          |
 | Promote the focused pane to master    | `promote`          | `⌘⏎` · `⌘p p`   |
 | More / fewer master panes (nmaster)   | `masters +` / `-`  | `⌘p =` · `⌘p -` |
 | Master's share of the width           | `resize left/right`| `⌘←` `⌘→`       |
@@ -254,6 +255,8 @@ pane instead (dwm's zoom); outside the master layout it swaps the pane
 with the first one in the tree. Stacked panes (`stack`) move as one
 unit. The flag is per tab, shows as a MASTER chip in the title strip,
 survives a daemon restart, and any one-shot `layout …` turns it off.
+Tabs from before 2.4.0 are converted once, the first time the daemon
+comes up on it; a tab you turn it off in stays off.
 
 `masters +` / `masters -` are dwm's nmaster: the first *n* panes of
 the order share the master column (two editors over a stack of
@@ -265,9 +268,11 @@ pane:
 
 ```toml
 [layout]
+tiling = "master"     # "manual": new tabs split freely, as before 2.4.0;
+                      # ⌘p t still turns dwm tiling on for a tab
 new_pane = "master"   # "stack": a new pane goes to the bottom of the
                       # stack and the master stays put (dwm's attachbottom)
-masters = 1           # master panes a tab starts with when ⌘p t turns it on
+masters = 1           # master panes a tab starts with
 ```
 
 ## Working with sessions

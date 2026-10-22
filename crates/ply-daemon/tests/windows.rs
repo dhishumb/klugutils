@@ -25,12 +25,18 @@ fn short_tempdir(tag: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/tmp/p{:x}{tag}", std::process::id()))
 }
 
+/// Manual tiling: these tests place panes by hand and check where they
+/// land, which dwm tiling (the default) would re-tile out from under
+/// them. `master_layout.rs` covers that mode.
 async fn spawn_daemon(tmp: &std::path::Path) -> (Child, std::path::PathBuf) {
     std::fs::create_dir_all(tmp).unwrap();
+    let cfg = tmp.join("config.toml");
+    std::fs::write(&cfg, "[layout]\ntiling = \"manual\"\n").unwrap();
     let child = Command::new(bin_path())
         .env("XDG_RUNTIME_DIR", tmp)
         .env("PLY_STATE_DIR", tmp)
         .env("PLY_NO_RC", "1")
+        .env("PLY_CONFIG", &cfg)
         .env_remove("HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

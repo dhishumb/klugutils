@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use ply_mux::{PaneTree, Rect, leaves, to_wire};
-use ply_protocol::{LayoutSnapshot, PaneId, SplitDir};
+use ply_protocol::{LayoutSnapshot, PROTOCOL_VERSION, PaneId, SplitDir};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Mutex, broadcast};
 
@@ -690,7 +690,14 @@ pub struct FloatPane {
 }
 
 impl Window {
+    /// A one-pane window tiled the way `[layout]` says. Reads the config
+    /// file, like `place` does, so an edit applies to the next tab.
     fn new(name: String, pane: PaneId) -> Self {
+        let cfg = ply_config::load(&ply_config::default_path());
+        Self::with_defaults(name, pane, &cfg.layout)
+    }
+
+    fn with_defaults(name: String, pane: PaneId, defaults: &ply_config::Layout) -> Self {
         Self {
             name,
             tree: PaneTree::single(pane),
@@ -700,8 +707,8 @@ impl Window {
             floating: Vec::new(),
             floating_visible: false,
             preset: None,
-            master: false,
-            masters: 1,
+            master: defaults.tiling == ply_config::Tiling::Master,
+            masters: defaults.masters.max(1),
         }
     }
 
@@ -1194,6 +1201,7 @@ impl Session {
             cwds,
             windows: self.windows.iter().map(Window::snapshot).collect(),
             active,
+            protocol: PROTOCOL_VERSION,
         }
     }
 
@@ -1422,7 +1430,8 @@ impl Mux {
             let pane = Pane::spawn_restored(new_id, rows, cols, events_tx.clone(), cwd, replay)?;
             panes.insert(new_id, Arc::new(pane));
         }
-        let mut windows = Self::rebuild_windows(saved, &saved_trees, &mapping);
+        let defaults = ply_config::load(&ply_config::default_path()).layout;
+        let mut windows = Self::rebuild_windows(saved, &saved_trees, &mapping, &defaults);
         if windows.is_empty() {
             let pane_id = self.alloc_pane_id();
             let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
@@ -1452,16 +1461,30 @@ impl Mux {
 
     /// A saved layout's windows, with every pane id passed through
     /// `mapping`: fresh ids for a restore, the identity for a hot-swap.
+    /// Windows from a saved layout, with the tiling default applied
+    /// once: a layout saved before dwm tiling was the default (protocol
+    /// 16) comes up with every free-tiled tab in master shape, as a tab
+    /// made today would, when `[layout] tiling = "master"`. A layout a
+    /// current daemon saved keeps each tab as it was — a tab with the
+    /// tiling turned off was turned off on purpose, and the stamp is
+    /// what tells the two apart.
     fn rebuild_windows(
         saved: &LayoutSnapshot,
         saved_trees: &[PaneTree],
         mapping: &HashMap<PaneId, PaneId>,
+        defaults: &ply_config::Layout,
     ) -> Vec<Window> {
+        let adopt_default = saved.protocol < 16 && defaults.tiling == ply_config::Tiling::Master;
         saved
             .windows
             .iter()
             .zip(saved_trees.iter())
             .map(|(w, tree)| {
+                let (master, masters) = if adopt_default && !w.master {
+                    (true, defaults.masters.max(1))
+                } else {
+                    (w.master, w.masters.max(1))
+                };
                 let new_tree = remap_tree(tree, mapping);
                 let ls = leaves(&new_tree);
                 let focused = mapping
@@ -1494,8 +1517,8 @@ impl Mux {
                     floating,
                     floating_visible: w.floating_visible,
                     preset: None,
-                    master: w.master,
-                    masters: w.masters.max(1),
+                    master,
+                    masters,
                 }
             })
             .collect()
@@ -1618,7 +1641,8 @@ impl Mux {
                     .collect();
                 let identity: HashMap<PaneId, PaneId> =
                     layout_ids(saved).into_iter().map(|id| (id, id)).collect();
-                windows = Self::rebuild_windows(saved, &trees, &identity);
+                let defaults = ply_config::load(&ply_config::default_path()).layout;
+                windows = Self::rebuild_windows(saved, &trees, &identity, &defaults);
                 active = saved.active;
                 pane_names = saved.pane_names.clone();
             }
@@ -3174,6 +3198,78 @@ pub async fn inc_masters(
 mod tests {
     use super::*;
 
+    /// The dwm default applies once, to layouts from before it existed;
+    /// a current daemon's "off" is kept.
+    #[test]
+    fn old_layouts_adopt_dwm_tiling_once() {
+        use ply_protocol::{TreeNode, WindowSnapshot};
+        let win = |n: u64, master: bool| WindowSnapshot {
+            name: n.to_string(),
+            tree: TreeNode::Split {
+                dir: SplitDir::Horizontal,
+                ratio: 0.5,
+                a: Box::new(TreeNode::Leaf(PaneId(n))),
+                b: Box::new(TreeNode::Leaf(PaneId(n + 10))),
+            },
+            focused: PaneId(n),
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+            master,
+            masters: 1,
+        };
+        let snap = |protocol: u32| LayoutSnapshot {
+            tree: TreeNode::Leaf(PaneId(1)),
+            focused: PaneId(1),
+            cols: 80,
+            rows: 24,
+            pane_names: HashMap::new(),
+            cwds: HashMap::new(),
+            windows: vec![win(1, false), win(2, true)],
+            active: 0,
+            protocol,
+        };
+        let identity: HashMap<PaneId, PaneId> = [1u64, 2, 11, 12]
+            .into_iter()
+            .map(|n| (PaneId(n), PaneId(n)))
+            .collect();
+        let trees = |s: &LayoutSnapshot| -> Vec<PaneTree> {
+            s.windows
+                .iter()
+                .map(|w| ply_mux::from_wire(&w.tree))
+                .collect()
+        };
+        let dwm = ply_config::Layout {
+            tiling: ply_config::Tiling::Master,
+            new_pane: ply_config::NewPane::Master,
+            masters: 2,
+        };
+        // Older than the default: the free tab adopts it, with the
+        // configured count; the tab already in it keeps its own count.
+        let old = snap(15);
+        let ws = Mux::rebuild_windows(&old, &trees(&old), &identity, &dwm);
+        assert!(ws[0].master && ws[0].masters == 2);
+        assert!(ws[1].master && ws[1].masters == 1);
+        // Saved by a daemon that knew the default: off stays off.
+        let new = snap(PROTOCOL_VERSION);
+        let ws = Mux::rebuild_windows(&new, &trees(&new), &identity, &dwm);
+        assert!(!ws[0].master && ws[1].master);
+        // Manual tiling in the config: nothing is converted.
+        let manual = ply_config::Layout {
+            tiling: ply_config::Tiling::Manual,
+            ..dwm
+        };
+        let ws = Mux::rebuild_windows(&old, &trees(&old), &identity, &manual);
+        assert!(!ws[0].master && ws[1].master);
+        // The tree itself is left to `retile` at the first layout pass.
+        assert!(!ws[0].tree.is_master_shaped(1));
+        let fresh = Window::with_defaults("3".into(), PaneId(3), &manual);
+        assert!(!fresh.master);
+        let fresh = Window::with_defaults("3".into(), PaneId(3), &dwm);
+        assert!(fresh.master && fresh.masters == 2);
+    }
+
     /// A real PTY with `sleep` on the slave: a pane the previous image
     /// could have handed over.
     fn live_pty() -> (i32, std::process::Child) {
@@ -3234,6 +3330,7 @@ mod tests {
             cwds: HashMap::new(),
             windows: vec![window],
             active: 0,
+            protocol: PROTOCOL_VERSION,
         };
         storage.save_layout("s", &layout).unwrap();
 

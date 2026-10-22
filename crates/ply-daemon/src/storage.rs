@@ -45,6 +45,20 @@ struct LayoutSnapshotV3 {
     cwds: std::collections::HashMap<PaneId, String>,
 }
 
+/// Layout shape before it recorded its protocol (15): today's windows,
+/// no `protocol` field.
+#[derive(serde::Deserialize)]
+struct LayoutSnapshotV15 {
+    tree: ply_protocol::TreeNode,
+    focused: PaneId,
+    cols: u16,
+    rows: u16,
+    pane_names: std::collections::HashMap<PaneId, String>,
+    cwds: std::collections::HashMap<PaneId, String>,
+    windows: Vec<ply_protocol::WindowSnapshot>,
+    active: usize,
+}
+
 /// Window shape before dwm's nmaster (protocol 14).
 #[derive(serde::Deserialize)]
 struct WindowSnapshotV14 {
@@ -148,6 +162,21 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
     {
         return Ok(with_windows(snap));
     }
+    if let Ok((v15, rest)) = postcard::take_from_bytes::<LayoutSnapshotV15>(bytes)
+        && rest.is_empty()
+    {
+        return Ok(with_windows(LayoutSnapshot {
+            tree: v15.tree,
+            focused: v15.focused,
+            cols: v15.cols,
+            rows: v15.rows,
+            pane_names: v15.pane_names,
+            cwds: v15.cwds,
+            windows: v15.windows,
+            active: v15.active,
+            protocol: 15,
+        }));
+    }
     if let Ok((v14, rest)) = postcard::take_from_bytes::<LayoutSnapshotV14>(bytes)
         && rest.is_empty()
     {
@@ -174,6 +203,7 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
                 })
                 .collect(),
             active: v14.active,
+            protocol: 14,
         }));
     }
     if let Ok((v6, rest)) = postcard::take_from_bytes::<LayoutSnapshotV6>(bytes)
@@ -202,6 +232,7 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
                 })
                 .collect(),
             active: v6.active,
+            protocol: 6,
         }));
     }
     if let Ok((v5, rest)) = postcard::take_from_bytes::<LayoutSnapshotV5>(bytes)
@@ -230,6 +261,7 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
                 })
                 .collect(),
             active: v5.active,
+            protocol: 5,
         }));
     }
     if let Ok((v3, rest)) = postcard::take_from_bytes::<LayoutSnapshotV3>(bytes)
@@ -244,6 +276,7 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
             cwds: v3.cwds,
             windows: Vec::new(),
             active: 0,
+            protocol: 3,
         }));
     }
     let (v1, _) = postcard::take_from_bytes::<LayoutSnapshotV1>(bytes)
@@ -257,6 +290,7 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
         cwds: Default::default(),
         windows: Vec::new(),
         active: 0,
+        protocol: 1,
     }))
 }
 
@@ -519,6 +553,7 @@ mod tests {
         let snap = decode_layout(&bytes).unwrap();
         assert_eq!(snap.windows.len(), 2);
         assert_eq!(snap.active, 1);
+        assert_eq!(snap.protocol, 6);
         assert!(snap.windows[1].sync);
         assert_eq!(snap.windows[1].floating.len(), 1);
         assert!(snap.windows[1].floating_visible);
@@ -531,6 +566,60 @@ mod tests {
         let back = decode_layout(&bytes).unwrap();
         assert!(back.windows[0].master && !back.windows[1].master);
         assert_eq!((back.windows[0].masters, back.windows[1].masters), (3, 1));
+        // `protocol` is whatever was written; the daemon stamps its own.
+        assert_eq!(back.protocol, 6);
+    }
+
+    /// A layout saved by 2.3.0 (today's windows, no protocol stamp) is
+    /// told apart from one saved by a daemon that knew dwm tiling was
+    /// the default: it decodes as protocol 15.
+    #[test]
+    fn decodes_v15_layout_without_protocol_stamp() {
+        #[derive(serde::Serialize)]
+        struct L {
+            tree: ply_protocol::TreeNode,
+            focused: PaneId,
+            cols: u16,
+            rows: u16,
+            pane_names: std::collections::HashMap<PaneId, String>,
+            cwds: std::collections::HashMap<PaneId, String>,
+            windows: Vec<ply_protocol::WindowSnapshot>,
+            active: usize,
+        }
+        let win = |n: u64| ply_protocol::WindowSnapshot {
+            name: n.to_string(),
+            tree: ply_protocol::TreeNode::Leaf(PaneId(n)),
+            focused: PaneId(n),
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+            master: n == 2,
+            masters: 1,
+        };
+        let v15 = L {
+            tree: ply_protocol::TreeNode::Leaf(PaneId(1)),
+            focused: PaneId(1),
+            cols: 80,
+            rows: 24,
+            pane_names: Default::default(),
+            cwds: Default::default(),
+            windows: vec![win(1), win(2)],
+            active: 0,
+        };
+        let bytes = postcard::to_allocvec(&v15).unwrap();
+        let snap = decode_layout(&bytes).unwrap();
+        assert_eq!(snap.protocol, 15);
+        assert_eq!(snap.windows.len(), 2);
+        assert!(!snap.windows[0].master && snap.windows[1].master);
+        // And a stamped one keeps its stamp.
+        let mut snap = snap;
+        snap.protocol = ply_protocol::PROTOCOL_VERSION;
+        let bytes = postcard::to_allocvec(&snap).unwrap();
+        assert_eq!(
+            decode_layout(&bytes).unwrap().protocol,
+            ply_protocol::PROTOCOL_VERSION
+        );
     }
 
     /// A layout saved by 2.2.0 (the master flag, no master count) comes
@@ -581,6 +670,7 @@ mod tests {
         };
         let bytes = postcard::to_allocvec(&v14).unwrap();
         let snap = decode_layout(&bytes).unwrap();
+        assert_eq!(snap.protocol, 14);
         assert_eq!(snap.windows.len(), 2);
         assert!(snap.windows[0].master && !snap.windows[1].master);
         assert!(snap.windows.iter().all(|w| w.masters == 1));
@@ -608,6 +698,7 @@ mod tests {
             cwds: Default::default(),
             windows: Vec::new(),
             active: 0,
+            protocol: ply_protocol::PROTOCOL_VERSION,
         };
         s.save_layout("alpha", &snap).unwrap();
         assert!(s.rename_session("alpha", "beta").unwrap());

@@ -6216,7 +6216,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "dwm tiling: a master pane, the rest stacked beside it",
-            desc: "⌘p t  toggles it for the tab (MASTER chip) — new panes take the master spot, closing one closes the gap; ⌘← ⌘→ set the master's share; float (⌘p f) to take a pane out of it",
+            desc: "on by default; ⌘p t  turns it off / on for the tab (MASTER chip) — new panes take the master spot, closing one closes the gap; ⌘← ⌘→ set the master's share; float (⌘p f) takes a pane out; `[layout] tiling = \"manual\"` for free splits",
         },
         HintChip {
             key: "More / fewer master panes (dwm's nmaster)",

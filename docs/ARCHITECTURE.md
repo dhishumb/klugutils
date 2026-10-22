@@ -205,7 +205,11 @@ The daemon's `Session` holds:
   the anchor otherwise. `Window::masters` is dwm's nmaster: the shape
   check and the rebuild take it, so the first *n* units form the left
   column; it is set from `[layout] masters` when the mode comes on and
-  moved by `IncMasters`.
+  moved by `IncMasters`. `Window::new` reads `[layout] tiling` so a
+  tab starts in the mode (the default), and `LayoutSnapshot::protocol`
+  stamps every saved layout: `Mux::rebuild_windows` converts the free
+  tabs of a layout stamped below 16 once, on both the restore and the
+  hot-swap path, and leaves a current daemon's "off" alone.
 - `client_focus: HashMap<conn, PaneId>` — per attached client. The
   session's `active` / `Window::focused` are the default (last
   activity) used for new attaches and persistence; every op takes the

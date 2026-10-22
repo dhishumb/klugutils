@@ -27,15 +27,25 @@ pub struct Config {
 /// the daemon, per operation, so an edit applies to the next pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
+    /// How a new tab tiles: `Master` is dwm tiling from the first split
+    /// (`layout master` toggles it per tab); `Manual` leaves panes where
+    /// you split them, as before 2.4.0.
+    pub tiling: Tiling,
     /// Where a new pane lands in a master-layout tab: `Master` takes the
     /// master spot and pushes the old master into the stack (dwm's
     /// default); `Stack` goes to the bottom of the stack and leaves the
     /// master alone (dwm's attachbottom patch).
     pub new_pane: NewPane,
-    /// How many master panes a tab starts with when `layout master`
-    /// turns the tiling on (dwm's nmaster). `masters +` / `masters -`
-    /// change it per tab afterwards.
+    /// How many master panes a tab starts with (dwm's nmaster), from
+    /// its first split or from `layout master` turning the tiling on.
+    /// `masters +` / `masters -` change it per tab afterwards.
     pub masters: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tiling {
+    Master,
+    Manual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +57,7 @@ pub enum NewPane {
 impl Default for Layout {
     fn default() -> Self {
         Self {
+            tiling: Tiling::Master,
             new_pane: NewPane::Master,
             masters: 1,
         }
@@ -424,6 +435,7 @@ struct RawConfig {
 
 #[derive(Debug, Deserialize, Default)]
 struct RawLayout {
+    tiling: Option<String>,
     new_pane: Option<String>,
     masters: Option<u16>,
 }
@@ -691,6 +703,13 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(b) = raw.clipboard.osc52_read {
         cfg.clipboard.osc52_read = b;
+    }
+    if let Some(s) = raw.layout.tiling.as_deref() {
+        match s.to_ascii_lowercase().as_str() {
+            "master" | "dwm" => cfg.layout.tiling = Tiling::Master,
+            "manual" | "free" | "splits" => cfg.layout.tiling = Tiling::Manual,
+            other => tracing::warn!(tiling = other, "unknown layout.tiling; keeping master"),
+        }
     }
     if let Some(s) = raw.layout.new_pane.as_deref() {
         match s.to_ascii_lowercase().as_str() {
@@ -1363,13 +1382,23 @@ preset = "zellij"
         let dir = std::env::temp_dir().join(format!("ply-cfg-layout-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, "[layout]\nnew_pane = \"stack\"\nmasters = 2\n").unwrap();
+        std::fs::write(
+            &path,
+            "[layout]\ntiling = \"manual\"\nnew_pane = \"stack\"\nmasters = 2\n",
+        )
+        .unwrap();
         let cfg = load(&path);
+        assert_eq!(cfg.layout.tiling, Tiling::Manual);
         assert_eq!(cfg.layout.new_pane, NewPane::Stack);
         assert_eq!(cfg.layout.masters, 2);
         // Unknown words keep the default; zero masters is one.
-        std::fs::write(&path, "[layout]\nnew_pane = \"sideways\"\nmasters = 0\n").unwrap();
+        std::fs::write(
+            &path,
+            "[layout]\ntiling = \"loose\"\nnew_pane = \"sideways\"\nmasters = 0\n",
+        )
+        .unwrap();
         let cfg = load(&path);
+        assert_eq!(cfg.layout.tiling, Tiling::Master);
         assert_eq!(cfg.layout.new_pane, NewPane::Master);
         assert_eq!(cfg.layout.masters, 1);
         std::fs::write(&path, "[font]\nsize = 15\n").unwrap();

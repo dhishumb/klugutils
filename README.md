@@ -366,9 +366,11 @@ main-horizontal | tiled` rearranges the window's tiles (the focused
 pane becomes the main pane); `layout next` cycles through them, which
 is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
 
-**dwm tiling**: `layout master` (`⌘p t`) makes the tab keep itself in
+**dwm tiling** is how a tab tiles by default: it keeps itself in
 dwm's shape — a master pane on the left, every other pane stacked on
-the right — through every change, not just once. A new pane takes the
+the right — through every change, not just once. `layout master`
+(`⌘p t`) turns it off and on per tab; `[layout] tiling = "manual"` in
+config.toml makes new tabs free-splitting instead. A new pane takes the
 master spot and the old master heads the stack; closing a pane closes
 the gap; `promote` (`⌘⏎`, `⌘p p`) is dwm's zoom and moves the focused
 pane to master (from the master, the next pane takes over). `⌘←` `⌘→`
@@ -674,7 +676,8 @@ osc52_read = true              # answer OSC 52 clipboard queries (nvim paste ove
 # program = "/opt/homebrew/bin/fish"   # default: $SHELL
 login = true                   # `-l`; default true on macOS, false elsewhere
 
-[layout]                       # dwm tiling (`layout master`, ⌘p t)
+[layout]                       # dwm tiling (⌘p t toggles it per tab)
+tiling = "master"              # "manual": new tabs split freely, as before 2.4.0
 new_pane = "master"            # "stack": new panes go below, the master stays
 masters = 1                    # master panes a tab starts with (⌘p = / ⌘p -)
 

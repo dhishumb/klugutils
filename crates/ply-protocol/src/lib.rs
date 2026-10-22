@@ -17,8 +17,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// sequenced pane output (PaneResized before every replay); 13 = UpgradeDaemon;
 /// 14 = master layout (`WindowSnapshot::master`, `LayoutPreset::Master`,
 /// PromotePane). 15 = dwm's nmaster (`WindowSnapshot::masters`,
-/// IncMasters).
-pub const PROTOCOL_VERSION: u32 = 15;
+/// IncMasters). 16 = `LayoutSnapshot::protocol`, and dwm tiling is the
+/// default for a tab.
+pub const PROTOCOL_VERSION: u32 = 16;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -183,6 +184,14 @@ pub struct LayoutSnapshot {
     pub windows: Vec<WindowSnapshot>,
     #[serde(default)]
     pub active: usize,
+    /// The `PROTOCOL_VERSION` of the daemon that wrote this. A layout
+    /// decoded from an older shape carries that shape's version. It
+    /// lets a newer daemon apply, once, a default that didn't exist
+    /// when the layout was saved — dwm tiling, from 16 — without
+    /// mistaking a tab someone turned it off in for one that never had
+    /// the choice.
+    #[serde(default)]
+    pub protocol: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

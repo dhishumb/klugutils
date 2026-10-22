@@ -4,6 +4,24 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **dwm tiling is the default.** A tab now starts in master tiling, so
+  the first `⌘d` gives a master and a stack without `layout master`
+  first; the chord (`⌘p t`) turns it off and on per tab as before, and
+  any one-shot `layout …` still turns it off. `[layout] tiling =
+  "manual"` in config.toml brings back free splitting for new tabs.
+  `[layout] masters` now also sets the count a new tab starts with.
+- **Existing tabs convert once on upgrade.** When the daemon comes up
+  on this build — hot-swap or restart — every tab a pre-2.4.0 daemon
+  left in free tiling comes back in master shape, in its pane order,
+  with `[layout] masters` master panes. Layouts now carry the protocol
+  that wrote them, so a tab you turn the tiling off in under this build
+  stays off across later restarts: the stamp is what tells "never had
+  the choice" from "chose". Protocol 16.
+
 ## [2.3.0] — 2026-10-19
 
 ### Added

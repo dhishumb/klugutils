@@ -1,15 +1,16 @@
 // dwm-style master tiling: `layout master` keeps a tab in master shape
 // through splits, promotes, closes and floats, `masters +` widens the
 // master column (dwm's nmaster), the flag and the count survive a
-// daemon restart, and `[layout]` in the config picks where a new pane
-// lands.
+// daemon restart, `[layout]` in the config picks where a new pane
+// lands, tabs tile this way by default, and a layout saved before that
+// default is converted once when the daemon comes up on it.
 
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use ply_protocol::{
     ClientMsg, Hello, LayoutPreset, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, SplitDir,
-    TreeNode, read_frame, write_frame,
+    TreeNode, WindowSnapshot, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -27,8 +28,19 @@ fn short_tempdir(tag: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/tmp/p{:x}{tag}", std::process::id()))
 }
 
+/// A daemon on plyterm's defaults: `PLY_CONFIG` points at a file that
+/// isn't there, so neither `$HOME` nor `/tmp` can lend it one.
 async fn spawn_daemon(tmp: &std::path::Path) -> (Child, std::path::PathBuf) {
-    spawn_daemon_with(tmp, &[]).await
+    let none = tmp.join("no-config.toml");
+    spawn_daemon_with(tmp, &[("PLY_CONFIG", none.as_path())]).await
+}
+
+/// A daemon reading `[layout]` lines from a config in `tmp`.
+async fn spawn_daemon_layout(tmp: &std::path::Path, layout: &str) -> (Child, std::path::PathBuf) {
+    std::fs::create_dir_all(tmp).unwrap();
+    let cfg = tmp.join("config.toml");
+    std::fs::write(&cfg, format!("[layout]\n{layout}\n")).unwrap();
+    spawn_daemon_with(tmp, &[("PLY_CONFIG", cfg.as_path())]).await
 }
 
 /// `extra` is more environment for the daemon (a `PLY_CONFIG`, say).
@@ -173,11 +185,15 @@ async fn split(w: &mut OwnedWriteHalf, from: PaneId, dir: SplitDir) {
 async fn master_layout_tiles_like_dwm_and_persists() {
     let tmp = short_tempdir("dw");
     let _ = std::fs::remove_dir_all(&tmp);
-    let (mut child, sock) = spawn_daemon(&tmp).await;
+    // Manual tiling, so the tab can be driven out of shape first.
+    let (mut child, sock) = spawn_daemon_layout(&tmp, "tiling = \"manual\"").await;
     let res = timeout(Duration::from_secs(40), async {
         let (mut r, mut w, l0) = attach(&sock, "m").await;
         let p0 = l0.focused;
-        assert!(!l0.windows[0].master);
+        assert!(
+            !l0.windows[0].master,
+            "[layout] tiling = manual not applied"
+        );
 
         // p0 | (p1 | p2): a shape the master layout would not produce.
         split(&mut w, p0, SplitDir::Vertical).await;
@@ -299,7 +315,7 @@ async fn master_layout_tiles_like_dwm_and_persists() {
     res.expect("timed out");
 
     // Restart: the flag, the count and the shape come back from disk.
-    let (mut child2, sock) = spawn_daemon(&tmp).await;
+    let (mut child2, sock) = spawn_daemon_layout(&tmp, "tiling = \"manual\"").await;
     let res2 = timeout(Duration::from_secs(20), async {
         let (_r, _w, l) = attach(&sock, "m").await;
         assert!(l.windows[0].master, "master flag not persisted");
@@ -315,30 +331,19 @@ async fn master_layout_tiles_like_dwm_and_persists() {
     res2.expect("restart timed out");
 }
 
-/// `[layout] new_pane = "stack"` sends arrivals to the bottom of the
-/// order instead of the master spot, and `masters` is the count a tab
-/// starts with.
+/// A tab starts in dwm tiling with `[layout] masters` master panes;
+/// `new_pane = "stack"` sends arrivals to the bottom of the order
+/// instead of the master spot.
 #[tokio::test]
 async fn config_picks_where_new_panes_land() {
     let tmp = short_tempdir("dc");
     let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let cfg = tmp.join("config.toml");
-    std::fs::write(&cfg, "[layout]\nnew_pane = \"stack\"\nmasters = 2\n").unwrap();
-    let (mut child, sock) = spawn_daemon_with(&tmp, &[("PLY_CONFIG", cfg.as_path())]).await;
+    let (mut child, sock) = spawn_daemon_layout(&tmp, "new_pane = \"stack\"\nmasters = 2").await;
     let res = timeout(Duration::from_secs(40), async {
         let (mut r, mut w, l0) = attach(&sock, "c").await;
         let p0 = l0.focused;
-        write_frame(
-            &mut w,
-            &ClientMsg::ApplyLayout {
-                preset: Some(LayoutPreset::Master),
-            },
-        )
-        .await
-        .unwrap();
-        let l = wait_layout(&mut r, |l| l.windows[0].master).await;
-        assert_eq!(l.windows[0].masters, 2, "[layout] masters not applied");
+        assert!(l0.windows[0].master, "dwm tiling should be the default");
+        assert_eq!(l0.windows[0].masters, 2, "[layout] masters not applied");
 
         // Two masters, two panes: one column, the new pane below.
         split(&mut w, p0, SplitDir::Vertical).await;
@@ -359,6 +364,111 @@ async fn config_picks_where_new_panes_land() {
         let l = wait_layout(&mut r, |l| leaves(&l.tree)[0] == p2).await;
         assert_eq!(leaves(&l.tree), vec![p2, p0, p1]);
         assert!(master_shaped(&l.tree, 2), "{:?}", l.tree);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
+}
+
+/// The upgrade path: layouts a daemon saved before dwm tiling was the
+/// default come up in it, once; a layout a current daemon saved with
+/// the tiling off stays off.
+#[tokio::test]
+async fn old_layouts_are_converted_when_the_daemon_comes_up() {
+    let tmp = short_tempdir("du");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // p1 | (p2 | p3): a shape dwm tiling would never produce.
+    let tree = TreeNode::Split {
+        dir: SplitDir::Vertical,
+        ratio: 0.5,
+        a: Box::new(TreeNode::Leaf(PaneId(1))),
+        b: Box::new(TreeNode::Split {
+            dir: SplitDir::Vertical,
+            ratio: 0.5,
+            a: Box::new(TreeNode::Leaf(PaneId(2))),
+            b: Box::new(TreeNode::Leaf(PaneId(3))),
+        }),
+    };
+    let window = |name: &str, master: bool| WindowSnapshot {
+        name: name.into(),
+        tree: tree.clone(),
+        focused: PaneId(1),
+        zoomed: None,
+        sync: false,
+        floating: Vec::new(),
+        floating_visible: false,
+        master,
+        masters: 1,
+    };
+    // What a 2.3.0 daemon wrote: today's windows, no protocol stamp.
+    #[derive(serde::Serialize)]
+    struct LayoutSnapshotV15 {
+        tree: TreeNode,
+        focused: PaneId,
+        cols: u16,
+        rows: u16,
+        pane_names: std::collections::HashMap<PaneId, String>,
+        cwds: std::collections::HashMap<PaneId, String>,
+        windows: Vec<WindowSnapshot>,
+        active: usize,
+    }
+    let old = postcard::to_allocvec(&LayoutSnapshotV15 {
+        tree: tree.clone(),
+        focused: PaneId(1),
+        cols: 100,
+        rows: 30,
+        pane_names: Default::default(),
+        cwds: Default::default(),
+        windows: vec![window("free", false), window("dwm", true)],
+        active: 0,
+    })
+    .unwrap();
+    // What this daemon writes for a tab with the tiling turned off.
+    let kept = postcard::to_allocvec(&LayoutSnapshot {
+        tree: tree.clone(),
+        focused: PaneId(1),
+        cols: 100,
+        rows: 30,
+        pane_names: Default::default(),
+        cwds: Default::default(),
+        windows: vec![window("off", false)],
+        active: 0,
+        protocol: PROTOCOL_VERSION,
+    })
+    .unwrap();
+    {
+        let db = redb::Database::create(tmp.join("state.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let layouts = redb::TableDefinition::<&str, &[u8]>::new("layouts");
+            let mut t = txn.open_table(layouts).unwrap();
+            t.insert("u", old.as_slice()).unwrap();
+            t.insert("k", kept.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(40), async {
+        let (_r, _w, l) = attach(&sock, "u").await;
+        assert_eq!(l.windows.len(), 2);
+        assert!(l.windows.iter().all(|w| w.master), "{:?}", l.windows);
+        assert!(master_shaped(&l.tree, 1), "{:?}", l.tree);
+        assert_eq!(leaves(&l.tree).len(), 3);
+        assert!(
+            master_shaped(&l.windows[1].tree, 1),
+            "{:?}",
+            l.windows[1].tree
+        );
+
+        let (_r, _w, l) = attach(&sock, "k").await;
+        assert!(!l.windows[0].master, "a deliberate off was converted");
+        assert!(!master_shaped(&l.tree, 1), "{:?}", l.tree);
+        assert_eq!(leaves(&l.tree).len(), 3);
     })
     .await;
     let _ = child.kill();
