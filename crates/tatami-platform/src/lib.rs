@@ -321,6 +321,13 @@ impl Platform for MacPlatform {
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError> {
         let sh = &self.shared;
         let (pid, el) = sh.win(w)?;
+        // A window closed a moment ago still has an entry; activating its
+        // app for it would wake a document app with no windows left, and
+        // that opens a new one (TextEdit's "Untitled 4"). Ask the element
+        // first: an invalid one is evicted and reported as gone.
+        if let Err(e) = sh.read_frame(&el) {
+            return Err(sh.win_err(w, e));
+        }
         // Since macOS 14 `activateWithOptions` from a background process may be
         // declined; AXFrontmost is the public fallback that still works.
         apps::activate(pid);

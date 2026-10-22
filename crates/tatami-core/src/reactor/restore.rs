@@ -532,6 +532,9 @@ impl<P: Platform> Reactor<P> {
             }
         }
         for b in want {
+            // Always on the record: an app the user did not start must
+            // be traceable to the restore that started it.
+            tracing::info!(bundle = %b, "restore: launching");
             if let Err(e) = self.p.launch(&b) {
                 tracing::warn!(bundle = %b, "restore: launch failed: {e}");
             }

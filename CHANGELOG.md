@@ -41,6 +41,14 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **tatami cannot wake an app you closed.** Raising a window that had
+  closed a moment earlier activated its app, and a document app with no
+  windows left answers an activation by opening a new one: TextEdit kept
+  coming back as "Untitled 4" after every close. A window is checked
+  before its app is activated for it, and one that is gone is forgotten
+  instead. A hot swap relaunches nothing (below), and every launch the
+  restore does is now in the log, so an app you did not start can be
+  traced to what started it.
 - **A hot swap no longer leaves half a screen empty.** The manifest the
   old daemon hands over can name a window that closed in the same
   moment, and the new daemon held that window's slot open for the

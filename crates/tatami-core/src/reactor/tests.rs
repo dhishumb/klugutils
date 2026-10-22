@@ -2383,6 +2383,22 @@ fn a_saved_row_comes_back_as_master_and_stack_under_the_master_default() {
 }
 
 #[test]
+fn raising_a_window_that_no_longer_exists_forgets_it_instead() {
+    // TextEdit at home: a window closed a moment ago was raised to give
+    // it focus, which activated an app with no windows left, and that
+    // opened a new document. Gone is gone.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.focus(h[0]);
+    t.fake().vanish_window(h[1]);
+    let _ = t.run("focus right");
+    assert!(!t.r.by_handle.contains_key(&h[1]));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+}
+
+#[test]
 fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
     let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let (res, out) = t.r.run_actions(

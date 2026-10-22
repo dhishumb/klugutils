@@ -662,7 +662,7 @@ impl<P: Platform> Reactor<P> {
                 self.detach(id);
                 self.wins[id].w.kind = WindowKind::Floating;
                 self.attach(id, ws, false);
-                let _ = self.p.raise(self.wins[id].w.handle);
+                self.raise_h(self.wins[id].w.handle);
                 true
             }
             LayoutArg::Tiling => {

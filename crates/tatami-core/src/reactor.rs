@@ -1475,7 +1475,7 @@ impl<P: Platform> Reactor<P> {
             let sw = self.model.switch(m, ws);
             self.apply_switch(sw, false);
         }
-        if self.focused != Some(w) && !minimized && self.p.raise(h).is_ok() {
+        if self.focused != Some(w) && !minimized && self.raise_h(h) {
             self.raise_echo.push(h);
             self.last_raise = Some((pid, w, self.now));
             self.overview_peek_raised = true;
@@ -1510,7 +1510,7 @@ impl<P: Platform> Reactor<P> {
             && !m.w.minimized
         {
             let h = m.w.handle;
-            if self.p.raise(h).is_ok() {
+            if self.raise_h(h) {
                 self.raise_echo.push(h);
             }
         }
@@ -2971,7 +2971,7 @@ impl<P: Platform> Reactor<P> {
             self.apply_switch(sw, false);
         }
         let relayout = self.note_focused(id);
-        let _ = self.p.raise(self.wins[id].w.handle);
+        self.raise_h(self.wins[id].w.handle);
         self.last_raise = Some((self.wins[id].w.pid, id, self.now));
         if relayout {
             self.relayout(ws);
@@ -3050,7 +3050,7 @@ impl<P: Platform> Reactor<P> {
             {
                 tracing::debug!(app = %w.w.app_name, "ignoring a parked window's focus echo after our raise");
                 let h = w.w.handle;
-                if self.p.raise(h).is_ok() {
+                if self.raise_h(h) {
                     self.raise_echo.push(h);
                 }
                 return;
@@ -3221,13 +3221,13 @@ impl<P: Platform> Reactor<P> {
                 out.sort_by_key(|p| std::cmp::Reverse(p.z));
                 for p in out.iter().filter(|p| p.z > 0 && p.window != f) {
                     let h = self.wins[p.window].w.handle;
-                    if self.p.raise(h).is_ok() {
+                    if self.raise_h(h) {
                         self.raise_echo.push(h);
                     }
                 }
             }
             if overlapping || fs.is_some() {
-                let _ = self.p.raise(self.wins[fs.unwrap_or(f)].w.handle);
+                self.raise_h(self.wins[fs.unwrap_or(f)].w.handle);
             }
         }
         self.scratch = out;
@@ -3290,6 +3290,22 @@ impl<P: Platform> Reactor<P> {
             }
         }
         true
+    }
+
+    /// Raise through the platform; a window it reports gone is forgotten
+    /// in `finish`. Never activate an app for a window that no longer
+    /// exists: a document app woken with no windows opens a new one.
+    fn raise_h(&mut self, h: WindowHandle) -> bool {
+        match self.p.raise(h) {
+            Ok(()) => true,
+            Err(PlatformError::NoWindow) => {
+                if let Some(id) = self.by_handle.get(&h).copied() {
+                    self.gone.push(id);
+                }
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Minimums learned `STUBBORN_FOR` ago are forgotten and their
