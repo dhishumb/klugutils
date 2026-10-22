@@ -6,6 +6,90 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.7.0] — 2026-10-21
+
+**5.7.0** (minor): what you look at follows what changes under it. A
+dirty editor buffer takes the disk's changes when they do not touch
+the lines you edited (one undo step; an overlap keeps your edits and
+says so), the Files tab's listing and preview follow their directory
+and file, and the Valkey view can watch its keys (`w`, every `[cloud]
+valkey_watch_secs`). All of it on the editor's one-stat-a-second model:
+no watcher threads, nothing in `render`.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.7.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** `[cloud]
+valkey_watch_secs` has a default.
+
+### Changed
+
+- **Editor** (`kludge-buffer`, `kludge-tab-editor`): a dirty buffer
+  whose file another program rewrote (Copilot, another kludge) used to
+  keep its edits and warn - a warning the long path hid until 5.6.0.
+  Now `check_disk` runs a line-level three-way merge (`merge3.rs`, the
+  `similar` crate already in the tree): base = the text as read, ours
+  = the buffer, theirs = the disk. Every disk hunk clear of your edits
+  (one untouched line between them; touching or two inserts at one
+  point conflict; the same edit on both sides is taken once) is folded
+  in, all or nothing: the modeline says `merged N change(s) from disk
+  into <name> (u undoes)`, one undo step, the cursor follows its line,
+  `dirty` now means "differs from the new disk", and the shared store
+  carries the merge base so a second session takes it once. A conflict
+  keeps your edits and the old warning; a clean buffer reloads as
+  before. Bare `:e` / `:edit` reloads a clean buffer and refuses a
+  dirty one (`:e!` / `:w`), vim's behaviour.
+- **Files tab** (`kludge-tab-explorer`): the listing follows its
+  directory and the preview its file. Once a second `poll` stats the
+  current directory, its parent and the previewed path (about 5 us when
+  nothing moved); a changed directory re-reads the listing (sort and
+  filter re-applied, the cursor kept by name, a deleted entry under the
+  cursor clamps and previews the next), a changed parent only the
+  parent pane, a changed file the preview with its cursor, top and
+  scroll kept and clamped - a markdown preview returns to the same
+  source line, a directory preview follows its directory too. Held
+  while the inline edit, the bulk rename or a prompt is open, and the
+  preview waits while its viewer is mid-key or has a selection; the
+  first check after catches up. `R` still re-reads by hand. A file's
+  content changing does not re-sort a size / mtime sort until `R`.
+- **Valkey** (`kludge-tab-cloud`, `kludge-config`): `w` in the Keys
+  pane watches the connection - every `[cloud] valkey_watch_secs` (5;
+  `0` turns the toggle off) the SCAN runs again with the same pattern
+  and filter, the cursor stays on its key by name (the same row when
+  the key is gone), the type / TTL badges are re-read without blanking,
+  and the open value is re-read in place with its line, scroll, filter
+  and search kept. Per session, on the view; stops on leaving the view
+  or switching connection; a tick is skipped while a request is in
+  flight, held while the detail has a `.` filter, a zoom, a selection
+  or a half-typed key, and runs only while the tab is in front (one
+  tick owed after a pause, not a backlog). The Keys title reads `watch
+  5s`. `R` in the Keys pane now re-reads the open value too. Only the
+  first SCAN page is re-read, as `R` does.
+
+### Fixed
+
+- **An HTTP import's selection survived an early reload** only by luck:
+  a collections reload another writer had started before the import's
+  write could land after it and use up the "select the new collection"
+  request. `adopt_collections` keeps the request until the reload the
+  import asked for arrives.
+- **Five tests stopped racing the process**: the SSE redraw count, the
+  stored-credentials restart (cloud), the second session's stored
+  login (core), the preset expiry row and the background import now
+  assert on counters and state they control, never on the process-wide
+  generation counters other tests bump; each ran 20 times alone and 10
+  times in its crate, green.
+
+### Measured
+
+Release build. Editor: `check_disk_changes` over 20 open unchanged
+buffers 55 us per check (once a second); `merge3` on a 10k-line file
+with 3 hunks a side 3.5-4.9 ms, the cursor map 2.4 ms - paid only when a
+dirty buffer's file changes. Files tab, a 2000-entry directory: 4.8 us
+per due poll when nothing moved (three stats), 4.8-5.3 ms for a
+re-read. Valkey: a tick is one SCAN page plus the badge and value reads `R`
+already did, on the pool.
+
 ## [5.6.1] — 2026-10-21
 
 **5.6.1** (patch): expired OAuth tokens leave the store. A stale
