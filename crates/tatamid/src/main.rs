@@ -229,7 +229,14 @@ fn main() {
         tatami_platform::ax::prompt_trust();
     }
     let now = Instant::now();
-    let mut reactor = Reactor::new(platform, config, saved, now);
+    // Adopting a manifest: the layout is milliseconds old, so a window
+    // not found is gone and an app not running was just quit. No
+    // placeholders held open for the restore timeout (half a screen for
+    // a minute), nothing relaunched.
+    let mut reactor = Reactor::new_with(platform, config, saved, now, !manifest_adopted);
+    if manifest_adopted {
+        reactor.forget_pending();
+    }
     if !trusted {
         let _ = reactor.on_platform_event(PlatformEvent::TrustChanged(false), now);
     }

@@ -2325,6 +2325,64 @@ fn a_write_to_a_window_that_no_longer_exists_forgets_it() {
 }
 
 #[test]
+fn an_adopting_daemon_keeps_no_placeholder_and_launches_nothing() {
+    // The hot-swap manifest named a window that closed in the same
+    // moment; the new daemon kept its slot beside plyterm for the
+    // restore timeout: half a screen for a minute.
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let saved = saved_two(saved_win("com.a", "a"), saved_win("com.gone", "gone"));
+    let now = Instant::now();
+    let mut t = T {
+        r: Reactor::new_with(f, cfg(), Some(saved), now, false),
+        now,
+        out: Vec::new(),
+    };
+    t.r.forget_pending();
+    t.settle();
+    assert!(t.r.restore.is_none(), "nothing waited for");
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 0.0, W, H),
+        "a has the whole monitor at once"
+    );
+    assert!(
+        !t.calls().iter().any(|c| matches!(c, FakeCall::Launch(_))),
+        "a quit app is not relaunched by a hot swap"
+    );
+}
+
+#[test]
+fn a_saved_row_comes_back_as_master_and_stack_under_the_master_default() {
+    // Every desk and profile filed before the dwm default is a flat row
+    // of tiles; restored as saved it stayed three vertical panes.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let saved = saved_two(saved_win("com.a", "a"), saved_win("com.b", "b"));
+    let mut c = cfg();
+    c.layout.default = Layout::HMaster;
+    let mut t = start(f, c, Some(saved));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 550.0, H), "a is the master");
+    assert_eq!(t.frame(h[1]), r(550.0, 0.0, 450.0, H));
+    // With a tiles default the saved orientation is kept.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let mut saved = saved_two(saved_win("com.a", "a"), saved_win("com.b", "b"));
+    if let SavedNode::Container { layout, .. } = &mut saved.monitors[0].workspaces[0].root {
+        *layout = Layout::VTiles;
+    }
+    let mut t = start(f, cfg(), Some(saved));
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 0.0, W, 400.0),
+        "a column stays a column"
+    );
+}
+
+#[test]
 fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
     let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let (res, out) = t.r.run_actions(

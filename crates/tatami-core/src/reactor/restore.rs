@@ -11,6 +11,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use tatami_protocol::Layout;
+
 use tatami_protocol::{IpcEvent, Rect};
 use tatami_state::{
     MatchInput, STATE_VERSION, SavedFloating, SavedMonitor, SavedNode, SavedState, SavedWindow,
@@ -320,6 +322,37 @@ impl<P: Platform> Reactor<P> {
     /// `launch`, missing apps are launched (per `restore.launch_apps`) and
     /// their windows waited for; without, unmatched slots are dropped at
     /// the next tick.
+    /// The layout a restored workspace root takes. A plain row of
+    /// windows saved as tiles is what every layout looked like before the
+    /// master default; with a master layout as the default, such a row
+    /// comes back as master and stack, so a desk or profile filed under
+    /// the old default converts on its own. Anything nested, or a tiles
+    /// default, is restored as saved.
+    fn restored_root_layout(&self, saved: Layout, children: &[SavedNode]) -> Layout {
+        let default = self.cfg.layout.default;
+        let flat = children
+            .iter()
+            .all(|c| matches!(c, SavedNode::Window { .. }));
+        if default.is_master() && saved.is_tiles() && flat {
+            default
+        } else {
+            saved
+        }
+    }
+
+    /// Drop every placeholder now and end the session: a daemon adopting
+    /// a hot-swap manifest knows the layout is milliseconds old, so a
+    /// window it does not find is gone, not on its way.
+    pub fn forget_pending(&mut self) {
+        let now = self.now;
+        if let Some(s) = self.restore.as_mut() {
+            for d in s.deadlines.values_mut() {
+                *d = now;
+            }
+        }
+        self.expire_restore();
+    }
+
     pub(super) fn restore_inner(&mut self, saved: SavedState, launch: bool) -> bool {
         if saved.model != self.model_name() {
             tracing::warn!(
@@ -362,7 +395,8 @@ impl<P: Platform> Reactor<P> {
                         children,
                         ..
                     } if self.tree.children(root).is_empty() => {
-                        self.tree.set_layout(root, *layout);
+                        self.tree
+                            .set_layout(root, self.restored_root_layout(*layout, children));
                         self.tree.set_ratio(root, *ratio);
                         for c in children {
                             self.build(root, c, ws, sw.focused, &mut idx, &mut session);

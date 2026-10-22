@@ -459,6 +459,10 @@ from then on. At start-up, if the monitors present are not the
 ones `state.json` was saved on but their desk has a file, that file is
 restored instead.
 
+A desk or profile saved as plain rows of tiles, as everything was
+before the dwm default, comes back as master and stack when your
+default is a master layout; nested arrangements are restored as saved.
+
 Desks switch by themselves and are not listed in the menu bar item,
 whose **Profiles** section holds only the layouts you saved by name.
 From a shell (a desk restored onto fewer monitors maps by uuid, then

@@ -8,6 +8,13 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Changed
 
+- **Old layouts convert to the dwm shape on restore.** Every desk and
+  profile filed before the master default is a flat row of tiles, and a
+  restore kept it, so a docked monitor came up as three vertical panes.
+  With a master layout as the default, a saved workspace that is a
+  plain row comes back as master and stack. Nested layouts, and a tiles
+  default, are restored exactly as saved. Upgrading at work therefore
+  needs nothing beyond the upgrade.
 - **`alt+d` always gives the dwm shape.** It cycled master left, then
   master on top, so a second press turned the stack into a row. `alt+d`
   is the tall master on the left with the rest stacked beside it, every
@@ -34,6 +41,12 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **A hot swap no longer leaves half a screen empty.** The manifest the
+  old daemon hands over can name a window that closed in the same
+  moment, and the new daemon held that window's slot open for the
+  restore timeout: a minute of half a screen beside the terminal. The
+  manifest is milliseconds old, so an adopting daemon drops every
+  placeholder at once and relaunches nothing.
 - **No more ghosts after a quit and relaunch.** When an app quit and came
   straight back, the quit was not always reported, so its dead pid stayed
   in the app list and its old window stayed a tile: the new window tiled

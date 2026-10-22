@@ -149,6 +149,9 @@ struct Managed {
     float_frame: Option<Rect>,
     /// Until when `w.stubborn` holds (`STUBBORN_FOR`).
     stubborn_until: Option<Instant>,
+    /// The size last refused, so the re-probe every `STUBBORN_FOR` does
+    /// not warn about the same refusal again.
+    last_refused: Option<tatami_protocol::Size>,
 }
 
 #[derive(Debug, Clone)]
@@ -474,6 +477,19 @@ impl<P: Platform> Reactor<P> {
     /// `restore.enabled` applies). Does NOT install the key tap (daemon
     /// does).
     pub fn new(platform: P, config: Config, saved: Option<SavedState>, now: Instant) -> Self {
+        Self::new_with(platform, config, saved, now, true)
+    }
+
+    /// `launch`: relaunch the saved layout's missing apps. A daemon
+    /// adopting a hot-swap manifest passes `false`: the layout is
+    /// milliseconds old, so an app not running was just quit.
+    pub fn new_with(
+        platform: P,
+        config: Config,
+        saved: Option<SavedState>,
+        now: Instant,
+        launch: bool,
+    ) -> Self {
         let (keymap, _warnings) = config.keymap();
         let keys = KeyState::new(config.general.which_key_delay(), config.general.leader);
         let model = WorkspaceModel::new(model_kind(&config), config.workspaces.names.clone());
@@ -548,7 +564,7 @@ impl<P: Platform> Reactor<P> {
         if let Some(id) = focus {
             r.note_focused(id);
         }
-        if !saved.is_some_and(|s| r.restore_inner(s, true)) {
+        if !saved.is_some_and(|s| r.restore_inner(s, launch)) {
             r.relayout_all();
         }
         // Nobody is subscribed yet; the first `drain` sets the status.
@@ -2711,6 +2727,7 @@ impl<P: Platform> Reactor<P> {
             leaf: None,
             float_frame: None,
             stubborn_until: None,
+            last_refused: None,
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
@@ -3401,13 +3418,6 @@ impl<P: Platform> Reactor<P> {
                 }
                 i += 1;
             } else {
-                tracing::warn!(
-                    app = %m.w.app_name,
-                    title = %m.w.title,
-                    wanted = ?tx.target,
-                    got = ?actual,
-                    "window refuses its frame; keeping its size"
-                );
                 // Only the refused dimension is a minimum; the other one was
                 // accepted and must stay free to shrink (a column of two).
                 let refused = |got: f64, want: f64| {
@@ -3417,10 +3427,23 @@ impl<P: Platform> Reactor<P> {
                         0.0
                     }
                 };
-                m.w.stubborn = Some(tatami_protocol::Size {
+                let min = tatami_protocol::Size {
                     w: refused(actual.w, tx.target.w),
                     h: refused(actual.h, tx.target.h),
-                });
+                };
+                if m.last_refused == Some(min) {
+                    tracing::debug!(app = %m.w.app_name, title = %m.w.title, "still refuses its frame");
+                } else {
+                    tracing::warn!(
+                        app = %m.w.app_name,
+                        title = %m.w.title,
+                        wanted = ?tx.target,
+                        got = ?actual,
+                        "window refuses its frame; keeping its size"
+                    );
+                }
+                m.last_refused = Some(min);
+                m.w.stubborn = Some(min);
                 m.stubborn_until = Some(now + STUBBORN_FOR);
                 m.w.frame = actual;
                 m.w.expected = None;

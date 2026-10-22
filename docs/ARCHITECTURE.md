@@ -71,8 +71,10 @@ installer, which uses the command and falls back to a cold restart.
    from standard input after checking it is bound to the socket path,
    runs the ordinary start-up with the manifest's layout in place of
    `state.json` (the restore matcher finds every window by pid and
-   window id), creates its own AX observers, event tap and menu bar
-   item, and writes `ok <version>` to `swap-status`.
+   window id; `new_with(.., launch = false)` relaunches nothing and
+   `forget_pending` drops any placeholder at once, the manifest being
+   milliseconds old), creates its own AX observers, event tap and menu
+   bar item, and writes `ok <version>` to `swap-status`.
 5. On `ok` the old daemon exits with `process::exit(0)`: no save, no
    un-park, no socket removal, since all of it is the new daemon's now
    (and exit 0 keeps launchd from restarting the job). On `failed`, a
@@ -422,7 +424,10 @@ A restore (start-up, or `profile restore`) is a session:
    expire `restore.timeout_s` (60 s) after its last sign of life and
    their placeholders are pruned. The session ends at zero pending.
 
-A window that floats by rule stays floating even when saved in a tiled
+A restored root that is a flat row of tiles takes the config default
+when that is a master layout (`restored_root_layout`): layouts saved
+before the master default convert on restore. A window that floats by
+rule stays floating even when saved in a tiled
 slot, and a window saved floating comes back as a tile unless it floats
 now (by rule, or the user's `alt+t` within the session): layouts saved
 before 1.0 recorded launch-time floats. A snapshot taken mid-session
