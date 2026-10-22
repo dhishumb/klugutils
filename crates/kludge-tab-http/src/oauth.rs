@@ -28,10 +28,19 @@
 //! there too, under [`manual_cache_key`]. Every write or delete bumps
 //! [`tokens_generation`]. The token itself never leaves the worker except
 //! inside the request: what comes back to the tab is a [`PresetOutcome`].
+//!
+//! **Expired tokens leave the store** ([`prune_expired`]): a row that is
+//! no longer good is deleted, or, when it holds a refresh token, kept
+//! with the access token cleared (the refresh token is the only way an
+//! authorization-code config gets a new one). It runs at server start,
+//! from the tab's `poll` at most once per [`PRUNE_EVERY`] per process,
+//! and on use: a send that finds its cached row stale settles it before
+//! fetching, so a failed fetch leaves no expired token behind.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use kludge_oauth::PresetConfig;
 use kludge_storage::KvStore;
@@ -79,6 +88,8 @@ impl std::fmt::Debug for CachedToken {
 }
 
 impl CachedToken {
+    /// Not stale: an access token whose expiry (less [`EARLY_SECS`]) is
+    /// ahead, or, with no expiry known, fetched under a minute ago.
     fn still_good(&self, now: i64) -> bool {
         !self.access_token.is_empty()
             && if self.expires_at > 0 {
@@ -101,6 +112,150 @@ pub(crate) fn store_token(kv: &dyn KvStore, key: &str, t: &CachedToken) {
         let _ = kv.put(TOKENS_TABLE, key.as_bytes(), &bytes);
         bump_tokens();
     }
+}
+
+/// What [`settle_stale`] did to a stale row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    Deleted,
+    Cleared,
+    /// Already cleared (a refresh token and nothing else): left alone.
+    Unchanged,
+}
+
+/// The stale row `t` under `key` with its access token gone: deleted
+/// without a refresh token, else rewritten holding only the refresh
+/// token (`expires_at` 0, `fetched_at` kept). Does not bump the
+/// generation (callers do, once).
+fn settle_stale(kv: &dyn KvStore, key: &str, t: &CachedToken) -> Settled {
+    if t.refresh_token.is_empty() {
+        let _ = kv.delete(TOKENS_TABLE, key.as_bytes());
+        return Settled::Deleted;
+    }
+    if t.access_token.is_empty() && t.expires_at == 0 {
+        return Settled::Unchanged;
+    }
+    let kept = CachedToken {
+        access_token: String::new(),
+        refresh_token: t.refresh_token.clone(),
+        expires_at: 0,
+        fetched_at: t.fetched_at,
+    };
+    match serde_json::to_vec(&kept) {
+        Ok(bytes) => {
+            let _ = kv.put(TOKENS_TABLE, key.as_bytes(), &bytes);
+            Settled::Cleared
+        }
+        Err(_) => Settled::Unchanged,
+    }
+}
+
+/// The cached token under `key` when it is good; a stale one is settled
+/// on the spot ([`settle_stale`], the generation bumped) and returned as
+/// it was, so the caller can still use its refresh token.
+fn take_cached(kv: &dyn KvStore, key: &str, now: i64) -> Option<CachedToken> {
+    let t = cached_token(kv, key)?;
+    if !t.still_good(now) && settle_stale(kv, key, &t) != Settled::Unchanged {
+        bump_tokens();
+    }
+    Some(t)
+}
+
+/// How often the HTTP tab's `poll` prunes the token table (per process).
+pub(crate) const PRUNE_EVERY: Duration = Duration::from_secs(300);
+
+/// The process-wide stamp of the last periodic prune; a tab holds a
+/// clone (tests give theirs a private one).
+pub(crate) type PruneStamp = Arc<Mutex<Option<Instant>>>;
+
+/// The stamp every session shares.
+pub(crate) static PRUNE_STAMP: LazyLock<PruneStamp> = LazyLock::new(PruneStamp::default);
+
+/// Is a periodic prune due at `now`? Takes the stamp when it is, so a
+/// second caller inside [`PRUNE_EVERY`] gets `false`.
+pub(crate) fn prune_due(stamp: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut last = stamp.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now.saturating_duration_since(t) < PRUNE_EVERY) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// What [`prune_expired`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Stale rows with no refresh token (or unreadable): removed.
+    pub deleted: usize,
+    /// Stale rows with a refresh token: the access token cleared.
+    pub cleared: usize,
+}
+
+impl Pruned {
+    /// The server log's line, `None` when nothing changed. Counts only.
+    pub fn log_line(&self) -> Option<String> {
+        (self.deleted + self.cleared > 0).then(|| {
+            format!(
+                "oauth tokens: {} expired removed, {} kept for their refresh token",
+                self.deleted, self.cleared
+            )
+        })
+    }
+}
+
+/// Remove the expired OAuth tokens from the shared token table at `now`
+/// (Unix seconds): a stale row without a refresh token is deleted, one
+/// with a refresh token keeps only that; then the table is compacted
+/// when anything was deleted. A row whose fetch is in flight here is
+/// skipped. Sync: call it off the async workers.
+pub fn prune_expired(kv: &dyn KvStore, now: i64) -> Pruned {
+    let mut out = Pruned::default();
+    let Ok(rows) = kv.iter(TOKENS_TABLE, 0, usize::MAX) else {
+        return out;
+    };
+    for (k, v) in rows {
+        let parsed: Option<CachedToken> = serde_json::from_slice(&v).ok();
+        if parsed.as_ref().is_some_and(|t| t.still_good(now)) {
+            continue;
+        }
+        let key = String::from_utf8_lossy(&k).into_owned();
+        // A preset fetch holds its key's slot from the read to the
+        // write: leave that row to it.
+        let slot = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        let _held = match &slot {
+            Some(s) => match s.try_lock() {
+                Ok(g) => Some(g),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        // Written since the scan (a fetch elsewhere): not this row any more.
+        if kv.get(TOKENS_TABLE, &k).ok().flatten().as_deref() != Some(&v[..]) {
+            continue;
+        }
+        match parsed {
+            Some(t) => match settle_stale(kv, &key, &t) {
+                Settled::Deleted => out.deleted += 1,
+                Settled::Cleared => out.cleared += 1,
+                Settled::Unchanged => {}
+            },
+            None => {
+                let _ = kv.delete(TOKENS_TABLE, &k);
+                out.deleted += 1;
+            }
+        }
+    }
+    if out.deleted + out.cleared > 0 {
+        bump_tokens();
+    }
+    if out.deleted > 0 {
+        let _ = kv.compact(TOKENS_TABLE);
+    }
+    out
 }
 
 /// Drop the cached tokens under `keys` (here and in the in-flight memo);
@@ -168,16 +323,40 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
+/// What the shared cache holds for a manual config (no `Debug`: it
+/// carries tokens).
+pub(crate) enum ManualCache {
+    /// No row.
+    Missing,
+    /// A good token.
+    Good(Refreshed),
+    /// A stale row (now settled: deleted or cleared); its refresh token,
+    /// empty when it had none.
+    Stale { refresh_token: String },
+}
+
 /// A manual config's cached token, read on the worker (a blocking task:
-/// the store `block_on`s).
-pub(crate) async fn manual_cached(kv: Arc<dyn KvStore>, key: String) -> Option<Refreshed> {
-    let t = blocking(move || cached_token(&*kv, &key)).await.flatten()?;
-    t.still_good(now_secs()).then_some(Refreshed {
-        access_token: t.access_token,
-        refresh_token: t.refresh_token,
-        expires_at: t.expires_at,
-        fetched_at: t.fetched_at,
-    })
+/// the store `block_on`s). A stale row is settled on the spot.
+pub(crate) async fn manual_cached(kv: Arc<dyn KvStore>, key: String) -> ManualCache {
+    let now = now_secs();
+    let Some(t) = blocking(move || take_cached(&*kv, &key, now))
+        .await
+        .flatten()
+    else {
+        return ManualCache::Missing;
+    };
+    if t.still_good(now) {
+        ManualCache::Good(Refreshed {
+            access_token: t.access_token,
+            refresh_token: t.refresh_token,
+            expires_at: t.expires_at,
+            fetched_at: t.fetched_at,
+        })
+    } else {
+        ManualCache::Stale {
+            refresh_token: t.refresh_token,
+        }
+    }
 }
 
 /// Cache a manual config's refreshed token.
@@ -276,10 +455,15 @@ pub(crate) async fn preset_token(
     };
     let kv2 = kv.clone();
     let k2 = key.clone();
-    let cached = blocking(move || cached_token(&*kv2, &k2)).await.flatten();
+    // A stale row is settled here, before the fetch: a failed one leaves
+    // no expired token behind (its refresh token is still used below).
+    let now = now_secs();
+    let cached = blocking(move || take_cached(&*kv2, &k2, now))
+        .await
+        .flatten();
     if !force
         && let Some(t) = cached.as_ref()
-        && t.still_good(now_secs())
+        && t.still_good(now)
     {
         return Ok((t.access_token.clone(), outcome(t, false)));
     }
@@ -748,6 +932,29 @@ impl HttpTab {
         );
     }
 
+    /// The periodic prune (from `poll`): at most once per
+    /// [`PRUNE_EVERY`] per process (the stamp is taken before the thread
+    /// starts, so another session does not start one too), on a
+    /// `kludge-http-tokens` thread - never a table scan on this one.
+    pub(crate) fn maybe_prune_tokens(&mut self) {
+        if self.prune_job.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(h) = self.prune_job.take()
+        {
+            let _ = h.join();
+        }
+        let Some(stamp) = &self.prune_stamp else {
+            return;
+        };
+        if self.prune_job.is_some() || !prune_due(stamp, Instant::now()) {
+            return;
+        }
+        let kv = self.kv.clone();
+        self.prune_job = std::thread::Builder::new()
+            .name("kludge-http-tokens".into())
+            .spawn(move || prune_expired(&*kv, now_secs()))
+            .ok();
+    }
+
     /// A moved token generation (a fetch or a clear anywhere) drops the
     /// expiry memo; whether it did. Runs in `poll` before the drains.
     pub(crate) fn sync_token_generation(&mut self) -> bool {
@@ -1114,5 +1321,115 @@ mod tests {
         let e = rt.block_on(ensure_fresh(&code, &vars)).unwrap_err();
         assert!(e.contains("authorize again"), "{e}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    fn tok(access: &str, refresh: &str, expires_at: i64, fetched_at: i64) -> CachedToken {
+        CachedToken {
+            access_token: access.into(),
+            refresh_token: refresh.into(),
+            expires_at,
+            fetched_at,
+        }
+    }
+
+    fn put(kv: &dyn KvStore, key: &str, t: &CachedToken) -> Vec<u8> {
+        let bytes = serde_json::to_vec(t).unwrap();
+        kv.put(TOKENS_TABLE, key.as_bytes(), &bytes).unwrap();
+        bytes
+    }
+
+    fn raw(kv: &dyn KvStore, key: &str) -> Option<Vec<u8>> {
+        kv.get(TOKENS_TABLE, key.as_bytes()).unwrap()
+    }
+
+    /// The prune rule over a real store, `now` a parameter: good rows stay
+    /// byte for byte; stale ones without a refresh token (inside the 30 s
+    /// margin, a no-expiry one over a minute old, an unreadable one) go;
+    /// a stale one with a refresh token keeps only that; an already
+    /// cleared one is left alone; the generation moves; a second run
+    /// changes nothing.
+    #[test]
+    fn prune_expired_deletes_clears_and_keeps_good_rows() {
+        let kv = kludge_storage::SqliteStore::open_in_memory().unwrap();
+        let now = 2_000_000_000;
+        let good = put(&kv, "preset:A:1", &tok("a-1", "", now + 3600, now - 10));
+        let fresh = put(&kv, "manual:fresh", &tok("a-2", "", 0, now - 30));
+        let good_r = put(&kv, "manual:goodr", &tok("a-3", "r-3", now + 31, now));
+        put(&kv, "preset:B:2", &tok("b-1", "", now + 30, now - 3570));
+        put(&kv, "manual:old", &tok("c-1", "", 0, now - 61));
+        put(&kv, "manual:exp", &tok("d-1", "r-d", now - 5, now - 3605));
+        let done = put(&kv, "manual:done", &tok("", "r-e", 0, now - 9000));
+        kv.put(TOKENS_TABLE, b"preset:C:3", b"not json").unwrap();
+
+        let gen0 = tokens_generation();
+        let p = prune_expired(&kv, now);
+        assert_eq!(
+            p,
+            Pruned {
+                deleted: 3,
+                cleared: 1
+            }
+        );
+        assert!(tokens_generation() > gen0, "the generation moved");
+        assert_eq!(raw(&kv, "preset:A:1"), Some(good));
+        assert_eq!(raw(&kv, "manual:fresh"), Some(fresh));
+        assert_eq!(raw(&kv, "manual:goodr"), Some(good_r));
+        assert_eq!(raw(&kv, "manual:done"), Some(done), "already cleared");
+        for gone in ["preset:B:2", "manual:old", "preset:C:3"] {
+            assert_eq!(raw(&kv, gone), None, "{gone}");
+        }
+        assert_eq!(
+            cached_token(&kv, "manual:exp"),
+            Some(tok("", "r-d", 0, now - 3605)),
+            "the refresh token kept, the access token cleared"
+        );
+        assert_eq!(
+            p.log_line().as_deref(),
+            Some("oauth tokens: 3 expired removed, 1 kept for their refresh token")
+        );
+        assert_eq!(prune_expired(&kv, now), Pruned::default());
+        assert_eq!(Pruned::default().log_line(), None);
+        assert_eq!(kv.len(TOKENS_TABLE).unwrap(), 5);
+    }
+
+    /// A row whose preset fetch holds its in-flight slot is left to it.
+    #[test]
+    fn prune_expired_skips_a_row_with_a_fetch_in_flight() {
+        let kv = kludge_storage::SqliteStore::open_in_memory().unwrap();
+        let now = 2_000_000_000;
+        let key = "preset:INFLIGHT:prune-test";
+        put(&kv, key, &tok("x", "", now - 100, now - 3700));
+        let slot = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.to_string())
+            .or_default()
+            .clone();
+        let held = slot.try_lock().unwrap();
+        assert_eq!(prune_expired(&kv, now), Pruned::default());
+        assert!(raw(&kv, key).is_some());
+        drop(held);
+        assert_eq!(prune_expired(&kv, now).deleted, 1);
+        assert!(raw(&kv, key).is_none());
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    /// The periodic stamp: due once, not again inside the window, due
+    /// again after it.
+    #[test]
+    fn prune_due_once_per_window() {
+        let stamp = Mutex::new(None);
+        let t0 = Instant::now();
+        assert!(prune_due(&stamp, t0));
+        assert!(!prune_due(&stamp, t0));
+        assert!(!prune_due(
+            &stamp,
+            t0 + PRUNE_EVERY - Duration::from_secs(1)
+        ));
+        assert!(prune_due(&stamp, t0 + PRUNE_EVERY));
+        assert!(!prune_due(&stamp, t0 + PRUNE_EVERY));
     }
 }

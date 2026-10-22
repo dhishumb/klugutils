@@ -24,7 +24,8 @@ underneath.
 - `http/oauth_tokens` — the OAuth token cache shared by every session:
   token presets' tokens (key `preset:<PREFIX>:<sha256>`) and manual
   configs' refreshed ones (`manual:<sha256>`). Masked in the DB view.
-  See [Auth](#auth).
+  Expired rows are pruned (a refresh token's row keeps only that). See
+  [Auth](#auth).
 - `http/tabs` — the request strip, one row per session directory (key =
   `SessionCtx::cwd`): each tab's request by `(collection, folder, name)`,
   its working copy when dirty (or when it has no request), its sub-tabs,
@@ -771,6 +772,40 @@ costs the preset's resolution and cache-key hash (~5-20 us, `#[ignore]`
 collection row, the strip, history, the status or a `Debug` (the
 `CachedToken` / `PresetOutcome` / `kludge_oauth` `Debug`s are
 hand-written); `yc` leaves it out.
+
+**Expired tokens leave the store** (`oauth::prune_expired(kv, now) ->
+Pruned { deleted, cleared }`, exported from the crate root). A row is
+stale when `CachedToken::still_good` is false: no access token, or
+`expires_at - EARLY_SECS <= now`, or (`expires_at == 0`) `now -
+fetched_at >= NO_EXPIRY_REUSE_SECS` (60 s). A stale row without a
+refresh token is deleted (an unreadable row too); one with a refresh
+token is rewritten holding only it (`access_token` empty, `expires_at`
+0, `fetched_at` kept: `settle_stale`) - an already cleared row is left
+alone, so a prune does not rewrite it each time. Deletes compact the
+table (`KvStore::compact`); anything changed bumps
+`tokens_generation()` once. A row whose preset fetch holds its
+`IN_FLIGHT` slot is skipped (`try_lock`), and a row rewritten since the
+scan is left. It runs: **at server start** (kludge-core
+`server::prepare_rows`, beside the cloud creds' `prepare`; one log line
+from `Pruned::log_line`, counts only); **periodically** from `poll`
+(`maybe_prune_tokens`: at most once per `PRUNE_EVERY` = 5 min per
+process - `prune_due` takes the shared `PRUNE_STAMP` before the
+`kludge-http-tokens` thread starts, so ten sessions prune once; the
+tab's `prune_stamp` is `None` under the crate's own `cfg(test)`, and a
+test gives a tab a private stamp); **on use** (`take_cached`, in
+`preset_token` and `manual_cached`: a stale row is settled before the
+fetch, so a failed fetch leaves no expired token; the row as read still
+lends its refresh token - `preset_token` tries the refresh grant with
+it, and the manual send path, when `manual_cached` answers
+`ManualCache::Stale { refresh_token }` and the auth has no refresh
+token of its own, gives it to `ensure_fresh`). `o` (`forget_tokens`) is
+unchanged. Tests: `oauth::tests::prune_expired_deletes_clears_and_keeps_good_rows`,
+`prune_expired_skips_a_row_with_a_fetch_in_flight`, `prune_due_once_per_window`;
+`preset_tests::a_stale_preset_row_is_settled_before_the_fetch`,
+`a_stale_manual_row_lends_its_refresh_token_and_is_cleared`,
+`the_periodic_prune_runs_once_per_window_across_sessions` (the counting
+`KvStore`'s token-table scans); kludge-core
+`server::tests::startup_prunes_expired_oauth_tokens`.
 
 UI: the OAuth 2.0 field list has `OAuthField::Preset` after `Grant`,
 **one line** (`preset_auth_spans(budget)`): `Preset token  off [Azure]

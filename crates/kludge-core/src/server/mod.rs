@@ -601,16 +601,9 @@ pub fn startup_services_on(
         dirs::home_dir().as_deref(),
         Overrides::from_env(),
     );
-    // Environment profiles: seed the five defaults on the first start and
-    // move the HTTP tab's old `http/envs` rows over, once. A warm start
-    // is two small reads. (Here, not in `Services::new`, so the log lines
-    // print before any TUI owns the terminal.)
-    for line in kludge_storage::EnvStore::new(kv.clone()).prepare() {
-        eprintln!("kludge: {line}");
-    }
-    // The Cloud tab's stored temporary credentials: drop the expired.
-    #[cfg(feature = "tab-cloud")]
-    for line in kludge_tab_cloud::auth::store::prepare(&kv, std::time::SystemTime::now()) {
+    // (Here, not in `Services::new`, so the log lines print before any
+    // TUI owns the terminal.)
+    for line in prepare_rows(&kv, std::time::SystemTime::now()) {
         eprintln!("kludge: {line}");
     }
     let lsp = Arc::new(LspManager::new(rt.clone()));
@@ -627,6 +620,33 @@ pub fn startup_services_on(
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(desc);
     Ok(Arc::new(services))
+}
+
+/// Start-time housekeeping of the store's rows; the log lines. Profiles:
+/// seed the five defaults on the first start and move the HTTP tab's old
+/// `http/envs` rows over, once (a warm start is two small reads). The
+/// Cloud tab's stored temporary credentials and the HTTP tab's OAuth
+/// tokens: drop the expired (a token with a refresh token keeps only
+/// that).
+fn prepare_rows(kv: &kludge_storage::KvHandle, now: std::time::SystemTime) -> Vec<String> {
+    let env = kludge_storage::EnvStore::new(kv.clone()).prepare();
+    #[cfg(feature = "tab-cloud")]
+    let cloud = kludge_tab_cloud::auth::store::prepare(kv, now);
+    #[cfg(not(feature = "tab-cloud"))]
+    let cloud: Vec<String> = Vec::new();
+    #[cfg(feature = "tab-http")]
+    let http = {
+        let secs = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        kludge_tab_http::prune_expired(&**kv, secs).log_line()
+    };
+    #[cfg(not(feature = "tab-http"))]
+    let http: Option<String> = {
+        let _ = now;
+        None
+    };
+    env.into_iter().chain(cloud).chain(http).collect()
 }
 
 /// What the client needs from the config before it touches its tty.
@@ -1860,6 +1880,68 @@ mod tests {
         for h in handles {
             handle_control(ClientMsg::EndSession { id: h.id }, &services, &registry);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Server start drops the expired OAuth tokens (a refresh token's row
+    /// keeps only that) and leaves a good one alone, with one log line.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn startup_prunes_expired_oauth_tokens() {
+        let dir = crate::search::test_dir("startup-oauth");
+        let store = kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite");
+        let kv: kludge_storage::KvHandle = Arc::new(store);
+        let table = kludge_storage::HTTP_OAUTH_TOKENS_TABLE;
+        let now = std::time::SystemTime::now();
+        let secs = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let row = |access: &str, refresh: &str, exp: i64| {
+            format!(
+                r#"{{"access_token":"{access}","refresh_token":"{refresh}","expires_at":{exp},"fetched_at":{}}}"#,
+                secs - 3700
+            )
+        };
+        let good = row("a-good", "", secs + 3600);
+        kv.put(table, b"preset:GOOD:1", good.as_bytes()).unwrap();
+        kv.put(
+            table,
+            b"preset:OLD:1",
+            row("a-old", "", secs - 100).as_bytes(),
+        )
+        .unwrap();
+        kv.put(
+            table,
+            b"manual:old",
+            row("a-m", "r-m", secs - 100).as_bytes(),
+        )
+        .unwrap();
+
+        let lines = prepare_rows(&kv, now);
+        assert!(
+            lines.contains(
+                &"oauth tokens: 1 expired removed, 1 kept for their refresh token".to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.contains("a-")), "{lines:?}");
+        assert_eq!(
+            kv.get(table, b"preset:GOOD:1").unwrap().as_deref(),
+            Some(good.as_bytes())
+        );
+        assert_eq!(kv.get(table, b"preset:OLD:1").unwrap(), None);
+        let kept: serde_json::Value =
+            serde_json::from_slice(&kv.get(table, b"manual:old").unwrap().unwrap()).unwrap();
+        assert_eq!(kept["access_token"], "");
+        assert_eq!(kept["refresh_token"], "r-m");
+        assert_eq!(kept["expires_at"], 0);
+        // A second start has nothing to say about tokens.
+        assert!(
+            prepare_rows(&kv, now)
+                .iter()
+                .all(|l| !l.starts_with("oauth tokens")),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

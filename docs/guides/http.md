@@ -740,6 +740,19 @@ leaves the preset's header out. A `.bru` export writes the prefix as a
 `kludge:oauth_preset: JWT` line in `meta` (Bruno ignores it) and an
 import reads it back.
 
+**Expired tokens do not stay in the store.** A cached token (a preset's
+or a manual config's) that has expired - or is within the 30 s refresh
+margin, or has no expiry and is over a minute old - is removed: at
+server start (the log says `oauth tokens: N expired removed, M kept for
+their refresh token`), at most every five minutes while a session has
+the HTTP tab in front, and the moment a send finds it, before fetching
+a new one, so a failed fetch leaves nothing expired behind. A token
+that came with a refresh token keeps only the refresh token (the access
+token is cleared): the next send uses it for the `refresh_token` grant,
+which is how an authorization-code config gets a new token without
+authorizing again.
+`o` still clears the whole row.
+
 ### Scripts
 
 Three stacked blocks: **pre-request**, **post-response** and **tests**.

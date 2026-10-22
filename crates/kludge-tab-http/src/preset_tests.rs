@@ -879,11 +879,13 @@ fn a_second_session_reuses_the_stored_token_and_shows_its_expiry() {
     assert_eq!(seen.lock().unwrap().last().unwrap(), "Bearer tok-2-zz");
 }
 
-/// A `KvStore` over [`MemKv`] that counts reads of the token table.
+/// A `KvStore` over [`MemKv`] that counts reads (and full scans) of the
+/// token table.
 #[derive(Default)]
 struct CountingKv {
     inner: MemKv,
     token_gets: AtomicUsize,
+    token_scans: AtomicUsize,
 }
 
 impl KvStore for CountingKv {
@@ -905,6 +907,9 @@ impl KvStore for CountingKv {
         skip: usize,
         limit: usize,
     ) -> kludge_storage::StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if t == crate::oauth::TOKENS_TABLE {
+            self.token_scans.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.iter(t, skip, limit)
     }
     fn iter_keys(
@@ -1088,4 +1093,219 @@ fn probe_preset_memo_cost_per_poll() {
     println!(
         "fill_preset_memo (memo hit): {fill} ns, again {fill2} ns (resolve {resolve} ns, vars map {vars} ns); poll: {off} ns without a preset, {on} ns with one"
     );
+}
+
+// ---- expired tokens leave the store ----
+
+/// A token endpoint that fails (500) while `fail` is set; else the
+/// refresh grant answers `rt-<n>` (no new refresh token) and the client
+/// credentials grant `cc-<n>`. Records each request's grant (and the
+/// refresh token it carried) and the API's `Authorization`.
+fn switchable_token_api(
+    fail: Arc<std::sync::atomic::AtomicBool>,
+) -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+    let grants: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (g2, s2) = (grants.clone(), seen.clone());
+    let n = Arc::new(AtomicUsize::new(0));
+    let base = serve(move |req, s| {
+        if req.path.starts_with("/token") {
+            let refresh = req.body.contains("grant_type=refresh_token");
+            g2.lock().unwrap().push(if refresh {
+                let rt = req
+                    .body
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("refresh_token="))
+                    .unwrap_or("")
+                    .to_string();
+                format!("refresh:{rt}")
+            } else {
+                "grant".to_string()
+            });
+            if fail.load(Ordering::SeqCst) {
+                respond(s, 500, "application/json", r#"{"error":"server_error"}"#);
+                return;
+            }
+            let i = n.fetch_add(1, Ordering::SeqCst) + 1;
+            let tok = if refresh {
+                format!("rt-{i}")
+            } else {
+                format!("cc-{i}")
+            };
+            let body = format!(r#"{{"access_token":"{tok}","expires_in":3600}}"#);
+            respond(s, 200, "application/json", &body);
+        } else {
+            s2.lock()
+                .unwrap()
+                .push(req.header("authorization").unwrap_or("").to_string());
+            respond(s, 200, "application/json", r#"{"ok":true}"#);
+        }
+    });
+    (base, grants, seen)
+}
+
+/// A token row that expired 100 s ago.
+fn stale(access: &str, refresh: &str) -> crate::oauth::CachedToken {
+    crate::oauth::CachedToken {
+        access_token: access.into(),
+        refresh_token: refresh.into(),
+        expires_at: now_secs() - 100,
+        fetched_at: now_secs() - 3700,
+    }
+}
+
+/// On use: a send that finds its preset's cached row stale settles it
+/// before fetching - deleted without a refresh token, cleared (the
+/// refresh token kept) with one - so a failed fetch leaves no expired
+/// token behind; once the endpoint answers, the kept refresh token's
+/// grant runs and the new token is stored. `o` still clears the row.
+#[test]
+fn a_stale_preset_row_is_settled_before_the_fetch() {
+    let rt = net_rt();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (base, grants, seen) = switchable_token_api(fail.clone());
+    let token_url = format!("{base}/token");
+    let (mut t, kv) = preset_tab(&rt, &jwt_vars(&token_url));
+    t.url = format!("{base}/api");
+    t.auth.preset = "JWT".into();
+    let key = PresetConfig::from_profile("JWT", &t.active_env_vars_map())
+        .unwrap()
+        .cache_key();
+    let send = |t: &mut HttpTab| {
+        t.send_request();
+        assert!(settle(t, |t| t.send_rx.is_none()), "the send finished");
+    };
+
+    // No refresh token: the failed fetch leaves no row.
+    store_token(&*kv, &key, &stale("old-1", ""));
+    send(&mut t);
+    assert!(status(&t).contains("500"), "{}", status(&t));
+    assert_eq!(cached_token(&*kv, &key), None, "the expired row is gone");
+    assert_eq!(*grants.lock().unwrap(), ["grant"]);
+
+    // A refresh token: the row keeps only that through a failed fetch.
+    let seeded = stale("old-2", "r-old");
+    store_token(&*kv, &key, &seeded);
+    send(&mut t);
+    assert_eq!(
+        cached_token(&*kv, &key),
+        Some(crate::oauth::CachedToken {
+            access_token: String::new(),
+            refresh_token: "r-old".into(),
+            expires_at: 0,
+            fetched_at: seeded.fetched_at,
+        })
+    );
+    assert_eq!(grants.lock().unwrap()[1..], ["refresh:r-old", "grant"]);
+
+    // The endpoint answers: the cleared row's refresh token is used, the
+    // new token stored (the refresh token kept), sent as Bearer.
+    fail.store(false, Ordering::SeqCst);
+    send(&mut t);
+    assert_eq!(
+        grants.lock().unwrap().last().map(String::as_str),
+        Some("refresh:r-old")
+    );
+    let c = cached_token(&*kv, &key).unwrap();
+    assert!(c.access_token.starts_with("rt-"), "{c:?}");
+    assert_eq!(c.refresh_token, "r-old");
+    assert!(c.expires_at > now_secs() + 3000);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .starts_with("Bearer rt-")
+    );
+
+    // `o` is unchanged: the row goes.
+    sub_tab(&mut t, "Headers");
+    t.preset_row_focus = true;
+    keys(&mut t, "o");
+    assert_eq!(cached_token(&*kv, &key), None);
+}
+
+/// A manual authorization-code config with no refresh token of its own
+/// takes the stale cached row's: the row is cleared at once, kept
+/// through a failed refresh, and replaced by the refreshed token.
+#[test]
+fn a_stale_manual_row_lends_its_refresh_token_and_is_cleared() {
+    let rt = net_rt();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (base, grants, _seen) = switchable_token_api(fail.clone());
+    let (mut t, kv) = preset_tab(&rt, &[]);
+    t.url = format!("{base}/api");
+    t.auth.kind = AuthKind::OAuth2;
+    t.auth.oauth.grant = crate::OAuthGrant::AuthorizationCode;
+    t.auth.oauth.token_url = format!("{base}/token");
+    t.auth.oauth.client_id = "manual-prune-client".into();
+    let key = crate::oauth::manual_cache_key(&t.auth.oauth, &t.merged_vars_map());
+    store_token(&*kv, &key, &stale("m-old", "r-m"));
+
+    t.send_request();
+    assert!(settle(&mut t, |t| t.send_rx.is_none()));
+    assert_eq!(*grants.lock().unwrap(), ["refresh:r-m"]);
+    let c = cached_token(&*kv, &key).unwrap();
+    assert_eq!(
+        (
+            c.access_token.as_str(),
+            c.refresh_token.as_str(),
+            c.expires_at
+        ),
+        ("", "r-m", 0)
+    );
+
+    fail.store(false, Ordering::SeqCst);
+    t.send_request();
+    assert!(settle(&mut t, |t| t.send_rx.is_none()));
+    assert_eq!(grants.lock().unwrap().last().unwrap(), "refresh:r-m");
+    let c = cached_token(&*kv, &key).unwrap();
+    assert!(c.access_token.starts_with("rt-"), "{c:?}");
+    assert_eq!(c.refresh_token, "r-m");
+    assert!(t.auth.oauth.access_token.starts_with("rt-"));
+}
+
+/// The periodic prune: the first poll starts it on its thread (one scan
+/// of the token table, the stale row gone, the good one kept); more
+/// polls, and a second session's, inside the window start none.
+#[test]
+fn the_periodic_prune_runs_once_per_window_across_sessions() {
+    let rt = net_rt();
+    let counting = Arc::new(CountingKv::default());
+    let kv: Arc<dyn KvStore> = counting.clone();
+    seed_profile(&kv, JWT_OK);
+    let good = crate::oauth::CachedToken {
+        access_token: "keep".into(),
+        refresh_token: String::new(),
+        expires_at: now_secs() + 3600,
+        fetched_at: now_secs(),
+    };
+    store_token(&*kv, "preset:GOOD:1", &good);
+    store_token(&*kv, "preset:OLD:1", &stale("old", ""));
+    let stamp = crate::oauth::PruneStamp::default();
+    let mut t = tab_over(&rt, &kv);
+    let mut t2 = tab_over(&rt, &kv);
+    assert!(t.prune_job.is_none(), "off until given a stamp (tests)");
+    t.prune_stamp = Some(stamp.clone());
+    t2.prune_stamp = Some(stamp.clone());
+
+    t.poll();
+    let job = t.prune_job.take().expect("the first poll starts the prune");
+    assert_eq!(
+        job.join().unwrap(),
+        crate::Pruned {
+            deleted: 1,
+            cleared: 0
+        }
+    );
+    assert_eq!(counting.token_scans.load(Ordering::SeqCst), 1);
+    assert_eq!(cached_token(&*kv, "preset:OLD:1"), None);
+    assert_eq!(cached_token(&*kv, "preset:GOOD:1"), Some(good));
+
+    for _ in 0..20 {
+        t.poll();
+        t2.poll();
+    }
+    assert!(t.prune_job.is_none() && t2.prune_job.is_none());
+    assert_eq!(counting.token_scans.load(Ordering::SeqCst), 1, "once");
 }

@@ -127,6 +127,7 @@ mod tabs;
 #[cfg(test)]
 mod test_support;
 mod tree;
+pub use oauth::{Pruned, prune_expired};
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
 use profiles::{ProfFocus, ProfIo, SideView};
 use tree::{TreeState, TreeTarget};
@@ -1449,6 +1450,12 @@ pub struct HttpTab {
     /// cleared one).
     preset_memo: std::collections::HashMap<String, i64>,
     preset_gen: u64,
+    /// The periodic token prune's last-run stamp (`oauth::PRUNE_STAMP`,
+    /// shared by every session; `None` turns the prune off - the crate's
+    /// own tests, which give a tab a private stamp to test it).
+    prune_stamp: Option<oauth::PruneStamp>,
+    /// The prune running on its `kludge-http-tokens` thread.
+    prune_job: Option<std::thread::JoinHandle<oauth::Pruned>>,
 }
 
 /// Active WebSocket session driving the response pane. The actual
@@ -1680,6 +1687,8 @@ impl HttpTab {
             preset_rx: None,
             preset_memo: std::collections::HashMap::new(),
             preset_gen: oauth::tokens_generation(),
+            prune_stamp: (!cfg!(test)).then(|| oauth::PRUNE_STAMP.clone()),
+            prune_job: None,
         };
         t.fold_all(false);
         t.sidebar_cursor = 0;
@@ -5403,6 +5412,7 @@ impl Tab for HttpTab {
             self.sync_coll_vars();
         }
         let saved = self.drain_resp_io();
+        self.maybe_prune_tokens();
         let others = self.drain_background_sends();
         let run = self.drain_run();
         let tools = self.drain_resp_tools();
@@ -9718,12 +9728,22 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
             .then(|| oauth::manual_cache_key(o, &env_vars));
         let shared = match &key {
             Some(k) => oauth::manual_cached(kv.clone(), k.clone()).await,
-            None => None,
+            None => oauth::ManualCache::Missing,
         };
         let res = match shared {
-            Some(r) => Ok(Some(r)),
-            None => {
-                let res = oauth::ensure_fresh(&state.auth.oauth, &env_vars).await;
+            oauth::ManualCache::Good(r) => Ok(Some(r)),
+            other => {
+                // A stale cached row (settled: its access token is gone)
+                // still lends its refresh token to an auth that has none
+                // (an authorization-code config gets a new token only so).
+                let mut o = state.auth.oauth.clone();
+                if let oauth::ManualCache::Stale { refresh_token } = other
+                    && !refresh_token.is_empty()
+                    && apply_vars(&o.refresh_token, &env_vars).is_empty()
+                {
+                    o.refresh_token = refresh_token;
+                }
+                let res = oauth::ensure_fresh(&o, &env_vars).await;
                 if let (Ok(Some(r)), Some(k)) = (&res, &key) {
                     oauth::manual_store(kv.clone(), k.clone(), r).await;
                 }
