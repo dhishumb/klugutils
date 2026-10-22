@@ -20,6 +20,7 @@ pub mod json_view;
 pub mod macros;
 pub mod markdown;
 pub mod marks;
+pub mod merge3;
 pub mod number;
 pub mod pairs;
 pub mod registers;

@@ -262,12 +262,12 @@ impl Buffer {
         // have unsaved work in this file — that text wins over what's
         // on disk, otherwise opening it here would show stale content
         // and saving would clobber their edits.
-        let (content, doc_version, dirty) = match docs.as_ref() {
+        let (content, doc_version, dirty, base) = match docs.as_ref() {
             Some(store) => {
                 let entry = store.lock().unwrap_or_else(|e| e.into_inner()).open(&path, on_disk.clone());
-                (entry.text, entry.version, entry.dirty)
+                (entry.text, entry.version, entry.dirty, entry.base)
             }
-            None => (on_disk.clone(), 0, false),
+            None => (on_disk.clone(), 0, false, None),
         };
         let syntax_ext = path
             .extension()
@@ -275,7 +275,16 @@ impl Buffer {
             .map(|s| s.to_lowercase());
         let lsp_doc = lsp.and_then(|l| l.open_doc(&path, &content));
         let git_branch = detect_git_branch(&path);
-        let stamp = disk::stamp_of(&path);
+        // Joining text another view merged with the file: its baseline is
+        // the file as that merge saw it. When the file has moved on since,
+        // no stamp, so the first `check_disk` merges the newer change.
+        let (on_disk, stamp) = match base {
+            Some(base) if dirty => {
+                let stamp = (base == on_disk).then(|| disk::stamp_of(&path)).flatten();
+                (base, stamp)
+            }
+            _ => (on_disk, disk::stamp_of(&path)),
+        };
         let mut b = Self::installed(Self {
             editor: EditorState::new(Lines::from(content.as_str())),
             handler: EditorEventHandler::vim_mode(),
@@ -483,9 +492,13 @@ impl Buffer {
         self.adopt_text(&entry.text);
         self.dirty = entry.dirty;
         // A clean entry is what is on disk (another view saved or
-        // reloaded it): that is this view's baseline now too.
+        // reloaded it): that is this view's baseline now too. A dirty one
+        // another view merged with the file carries the file's text it
+        // merged: this view must not merge that change a second time.
         if !entry.dirty {
             self.original_text = entry.text;
+        } else if let Some(base) = entry.base {
+            self.original_text = base;
         }
         self.doc_version = entry.version;
         true

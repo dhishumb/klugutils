@@ -20,6 +20,7 @@ highlighted.
 | `:w` / `:q` / `:wq` / `:x`| Save / close / save+close               |
 | `:open`                   | Hand off to `$EDITOR` (saves first)     |
 | `:e!` / `:edit!`          | Reload the file from disk, dropping unsaved edits (`Buffer::reload_from_disk`) |
+| `:e` / `:edit` (no path)  | vim's: reload the file when the buffer is clean; dirty -> `<name> has unsaved edits: :e! reloads, :w writes` (`edit_reload`) |
 | `ZZ` / `ZQ`               | Save+close / discard+close              |
 | `:e <path>`               | Open a file (or focus if already open; creates if missing) |
 | `:enew` / `:new`          | Empty unnamed scratch buffer (`:w <path>` to save) |
@@ -593,15 +594,26 @@ section and the normal-mode Here row say so. Tests:
 a second (`disk_check_at`, `DISK_CHECK`, the `.git/index` check's
 cadence) runs `Buffer::check_disk` on every buffer (a `stat`; the file
 is read only when `(mtime, len)` moved): `Reloaded` (clean: the new text,
-cursor kept) -> `reloaded <name> (changed on disk)`;
-`ChangedWhileDirty` -> `<name> changed on disk: :e! reloads (your edits
-go), :w overwrites` (Error); `Deleted` -> `<name> was deleted on disk
-(:w recreates it)`. Scratch / host-persisted / read-only buffers follow
-nothing. The reload publishes clean to the shared store, so other
-sessions pull it in `sync_shared`. Tests: `disk_tests`
+cursor kept) -> `reloaded <name> (changed on disk)`; `Merged(n)` (dirty,
+the file's changes clear of the edits: kludge-buffer's `merge3`, one
+undo step, still dirty) -> `merged N change(s) from disk into <name> (u
+undoes)` (Info); `ChangedWhileDirty` (a change of the file's touches an
+edit) -> `<name> changed on disk: :e! reloads (your edits go), :w
+overwrites` (Error); `Deleted` -> `<name> was deleted on disk (:w
+recreates it)`. Scratch / host-persisted / read-only buffers follow
+nothing. The reload publishes clean to the shared store, a merge dirty
+with the file's text as the entry's `base`, so other sessions pull
+either in `sync_shared` (and take the base: no second merge). Only this
+tab calls `check_disk` (the Files inline edit follows nothing). Cost
+(PROBE `check_disk_probe_twenty_unchanged_buffers`, release): 55 us per
+check with 20 unchanged buffers, once a second. Tests: `disk_tests`
 (`a_file_changed_on_disk_reloads_or_warns`,
-`a_second_session_sees_the_reload`; the test sets `disk_check_at = None`
-instead of waiting a second) and kludge-buffer's `disk_tests`.
+`a_second_session_sees_the_reload`,
+`a_dirty_buffer_merges_an_external_change`,
+`an_overlapping_change_keeps_the_edits_and_warns`,
+`bare_e_reloads_a_clean_buffer_and_refuses_a_dirty_one`,
+`a_second_session_gets_the_merge_once`; the test sets `disk_check_at =
+None` instead of waiting a second) and kludge-buffer's `disk_tests`.
 
 **The debug panel** (`render_dap_panel`, below the buffers): height
 `[editor] debug_panel_height` (14), `=` / `-` in a focused pane +-2 rows

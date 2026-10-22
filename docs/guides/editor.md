@@ -55,14 +55,20 @@ format_on_save = false   # or true, or ["rs", "py"]
 | `:sort[!] [u] [n] [i]` | Sort the range (whole file by default): `!` reverse, `u` unique, `n` by the first number (lines without one first), `i` ignoring case. |
 | `/` `?` `n` `N` | Search, smart case: a pattern with no capital matches any case (`/port` finds `PORT=`), one with a capital is exact (`/Port`). Capitals type into the prompt like any letter. `*` / `#` (the word under the cursor) match exactly. |
 | `:e!` / `:edit!` | Reload the file from disk, dropping unsaved edits (vim's `:e!`). `:open` saves and hands the file to `$EDITOR`. |
+| `:e` / `:edit` | With no file name, vim's: reload the file when nothing is unsaved; with unsaved edits it refuses (`<name> has unsaved edits: :e! reloads, :w writes`). |
 
 **A file changed on disk.** Once a second the editor stats every open
 file (no read while its time and size are unchanged). A buffer with no
 unsaved edits reloads by itself - `reloaded <name> (changed on disk)`,
 the cursor where it was - and other sessions on the same file follow.
-A buffer with unsaved edits keeps them and the status line says
-`<name> changed on disk: :e! reloads (your edits go), :w overwrites`; a
-deleted file keeps its text (`:w` recreates it).
+A buffer with unsaved edits takes the file's changes that are clear of
+its own (at least one untouched line between) and keeps its edits
+unsaved: `merged N change(s) from disk into <name> (u undoes)` - one
+`u` gives the buffer from before the merge back, and other sessions
+on the file get the merged text. When a change of the file's touches
+an edit of yours nothing is merged, your edits stay, and the status
+line says `<name> changed on disk: :e! reloads (your edits go), :w
+overwrites`. A deleted file keeps its text (`:w` recreates it).
 
 ## Every editable box is a full vim box
 

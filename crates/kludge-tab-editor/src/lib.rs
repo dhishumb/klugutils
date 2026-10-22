@@ -1418,7 +1418,7 @@ impl EditorTab {
         if let Some(rest) = strip_prefix_word(cmd, ":e").or_else(|| strip_prefix_word(cmd, ":edit")) {
             let p = rest.trim();
             if p.is_empty() {
-                self.set_status(":e needs a path (or :enew for an empty buffer)".into(), StatusKind::Error);
+                self.edit_reload();
             } else {
                 self.open_or_focus(PathBuf::from(p));
             }
@@ -2129,9 +2129,34 @@ impl EditorTab {
         changed
     }
 
+    /// Bare `:e` / `:edit` (vim's): the active buffer's file again when
+    /// nothing is unsaved, else the way to choose (`:e!` / `:w`).
+    fn edit_reload(&mut self) {
+        let Some(b) = self.active_buffer_mut() else {
+            self.set_status(":e needs a path (or :enew for an empty buffer)".into(), StatusKind::Error);
+            return;
+        };
+        if b.has_unsaved_changes() {
+            let name = b.path.file_name().map_or_else(
+                || b.path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            self.set_status(
+                format!("{name} has unsaved edits: :e! reloads, :w writes"),
+                StatusKind::Error,
+            );
+            return;
+        }
+        b.reload_from_disk();
+        if let Some((msg, kind)) = b.status.clone() {
+            self.set_status(msg, kind);
+        }
+    }
+
     /// Once a second (from `poll`): every file-backed buffer against its
     /// file (`Buffer::check_disk`, a `stat` while nothing changed). A
-    /// clean one reloads; a dirty or deleted one keeps its text; the
+    /// clean one reloads; a dirty one merges the file's changes that keep
+    /// clear of its edits, else keeps its text, as a deleted one does; the
     /// status line says which.
     fn check_disk_changes(&mut self) -> bool {
         let now = std::time::Instant::now();
@@ -2161,6 +2186,10 @@ impl EditorTab {
                         StatusKind::Info,
                     )
                 }
+                DiskChange::Merged(n) => (
+                    format!("merged {n} change(s) from disk into {name} (u undoes)"),
+                    StatusKind::Info,
+                ),
                 DiskChange::ChangedWhileDirty => (
                     format!("{name} changed on disk: :e! reloads (your edits go), :w overwrites"),
                     StatusKind::Error,

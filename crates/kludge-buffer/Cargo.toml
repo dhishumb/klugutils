@@ -29,6 +29,10 @@ serde_json = "1.0.149"
 # `:s` substitute and the project replace's apply step. Already in the tree
 # (kludge-core, ignore, globset) - zero added bytes.
 regex = "1"
+# `merge3`: the line diffs of a dirty buffer's three-way merge with its
+# file. Already in the tree (kludge-core and five tab crates, default
+# features as they ask) - zero added bytes.
+similar = "2"
 
 [dev-dependencies]
 # The host table test opens buffers the way the Editor and the Files tab

@@ -156,3 +156,155 @@ fn a_second_session_sees_the_reload() {
     assert_eq!(text(&other), "two\n");
     assert!(!other.active_buffer().unwrap().has_unsaved_changes());
 }
+
+/// The owner's case through the tab: a dirty buffer whose file another
+/// writer changed elsewhere in the file. The external lines appear, the
+/// edit stays unsaved, the status names the count, `u` undoes the merge.
+#[test]
+fn a_dirty_buffer_merges_an_external_change() {
+    let mut fx = fixture("merge");
+    let path = fx.dir.join("app.py");
+    fs::write(
+        &path,
+        "def a():\n    return 1\n\n\ndef b():\n    return 2\n",
+    )
+    .unwrap();
+    fx.tab.open_or_focus(path.clone());
+    poll_now(&mut fx.tab);
+    // Our edit: the last line.
+    feed(&mut fx.tab, "Gk$x");
+    let ours = "def a():\n    return 1\n\n\ndef b():\n    return \n";
+    assert_eq!(text(&fx.tab), ours);
+    // Theirs: an import at the top.
+    rewrite(
+        &path,
+        "import os\n\ndef a():\n    return 1\n\n\ndef b():\n    return 2\n",
+    );
+    assert!(poll_now(&mut fx.tab), "a merge asks for a redraw");
+    assert_eq!(
+        text(&fx.tab),
+        "import os\n\ndef a():\n    return 1\n\n\ndef b():\n    return \n"
+    );
+    assert_eq!(
+        status(&fx.tab),
+        "merged 1 change(s) from disk into app.py (u undoes)"
+    );
+    assert!(
+        fx.tab.active_buffer().unwrap().has_unsaved_changes(),
+        "our edit is still unsaved"
+    );
+    assert_eq!(
+        fx.tab.cursor().map(|c| c.0),
+        Some(7),
+        "the cursor stays on its line"
+    );
+    feed(&mut fx.tab, "u");
+    assert_eq!(
+        text(&fx.tab),
+        ours,
+        "u gives the buffer from before the merge back"
+    );
+    assert!(fx.tab.active_buffer().unwrap().has_unsaved_changes());
+}
+
+/// An overlapping change: the edits stay, the existing warning.
+#[test]
+fn an_overlapping_change_keeps_the_edits_and_warns() {
+    let mut fx = fixture("overlap");
+    let path = fx.dir.join("c.txt");
+    fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    fx.tab.open_or_focus(path.clone());
+    feed(&mut fx.tab, "jx");
+    assert_eq!(text(&fx.tab), "one\nwo\nthree\n");
+    rewrite(&path, "one\nTWO\nthree\n");
+    poll_now(&mut fx.tab);
+    assert_eq!(text(&fx.tab), "one\nwo\nthree\n");
+    assert_eq!(
+        status(&fx.tab),
+        "c.txt changed on disk: :e! reloads (your edits go), :w overwrites"
+    );
+}
+
+/// Bare `:e` is vim's: the file again when nothing is unsaved, else the
+/// way to choose.
+#[test]
+fn bare_e_reloads_a_clean_buffer_and_refuses_a_dirty_one() {
+    let mut fx = fixture("bare-e");
+    let path = fx.dir.join("d.txt");
+    fs::write(&path, "first\n").unwrap();
+    fx.tab.open_or_focus(path.clone());
+    // Changed before the once-a-second check got to it: `:e` reads it.
+    rewrite(&path, "second\n");
+    fx.tab.disk_check_at = Some(std::time::Instant::now());
+    feed(&mut fx.tab, ":e\n");
+    assert_eq!(text(&fx.tab), "second\n");
+    assert!(
+        status(&fx.tab).contains("reloaded from disk"),
+        "{}",
+        status(&fx.tab)
+    );
+    feed(&mut fx.tab, "x");
+    rewrite(&path, "third\n");
+    feed(&mut fx.tab, ":edit\n");
+    assert_eq!(text(&fx.tab), "econd\n", "the edits stay");
+    assert_eq!(
+        status(&fx.tab),
+        "d.txt has unsaved edits: :e! reloads, :w writes"
+    );
+    feed(&mut fx.tab, ":e!\n");
+    assert_eq!(text(&fx.tab), "third\n");
+}
+
+/// Two sessions with the file open and dirty in the shared store: the
+/// session whose check runs merges and publishes; the other gets the
+/// merged text through `sync_shared` and does not merge it again.
+#[test]
+fn a_second_session_gets_the_merge_once() {
+    let mut fx = fixture("two-merge");
+    let path = fx.dir.join("e.txt");
+    fs::write(&path, "1\n2\n3\n4\n5\n").unwrap();
+    fx.tab.open_or_focus(path.clone());
+    let mut other = new_tab(&fx.rt, &fx.dir, fx.docs.clone());
+    other.open_or_focus(path.clone());
+    other.disk_check_at = Some(std::time::Instant::now() + Duration::from_secs(3600));
+    feed(&mut fx.tab, "x");
+    assert!(other.poll());
+    assert_eq!(text(&other), "\n2\n3\n4\n5\n");
+    rewrite(&path, "1\n2\n3\n4\n5\n6\n");
+    poll_now(&mut fx.tab);
+    assert_eq!(text(&fx.tab), "\n2\n3\n4\n5\n6\n");
+    assert!(other.poll(), "the shared store's change is a redraw");
+    assert_eq!(text(&other), "\n2\n3\n4\n5\n6\n");
+    assert!(other.active_buffer().unwrap().has_unsaved_changes());
+    other.status = None;
+    poll_now(&mut other);
+    assert_eq!(
+        text(&other),
+        "\n2\n3\n4\n5\n6\n",
+        "not merged a second time"
+    );
+    assert_eq!(status(&other), "");
+}
+
+/// The cadence's cost: `check_disk_changes` with 20 open buffers whose
+/// files did not change (one `stat` each).
+/// `cargo test --release -p kludge-tab-editor check_disk_probe -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn check_disk_probe_twenty_unchanged_buffers() {
+    let mut fx = fixture("probe");
+    for i in 0..20 {
+        let p = fx.dir.join(format!("f{i}.rs"));
+        fs::write(&p, format!("fn f{i}() {{}}\n").repeat(500)).unwrap();
+        fx.tab.open_or_focus(p);
+    }
+    assert_eq!(fx.tab.buffers.len(), 20);
+    let runs = 2000u32;
+    let t0 = std::time::Instant::now();
+    for _ in 0..runs {
+        fx.tab.disk_check_at = None;
+        assert!(!fx.tab.check_disk_changes());
+    }
+    let per = t0.elapsed() / runs;
+    println!("PROBE check_disk_changes, 20 unchanged buffers: {per:?} per check (once a second)");
+}

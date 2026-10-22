@@ -51,6 +51,11 @@ pub struct DocEntry {
     pub version: u64,
     /// Whether the shared text differs from what's on disk.
     pub dirty: bool,
+    /// The file's text a dirty `text` was last merged with
+    /// (`Buffer::check_disk`): the baseline a view adopting the entry
+    /// takes, so it doesn't merge the same change again. `None` until a
+    /// merge, and again after a clean publish.
+    pub base: Option<String>,
 }
 
 /// Every document currently open in any session, keyed by path.
@@ -96,6 +101,7 @@ impl DocStore {
                     text: from_disk,
                     version: 1,
                     dirty: false,
+                    base: None,
                 };
                 self.docs.insert(path.to_path_buf(), entry.clone());
                 entry
@@ -117,6 +123,9 @@ impl DocStore {
                 entry.text.clear();
                 entry.text.push_str(text);
                 entry.dirty = dirty;
+                if !dirty {
+                    entry.base = None;
+                }
                 entry.version += 1;
                 entry.version
             }
@@ -125,6 +134,37 @@ impl DocStore {
                     text: text.to_string(),
                     version: 1,
                     dirty,
+                    base: None,
+                };
+                self.docs.insert(path.to_path_buf(), entry);
+                1
+            }
+        }
+    }
+
+    /// [`DocStore::publish`] after a merge with the file: `base` is the
+    /// file's text the merged `text` now differs from (kept only while
+    /// dirty). Returns the new version.
+    pub fn publish_merged(&mut self, path: &Path, text: &str, dirty: bool, base: &str) -> u64 {
+        let base = dirty.then(|| base.to_string());
+        match self.docs.get_mut(path) {
+            Some(entry) => {
+                if entry.text == text && entry.dirty == dirty && entry.base == base {
+                    return entry.version;
+                }
+                entry.text.clear();
+                entry.text.push_str(text);
+                entry.dirty = dirty;
+                entry.base = base;
+                entry.version += 1;
+                entry.version
+            }
+            None => {
+                let entry = DocEntry {
+                    text: text.to_string(),
+                    version: 1,
+                    dirty,
+                    base,
                 };
                 self.docs.insert(path.to_path_buf(), entry);
                 1
@@ -235,6 +275,23 @@ mod tests {
         let saved_v = s.publish(p, "y", false);
         assert!(saved_v > dirty_v, "dirty flag change must be observable");
         assert!(!s.snapshot(p).unwrap().dirty);
+    }
+
+    /// A merge's base rides with the dirty text and goes with a save.
+    #[test]
+    fn a_merge_base_is_kept_while_dirty() {
+        let mut s = store();
+        let p = Path::new("/tmp/a.rs");
+        s.open(p, "x".into());
+        let v1 = s.publish_merged(p, "merged", true, "disk2");
+        assert_eq!(s.snapshot(p).unwrap().base.as_deref(), Some("disk2"));
+        assert_eq!(s.publish_merged(p, "merged", true, "disk2"), v1, "no churn");
+        s.publish(p, "merged!", true);
+        assert_eq!(s.snapshot(p).unwrap().base.as_deref(), Some("disk2"));
+        let joined = s.open(p, "disk2".into());
+        assert_eq!(joined.base.as_deref(), Some("disk2"));
+        s.publish(p, "merged!", false);
+        assert_eq!(s.snapshot(p).unwrap().base, None);
     }
 
     #[test]

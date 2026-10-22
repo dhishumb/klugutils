@@ -110,8 +110,8 @@ fn an_unchanged_stat_reads_nothing() {
     assert_eq!(b.text(), "one\n", "the file was not read");
 }
 
-/// Unsaved edits survive a change on disk (reported once); `:e!` then
-/// takes the file's text and drops them.
+/// Unsaved edits survive a change on disk where they are (reported
+/// once); `:e!` then takes the file's text and drops them.
 #[test]
 fn a_dirty_buffer_keeps_its_edits_and_e_bang_reloads() {
     let e = env("dirty");
@@ -119,16 +119,108 @@ fn a_dirty_buffer_keeps_its_edits_and_e_bang_reloads() {
     feed(&mut b, "x");
     assert!(b.has_unsaved_changes());
     let edited = b.text();
-    rewrite(&path, "alpha\nbeta\ngamma\n", 2);
+    // Their change touches our edited row: nothing merged.
+    rewrite(&path, "ALPHA\nbeta\ngamma\n", 2);
     assert_eq!(b.check_disk(), DiskChange::ChangedWhileDirty);
     assert_eq!(b.text(), edited);
     assert_eq!(b.check_disk(), DiskChange::None, "reported once");
     feed(&mut b, ":e!\n");
-    assert_eq!(b.text(), "alpha\nbeta\ngamma\n");
+    assert_eq!(b.text(), "ALPHA\nbeta\ngamma\n");
     assert!(!b.has_unsaved_changes());
     let status = b.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
     assert!(status.contains("reloaded"), "{status}");
     assert_eq!(b.check_disk(), DiskChange::None);
+}
+
+/// The owner's case: a dirty buffer whose file another program changed
+/// elsewhere. Their lines arrive, ours stay unsaved, the cursor stays on
+/// its line, and `u` gives the buffer from before the merge back.
+#[test]
+fn a_dirty_buffer_merges_changes_clear_of_its_edits() {
+    let e = env("merge");
+    let (path, mut b) = open(&e, "a.py", "a = 1\nb = 2\nc = 3\nd = 4\n", None);
+    b.editor.cursor = edtui::Index2::new(3, 0);
+    feed(&mut b, "x");
+    assert_eq!(b.text(), "a = 1\nb = 2\nc = 3\n = 4\n");
+    rewrite(&path, "import os\na = 1\nb = 2\nc = 3\nd = 4\n", 2);
+    assert_eq!(b.check_disk(), DiskChange::Merged(1));
+    assert_eq!(b.text(), "import os\na = 1\nb = 2\nc = 3\n = 4\n");
+    assert!(b.has_unsaved_changes(), "our edit is still unsaved");
+    assert_eq!(b.editor.cursor.row, 4, "the cursor stays on its line");
+    assert_eq!(b.check_disk(), DiskChange::None, "reported once");
+    feed(&mut b, "u");
+    assert_eq!(
+        b.text(),
+        "a = 1\nb = 2\nc = 3\n = 4\n",
+        "u undoes the merge"
+    );
+    assert!(b.has_unsaved_changes());
+    // Redo, then `:w` writes both; the file is the baseline again.
+    feed(&mut b, "U:w\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "import os\na = 1\nb = 2\nc = 3\n = 4\n"
+    );
+    assert!(!b.has_unsaved_changes());
+    assert_eq!(b.check_disk(), DiskChange::None);
+}
+
+/// A CRLF file: the buffer holds `\n`, the merge compares line by line,
+/// not line ending by line ending.
+#[test]
+fn a_crlf_file_merges_line_by_line() {
+    let e = env("crlf");
+    let (path, mut b) = open(&e, "a.txt", "one\r\ntwo\r\nthree\r\nfour\r\n", None);
+    feed(&mut b, "x");
+    assert_eq!(b.text(), "ne\ntwo\nthree\nfour\n");
+    rewrite(&path, "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n", 2);
+    assert_eq!(b.check_disk(), DiskChange::Merged(1));
+    assert_eq!(b.text(), "ne\ntwo\nthree\nfour\nfive\n");
+    // Only the line endings rewritten: nothing to merge, nothing said.
+    rewrite(&path, "one\ntwo\nthree\nfour\nfive\n", 2);
+    assert_eq!(b.check_disk(), DiskChange::None);
+    assert_eq!(b.text(), "ne\ntwo\nthree\nfour\nfive\n");
+    assert!(b.has_unsaved_changes());
+}
+
+/// Two views of one dirty document: the one that checks first merges and
+/// publishes; the other adopts the merged text and its base, so its own
+/// check finds nothing left to merge (no change taken twice). A view
+/// opened afterwards joins with the same base.
+#[test]
+fn a_second_view_takes_the_merge_once() {
+    let e = env("merge-shared");
+    let docs = crate::new_shared_docs();
+    let (path, mut a) = open(&e, "a.txt", "1\n2\n3\n4\n5\n", Some(docs.clone()));
+    let mut b = Buffer::open(&e.lsp, path.clone(), Some(docs.clone())).unwrap();
+    feed(&mut a, "x");
+    assert!(b.sync_shared());
+    assert_eq!(b.text(), "\n2\n3\n4\n5\n");
+    rewrite(&path, "1\n2\n3\n4\n5\n6\n", 2);
+    assert_eq!(a.check_disk(), DiskChange::Merged(1));
+    assert!(b.sync_shared());
+    assert_eq!(b.text(), "\n2\n3\n4\n5\n6\n");
+    assert_eq!(
+        b.original_text, "1\n2\n3\n4\n5\n6\n",
+        "the merge's base came along"
+    );
+    assert!(b.has_unsaved_changes());
+    assert_eq!(
+        b.check_disk(),
+        DiskChange::None,
+        "the merge is not taken twice"
+    );
+    assert_eq!(b.text(), "\n2\n3\n4\n5\n6\n");
+    let mut c = Buffer::open(&e.lsp, path.clone(), Some(docs.clone())).unwrap();
+    assert_eq!(c.text(), "\n2\n3\n4\n5\n6\n");
+    assert_eq!(c.original_text, "1\n2\n3\n4\n5\n6\n");
+    assert_eq!(c.check_disk(), DiskChange::None);
+    assert_eq!(c.text(), "\n2\n3\n4\n5\n6\n");
+    // The file moved on before a view joins: its first check merges it.
+    rewrite(&path, "1\n2\n3\n4\n5\n6\n7\n", 2);
+    let mut d = Buffer::open(&e.lsp, path.clone(), Some(docs)).unwrap();
+    assert_eq!(d.check_disk(), DiskChange::Merged(1));
+    assert_eq!(d.text(), "\n2\n3\n4\n5\n6\n7\n");
 }
 
 /// Our own `:w` is not a change on disk, nor is a touch.

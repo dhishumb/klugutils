@@ -176,6 +176,7 @@ daily::Extras`. The logic lives in pure modules with their own tests;
 | `marks.rs`, `jumps.rs`, `macros.rs` | local marks (shifted by `changed_rows` on each text change), `MarkRequest` for `A-Z` (the host keeps those), `JumpList<L>` (back / forward / dedupe per line / cap), `MacroRecorder` |
 | `block.rs` | `Block` (anchor + `$`), `Rect`, `yank` / `delete` / `insert` on rectangles |
 | `edits.rs` | `CharEdit` + `apply`, `from_lsp` (UTF-16), `replace_rows` / `search_regex` (project replace) |
+| `merge3.rs` | `merge3(base, ours, theirs) -> Merge3::{Clean(text, applied), Conflict { ours_hunks, theirs_hunks }}`: the line-level three-way merge a dirty buffer runs with its changed file (`similar` line diffs; the rule is under "Following the disk"); `map_row(from, to, row)` (where a row's line went) |
 
 Wiring, in `buffer.rs`:
 
@@ -506,7 +507,7 @@ objects are the multi-line kludge ones.
 ## Shared documents (daemon)
 
 Under the daemon the same file can be open in several sessions.
-`src/shared.rs` holds one `DocEntry { text, version, dirty }` per path,
+`src/shared.rs` holds one `DocEntry { text, version, dirty, base }` per path,
 shared by every session; each view keeps its own `EditorState`, so
 **cursor, mode and selection stay per-view** while the text is common.
 
@@ -540,16 +541,56 @@ records the new stamp and reads the file: the same text as
 `original_text` (or its save-rules form: a touch, our own `:w`) is
 `None`; a clean buffer adopts it (`adopt_text`: cursor kept and
 clamped, folds / LSP; `original_text`, `dirty = false`, published clean
-so other sessions pull it); a dirty one keeps its text
-(`ChangedWhileDirty`); a vanished file is `Deleted` (text kept). Each
-change is reported once. `follows_disk()`: not scratch, host-persisted
-or read-only. `reload_from_disk()` is `:e!` / `:edit!` (was a `$EDITOR`
-hand-off, which `:open` keeps). The host calls `check_disk` from
-`Tab::poll` (the Editor once a second). Tests: `disk_tests` (clean
-follows with the cursor kept; an unchanged stat reads nothing - new
-same-length text under the old mtime stays unseen; dirty kept then
-`:e!`; our own write and a touch; deleted then recreated; a second view
-pulls the reload; scratch / host-persisted follow nothing).
+so other sessions pull it); a dirty one merges (`merge_disk`, below) or
+keeps its text (`ChangedWhileDirty`); a vanished file is `Deleted` (text
+kept). Each change is reported once. `follows_disk()`: not scratch,
+host-persisted or read-only. `reload_from_disk()` is `:e!` / `:edit!`
+(was a `$EDITOR` hand-off, which `:open` keeps); the Editor's bare `:e`
+calls it on a clean buffer. The host calls `check_disk` from
+`Tab::poll` (the Editor once a second; no other host calls it).
+
+**A dirty buffer merges (`merge_disk`, `src/merge3.rs`, 5.6).** Base =
+`original_text`, ours = the buffer, theirs = the file, all three in the
+buffer's line form (`buffer_form`: `\r\n` read as `\n`, as
+`Lines::from` does, so a CRLF file merges line by line; a final newline
+is part of its line). `merge3` diffs base -> ours and base -> theirs
+by lines (`similar`, Myers, a 250 ms deadline per diff - past it the
+diff is coarser, so more conflicts, never a wrong merge); a hunk is a
+replaced range of base lines (an insert: an empty range; a delete next
+to an insert is one hunk). A theirs hunk equal to an ours hunk (same
+range, same lines) is dropped (both sides made the fix; not counted). A
+remaining theirs hunk is clear when no ours hunk is within one line -
+at least one untouched base line between them; touching is overlap.
+**All or nothing**: every theirs hunk clear -> `Clean(base with both
+sides' hunks applied, n)`, else `Conflict` and nothing changes. Clean
+with `n > 0`: `capture_undo` then `adopt_text(merged)` (one undo step:
+`u` gives the pre-merge buffer back; folds on the changed rows open;
+the cursor row follows its line, `map_row`), `original_text` = the file
+text (raw), `dirty` = merged differs from the file, published with
+`DocStore::publish_merged` (the file text as the entry's `base`) ->
+`DiskChange::Merged(n)`. `n == 0` (all theirs already ours, or only the
+line endings moved): the new baseline, `None`. `DocEntry::base`: kept
+while the entry is dirty, cleared by a clean publish; `sync_shared`
+adopting a dirty entry with a base takes it as `original_text`, and
+`Buffer::open` joining one does too (no stamp when the file has moved
+past the base, so its first check merges the rest) - so a second view
+never merges the same change again. Measured (release): `merge3` on 10k
+lines, 3 hunks a side, 3.5-4.9 ms; `map_row` on the same 2.4 ms
+(`merge3::tests::merge3_probe_ten_thousand_lines`, `#[ignore]`).
+
+Tests: `disk_tests` (clean follows with the cursor kept; an unchanged
+stat reads nothing - new same-length text under the old mtime stays
+unseen; an overlapping change kept then `:e!`; a change clear of the
+edit merged, the cursor on its line, `u` undoes, `U` + `:w`; a CRLF
+file merges, a line-ending-only rewrite is nothing; a second view takes
+the merge and its base once, a later joiner too, and merges what the
+file did since; our own write and a touch; deleted then recreated; a
+second view pulls the reload; scratch / host-persisted follow nothing),
+`merge3::tests` (theirs above / below / between ours, several hunks a
+side, the same edit both sides, overlap / touching / same-point
+inserts, one line between, appends while ours edits the top, a deleted
+block, a missing final newline, empty texts, `map_row`),
+`shared::tests::a_merge_base_is_kept_while_dirty`.
 
 **Why not share the whole `Buffer`?** `edtui::EditorState` holds an
 `Rc<RefCell<dyn ClipboardTrait>>` and so is `!Send` — it can't cross the

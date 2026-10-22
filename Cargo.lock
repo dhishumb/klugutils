@@ -3548,6 +3548,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "similar",
  "syntect",
  "tokio",
  "two-face",
