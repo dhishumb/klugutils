@@ -517,8 +517,9 @@ leader again opens the tab group (a third press opens the session
 switcher - not yet inside an editor buffer, whose own leader keeps the
 group); anything
 else means the leader was not a chord, so the shell replays one leader
-keystroke to the tab and then handles the key - harmless, since no tab
-binds Space. No opt-out is needed.
+keystroke to the tab and then hands the key to the tab too (never to a
+shell built-in) - harmless, since no tab binds Space. No opt-out is
+needed.
 
 Pause with a prefix pending and the **which-key sheet** opens over the
 bottom of the tab after `[editor] which_key_delay_ms` (300 ms; `0`
@@ -610,8 +611,9 @@ them, generalised. Check these before claiming daemon code works.
 - **The chord prefix is speculative — don't reintroduce a reservation
   opt-out.** `Tab::reserves_key` was removed in v3.0: the shell can't
   know a second key is coming, so it arms a pending state, and on any
-  non-chord key replays one leader keystroke to the tab before handling
-  that key. Tabs bind the bare key normally - except `Space`, which no
+  non-chord key replays one leader keystroke to the tab and then hands
+  the key to the tab too - never to a shell built-in (`Space !` used to
+  suspend kludge to `$SHELL`; v5.8.0). Tabs bind the bare key normally - except `Space`, which no
   tab binds (the guard `no_bare_space_bindings`). A tab that captures
   input without typing must answer `Tab::allows_leader`, or the global
   chords go dead there; a tab that owns the leader itself (the editor,

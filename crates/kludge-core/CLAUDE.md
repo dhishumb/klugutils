@@ -1352,7 +1352,16 @@ safe globals: for a tab that doesn't capture input, and for one that
 does but `allows_leader()` (then every other key - `q`, digits, `Tab`,
 a replayed leader - goes to the tab, not the shell's built-ins).
 `Global(chord)` -> `run_global_chord`; `Replay(leader, key)` hands the
-tab the leader keystroke, then the key goes on; `Esc` cancels. The
+tab the leader keystroke, then the key - to the tab only, never to a
+shell built-in (`Space !` used to suspend kludge to `$SHELL`; a pinned
+sheet's `Pass` is the same); `Esc` cancels. **Esc always gives the keys
+back to something on screen**: `App::normalize_focus` runs before and
+after every event - a chat or terminal focus on a pane not drawn is
+dropped, a maximized chat or terminal without the keys collapses /
+hides; tab popups lay out inside their own `area` (the Git commit
+editor sat behind the chat pane). Guard: `app_escape_tests.rs` (the
+sweep: `Space` + every key from every tab state, 8,932 sequences, each
+ending with the keys on something drawn). The
 editor owns its own leader in a buffer and posts the same actions
 (`GlobalChord::action`). `handle_paste` replays a typed pending leader
 first (`Leader::take`). `toggle_which_key` (`keys`) arms the shell's
@@ -1509,3 +1518,20 @@ the shared runtime: `SCAN` pages of 1000 until done or 10 000 keys,
 `GET` / `HGET` (lossy UTF-8), `TYPE`. Errors are `valkey <conn>: <why>`,
 a URL's password masked. Test:
 `valkey_reader::tests::an_alias_or_a_url_resolves_and_an_unknown_alias_is_named`.
+
+## App tests run on a sandboxed session
+
+Every App test builds its session from `test_support::sandboxed_ctx`
+(`SessionCtx::with_base_env`): `PATH` is `$TMPDIR/kludge-test-sandbox/bin`
+with links to a whitelist of harmless tools (git, sh, python3, rg,
+coreutils...) and no `open` / `xdg-open` / editor / `osascript`;
+`EDITOR`, `VISUAL` and `SHELL` are a no-op script; the profile's own
+env keys win, so a test that needs a program puts a fake one on the
+profile's `PATH` (the markdown tests' `fake_bin`). Why: a key sweep in
+Oct 2026 pressed the Files tab's `o` on test files and the real `open`
+put twelve TextEdit windows on the owner's monitor. Every spawn site
+for a user-facing command applies `ctx.child_env()` (the Files `o` did
+not); the test `the_sweep_cannot_reach_the_real_os_opener` proves the
+sandbox holds. Spawns that still read the process `PATH` on purpose:
+LSP / ACP servers (shared), `rg` in the search, `git` in the update
+check, kludge-dap's `which` / `xcrun` / `npm`.

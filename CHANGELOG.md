@@ -6,6 +6,176 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.8.0] — 2026-10-22
+
+**5.8.0** (minor): the second work bug round. The markdown viewer runs
+on your terminal (it was started on the server with no tty, so `mdx`
+never showed), the editor's explorer keeps the keys when the last buffer
+closes, a token preset on an HTTP folder or collection reaches the
+requests inheriting auth, the Valkey `R` refreshes one level and keeps
+your place, and the bottom-of-screen text inputs always give the keys
+back on `Esc`.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.8.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.**
+
+### Fixed
+
+- **Markdown viewer** (`kludge-buffer`, Editor `:preview!` / `<leader>
+  m o`, Files `O`, Notes `O`): `[ui] markdown_viewer` (default `mdx`, a
+  terminal viewer) was spawned detached on the server with null stdio -
+  nothing could draw, while the status said `opened x.md in mdx`. A
+  terminal viewer now runs through `TabAction::SuspendAndRun`: the TUI
+  steps aside, the viewer takes your terminal, kludge comes back when it
+  exits (`<viewer> exited with an error` when it did). The OS opener
+  (an empty value, the fallback when the viewer is not on PATH, or a
+  viewer whose first word is `open` / `xdg-open`, e.g. `open -a Typora`)
+  still starts detached. `markdown::resolve_viewer` / `open_external`
+  replace `launch_external`; the Notes temp file is written on the key
+  press.
+- **Editor explorer** (`kludge-tab-editor`): closing the last buffer
+  (`:q`, `:bd`, `:wq`, their `!` forms, `:close`, the tree's `d`) with
+  the explorer open left the tab with the explorer drawn and nothing
+  holding the keys - only `<leader> e` twice recovered. With no buffer
+  open the explorer now takes the keys (`explorer_takes_empty`); `Esc`
+  and `<leader> l` keep them there, `<leader> h` focuses it, `Enter`
+  opens a file as before. Here: `explorer sidebar (no buffer open)`.
+  Tests: `explorer_focus_tests.rs`.
+- **HTTP token presets on a folder / collection** (`kludge-tab-http`):
+  three gaps. A request with `Inherit` auth took the folder's auth but
+  the send job read the request's own (empty) preset, so no token was
+  fetched or sent; a preset-only auth (`None` + preset) did not count as
+  set (`Auth::is_unset`), so it was dropped on save and skipped by the
+  inheritance walk; the `e` settings text could not express one. Now
+  `job_for` takes the preset of the effective auth (the tab's send, the
+  runner and `kludge http run` all go through it), a preset is an auth,
+  the settings text carries `kludge:oauth_preset: <PREFIX>` inside its
+  `auth` block (Bruno import / export keep it; Bruno reads only `mode`),
+  the Postman export still writes no auth for a preset-only level. The
+  Auth tab's `Inherit` view shows `inherits token preset JWT from folder
+  flow`; `f` / `o` fetch / clear the inherited preset's token, the
+  status names the origin (`preset JWT from folder flow: token fetched
+  (exp in 59m)`); the request's own preset still wins. Measured: an
+  inheriting request's poll 8.1 us (own preset 6.2 us, unchanged).
+
+### Added
+
+- **HTTP providers** (`kludge-tab-http`, `kludge-tab-api`, `kludge-core`,
+  `kludge-config`): the `runprovider` APIs as saved requests. A
+  `[ ] providers` checkbox block sits above the collections tree (`k`
+  from the tree's first row reaches it); `m` / `Enter` toggles it on
+  and lists the providers from Valkey - `SCAN <prefix>*` over the
+  connection `[http.providers] valkey` names (a Cloud Valkey connection
+  alias, or a `redis[s]://` URL) - one row per name (the text after the
+  prefix up to the next `:` / `/`), `[x]` when a request of that name
+  is already in the `providers` collection, `[ ]` when not. `Enter` on
+  an unsaved one reads its schema (the `schema` field of the provider's
+  hash, else the `<key>:schema` / `<key>/schema` string key), saves a
+  `POST <url>` request with the body `{"input": <sample with every
+  string blanked>, "providername": "<name>"}` (keys and order kept, the
+  sample itself in the request's Docs) and opens it; a saved one opens
+  with no Valkey read. `r` lists again. Every request in the collection
+  carries the header `security_context: {{security_context}}` through
+  the collection's headers; the variable's value is `[http.providers]
+  security_context` (a `'''` multi-line literal in the config document,
+  synced into the collection on each config change and toggle), and a
+  request overrides it by setting the header on itself. `kludge http
+  run providers` resolves the variable from the config too. The HTTP
+  crate reaches Valkey through `kludge_tab_api::ValkeyReader`,
+  implemented in kludge-core over the Cloud hub's pool (the slim build
+  says `needs the Cloud addon`). Config:
+  ```toml
+  [http.providers]
+  url = "https://.../runprovider"
+  valkey = "dev-cache"
+  prefix = "adaptv2:dev:"
+  security_context = '''
+  {...}'''
+  ```
+  Measured (release): a 200 KB `security_context` parses in 0.7 ms, the
+  Settings grid opens on it in 1.4 ms (the row cut with `...`), the HTTP
+  tab renders with it in 0.4 ms; the 20 kept config versions cost up to
+  4 MB of history for such a value.
+
+### Changed
+
+- **Valkey `R` keeps your place** (`kludge-tab-cloud`). The reset he
+  saw: a connection picked from the profile's `[aws]` rows is never in
+  the stored `cloud/valkey` list, so every connection re-read (`R` on
+  the left pane, or a CLI / other-session write moving the generation)
+  took it for gone, reconnected to the profile's own connection and
+  reset the whole view (`merge_conns`). Fixed, and `R` now refreshes
+  one level and never moves the focus, a cursor, `top`, a filter, the
+  pattern, the expanded nodes or the open value:
+  - keys pane: the pattern SCANned again, badges marked stale and kept
+    drawn until re-read (no blanking), the cursor back on its key by
+    name, value-search hits carried over by key, the open value re-read
+    in place; the tree follows the listing (gone keys leave `seen` and
+    the counts once the listing is complete; a cursor on a gone node
+    goes to the row it merged into, else its parent);
+  - detail: the value re-read in place with the `.` path filter, the
+    row filter, a zoomed row (by field / index / id / member), the
+    search, cursor, folds, selection and full size re-applied; a gone
+    row says `<field>: gone from the value`, a gone path keeps the
+    filter and says so, a gone key titles `(key gone)`. No `loading`
+    detail ever replaces a shown value;
+  - left pane: connections and profile re-read, then the keys level; an
+    unchanged read does nothing else.
+  The watch tick runs the same two levels. Here tables and
+  `docs/guides/cloud.md` ("Refreshing") say so. Measured: the tree
+  following a 10k-key re-listing with 1000 gone / 1000 new costs
+  3.7 ms (was 2.8 ms without the pruning).
+
+- **Esc always gives the keys back to something on screen**
+  (`kludge-core`, `kludge-tab-git`, `kludge-buffer`). A sweep of
+  `Space` + every key from every tab state (8,932 sequences,
+  `app_escape_tests.rs`) found the state he killed the process over,
+  and two more:
+  - `Space !` (any tab not typing; also after `Space Space` or with the
+    which-key sheet open) suspended kludge to `$SHELL` on the normal
+    screen: a prompt at the bottom that took text and no kludge key.
+    After a non-chord key the shell replayed the leader to the tab and
+    then ran its own built-in for the key (`! q ~ \ `` ` `` Tab`). Now a
+    non-chord key goes to the tab only, as the sheet's footer says. The
+    real `!` prints `kludge is suspended: this is a shell. Type exit (or
+    press Ctrl-D) to go back to kludge.` first.
+  - `Esc` in a maximized chat left the keys on the hidden tab beneath
+    it; the chat never closed. `App::normalize_focus` runs before and
+    after every event: a chat / terminal focus on a pane not drawn is
+    dropped, a maximized chat or terminal without the keys collapses /
+    hides, so whatever has the keys is on screen. Showing the terminal
+    drops a maximized chat to normal size.
+  - Git popups (commit / amend / PR editors, forms, dropdowns) were laid
+    out against the whole frame, so with the chat shown the commit
+    editor's footer (`:q! abort`) sat behind the chat pane. They lay out
+    inside the tab's area now.
+  - A crash, not a stuck state: `F2`, `F6`-`F8`, `F12`, `S-Tab` or
+    `Insert` reaching a vim buffer hit an `unimplemented!()` in edtui
+    and ended the session. Such keys are ignored (`edtui_knows`).
+  Guard: the sweep runs every App test session on a sandboxed `PATH`
+  (`test_support::sandboxed_ctx`: whitelisted tools only, no-op
+  `EDITOR` / `VISUAL` / `SHELL`), so no test reaches `open`, an editor
+  or `mdx` - the Files tab's `o` (open with the OS) now applies the
+  child env instead of the process `PATH`, which is what had put the
+  tests' files in TextEdit windows.
+
+### Known
+
+- WebSocket sends apply no auth (own, inherited or preset) - predates
+  this release.
+- The HTTP `e` settings editor writes a folder's own OAuth2 auth back as
+  `none` (`bru_mode`); a preset survives it.
+- An inherited preset cannot be switched off for one request except by
+  changing that request's auth kind.
+- Valkey `R` and the watch re-list the first SCAN page (1000 keys) and
+  the first 200 rows of a typed value: a cursor further down lands on
+  the last row re-read, and the tree prunes only once the listing is
+  complete (page to the end). `R` with a page in flight does not wait
+  for it (as before). Removing the `[aws]` row in use shows `no longer
+  listed` rather than falling back (as before).
+
 ## [5.7.0] — 2026-10-21
 
 **5.7.0** (minor): what you look at follows what changes under it. A
