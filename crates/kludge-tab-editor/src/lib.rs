@@ -884,6 +884,13 @@ impl EditorTab {
         self.status = Some((msg, kind));
     }
 
+    /// Yanks, deletes and puts of the buffers opened from now on go to
+    /// `regs` (tests: an in-memory store, never the user's clipboard).
+    #[doc(hidden)]
+    pub fn set_registers(&mut self, regs: Registers) {
+        self.registers = regs;
+    }
+
     /// What every buffer this tab opens gets: the shared registers and the
     /// `[editor]` editing aids.
     fn prep_buffer(&self, buf: &mut Buffer) {

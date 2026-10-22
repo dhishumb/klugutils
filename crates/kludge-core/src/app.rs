@@ -1889,7 +1889,7 @@ impl App {
                         match result {
                             Ok(env) => {
                                 let env = env.unwrap_or_default();
-                                changed = env != self.ctx.child_env();
+                                changed = env != self.ctx.profile_env();
                                 self.ctx.set_child_env(env);
                             }
                             Err(e) => eprintln!("kludge: profile `{name}` env: {e}"),
@@ -2331,8 +2331,10 @@ impl App {
     /// keeps one clock and one wake-up for both chord owners — the
     /// shell's own `leader_pending` and whatever the active tab reports.
     fn handle_event(&mut self, evt: &Event) {
+        self.normalize_focus();
         let before = self.which_key_pending().map(|s| s.level);
         self.handle_event_inner(evt);
+        self.normalize_focus();
         let after = self.which_key_pending();
         match wk_transition(before.as_deref(), after.as_ref()) {
             WkOp::Clear => self.which_key.clear(),
@@ -2484,8 +2486,16 @@ impl App {
         // The leader is speculative: pressing it arms the pending state
         // and the next key decides. A chord key acts; `Esc` cancels; any
         // other key means the leader was not a chord prefix, so it is
-        // replayed to the tab and the key is handled normally. No tab
-        // binds a bare Space, so the replay is invisible today.
+        // replayed to the tab and then the key goes to the tab - only
+        // the tab, as the sheet's footer says ("other key goes to the
+        // tab"), never the shell's plain built-ins below. A mistyped
+        // chord must not leave kludge: `Space !` used to suspend to
+        // `$SHELL`, where no `Esc` reaches kludge, and `Space q` asked to
+        // quit (`escape_tests`). No tab binds a bare Space,
+        // so the replayed leader is invisible today. A sheet pinned by
+        // `keys` (a synthetic leader, nothing typed to replay) hands a
+        // non-chord key to the tab the same way.
+        let synthetic = self.leader.is_synthetic();
         match self.leader.feed(key) {
             LeaderOutcome::Consumed => return,
             LeaderOutcome::Global(chord) => {
@@ -2494,6 +2504,12 @@ impl App {
             }
             LeaderOutcome::Replay(leader, _) => {
                 self.tabs[self.active].handle_event(&Event::Key(leader));
+                self.tabs[self.active].handle_event(evt);
+                return;
+            }
+            LeaderOutcome::Pass if synthetic => {
+                self.tabs[self.active].handle_event(evt);
+                return;
             }
             LeaderOutcome::Pass => {}
         }
@@ -2798,6 +2814,65 @@ impl App {
         }
     }
 
+    /// What is on screen to take the keys, by the same rules
+    /// [`App::render`] lays it out: `(terminal, chat, tab)`. A maximized
+    /// terminal or chat covers the tab.
+    fn drawn(&self) -> (bool, bool, bool) {
+        let term_visible = self.terminal.is_some() && self.terminal_state != TerminalState::Hidden;
+        let term_max = term_visible && self.terminal_state == TerminalState::Maximized;
+        let chat_max = !term_max && self.chat_state == ChatState::Maximized;
+        let term_drawn = term_max || (term_visible && !chat_max);
+        let chat_drawn = chat_max || (!term_visible && self.chat_state == ChatState::Normal);
+        (term_drawn, chat_drawn, !term_max && !chat_max)
+    }
+
+    /// What holds the keys without being on screen, if anything: chat
+    /// focus with the chat not drawn, terminal focus with the terminal
+    /// not drawn, or the tab with a maximized chat / terminal over it.
+    #[cfg(test)]
+    pub(crate) fn focus_not_drawn(&self) -> Option<&'static str> {
+        let (term_drawn, chat_drawn, tab_drawn) = self.drawn();
+        if self.term_focused && !term_drawn {
+            return Some("term_focused with the terminal not drawn");
+        }
+        if self.chat_focused && !chat_drawn {
+            return Some("chat_focused with the chat not drawn");
+        }
+        if !self.term_focused && !self.chat_focused && !tab_drawn {
+            return Some("the tab has the keys under a maximized chat / terminal");
+        }
+        None
+    }
+
+    /// The keys never go to something the screen doesn't show. Run
+    /// before every event (whatever left the state - a key, a tab's
+    /// action, a restore) and after it (so the frame drawn next shows
+    /// where the keys are): a chat or terminal focus whose pane is not
+    /// drawn is dropped, and a maximized chat or terminal without the
+    /// keys leaves the screen (collapsed / hidden - what `Esc` does to
+    /// the terminal), so the tab that has them is in view. The last one
+    /// is the stuck state of the escape sweep (`escape_tests`): `Esc` in
+    /// a maximized chat used to leave it maximized over the tab with the
+    /// keys on that hidden tab - every further `Esc` went to a tab nobody
+    /// could see, and the chat never went away; only `<leader> c` did.
+    fn normalize_focus(&mut self) {
+        let (term_drawn, chat_drawn, tab_drawn) = self.drawn();
+        if self.term_focused && !term_drawn {
+            self.term_focused = false;
+        }
+        if self.chat_focused && !chat_drawn {
+            self.chat_focused = false;
+        }
+        if !self.term_focused && !self.chat_focused && !tab_drawn {
+            if self.terminal_state == TerminalState::Maximized {
+                self.terminal_state = TerminalState::Hidden;
+            }
+            if self.chat_state == ChatState::Maximized {
+                self.chat_state = ChatState::Collapsed;
+            }
+        }
+    }
+
     fn cycle_terminal_state(&mut self) {
         if self.terminal.is_none() {
             match TerminalPane::spawn(14, 80, &self.ctx) {
@@ -2807,6 +2882,7 @@ impl App {
             self.terminal_state = TerminalState::Normal;
             self.term_focused = true;
             self.chat_focused = false;
+            self.terminal_over_chat();
             return;
         }
         self.terminal_state = match self.terminal_state {
@@ -2825,6 +2901,16 @@ impl App {
                 TerminalState::Hidden
             }
         };
+        self.terminal_over_chat();
+    }
+
+    /// Showing the terminal takes the slot back from a maximized chat,
+    /// as showing the chat hides the terminal: a maximized chat draws
+    /// over a normal-size terminal, which then had the keys unseen.
+    fn terminal_over_chat(&mut self) {
+        if self.terminal_state != TerminalState::Hidden && self.chat_state == ChatState::Maximized {
+            self.chat_state = ChatState::Normal;
+        }
     }
 }
 
@@ -3677,7 +3763,67 @@ pub(crate) mod test_support {
 
     /// One session over `services`, launched from `cwd`.
     pub(crate) fn test_app(services: Arc<Services>, cwd: std::path::PathBuf) -> App {
-        App::new_session(services, Picker::halfblocks(), SessionCtx::new(cwd, "sh".into()))
+        App::new_session(services, Picker::halfblocks(), sandboxed_ctx(cwd))
+    }
+
+    /// The `SessionCtx` every App test runs under: its children get a
+    /// sandboxed `PATH` (a directory of links to the few harmless tools
+    /// tests use - git, sh, python3, rg ...) and `EDITOR` / `VISUAL` /
+    /// `SHELL` set to a no-op script there. No key a test presses can
+    /// start a real program: no `open` / `xdg-open` (the Files tab's `o`,
+    /// a markdown viewer's OS opener used to open TextEdit windows), no
+    /// `$EDITOR`. A test that needs a program puts a fake one on the
+    /// profile's `PATH` (the profile's part wins over this one).
+    pub(crate) fn sandboxed_ctx(cwd: std::path::PathBuf) -> SessionCtx {
+        SessionCtx::with_base_env(cwd, "sh".into(), sandbox_env().to_vec())
+    }
+
+    /// The tools an App test may run, linked into the sandbox `PATH`.
+    const SANDBOX_TOOLS: &[&str] = &[
+        "git", "sh", "bash", "python3", "rg", "grep", "env", "cat", "ls", "sleep", "true", "false",
+        "echo", "printf", "sed", "awk", "tr", "head", "tail", "wc", "mkdir", "rm", "cp", "mv",
+        "touch", "dirname", "basename", "uname", "sort", "cut", "find", "date", "node", "npm",
+        "tee", "xargs", "which", "test", "expr", "id", "printenv",
+    ];
+
+    fn sandbox_env() -> &'static [(String, String)] {
+        static ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+        ENV.get_or_init(|| {
+            // One per user, shared by test processes (links and the script
+            // are made once; nothing else is ever written there).
+            let dir = std::env::temp_dir().join("kludge-test-sandbox");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).expect("sandbox dir");
+            let real = std::env::var_os("PATH").unwrap_or_default();
+            for tool in SANDBOX_TOOLS {
+                let link = bin.join(tool);
+                if link.exists() {
+                    continue;
+                }
+                if let Some(found) = std::env::split_paths(&real)
+                    .map(|d| d.join(tool))
+                    .find(|p| p.is_file())
+                {
+                    let _ = std::os::unix::fs::symlink(found, &link);
+                }
+            }
+            // `$EDITOR` / `$VISUAL` / `$SHELL`: exits at once, does nothing.
+            let noop = dir.join("noop");
+            if !noop.exists() {
+                use std::os::unix::fs::PermissionsExt;
+                let tmp = dir.join(format!("noop.{}", std::process::id()));
+                std::fs::write(&tmp, "#!/bin/sh\nexit 0\n").expect("noop script");
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::rename(&tmp, &noop);
+            }
+            let noop = noop.display().to_string();
+            vec![
+                ("PATH".into(), bin.display().to_string()),
+                ("EDITOR".into(), noop.clone()),
+                ("VISUAL".into(), noop.clone()),
+                ("SHELL".into(), noop),
+            ]
+        })
     }
 
     pub(crate) fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
@@ -7200,8 +7346,16 @@ mod follow_root_tests {
         let mut app = test_app(test_services(), dir.clone());
         let git_tab = *app.roles.get(&TabRole::Git).unwrap();
         app.set_active(app.roles[&TabRole::Explorer]);
-        // Quiet baseline, so a `true` below can only be the Git tab's.
-        assert!(!app.poll_async(), "nothing else owes a redraw");
+        // A quiet start. Drained, not asserted: the Files tab's poll
+        // follows the process-wide bookmark generation, which another
+        // test's `b{a-z}` moves at any time (the escape sweep presses it).
+        // What this test proves is the snapshot below: the results merged
+        // with no key and no render. 50 polls is a hang catcher.
+        for _ in 0..50 {
+            if !app.poll_async() {
+                break;
+            }
+        }
         press(
             &mut app,
             KeyCode::Char(char::from(b'1' + git_tab as u8)),
@@ -8519,7 +8673,8 @@ mod env_tests {
 
     /// The active profile's `env` part becomes this session's child env
     /// (an empty value = unset); session B, on `local`, is unaffected;
-    /// a store write reaches it; `!sh printenv` in A sees it.
+    /// a store write reaches it; `!sh printenv` in A sees it. (The
+    /// profile part: `profile_env`; the fixture's sandbox sits under it.)
     #[test]
     fn the_env_part_is_this_sessions_child_env() {
         let _bg = OVERLAY_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -8530,20 +8685,20 @@ mod env_tests {
         let mut b = test_app(s.clone(), dir.clone());
         settle_child_env(&mut a);
         settle_child_env(&mut b);
-        assert!(a.ctx.child_env().is_empty(), "local has no env part");
+        assert!(a.ctx.profile_env().is_empty(), "local has no env part");
 
         a.perform_action(TabAction::SetProfile("dev".into()), &mut NoTty)
             .unwrap();
         settle_child_env(&mut a);
         settle_child_env(&mut b);
         assert_eq!(
-            a.ctx.child_env(),
+            a.ctx.profile_env(),
             [
                 ("KLUDGE_PT".to_string(), "dev-val".to_string()),
                 ("KLUDGE_UNSET_ME".to_string(), String::new()),
             ]
         );
-        assert!(b.ctx.child_env().is_empty(), "B keeps its own env");
+        assert!(b.ctx.profile_env().is_empty(), "B keeps its own env");
 
         // `!sh printenv` in session A.
         a.chat
@@ -8582,7 +8737,7 @@ mod env_tests {
         dev.set(Section::Env, "KLUDGE_PT", "moved");
         store.save(&dev).unwrap();
         settle_child_env(&mut a);
-        assert_eq!(a.ctx.child_env()[0].1, "moved");
+        assert_eq!(a.ctx.profile_env()[0].1, "moved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -11119,11 +11274,14 @@ mod chat_from_editor_tests {
         typed(&mut app, " c");
         assert_eq!(app.chat_state, ChatState::Maximized);
         assert_chat_has_keys(&mut app, "<leader> c to maximized");
+        // `Esc` gives the keys back to the editor - and the editor back
+        // to the screen: the maximized chat collapses (it used to stay
+        // maximized over the buffer that had the keys, until a third
+        // `<leader> c`).
         key(&mut app, KeyCode::Esc);
-        // And a third time: collapsed, the keys the editor's.
-        typed(&mut app, " c");
         assert_eq!(app.chat_state, ChatState::Collapsed);
         assert!(!app.chat_focused);
+        assert_back_in_normal_mode(&mut app, "Esc from the maximized chat");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -11283,6 +11441,9 @@ mod chat_from_editor_tests {
 #[cfg(test)]
 #[path = "app_comment_tests.rs"]
 mod editor_comment_tests;
+#[cfg(test)]
+#[path = "app_escape_tests.rs"]
+mod escape_tests;
 
 
 /// The Git tab's Status keys through the shell, the way a terminal

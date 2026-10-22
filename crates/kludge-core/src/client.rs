@@ -512,7 +512,7 @@ fn blit(
 
 /// Run a [`ClientOp`] against this terminal and report the outcome.
 fn run_op(terminal: &mut ratatui::DefaultTerminal, op: ClientOp) -> crate::frontend::OpOutcome {
-    use crate::frontend::{OpOutcome, run_fzf, suspend_and_run};
+    use crate::frontend::{OpOutcome, run_fzf, suspend_and_run, suspend_to_shell};
     match op {
         ClientOp::SuspendAndRun {
             program,
@@ -524,7 +524,7 @@ fn run_op(terminal: &mut ratatui::DefaultTerminal, op: ClientOp) -> crate::front
             stdout: None,
         },
         ClientOp::ShellSuspend { shell, cwd, env } => OpOutcome {
-            success: suspend_and_run(terminal, &shell, &[], &cwd, &env).unwrap_or(false),
+            success: suspend_to_shell(terminal, &shell, &cwd, &env).unwrap_or(false),
             stdout: None,
         },
         ClientOp::FzfSelect {

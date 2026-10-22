@@ -74,6 +74,9 @@ struct SessionCtxInner {
     cwd: PathBuf,
     shell: String,
     child_env: RwLock<Vec<(String, String)>>,
+    /// Under the profile's part, for keys it doesn't set (tests: a
+    /// sandboxed `PATH`, [`SessionCtx::with_base_env`]).
+    base_env: Vec<(String, String)>,
 }
 
 /// Apply `env` to a command about to spawn: each `(key, value)` overrides
@@ -91,10 +94,20 @@ pub fn apply_env(cmd: &mut std::process::Command, env: &[(String, String)]) {
 impl SessionCtx {
     /// A session launched from `cwd` with login shell `shell`.
     pub fn new(cwd: PathBuf, shell: String) -> Self {
+        Self::with_base_env(cwd, shell, Vec::new())
+    }
+
+    /// A session whose children always get `base` under the profile's
+    /// part (a key the profile sets wins). Tests: kludge-core's App
+    /// fixture gives every session a sandboxed `PATH`, so no key a test
+    /// presses can start a real program (`open`, an editor, a shell).
+    #[doc(hidden)]
+    pub fn with_base_env(cwd: PathBuf, shell: String, base: Vec<(String, String)>) -> Self {
         Self(Arc::new(SessionCtxInner {
             cwd,
             shell,
             child_env: RwLock::new(Vec::new()),
+            base_env: base,
         }))
     }
 
@@ -103,6 +116,24 @@ impl SessionCtx {
     /// value means "unset". LSP servers don't get it (one per root,
     /// shared by every session).
     pub fn child_env(&self) -> Vec<(String, String)> {
+        let profile = self.profile_env();
+        if self.0.base_env.is_empty() {
+            return profile;
+        }
+        let mut env: Vec<(String, String)> = self
+            .0
+            .base_env
+            .iter()
+            .filter(|(k, _)| !profile.iter().any(|(p, _)| p == k))
+            .cloned()
+            .collect();
+        env.extend(profile);
+        env
+    }
+
+    /// The profile's part of [`SessionCtx::child_env`] alone: what
+    /// [`SessionCtx::set_child_env`] last set.
+    pub fn profile_env(&self) -> Vec<(String, String)> {
         self.0
             .child_env
             .read()

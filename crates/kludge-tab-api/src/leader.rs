@@ -335,11 +335,9 @@ impl Leader {
         if !self.pending {
             return None;
         }
-        let footer = if self.synthetic {
-            "Esc  cancel | other key  closes"
-        } else {
-            "Esc  cancel | other key  goes to the tab"
-        };
+        // Typed or pinned (`keys`), a key that is no chord goes to the tab
+        // (the shell hands it there, never to its own built-ins).
+        let footer = "Esc  cancel | other key  goes to the tab";
         if self.tabs {
             let mut sheet = tab_sheet(self.key, footer);
             sheet.entries.push(session_switch_entry(self.key));

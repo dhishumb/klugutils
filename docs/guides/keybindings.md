@@ -40,7 +40,7 @@ the old bar back across the top (and drops the status row).
 | `<leader> c`   | Cycle chat pane: collapsed → normal → maximized, and focus its input when shown — `Esc` gives the keys back (alias: `\` where the tab is not typing; an editor buffer keeps `\`) |
 | `<leader> s`   | Cycle inline pty terminal: hidden → normal → maximized, state preserved (alias: `` ` ``) |
 | `<leader> p` | Profile picker: `@` = this terminal's app profile, `Enter` sets it, `Esc` cancels (also in an editor buffer; F4 > "Set app profile...", and in the HTTP tab "Set HTTP profile..." pins one for `{{KEY}}`) |
-| `!`            | Suspend kludge to `$SHELL`                          |
+| `!`            | Suspend kludge to `$SHELL`: the shell says so on its first line; `exit` (or Ctrl-D) comes back - no kludge key, `Esc` included, reaches it |
 | `~`            | Toggle the system / process popup                   |
 
 `<leader>` is the global chord prefix — `[editor] leader`, space by
@@ -55,7 +55,11 @@ its own: `f` fetches a token in HTTP Auth, `p` pulls in Git, while
 **No tab binds a bare `Space`** — it is the leader and nothing else.
 Toggles and cycles are `t` (or `Enter` on a choice row), row marks and
 `[x]` checkboxes `m`. Pause after `Space` and the which-key sheet lists
-the chords; `Esc` cancels.
+the chords; `Esc` cancels. A key after `Space` that is not a chord goes
+to the tab, as if typed alone - never to the shell's own keys (`!` `q`
+`~` `\` `` ` `` `Tab`), so a mistyped chord (`Space !` on the way to
+`Space 1`) can't suspend kludge or ask to quit. The same from a sheet
+pinned with `keys`.
 
 Chat and the inline terminal both start hidden.
 

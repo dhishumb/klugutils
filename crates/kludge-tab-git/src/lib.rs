@@ -4791,17 +4791,17 @@ impl Tab for GitTab {
                 .unwrap_or_default();
             ship::render(p, &name, frame, area);
             if self.body_modal.is_some() {
-                self.render_body_modal(frame, frame.area());
+                self.render_body_modal(frame, area);
             }
             return;
         }
         if let Some(ui) = self.review.as_mut() {
             review::render::render(ui, frame, area);
             if let Some((form, _)) = &self.form {
-                form.render(frame, frame.area());
+                form.render(frame, area);
             }
             if self.body_modal.is_some() {
-                self.render_body_modal(frame, frame.area());
+                self.render_body_modal(frame, area);
             }
             return;
         }
@@ -4817,35 +4817,39 @@ impl Tab for GitTab {
         self.render_panes(frame, v[1]);
         self.render_footer(frame, v[2]);
 
+        // Every popup centres in the tab's `area`, never the whole frame:
+        // the shell draws the chat / inline terminal and the status row
+        // after the tab, so a popup reaching under them lost its bottom
+        // rows - the commit editor's footer (`:q! abort`) among them.
         if self.dropdown_open {
-            self.render_dropdown(frame, frame.area());
+            self.render_dropdown(frame, area);
         }
         if self.prs.is_some() {
-            self.render_prs(frame, frame.area());
+            self.render_prs(frame, area);
         }
         if self.stashes.is_some() {
-            self.render_stashes(frame, frame.area());
+            self.render_stashes(frame, area);
         }
         if self.blame.is_some() {
-            self.render_blame(frame, frame.area());
+            self.render_blame(frame, area);
         }
         if self.resolve.is_some() {
-            self.render_resolve(frame, frame.area());
+            self.render_resolve(frame, area);
         }
         if self.rebase.is_some() {
-            self.render_rebase(frame, frame.area());
+            self.render_rebase(frame, area);
         }
         if self.list_popup.is_some() {
-            self.render_list_popup(frame, frame.area());
+            self.render_list_popup(frame, area);
         }
         if self.custom_out.is_some() {
-            self.render_custom_out(frame, frame.area());
+            self.render_custom_out(frame, area);
         }
         if let Some((form, _)) = &self.form {
-            form.render(frame, frame.area());
+            form.render(frame, area);
         }
         if self.body_modal.is_some() {
-            self.render_body_modal(frame, frame.area());
+            self.render_body_modal(frame, area);
         }
     }
 

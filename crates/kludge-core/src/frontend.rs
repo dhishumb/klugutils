@@ -14,7 +14,7 @@
 //! feature.
 
 use std::io;
-use std::io::{Stdout, stdout};
+use std::io::{Stdout, Write, stdout};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -174,7 +174,7 @@ impl Frontend for LocalFrontend<'_> {
                 })
             }
             ClientOp::ShellSuspend { shell, cwd, env } => {
-                let success = suspend_and_run(self.terminal, &shell, &[], &cwd, &env)?;
+                let success = suspend_to_shell(self.terminal, &shell, &cwd, &env)?;
                 Ok(OpOutcome {
                     success,
                     stdout: None,
@@ -219,8 +219,41 @@ pub fn suspend_and_run<B: Backend<Error = io::Error>>(
     cwd: &Path,
     env: &[(String, String)],
 ) -> io::Result<bool> {
+    suspend_and_run_with(terminal, program, args, cwd, env, None)
+}
+
+/// What `!` prints before the shell starts. The subshell looks like the
+/// terminal kludge was started from and no kludge key (`Esc`, `q`)
+/// reaches it, so it says how to come back.
+pub const SHELL_BANNER: &str =
+    "kludge is suspended: this is a shell. Type `exit` (or press Ctrl-D) to go back to kludge.";
+
+/// `!`: suspend to the session's `$SHELL`, saying first how to return
+/// ([`SHELL_BANNER`]).
+pub fn suspend_to_shell<B: Backend<Error = io::Error>>(
+    terminal: &mut Terminal<B>,
+    shell: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> io::Result<bool> {
+    suspend_and_run_with(terminal, shell, &[], cwd, env, Some(SHELL_BANNER))
+}
+
+fn suspend_and_run_with<B: Backend<Error = io::Error>>(
+    terminal: &mut Terminal<B>,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    banner: Option<&str>,
+) -> io::Result<bool> {
     disable_raw_mode()?;
     execute!(stdout(), LeaveAlternateScreen)?;
+    if let Some(banner) = banner {
+        let mut out = stdout();
+        let _ = writeln!(out, "\n{banner}\n");
+        let _ = out.flush();
+    }
 
     let mut cmd = Command::new(program);
     kludge_tab_api::apply_env(&mut cmd, env);

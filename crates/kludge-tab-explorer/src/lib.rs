@@ -1608,7 +1608,7 @@ impl ExplorerTab {
             return;
         };
         let label = p.display().to_string();
-        match open_in_default_app(&p) {
+        match open_in_default_app(&p, &self.ctx.child_env()) {
             Ok(()) => self.set_status(format!("opened: {label}"), StatusKind::Info),
             Err(e) => self.set_status(format!("open failed: {e}"), StatusKind::Error),
         }
@@ -2413,7 +2413,7 @@ fn external_preview_kind(ext: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn open_in_default_app(path: &Path) -> std::io::Result<()> {
+fn open_in_default_app(path: &Path, env: &[(String, String)]) -> std::io::Result<()> {
     let (program, prefix_args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(target_os = "windows") {
@@ -2426,6 +2426,9 @@ fn open_in_default_app(path: &Path) -> std::io::Result<()> {
         cmd.arg(a);
     }
     cmd.arg(path);
+    // The session's child env, `PATH` included (the opener is looked up
+    // on it): the rule for every spawn a session makes for the user.
+    kludge_tab_api::apply_env(&mut cmd, env);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

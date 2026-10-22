@@ -712,6 +712,18 @@ impl Buffer {
             || self.edtui_chord_pending()
     }
 
+    /// Hand `key` to edtui - unless it is one edtui has no key for: its
+    /// crossterm conversion panics (`unimplemented!`) on those (`F2`,
+    /// `F6`, `S-Tab`, `Insert`, media keys ...), and a panic on the key
+    /// path ends the whole session (`escape_tests` found `F6` in a buffer
+    /// and `S-Tab` in insert mode). Such a key is ignored here, as vim
+    /// ignores a key it has no mapping for.
+    fn send_edtui(&mut self, key: KeyEvent) {
+        if edtui_knows(key.code) {
+            self.handler.on_key_event(key, &mut self.editor);
+        }
+    }
+
     /// edtui keeps its partial key sequence private, so ask it: a cloned
     /// handler fed `i` on a scratch state switches to insert only if no
     /// sequence was pending (`d` + `i` waits for `diw`, `g` + `i` resets).
@@ -1247,13 +1259,13 @@ impl Buffer {
                 {
                     return;
                 }
-                self.handler.on_key_event(*key, &mut self.editor);
+                self.send_edtui(*key);
             }
             EditorMode::Search => {
                 if key.code == KeyCode::Enter {
                     self.keys.jumped = true;
                 }
-                self.handler.on_key_event(*key, &mut self.editor);
+                self.send_edtui(*key);
                 match key.code {
                     KeyCode::Enter if std::mem::take(&mut self.x.search_back) => {
                         self.editor.execute(edtui::actions::kludge::ReverseSearch);
@@ -1413,7 +1425,7 @@ impl Buffer {
         let opened = count > 1 && self.editor.begin_undo_group();
         for _ in 0..count.max(1) {
             let before = self.editor.mode;
-            self.handler.on_key_event(*key, &mut self.editor);
+            self.send_edtui(*key);
             let now = self.editor.mode;
             if now != before && matches!(now, EditorMode::Insert | EditorMode::Search) {
                 break;
@@ -2873,6 +2885,28 @@ fn fit_modeline(mut line: Line<'static>, width: usize) -> Line<'static> {
 /// Keys that edit from visual mode; a read-only buffer drops them (`y`,
 /// `o` - the other end - and the text objects still work).
 const VISUAL_EDIT_KEYS: &str = "dxXcsSrRpPJ<>~uUDC";
+
+/// The keys edtui's crossterm conversion has a variant for (the rest
+/// panic there: `vendor/edtui/src/events/key/input.rs`).
+fn edtui_knows(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Char(_)
+            | KeyCode::Enter
+            | KeyCode::Esc
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Tab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+    )
+}
 
 fn mutating_key(key: &KeyEvent) -> bool {
     match key.code {
@@ -5405,3 +5439,42 @@ mod pass2_tests;
 #[cfg(test)]
 #[path = "wrap_motion_tests.rs"]
 mod wrap_motion_tests;
+
+/// A key edtui has no variant for (`F6`, `S-Tab`, `Insert`, a media key)
+/// used to panic in its crossterm conversion and end the session; a
+/// buffer ignores it now, in every mode, and the text stays as it was.
+#[cfg(test)]
+mod unknown_key_tests {
+    use super::*;
+    use crossterm::event::{MediaKeyCode, ModifierKeyCode};
+
+    #[test]
+    fn keys_edtui_lacks_are_ignored_in_every_mode() {
+        let odd = [
+            KeyCode::F(2),
+            KeyCode::F(6),
+            KeyCode::F(12),
+            KeyCode::BackTab,
+            KeyCode::Insert,
+            KeyCode::Null,
+            KeyCode::CapsLock,
+            KeyCode::Menu,
+            KeyCode::KeypadBegin,
+            KeyCode::Media(MediaKeyCode::Play),
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+        ];
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        // Normal, insert (`i`), search (`/`), the `:` line, visual (`v`).
+        for enter in ["", "i", "/", ":", "v"] {
+            let mut b = Buffer::scratch_with_text("[t]".into(), "hello\nworld\n", None);
+            for c in enter.chars() {
+                b.handle_event(&key(KeyCode::Char(c)));
+            }
+            for code in odd {
+                b.handle_event(&key(code));
+            }
+            b.handle_event(&key(KeyCode::Esc));
+            assert_eq!(b.text(), "hello\nworld\n", "after `{enter}`");
+        }
+    }
+}
