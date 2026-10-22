@@ -3634,21 +3634,37 @@ pub(crate) mod test_support {
 
     /// A fresh, isolated `Services` over `config`.
     pub(crate) fn test_services_with(config: Config) -> Arc<Services> {
+        Arc::new(build_test_services(config))
+    }
+
+    fn build_test_services(config: Config) -> Services {
         let rt = runtime();
         let dir = crate::search::test_dir("store");
-        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite"));
+        let db =
+            Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite"));
         let kv: Arc<dyn KvStore> = db.clone();
         let vec: Arc<dyn VectorStore> = db;
-        Arc::new(
-            Services::new(
-                Arc::new(LspManager::new(rt.clone())),
-                kv.clone(),
-                vec,
-                rt,
-                ConfigHub::with_config(kv, config),
-            )
-            .expect("services"),
+        Services::new(
+            Arc::new(LspManager::new(rt.clone())),
+            kv.clone(),
+            vec,
+            rt,
+            ConfigHub::with_config(kv, config),
         )
+        .expect("services")
+    }
+
+    /// [`test_services`] whose Cloud hub is `hub(kv)` over its store - a
+    /// test's own credential cache (its own logout counter: the
+    /// process-wide `cloud_creds_generation` moves on every other test's
+    /// logout).
+    #[cfg(feature = "tab-cloud")]
+    pub(crate) fn test_services_with_cloud(
+        hub: impl FnOnce(Arc<dyn KvStore>) -> Arc<kludge_tab_cloud::hub::CloudHub>,
+    ) -> Arc<Services> {
+        let mut s = build_test_services(Config::default());
+        s.cloud = hub(s.kv.clone());
+        Arc::new(s)
     }
 
     /// One session over `services`, launched from `cwd`.
@@ -3675,7 +3691,8 @@ pub(crate) mod test_support {
 mod cloud_login_tests {
     use super::test_support::*;
     use super::*;
-    use kludge_tab_cloud::auth::CloudEnv;
+    use kludge_tab_cloud::auth::{CloudEnv, CredCache, CredStore};
+    use kludge_tab_cloud::hub::CloudHub;
     use kludge_tab_cloud::mock::{Mocks, login_script, script_runs};
     use std::time::{Duration, Instant};
 
@@ -3710,8 +3727,24 @@ mod cloud_login_tests {
             ],
             vec![],
         );
-        let services = test_services();
         let mocks = Mocks::sample();
+        // The hub's cache on this test's logout counter: a logout in
+        // another test (`cloud_cmd`'s, through `db_cmd::perform`) bumps
+        // the process-wide one, and one landing between the two sessions
+        // voided the memory entry - the second session then read the set
+        // back from the store (`stored`), failing every run of `cargo
+        // test cloud`.
+        static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn generation() -> u64 {
+            GEN.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        let backends = mocks.backends();
+        let services = test_services_with_cloud(|kv| {
+            let creds = CredCache::new()
+                .with_store(CredStore::new(kv))
+                .with_generation(generation);
+            CloudHub::with_parts(Arc::new(creds), backends)
+        });
 
         let mut first = test_app(services.clone(), dir.clone());
         let (idx, tab) = cloud(&mut first);

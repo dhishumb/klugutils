@@ -1142,14 +1142,25 @@ mod tests {
     /// restart (new caches over one store) reuse the first login without
     /// running it again; the row holds the set but neither the password
     /// nor the in-memory fingerprint.
+    ///
+    /// The caches read this test's own logout counter (`with_generation`):
+    /// every other test here that removes a stored row bumps the
+    /// process-wide `cloud_creds_generation`, and one landing between a
+    /// `get` and the `resident` after it voided the memory entry - the
+    /// `restarted.resident(..).is_some()` flake.
     #[test]
     fn stored_credentials_are_shared_and_survive_a_restart() {
+        static GEN: AtomicU64 = AtomicU64::new(0);
+        fn generation() -> u64 {
+            GEN.load(Ordering::SeqCst)
+        }
         let now = Arc::new(AtomicU64::new(1_000_000));
         let fake = fake(&now, Duration::from_secs(3600));
         let src = AccountLogin::with_exchange(fake.clone());
         let kv = crate::mock::MemStore::handle();
-        let first =
-            CredCache::with_clock(moving_clock(&now)).with_store(CredStore::new(kv.clone()));
+        let first = CredCache::with_clock(moving_clock(&now))
+            .with_store(CredStore::new(kv.clone()))
+            .with_generation(generation);
         let rt = rt();
         let dev = env("dev", "pw-on-disk-never");
 
@@ -1170,8 +1181,9 @@ mod tests {
         );
 
         // A second session: its own memory, the same store.
-        let second =
-            CredCache::with_clock(moving_clock(&now)).with_store(CredStore::new(kv.clone()));
+        let second = CredCache::with_clock(moving_clock(&now))
+            .with_store(CredStore::new(kv.clone()))
+            .with_generation(generation);
         now.fetch_add(6 * 60, Ordering::SeqCst);
         let b = rt.block_on(second.get(&dev, &src)).unwrap();
         assert_eq!((b.access_key_id.as_str(), b.stored), ("ASIA1", true));
@@ -1228,7 +1240,13 @@ mod tests {
         let holder = first.fresh_copy();
         rt.block_on(holder.get(&edited, &src)).unwrap();
         assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+        // `remove` moves the process-wide counter (other tests only add
+        // to it, so "moved" holds whatever they do); a logout's bump is
+        // what this cache's own counter stands for.
+        let before = kludge_storage::cloud_creds_generation();
         assert_eq!(store.remove("dev").unwrap(), 1);
+        assert!(kludge_storage::cloud_creds_generation() > before);
+        GEN.fetch_add(1, Ordering::SeqCst);
         assert!(stored_row(&kv, "dev").is_none());
         assert!(
             holder

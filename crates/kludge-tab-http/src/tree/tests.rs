@@ -281,6 +281,42 @@ fn i_imports_in_the_background_and_other_sessions_see_it() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+/// A load that began before an import's write (another writer moved the
+/// generation meanwhile) lands after the import's answer, without the new
+/// collection: the selection waits for the reload the import asked for
+/// instead of being used up by the early load - the race behind a rare
+/// `i_imports_in_the_background_and_other_sessions_see_it` failure
+/// (`on the new one`: the cursor left on `col 0`). With no reload to
+/// come, a name the load lacks is dropped.
+#[test]
+fn an_early_load_does_not_lose_the_imports_selection() {
+    let rt = rt();
+    let (mut a, kv) = seeded(&rt);
+    assert!(settle(&mut a, |t| !t.tree_busy()));
+    let early = load_collections(&*kv);
+    import::save_row(
+        &*kv,
+        &Collection {
+            name: "gamma".into(),
+            ..Collection::default()
+        },
+    )
+    .unwrap();
+    // What `TreeIo::Imported` leaves: the name, and a reload wanted.
+    a.tree.select_after = Some("gamma".into());
+    a.tree.reload_wanted = true;
+    a.adopt_collections(early.clone());
+    assert_eq!(a.tree.select_after.as_deref(), Some("gamma"));
+    assert!(settle(&mut a, |t| !t.tree_busy() && t.collections.len() == 3));
+    assert_eq!(a.cursor_row(), Some(SidebarRow::Collection { col: 2 }));
+    assert!(a.tree.select_after.is_none());
+    // No reload to come: dropped, the cursor stays.
+    a.tree.select_after = Some("nope".into());
+    a.adopt_collections(load_collections(&*kv));
+    assert!(a.tree.select_after.is_none());
+    assert_eq!(a.cursor_row(), Some(SidebarRow::Collection { col: 2 }));
+}
+
 /// Plan test 8: `R` after a file change updates the tree; with
 /// `[http] watch_linked` the change is merged via `poll`, no key.
 #[test]

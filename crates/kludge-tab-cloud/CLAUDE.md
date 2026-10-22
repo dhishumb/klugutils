@@ -1366,7 +1366,9 @@ the ElastiCache token shape, dates), `auth::tests` (plan test 2:
 `account_login_cache_expiry_and_refresh` against a fake exchange with a
 moving clock, the stub, static keys env-over-http and redaction;
 `stored_fingerprint_is_pbkdf2`; `stored_credentials_are_shared_and_survive_a_restart`
-over `MemStore`: a second cache and a `fresh_copy` reuse the row without
+over `MemStore`, its caches on the test's own logout counter
+(`with_generation`; `remove` is checked to move the process-wide one,
+which other tests only add to): a second cache and a `fresh_copy` reuse the row without
 an exchange, the row holds neither the password nor the print, inside
 the margin the source runs and the row is replaced, a profile edit
 removes the old row, `remove` drops a memory copy too, `remove_all`;

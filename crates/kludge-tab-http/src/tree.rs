@@ -1618,10 +1618,21 @@ impl HttpTab {
         }
         self.restore_refs(keys, &|k| k);
         self.clamp_cursor();
-        if let Some(n) = self.tree.select_after.take()
-            && let Some(i) = self.collections.iter().position(|c| c.name == n)
-        {
+        // The imported collection, once a load has it. A load that began
+        // before the import's write (another session's or test's write
+        // moved the generation meanwhile) lands without it: keep the name
+        // while the reload the import asked for is still to come, or the
+        // selection was lost to that race.
+        let found = self
+            .tree
+            .select_after
+            .as_ref()
+            .and_then(|n| self.collections.iter().position(|c| &c.name == n));
+        if let Some(i) = found {
+            self.tree.select_after = None;
             self.select_collection_idx(i);
+        } else if !self.tree.reload_wanted {
+            self.tree.select_after = None;
         }
     }
 

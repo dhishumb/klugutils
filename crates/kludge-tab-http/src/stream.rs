@@ -28,7 +28,7 @@ use crate::{DoneResponse, HttpTab, ResponseState, StatusKind, format_size};
 /// A chunked body with no length still arriving after this streams.
 pub(crate) const STREAM_AFTER: Duration = Duration::from_millis(300);
 /// While streaming, `poll` asks for a redraw this often (the counter).
-const TICK: Duration = Duration::from_millis(250);
+pub(crate) const TICK: Duration = Duration::from_millis(250);
 
 /// `content-type: text/event-stream`.
 pub(crate) fn is_event_stream(headers: &[(String, String)]) -> bool {

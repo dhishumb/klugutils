@@ -610,7 +610,10 @@ decides the redraw - an idle editor with a live debug session answers
 A tab whose `poll` starts work that only makes sense while shown opts
 out with `Tab::polls_in_background() -> false`: the Cloud tab (its
 automatic login, `[aws]` discovery and listing; test
-`cloud_login_tests::a_second_session_reuses_the_stored_login`). A
+`cloud_login_tests::a_second_session_reuses_the_stored_login`, whose
+hub's cache has its own logout counter - `test_support::
+test_services_with_cloud` - since `cloud_cmd`'s logout test bumps the
+process-wide one). A
 background tab reaches the user by posting a `TabAction`:
 `App::perform_pending_actions(fe)` (called by `run` every loop; tests
 call it with a no-tty frontend) takes one action per built tab, the

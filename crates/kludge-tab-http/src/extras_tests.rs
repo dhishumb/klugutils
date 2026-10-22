@@ -471,6 +471,30 @@ fn filter_examples_and_diff() {
     assert!(t.resp_view.diff.is_none());
 }
 
+/// The process-wide generations a poll of the HTTP tab reloads on (the
+/// profiles, the collections, the OAuth tokens): every test in this
+/// binary that writes one bumps it.
+fn foreign_generations() -> (u64, u64, u64) {
+    (
+        kludge_storage::env_generation(),
+        crate::import::collections_generation(),
+        crate::oauth::tokens_generation(),
+    )
+}
+
+/// No reload is due or in flight on `t` from those generations: a poll
+/// now can only redraw for the tab's own work.
+fn foreign_quiet(t: &HttpTab) -> bool {
+    let (env, collections, tokens) = foreign_generations();
+    t.env_rx.is_none()
+        && !t.env_reload_wanted
+        && t.env_gen == env
+        && !t.tree.loading
+        && !t.tree.reload_wanted
+        && t.tree.generation == collections
+        && t.preset_gen == tokens
+}
+
 /// Plan: "SSE fixture renders incrementally" - each event is on screen
 /// before the next is sent; the counter runs; `Esc` stops it.
 #[test]
@@ -525,19 +549,45 @@ fn sse_renders_incrementally_and_esc_stops() {
     };
     assert_eq!(st.events, 2);
     assert!(screen(t, 140, 40).contains("2 event(s)"));
-    // The counter asks for redraws while it streams.
+    // The counter asks for redraws while it streams, and nothing else
+    // here does. Other tests in this binary bump the process-wide
+    // profile / collection / token generations whenever they like, and
+    // this tab answers each with a reload and a redraw - so a poll only
+    // counts when none of that was due or in flight across it
+    // (`foreign_quiet`, the generations unmoved). Such a poll redraws
+    // only on a counter tick; the counter's own ticks (seen as `ticked`
+    // moving) are a full `TICK` apart. No count here depends on what
+    // other tests write or on how loaded the machine is.
+    let ticked = |t: &HttpTab| match &t.response {
+        ResponseState::Streaming(s) => s.ticked,
+        _ => panic!("still streaming"),
+    };
     let t0 = Instant::now();
-    let mut ticks = 0;
+    let mut counter = 0;
     while t0.elapsed() < Duration::from_millis(600) {
-        if t.poll() {
-            ticks += 1;
+        let quiet = foreign_quiet(t);
+        let gens = foreign_generations();
+        let before = ticked(t);
+        let redraw = t.poll();
+        let fired = ticked(t) != before;
+        assert!(!fired || redraw, "a counter tick redraws");
+        // Never every poll: a tick is a full period after the last one.
+        assert!(
+            !fired || ticked(t).duration_since(before) >= crate::stream::TICK,
+            "the counter ticked {:?} after the last tick",
+            ticked(t).duration_since(before)
+        );
+        counter += usize::from(fired);
+        if quiet && foreign_generations() == gens {
+            assert!(
+                !redraw || fired,
+                "a redraw with no counter tick and nothing foreign due"
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // ~2 from the 250 ms counter, never every poll (30 here). Other tests
-    // in the binary bump the process-wide profile generation, and each
-    // bump is a reload (a redraw) here too: the bound leaves room for them.
-    assert!((1..=12).contains(&ticks), "{ticks} redraws in 600 ms");
+    // 600 ms of polling spans more than one 250 ms period.
+    assert!(counter >= 1, "the counter never ticked");
     // Esc from the request pane stops it; what arrived stays.
     t.focused = Pane::Request;
     keys(t, "\x1b");
