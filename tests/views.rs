@@ -769,7 +769,7 @@ mod layout {
         tab.on_key(key('l'));
         assert!(!ws.borrow().side.focus);
         let text = frame(&mut tab, 120, 24);
-        assert!(text.contains("h: projects"), "{text}");
+        assert!(text.contains("h: back to this list"), "{text}");
         assert!(tab.hints().iter().any(|(k, _)| *k == "h / Tab"));
         tab.on_key(key('h'));
         assert!(ws.borrow().side.focus);
@@ -1117,4 +1117,60 @@ fn settings_mask_the_jira_token() {
     assert!(text.contains("work: jira token"), "{text}");
     assert!(!text.contains("sekrit"), "{text}");
     assert!(text.contains("••••"), "{text}");
+}
+
+/// The projects sidebar: letters act on the row under the cursor, and
+/// only the pane with the keyboard shows a selection bar.
+#[test]
+fn sidebar_letters_follow_the_row_and_one_cursor_shows() {
+    use issei::tui::views::sidebar::ProjectTab;
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut tab = ProjectTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(ProjectView::new(ws.clone(), bus.sender())),
+        true,
+    );
+    let theme = Theme::default();
+    let selected = |tab: &mut ProjectTab| -> (usize, usize) {
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| tab.render(f, f.area(), &theme)).unwrap();
+        let buf = term.backend().buffer();
+        let (mut side, mut content) = (0, 0);
+        for y in 0..24 {
+            for x in 0..100u16 {
+                if buf[(x, y)].bg == theme.selection {
+                    if x < 26 { side += 1 } else { content += 1 }
+                }
+            }
+        }
+        (side, content)
+    };
+    // The list has the keyboard: a bar there, none in the fields.
+    let (side, content) = selected(&mut tab);
+    assert!(side > 0 && content == 0, "{side} {content}");
+    // j onto the app row; Space turns it off and on without leaving.
+    tab.on_key(key('j'));
+    assert!(matches!(tab.on_key(key(' ')), KeyOutcome::Consumed));
+    assert!(!ws.borrow().app().unwrap().enabled);
+    tab.on_key(key(' '));
+    assert!(ws.borrow().app().unwrap().enabled);
+    // d on an app row explains instead of offering to remove the project.
+    assert!(matches!(tab.on_key(key('d')), KeyOutcome::Consumed));
+    assert!(ws.borrow().notice.as_deref().unwrap().contains("Space"));
+    // e on an app row is the fields; the bar moves with the keyboard.
+    assert!(matches!(tab.on_key(key('e')), KeyOutcome::Consumed));
+    assert!(!ws.borrow().side.focus);
+    let (side, content) = selected(&mut tab);
+    assert!(side == 0 && content > 0, "{side} {content}");
+    // h back, k to the project row: e is the alias prompt, Space flips all.
+    tab.on_key(key('h'));
+    tab.on_key(key('k'));
+    assert!(ws.borrow().side.focus && !ws.borrow().side.on_app);
+    assert!(matches!(tab.on_key(key('e')), KeyOutcome::Overlay(_)));
+    tab.on_key(key(' '));
+    assert!(!ws.borrow().app().unwrap().enabled);
+    tab.on_key(key(' '));
+    assert!(ws.borrow().app().unwrap().enabled);
 }

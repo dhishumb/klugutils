@@ -6,7 +6,13 @@
 //! on the right follows at once. `l` / Right / Enter move the keyboard
 //! into the content, `h` / Left (passed up by the content) bring it
 //! back, and `Tab` toggles; the focus is shared by every project tab
-//! (`Workspace::side`), so switching tabs keeps it.
+//! (`Workspace::side`), so switching tabs keeps it. Only the pane with
+//! the keyboard shows a selection bar (`dim_cursor`), so there is one
+//! cursor on screen.
+//!
+//! The letters act on the row under the cursor: on a project row `e`
+//! aliases, `d` removes and Space turns every app on or off; on an app
+//! row Space turns that app on or off and `e` goes to its fields.
 //!
 //! One wrapper (the `primary`, the Apps tab) also owns the project
 //! bookkeeping messages: a finished scan opens the review, a confirmed
@@ -24,6 +30,7 @@ use ratatui::{
     widgets::{Block, List, ListItem, ListState, Paragraph},
 };
 
+use crate::model::App;
 use crate::tui::{
     app::{KeyOutcome, View},
     event::{LogLine, UiSender},
@@ -33,7 +40,7 @@ use crate::tui::{
     workspace::Shared,
 };
 
-use super::{Nav, browse::BrowseView, draft_review::DraftReview, nav, step};
+use super::{Nav, browse::BrowseView, dim_cursor, draft_review::DraftReview, nav, step};
 
 /// Width of the sidebar column.
 const SIDEBAR_WIDTH: u16 = 26;
@@ -112,6 +119,45 @@ impl ProjectTab {
         }
     }
 
+    /// Space: on an app row flip that app's `enabled`; on a project
+    /// row turn every app on when any is off, else all off.
+    fn toggle_enabled(&mut self) {
+        let mut ws = self.ws.borrow_mut();
+        let Some(p) = ws.project().cloned() else {
+            return;
+        };
+        let mut apps: Vec<App> = if ws.side.on_app {
+            ws.app().cloned().into_iter().collect()
+        } else {
+            p.apps.clone()
+        };
+        if apps.is_empty() {
+            return;
+        }
+        let on = apps.iter().any(|a| !a.enabled);
+        let mut err = None;
+        for a in &mut apps {
+            a.enabled = on;
+            if let Err(e) = ws.db.update_app(a) {
+                err = Some(e.to_string());
+            }
+        }
+        match err {
+            Some(e) => ws.error(e),
+            None => {
+                let what = if apps.len() == 1 {
+                    apps[0].app_id.clone()
+                } else {
+                    format!("every app of `{}`", p.slug)
+                };
+                ws.notice(format!("{what} {}", if on { "on" } else { "off" }));
+            }
+        }
+        let _ = ws.reload();
+        drop(ws);
+        self.tx.app(Msg::Reload);
+    }
+
     fn start_scan(&mut self, path: String) {
         let path = PathBuf::from(shellexpand_home(&path));
         let cfg = self.ws.borrow().cfg.clone();
@@ -167,12 +213,20 @@ impl ProjectTab {
             }
             return KeyOutcome::Consumed;
         }
+        let on_app = self.ws.borrow().side.on_app;
         match key.code {
-            KeyCode::Enter => {
+            // Enter, and `e` on an app row: the app's fields on the right.
+            KeyCode::Enter | KeyCode::Char('e') if on_app || key.code == KeyCode::Enter => {
                 let mut ws = self.ws.borrow_mut();
                 if ws.project().is_some() {
                     ws.side.focus = false;
                 }
+            }
+            KeyCode::Char(' ') => self.toggle_enabled(),
+            KeyCode::Char('d') if on_app => {
+                self.ws.borrow_mut().notice(
+                    "apps come from the repo: Space turns one off, r rescans, d on the project row removes it",
+                );
             }
             KeyCode::Char('e') => {
                 let Some(slug) = self.ws.borrow().project().map(|p| p.slug.clone()) else {
@@ -310,13 +364,18 @@ impl ProjectTab {
             &mut st,
         );
         let muted = Style::default().fg(theme.muted);
-        let lines = if focused {
+        let lines = if !focused {
+            vec![Line::from(Span::styled("h: back to this list", muted))]
+        } else if ws.side.on_app {
             vec![
-                Line::from(Span::styled("a add  e alias  d del", muted)),
-                Line::from(Span::styled("r rescan  l into the tab", muted)),
+                Line::from(Span::styled("Space on/off  e edit", muted)),
+                Line::from(Span::styled("h project  l fields", muted)),
             ]
         } else {
-            vec![Line::from(Span::styled("h: projects", muted))]
+            vec![
+                Line::from(Span::styled("a add  e alias  d del", muted)),
+                Line::from(Span::styled("r rescan  Space on/off", muted)),
+            ]
         };
         f.render_widget(Paragraph::new(lines), foot);
     }
@@ -339,15 +398,35 @@ impl View<Msg> for ProjectTab {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.ws.borrow().side.focus {
-            return vec![
-                ("j/k", "project / app"),
-                ("l / Enter", "into the tab"),
-                ("a", "add"),
-                ("e", "alias"),
-                ("d", "remove"),
-                ("r", "rescan"),
-            ];
+        let ws = self.ws.borrow();
+        if ws.side.focus {
+            let into = match self.inner.title() {
+                "apps" => "fields",
+                "env" => "env grid",
+                "debug" => "debugger",
+                "run" => "run picker",
+                _ => "open",
+            };
+            return if ws.side.on_app {
+                vec![
+                    ("j/k", "project / app"),
+                    ("l / Enter", into),
+                    ("Space", "on / off"),
+                    ("e", "edit"),
+                    ("a", "add project"),
+                    ("r", "rescan"),
+                ]
+            } else {
+                vec![
+                    ("j/k", "project / app"),
+                    ("l / Enter", into),
+                    ("a", "add"),
+                    ("e", "alias"),
+                    ("d", "remove"),
+                    ("r", "rescan"),
+                    ("Space", "all on / off"),
+                ]
+            };
         }
         let mut h = self.inner.hints();
         if h.iter().any(|(k, _)| k.starts_with('h')) {
@@ -382,6 +461,9 @@ impl View<Msg> for ProjectTab {
         .areas(area);
         self.render_sidebar(f, side, theme);
         self.inner.render(f, content, theme);
+        if self.ws.borrow().side.focus {
+            dim_cursor(f, content, theme);
+        }
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {

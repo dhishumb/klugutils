@@ -173,6 +173,23 @@ pub fn with_notice(f: &mut Frame, area: Rect, ws: &Workspace, theme: &Theme) -> 
 }
 
 /// A centred one-line hint for an empty view.
+/// The one-cursor rule for a tab with a list on the left: the pane
+/// without the keyboard shows no selection bar. Call after rendering
+/// the pane that does not have focus; it strips the selection
+/// background from every cell in `area` and leaves the text alone.
+pub fn dim_cursor(f: &mut Frame, area: Rect, theme: &Theme) {
+    let buf = f.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y))
+                && cell.bg == theme.selection
+            {
+                cell.set_bg(ratatui::style::Color::Reset);
+            }
+        }
+    }
+}
+
 pub fn empty_hint(f: &mut Frame, area: Rect, text: &str, theme: &Theme) {
     let rect = crate::tui::overlay::centered(area, area.width, 1);
     f.render_widget(

@@ -111,8 +111,12 @@ Everything is done from inside, with one set of keys everywhere:
 | `?` `q` | the current tab's keys, quit |
 
 The projects list on the left is a tree of projects and their apps, and
-the tabs follow the cursor; `a` there browses for a repo to add, `e`
-gives the project an alias, `d` removes one, `r` rescans.
+the tabs follow the cursor. Only the pane with the keyboard shows a
+selection bar: `l` moves it into the tab, `h` brings it back. The
+letters act on the row under the cursor: on a project row `a` browses
+for a repo to add, `e` gives the project an alias, `d` removes it, `r`
+rescans and Space turns every app on or off; on an app row Space turns
+that app on or off and `e` goes to its fields.
 
 | Tab | What |
 |---|---|

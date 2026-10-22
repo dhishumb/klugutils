@@ -93,7 +93,12 @@ never add a bare name that could match a module or a fixture.
   a reason. Inside a tab there is **one level**: the sidebar tree is
   the only selector of project / app / story, and a tab is one list
   or grid under it (the run dashboard's log pane is the one exception).
-  Do not add a second cursor over the same things the tree lists.
+  Do not add a second cursor over the same things the tree lists, and
+  only the pane with the keyboard shows a selection bar (the wrappers
+  call `dim_cursor` on the other). A letter pressed in the tree acts
+  on the row under the cursor (an app row: Space on / off, `e` its
+  fields; a project row: `e` alias, `d` remove), never on something
+  the cursor is not on.
 - The store is the only persistent state. `.env` text is produced only
   at launch and for the editor round trip; blank values are never
   exported (blank = unset, lint flags them).

@@ -28,7 +28,7 @@ use crate::{
     work::{WorkEvent, jira},
 };
 
-use super::{Nav, nav, step};
+use super::{Nav, dim_cursor, nav, step};
 
 const SIDEBAR_WIDTH: u16 = 26;
 
@@ -234,10 +234,10 @@ impl StoryTab {
         let lines = if focused {
             vec![
                 Line::from(Span::styled("a add  n new  d del", muted)),
-                Line::from(Span::styled("r fetch  l into the tab", muted)),
+                Line::from(Span::styled("r fetch  l open", muted)),
             ]
         } else {
-            vec![Line::from(Span::styled("h: stories", muted))]
+            vec![Line::from(Span::styled("h: back to this list", muted))]
         };
         f.render_widget(Paragraph::new(lines), foot);
     }
@@ -522,7 +522,7 @@ impl View<Msg> for StoryTab {
         if self.ws.borrow().wside.focus {
             return vec![
                 ("j/k", "story"),
-                ("l / Enter", "into the tab"),
+                ("l / Enter", "open"),
                 ("a", "add (Jira)"),
                 ("n", "new"),
                 ("d", "remove"),
@@ -562,6 +562,9 @@ impl View<Msg> for StoryTab {
         .areas(area);
         self.render_sidebar(f, side, theme);
         self.inner.render(f, content, theme);
+        if self.ws.borrow().wside.focus {
+            dim_cursor(f, content, theme);
+        }
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {

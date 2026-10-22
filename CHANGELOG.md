@@ -36,6 +36,14 @@ All notable changes to issei are recorded here. The format follows
   the `launch.json` section only; the editor and port settings live in
   Settings. The Run picker's env and mode are its first two rows and
   Space cycles them like any toggle (`e` / `m` are gone).
+- **One cursor, letters follow the row.** Only the pane with the
+  keyboard shows a selection bar (the fields on the right had one even
+  while `j`/`k` moved the tree, so it was not clear which list a key
+  would move). In the projects tree the letters act on the row under
+  the cursor: on an app row Space turns the app on or off and `e` goes
+  to its fields (they used to alias the project, and `d` there offered
+  to remove the whole project); on a project row Space turns every app
+  on or off. The footer under the tree says which.
 - **Agents**: the default is `auto`: the local model servers first
   (`aalpaca=http://127.0.0.1:11435`, then `ollama=http://127.0.0.1:11434`),
   else the ACP command, now `copilot --acp`. Claude is not offered: a
