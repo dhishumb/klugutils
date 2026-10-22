@@ -6,6 +6,15 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **A new pane joins the stack.** With dwm tiling on by default, every
+  split took the master spot and pushed the pane being worked in down
+  into the stack, so the cursor was never where the big pane was.
+  `new_pane` now defaults to `"stack"`: the new pane goes to the bottom
+  of the stack and the master stays put. `[layout] new_pane = "master"`
+  brings dwm's attach-at-master back.
+
 ### Fixed
 
 - **The font picker only offers fonts that can draw text.** macOS ships

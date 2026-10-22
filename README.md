@@ -379,9 +379,10 @@ pane out of the tiling and `embed` brings it back as master. `masters
 +` / `masters -` (`⌘p =` / `⌘p -`) are dwm's nmaster: the first *n*
 panes share the master column. A MASTER chip shows in the title strip
 (`MASTER×2` with two masters); any one-shot `layout` turns it off.
-`[layout] new_pane = "stack"` in config.toml sends new panes to the
-bottom of the stack instead, and `masters = 2` is the count a tab
-starts with.
+A new pane joins the bottom of the stack, so the pane you are in keeps
+its spot; `[layout] new_pane = "master"` in config.toml makes it take
+the master instead, dwm's way. `masters = 2` is the count a tab starts
+with.
 
 ### Sessions
 
@@ -678,7 +679,7 @@ login = true                   # `-l`; default true on macOS, false elsewhere
 
 [layout]                       # dwm tiling (⌘p t toggles it per tab)
 tiling = "master"              # "manual": new tabs split freely, as before 2.4.0
-new_pane = "master"            # "stack": new panes go below, the master stays
+new_pane = "stack"             # "master": a new pane takes the master spot
 masters = 1                    # master panes a tab starts with (⌘p = / ⌘p -)
 
 [ai]

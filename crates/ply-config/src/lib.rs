@@ -31,10 +31,11 @@ pub struct Layout {
     /// (`layout master` toggles it per tab); `Manual` leaves panes where
     /// you split them, as before 2.4.0.
     pub tiling: Tiling,
-    /// Where a new pane lands in a master-layout tab: `Master` takes the
-    /// master spot and pushes the old master into the stack (dwm's
-    /// default); `Stack` goes to the bottom of the stack and leaves the
-    /// master alone (dwm's attachbottom patch).
+    /// Where a new pane lands in a master-layout tab: `Stack` goes to
+    /// the bottom of the stack and leaves the master alone (dwm's
+    /// attachbottom patch, the default: the pane you are working in
+    /// keeps its spot); `Master` takes the master spot and pushes the
+    /// old master into the stack (dwm's default).
     pub new_pane: NewPane,
     /// How many master panes a tab starts with (dwm's nmaster), from
     /// its first split or from `layout master` turning the tiling on.
@@ -58,7 +59,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             tiling: Tiling::Master,
-            new_pane: NewPane::Master,
+            new_pane: NewPane::Stack,
             masters: 1,
         }
     }
@@ -715,7 +716,7 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
         match s.to_ascii_lowercase().as_str() {
             "master" => cfg.layout.new_pane = NewPane::Master,
             "stack" | "bottom" => cfg.layout.new_pane = NewPane::Stack,
-            other => tracing::warn!(new_pane = other, "unknown layout.new_pane; keeping master"),
+            other => tracing::warn!(new_pane = other, "unknown layout.new_pane; keeping stack"),
         }
     }
     if let Some(n) = raw.layout.masters {
@@ -1384,12 +1385,12 @@ preset = "zellij"
         let path = dir.join("config.toml");
         std::fs::write(
             &path,
-            "[layout]\ntiling = \"manual\"\nnew_pane = \"stack\"\nmasters = 2\n",
+            "[layout]\ntiling = \"manual\"\nnew_pane = \"master\"\nmasters = 2\n",
         )
         .unwrap();
         let cfg = load(&path);
         assert_eq!(cfg.layout.tiling, Tiling::Manual);
-        assert_eq!(cfg.layout.new_pane, NewPane::Stack);
+        assert_eq!(cfg.layout.new_pane, NewPane::Master);
         assert_eq!(cfg.layout.masters, 2);
         // Unknown words keep the default; zero masters is one.
         std::fs::write(
@@ -1399,7 +1400,7 @@ preset = "zellij"
         .unwrap();
         let cfg = load(&path);
         assert_eq!(cfg.layout.tiling, Tiling::Master);
-        assert_eq!(cfg.layout.new_pane, NewPane::Master);
+        assert_eq!(cfg.layout.new_pane, NewPane::Stack);
         assert_eq!(cfg.layout.masters, 1);
         std::fs::write(&path, "[font]\nsize = 15\n").unwrap();
         assert_eq!(load(&path).layout, Layout::default());

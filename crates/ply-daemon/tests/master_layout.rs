@@ -186,7 +186,8 @@ async fn master_layout_tiles_like_dwm_and_persists() {
     let tmp = short_tempdir("dw");
     let _ = std::fs::remove_dir_all(&tmp);
     // Manual tiling, so the tab can be driven out of shape first.
-    let (mut child, sock) = spawn_daemon_layout(&tmp, "tiling = \"manual\"").await;
+    let (mut child, sock) =
+        spawn_daemon_layout(&tmp, "tiling = \"manual\"\nnew_pane = \"master\"").await;
     let res = timeout(Duration::from_secs(40), async {
         let (mut r, mut w, l0) = attach(&sock, "m").await;
         let p0 = l0.focused;
@@ -218,7 +219,8 @@ async fn master_layout_tiles_like_dwm_and_persists() {
         assert_eq!(leaves(&l.tree), vec![p2, p0, p1]);
         assert_eq!(l.focused, p2);
 
-        // A split from a stack pane makes the new pane the master.
+        // A split from a stack pane makes the new pane the master: this
+        // daemon runs with `new_pane = "master"`, dwm's attach.
         split(&mut w, p0, SplitDir::Horizontal).await;
         let l = wait_layout(&mut r, |l| leaves(&l.tree).len() == 4).await;
         let p3 = l.focused;
@@ -332,13 +334,13 @@ async fn master_layout_tiles_like_dwm_and_persists() {
 }
 
 /// A tab starts in dwm tiling with `[layout] masters` master panes;
-/// `new_pane = "stack"` sends arrivals to the bottom of the order
-/// instead of the master spot.
+/// The default `new_pane = "stack"` sends arrivals to the bottom of the
+/// order, so the pane being worked in keeps its spot.
 #[tokio::test]
 async fn config_picks_where_new_panes_land() {
     let tmp = short_tempdir("dc");
     let _ = std::fs::remove_dir_all(&tmp);
-    let (mut child, sock) = spawn_daemon_layout(&tmp, "new_pane = \"stack\"\nmasters = 2").await;
+    let (mut child, sock) = spawn_daemon_layout(&tmp, "masters = 2").await;
     let res = timeout(Duration::from_secs(40), async {
         let (mut r, mut w, l0) = attach(&sock, "c").await;
         let p0 = l0.focused;

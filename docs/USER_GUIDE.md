@@ -270,8 +270,8 @@ pane:
 [layout]
 tiling = "master"     # "manual": new tabs split freely, as before 2.4.0;
                       # ⌘p t still turns dwm tiling on for a tab
-new_pane = "master"   # "stack": a new pane goes to the bottom of the
-                      # stack and the master stays put (dwm's attachbottom)
+new_pane = "stack"    # a new pane goes to the bottom of the stack and the
+                      # master stays put; "master": it takes the master spot
 masters = 1           # master panes a tab starts with
 ```
 

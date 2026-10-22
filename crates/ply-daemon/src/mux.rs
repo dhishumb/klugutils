@@ -726,8 +726,8 @@ impl Window {
     }
 
     /// Put a pane into the tree: into the dwm order of a master-layout
-    /// window — at the head (the master) unless `[layout] new_pane =
-    /// "stack"` sends it to the bottom — else split off `anchor` in
+    /// window — at the bottom of the stack unless `[layout] new_pane =
+    /// "master"` puts it at the head — else split off `anchor` in
     /// `dir`. False if `anchor` isn't tiled.
     fn place(&mut self, anchor: PaneId, new: PaneId, dir: SplitDir) -> bool {
         if self.master {
