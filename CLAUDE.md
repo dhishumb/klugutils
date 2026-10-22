@@ -85,8 +85,12 @@ scripts/install.sh --upgrade                                                    
   owners too, per-app `AXApplicationActivated` is observed, and before
   any chord or command runs `follow_mouse()` makes the pointer's monitor
   the focused one. Don't "fix" focus by trusting one source again.
-- A window whose app returns an AX *error* on a frame write (not merely
-  ignores it) is floated automatically; it cannot be tiled.
+- A new standard window is always a tile; only a rule floats one. An
+  app still launching says its size is not settable and errors on frame
+  writes, and taking either as "cannot be tiled" left windows floating
+  for good with the keys dead to them. Errors are retried on a slow
+  clock (`ERROR_RETRY`) with the window a tile throughout; a refused
+  size is a minimum for `STUBBORN_FOR`, not for life.
 - Hidden workspaces park windows with exactly 1pt still on their own
   monitor (`parking.rs`); the corner is chosen so nothing peeks onto a
   neighbour. On quit/SIGTERM everything is un-parked. After a `kill -9`

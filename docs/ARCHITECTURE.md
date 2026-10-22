@@ -216,13 +216,15 @@ within 1 pt of the current or pending frame is skipped. Every write is
 a mismatch; a second answer with an unchanged size at the right
 position stops early. On giving up, `stubborn` records only the refused
 dimension (the other stays free to shrink) and the workspace is laid
-out again with that minimum. Stubborn is for life and skips verifies.
-A frame event matching `expected` is our own echo. A write that returns
-an AX *error* puts the window in `unmanageable`; `finish()` floats it
-and `ask_again` schedules another look (`RETILE_AFTER`: 0.5, 2 and 5 s),
-as `adopt` does for a window floated only because its app had not yet
-said its size is settable; `retile_due` tiles it once the app says so,
-and after the last look it stays floating.
+out again with that minimum. Stubborn holds for `STUBBORN_FOR` (30 s)
+and skips verifies; `expire_stubborn` then forgets it and lays the
+workspace out again, so a size ignored while the app was launching is
+asked for once more. A frame event matching `expected` is our own
+echo. A write that returns an AX *error* means the app is busy: the
+transaction retries on `ERROR_RETRY` (0.5, 2, 5 s) and past the last
+try leaves the window where it is until the next layout, learning
+nothing about its size. The window is a tile throughout: `classify`
+floats only by rule, never on what the app says about its size.
 
 **Commands** (`reactor/commands.rs`):
 
@@ -500,6 +502,9 @@ the fix: sabotage once and watch it go red.
   twitch for half a second; now 40/90/250 ms with an early stop.
 - **Fixed-size windows cannot tile.** System Settings even claims a
   settable size but pins its width at 736, hence the built-in rules.
+  The reverse is worse: an app still launching claims its size is not
+  settable, and floating on that left relaunched windows dead to the
+  keys. Only rules float.
 - **Restore must not overrule a float rule**: a saved tiled slot put
   System Settings back beside the terminal and squeezed it.
 - **AX sends `WindowFocused` before `WindowCreated`**: `pending_focus`.

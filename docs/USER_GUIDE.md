@@ -125,7 +125,8 @@ monitor's focused tile is the one that moves, resizes or flips, and the
 key sheet opens on that monitor.
 
 Floating windows sit outside the tree, above it, where their app put
-them. Fixed-size apps float automatically.
+them. A window floats only by a rule (System Settings, Calculator and a
+few more are built in) or by `alt+t`; every other window is a tile.
 
 ## Keys
 

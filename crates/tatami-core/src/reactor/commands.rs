@@ -805,7 +805,12 @@ impl<P: Platform> Reactor<P> {
         let mut sizes: Vec<(NodeId, f64)> = Vec::new();
         let mut cur = Some(leaf);
         let wins = &self.wins;
-        let min = |w: WindowId| wins.get(w).and_then(|m| m.w.stubborn);
+        let now = self.now;
+        let min = |w: WindowId| {
+            wins.get(w)
+                .filter(|m| m.stubborn_until.is_some_and(|t| t > now))
+                .and_then(|m| m.w.stubborn)
+        };
         let params = layout::Params {
             area,
             gaps: &self.gaps,

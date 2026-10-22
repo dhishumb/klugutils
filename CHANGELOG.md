@@ -30,15 +30,20 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
-- **A relaunched app's window tiles.** An app still launching answers
+- **A new window is a tile. Always.** An app still launching answers
   Accessibility with errors, so its first window could say its size was
   not settable, or refuse the first frame write, and tatami took it at
   its word: the window floated for good, on top of the tiles, and no
-  move key would touch it. Such a window is asked again half a second,
-  two seconds and five seconds later and tiled as soon as it can be.
-  A focus landing on a hidden window, which shows that workspace, is
-  now logged with the app and window, so a workspace that "went away"
-  can be traced.
+  move key would touch it until a profile restore re-attached it. Three
+  rules now hold. Every standard window is tiled unless one of your
+  rules floats it; what an app says about its size is not a reason to
+  float. A frame write that errors is retried half a second, two and
+  five seconds later, with the window a tile throughout, its slot kept
+  and the keys live. A size an app refuses is a minimum for thirty
+  seconds, not for life, so a window that ignored writes while launching
+  stops being stuck at its launch size. A focus landing on a hidden
+  window, which shows that workspace, is logged with the app and window,
+  so a workspace that "went away" can be traced.
 - **A laptop carried to a new desk spreads out.** Plugging the work
   laptop into the home monitors for the first time took the two work
   monitors away and brought three new ones in one change, and every

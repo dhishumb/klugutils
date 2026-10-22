@@ -371,10 +371,12 @@ fn in_a_master_layout_a_new_window_becomes_the_master() {
 }
 
 #[test]
-fn a_window_not_yet_resizable_at_launch_tiles_once_it_is() {
+fn a_new_window_is_tiled_whatever_its_app_says_about_its_size() {
     // A relaunched app answers Accessibility with errors for a moment, so
-    // its new window said it was not resizable, floated for good, and no
-    // key would tile or move it.
+    // its new window said it was not resizable. Taken at its word it
+    // floated for good and no key would tile or move it. What an app
+    // says about its size is not a reason to float: a minimum is learned
+    // from the writes instead.
     let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
     let n = t
@@ -382,27 +384,21 @@ fn a_window_not_yet_resizable_at_launch_tiles_once_it_is() {
         .add_window_with(pid, "new", r(10.0, 10.0, 100.0, 100.0), false);
     t.settle();
     let id = t.r.by_handle[&n];
-    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a still fills the screen");
-    // Still not ready at the first look; ready at the second.
-    t.elapse(Duration::from_millis(500));
-    t.settle();
-    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
-    t.fake().set_resizable(n, true);
-    t.elapse(Duration::from_secs(2));
-    t.settle();
     assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
     assert_eq!(t.frame(n).w, 500.0);
     assert_eq!(t.frame(h[0]).w, 500.0);
+    t.ok("move left");
+    assert_eq!(t.frame(n).x, 0.0, "and the keys move it");
 }
 
 #[test]
-fn a_window_whose_app_errors_on_the_first_frame_write_tiles_on_retry() {
+fn a_window_whose_app_errors_on_frame_writes_stays_a_tile_and_lands_later() {
+    // The first write and the retry half a second later both fail;
+    // `settle` runs that retry. The window is a tile all along, its slot
+    // reserved; the third write, two seconds on, puts it there.
     let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
     let n = t.fake().add_window(pid, "new", r(10.0, 10.0, 100.0, 100.0));
-    // The first write and the retry half a second later both fail;
-    // `settle` runs that retry, so after it the window still floats.
     t.fake().set_behaviour(
         n,
         Behaviour {
@@ -412,21 +408,37 @@ fn a_window_whose_app_errors_on_the_first_frame_write_tiles_on_retry() {
     );
     t.settle();
     let id = t.r.by_handle[&n];
-    assert_eq!(
-        t.r.wins[id].w.kind,
-        WindowKind::Floating,
-        "two errors keep it floating"
-    );
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0, "a's slot already makes room");
+    assert_eq!(t.frame(n).w, 100.0, "the app has not taken the frame yet");
     t.elapse(Duration::from_secs(2));
     t.settle();
-    assert_eq!(
-        t.r.wins[id].w.kind,
-        WindowKind::Tiled,
-        "the third try tiles it"
+    assert_eq!(t.frame(n), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.r.wins[id].w.stubborn, None, "an error teaches no minimum");
+}
+
+#[test]
+fn a_refused_size_is_a_minimum_for_half_a_minute_then_asked_again() {
+    // An app that ignored writes while launching kept its launch size as
+    // a minimum for the daemon's life; now it is asked again later.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
     );
-    assert_eq!(t.frame(n).w, 500.0);
-    assert_eq!(t.frame(h[0]).w, 500.0);
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            min_size: Some(Size { w: 700.0, h: 0.0 }),
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start_logged(f, cfg(), None);
+    assert_eq!(t.frame(h[1]).w, 700.0);
+    t.fake().set_behaviour(h[1], Behaviour::default());
+    t.elapse(Duration::from_secs(31));
+    t.settle();
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
 }
 
 #[test]
@@ -2117,7 +2129,7 @@ fn flip_twice_is_a_round_trip_for_the_weights() {
 }
 
 #[test]
-fn a_fixed_size_window_floats_instead_of_being_tiled() {
+fn a_rule_floated_window_floats_instead_of_being_tiled() {
     let (f, h) = fake_with(
         vec![mon("m1", 0.0)],
         &[
@@ -2125,7 +2137,6 @@ fn a_fixed_size_window_floats_instead_of_being_tiled() {
             win("com.apple.systempreferences", "Settings", 300.0),
         ],
     );
-    f.set_resizable(h[1], false);
     let mut t = start(f, cfg(), None);
     t.ok("list-windows");
     assert_eq!(t.r.wins[t.r.by_handle[&h[1]]].w.kind, WindowKind::Floating);
@@ -2217,7 +2228,7 @@ fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
 #[test]
 fn a_floating_window_parked_by_a_dead_daemon_is_pulled_back() {
     // Parked one point inside the bottom-right corner, where a killed
-    // daemon left it; fixed size, so it floats on adoption.
+    // daemon left it; a built-in rule floats it on adoption.
     let (f, h) = fake_with(
         vec![mon("m1", 0.0)],
         &[
@@ -2225,7 +2236,6 @@ fn a_floating_window_parked_by_a_dead_daemon_is_pulled_back() {
             win("com.apple.calculator", "Calculator", 0.0),
         ],
     );
-    f.set_resizable(h[1], false);
     f.user_set_frame(h[1], Rect::new(W - 1.0, H - 1.0, 300.0, 200.0));
     f.take_events();
     let mut t = start(f, cfg(), None);

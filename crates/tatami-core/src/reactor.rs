@@ -92,15 +92,20 @@ const SCREENS_SETTLE: Duration = Duration::from_secs(2);
 /// dock itself, or a monitor that blinks, is not a desk anyone arranged.
 const DESK_FILE_AFTER: Duration = Duration::from_secs(60);
 const FLASH_FOR: Duration = Duration::from_millis(2500);
-/// An app still launching answers Accessibility with errors: its window
-/// says its size is not settable, or the first frame write fails. Taken
-/// at its word, such a window floated for good and the keys were dead to
-/// it. It is asked again this long after each refusal, then left alone.
-const RETILE_AFTER: [Duration; 3] = [
+/// An app still launching answers a frame write with an error. The write
+/// is tried again on this clock; past the last try the window is left
+/// where it is until the next layout writes again. It stays a tile
+/// throughout: an error says the app is busy, not that the window is
+/// fixed, and a window that floats is dead to the keys.
+const ERROR_RETRY: [Duration; 3] = [
     Duration::from_millis(500),
     Duration::from_secs(2),
     Duration::from_secs(5),
 ];
+/// A refused size is a minimum for this long, then tried again: an app
+/// that ignored writes while launching would otherwise keep its launch
+/// size as a minimum for the daemon's life.
+const STUBBORN_FOR: Duration = Duration::from_secs(30);
 /// How long the overview's highlight rests on a window before its hidden
 /// workspace is shown: long enough to arrow past, short enough to feel
 /// like a glance.
@@ -128,6 +133,8 @@ struct FrameTx {
     target: Rect,
     /// 1-based.
     attempt: u8,
+    /// Writes in a row that returned an AX error (`ERROR_RETRY`).
+    errors: u8,
     deadline: Instant,
 }
 
@@ -140,9 +147,8 @@ struct Managed {
     leaf: Option<NodeId>,
     /// Floating window's frame from before it was parked.
     float_frame: Option<Rect>,
-    /// Times a window floated for not being ready has been asked again
-    /// (`RETILE_AFTER`).
-    retile: u8,
+    /// Until when `w.stubborn` holds (`STUBBORN_FOR`).
+    stubborn_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,8 +257,6 @@ pub struct Reactor<P: Platform> {
     overview_peek_at: Option<Instant>,
     /// When the pending screen change is acted on (`SCREENS_SETTLE`).
     screens_at: Option<Instant>,
-    /// Windows floated for not being ready, and when to ask them again.
-    retile: Vec<(WindowId, Instant)>,
     /// The picked window's monitor: its peek is kept, the rest undone.
     overview_keep: Option<MonitorId>,
     /// The key list is shown under the outline (`?`).
@@ -262,7 +266,6 @@ pub struct Reactor<P: Platform> {
     /// A tiled window the user is moving by hand, and when to act on it.
     drag: Option<(WindowId, Instant)>,
     /// Windows whose app refused a frame write outright; floated at the end of the step.
-    unmanageable: Vec<WindowId>,
     /// Next window-server scan for apps NSWorkspace never told us about.
     next_app_scan: Instant,
 
@@ -519,7 +522,6 @@ impl<P: Platform> Reactor<P> {
             overview_peek_raised: false,
             overview_peek_at: None,
             screens_at: None,
-            retile: Vec::new(),
             overview_keep: None,
             overview_help: false,
             prompt: None,
@@ -528,7 +530,6 @@ impl<P: Platform> Reactor<P> {
             desk_since: now,
             profiles: Vec::new(),
             drag: None,
-            unmanageable: Vec::new(),
             next_app_scan: now + APP_SCAN_EVERY,
             out: Vec::new(),
             scratch: Vec::new(),
@@ -854,7 +855,7 @@ impl<P: Platform> Reactor<P> {
             self.screens_at = None;
             self.on_screens_changed();
         }
-        self.retile_due();
+        self.expire_stubborn();
         if self.overview_peek_at.is_some_and(|t| t <= now) {
             self.overview_peek_at = None;
             self.overview_peek();
@@ -891,7 +892,7 @@ impl<P: Platform> Reactor<P> {
             dr,
             pk,
             self.screens_at,
-            self.retile.iter().map(|r| r.1).min(),
+            self.wins.values().filter_map(|m| m.stubborn_until).min(),
             Some(self.next_app_scan),
         ]
         .into_iter()
@@ -977,16 +978,6 @@ impl<P: Platform> Reactor<P> {
 
     /// Apply deferred overlay/status/mode changes and hand back outcomes.
     fn finish(&mut self) -> Vec<Outcome> {
-        while let Some(id) = self.unmanageable.pop() {
-            if self.wins.get(id).is_some_and(|m| m.w.kind.in_tree()) {
-                let ws = self.wins[id].ws;
-                self.detach(id);
-                self.wins[id].w.kind = WindowKind::Floating;
-                self.attach(id, ws, false);
-                self.relayout(ws);
-                self.ask_again(id);
-            }
-        }
         if let Some(ch) = self.overlay_pending.take() {
             self.apply_overlay(ch);
         }
@@ -2612,14 +2603,12 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// Decide whether and how to manage a window: `(kind, rule workspace)`.
-    /// What a window is to us, the workspace a rule sends it to, and
-    /// whether it floats only because its app has not said it is resizable
-    /// yet (asked again later).
-    fn classify(
-        &self,
-        info: &WindowInfo,
-        app: &AppInfo,
-    ) -> Option<(WindowKind, Option<String>, bool)> {
+    /// What a window is to us and the workspace a rule sends it to. Every
+    /// standard window is a tile unless a rule floats it: what its app
+    /// says about its size while launching is not trusted (a window that
+    /// floats is dead to the keys), and a size it insists on is learned
+    /// from the frame writes.
+    fn classify(&self, info: &WindowInfo, app: &AppInfo) -> Option<(WindowKind, Option<String>)> {
         if info.role != "AXWindow" {
             return None;
         }
@@ -2642,18 +2631,14 @@ impl<P: Platform> Reactor<P> {
         if !standard && !dialog {
             return None;
         }
-        let float_rule = rule.is_some_and(|r| r.float);
         let kind = if info.fullscreen {
             WindowKind::NativeFullscreen
-        } else if float_rule || !info.resizable {
-            // A fixed-size window can never fill a tile; it floats where
-            // its app put it.
+        } else if rule.is_some_and(|r| r.float) {
             WindowKind::Floating
         } else {
             WindowKind::Tiled
         };
-        let provisional = kind == WindowKind::Floating && !float_rule;
-        Some((kind, rule.and_then(|r| r.workspace.clone()), provisional))
+        Some((kind, rule.and_then(|r| r.workspace.clone())))
     }
 
     /// Start managing a window. `fresh`: it just appeared (inserted after the
@@ -2661,7 +2646,7 @@ impl<P: Platform> Reactor<P> {
     /// caller lays out.
     fn adopt(&mut self, info: WindowInfo, fresh: bool) {
         let app = self.app_info(info.pid);
-        let Some((kind, rule_ws, provisional)) = self.classify(&info, &app) else {
+        let Some((kind, rule_ws)) = self.classify(&info, &app) else {
             return;
         };
         let m = self.monitor_for_rect(&info.frame);
@@ -2685,13 +2670,10 @@ impl<P: Platform> Reactor<P> {
             ws,
             leaf: None,
             float_frame: None,
-            retile: 0,
+            stubborn_until: None,
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
-        if provisional {
-            self.ask_again(id);
-        }
         if info.minimized || kind == WindowKind::NativeFullscreen {
             return;
         }
@@ -3137,7 +3119,12 @@ impl<P: Platform> Reactor<P> {
         // A window that has refused a size gets at least that size from the
         // layout itself; weights are never touched for it.
         let wins = &self.wins;
-        let min = |w: WindowId| wins.get(w).and_then(|m| m.w.stubborn);
+        let now = self.now;
+        let min = |w: WindowId| {
+            wins.get(w)
+                .filter(|m| m.stubborn_until.is_some_and(|t| t > now))
+                .and_then(|m| m.w.stubborn)
+        };
         let params = layout::Params {
             area,
             gaps: &self.gaps,
@@ -3198,34 +3185,40 @@ impl<P: Platform> Reactor<P> {
             return false;
         }
         m.w.expected = Some(rect);
-        let stubborn = m.w.stubborn.is_some();
+        let stubborn = m.stubborn_until.is_some_and(|t| t > self.now);
         let t0 = Instant::now();
         // Position first, then size, then position again: an app that clamps
         // the window to the screen (Chrome) would otherwise refuse a grow from
         // the old position, and the retry 60 ms later shows as a two-step.
-        if let Err(e) = self
+        let errored = match self
             .p
             .set_window_frame(m.w.handle, rect, SetOrder::PosSizePos)
         {
-            // The app refused the write outright (not merely ignored it):
-            // this window cannot be tiled, so it floats from now on.
-            tracing::info!(app = %m.w.app_name, title = %m.w.title, "cannot be tiled ({e}); floating it");
-            m.w.expected = None;
-            self.unmanageable.push(id);
-            return false;
-        }
+            Ok(()) => false,
+            Err(e) => {
+                // The app is busy (launching, usually): try again later.
+                tracing::debug!(app = %m.w.app_name, title = %m.w.title, "frame write failed ({e}); retrying");
+                true
+            }
+        };
         tracing::trace!(
             handle = m.w.handle.0,
             ?rect,
             took_us = t0.elapsed().as_micros() as u64,
             "set frame"
         );
-        if !stubborn {
+        if !stubborn || errored {
             let tx = FrameTx {
                 win: id,
                 target: rect,
                 attempt: 1,
-                deadline: self.now + VERIFY_AFTER[0],
+                errors: u8::from(errored),
+                deadline: self.now
+                    + if errored {
+                        ERROR_RETRY[0]
+                    } else {
+                        VERIFY_AFTER[0]
+                    },
             };
             match self.txs.iter_mut().find(|t| t.win == id) {
                 Some(t) => *t = tx,
@@ -3233,6 +3226,25 @@ impl<P: Platform> Reactor<P> {
             }
         }
         true
+    }
+
+    /// Minimums learned `STUBBORN_FOR` ago are forgotten and their
+    /// workspaces laid out again, so the size is asked for once more.
+    fn expire_stubborn(&mut self) {
+        let now = self.now;
+        let mut again: Vec<WorkspaceId> = Vec::new();
+        for m in self.wins.values_mut() {
+            if m.stubborn_until.is_some_and(|t| t <= now) {
+                m.stubborn_until = None;
+                m.w.stubborn = None;
+                if !again.contains(&m.ws) {
+                    again.push(m.ws);
+                }
+            }
+        }
+        for ws in again {
+            self.relayout(ws);
+        }
     }
 
     /// Verify due transactions: done, retry with `PosSizePos`, or give up and
@@ -3277,13 +3289,53 @@ impl<P: Platform> Reactor<P> {
                 m.w.frame = actual;
                 m.w.expected = None;
                 self.txs.swap_remove(i);
+            } else if tx.errors > 0 {
+                // The last write errored: the app is busy. A slower clock,
+                // and past its end the window is left where it is, still
+                // a tile; the next layout writes again. Nothing about its
+                // size is learned from an error.
+                if usize::from(tx.errors) < ERROR_RETRY.len() {
+                    let res = self
+                        .p
+                        .set_window_frame(m.w.handle, tx.target, SetOrder::PosSizePos);
+                    let t = &mut self.txs[i];
+                    match res {
+                        Ok(()) => {
+                            t.errors = 0;
+                            t.attempt = 1;
+                            t.deadline = now + VERIFY_AFTER[0];
+                        }
+                        Err(_) => {
+                            t.errors += 1;
+                            t.deadline = now + ERROR_RETRY[usize::from(t.errors) - 1];
+                        }
+                    }
+                    i += 1;
+                } else {
+                    tracing::warn!(
+                        app = %m.w.app_name,
+                        title = %m.w.title,
+                        "app errors on every frame write; leaving the window until the next layout"
+                    );
+                    m.w.frame = actual;
+                    m.w.expected = None;
+                    self.txs.swap_remove(i);
+                }
             } else if usize::from(tx.attempt) < VERIFY_AFTER.len() && !clamped {
-                let _ = self
+                let res = self
                     .p
                     .set_window_frame(m.w.handle, tx.target, SetOrder::PosSizePos);
                 let t = &mut self.txs[i];
-                t.deadline = now + VERIFY_AFTER[usize::from(t.attempt)];
-                t.attempt += 1;
+                match res {
+                    Ok(()) => {
+                        t.deadline = now + VERIFY_AFTER[usize::from(t.attempt)];
+                        t.attempt += 1;
+                    }
+                    Err(_) => {
+                        t.errors = 1;
+                        t.deadline = now + ERROR_RETRY[0];
+                    }
+                }
                 i += 1;
             } else {
                 tracing::warn!(
@@ -3306,6 +3358,7 @@ impl<P: Platform> Reactor<P> {
                     w: refused(actual.w, tx.target.w),
                     h: refused(actual.h, tx.target.h),
                 });
+                m.stubborn_until = Some(now + STUBBORN_FOR);
                 m.w.frame = actual;
                 m.w.expected = None;
                 if !regrow.contains(&m.ws) {
@@ -3377,74 +3430,6 @@ impl<P: Platform> Reactor<P> {
     /// Re-read the window's native-fullscreen flag (only when its frame hints
     /// at a change) and move it in or out of the tree. Returns whether it is
     /// now in native fullscreen.
-    /// A window floated for not being ready (its app said its size was not
-    /// settable, or errored on the frame write) is asked again after
-    /// `RETILE_AFTER[n]`; past the last, it stays floating.
-    fn ask_again(&mut self, id: WindowId) {
-        let m = &mut self.wins[id];
-        let n = usize::from(m.retile);
-        match RETILE_AFTER.get(n) {
-            Some(d) => {
-                m.retile += 1;
-                let at = self.now + *d;
-                self.retile.retain(|r| r.0 != id);
-                self.retile.push((id, at));
-            }
-            None => tracing::info!(
-                app = %m.w.app_name,
-                title = %m.w.title,
-                "still not tileable after {} tries; floating it",
-                RETILE_AFTER.len()
-            ),
-        }
-    }
-
-    /// Tile the windows due for another look whose apps now say they are
-    /// resizable. A write that errors again floats them again, through
-    /// `unmanageable`, and asks once more.
-    fn retile_due(&mut self) {
-        let now = self.now;
-        let due: Vec<WindowId> = self
-            .retile
-            .iter()
-            .filter(|r| r.1 <= now)
-            .map(|r| r.0)
-            .collect();
-        if due.is_empty() {
-            return;
-        }
-        self.retile.retain(|r| r.1 > now);
-        for id in due {
-            let Some(m) = self.wins.get(id) else {
-                continue;
-            };
-            if m.w.kind != WindowKind::Floating || m.w.minimized {
-                continue;
-            }
-            let (h, pid, ws) = (m.w.handle, m.w.pid, m.ws);
-            let ready = self
-                .p
-                .app_windows(pid)
-                .into_iter()
-                .find(|w| w.handle == h)
-                .is_some_and(|w| w.resizable);
-            if !ready {
-                self.ask_again(id);
-                continue;
-            }
-            tracing::info!(
-                app = %self.wins[id].w.app_name,
-                title = %self.wins[id].w.title,
-                "tileable after all; tiling it"
-            );
-            self.detach(id);
-            self.wins[id].w.kind = WindowKind::Tiled;
-            self.attach(id, ws, true);
-            self.relayout(ws);
-            self.dirty = true;
-        }
-    }
-
     fn check_native_fullscreen(&mut self, id: WindowId) -> bool {
         let (h, pid) = (self.wins[id].w.handle, self.wins[id].w.pid);
         let Some(info) = self.p.app_windows(pid).into_iter().find(|w| w.handle == h) else {
