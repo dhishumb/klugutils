@@ -5400,12 +5400,16 @@ impl Tab for HttpTab {
         // result is sent, so the memo it fills must not be dropped after.
         let tokens = self.sync_token_generation();
         let send = self.drain_send();
-        // After the send / `f` drains (their outcome fills the memo
-        // itself): the request's preset expiry from the shared cache when
-        // this session has not seen it - once per key per token generation.
-        let oauth = self.drain_oauth() | self.drain_preset() | tokens | self.fill_preset_memo();
+        let oauth = self.drain_oauth() | self.drain_preset() | tokens;
         let ws = self.drain_ws();
         let env = self.merge_envs();
+        // After the send / `f` drains (their outcome fills the memo
+        // itself) and after the profile merge (the cache key is the
+        // resolved profile's, so the poll where the profile lands is the
+        // first that can fill it): the request's preset expiry from the
+        // shared cache when this session has not seen it - once per key
+        // per token generation.
+        let oauth = self.fill_preset_memo() | oauth;
         let prof = self.drain_prof_io();
         let tree = self.drain_tree();
         if tree {

@@ -360,6 +360,11 @@ impl HttpTab {
         }
         self.switch_slot(active);
         self.status = None;
+        // The active tab's preset (a draft's own, or a slot other than
+        // the last loaded). At construction the profile has not arrived
+        // yet, so this is a no-op then (no store read) and `poll` fills
+        // it on the poll that merges the profile.
+        self.fill_preset_memo();
     }
 }
 

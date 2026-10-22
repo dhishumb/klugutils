@@ -762,9 +762,13 @@ drains, since a fetch bumps the generation before its result is sent).
 no entry for the request's preset's cache key, one `cached_token` get
 puts the row's `expires_at` there (`0` = no token, a remembered miss),
 so the rows show `token exp in ..` / `expired` after a restart or in a
-second session. It runs after the drains in `poll` (a send's outcome
-fills the memo first), in `cycle_preset` and `load_request` - never in
-`render`; once per key per token generation (a write from another
+second session. It runs in `poll` after the drains (a send's outcome
+fills the memo first) and after `merge_envs` (the cache key is the
+resolved profile's, so on the poll where the profile vars land - a
+restart, a second session - that same poll fills it; before it the
+preset does not resolve and nothing is read), in `cycle_preset`,
+`load_request` and at the end of `restore_strip` - never in `render`;
+once per key per token generation (a write from another
 process does not move this one's generation: a remembered miss stays
 until something here writes or clears). Per poll with a preset set it
 costs the preset's resolution and cache-key hash (~5-20 us, `#[ignore]`

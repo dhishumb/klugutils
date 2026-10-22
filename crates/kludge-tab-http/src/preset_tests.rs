@@ -824,8 +824,8 @@ fn a_second_session_reuses_the_stored_token_and_shows_its_expiry() {
     assert!(settle(&mut t, |t| t.send_rx.is_none()));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // The new tab restores the strip (r1 open) and its first poll fills
-    // the memo from the store - no send has run in it.
+    // The new tab restores the strip (r1 open) and the poll that merges
+    // its profile fills the memo from the store - no send has run in it.
     let mut t2 = tab_over(&rt, &kv);
     t2.open_request_tab(0, 0);
     assert_eq!(t2.auth.preset, "JWT");
