@@ -526,7 +526,8 @@ stays `None`). Resolution, outermost first: vars = collection < folders
 `merged_vars_map`); headers = collection < folders < the request, by name
 any case, enabled rows only, an enabled request header replacing the
 inherited one (`effective`); auth = the request's unless `Inherit`, then
-the innermost folder that sets one, else the collection's (`auth_for`).
+the innermost folder that sets one, else the collection's (`auth_for`;
+a token preset is an auth and comes with it - see [Auth](#auth)).
 `live_job` / `job_for(col, &SavedRequest) -> SendJob` is the one place
 a send (a request tab's, a runner step's, `yc`'s) is snapshotted, so
 all three agree. Drawn dimmed `(from <label>)` on Headers and Auth. `e`
@@ -741,7 +742,33 @@ presets that extend a base: `B2B_ADMIN_OAUTH_EXTENDS=B2B` +
 lists `B2B Admin`, `B2B Reader` and hides a credential-less `B2B`.
 All of it is `kludge-oauth`'s (`discover` / `from_profile`); picking the
 account is picking the preset, so nothing in this crate changed for it.
-`job_for` resolves it with `preset_config_for` against
+**A folder / the collection carries one too** (their `Auth::preset`,
+written in the `e` text / `folder.bru` / `collection.bru` as a
+`kludge:oauth_preset: <PREFIX>` line in the `auth` block -
+`parse_settings` / `settings_text`; Bruno reads only `mode`). A preset
+alone is an auth: `Auth::is_unset` is `None` / `Inherit` **and** no
+preset, so the level is not skipped by `auth_for`, survives serde
+(`skip_serializing_if`) and keeps `FolderSettings::is_empty` false;
+Postman's export still writes no scheme for it (`level_auth`).
+`inherit::effective` hands an `Inherit` request the inherited auth with
+its preset, the request's own preset over it (also with no collection);
+`preset_for` / `HttpTab::live_preset` give the preset and its origin
+(`folder <path>` / `collection <name>`, `None` = the request's own) for
+the UI: `f` / `o` on the Auth tab of any non-OAuth kind with a live
+preset (`handle_auth_normal`), the Headers row (`(JWT preset from
+folder a)`), `fill_preset_memo`, `clear_request_tokens`, the Auth
+tab's `inherits token preset JWT from folder a` (`inherited_preset_lines`)
+and the `f` status (`preset JWT from folder a: token fetched ..`; the
+origin rides `preset_rx`). Tests: `preset_tests::a_folder_preset_reaches_an_inheriting_send`,
+`a_collection_preset_reaches_an_inheriting_send`,
+`the_requests_own_preset_wins_and_none_gets_nothing`,
+`the_runners_send_an_inherited_preset_token`,
+`f_on_an_inheriting_request_fetches_the_inherited_preset`,
+`the_settings_text_carries_a_folder_preset`;
+`inherit::tests::a_preset_is_an_auth_and_rides_the_inheritance`.
+`job_for` resolves the **effective** auth's preset (`effective`'s, so
+the send, the runners and `kludge http run` agree) with
+`preset_config_for` against
 `active_env_vars_map()` (the merged HTTP profile, `shared` under it;
 collection vars do not apply; never `std::env`) into
 `SendJob::preset: Option<Result<PresetConfig, String>>`, and the job

@@ -27,7 +27,9 @@
 //! | anything else (other auth or body modes, unknown blocks) | kept in the notes as `[bru <name>] not imported` + its text |
 //!
 //! `folder.bru` gives a folder's order (`meta seq`) and, like
-//! `collection.bru`, the auth (`auth { mode }` + `auth:<mode>`), headers,
+//! `collection.bru`, the auth (`auth { mode }` + `auth:<mode>`; a
+//! `kludge:oauth_preset: <PREFIX>` line in `auth` is the token preset),
+//! headers,
 //! `vars:pre-request`, `script:pre-request` / `script:post-response` and
 //! `tests` its requests inherit (`parse_settings` / `settings_text`, also
 //! the tree's `e` editor). An environment file is `vars { k: v }` plus
@@ -465,6 +467,15 @@ pub(crate) fn parse_settings(text: &str) -> (FolderSettings, Vec<String>) {
         Ok(a) => out.auth = a,
         Err(why) => notes.push(why),
     }
+    // kludge's token preset (a name, never a token), inherited by the
+    // requests that inherit this auth.
+    if let Some(p) = bs
+        .iter()
+        .find(|b| b.name == "auth")
+        .and_then(|b| kludge_meta(b, "oauth_preset"))
+    {
+        out.auth.preset = p;
+    }
     for b in &bs {
         match b.name.as_str() {
             "headers" => out.headers = pairs(b),
@@ -488,7 +499,12 @@ pub(crate) fn parse_settings(text: &str) -> (FolderSettings, Vec<String>) {
 pub(crate) fn settings_text(s: &FolderSettings) -> String {
     let mut out = String::new();
     let mode = bru_mode(s.auth.kind);
-    push_dict(&mut out, "auth", &[("mode".into(), mode.into(), true)]);
+    let mut auth = vec![("mode".into(), mode.into(), true)];
+    // kludge's token preset: Bruno reads `mode` only.
+    if !s.auth.preset.trim().is_empty() {
+        auth.push(("kludge:oauth_preset".into(), one_line(&s.auth.preset), true));
+    }
+    push_dict(&mut out, "auth", &auth);
     push_auth(&mut out, &s.auth);
     push_dict(&mut out, "headers", &kv_rows(&s.headers));
     push_dict(&mut out, "vars:pre-request", &kv_rows(&s.vars));

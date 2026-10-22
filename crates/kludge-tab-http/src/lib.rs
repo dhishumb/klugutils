@@ -588,7 +588,9 @@ pub struct Auth {
     /// A token preset by key prefix (`JWT` for the profile's
     /// `JWT_OAUTH_*` keys, `kludge_oauth::discover`): set, the request
     /// sends `Authorization: Bearer <the preset's token>` instead of this
-    /// auth. Request state; the token lives in `http/oauth_tokens`.
+    /// auth. Request state; the token lives in `http/oauth_tokens`. On a
+    /// folder's / the collection's auth it is inherited like the rest
+    /// (`inherit::effective`); a request's own wins.
     #[serde(
         default,
         rename = "oauth_preset",
@@ -677,10 +679,11 @@ impl Auth {
 }
 
 impl Auth {
-    /// No auth of its own to give (`None` or `Inherit`): a folder or
-    /// collection with this passes its parent's through.
+    /// No auth of its own to give (`None` or `Inherit`, and no token
+    /// preset): a folder or collection with this passes its parent's
+    /// through. A preset alone is an auth (it replaces the kind on a send).
     pub fn is_unset(&self) -> bool {
-        matches!(self.kind, AuthKind::None | AuthKind::Inherit)
+        matches!(self.kind, AuthKind::None | AuthKind::Inherit) && self.preset.trim().is_empty()
     }
 }
 
@@ -1444,7 +1447,9 @@ pub struct HttpTab {
     /// `Authorization` row has the keys (above the first header).
     preset_row_focus: bool,
     /// `f` on a preset: the fetch's outcome (never the token).
-    preset_rx: Option<mpsc::Receiver<Result<oauth::PresetOutcome, String>>>,
+    /// With the outcome, ` from folder <path>` / ` from collection <name>`
+    /// for an inherited preset (empty: the request's own).
+    preset_rx: Option<mpsc::Receiver<Result<(oauth::PresetOutcome, String), String>>>,
     /// Token expiries this session has seen, by cache key; dropped when
     /// `oauth::tokens_generation` moves (another session fetched or
     /// cleared one).
@@ -3351,6 +3356,15 @@ impl HttpTab {
             self.handle_oauth_normal(code);
             return;
         }
+        // A preset (the request's own, or inherited): `f` its token, `o`
+        // clears - as on the OAuth 2.0 form.
+        if self.live_preset().is_some() {
+            match code {
+                KeyCode::Char('f') => return self.fetch_preset_token(),
+                KeyCode::Char('o') => return self.clear_request_tokens(),
+                _ => {}
+            }
+        }
         let n_fields = match self.auth.kind {
             AuthKind::None | AuthKind::Inherit => 0,
             AuthKind::Bearer => 1,
@@ -4434,6 +4448,7 @@ impl HttpTab {
     fn job_for(&self, col: Option<usize>, r: &SavedRequest) -> SendJob {
         let c = col.and_then(|i| self.collections.get(i));
         let (headers, auth) = inherit::effective(c, &r.folder, &r.headers, &r.auth);
+        let preset = auth.preset.clone();
         let auth_src = match (r.auth.kind, c) {
             (AuthKind::Inherit, Some(c)) => match inherit::auth_origin(c, &r.folder) {
                 Some(f) if f.is_empty() => AuthSrc::Collection,
@@ -4515,7 +4530,9 @@ impl HttpTab {
             name: r.name.clone(),
             cwd,
             auth_src,
-            preset: self.preset_config_for(&r.auth.preset),
+            // The effective auth's: the request's own, else (`Inherit`)
+            // the folder's / collection's.
+            preset: self.preset_config_for(&preset),
             kv: self.kv.clone(),
         }
     }
@@ -5762,6 +5779,10 @@ impl Tab for HttpTab {
                                 v.push(("g", "auth url"));
                                 v.push(("o", "clear (o then f: a new token)"));
                             }
+                        }
+                        if self.auth.kind != AuthKind::OAuth2 && self.live_preset().is_some() {
+                            v.push(("f", "the preset token (cached while good)"));
+                            v.push(("o", "clear tokens (o then f: a new one)"));
                         }
                     }
                     "Scripts" => {
@@ -7319,6 +7340,12 @@ impl HttpTab {
             AuthKind::Inherit => {
                 let dim = Style::default().fg(Color::DarkGray);
                 match self.live_inherited_auth() {
+                    // An inherited preset replaces the auth it rides on.
+                    Some((a, _))
+                        if !a.preset.trim().is_empty() && self.auth.preset.trim().is_empty() =>
+                    {
+                        self.inherited_preset_lines()
+                    }
                     Some((a, from)) => {
                         let mut v = vec![Line::from(vec![
                             Span::styled(format!("{} ", a.kind.label()), dim.bold()),

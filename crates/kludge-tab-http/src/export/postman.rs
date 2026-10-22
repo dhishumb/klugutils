@@ -262,9 +262,17 @@ fn request(c: &Collection, r: &SavedRequest) -> Value {
     item
 }
 
+/// A folder's / the collection's auth as Postman's, when it sets a
+/// scheme (a kludge token preset alone has none).
+fn level_auth(a: &Auth) -> Option<Value> {
+    (!matches!(a.kind, AuthKind::None | AuthKind::Inherit))
+        .then(|| auth(a))
+        .flatten()
+}
+
 fn folder_extras(item: &mut Value, s: Option<&FolderSettings>) {
     let Some(s) = s else { return };
-    if let Some(a) = (!s.auth.is_unset()).then(|| auth(&s.auth)).flatten() {
+    if let Some(a) = level_auth(&s.auth) {
         item["auth"] = a;
     }
     let ev = events(&s.pre_script, &s.post_script, &s.tests);
@@ -308,7 +316,7 @@ pub fn export(c: &Collection) -> String {
     if !c.vars.is_empty() {
         v["variable"] = rows(&c.vars);
     }
-    if let Some(a) = (!c.auth.is_unset()).then(|| auth(&c.auth)).flatten() {
+    if let Some(a) = level_auth(&c.auth) {
         v["auth"] = a;
     }
     let ev = events(&c.pre_script, &c.post_script, &c.tests);

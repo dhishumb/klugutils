@@ -797,9 +797,17 @@ impl HttpTab {
     }
 
     /// The Headers tab shows the virtual `Authorization` row: a preset is
-    /// set, or the profile defines one.
+    /// set or inherited, or the profile defines one.
     pub(crate) fn preset_row_visible(&self) -> bool {
-        !self.auth.preset.is_empty() || !self.discovered_presets().is_empty()
+        self.live_preset().is_some() || !self.discovered_presets().is_empty()
+    }
+
+    /// ` from folder <path>` / ` from collection <name>` for an inherited
+    /// preset, empty for the request's own.
+    fn from_suffix(from: &Option<String>) -> String {
+        from.as_ref()
+            .map(|f| format!(" from {f}"))
+            .unwrap_or_default()
     }
 
     /// Move the request's preset one choice on (`forward`) or back over
@@ -844,17 +852,18 @@ impl HttpTab {
         self.fill_preset_memo();
     }
 
-    /// The memo's entry for the request's preset, filled from the shared
-    /// cache when this session has none (a restart, another session): one
+    /// The memo's entry for the request's preset (its own or inherited),
+    /// filled from the shared cache when this session has none (a
+    /// restart, another session): one
     /// store get per key per token generation - a miss is kept as `0`
     /// ("no token") until the generation moves. Whether it learnt an
     /// expiry (the rows change). Called from `poll` and when the preset
     /// or the request changes; never from `render`.
     pub(crate) fn fill_preset_memo(&mut self) -> bool {
-        if self.auth.preset.trim().is_empty() {
+        let Some((preset, _)) = self.live_preset() else {
             return false;
-        }
-        let Some(Ok(cfg)) = self.preset_config_for(&self.auth.preset.clone()) else {
+        };
+        let Some(Ok(cfg)) = self.preset_config_for(&preset) else {
             return false;
         };
         let key = cfg.cache_key();
@@ -868,14 +877,19 @@ impl HttpTab {
         exp != 0
     }
 
-    /// `f` with a preset set: its token now - the cached one while it is
-    /// good (as a send would), else a fresh one. `o` then `f` forces one.
+    /// `f` with a preset set (or inherited): its token now - the cached
+    /// one while it is good (as a send would), else a fresh one. `o` then
+    /// `f` forces one.
     pub(crate) fn fetch_preset_token(&mut self) {
         if self.preset_rx.is_some() {
             self.set_status("preset: fetch already in flight".into(), StatusKind::Info);
             return;
         }
-        let Some(cfg) = self.preset_config_for(&self.auth.preset.clone()) else {
+        let Some((preset, from)) = self.live_preset() else {
+            return;
+        };
+        let from = Self::from_suffix(&from);
+        let Some(cfg) = self.preset_config_for(&preset) else {
             return;
         };
         let cfg = match cfg {
@@ -889,20 +903,21 @@ impl HttpTab {
         self.preset_rx = Some(rx);
         let kv = self.kv.clone();
         self.set_status(
-            format!("preset {}: getting a token", cfg.name()),
+            format!("preset {}{from}: getting a token", cfg.name()),
             StatusKind::Info,
         );
         self.rt.spawn(async move {
             let r = preset_token(&cfg, kv, false)
                 .await
-                .map(|(_, out)| out)
-                .map_err(|e| format!("preset {}: {e}", cfg.name()));
+                .map(|(_, out)| (out, from.clone()))
+                .map_err(|e| format!("preset {}{from}: {e}", cfg.name()));
             let _ = tx.send(r);
         });
     }
 
     /// `o`: clear the request's tokens - the manual ones on its auth and
-    /// the shared cache's rows for its preset and its manual config.
+    /// the shared cache's rows for its preset (its own or inherited) and
+    /// its manual config.
     pub(crate) fn clear_request_tokens(&mut self) {
         let mut keys = Vec::new();
         if self.auth.kind == AuthKind::OAuth2 && !self.auth.oauth.token_url.trim().is_empty() {
@@ -910,7 +925,9 @@ impl HttpTab {
             keys.push(manual_cache_key(&self.auth.oauth, &vars));
             forget_inflight(&self.auth.oauth, &vars);
         }
-        if let Some(Ok(cfg)) = self.preset_config_for(&self.auth.preset.clone()) {
+        if let Some((preset, _)) = self.live_preset()
+            && let Some(Ok(cfg)) = self.preset_config_for(&preset)
+        {
             keys.push(cfg.cache_key());
         }
         let o = &mut self.auth.oauth;
@@ -974,7 +991,7 @@ impl HttpTab {
             return false;
         };
         match rx.try_recv() {
-            Ok(Ok(out)) => {
+            Ok(Ok((out, from))) => {
                 self.preset_rx = None;
                 let exp = exp_text(out.expires_at, now_secs());
                 self.preset_memo
@@ -986,7 +1003,7 @@ impl HttpTab {
                     format!(" ({exp})")
                 };
                 self.set_status(
-                    format!("preset {}: token {what}{exp}", out.name),
+                    format!("preset {}{from}: token {what}{exp}", out.name),
                     StatusKind::Info,
                 );
                 true
@@ -1051,7 +1068,7 @@ impl HttpTab {
                 self.cycle_preset(true);
                 true
             }
-            KeyCode::Char('f') if !self.auth.preset.is_empty() => {
+            KeyCode::Char('f') if self.live_preset().is_some() => {
                 self.fetch_preset_token();
                 true
             }
@@ -1075,7 +1092,8 @@ impl HttpTab {
     }
 
     /// The Headers tab's virtual row: `Authorization  Bearer ********
-    /// (JWT preset)` when a preset is set, else what `Enter` offers.
+    /// (JWT preset)` when a preset is set (`(JWT preset from folder a)`
+    /// when inherited), else what `Enter` offers.
     pub(crate) fn preset_header_line(&self) -> Line<'static> {
         let selected = self.preset_row_focus && self.focused == crate::Pane::Request;
         let prefix = Span::styled(
@@ -1089,7 +1107,8 @@ impl HttpTab {
                 .bold(),
         );
         let dim = Style::default().fg(Color::DarkGray);
-        let on = !self.auth.preset.is_empty();
+        let live = self.live_preset();
+        let on = live.is_some();
         let mut spans = vec![
             prefix,
             Span::styled(
@@ -1111,16 +1130,20 @@ impl HttpTab {
             ),
             Span::raw(" "),
         ];
-        if on {
+        if let Some((preset, from)) = live {
             spans.push(Span::styled(
                 format!("Bearer {}", kludge_oauth::MASK),
                 Style::default().fg(Color::LightYellow),
             ));
             spans.push(Span::styled(
-                format!("  ({} preset)", self.preset_display(&self.auth.preset)),
+                format!(
+                    "  ({} preset{})",
+                    self.preset_display(&preset),
+                    Self::from_suffix(&from)
+                ),
                 dim.italic(),
             ));
-            match self.preset_config_for(&self.auth.preset) {
+            match self.preset_config_for(&preset) {
                 Some(Ok(cfg)) => {
                     let exp = self.preset_expiry_text(&cfg);
                     if !exp.is_empty() {
@@ -1147,6 +1170,44 @@ impl HttpTab {
             ));
         }
         Line::from(spans)
+    }
+
+    /// The Auth tab of a request inheriting a preset: `inherits token
+    /// preset JWT from folder a  token exp in 52m`, then what it sends and
+    /// the keys. Never the token.
+    pub(crate) fn inherited_preset_lines(&self) -> Vec<Line<'static>> {
+        let dim = Style::default().fg(Color::DarkGray);
+        let Some((preset, from)) = self.live_preset() else {
+            return Vec::new();
+        };
+        let mut first = vec![Span::styled(
+            format!(
+                "inherits token preset {}{}",
+                self.preset_display(&preset),
+                Self::from_suffix(&from)
+            ),
+            dim.bold(),
+        )];
+        match self.preset_config_for(&preset) {
+            Some(Ok(cfg)) => {
+                let exp = self.preset_expiry_text(&cfg);
+                if !exp.is_empty() {
+                    first.push(Span::styled(format!("  token {exp}"), dim));
+                }
+            }
+            Some(Err(e)) => first.push(Span::styled(
+                format!("  {e}"),
+                Style::default().fg(Color::LightRed),
+            )),
+            None => {}
+        }
+        vec![
+            Line::from(first),
+            Line::styled(
+                "  sends Authorization: Bearer (its token) | f gets it, o clears",
+                dim.italic(),
+            ),
+        ]
     }
 
     /// The Auth tab's `Preset token` row (OAuth 2.0), after its label, in

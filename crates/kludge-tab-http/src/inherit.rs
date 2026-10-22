@@ -11,6 +11,8 @@
 //!   enabled request header of the same name replaces the inherited one.
 //! - **auth**: the request's own unless it is `Inherit`; then the
 //!   innermost folder that sets one, else the collection's, else none.
+//!   A token preset counts as an auth (`Auth::is_unset`) and rides the
+//!   inherited one; an inheriting request's own preset wins over it.
 //!
 //! The request pane draws what is inherited dimmed, `(from <folder>)`.
 //! `e` on a collection or folder row in the tree edits its settings as
@@ -189,32 +191,58 @@ pub(crate) fn unshadowed_headers(
 }
 
 /// What a send puts on the wire for a request in `folder`: the inherited
-/// headers it doesn't set, then its own; its auth unless `Inherit`.
+/// headers it doesn't set, then its own; its auth unless `Inherit` - then
+/// the inherited one (its token preset included), under the request's
+/// own preset when it has one.
 pub(crate) fn effective(
     c: Option<&Collection>,
     folder: &str,
     own_headers: &[KvPair],
     own_auth: &Auth,
 ) -> (Vec<KvPair>, Auth) {
-    let Some(c) = c else {
-        let auth = if own_auth.kind == AuthKind::Inherit {
-            Auth::default()
-        } else {
-            own_auth.clone()
+    if own_auth.kind != AuthKind::Inherit {
+        let headers = match c {
+            Some(c) => with_inherited_headers(c, folder, own_headers),
+            None => own_headers.to_vec(),
         };
-        return (own_headers.to_vec(), auth);
+        return (headers, own_auth.clone());
+    }
+    let (headers, mut auth) = match c {
+        Some(c) => (
+            with_inherited_headers(c, folder, own_headers),
+            auth_for(c, folder).map(|(a, _)| a).unwrap_or_default(),
+        ),
+        None => (own_headers.to_vec(), Auth::default()),
     };
-    let mut headers: Vec<KvPair> = unshadowed_headers(c, folder, own_headers)
+    if !own_auth.preset.trim().is_empty() {
+        auth.preset = own_auth.preset.clone();
+    }
+    (headers, auth)
+}
+
+fn with_inherited_headers(c: &Collection, folder: &str, own: &[KvPair]) -> Vec<KvPair> {
+    let mut headers: Vec<KvPair> = unshadowed_headers(c, folder, own)
         .into_iter()
         .map(|(h, _)| h)
         .collect();
-    headers.extend(own_headers.iter().cloned());
-    let auth = if own_auth.kind == AuthKind::Inherit {
-        auth_for(c, folder).map(|(a, _)| a).unwrap_or_default()
-    } else {
-        own_auth.clone()
+    headers.extend(own.iter().cloned());
+    headers
+}
+
+/// The token preset a request in `folder` inheriting its auth gets, and
+/// where from (`folder <path>` / `collection <name>`): the innermost
+/// level that sets an auth, when that auth carries a preset.
+pub(crate) fn preset_for(c: &Collection, folder: &str) -> Option<(String, String)> {
+    let (a, _) = auth_for(c, folder)?;
+    let p = a.preset.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let from = match auth_origin(c, folder)? {
+        f if f.is_empty() => format!("collection {}", c.name),
+        f => format!("folder {f}"),
     };
-    (headers, auth)
+    Some((p.to_string(), from))
 }
 
 /// A collection's own settings as a [`FolderSettings`] (its `.bru` text,
@@ -254,6 +282,21 @@ impl HttpTab {
     pub(crate) fn live_inherited_auth(&self) -> Option<(Auth, String)> {
         let (col, folder) = self.current_place()?;
         auth_for(self.collections.get(col)?, &folder)
+    }
+
+    /// The live request's token preset and, when inherited, where from
+    /// (`folder <path>` / `collection <name>`): its own when set, else
+    /// (auth `Inherit`) its folder's / collection's - what a send uses.
+    pub(crate) fn live_preset(&self) -> Option<(String, Option<String>)> {
+        let own = self.auth.preset.trim();
+        if !own.is_empty() {
+            return Some((own.to_string(), None));
+        }
+        if self.auth.kind != AuthKind::Inherit {
+            return None;
+        }
+        let (col, folder) = self.current_place()?;
+        preset_for(self.collections.get(col)?, &folder).map(|(p, from)| (p, Some(from)))
     }
 
     /// Inherited headers the live request doesn't override.
@@ -305,7 +348,8 @@ impl HttpTab {
         let text = format!(
             "# {what}: what its requests inherit (a request's Auth set to\n\
              # Inherit uses this auth; its own headers win by name).\n\
-             # auth mode: none | bearer | basic | apikey\n\n{}\n",
+             # auth mode: none | bearer | basic | apikey\n\
+             # token preset: a line `kludge:oauth_preset: <PREFIX>` in auth\n\n{}\n",
             crate::import::bruno::settings_text(&set)
         );
         let target = SettingsFor {
@@ -451,6 +495,61 @@ mod tests {
         assert_eq!(effective(None, "", &own, &inherit).1.kind, AuthKind::None);
     }
 
+    /// A preset alone is an auth: the level is not skipped, its preset
+    /// rides the inherited auth (with its origin), a request's own preset
+    /// wins, and an unsaved inheriting request keeps its own.
+    #[test]
+    fn a_preset_is_an_auth_and_rides_the_inheritance() {
+        let mut c = coll();
+        let jwt = Auth {
+            preset: "JWT".into(),
+            ..Auth::default()
+        };
+        assert!(!jwt.is_unset());
+        c.folder_settings.get_mut("users").unwrap().auth = jwt;
+        let inherit = Auth {
+            kind: AuthKind::Inherit,
+            ..Auth::default()
+        };
+        let (_, a) = effective(Some(&c), "users", &[], &inherit);
+        assert_eq!((a.kind, a.preset.as_str()), (AuthKind::None, "JWT"));
+        assert_eq!(auth_origin(&c, "users").as_deref(), Some("users"));
+        assert_eq!(
+            preset_for(&c, "users"),
+            Some(("JWT".to_string(), "folder users".to_string()))
+        );
+        // The inner folder's Basic (no preset) shadows it.
+        assert_eq!(preset_for(&c, "users/admin"), None);
+        // The collection's.
+        c.auth.preset = "B2B".into();
+        assert_eq!(
+            preset_for(&c, ""),
+            Some(("B2B".to_string(), "collection api".to_string()))
+        );
+        // The request's own preset wins, inheriting or not.
+        let own = Auth {
+            kind: AuthKind::Inherit,
+            preset: "MINE".into(),
+            ..Auth::default()
+        };
+        assert_eq!(effective(Some(&c), "users", &[], &own).1.preset, "MINE");
+        assert_eq!(effective(None, "", &[], &own).1.preset, "MINE");
+        let none = Auth::default();
+        assert_eq!(effective(Some(&c), "users", &[], &none).1.preset, "");
+        // Stored: a preset-only folder keeps its auth through serde.
+        let set = FolderSettings {
+            auth: Auth {
+                preset: "JWT".into(),
+                ..Auth::default()
+            },
+            ..FolderSettings::default()
+        };
+        assert!(!set.is_empty());
+        let back: FolderSettings =
+            serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(back, set);
+    }
+
     #[test]
     fn settings_text_round_trips() {
         let c = coll();
@@ -467,6 +566,17 @@ mod tests {
         let (back, notes) = crate::import::bruno::parse_settings(&text);
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(back, set);
+        // A token preset: a `kludge:` line in `auth` (Bruno reads `mode`).
+        let mut with_preset = set.clone();
+        with_preset.auth.preset = "JWT".into();
+        let text = crate::import::bruno::settings_text(&with_preset);
+        assert!(
+            text.contains("auth {\n  mode: bearer\n  kludge:oauth_preset: JWT\n}"),
+            "{text}"
+        );
+        let (back, notes) = crate::import::bruno::parse_settings(&text);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(back, with_preset);
         let (_, notes) = crate::import::bruno::parse_settings("auth {\n  mode: wsse\n}\n");
         assert_eq!(
             notes,

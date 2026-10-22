@@ -261,6 +261,16 @@ vars:pre-request {
 
 `auth mode` is `none`, `bearer`, `basic` or `apikey` (with its
 `auth:<mode>` block); a `~` in front of a header or var disables it.
+A [token preset](#token-presets) for every request inheriting the auth
+is a `kludge:oauth_preset: <PREFIX>` line in the `auth` block (Bruno
+reads only `mode`):
+
+```
+auth {
+  mode: none
+  kludge:oauth_preset: JWT
+}
+```
 `:w` saves (a block it doesn't know is refused and nothing is saved),
 `:wq` saves and closes, `:q!` discards. A collection's `vars` are the
 same vars as its grid (`v`).
@@ -271,12 +281,13 @@ How a send resolves them, outermost first (later wins):
 | --- | --- |
 | `{{KEY}}` | collection vars < folder vars (outer to inner) < `shared` profile < the active profile (`[http]` over `[env]` within each) |
 | Headers | collection < folder (outer to inner) < the request, by name (any case); only enabled rows; an enabled request header of the same name replaces the inherited one |
-| Auth | the request's own, unless it is **Inherit**: then the innermost folder that sets one, else the collection's, else none |
+| Auth | the request's own, unless it is **Inherit**: then the innermost folder that sets one, else the collection's, else none. A token preset counts as an auth and comes with it; the request's own preset wins |
 
 The request pane shows what is inherited, dimmed: under the request's
 own rows on the Headers sub-tab (`X-Team  core  (from api)`), and on
 the Auth sub-tab when the kind is `Inherit` (`Bearer (from users)` with
-its fields; secrets as `********`). Renaming or deleting a folder
+its fields; secrets as `********`; an inherited preset reads `inherits
+token preset JWT from folder users`). Renaming or deleting a folder
 carries or drops its settings.
 
 ## URL bar
@@ -462,7 +473,7 @@ forward (`T` cycles back) through:
 | Kind     | What it does                                                                       |
 | -------- | ---------------------------------------------------------------------------------- |
 | None     | No auth header / param.                                                            |
-| Inherit  | The folder's auth, else the collection's ([Inheritance](#inheritance)); shown dimmed with where it comes from. |
+| Inherit  | The folder's auth, else the collection's ([Inheritance](#inheritance)); shown dimmed with where it comes from. A preset there comes too (`f` gets its token, `o` clears). |
 | Bearer   | Adds `Authorization: Bearer <token>`.                                              |
 | Basic    | Adds `Authorization: Basic <base64(user:pass)>`.                                   |
 | API key  | Adds `<name>: <value>` either as a header or query param (toggle in-place).        |
@@ -710,6 +721,20 @@ Two places pick the preset for a request (they set the same thing):
   the shared cache holds one, also right after a server restart or in
   another session. Off, it lists the presets: `(token preset off -
   Enter: Azure / B2B / ...)`. `f` gets the token, `o` clears.
+
+**A folder or the collection can carry the preset** for every request
+under it whose auth is **Inherit**: a `kludge:oauth_preset: JWT` line in
+the `auth` block of the tree's `e` text (see
+[Inheritance](#inheritance)), or of `folder.bru` / `collection.bru`. The
+innermost folder that sets an auth wins, else the collection; a
+request's own preset (picked as above) wins over both, and a request
+whose auth is `None` (or any kind but `Inherit`) gets no inherited
+preset. The send, the runner and `kludge http run` all use it. On such
+a request the Auth sub-tab reads `inherits token preset JWT from folder
+users` (with `token exp in 52m` once there is one), the Headers row
+`(JWT preset from folder users)`; `f` there gets that preset's token
+(`preset JWT from folder users: token fetched (exp in 59m)`) and `o`
+clears it.
 
 With a preset set, the request's own auth is replaced: a send fetches
 the preset's token on the worker when there is none or it is within 30 s

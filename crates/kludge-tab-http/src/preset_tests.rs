@@ -1093,6 +1093,29 @@ fn probe_preset_memo_cost_per_poll() {
     println!(
         "fill_preset_memo (memo hit): {fill} ns, again {fill2} ns (resolve {resolve} ns, vars map {vars} ns); poll: {off} ns without a preset, {on} ns with one"
     );
+    // A request inheriting its folder's preset: `live_preset` walks the
+    // collection's levels (`auth_for`) on every call.
+    let kv = inherit_store(
+        "http://127.0.0.1:9",
+        crate::Auth::default(),
+        auth_of(AuthKind::None, "JWT"),
+        auth_of(AuthKind::Inherit, ""),
+    );
+    let mut ti = tab_over(&rt, &kv);
+    ti.open_request_tab(0, 0);
+    ti.fill_preset_memo();
+    let live = per(&mut ti, &|t| {
+        let _ = t.live_preset();
+    });
+    let fill_i = per(&mut ti, &|t| {
+        t.fill_preset_memo();
+    });
+    let poll_i = per(&mut ti, &|t| {
+        t.poll();
+    });
+    println!(
+        "inherited: live_preset {live} ns, fill_preset_memo (memo hit) {fill_i} ns, poll {poll_i} ns"
+    );
 }
 
 // ---- expired tokens leave the store ----
@@ -1308,4 +1331,345 @@ fn the_periodic_prune_runs_once_per_window_across_sessions() {
     }
     assert!(t.prune_job.is_none() && t2.prune_job.is_none());
     assert_eq!(counting.token_scans.load(Ordering::SeqCst), 1, "once");
+}
+
+// ---- a preset on a folder / the collection: inherited ----
+
+/// A store with the `JWT` preset and collection `api` (auth
+/// `coll_auth`), folder `flow` (auth `folder_auth`) and request `r` in
+/// it (auth `req_auth`), against `base/api/r`.
+fn inherit_store(
+    base: &str,
+    coll_auth: crate::Auth,
+    folder_auth: crate::Auth,
+    req_auth: crate::Auth,
+) -> Arc<dyn KvStore> {
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    seed_profile(&kv, &jwt_vars(&format!("{base}/token")));
+    let mut c = crate::Collection {
+        name: "api".into(),
+        folders: vec!["flow".into()],
+        auth: coll_auth,
+        ..crate::Collection::default()
+    };
+    c.folder_settings.insert(
+        "flow".into(),
+        crate::inherit::FolderSettings {
+            auth: folder_auth,
+            ..Default::default()
+        },
+    );
+    let mut r = crate::import::blank_request("r", "GET");
+    r.folder = "flow".into();
+    r.url = format!("{base}/api/r");
+    r.auth = req_auth;
+    c.requests.push(r);
+    crate::import::save_row(&*kv, &c).unwrap();
+    kv
+}
+
+fn auth_of(kind: AuthKind, preset: &str) -> crate::Auth {
+    crate::Auth {
+        kind,
+        preset: preset.into(),
+        ..crate::Auth::default()
+    }
+}
+
+/// The name of the preset `t`'s live send job resolves (`None`: no
+/// preset); panics when it does not resolve.
+fn job_preset(t: &HttpTab) -> Option<String> {
+    t.live_job()
+        .preset
+        .map(|p| p.expect("the preset resolves").name().to_string())
+}
+
+/// Open `t`'s only request, send it, and return the `Authorization` the
+/// API saw.
+fn send_and_seen(t: &mut HttpTab, seen: &Arc<Mutex<Vec<String>>>) -> String {
+    t.send_request();
+    assert!(settle(t, |t| t.send_rx.is_none()), "{}", status(t));
+    seen.lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("the API was called")
+}
+
+/// A preset on the folder reaches a request inheriting its auth: it
+/// survives the store (a preset alone is an auth), the send job carries
+/// it and the request goes out with the preset's token - whatever kind
+/// the folder's auth has under it (`None`, `OAuth2`, a `Bearer` it
+/// replaces).
+#[test]
+fn a_folder_preset_reaches_an_inheriting_send() {
+    let rt = net_rt();
+    let (base, calls, seen) = token_and_api();
+    let mut bearer = auth_of(AuthKind::Bearer, "JWT");
+    bearer.bearer_token = "static-folder-token".into();
+    for (n, folder_auth) in [
+        auth_of(AuthKind::None, "JWT"),
+        auth_of(AuthKind::OAuth2, "JWT"),
+        bearer,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = folder_auth.kind;
+        let kv = inherit_store(
+            &base,
+            crate::Auth::default(),
+            folder_auth,
+            auth_of(AuthKind::Inherit, ""),
+        );
+        let mut t = tab_over(&rt, &kv);
+        let stored = &t.collections[0].folder_settings["flow"].auth;
+        assert_eq!((stored.kind, stored.preset.as_str()), (kind, "JWT"));
+        t.open_request_tab(0, 0);
+        assert_eq!(job_preset(&t).as_deref(), Some("JWT"), "{kind:?}");
+        assert_eq!(
+            send_and_seen(&mut t, &seen),
+            format!("Bearer tok-{}-zz", n + 1),
+            "{kind:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), n + 1);
+        assert!(
+            status(&t).ends_with("| JWT preset token fetched"),
+            "{}",
+            status(&t)
+        );
+        assert!(!status(&t).contains("tok-"));
+    }
+}
+
+/// The same on the collection: no folder auth, the collection's preset.
+#[test]
+fn a_collection_preset_reaches_an_inheriting_send() {
+    let rt = net_rt();
+    let (base, _, seen) = token_and_api();
+    let kv = inherit_store(
+        &base,
+        auth_of(AuthKind::None, "JWT"),
+        crate::Auth::default(),
+        auth_of(AuthKind::Inherit, ""),
+    );
+    let mut t = tab_over(&rt, &kv);
+    assert_eq!(t.collections[0].auth.preset, "JWT", "stored");
+    t.open_request_tab(0, 0);
+    assert_eq!(job_preset(&t).as_deref(), Some("JWT"));
+    assert_eq!(
+        t.live_preset(),
+        Some(("JWT".to_string(), Some("collection api".to_string())))
+    );
+    assert_eq!(send_and_seen(&mut t, &seen), "Bearer tok-1-zz");
+}
+
+/// A request's own preset wins over its folder's (whether it inherits
+/// the rest of the auth or not); a request with auth `None` under a
+/// folder with a preset gets no token at all; and a folder's own auth
+/// without a preset shadows the collection's preset.
+#[test]
+fn the_requests_own_preset_wins_and_none_gets_nothing() {
+    let rt = net_rt();
+    let (base, calls, seen) = token_and_api();
+    let token_url = format!("{base}/token");
+    let mut vars = jwt_vars(&token_url);
+    let other_url = format!("{base}/token-other");
+    vars.extend([
+        ("OTHER_OAUTH_URL", other_url.as_str()),
+        ("OTHER_OAUTH_CLIENT_ID", "client-2"),
+        ("OTHER_OAUTH_CLIENT_SECRET", "cs-hidden-2"),
+    ]);
+    for own in [
+        auth_of(AuthKind::Inherit, "OTHER"),
+        auth_of(AuthKind::Bearer, "OTHER"),
+    ] {
+        let kv = inherit_store(
+            &base,
+            crate::Auth::default(),
+            auth_of(AuthKind::None, "JWT"),
+            own.clone(),
+        );
+        seed_profile(&kv, &vars);
+        let mut t = tab_over(&rt, &kv);
+        t.open_request_tab(0, 0);
+        assert_eq!(job_preset(&t).as_deref(), Some("Other"), "{:?}", own.kind);
+        assert_eq!(t.live_preset(), Some(("OTHER".to_string(), None)));
+        assert!(send_and_seen(&mut t, &seen).starts_with("Bearer tok-"));
+        assert!(
+            status(&t).ends_with("| Other preset token fetched"),
+            "{}",
+            status(&t)
+        );
+    }
+
+    // `None` under the folder's preset: no preset, no Authorization.
+    let before = calls.load(Ordering::SeqCst);
+    let kv = inherit_store(
+        &base,
+        auth_of(AuthKind::None, "JWT"),
+        auth_of(AuthKind::None, "JWT"),
+        crate::Auth::default(),
+    );
+    let mut t = tab_over(&rt, &kv);
+    t.open_request_tab(0, 0);
+    assert_eq!(job_preset(&t), None);
+    assert_eq!(t.live_preset(), None);
+    assert_eq!(send_and_seen(&mut t, &seen), "");
+    assert_eq!(calls.load(Ordering::SeqCst), before, "no token request");
+
+    // A folder Bearer without a preset is the innermost auth: the
+    // collection's preset does not reach through it.
+    let mut folder = auth_of(AuthKind::Bearer, "");
+    folder.bearer_token = "folder-static".into();
+    let kv = inherit_store(
+        &base,
+        auth_of(AuthKind::None, "JWT"),
+        folder,
+        auth_of(AuthKind::Inherit, ""),
+    );
+    let mut t = tab_over(&rt, &kv);
+    t.open_request_tab(0, 0);
+    assert_eq!(job_preset(&t), None);
+    assert_eq!(send_and_seen(&mut t, &seen), "Bearer folder-static");
+}
+
+/// The runners: the tab's folder run and `kludge http run`'s engine both
+/// send the folder's preset token for an inheriting request.
+#[test]
+fn the_runners_send_an_inherited_preset_token() {
+    let rt = net_rt();
+    let (base, calls, seen) = token_and_api();
+    let kv = inherit_store(
+        &base,
+        crate::Auth::default(),
+        auth_of(AuthKind::None, "JWT"),
+        auth_of(AuthKind::Inherit, ""),
+    );
+    let opts = crate::HeadlessRun {
+        target: "api/flow".into(),
+        profile: "dev".into(),
+        iterations: 1,
+        cwd: std::env::temp_dir(),
+        ..crate::HeadlessRun::default()
+    };
+    let out = crate::run_headless(kv.clone(), rt.handle().clone(), &opts).unwrap();
+    assert_eq!(out.tally(), (1, 0), "{}", out.text());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        seen.lock().unwrap().last().map(String::as_str),
+        Some("Bearer tok-1-zz")
+    );
+    assert!(!out.text().contains("tok-"), "{}", out.text());
+
+    let mut t = tab_over(&rt, &kv);
+    t.start_run(crate::tree::TreeTarget::Folder(0, "flow".into()));
+    assert!(settle(&mut t, |t| !t.runner.running()), "{}", status(&t));
+    assert_eq!(t.runner.runs.last().unwrap().tally(), (1, 0));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the stored token reused");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|a| a == "Bearer tok-1-zz"), "{seen:?}");
+}
+
+/// The Auth tab of a request inheriting a folder's preset names it and
+/// where it comes from; `f` there gets its token (the status says whose),
+/// a second `f` reuses it, `o` clears; the Headers row names it too.
+/// Never the token.
+#[test]
+fn f_on_an_inheriting_request_fetches_the_inherited_preset() {
+    let rt = net_rt();
+    let (base, calls, _) = token_and_api();
+    let kv = inherit_store(
+        &base,
+        crate::Auth::default(),
+        auth_of(AuthKind::None, "JWT"),
+        auth_of(AuthKind::Inherit, ""),
+    );
+    let mut t = tab_over(&rt, &kv);
+    t.open_request_tab(0, 0);
+    sub_tab(&mut t, "Auth");
+    assert_eq!(
+        t.live_preset(),
+        Some(("JWT".to_string(), Some("folder flow".to_string())))
+    );
+    let sc = screen(&mut t, 160, 40);
+    let row = row_of(&sc, "inherits token preset");
+    assert!(
+        row.contains("inherits token preset JWT from folder flow"),
+        "{row}"
+    );
+    assert!(!row.contains("token exp"), "no token yet: {row}");
+
+    let f = |t: &mut HttpTab| {
+        keys(t, "f");
+        assert!(settle(t, |t| t.preset_rx.is_none()), "the fetch finished");
+    };
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        status(&t).starts_with("preset JWT from folder flow: token fetched (exp in "),
+        "{}",
+        status(&t)
+    );
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the second f reuses");
+    assert!(
+        status(&t).starts_with("preset JWT from folder flow: token cached (exp in "),
+        "{}",
+        status(&t)
+    );
+    let sc = screen(&mut t, 160, 40);
+    let row = row_of(&sc, "inherits token preset");
+    assert!(row.contains("from folder flow  token exp in "), "{row}");
+    assert!(!sc.contains("tok-"), "{sc}");
+
+    keys(&mut t, "o");
+    assert!(
+        status(&t).contains("cleared tokens (1 cached)"),
+        "{}",
+        status(&t)
+    );
+    f(&mut t);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "o then f fetches");
+    assert!(!t.dirty, "nothing of the request changed");
+
+    // The Headers tab's virtual row: on, and whose.
+    sub_tab(&mut t, "Headers");
+    let sc = screen(&mut t, 160, 40);
+    let row = row_of(&sc, "Authorization");
+    assert!(row.contains("[x]"), "{row}");
+    assert!(row.contains("(JWT preset from folder flow)"), "{row}");
+    assert!(!sc.contains("tok-"), "{sc}");
+}
+
+/// The tree's `e` text carries a folder's preset: written as a
+/// `kludge:oauth_preset` line in `auth`, read back on `:w`.
+#[test]
+fn the_settings_text_carries_a_folder_preset() {
+    let rt = net_rt();
+    let (base, _, _) = token_and_api();
+    let kv = inherit_store(
+        &base,
+        crate::Auth::default(),
+        crate::Auth::default(),
+        auth_of(AuthKind::Inherit, ""),
+    );
+    let mut t = tab_over(&rt, &kv);
+    let target = crate::inherit::SettingsFor {
+        col: "api".into(),
+        folder: "flow".into(),
+    };
+    let text = "auth {\n  mode: none\n  kludge:oauth_preset: JWT\n}\n";
+    t.apply_settings_text(&target, text).unwrap();
+    assert_eq!(t.collections[0].folder_settings["flow"].auth.preset, "JWT");
+    let back = crate::import::bruno::settings_text(&t.collections[0].folder_settings["flow"]);
+    assert!(back.contains("  kludge:oauth_preset: JWT\n"), "{back}");
+    // A new tab over the store sees it, and its request sends with it.
+    let t2 = {
+        let mut t2 = tab_over(&rt, &kv);
+        t2.open_request_tab(0, 0);
+        t2
+    };
+    assert_eq!(job_preset(&t2).as_deref(), Some("JWT"));
 }
