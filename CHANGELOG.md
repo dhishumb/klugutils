@@ -6,6 +6,13 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-10-22
+
+dwm's shape by default, desks that look after themselves, and a week of
+fixes from two Macs on docks: a new window is always a tile, ghosts and
+old floats cannot come back, and nothing tatami does can wake an app
+you closed.
+
 ### Changed
 
 - **Old layouts convert to the dwm shape on restore.** Every desk and
