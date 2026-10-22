@@ -5864,7 +5864,7 @@ impl Tab for HttpTab {
         let req_summary = serde_json::json!({
             "method": METHODS[self.method_idx],
             "url": self.url,
-            "headers": self.headers.iter().filter(|h| h.enabled).map(|h| (h.key.clone(), h.value.clone())).collect::<Vec<_>>(),
+            "headers": self.headers.iter().filter(|h| h.enabled).map(|h| (h.key.clone(), providers::cut(&h.value, 512))).collect::<Vec<_>>(),
             "params": self.params.iter().filter(|p| p.enabled).map(|p| (p.key.clone(), p.value.clone())).collect::<Vec<_>>(),
             "body": self.body,
             "profile": env_name,

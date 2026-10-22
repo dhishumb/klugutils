@@ -159,7 +159,10 @@ pub(crate) fn resolve_conn(
     } else {
         format!("{}{name}", elasticache::AWS_ID)
     };
-    match elasticache::merge(&own, &shared).iter().find(|r| r.id == id) {
+    match elasticache::merge(&own, &shared)
+        .iter()
+        .find(|r| r.id == id)
+    {
         Some(row) => check::aws_env(env, row),
         None => Err(format!(
             "no Valkey connection `{c}` in profile {} (the Cloud tab's Valkey view lists them)",
@@ -227,7 +230,9 @@ impl ValkeyReader for CloudValkeyReader {
 
     fn key_type(&self, conn: &str, key: &str) -> Reply<String> {
         let key = key.to_string();
-        self.run(conn, move |kv, a| Box::pin(async move { kv.key_type(&a, &key).await }))
+        self.run(conn, move |kv, a| {
+            Box::pin(async move { kv.key_type(&a, &key).await })
+        })
     }
 
     fn set_profile(&self, profile: &str) {
@@ -241,7 +246,7 @@ mod tests {
 
     use kludge_storage::Section;
     use kludge_tab_cloud::auth::CredCache;
-    use kludge_tab_cloud::mock::{Mocks, MockKv, MockValue};
+    use kludge_tab_cloud::mock::{MockKv, MockValue, Mocks};
 
     use super::*;
 
@@ -308,15 +313,22 @@ mod tests {
         );
         let targets = mock.targets.lock().unwrap().clone();
         assert!(
-            targets.iter().all(|t| t.starts_with("redis://cache-1.local:6379")),
+            targets
+                .iter()
+                .all(|t| t.starts_with("redis://cache-1.local:6379")),
             "{targets:?}"
         );
         assert!(mock.calls.lock().unwrap()[0].ends_with("adaptv2:dev:*"));
 
         // Any case: aliases are stored lowercase.
-        assert_eq!(wait(r.key_type("CACHE1", "adaptv2:qa:Other")).unwrap(), "string");
         assert_eq!(
-            wait(r.read("cache1", "adaptv2:qa:Other", None)).unwrap().as_deref(),
+            wait(r.key_type("CACHE1", "adaptv2:qa:Other")).unwrap(),
+            "string"
+        );
+        assert_eq!(
+            wait(r.read("cache1", "adaptv2:qa:Other", None))
+                .unwrap()
+                .as_deref(),
             Some("{}")
         );
 
@@ -327,7 +339,10 @@ mod tests {
         assert!(t.iter().all(|t| t.contains("10.0.0.9:6390")), "{t:?}");
 
         let e = wait(r.scan("nope", "*")).unwrap_err();
-        assert!(e.starts_with("valkey nope: no Valkey connection `nope`"), "{e}");
+        assert!(
+            e.starts_with("valkey nope: no Valkey connection `nope`"),
+            "{e}"
+        );
         let e = wait(r.scan("redis://u:sekret@", "*")).unwrap_err();
         assert!(!e.contains("sekret"), "never the password: {e}");
     }

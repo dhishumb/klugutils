@@ -66,6 +66,16 @@ tab crates don't have to learn the whole app shell to compile.
   bring the tab called `name` (any case) forward and hand it `target`;
   the Settings tab opens `profile:<name>`. Posted by the Cloud tab's
   "not configured" `e`. Default `open_target`: ignore.
+- **`valkey`** - `ValkeyReader` (`scan(conn, pattern)` a full SCAN
+  capped at `SCAN_CAP` 10 000, `read(conn, key, field)` = `GET` / `HGET`,
+  `key_type(conn, key)`, `set_profile(name)` default no-op), each
+  returning a `Reply<T>` (`mpsc::Receiver<Result<T, String>>`) at once;
+  the host drains it in `poll`. `conn` is a Valkey connection alias or a
+  `redis[s]://` URL. kludge-core implements it over the Cloud hub
+  (`valkey_reader.rs`); the HTTP tab's providers list uses it.
+  `MockValkeyReader` (strings and hashes in memory, `calls()` log,
+  `fail_with`) is not `cfg(test)`: kludge-core's tests and the glyph
+  guard use it. `glob_match` is Valkey's `MATCH` (`*`, `?`, `\`).
 - **`code_links`** (K2) — the `notes/code_links` contract between the
   Notes tab (writer: rebuilt whole with its backlinks, `_gen` bumped)
   and the Editor (reader: `<leader> t n`, the `[editor] note_links`

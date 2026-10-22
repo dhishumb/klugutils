@@ -55,7 +55,11 @@ use crate::{BodyKind, HttpTab, KvPair, Pane, StatusKind};
 
 /// The `?` Here table while the providers block has the cursor.
 pub(crate) const HTTP_PROVIDERS_HERE: &[HereKey] = &[
-    ("j / k", "move", "Rows of the providers list; k on the tree's first row comes up here, j past the last goes back"),
+    (
+        "j / k",
+        "move",
+        "Rows of the providers list; k on the tree's first row comes up here, j past the last goes back",
+    ),
     (
         "m / Enter",
         "toggle",
@@ -66,7 +70,11 @@ pub(crate) const HTTP_PROVIDERS_HERE: &[HereKey] = &[
         "open / save",
         "A provider: open its saved request, or read its sample body from Valkey and save a new request (strings blanked) to fill in",
     ),
-    ("r", "list again", "Read the provider keys from Valkey again"),
+    (
+        "r",
+        "list again",
+        "Read the provider keys from Valkey again",
+    ),
     (
         "security_context",
         "shared",
@@ -74,6 +82,11 @@ pub(crate) const HTTP_PROVIDERS_HERE: &[HereKey] = &[
     ),
     ("] / [", "area", "Leave the sidebar"),
 ];
+
+/// Keys the providers block hands on to the tab: the area keys (`] [`),
+/// the request tabs (`} { x`), send / save (`s S`), new collection (`A`),
+/// the sidebar views (`H L E C`), the URL yank (`Y`) and history (`'`).
+const PASS_KEYS: &str = "][}{xsSAHLECY'";
 
 /// A provider's sample body, being read.
 struct SchemaRead {
@@ -267,7 +280,11 @@ impl HttpTab {
             return false;
         }
         let mut changed = false;
-        if !c.headers.iter().any(|h| h.key.eq_ignore_ascii_case(&header)) {
+        if !c
+            .headers
+            .iter()
+            .any(|h| h.key.eq_ignore_ascii_case(&header))
+        {
             c.headers.push(KvPair {
                 key: header.clone(),
                 value: format!("{{{{{header}}}}}"),
@@ -387,13 +404,19 @@ impl HttpTab {
             return;
         };
         if self.providers.reading.is_some() {
-            self.set_status("providers: a schema read is in flight".into(), StatusKind::Info);
+            self.set_status(
+                "providers: a schema read is in flight".into(),
+                StatusKind::Info,
+            );
             return;
         }
         let base = format!("{}{name}", self.providers.cfg.prefix);
         reader.set_profile(&self.app_profile);
         let rx = reader.key_type(self.providers.cfg.valkey.trim(), &base);
-        self.set_status(format!("provider {name}: reading {base}..."), StatusKind::Info);
+        self.set_status(
+            format!("provider {name}: reading {base}..."),
+            StatusKind::Info,
+        );
         self.providers.reading = Some(SchemaRead {
             name,
             base,
@@ -439,12 +462,10 @@ impl HttpTab {
             KeyCode::Enter | KeyCode::Char('l' | 'o') | KeyCode::Right if at > 0 => {
                 self.open_provider(at - 1)
             }
-            // The area keys and the tab's globals still work here.
-            KeyCode::Char(']' | '[' | '}' | '{' | 'x' | 's' | 'H' | 'L' | 'C' | '\'')
-            | KeyCode::Char('S' | 'A' | 'E' | 'Y')
-            | KeyCode::Esc
-            | KeyCode::Tab
-            | KeyCode::BackTab => return false,
+            // The area keys and the tab's globals still work here (passed
+            // on, not bound: the tab's own arms handle them).
+            KeyCode::Char(c) if PASS_KEYS.contains(c) => return false,
+            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => return false,
             _ => {}
         }
         true
@@ -565,7 +586,10 @@ impl HttpTab {
         self.collections[col].requests.push(r);
         if let Err(e) = self.save_collection(col) {
             self.collections[col].requests.pop();
-            self.set_status(format!("provider {name}: save failed: {e}"), StatusKind::Error);
+            self.set_status(
+                format!("provider {name}: save failed: {e}"),
+                StatusKind::Error,
+            );
             return;
         }
         // A new collection re-sorts the list: find both again by name.
@@ -601,7 +625,10 @@ impl HttpTab {
         let focused = self.focused == Pane::Sidebar;
         let sel = |on: bool| {
             if on && focused {
-                Style::default().bg(Color::LightMagenta).fg(Color::Black).bold()
+                Style::default()
+                    .bg(Color::LightMagenta)
+                    .fg(Color::Black)
+                    .bold()
             } else if on {
                 Style::default().bg(Color::DarkGray).fg(Color::Gray)
             } else {
@@ -613,7 +640,10 @@ impl HttpTab {
         // The children get at most half the sidebar; they scroll.
         let room = (area.height / 2).saturating_sub(1).max(1) as usize;
         let children = if p.on {
-            p.names.len().max(usize::from(p.listing.is_some())).min(room)
+            p.names
+                .len()
+                .max(usize::from(p.listing.is_some()))
+                .min(room)
         } else {
             0
         };
@@ -634,11 +664,18 @@ impl HttpTab {
             ]),
             None => {
                 let mut v = vec![Span::styled(
-                    if p.on { "[x] providers" } else { "[ ] providers" },
+                    if p.on {
+                        "[x] providers"
+                    } else {
+                        "[ ] providers"
+                    },
                     sel(cursor == Some(0)).fg(Color::LightYellow),
                 )];
                 if p.on && p.listing.is_some() {
-                    v.push(Span::styled("  listing...", Style::default().fg(Color::DarkGray)));
+                    v.push(Span::styled(
+                        "  listing...",
+                        Style::default().fg(Color::DarkGray),
+                    ));
                 } else if p.on {
                     v.push(Span::styled(
                         format!("  ({})", p.names.len()),
@@ -656,26 +693,60 @@ impl HttpTab {
                 let style = sel(cursor == Some(i + 1));
                 lines.push(Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(format!("{mark}{name}"), style.fg(if saved {
-                        Color::LightGreen
-                    } else {
-                        Color::Gray
-                    })),
+                    Span::styled(
+                        format!("{mark}{name}"),
+                        style.fg(if saved {
+                            Color::LightGreen
+                        } else {
+                            Color::Gray
+                        }),
+                    ),
                 ]));
             }
         }
         let h = (lines.len() as u16).min(area.height);
-        frame.render_widget(
-            Paragraph::new(lines),
-            Rect {
-                height: h,
-                ..area
-            },
-        );
+        frame.render_widget(Paragraph::new(lines), Rect { height: h, ..area });
         Rect {
             y: area.y + h,
             height: area.height - h,
             ..area
+        }
+    }
+
+    /// The glyph guard's providers states (kludge-core), over a mock
+    /// reader: `off`, `list` (three providers, the cursor on the first),
+    /// `unconfigured`.
+    pub fn show_providers_sample(&mut self, which: &str) {
+        let m = Arc::new(kludge_tab_api::MockValkeyReader::new());
+        for name in ["RepAvailability", "AddressValidation", "getMarketMovers"] {
+            m.set_string(
+                &format!("sample:{name}:schema"),
+                "{\"input\": {\"a\": \"b\"}}",
+            );
+        }
+        self.providers = ProvidersState {
+            reader: Some(m),
+            ..ProvidersState::default()
+        };
+        let cfg = match which {
+            "unconfigured" => ProvidersConfig::default(),
+            _ => ProvidersConfig {
+                url: "https://example.invalid/runprovider".into(),
+                valkey: "sample".into(),
+                prefix: "sample:".into(),
+                ..ProvidersConfig::default()
+            },
+        };
+        self.providers_config(&cfg);
+        self.focused = Pane::Sidebar;
+        self.side_view = crate::profiles::SideView::Collections;
+        self.providers.cursor = Some(0);
+        if which == "list" {
+            self.toggle_providers();
+            for _ in 0..4 {
+                self.poll_providers();
+            }
+            self.providers.cursor = Some(1);
         }
     }
 

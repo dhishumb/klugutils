@@ -1385,3 +1385,83 @@ fn the_terminal_cursor_follows_what_is_typed() {
     });
     assert_eq!(hidden, None);
 }
+
+/// A config whose `[http.providers] security_context` is a ~200 KB JSON in
+/// a multi-line literal string (how the owner pastes it).
+fn config_with_context() -> (String, String) {
+    let entries: Vec<String> = (0..4700)
+        .map(|i| format!("{{\"id\":{i},\"role\":\"entitlement-{i:05}-read\"}}"))
+        .collect();
+    let json = format!("{{\"user\":\"u1\",\"entitlements\":[{}]}}", entries.join(","));
+    let text =
+        format!("{DOC}\n[http.providers]\nurl = \"u\"\nsecurity_context = '''\n{json}'''\n");
+    (text, json)
+}
+
+/// The 200 KB security context parses with the real config parser, opens
+/// in the grid and is drawn cut with `...` (never whole).
+#[test]
+fn a_200_kb_security_context_opens_in_the_grid_cut() {
+    let (text, json) = config_with_context();
+    assert!(json.len() > 200_000, "{}", json.len());
+    let cfg = kludge_config::Config::from_toml_str(&text).unwrap();
+    assert_eq!(cfg.0.http.providers.security_context, json);
+    let mut f = fx(Some(&text));
+    let s = screen(&mut f.tab);
+    let line = s
+        .lines()
+        .find(|l| l.contains("security_context"))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(line.contains("..."), "{line}");
+    assert!(line.chars().count() <= 100, "{line}");
+    assert!(!s.contains("entitlement-04699"), "never drawn whole");
+}
+
+/// Measurement: the 200 KB security context - `Config::from_toml_str`,
+/// and the Settings tab opening on it (store read -> parse -> rows ->
+/// the grid drawn), then one more render. Run with
+/// `cargo test --release -p kludge-tab-settings -- --ignored --nocapture measure_`.
+#[test]
+#[ignore]
+fn measure_a_200_kb_security_context() {
+    let (text, json) = config_with_context();
+    let mut parse = Vec::new();
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let c = kludge_config::Config::from_toml_str(&text).unwrap();
+        parse.push(t0.elapsed());
+        assert_eq!(c.0.http.providers.security_context.len(), json.len());
+    }
+    let (kv, _rt, dir) = real_store("ctx");
+    ConfigStore::new(kv.clone())
+        .save(doc::CONFIG, &text)
+        .unwrap();
+    let (mut open, mut render) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        let mut tab = SettingsTab::with_clip(kv.clone(), SCHEMA, Box::new(MemClip::default()));
+        let t0 = Instant::now();
+        screen(&mut tab);
+        while tab.loaded.is_none() {
+            tab.poll();
+            std::thread::yield_now();
+        }
+        let s = screen(&mut tab);
+        open.push(t0.elapsed());
+        assert!(s.contains("security_context"), "{s}");
+        let t1 = Instant::now();
+        screen(&mut tab);
+        render.push(t1.elapsed());
+    }
+    for v in [&mut parse, &mut open, &mut render] {
+        v.sort();
+    }
+    let m = |v: &Vec<Duration>| (v[v.len() / 2], v[v.len() - 1]);
+    println!(
+        "security_context {} bytes: Config parse median/max {:?}, Settings open {:?}, grid render {:?}",
+        json.len(),
+        m(&parse),
+        m(&open),
+        m(&render)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

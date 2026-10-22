@@ -483,6 +483,39 @@ client certificate, CA) are not config: they are reserved keys of the
 profile's `[http]` part (`_timeout_ms`, `_client_cert`, `_ca_cert`,
 ...). See [http.md](http.md#settings).
 
+### `[http.providers]`
+
+The sidebar's providers checkbox ([http.md](http.md#providers)). Off
+while `url`, `valkey` or `prefix` is empty; the row says which.
+
+| Key                | Type   | Default              | Effect |
+| ------------------ | ------ | -------------------- | ------ |
+| `url`              | string | `""`                 | The runprovider endpoint every provider request posts to (`{{VAR}}` allowed, resolved at send) |
+| `valkey`           | string | `""`                 | A Valkey connection alias (the Cloud tab's Valkey view: a `[manual]` connection, an `[aws]` cache of the profile, `profile`) or a `redis://` / `rediss://` URL |
+| `prefix`           | string | `""`                 | The key prefix the providers live under, e.g. `"adaptv2:dev:"` |
+| `schema_field`     | string | `"schema"`           | Where a provider's sample body is: the hash field (`HGET <prefix><name> schema`), else the key `<prefix><name>:schema` (then `<prefix><name>/schema`) |
+| `collection`       | string | `"providers"`        | The HTTP collection the provider requests are saved to |
+| `header`           | string | `"security_context"` | The collection-level header every provider request inherits, as `security_context: {{security_context}}` |
+| `security_context` | string | `""`                 | The shared security context: the value of `{{security_context}}` (copied to the providers collection's variable) |
+
+The security context is a long JSON; keep it in a multi-line literal
+string, pasted in the Settings tab's raw mode (`R`) or `kludge config
+edit`:
+
+```toml
+[http.providers]
+url = "{{BASE}}/runprovider"
+valkey = "adapt-dev"
+prefix = "adaptv2:dev:"
+security_context = '''
+{"user": "...", "entitlements": [...]}'''
+```
+
+A 200 KB value parses in about 0.7 ms and the Settings grid draws it
+cut with `...`. Every save of the `config` document keeps the previous
+text in its 20 versions of history, so a 200 KB context costs up to
+about 4 MB of `config/history` rows.
+
 ## `[cloud]`
 
 | Key            | Type | Default | Effect |

@@ -156,6 +156,63 @@ delete, `y` / `p`, `V` range, `S` secret, `v` reveal, `w` save, `r`
 revert, `h` / `Esc` back to the tree. (The request pane no longer has
 a Vars sub-tab.)
 
+### Providers
+
+A checkbox row at the top of the Collections view lists the
+*providers* - APIs run through one `runprovider` endpoint as
+`{"input": {...}, "providername": "<name>"}` - read from Valkey, and
+saves each one you pick as a request to fill in. Configure it in
+`[http.providers]` ([config.md](config.md#httpproviders)): `url`,
+`valkey` (a connection alias or a `redis://` URL) and `prefix`. Until
+all three are set the row reads `[ ] providers (set [http.providers]
+url, valkey, prefix)`, naming the missing ones; a build without the
+Cloud addon reads `(needs the Cloud addon)`.
+
+| Key | Does |
+| --- | --- |
+| `k` on the tree's first row | Up into the providers rows (`j` past the last goes back) |
+| `m` / `Enter` on `[ ] providers` | On: list `<prefix>*` on the connection, one row per provider; off: collapse (the collection stays) |
+| `Enter` / `l` / `o` on a provider | `[x]` (saved): open its request. `[ ]`: read its sample body, save a new request, open it |
+| `r` | List again |
+
+A provider's name is the key's text after the prefix up to the next
+`:` or `/` (`adaptv2:dev:RepAvailability`,
+`adaptv2:dev:RepAvailability:schema` and `adaptv2:dev:RepAvailability/x`
+are all `RepAvailability`). `[x]` marks a provider the `providers`
+collection already has a request for: `Enter` opens it and reads
+nothing from Valkey.
+
+**The sample and the blank rule.** For a new one the tab asks `TYPE
+<prefix><name>`: a hash is read with `HGET <prefix><name> schema`,
+anything else with `GET <prefix><name>:schema` (then `/schema`;
+`[http.providers] schema_field` names the field). The text is JSON; its
+`input` object is the sample (or the whole object when there is none).
+The saved request is `POST <url>`, a JSON body `{"input": <the sample>,
+"providername": "<name>"}` where **every string becomes `""`** and every
+number, bool, null, array and object keeps the sample's shape and order
+- the blanks are yours to fill. The sample itself goes into the
+request's Docs. The status says `provider <name>: N input field(s) to
+fill`; no schema saves an empty `input` (and says so); a schema that is
+not JSON is saved as the body text.
+
+**The shared `security_context` header.** The `providers` collection
+(created on the first save, an ordinary collection: export it, run it,
+edit its requests) carries the collection-level header
+`security_context: {{security_context}}`, so every provider request
+sends it - nothing per request. `{{security_context}}` is a collection
+variable copied from `[http.providers] security_context` whenever the
+checkbox turns on and whenever the config changes (the config is the
+source; the copy lets `kludge http run providers` resolve it too, and
+the headless runner reads the config when the copy is empty).
+security_context comes from [http.providers] security_context; to
+override for one request, set the header on the request: a
+`security_context` header on the request (a literal JSON, or another
+`{{var}}`) is saved with it and wins over the collection's
+(inheritance). The value is never drawn whole: not on a status line,
+the tree, the `{{var}}` hint (cut at 80 characters) or the chat context
+(header values cut at 512); a request-history entry keeps the headers
+as sent, like any request.
+
 ### Import
 
 `I` in the Collections view (or `kludge http import <path> [--link]`

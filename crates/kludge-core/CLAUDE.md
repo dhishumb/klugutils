@@ -1490,3 +1490,22 @@ gained, `+ 5` for main, shutdown waker and the three session threads)
 is ≤ 14 and every name is `kludge-*` / tokio / libtest's own. Unnamed
 threads are not counted: they are the libdispatch ones, and macOS adds
 more of them under load (counting them failed the test there).
+
+## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)
+
+`CloudValkeyReader { hub: Arc<CloudHub>, kv, rt, ctx, profile }`
+implements `kludge_tab_api::ValkeyReader` for the HTTP tab's providers
+list (`tab_slots` hands it over with `HttpTab::with_valkey`; the slim
+build passes none). Each call resolves `conn` on a blocking task over
+the session's profile (`set_profile`, the HTTP tab's app profile, backed
+by `shared`): a `redis[s]://` URL through `ValkeyConn::from_url(..,
+Manual)`; else `resolve_conn` - a stored `cloud/valkey` connection or
+`profile` (`connections::resolve`), else an `[aws]` cache of the profile
+(`elasticache::merge`, `aws:<name>` or the bare name,
+`check::aws_env`). An IAM target gets the profile's credentials from the
+hub's `CredCache` (`auth::source_in(env, ctx.cwd())`). The commands run
+on `hub.backends().kv` (the pool in the server; a `MockKv` in tests) on
+the shared runtime: `SCAN` pages of 1000 until done or 10 000 keys,
+`GET` / `HGET` (lossy UTF-8), `TYPE`. Errors are `valkey <conn>: <why>`,
+a URL's password masked. Test:
+`valkey_reader::tests::an_alias_or_a_url_resolves_and_an_unknown_alias_is_named`.

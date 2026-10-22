@@ -500,6 +500,10 @@ two sections (and the CLI) - not profile keys - and keeps `e` (the
 profile, for its cloud credentials). Every "not configured" screen takes
 `e` (open the profile in Settings) and says so.
 
+`check::aws_env(env, row)` (the env an `[aws]` row connects with) is
+public: kludge-core's `valkey_reader.rs` resolves an `[aws]` alias with
+it.
+
 `kludge cloud check` probes the profile's own connection, else the first
 stored one (`ValkeyPick::Default`), `--valkey <name>` (`Named`) or
 `--all-valkey` (`All`: one `valkey:<name>` line each); `Line::what` is a

@@ -1134,3 +1134,60 @@ refresh before the send; the refresh-token grant in the form; two sends'
 glyph guard: `http:docs-subtab`, `http:vars-subtab`,
 `http:scripts-tests-block`, `http:assert-script-tests`
 (`show_scripting_sample`).
+
+## Providers (`providers.rs`, `[http.providers]`)
+
+A block above the collections tree, its own cursor
+(`ProvidersState::cursor`: `Some(0)` the `[ ] providers` row, `Some(i +
+1)` provider `i`, `None` = the tree has it). Hooked in three places:
+`tree_key` hands every key to `providers_key` while the block has the
+cursor (it returns `false` only for the area / global keys `] [ } { x s
+S A E H L C Y '` `Esc` `Tab`), and `k` on the tree's first row (any
+`j`/`k` on an empty tree) moves up into it; `render_sidebar` draws it
+first (`render_providers`, the children at most half the sidebar,
+scrolled) and dims the tree's highlight while the block has the cursor;
+`poll` merges its replies (`poll_providers`). Keys: `m` / `Enter` on the
+providers row toggle, `r` (`R` too) lists again, `Enter` / `l` / `o` on
+a provider opens its saved request or reads its schema and saves one.
+State is per session (the tab).
+
+Valkey goes through `kludge_tab_api::ValkeyReader` (`with_valkey`;
+kludge-core's `CloudValkeyReader` behind `tab-cloud`, none in the slim
+build: the row says `(needs the Cloud addon)`). `set_profile(app
+profile)` before each call. Listing: one `scan(valkey, "<prefix>*")`,
+names by `provider_names` (after the prefix, up to `:` / `/`, deduped,
+sorted any case). Schema: `key_type` -> `hash`: `read(base,
+Some(schema_field))`; else `read(base:field)`, then `read(base/field)`
+(`SchemaRead` / `Step`). `body_from_schema`: `json::value_range(..,
+input)` when that is an object, else the whole text; `blank_strings`
+rewrites every string *value* to `""` in the source text (keys, order,
+numbers kept - no `serde_json::Value` round trip, which would re-sort);
+body = `json::pretty({"input": .., "providername": ..})`; the sample
+(pretty) goes to `SavedRequest::notes` (Docs). `save_provider` creates
+the collection on the first save.
+
+The shared header: `provider_setup(col)` gives the collection the
+header `<header>: {{<header>}}` (unless it has one) and the variable
+`<header>` = `[http.providers] security_context`;
+`sync_providers_collection` runs it from `config_changed`
+(`providers_config`) and on every toggle-on, writing only on a change.
+The headless runner (`HeadlessRun::providers`, set by `kludge http run`
+from the config) fills the variable in memory when the row's copy is
+empty (`providers_fill_headless`). A request's own header wins
+(`inherit::effective`). Never drawn whole: `cut` (80 in the `{{var}}`
+hover, 512 per header value in `chat_context`).
+
+Tests (`providers_tests.rs`, `MockValkeyReader`):
+`names_come_from_the_three_key_shapes`,
+`blanking_keeps_keys_order_and_non_strings` (the getMarketMovers
+example: seven strings), `unconfigured_or_without_the_cloud_addon_the_row_is_inert`,
+`m_lists_once_with_saved_marks_and_r_lists_again`,
+`enter_reads_the_schema_saves_the_blanked_request_and_opens_it` (hash /
+`:schema` / `/schema`), `a_missing_schema_saves_an_empty_input_and_errors_are_one_line`,
+`the_config_keeps_the_shared_variable_and_a_request_header_wins`,
+`the_headless_runner_sends_the_shared_header`,
+`the_here_table_and_help_name_the_override`,
+`a_long_context_is_never_drawn_whole`; probe
+`probe_long_context_render_and_poll` (`#[ignore]`). kludge-core's glyph
+guard: `http:providers-off`, `http:providers-list`,
+`http:providers-unconfigured` (`show_providers_sample`).

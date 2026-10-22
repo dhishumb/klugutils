@@ -536,14 +536,15 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
     slots.push(TabSlot::lazy(
         spec("http", "HTTP", TabRole::Other),
         Box::new(|s: &Services, ctx: &SessionCtx, config: &Arc<Config>| {
-            let mut http = HttpTab::new(s.kv.clone(), s.rt.clone(), ctx);
+            let http = HttpTab::new(s.kv.clone(), s.rt.clone(), ctx);
             #[cfg(feature = "tab-cloud")]
-            let mut http = http.with_valkey(Arc::new(crate::valkey_reader::CloudValkeyReader::new(
+            let http = http.with_valkey(Arc::new(crate::valkey_reader::CloudValkeyReader::new(
                 s.cloud.clone(),
                 s.kv.clone(),
                 s.rt.clone(),
                 ctx.clone(),
             )));
+            let mut http = http;
             http.config_changed(config);
             Box::new(http) as Box<dyn Tab>
         }),
@@ -5663,6 +5664,18 @@ mod glyph_guard_tests {
                 );
                 out.push((name.into(), buf));
                 press(&mut app, KeyCode::Esc, NONE);
+            }
+            // The providers checkbox, over a mock Valkey reader.
+            for (which, want) in [
+                ("off", "[ ] providers"),
+                ("list", "[x] providers  (3)"),
+                ("unconfigured", "[ ] providers (set"),
+            ] {
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                tab.downcast_mut::<HttpTab>().unwrap().show_providers_sample(which);
+                let buf = snapshot(&mut app, W, H);
+                assert!(screen_text(&buf).contains(want), "{which}: {}", screen_text(&buf));
+                out.push((format!("http:providers-{which}"), buf));
             }
         }
 

@@ -65,7 +65,11 @@ fn tab(
     reader: Option<Arc<MockValkeyReader>>,
     p: ProvidersConfig,
 ) -> HttpTab {
-    let t = HttpTab::new(kv, rt.handle().clone(), &kludge_tab_api::SessionCtx::default());
+    let t = HttpTab::new(
+        kv,
+        rt.handle().clone(),
+        &kludge_tab_api::SessionCtx::default(),
+    );
     let mut t = match reader {
         Some(r) => t.with_valkey(r),
         None => t,
@@ -86,7 +90,10 @@ fn drain(t: &mut HttpTab) {
 }
 
 fn status(t: &HttpTab) -> String {
-    t.status.as_ref().map(|(m, _)| m.clone()).unwrap_or_default()
+    t.status
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_default()
 }
 
 /// The cursor on the providers row, the list on.
@@ -122,7 +129,9 @@ fn names_come_from_the_three_key_shapes() {
 
 #[test]
 fn blanking_keeps_keys_order_and_non_strings() {
-    let (b, n) = blank_strings(r#"{"b": "x", "a": {"k\"q": "v", "n": 1, "t": true, "z": null, "l": ["s", 2]}}"#);
+    let (b, n) = blank_strings(
+        r#"{"b": "x", "a": {"k\"q": "v", "n": 1, "t": true, "z": null, "l": ["s", 2]}}"#,
+    );
     assert_eq!(
         b,
         r#"{"b": "", "a": {"k\"q": "", "n": 1, "t": true, "z": null, "l": ["", 2]}}"#
@@ -140,12 +149,18 @@ fn blanking_keeps_keys_order_and_non_strings() {
     // The sample's order survives (no re-sorting).
     let at = |k: &str| body.find(k).unwrap();
     assert!(at("symbols") < at("quotedisplay") && at("quotedisplay") < at("international"));
-    assert!(sample.contains("\"equityTrade\""), "the sample keeps its values");
+    assert!(
+        sample.contains("\"equityTrade\""),
+        "the sample keeps its values"
+    );
 
     // No `input` object: the whole object is the sample.
     let (body, _, n, _) = body_from_schema("R", Some(r#"{"a": "x", "limit": 5}"#));
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!((v["input"]["a"].as_str(), v["input"]["limit"].as_i64(), n), (Some(""), Some(5), 1));
+    assert_eq!(
+        (v["input"]["a"].as_str(), v["input"]["limit"].as_i64(), n),
+        (Some(""), Some(5), 1)
+    );
     // Not JSON: the raw text.
     let (body, _, _, json) = body_from_schema("R", Some("not json {"));
     assert_eq!((body.as_str(), json), ("not json {", false));
@@ -172,7 +187,11 @@ fn unconfigured_or_without_the_cloud_addon_the_row_is_inert() {
     keys(&mut t, "m\n");
     t.poll();
     assert!(!t.providers.on);
-    assert!(status(&t).contains("set [http.providers]"), "{}", status(&t));
+    assert!(
+        status(&t).contains("set [http.providers]"),
+        "{}",
+        status(&t)
+    );
     assert!(m.calls().is_empty(), "no Valkey call");
 
     let p = ProvidersConfig {
@@ -201,9 +220,15 @@ fn m_lists_once_with_saved_marks_and_r_lists_again() {
         name: "providers".into(),
         ..crate::Collection::default()
     };
-    c.requests.push(crate::import::blank_request("AddressValidation", "POST"));
+    c.requests
+        .push(crate::import::blank_request("AddressValidation", "POST"));
     crate::import::save_row(&*kv, &c).unwrap();
-    let mut t = tab(&rt, kv, Some(m.clone()), cfg("https://x.invalid/runprovider"));
+    let mut t = tab(
+        &rt,
+        kv,
+        Some(m.clone()),
+        cfg("https://x.invalid/runprovider"),
+    );
     listed(&mut t);
     assert!(t.providers.on);
     assert_eq!(m.calls(), vec![format!("SCAN dev-cache {PREFIX}*")]);
@@ -213,11 +238,23 @@ fn m_lists_once_with_saved_marks_and_r_lists_again() {
     );
     assert_eq!(status(&t), format!("providers: 3 under {PREFIX}"));
     let sc = screen(&mut t, 120, 30);
-    assert!(row_of(&sc, "providers  (3)").contains("[x] providers"), "{sc}");
-    assert!(row_of(&sc, "AddressValidation").contains("[x] AddressValidation"), "{sc}");
-    assert!(row_of(&sc, "getMarketMovers").contains("[ ] getMarketMovers"), "{sc}");
+    assert!(
+        row_of(&sc, "providers  (3)").contains("[x] providers"),
+        "{sc}"
+    );
+    assert!(
+        row_of(&sc, "AddressValidation").contains("[x] AddressValidation"),
+        "{sc}"
+    );
+    assert!(
+        row_of(&sc, "getMarketMovers").contains("[ ] getMarketMovers"),
+        "{sc}"
+    );
     // The tree's own rows are still below.
-    assert!(sc.contains("+ providers  (1)") || sc.contains("- providers  (1)"), "{sc}");
+    assert!(
+        sc.contains("+ providers  (1)") || sc.contains("- providers  (1)"),
+        "{sc}"
+    );
 
     // Enter on a saved one opens it, no Valkey call.
     m.clear_calls();
@@ -234,7 +271,10 @@ fn m_lists_once_with_saved_marks_and_r_lists_again() {
     keys(&mut t, "gm");
     assert!(!t.providers.on);
     let sc = screen(&mut t, 120, 30);
-    assert!(!sc.contains("getMarketMovers") && sc.contains("[ ] providers"), "{sc}");
+    assert!(
+        !sc.contains("getMarketMovers") && sc.contains("[ ] providers"),
+        "{sc}"
+    );
     assert!(t.providers_col().is_some());
     // `j` past the block goes back to the tree.
     keys(&mut t, "j");
@@ -246,7 +286,12 @@ fn enter_reads_the_schema_saves_the_blanked_request_and_opens_it() {
     let rt = rt();
     let m = mock();
     let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
-    let mut t = tab(&rt, kv.clone(), Some(m.clone()), cfg("{{BASE}}/runprovider"));
+    let mut t = tab(
+        &rt,
+        kv.clone(),
+        Some(m.clone()),
+        cfg("{{BASE}}/runprovider"),
+    );
     listed(&mut t);
     m.clear_calls();
     // getMarketMovers: a hash -> TYPE + HGET.
@@ -255,14 +300,29 @@ fn enter_reads_the_schema_saves_the_blanked_request_and_opens_it() {
     let k = format!("{PREFIX}getMarketMovers");
     assert_eq!(
         m.calls(),
-        vec![format!("TYPE dev-cache {k}"), format!("HGET dev-cache {k} schema")]
+        vec![
+            format!("TYPE dev-cache {k}"),
+            format!("HGET dev-cache {k} schema")
+        ]
     );
-    assert_eq!(status(&t), "provider getMarketMovers: 7 input field(s) to fill");
-    let col = t.providers_col().expect("the collection is created on the first save");
+    assert_eq!(
+        status(&t),
+        "provider getMarketMovers: 7 input field(s) to fill"
+    );
+    let col = t
+        .providers_col()
+        .expect("the collection is created on the first save");
     let c = &t.collections[col];
     assert_eq!(c.name, "providers");
-    let r = c.requests.iter().find(|r| r.name == "getMarketMovers").unwrap();
-    assert_eq!((r.method.as_str(), r.url.as_str()), ("POST", "{{BASE}}/runprovider"));
+    let r = c
+        .requests
+        .iter()
+        .find(|r| r.name == "getMarketMovers")
+        .unwrap();
+    assert_eq!(
+        (r.method.as_str(), r.url.as_str()),
+        ("POST", "{{BASE}}/runprovider")
+    );
     assert_eq!(r.body_kind, crate::BodyKind::Json);
     let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(v["providername"], "getMarketMovers");
@@ -281,7 +341,11 @@ fn enter_reads_the_schema_saves_the_blanked_request_and_opens_it() {
             .any(|v| v.key == "security_context" && v.value == "{\"user\":\"ctx-1\"}")
     );
     // Opened, and the row is marked saved.
-    let req = c.requests.iter().position(|r| r.name == "getMarketMovers").unwrap();
+    let req = c
+        .requests
+        .iter()
+        .position(|r| r.name == "getMarketMovers")
+        .unwrap();
     assert_eq!(t.current, Some(SidebarRef::Request { col, req }));
     assert_eq!(t.body, r.body.clone());
     assert!(screen(&mut t, 120, 30).contains("[x] getMarketMovers"));
@@ -297,9 +361,15 @@ fn enter_reads_the_schema_saves_the_blanked_request_and_opens_it() {
     let k = format!("{PREFIX}AddressValidation");
     assert_eq!(
         m.calls(),
-        vec![format!("TYPE dev-cache {k}"), format!("GET dev-cache {k}:schema")]
+        vec![
+            format!("TYPE dev-cache {k}"),
+            format!("GET dev-cache {k}:schema")
+        ]
     );
-    assert_eq!(status(&t), "provider AddressValidation: 1 input field(s) to fill");
+    assert_eq!(
+        status(&t),
+        "provider AddressValidation: 1 input field(s) to fill"
+    );
 
     // RepAvailability: `:schema` missing -> `/schema`.
     m.clear_calls();
@@ -341,7 +411,10 @@ fn a_missing_schema_saves_an_empty_input_and_errors_are_one_line() {
     m.fail_with(Some("valkey dev-cache: connection refused"));
     keys(&mut t, "r");
     drain(&mut t);
-    assert_eq!(status(&t), "providers: valkey dev-cache: connection refused");
+    assert_eq!(
+        status(&t),
+        "providers: valkey dev-cache: connection refused"
+    );
 }
 
 #[test]
@@ -377,7 +450,11 @@ fn the_config_keeps_the_shared_variable_and_a_request_header_wins() {
     assert_eq!(sent(&t, &r), vec![long.clone()]);
     let stored = crate::load_collections(&*kv);
     let c = stored.iter().find(|c| c.name == "providers").unwrap();
-    assert!(c.vars.iter().any(|v| v.key == "security_context" && v.value == long));
+    assert!(
+        c.vars
+            .iter()
+            .any(|v| v.key == "security_context" && v.value == long)
+    );
 
     // The request's own header wins over the collection's.
     r.headers.push(KvPair {
@@ -401,7 +478,9 @@ fn the_headless_runner_sends_the_shared_header() {
         crate::test_support::respond(stream, 200, "application/json", "{}");
     });
     let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
-    kludge_storage::EnvStore::new(kv.clone()).seed_defaults().unwrap();
+    kludge_storage::EnvStore::new(kv.clone())
+        .seed_defaults()
+        .unwrap();
     let m = mock();
     let url = format!("{base}/runprovider");
     let empty = ProvidersConfig {
@@ -427,8 +506,17 @@ fn the_headless_runner_sends_the_shared_header() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].path, "/runprovider");
-    assert_eq!(seen[0].header("security_context"), Some("{\"user\":\"ctx-1\"}"));
-    assert!(seen[0].body.contains("\"providername\": \"getMarketMovers\""), "{}", seen[0].body);
+    assert_eq!(
+        seen[0].header("security_context"),
+        Some("{\"user\":\"ctx-1\"}")
+    );
+    assert!(
+        seen[0]
+            .body
+            .contains("\"providername\": \"getMarketMovers\""),
+        "{}",
+        seen[0].body
+    );
 }
 
 #[test]
@@ -441,5 +529,70 @@ fn the_here_table_and_help_name_the_override() {
     assert!(here.bindings.iter().any(|(_, d)| d.contains(
         "security_context comes from [http.providers] security_context; to override for one request, set the header on the request"
     )));
-    assert!(t.help_sections().iter().any(|s| s.title == "HTTP - providers"));
+    assert!(
+        t.help_sections()
+            .iter()
+            .any(|s| s.title == "HTTP - providers")
+    );
+}
+
+/// A 200 KB security context on the collection: the collection vars grid
+/// (cursor on the collection row) and the request's Headers sub-tab draw
+/// it cut, never whole; no status line names it.
+#[test]
+fn a_long_context_is_never_drawn_whole() {
+    let rt = rt();
+    let long = format!("{{\"user\":\"{}END\"}}", "x".repeat(200_000));
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let p = ProvidersConfig {
+        security_context: long,
+        ..cfg("u")
+    };
+    let mut t = tab(&rt, kv, Some(mock()), p);
+    listed(&mut t);
+    keys(&mut t, "jj\n");
+    drain(&mut t);
+    for sc in [screen(&mut t, 200, 50), {
+        keys(&mut t, "gg");
+        t.providers.cursor = None;
+        t.sidebar_cursor = 0;
+        screen(&mut t, 200, 50)
+    }] {
+        assert!(!sc.contains("END"), "{sc}");
+    }
+    assert!(!status(&t).contains("xxxx"));
+}
+
+/// Probe: a render and a poll of the tab with a 200 KB security context
+/// on the providers collection and a provider request open.
+/// `cargo test --release -p kludge-tab-http probe_long_context -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn probe_long_context_render_and_poll() {
+    let rt = rt();
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let p = ProvidersConfig {
+        security_context: format!("{{\"user\":\"{}\"}}", "x".repeat(200_000)),
+        ..cfg("u")
+    };
+    let mut t = tab(&rt, kv, Some(mock()), p);
+    listed(&mut t);
+    keys(&mut t, "jj\n");
+    drain(&mut t);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 50)).unwrap();
+    let (mut render, mut poll) = (Vec::new(), Vec::new());
+    for _ in 0..50 {
+        let t0 = std::time::Instant::now();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        render.push(t0.elapsed());
+        let t1 = std::time::Instant::now();
+        t.poll();
+        poll.push(t1.elapsed());
+    }
+    render.sort();
+    poll.sort();
+    println!(
+        "200 KB context: render median {:?} max {:?}, poll median {:?} max {:?}",
+        render[25], render[49], poll[25], poll[49]
+    );
 }
