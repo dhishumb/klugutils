@@ -947,18 +947,37 @@ autolinks, `![alt](..)` -> `[image: alt]`, `[[wiki]]` kept verbatim
   highlighted, a block over 256 KiB stays plain. `render(.., extra)`
   overlays a host's non-default colours (Notes' known / unknown links).
 - `is_markdown_path` (`.md` `.markdown` `.mdown` `.mkd`, a bare
-  `README`); `launch_external(viewer, path, env)` /
-  `launch_external_text` (writes the file first): a worker thread
-  resolves the viewer's first word on `PATH` (the child env's `PATH`
-  when it sets one; empty viewer: `os_opener()`), spawns it with null
-  stdio in its own process group and `apply_env`, reports `opened <file>
-  in <prog>` / `markdown viewer not found on PATH: <prog>` through
-  `Launch::poll`, then reaps the child.
+  `README`). **The external viewer** (`[ui] markdown_viewer`) is a
+  terminal program (`mdx`, `glow -p`), so it must run on the user's
+  terminal, never as a detached child of the server (no tty: it drew
+  nothing while the status said `opened doc.md in mdx` - the 5.7.0
+  report). `resolve_viewer(viewer, env) -> Resolved` is pure apart from
+  `stat`s: the first word on `PATH` (the child env's `PATH` when it sets
+  one) -> `Tty { program (resolved path), args (the other words) }`; an
+  empty viewer, or one whose first word is `os_opener()` (`open -a
+  Typora`, the GUI form) -> `Opener { program, args, instead_of: None }`;
+  a viewer not on `PATH` -> `Opener { instead_of: Some(word) }` when the
+  opener is there, else `Missing { message }` (`markdown viewer not
+  found on PATH: <prog> (nor <opener>)`). `open_external(viewer, path,
+  cwd, env) -> External`: `Tty` -> `External::Terminal { action:
+  TabAction::SuspendAndRun { program, args + path, cwd: the file's
+  directory (else `cwd`) }, name }` - the host posts the action and keeps
+  `name` for `after_resume(false)` (`<name> exited with an error`; a
+  clean exit says nothing); `Opener` -> `External::Detached(Launch)`: a
+  worker spawns it with null stdio in its own process group and
+  `apply_env`, reports `opened <file> in <opener>` / `<viewer> not found:
+  opened with <opener>` through `Launch::poll`, then reaps the child;
+  `Missing` -> a `Launch` whose report is the error. The Notes host
+  writes its temp file before calling it (on the key press: a note is
+  small).
 - Tests (`markdown/tests.rs`): every construct against expected rows,
   40 vs 120 re-wrap, Rust / JSON fences highlighted, ASCII-or-box-drawing
   output, `a_megabyte_document_renders_fast` (PROBE: 32 ms in release;
   the debug bound is a hang-catcher), the view's cache and follow, `V j
-  y`, the launcher with a fake viewer and a missing one.
+  y`; `a_terminal_viewer_is_a_suspend_and_run_and_a_missing_one_errors`,
+  `resolve_viewer_reads_the_child_env_path`,
+  `launch_falls_back_to_the_os_opener_when_mdx_is_missing` (fake
+  programs first on the child env's `PATH`).
 
 ## Markdown formatter helpers
 

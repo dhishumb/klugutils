@@ -20,9 +20,11 @@
 //! source line across a re-layout, and caches highlighted code blocks so
 //! an edit outside a fence doesn't re-run syntect over it.
 //!
-//! [`launch_external`] runs the `[ui] markdown_viewer` (or the OS
-//! opener, also when the viewer isn't on `PATH`) on a worker thread,
-//! detached, with the session's child env.
+//! [`open_external`] shows a file in `[ui] markdown_viewer`: a terminal
+//! viewer as a `TabAction::SuspendAndRun` (it runs on the user's
+//! terminal, kludge comes back when it exits); the OS opener (an empty
+//! viewer, or the fallback when the viewer isn't on `PATH`) detached on a
+//! worker thread. Both with the session's child env.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -1468,7 +1470,7 @@ impl MarkdownView {
     }
 }
 
-/// An external viewer launch in flight: the worker's one-line report.
+/// An opener launch in flight: the worker's one-line report.
 pub struct Launch {
     rx: mpsc::Receiver<Result<String, String>>,
 }
@@ -1512,80 +1514,152 @@ fn find_program(prog: &str, env: &[(String, String)]) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Run `viewer` (words split on spaces; empty: the OS opener) on `path`
-/// on a worker thread, detached from the terminal (null stdio, its own
-/// process group), with `env` applied (the session's child env). A
-/// viewer not on `PATH` falls back to the OS opener. The report:
-/// `opened <file> in <viewer>`, `<viewer> not found: opened with
-/// <opener>`, or why not (`not found on PATH`).
-pub fn launch_external(viewer: &str, path: &Path, env: Vec<(String, String)>) -> Launch {
-    launch_inner(viewer, path, None, env)
+/// How `[ui] markdown_viewer` resolves ([`resolve_viewer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    /// A terminal program (`mdx`, `glow -p`): the host runs it on the
+    /// user's terminal (`TabAction::SuspendAndRun`) with `args`, then the
+    /// path. `program` is the resolved path.
+    Tty { program: String, args: Vec<String> },
+    /// The OS opener, a GUI hand-off spawned detached: an empty viewer, a
+    /// viewer whose first word is the opener (`open -a Typora`), or the
+    /// fallback for a configured viewer not on `PATH` (`instead_of`).
+    Opener {
+        program: PathBuf,
+        args: Vec<String>,
+        instead_of: Option<String>,
+    },
+    /// Nothing to run: the error line.
+    Missing { message: String },
 }
 
-/// [`launch_external`] on `path` after writing `text` there (on the same
-/// worker): the Notes tab's `O` on a note exported to a temp `.md`.
-pub fn launch_external_text(
+/// Resolve `viewer` (words split on spaces; empty: the OS opener) against
+/// `PATH` (the child env's when it sets one). A configured viewer not on
+/// `PATH` falls back to the OS opener.
+pub fn resolve_viewer(viewer: &str, env: &[(String, String)]) -> Resolved {
+    let words: Vec<&str> = viewer.split_whitespace().collect();
+    let opener = os_opener();
+    let Some((&first, rest)) = words.split_first() else {
+        return match find_program(opener, env) {
+            Some(program) => Resolved::Opener {
+                program,
+                args: Vec::new(),
+                instead_of: None,
+            },
+            None => Resolved::Missing {
+                message: format!("markdown viewer not found on PATH: {opener}"),
+            },
+        };
+    };
+    let args: Vec<String> = rest.iter().map(|w| w.to_string()).collect();
+    let is_opener = Path::new(first)
+        .file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(opener));
+    match find_program(first, env) {
+        Some(program) if is_opener => Resolved::Opener {
+            program,
+            args,
+            instead_of: None,
+        },
+        Some(program) => Resolved::Tty {
+            program: program.display().to_string(),
+            args,
+        },
+        None if is_opener => Resolved::Missing {
+            message: format!("markdown viewer not found on PATH: {first}"),
+        },
+        // The default `mdx` is optional: the OS opener instead, and the
+        // report says so.
+        None => match find_program(opener, env) {
+            Some(program) => Resolved::Opener {
+                program,
+                args: Vec::new(),
+                instead_of: Some(first.to_string()),
+            },
+            None => Resolved::Missing {
+                message: format!("markdown viewer not found on PATH: {first} (nor {opener})"),
+            },
+        },
+    }
+}
+
+/// What a host does to show a file in the markdown viewer ([`open_external`]).
+pub enum External {
+    /// Post `action` (a `TabAction::SuspendAndRun`): the shell runs the
+    /// viewer on the user's terminal and comes back when it exits. `name`
+    /// is the program's, for the line after `after_resume(false)`.
+    Terminal {
+        action: kludge_tab_api::TabAction,
+        name: String,
+    },
+    /// The OS opener on a worker, detached - or why nothing runs: the
+    /// one-line report lands in [`Launch::poll`].
+    Detached(Launch),
+}
+
+/// Show `path` in `viewer` ([`resolve_viewer`]) with `env` (the session's
+/// child env): a terminal viewer as a `SuspendAndRun` (cwd: the file's
+/// directory, else `cwd`), the OS opener detached on a worker.
+pub fn open_external(
     viewer: &str,
     path: &Path,
-    text: String,
+    cwd: &Path,
     env: Vec<(String, String)>,
-) -> Launch {
-    launch_inner(viewer, path, Some(text), env)
+) -> External {
+    match resolve_viewer(viewer, &env) {
+        Resolved::Tty { program, mut args } => {
+            let name = Path::new(&program)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| program.clone());
+            args.push(path.display().to_string());
+            let dir = path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+                .unwrap_or(cwd)
+                .to_path_buf();
+            External::Terminal {
+                action: kludge_tab_api::TabAction::SuspendAndRun {
+                    program,
+                    args,
+                    cwd: dir,
+                },
+                name,
+            }
+        }
+        Resolved::Opener {
+            program,
+            args,
+            instead_of,
+        } => External::Detached(launch_detached(program, args, instead_of, path, env)),
+        Resolved::Missing { message } => {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(Err(message));
+            External::Detached(Launch { rx })
+        }
+    }
 }
 
-fn launch_inner(
-    viewer: &str,
+/// Spawn the opener on `path` on a worker thread, detached from the
+/// terminal (null stdio, its own process group), with `env` applied. The
+/// report: `opened <file> in <opener>`, `<viewer> not found: opened with
+/// <opener>`, or the spawn error.
+fn launch_detached(
+    program: PathBuf,
+    args: Vec<String>,
+    instead_of: Option<String>,
     path: &Path,
-    text: Option<String>,
     env: Vec<(String, String)>,
 ) -> Launch {
     let (tx, rx) = mpsc::channel();
-    let viewer = viewer.trim().to_string();
     let path = path.to_path_buf();
     std::thread::spawn(move || {
-        if let Some(text) = text {
-            let wrote = path
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(&path, text));
-            if let Err(e) = wrote {
-                let _ = tx.send(Err(format!("write {}: {e}", path.display())));
-                return;
-            }
-        }
-        let mut words: Vec<&str> = if viewer.is_empty() {
-            vec![os_opener()]
-        } else {
-            viewer.split_whitespace().collect()
-        };
-        let mut prog = words[0];
-        // A configured viewer that isn't installed falls back to the OS
-        // opener (the default `mdx` is optional); the report says so.
-        let mut missing = None;
-        let bin = match find_program(prog, &env) {
-            Some(bin) => bin,
-            None if !viewer.is_empty() => match find_program(os_opener(), &env) {
-                Some(bin) => {
-                    missing = Some(prog);
-                    words = vec![os_opener()];
-                    prog = os_opener();
-                    bin
-                }
-                None => {
-                    let _ = tx.send(Err(format!(
-                        "markdown viewer not found on PATH: {prog} (nor {})",
-                        os_opener()
-                    )));
-                    return;
-                }
-            },
-            None => {
-                let _ = tx.send(Err(format!("markdown viewer not found on PATH: {prog}")));
-                return;
-            }
-        };
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.args(&words[1..])
+        let prog = program
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.display().to_string());
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args)
             .arg(&path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1602,7 +1676,7 @@ fn launch_inner(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                let _ = tx.send(Ok(match missing {
+                let _ = tx.send(Ok(match instead_of {
                     Some(m) => format!("{m} not found: opened with {prog}"),
                     None => format!("opened {name} in {prog}"),
                 }));

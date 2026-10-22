@@ -149,7 +149,7 @@ searches back (`F1` still opens help); leave it (`h` at column 0, `Esc`,
 | `/`                | Fuzzy text grep via `fzf` (files by name: `<leader> f` / `F3`) |
 | `]`                | Focus the preview: a read-only vim viewer over the file (`[`, `Esc` or `h` at column 0 back) |
 | `r` (focused preview) | A markdown file: raw / rendered (rendered is the default) |
-| `O`                | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
+| `O`                | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`, in your terminal; missing or empty: the OS opener) |
 
 ## Files tab — multi-select & file ops
 
@@ -357,7 +357,7 @@ The response pane is replaced with a streaming transcript.
 | `:grep [--root <dir>] <pattern>`     | Workspace search modal, Text mode, pre-filled — over `<dir>` when given (`~`, `..`, relative to the project root). See "Workspace search modal" |
 | `:help` / `:h`                       | Pop the global `?` help overlay         |
 | `:preview` / `<leader> m p`          | Rendered markdown of the buffer in a split at the right (follows edits; `<leader> l` focuses it, `:q` there closes it) |
-| `:preview!` / `<leader> m o`         | Open the file in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
+| `:preview!` / `<leader> m o`         | Open the file in `[ui] markdown_viewer` (default `mdx`, in your terminal; missing or empty: the OS opener) |
 
 ### Folding
 
@@ -608,7 +608,7 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 | `<leader> d`    | Today's note, `Daily/YYYY-MM-DD`, in the editor (from the `daily` template) |
 | `I`             | Import a folder of `.md` / `.markdown` / `.txt` (category from the folder path; re-import updates) |
 | `r`             | Detail: raw markdown / rendered (the default)  |
-| `O`             | Open the note (a temp `.md`) in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
+| `O`             | Open the note (a temp `.md`) in `[ui] markdown_viewer` (default `mdx`, in your terminal; missing or empty: the OS opener) |
 | `E`             | Bulk-export to a target directory              |
 | `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) - from the list |
 | `a`             | Detach (from the list; was `da`) — `0`-`9` removes the Nth attachment + strips its body ref |

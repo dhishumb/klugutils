@@ -29,7 +29,7 @@ listing for directories).
 | `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
 | `e`            | Open highlighted file in `$EDITOR` (your nvim / vim / etc.) |
 | `o`            | Open in OS default app (PDF, MS docs, …)|
-| `O`            | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
+| `O`            | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`) on the user's terminal; missing or empty: the OS opener, detached |
 | `Y`            | Copy highlighted path to system clipboard|
 | `/`            | Fuzzy-grep text under cwd via `fzf` (files by name: `<leader> f` / `F3`) |
 | `m`            | Toggle the mark on the entry (and step down) - was `Space`, which is only the leader now |
@@ -183,13 +183,17 @@ viewer keys, `captures_input` and the title follow it. `O` (browse or
 the focused preview) runs `open_external`: a markdown file in `[ui]
 markdown_viewer` (`config_changed`; kludge-core seeds it at session
 start), anything else in the OS opener, through
-`markdown::launch_external` with `ctx.child_env()` on a worker; `poll`
-puts its report on the status line. Here: `r` and `O` in
+`markdown::open_external` with `ctx.child_env()`: a terminal viewer is
+posted as `TabAction::SuspendAndRun` (cwd: the file's directory;
+`viewer_running` keeps its name, `after_resume(false)` says `<name>
+exited with an error`, then the listing is re-read as after `e`); the
+opener runs detached on a worker and `poll` puts its report on the
+status line. Here: `r` and `O` in
 `FILES_PREVIEW_HERE`, `O` in `FILES_BROWSE_HERE`. Tests
 (`md_preview_tests`): `markdown_renders_r_toggles_raw_and_v_j_y_yanks_rendered_rows`,
-`capital_o_launches_the_viewer_or_the_os_opener` (a fake viewer and a
-fake `open` / `xdg-open` first on the child env's `PATH`; a missing
-viewer), `probe_a_5k_line_markdown_preview` (PROBE: 8 ms in release);
+`capital_o_launches_the_viewer_or_the_os_opener` (a fake viewer: the
+`SuspendAndRun` and the resume status; a fake `open` / `xdg-open` first
+on the child env's `PATH`, detached; a missing viewer), `probe_a_5k_line_markdown_preview` (PROBE: 8 ms in release);
 the glyph guard's `files:md-preview` / `files:md-raw`.
 
 ## Inline preview-edit (`I`)

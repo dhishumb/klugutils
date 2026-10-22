@@ -50,7 +50,7 @@ use tokio::runtime::Handle;
 
 use kludge_agents::embeddings::EmbeddingClient;
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
-use kludge_buffer::markdown::{self, Launch, MarkdownView};
+use kludge_buffer::markdown::{self, External, Launch, MarkdownView};
 use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome};
 use kludge_storage::{KvStore, VectorRow, VectorStore};
@@ -244,6 +244,9 @@ pub struct NotesTab {
     session: Option<SessionCtx>,
     /// An `O` launch in flight; its report lands in `poll`.
     launch: Option<Launch>,
+    /// The terminal viewer `O` handed the shell (its name), until
+    /// `after_resume`.
+    viewer_running: Option<String>,
 
     mode: Mode,
     last_status: Option<String>,
@@ -400,6 +403,7 @@ impl NotesTab {
             markdown_viewer: String::new(),
             session: None,
             launch: None,
+            viewer_running: None,
             mode: Mode::Browse,
             last_status: None,
             tx,
@@ -972,9 +976,10 @@ impl NotesTab {
         );
     }
 
-    /// `O`: the focused note, exported to a temp `.md`, in `[ui]
-    /// markdown_viewer` (empty: the OS opener) - written and launched on
-    /// a worker, detached, with the session's child env.
+    /// `O`: the focused note, exported to a temp `.md` (written here: it
+    /// is small), in `[ui] markdown_viewer` with the session's child env -
+    /// a terminal viewer on the user's terminal (`TabAction::SuspendAndRun`,
+    /// back in `after_resume`), the OS opener detached on a worker.
     fn open_external(&mut self) {
         let Some(d) = self.detail.as_ref() else {
             self.last_status = Some("no note selected".into());
@@ -994,18 +999,29 @@ impl NotesTab {
         } else {
             format!("# {}\n\n{}", d.title, d.body_md)
         };
-        let env = self
-            .session
-            .as_ref()
-            .map(SessionCtx::child_env)
-            .unwrap_or_default();
-        self.launch = Some(markdown::launch_external_text(
-            &self.markdown_viewer,
-            &path,
-            text,
-            env,
-        ));
-        self.last_status = Some(format!("opening {} ...", path.display()));
+        let wrote = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text));
+        if let Err(e) = wrote {
+            self.last_status = Some(format!("write {}: {e}", path.display()));
+            return;
+        }
+        let (env, cwd) = match self.session.as_ref() {
+            Some(ctx) => (ctx.child_env(), ctx.cwd_buf()),
+            None => (Vec::new(), std::env::temp_dir()),
+        };
+        match markdown::open_external(&self.markdown_viewer, &path, &cwd, env) {
+            External::Terminal { action, name } => {
+                self.pending_action = Some(action);
+                self.viewer_running = Some(name);
+                self.last_status = None;
+            }
+            External::Detached(launch) => {
+                self.launch = Some(launch);
+                self.last_status = Some(format!("opening {} ...", path.display()));
+            }
+        }
     }
 
     /// The session this tab belongs to: its child env goes to what `O`
@@ -2986,6 +3002,17 @@ impl Tab for NotesTab {
         self.db.as_mut().and_then(|db| db.take_pending_action())
     }
 
+    fn after_resume(&mut self, success: bool) {
+        // Back from the markdown viewer `O` ran: a failed exit says so.
+        if let Some(name) = self.viewer_running.take() {
+            if !success {
+                self.last_status = Some(format!("{name} exited with an error"));
+            }
+        } else if let Some(db) = self.db.as_mut() {
+            db.after_resume(success);
+        }
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         let mut v = match self.db_front() {
             Some(db) => db.hints(),
@@ -4287,7 +4314,7 @@ mod editing_esc_tests {
     /// Plan test 5: the detail renders the markdown (`# Title` as a
     /// heading, `**b**` bold without the stars), `r` shows the raw text
     /// (and back), `V j y` yanks rendered rows; `O` exports the note to a
-    /// temp `.md` and launches the viewer on it.
+    /// temp `.md` and hands the viewer to the shell (`SuspendAndRun`).
     #[test]
     fn the_detail_renders_r_shows_raw_and_o_launches_on_a_temp_file() {
         let mut f = fixture();
@@ -4323,40 +4350,96 @@ mod editing_esc_tests {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("kludge-notes-o-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let fake = |name: &str, out: &std::path::Path| {
+                let p = bin.join(name);
+                std::fs::write(&p, format!("#!/bin/sh\necho \"$@\" > {}\n", out.display()))
+                    .unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                p
+            };
             let out = dir.join("argv.txt");
-            let viewer = dir.join("fakemd");
-            std::fs::write(
-                &viewer,
-                format!("#!/bin/sh\necho \"$@\" > {}\n", out.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let viewer = fake("fakemd", &out);
+            let ctx = SessionCtx::new(dir.clone(), "sh".into());
+            ctx.set_child_env(vec![("PATH".into(), bin.display().to_string())]);
+            f.tab.session = Some(ctx);
             let mut cfg = kludge_config::Config::default();
-            cfg.ui.markdown_viewer = viewer.display().to_string();
+            cfg.ui.markdown_viewer = format!("{} --watch", viewer.display());
             f.tab.config_changed(&Arc::new(cfg));
+            // A terminal viewer: the note written first, then a
+            // SuspendAndRun on it (nothing spawned here).
             press(&mut f.tab, KeyCode::Char('O'));
+            let Some(TabAction::SuspendAndRun { program, args, cwd }) = f.tab.take_pending_action()
+            else {
+                panic!("a terminal viewer is a SuspendAndRun");
+            };
+            assert_eq!(program, viewer.display().to_string());
+            assert_eq!(args.len(), 2, "{args:?}");
+            assert_eq!(args[0], "--watch");
+            let path = std::path::PathBuf::from(&args[1]);
+            assert!(path.ends_with("kludge-notes/groceries.md"), "{args:?}");
+            assert_eq!(Some(cwd.as_path()), path.parent());
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "# Groceries\n\nBuy **milk** and [[bread]].\n\n1. one\n2. two\n"
+            );
+            assert!(f.tab.launch.is_none() && !out.exists(), "nothing spawned");
+            f.tab.after_resume(false);
+            assert_eq!(
+                f.tab.last_status.as_deref(),
+                Some("fakemd exited with an error")
+            );
+            press(&mut f.tab, KeyCode::Char('O'));
+            assert!(f.tab.take_pending_action().is_some());
+            f.tab.after_resume(true);
+            assert_eq!(f.tab.last_status, None, "a clean exit says nothing");
+
+            // The default `mdx` not installed: the OS opener (a fake one
+            // on the session's PATH), detached, and the status says so.
+            let opener_out = dir.join("opener.txt");
+            fake(markdown::os_opener(), &opener_out);
+            f.tab
+                .config_changed(&Arc::new(kludge_config::Config::default()));
+            press(&mut f.tab, KeyCode::Char('O'));
+            assert!(f.tab.take_pending_action().is_none());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while f.tab.launch.is_some() && std::time::Instant::now() < deadline {
                 f.tab.poll();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let status = f.tab.last_status.clone().unwrap_or_default();
-            assert!(status.starts_with("opened groceries.md in "), "{status}");
+            assert_eq!(
+                f.tab.last_status.clone().unwrap_or_default(),
+                format!("mdx not found: opened with {}", markdown::os_opener())
+            );
             let argv = loop {
-                if let Ok(t) = std::fs::read_to_string(&out)
+                if let Ok(t) = std::fs::read_to_string(&opener_out)
                     && t.ends_with('\n')
                 {
                     break t;
                 }
-                assert!(std::time::Instant::now() < deadline, "the viewer never ran");
+                assert!(std::time::Instant::now() < deadline, "the opener never ran");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
-            let path = std::path::PathBuf::from(argv.trim());
-            assert!(path.ends_with("kludge-notes/groceries.md"), "{argv}");
+            assert!(argv.trim().ends_with("kludge-notes/groceries.md"), "{argv}");
+
+            // Neither on the PATH: the error.
+            let empty = dir.join("empty-bin");
+            std::fs::create_dir_all(&empty).unwrap();
+            if let Some(ctx) = f.tab.session.as_ref() {
+                ctx.set_child_env(vec![("PATH".into(), empty.display().to_string())]);
+            }
+            press(&mut f.tab, KeyCode::Char('O'));
+            while f.tab.launch.is_some() && std::time::Instant::now() < deadline {
+                f.tab.poll();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "# Groceries\n\nBuy **milk** and [[bread]].\n\n1. one\n2. two\n"
+                f.tab.last_status.clone().unwrap_or_default(),
+                format!(
+                    "markdown viewer not found on PATH: mdx (nor {})",
+                    markdown::os_opener()
+                )
             );
             let _ = std::fs::remove_dir_all(&dir);
         }

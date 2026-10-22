@@ -406,8 +406,11 @@ with images, a search hit) render through `md_lines` unless `raw`. `O`
 (list or detail) writes the note (`# Title` + body) to
 `$TMPDIR/kludge-notes/<slug>.md` and runs `[ui] markdown_viewer` on it
 (default `mdx`; missing or empty: the OS opener) with the session's child env
-(`with_session(ctx)`, set by kludge-core) - both on a worker
-(`markdown::launch_external_text`); `poll` puts the report in the
+(`with_session(ctx)`, set by kludge-core): the file is written on the
+key press, then `markdown::open_external` - a terminal viewer is posted
+as `TabAction::SuspendAndRun` (`viewer_running`; `after_resume(false)`
+puts `<name> exited with an error` in the status, other resumes go to
+the DB view), the opener runs detached and `poll` puts its report in the
 status. Tests: `the_detail_renders_r_shows_raw_and_o_launches_on_a_temp_file`,
 `the_detail_is_a_vim_viewer` (now over list rows); the glyph guard's
 `notes:md-render`.

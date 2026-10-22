@@ -150,7 +150,7 @@ Swaps (`a` <-> `b`) work: everything moves to a temporary name first.
 | `l` / `→` / `⏎` | Open text files in kludge's internal modal editor       |
 | `e`   | Open the cursor file in `$EDITOR` (kludge suspends to it)       |
 | `o`   | Open in OS default app — macOS `open`, Linux `xdg-open`         |
-| `O`   | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`); not on `PATH` or empty, the OS opener. The status line says what was launched (`mdx not found: opened with open` on the fallback) |
+| `O`   | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`), which runs in your terminal - kludge comes back when it exits; not on `PATH` or empty, the OS opener (`open -a Typora` reaches a GUI app). The status line says `mdx not found: opened with open` on the fallback, `mdx exited with an error` on a failed exit |
 | `Y`   | Copy the cursor entry's full path to the system clipboard       |
 
 `o` is what you use for PDFs, MS docs, images you want a real viewer for,

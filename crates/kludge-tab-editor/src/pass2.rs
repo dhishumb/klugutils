@@ -1044,6 +1044,7 @@ impl EditorTab {
         let Some(fallback) = fallback else {
             self.layout = None;
             self.active_leaf = 0;
+            self.explorer_takes_empty();
             return;
         };
         if let Some(t) = self.layout.as_mut() {

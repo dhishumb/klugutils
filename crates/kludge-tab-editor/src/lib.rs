@@ -354,6 +354,9 @@ pub struct EditorTab {
     markdown_viewer: String,
     /// A `:preview!` launch in flight; its report lands in `poll`.
     md_launch: Option<kludge_buffer::markdown::Launch>,
+    /// The terminal viewer `:preview!` handed the shell (its name), until
+    /// `after_resume`.
+    md_viewer_running: Option<String>,
     // ---- editor pass 2 (`pass2.rs`, `gutter_git.rs`) ----
     /// `[editor] large_file_kb` / `editorconfig`, for every open.
     open_opts: kludge_buffer::OpenOpts,
@@ -822,6 +825,7 @@ impl EditorTab {
             preview_focused: false,
             markdown_viewer: config.ui.markdown_viewer.clone(),
             md_launch: None,
+            md_viewer_running: None,
             open_opts: open_opts_from_config(&config),
             trim_trailing: config.editor.trim_trailing,
             theme: kludge_buffer::syntax::theme_named(&config.editor.theme).unwrap_or_default(),
@@ -1104,6 +1108,7 @@ impl EditorTab {
             RemoveResult::Empty => {
                 self.layout = None;
                 self.active_leaf = 0;
+                self.explorer_takes_empty();
             }
             RemoveResult::NotFound => {
                 self.layout = Some(tree);
@@ -1150,6 +1155,7 @@ impl EditorTab {
             // No buffers left — clear the layout entirely.
             self.layout = None;
             self.active_leaf = 0;
+            self.explorer_takes_empty();
             return;
         };
         // Translate fallback to the post-removal index space.
@@ -2824,6 +2830,7 @@ impl Tab for EditorTab {
         // Explorer-focused input dispatch — j/k cursor, l/Enter activate,
         // h ascend, o expand-or-open, u refresh, . toggle hidden,
         // Shift+arrow resize, Esc unfocus.
+        self.explorer_takes_empty();
         if self.explorer_focused {
             // Leader handling first so `<leader> l` returns focus to panes.
             if self.leader_pending {
@@ -3051,6 +3058,9 @@ impl Tab for EditorTab {
     }
 
     fn after_resume(&mut self, success: bool) {
+        if self.md_viewer_resumed(success) {
+            return;
+        }
         // We just came back from a SuspendAndRun. If it was the
         // adapter-install path, only retry the launch when the
         // installer exited 0 — otherwise the adapter is still
@@ -3777,7 +3787,13 @@ impl EditorTab {
         if self.active_buffer().is_some_and(Buffer::in_block_mode) {
             return ("Here: visual block", EDITOR_BLOCK_HERE);
         }
-        if self.explorer_focused {
+        if self.explorer_focused && self.command.is_none() {
+            if self.layout.is_none() {
+                return (
+                    "Here: explorer sidebar (no buffer open)",
+                    EDITOR_EXPLORER_HERE,
+                );
+            }
             return ("Here: explorer sidebar", EDITOR_EXPLORER_HERE);
         }
         if self.preview_focused && self.md_preview.is_some() && self.command.is_none() {
@@ -4077,7 +4093,11 @@ const EDITOR_EMPTY_HERE: &[kludge_tab_api::HereKey] = &[
         "workspace",
         "Restore a saved workspace (:wlist lists them)",
     ),
-    ("<leader> e", "explorer", "The file explorer sidebar"),
+    (
+        "<leader> e",
+        "explorer",
+        "The file explorer sidebar: with no buffer open it has the keys (j / k, Enter opens)",
+    ),
     (
         "<leader> f",
         "find file",
@@ -4118,7 +4138,11 @@ const EDITOR_EXPLORER_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("y", "copy path", "Copy the path to the clipboard"),
     ("S-Left / S-Right", "resize", "Narrow / widen the sidebar"),
-    ("<leader> l / Esc", "leave", "Back to the panes"),
+    (
+        "<leader> l / Esc",
+        "leave",
+        "Back to the panes (with no buffer open the explorer keeps the keys)",
+    ),
     ("<leader> e", "close", "Hide the sidebar"),
 ];
 
@@ -4431,7 +4455,8 @@ impl EditorTab {
                 // If we're in the leftmost pane and the explorer is open,
                 // `<leader> h` focuses the explorer. Otherwise normal pane
                 // nav.
-                if self.explorer.is_some() && self.is_in_leftmost_leaf() {
+                if self.explorer.is_some() && (self.layout.is_none() || self.is_in_leftmost_leaf())
+                {
                     self.explorer_focused = true;
                 } else {
                     self.move_focus(GeomDir::Left, area);
@@ -4564,8 +4589,9 @@ impl EditorTab {
         }
         match code {
             KeyCode::Char('l') => {
-                // Return focus to the panes (first leaf).
-                self.explorer_focused = false;
+                // Return focus to the panes (first leaf); with none the
+                // explorer keeps the keys.
+                self.explorer_focused = self.layout.is_none();
                 if let Some(layout) = self.layout.as_ref()
                     && let Some(id) = first_leaf_id(layout)
                 {
@@ -4577,6 +4603,9 @@ impl EditorTab {
                 self.toggle_explorer();
                 true
             }
+            // Already the leftmost: `<leader> h` keeps the keys here (it
+            // fell through to `h`, which went up a directory).
+            KeyCode::Char('h') => true,
             _ => false,
         }
     }
@@ -4607,7 +4636,8 @@ impl EditorTab {
 
         match key.code {
             KeyCode::Esc => {
-                self.explorer_focused = false;
+                // No pane to go back to: the explorer keeps the keys.
+                self.explorer_focused = self.layout.is_none();
                 if let Some(layout) = self.layout.as_ref()
                     && let Some(id) = first_leaf_id(layout)
                 {
@@ -4651,6 +4681,14 @@ impl EditorTab {
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| self.ctx.cwd_buf());
             self.explorer = Some(Explorer::new(root));
+            self.explorer_focused = true;
+        }
+    }
+
+    /// No buffer open: an open explorer has the keys (every path that
+    /// empties the layout, and before each key).
+    fn explorer_takes_empty(&mut self) {
+        if self.layout.is_none() && self.explorer.is_some() {
             self.explorer_focused = true;
         }
     }
@@ -8435,3 +8473,7 @@ mod dap_slice_b_tests;
 
 #[cfg(test)]
 mod disk_tests;
+
+#[cfg(test)]
+#[path = "explorer_focus_tests.rs"]
+mod explorer_focus_tests;

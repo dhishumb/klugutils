@@ -426,7 +426,7 @@ tree elsewhere.
 | `<leader> e`        | Toggle the explorer (focuses it on open) |
 | `<leader> h`        | Focus explorer from the leftmost pane   |
 | `<leader> l`        | Leave explorer → focus first pane       |
-| `Esc` (in explorer) | Same as `<leader> l`                    |
+| `Esc` (in explorer) | Same as `<leader> l` (with no buffer open the explorer keeps the keys) |
 | `j` / `k`           | Move cursor in the tree                 |
 | `l` / `o` / `Enter` | Open file (in active pane), or expand dir |
 | `h`                 | Collapse dir, or move to parent         |
@@ -441,6 +441,27 @@ tree elsewhere.
 
 The tree expands inline (`+` closed, `-` open). Multiple directories
 can be open at once; collapse with `h` or `Enter` on an open dir.
+
+**With no buffer open, an open explorer has the keys.** The 5.7.0
+report: open a file from the explorer (`l` moves the keys to its pane),
+`:q` it, and nothing answered - `layout == None` still drew the
+explorer, but `explorer_focused` was false, `captures_input` false, and
+the empty state's routing had no way in (`<leader> h` needed
+`is_in_leftmost_leaf`, which needs a layout); only `<leader> e` twice
+(close, reopen focused) recovered. Now `explorer_takes_empty` (layout
+empty + explorer open -> focused) runs in every path that empties the
+layout - `close_active_buffer` (`:q` / `:bd` / `:wq` and the `!` forms),
+`close_active_pane` (`:close` on the last pane), `pass2::close_buffer_at`
+(the tree's `d`) - and before each key's explorer dispatch (a restored
+or otherwise unfocused state). In the empty state `Esc` and `<leader> l`
+keep the focus (no pane to return to), `<leader> h` focuses it (and in
+the explorer is a no-op - it fell through to `h`, up a directory),
+`<leader> e` closes it, `l` / `Enter` on a file opens it and moves the
+keys to the pane as before. Here: `Here: explorer sidebar (no buffer
+open)` over `EDITOR_EXPLORER_HERE`. Tests (`explorer_focus_tests`, a
+`#[path]` file): `each_close_path_focuses_the_explorer`,
+`enter_opens_a_file_and_esc_keeps_the_keys`,
+`leader_e_closes_the_explorer`, `no_explorer_no_focus`.
 
 ## Workspaces (sessions)
 
@@ -510,7 +531,7 @@ hit.
 | `<leader> l` (rightmost pane) | Give the preview the keys |
 | `:q` (preview focused) | Close the preview |
 | `Esc` / `h` at col 0 / `<leader> h` (preview focused) | Back to the buffer |
-| `:preview!` / `<leader> m o` | Open the file in `[ui] markdown_viewer` (default `mdx`; missing or empty: the OS opener) |
+| `:preview!` / `<leader> m o` | Open the file in `[ui] markdown_viewer` (default `mdx`) on the user's terminal; missing or empty: the OS opener, detached |
 
 `md_preview: Option<MdPreview { path, view: MarkdownView, rev, cursor_row
 }>` lives outside the `SplitTree`: `render` splits the panes' area 50/50
@@ -527,9 +548,12 @@ vocabulary over the rendered rows, `:` opens the tab-level command line
 (`handle_command` closes the preview on `:q` / `:close` / `:wq` while
 focused), the leader works (`<leader> h` back). The leaf under it draws
 unfocused. `<leader> m` is a group (`leader_m_pending`, `LEADER_TREE`
-`m p` / `m o`, `LEADER_GROUPS` `m`); `:preview!` uses
-`markdown::launch_external` with `ctx.child_env()` and reports through
-`poll`. Here: `EDITOR_PREVIEW_HERE`. Tests (`preview::tests`):
+`m p` / `m o`, `LEADER_GROUPS` `m`); `:preview!` calls
+`markdown::open_external` with `ctx.child_env()`: a terminal viewer is
+posted as `TabAction::SuspendAndRun` (`md_viewer_running` keeps its
+name; `after_resume` -> `md_viewer_resumed` first: `<name> exited with
+an error` on a failed exit, nothing on a clean one), the OS opener runs
+detached and reports through `poll` (`md_launch`). Here: `EDITOR_PREVIEW_HERE`. Tests (`preview::tests`):
 `preview_opens_follows_an_edit_and_q_closes_it`,
 `preview_refuses_a_non_markdown_buffer`, `preview_bang_launches_the_viewer`,
 `probe_preview_rerender_per_keystroke` (PROBE: 0.38 ms mean in release

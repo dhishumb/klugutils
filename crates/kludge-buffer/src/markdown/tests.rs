@@ -397,53 +397,124 @@ fn markdown_paths() {
     }
 }
 
+/// A terminal viewer becomes a `SuspendAndRun` (the resolved program, the
+/// extra words then the path, the file's directory) - nothing spawned
+/// here; neither it nor the opener on `PATH`: the error.
 #[cfg(unix)]
 #[test]
-fn launch_runs_the_viewer_with_the_path_and_reports_a_missing_one() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_terminal_viewer_is_a_suspend_and_run_and_a_missing_one_errors() {
+    use kludge_tab_api::TabAction;
     let dir = std::env::temp_dir().join(format!("kludge-md-launch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
     let out = dir.join("argv.txt");
-    let script = dir.join("fakeview");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\necho \"$@ $KLUDGE_MD_T\" > {}\n", out.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_bin(&bin, "fakeview", &out);
     let doc = dir.join("doc.md");
     std::fs::write(&doc, "# x\n").unwrap();
-    let l = launch_external(
-        &format!("{} --flag", script.display()),
-        &doc,
-        vec![("KLUDGE_MD_T".into(), "env-ok".into())],
-    );
-    let rep = l.wait(std::time::Duration::from_secs(5)).expect("a report");
-    assert_eq!(rep, Ok(format!("opened doc.md in {}", script.display())));
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !out.exists() && Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    assert_eq!(
-        std::fs::read_to_string(&out).unwrap().trim(),
-        format!("--flag {} env-ok", doc.display())
-    );
+    let env = vec![("PATH".to_string(), bin.display().to_string())];
+    let External::Terminal { action, name } =
+        open_external("fakeview --flag", &doc, Path::new("/"), env)
+    else {
+        panic!("a terminal viewer runs on the terminal");
+    };
+    assert_eq!(name, "fakeview");
+    let TabAction::SuspendAndRun { program, args, cwd } = action else {
+        panic!("SuspendAndRun");
+    };
+    assert_eq!(program, bin.join("fakeview").display().to_string());
+    assert_eq!(args, ["--flag".to_string(), doc.display().to_string()]);
+    assert_eq!(cwd, dir);
+    assert!(!out.exists(), "nothing ran in this process");
+
     // Neither the viewer nor the OS opener on the (empty) PATH.
     let empty = dir.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
-    let l = launch_external(
+    let no_path = vec![("PATH".to_string(), empty.display().to_string())];
+    let External::Detached(l) = open_external(
         "kludge-no-such-viewer-xyz",
         &doc,
-        vec![("PATH".into(), empty.display().to_string())],
-    );
+        Path::new("/"),
+        no_path.clone(),
+    ) else {
+        panic!("a missing viewer reports");
+    };
     assert_eq!(
         l.wait(std::time::Duration::from_secs(5)),
         Some(Err(format!(
             "markdown viewer not found on PATH: kludge-no-such-viewer-xyz (nor {})",
             os_opener()
         )))
+    );
+    // An empty viewer with no opener either.
+    let External::Detached(l) = open_external("", &doc, Path::new("/"), no_path) else {
+        panic!("a missing opener reports");
+    };
+    assert_eq!(
+        l.wait(std::time::Duration::from_secs(5)),
+        Some(Err(format!(
+            "markdown viewer not found on PATH: {}",
+            os_opener()
+        )))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `resolve_viewer` over the child env's PATH: a terminal program, the
+/// opener form (`open -a Typora`), an empty viewer, the fallback, and
+/// neither.
+#[cfg(unix)]
+#[test]
+fn resolve_viewer_reads_the_child_env_path() {
+    let dir = std::env::temp_dir().join(format!("kludge-md-resolve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let out = dir.join("unused.txt");
+    fake_bin(&bin, "mdx", &out);
+    let env = vec![("PATH".to_string(), bin.display().to_string())];
+    assert_eq!(
+        resolve_viewer("mdx  --theme dark", &env),
+        Resolved::Tty {
+            program: bin.join("mdx").display().to_string(),
+            args: vec!["--theme".into(), "dark".into()],
+        }
+    );
+    // No opener on this PATH yet.
+    assert_eq!(
+        resolve_viewer("glow -p", &env),
+        Resolved::Missing {
+            message: format!(
+                "markdown viewer not found on PATH: glow (nor {})",
+                os_opener()
+            )
+        }
+    );
+    fake_bin(&bin, os_opener(), &out);
+    let opener = bin.join(os_opener());
+    assert_eq!(
+        resolve_viewer(&format!("{} -a Typora", os_opener()), &env),
+        Resolved::Opener {
+            program: opener.clone(),
+            args: vec!["-a".into(), "Typora".into()],
+            instead_of: None,
+        }
+    );
+    assert_eq!(
+        resolve_viewer("  ", &env),
+        Resolved::Opener {
+            program: opener.clone(),
+            args: vec![],
+            instead_of: None,
+        }
+    );
+    assert_eq!(
+        resolve_viewer("glow -p", &env),
+        Resolved::Opener {
+            program: opener,
+            args: vec![],
+            instead_of: Some("glow".into()),
+        }
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -471,8 +542,8 @@ fn read_when_written(out: &Path) -> String {
 }
 
 /// The default viewer `mdx` when it isn't installed: the OS opener (a
-/// fake one first on the child env's PATH), and the report says so; an
-/// installed (fake) `mdx` is launched itself.
+/// fake one first on the child env's PATH) runs detached, and the report
+/// says so; the opener form passes its words.
 #[cfg(unix)]
 #[test]
 fn launch_falls_back_to_the_os_opener_when_mdx_is_missing() {
@@ -486,7 +557,9 @@ fn launch_falls_back_to_the_os_opener_when_mdx_is_missing() {
 
     let opener_out = dir.join("opener.txt");
     fake_bin(&bin, os_opener(), &opener_out);
-    let l = launch_external("mdx", &doc, env.clone());
+    let External::Detached(l) = open_external("mdx", &doc, &dir, env.clone()) else {
+        panic!("the opener runs detached");
+    };
     assert_eq!(
         l.wait(std::time::Duration::from_secs(5)),
         Some(Ok(format!("mdx not found: opened with {}", os_opener())))
@@ -496,16 +569,19 @@ fn launch_falls_back_to_the_os_opener_when_mdx_is_missing() {
         doc.display().to_string()
     );
 
-    let mdx_out = dir.join("mdx.txt");
-    fake_bin(&bin, "mdx", &mdx_out);
-    let l = launch_external("mdx", &doc, env);
+    let _ = std::fs::remove_file(&opener_out);
+    let External::Detached(l) =
+        open_external(&format!("{} -a Typora", os_opener()), &doc, &dir, env)
+    else {
+        panic!("the opener form runs detached");
+    };
     assert_eq!(
         l.wait(std::time::Duration::from_secs(5)),
-        Some(Ok("opened doc.md in mdx".into()))
+        Some(Ok(format!("opened doc.md in {}", os_opener())))
     );
     assert_eq!(
-        read_when_written(&mdx_out).trim(),
-        doc.display().to_string()
+        read_when_written(&opener_out).trim(),
+        format!("-a Typora {}", doc.display())
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

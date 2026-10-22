@@ -244,8 +244,10 @@ pub struct UiConfig {
     pub tab_bar: bool,
     /// External markdown viewer (`mdx`, the default; `glow -p`, ...): `O`
     /// in Files / Notes and `:preview!` in the Editor run `<viewer>
-    /// <path>` detached. Not on `PATH`: the OS opener (`open` /
-    /// `xdg-open`) instead. Empty: the OS opener only.
+    /// <path>` in the user's terminal, and kludge comes back when it
+    /// exits. Not on `PATH`: the OS opener (`open` / `xdg-open`)
+    /// instead. Empty: the OS opener only; a GUI app goes through the
+    /// opener form (`open -a Typora`), which runs detached.
     pub markdown_viewer: String,
     /// Once a day the server asks the install checkout's remote for its
     /// tags (`git ls-remote --tags`, on a worker) and, when a newer
@@ -1875,10 +1877,11 @@ confirm_quit = true
 # shows profile:<name> and the tab in front. Applies on reload.
 tab_bar = false
 # External markdown viewer: `O` on a markdown file in Files, `O` on a note
-# and `:preview!` in the Editor run `<viewer> <path>` (words split on
-# spaces, e.g. "mdx" or "glow -p"). A viewer not on PATH falls back to the
-# OS opener (open / xdg-open) and the status line says so. Empty: the OS
-# opener only.
+# and `:preview!` in the Editor run `<viewer> <path>` in your terminal
+# (words split on spaces, e.g. "mdx" or "glow -p"); kludge comes back when
+# it exits. A viewer not on PATH falls back to the OS opener (open /
+# xdg-open) and the status line says so. Empty: the OS opener only. A GUI
+# app goes through the opener form, e.g. "open -a Typora" on macOS.
 markdown_viewer = "mdx"
 # Once a day the server runs `git ls-remote --tags` against the checkout
 # you installed from (recorded by scripts/install.sh in

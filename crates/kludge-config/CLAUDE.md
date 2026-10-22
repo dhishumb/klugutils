@@ -184,10 +184,12 @@ no-op.
   Cached per session, follows `!reload`. Test:
   `ui_tab_bar_defaults_off_and_opts_in`.
   `markdown_viewer` (default `"mdx"`, `DEFAULT_MARKDOWN_VIEWER`): the external markdown viewer the
-  Files / Notes `O` and the Editor's `:preview!` run
-  (`kludge_buffer::markdown::launch_external`); a viewer not on `PATH`
-  falls back to the OS opener (`mdx not found: opened with open`);
-  empty means the OS opener only. Files and Notes get it through `config_changed` (kludge-core
+  Files / Notes `O` and the Editor's `:preview!` run in the user's
+  terminal (`kludge_buffer::markdown::open_external` ->
+  `TabAction::SuspendAndRun`); a viewer not on `PATH` falls back to the
+  OS opener (`mdx not found: opened with open`), detached; empty means
+  the OS opener only, and the opener form (`open -a Typora`) reaches a
+  GUI app. Files and Notes get it through `config_changed` (kludge-core
   calls it once at session start), the Editor from `EditorTab::new`.
   Test: `ui_markdown_viewer_defaults_to_mdx_and_parses`.
 - `[profiles]` — `active` (default `"local"`): the profile (`KEY=value`

@@ -131,6 +131,12 @@ directory - follows, unsaved text and all), `d` deletes after a `y` /
 `n` (to the trash when `trash` is on `PATH`; its buffers close), `y`
 copies the path.
 
+With no buffer open, an open file tree has the keys: close the last
+buffer (`:q`, `:bd`) or the last pane (`:close`) and the tree takes
+them, so `j` / `k` move in it and `Enter` opens the next file. `Esc`
+and `<leader> l` leave it only when there is a pane to go back to;
+`<leader> e` still closes it.
+
 ## The agent and your selection
 
 - `<leader> t c` asks the agent (the one the search modal's Ask uses:
@@ -255,8 +261,11 @@ keys: it is a read-only vim viewer (motions, `v` / `V` + `y`, `/` `?`),
 buffer. Closing the buffer closes the preview.
 
 `:preview!` (`<leader> m o`) opens the file in `[ui] markdown_viewer`
-(default `mdx`, or `glow -p`, ...; not installed or empty: the OS opener) instead. It shows the
-file on disk, so save first.
+(default `mdx`, or `glow -p`, ...) instead. The viewer runs in your
+terminal: kludge steps aside and comes back when you quit it (`mdx
+exited with an error` on the status line if it failed). Not installed or
+empty: the OS opener, detached (`open -a Typora` in the setting reaches a
+GUI app). It shows the file on disk, so save first.
 
 ## Project replace
 

@@ -7,7 +7,7 @@
 //! opens the file in `[ui] markdown_viewer` instead.
 
 use super::*;
-use kludge_buffer::markdown::{self, Launch, MarkdownView};
+use kludge_buffer::markdown::{self, External, Launch, MarkdownView};
 
 /// The open preview.
 pub(crate) struct MdPreview {
@@ -73,8 +73,10 @@ impl EditorTab {
     }
 
     /// `:preview!` / `<leader> m o`: the active buffer's file in `[ui]
-    /// markdown_viewer` (empty: the OS opener), on a worker, detached,
-    /// with the session's child env. The report lands in `poll`.
+    /// markdown_viewer` with the session's child env - a terminal viewer
+    /// on the user's terminal (`TabAction::SuspendAndRun`, back in
+    /// `after_resume`), the OS opener detached on a worker (its report
+    /// lands in `poll`).
     pub(crate) fn launch_preview_external(&mut self) {
         let Some(buf) = self.active_buffer() else {
             self.set_status(":preview! needs a buffer".into(), StatusKind::Error);
@@ -88,20 +90,50 @@ impl EditorTab {
             );
             return;
         }
-        let note = if buf.dirty {
+        let dirty = buf.dirty;
+        let note = if dirty {
             " (unsaved changes are not in it)"
         } else {
             ""
         };
-        self.md_launch = Some(markdown::launch_external(
+        match markdown::open_external(
             &self.markdown_viewer,
             &path,
+            self.ctx.cwd(),
             self.ctx.child_env(),
-        ));
-        self.set_status(
-            format!("opening {}{note} ...", short_name(&path)),
-            StatusKind::Info,
-        );
+        ) {
+            External::Terminal { action, name } => {
+                self.pending_action = Some(action);
+                if dirty {
+                    self.set_status(
+                        format!("{name} showed {} as saved{note}", short_name(&path)),
+                        StatusKind::Info,
+                    );
+                } else {
+                    self.status = None;
+                }
+                self.md_viewer_running = Some(name);
+            }
+            External::Detached(launch) => {
+                self.md_launch = Some(launch);
+                self.set_status(
+                    format!("opening {}{note} ...", short_name(&path)),
+                    StatusKind::Info,
+                );
+            }
+        }
+    }
+
+    /// Back from a `SuspendAndRun`: whether it was the markdown viewer
+    /// (then a failed exit is the status line; a clean one says nothing).
+    pub(crate) fn md_viewer_resumed(&mut self, success: bool) -> bool {
+        let Some(name) = self.md_viewer_running.take() else {
+            return false;
+        };
+        if !success {
+            self.set_status(format!("{name} exited with an error"), StatusKind::Error);
+        }
+        true
     }
 
     /// Follow the buffer (from `poll`): pull its text when its revision
@@ -468,9 +500,11 @@ mod tests {
         );
     }
 
-    /// `:preview!` launches `[ui] markdown_viewer` on the file (a fake
-    /// viewer records its argv); a missing default `mdx` falls back to
-    /// the OS opener and says so.
+    /// `:preview!` with `[ui] markdown_viewer` set posts a `SuspendAndRun`
+    /// of it (the shell runs it on the user's terminal; nothing spawned
+    /// here), and a failed exit says so after the resume; a missing
+    /// default `mdx` falls back to the OS opener, detached, and says so;
+    /// neither on `PATH`: the error.
     #[cfg(unix)]
     #[test]
     fn preview_bang_launches_the_viewer() {
@@ -485,28 +519,44 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = Config::default();
-        cfg.ui.markdown_viewer = viewer.display().to_string();
+        cfg.ui.markdown_viewer = format!("{} --watch", viewer.display());
         f.tab.config_changed(&Arc::new(cfg));
         keys(&mut f.tab, ":preview!\n");
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while f.tab.md_launch.is_some() && Instant::now() < deadline {
-            f.tab.poll();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let status = f.tab.status.clone().map(|s| s.0).unwrap_or_default();
-        assert!(status.starts_with("opened doc.md in "), "{status}");
-        let argv = loop {
-            if let Ok(t) = std::fs::read_to_string(&out)
-                && t.ends_with('\n')
-            {
-                break t;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
+        let Some(TabAction::SuspendAndRun { program, args, cwd }) = f.tab.take_pending_action()
+        else {
+            panic!("a terminal viewer is a SuspendAndRun");
         };
-        assert_eq!(argv.trim(), f.dir.join("doc.md").display().to_string());
+        assert_eq!(program, viewer.display().to_string());
+        assert_eq!(
+            args,
+            [
+                "--watch".to_string(),
+                f.dir.join("doc.md").display().to_string()
+            ]
+        );
+        assert_eq!(cwd, f.dir);
+        assert!(
+            f.tab.md_launch.is_none() && !out.exists(),
+            "nothing spawned"
+        );
+        f.tab.after_resume(false);
+        let status = f.tab.status.clone().map(|s| s.0).unwrap_or_default();
+        assert_eq!(status, "fakemd exited with an error");
+        // A clean exit says nothing; `<leader> m o` is the same launch.
+        leader(&mut f.tab, "mo");
+        assert!(matches!(
+            f.tab.take_pending_action(),
+            Some(TabAction::SuspendAndRun { .. })
+        ));
+        f.tab.after_resume(true);
+        assert!(
+            f.tab.status.is_none(),
+            "{:?}",
+            f.tab.status.as_ref().map(|s| &s.0)
+        );
+
         // The default `mdx` not installed: the OS opener (a fake one on
-        // the session's PATH), and the status says so.
+        // the session's PATH), detached, and the status says so.
         let bin = f.dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let opener_out = f.dir.join("opener.txt");
@@ -522,6 +572,8 @@ mod tests {
             .set_child_env(vec![("PATH".into(), bin.display().to_string())]);
         f.tab.config_changed(&Arc::new(Config::default()));
         leader(&mut f.tab, "mo");
+        assert!(f.tab.take_pending_action().is_none());
+        let deadline = Instant::now() + Duration::from_secs(60);
         while f.tab.md_launch.is_some() && Instant::now() < deadline {
             f.tab.poll();
             std::thread::sleep(Duration::from_millis(5));
@@ -531,6 +583,37 @@ mod tests {
             status,
             format!("mdx not found: opened with {}", markdown::os_opener())
         );
+        let argv = loop {
+            if let Ok(t) = std::fs::read_to_string(&opener_out)
+                && t.ends_with('\n')
+            {
+                break t;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(argv.trim(), f.dir.join("doc.md").display().to_string());
+
+        // Neither the viewer nor the opener on the PATH.
+        let empty = f.dir.join("empty-bin");
+        std::fs::create_dir_all(&empty).unwrap();
+        f.tab
+            .ctx
+            .set_child_env(vec![("PATH".into(), empty.display().to_string())]);
+        leader(&mut f.tab, "mo");
+        while f.tab.md_launch.is_some() && Instant::now() < deadline {
+            f.tab.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (status, kind) = f.tab.status.clone().expect("a status");
+        assert_eq!(
+            status,
+            format!(
+                "markdown viewer not found on PATH: mdx (nor {})",
+                markdown::os_opener()
+            )
+        );
+        assert!(matches!(kind, StatusKind::Error));
     }
 
     /// Measurement: a keystroke in a 500-line markdown buffer with the

@@ -23,7 +23,7 @@ use trash::Trash;
 
 use crossterm::event::{Event, KeyCode};
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
-use kludge_buffer::markdown::{self, Launch, MarkdownView};
+use kludge_buffer::markdown::{self, External, Launch, MarkdownView};
 use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome, StatusKind, editor_command};
 use kludge_lsp::LspManager;
@@ -132,6 +132,9 @@ pub struct ExplorerTab {
     markdown_viewer: String,
     /// An `O` launch in flight; its report lands in `poll`.
     launch: Option<Launch>,
+    /// The terminal viewer `O` handed the shell (its name), until
+    /// `after_resume`.
+    viewer_running: Option<String>,
     /// The last disk check (`poll`, at most once per `DISK_CHECK`; tests
     /// reset it to `None`).
     disk_check_at: Option<Instant>,
@@ -359,8 +362,10 @@ impl ExplorerTab {
     }
 
     /// `O`: a markdown file in `[ui] markdown_viewer` (or the OS opener
-    /// when that is empty), anything else in the OS opener - on a worker,
-    /// detached, with the session's child env. The report lands in `poll`.
+    /// when that is empty), anything else in the OS opener, with the
+    /// session's child env: a terminal viewer on the user's terminal
+    /// (`TabAction::SuspendAndRun`, back in `after_resume`), the opener
+    /// detached on a worker (its report lands in `poll`).
     fn open_external(&mut self) {
         let Some(path) = self.current_path().filter(|p| p.is_file()) else {
             return;
@@ -370,18 +375,25 @@ impl ExplorerTab {
         } else {
             ""
         };
-        self.launch = Some(markdown::launch_external(
-            viewer,
-            &path,
-            self.ctx.child_env(),
-        ));
-        self.status = Some((
-            format!(
-                "opening {} ...",
-                path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-            ),
-            StatusKind::Info,
-        ));
+        match markdown::open_external(viewer, &path, &self.cwd, self.ctx.child_env()) {
+            External::Terminal { action, name } => {
+                self.pending_action = Some(action);
+                self.viewer_running = Some(name);
+                self.status = None;
+            }
+            External::Detached(launch) => {
+                self.launch = Some(launch);
+                self.status = Some((
+                    format!(
+                        "opening {} ...",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default()
+                    ),
+                    StatusKind::Info,
+                ));
+            }
+        }
     }
 
     /// One key for the focused preview: the viewer vocabulary; `[`, `h`
@@ -481,6 +493,7 @@ impl ExplorerTab {
             ctx: session,
             markdown_viewer: String::new(),
             launch: None,
+            viewer_running: None,
             disk_check_at: None,
             cwd_stamp: None,
             parent_stamp: None,
@@ -1862,7 +1875,13 @@ impl Tab for ExplorerTab {
         self.pending_action.take()
     }
 
-    fn after_resume(&mut self, _success: bool) {
+    fn after_resume(&mut self, success: bool) {
+        // Back from the markdown viewer: a failed exit says so.
+        if let Some(name) = self.viewer_running.take()
+            && !success
+        {
+            self.status = Some((format!("{name} exited with an error"), StatusKind::Error));
+        }
         self.refresh();
     }
 
@@ -3367,10 +3386,12 @@ mod md_preview_tests {
         }
     }
 
-    /// `O` with `[ui] markdown_viewer` set runs it with the path (a fake
-    /// viewer records its argv); empty, the OS opener (a fake `open` /
-    /// `xdg-open` first on the child env's PATH); the default `mdx` not
-    /// installed falls back to the opener and says so.
+    /// `O` with `[ui] markdown_viewer` set posts a `SuspendAndRun` of it
+    /// with the path (the shell runs it on the user's terminal; nothing
+    /// spawned here), and a failed exit says so after the resume; empty,
+    /// the OS opener (a fake `open` / `xdg-open` first on the child env's
+    /// PATH) runs detached; the default `mdx` not installed falls back to
+    /// the opener and says so; neither: the error.
     #[cfg(unix)]
     #[test]
     fn capital_o_launches_the_viewer_or_the_os_opener() {
@@ -3383,22 +3404,39 @@ mod md_preview_tests {
         cfg.ui.markdown_viewer = format!("{} --watch", viewer.display());
         f.tab.config_changed(&Arc::new(cfg));
         keys(&mut f.tab, "O");
+        let Some(TabAction::SuspendAndRun { program, args, cwd }) = f.tab.take_pending_action()
+        else {
+            panic!("a terminal viewer is a SuspendAndRun");
+        };
+        assert_eq!(program, viewer.display().to_string());
         assert_eq!(
-            settle_launch(&mut f.tab),
-            (format!("opened a.md in {}", viewer.display()), true)
+            args,
+            [
+                "--watch".to_string(),
+                f.dir.join("a.md").display().to_string()
+            ]
         );
+        assert_eq!(cwd, f.dir);
+        assert!(
+            f.tab.launch.is_none() && !viewer_out.exists(),
+            "nothing spawned"
+        );
+        f.tab.after_resume(false);
         assert_eq!(
-            wait_for(&viewer_out).trim(),
-            format!("--watch {}", f.dir.join("a.md").display())
+            f.tab.status.clone().map(|s| s.0).as_deref(),
+            Some("fakemd exited with an error")
         );
-        // From the focused preview too.
-        let _ = fs::remove_file(&viewer_out);
+        // From the focused preview too; a clean exit says nothing.
         keys(&mut f.tab, "]O");
-        settle_launch(&mut f.tab);
-        assert!(wait_for(&viewer_out).contains("a.md"));
+        assert!(matches!(
+            f.tab.take_pending_action(),
+            Some(TabAction::SuspendAndRun { .. })
+        ));
+        f.tab.after_resume(true);
+        assert!(f.tab.status.is_none());
         keys(&mut f.tab, "[");
 
-        // Empty: the OS opener, found on the session's PATH.
+        // Empty: the OS opener, found on the session's PATH, detached.
         let opener_out = f.dir.join("opener.txt");
         fake_program(&bin, markdown::os_opener(), &opener_out);
         f.tab
@@ -3408,9 +3446,13 @@ mod md_preview_tests {
         cfg.ui.markdown_viewer = String::new();
         f.tab.config_changed(&Arc::new(cfg));
         keys(&mut f.tab, "O");
+        assert!(f.tab.take_pending_action().is_none());
         let (msg, ok) = settle_launch(&mut f.tab);
         assert!(ok && msg.contains(markdown::os_opener()), "{msg}");
-        assert_eq!(wait_for(&opener_out).trim(), f.dir.join("a.md").display().to_string());
+        assert_eq!(
+            wait_for(&opener_out).trim(),
+            f.dir.join("a.md").display().to_string()
+        );
 
         // The default (`mdx`) not installed: the OS opener, and it says so.
         let _ = fs::remove_file(&opener_out);
