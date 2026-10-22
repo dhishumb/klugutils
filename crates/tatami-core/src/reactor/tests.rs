@@ -371,6 +371,65 @@ fn in_a_master_layout_a_new_window_becomes_the_master() {
 }
 
 #[test]
+fn a_window_not_yet_resizable_at_launch_tiles_once_it_is() {
+    // A relaunched app answers Accessibility with errors for a moment, so
+    // its new window said it was not resizable, floated for good, and no
+    // key would tile or move it.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let n = t
+        .fake()
+        .add_window_with(pid, "new", r(10.0, 10.0, 100.0, 100.0), false);
+    t.settle();
+    let id = t.r.by_handle[&n];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a still fills the screen");
+    // Still not ready at the first look; ready at the second.
+    t.elapse(Duration::from_millis(500));
+    t.settle();
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
+    t.fake().set_resizable(n, true);
+    t.elapse(Duration::from_secs(2));
+    t.settle();
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(n).w, 500.0);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+}
+
+#[test]
+fn a_window_whose_app_errors_on_the_first_frame_write_tiles_on_retry() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let n = t.fake().add_window(pid, "new", r(10.0, 10.0, 100.0, 100.0));
+    // The first write and the retry half a second later both fail;
+    // `settle` runs that retry, so after it the window still floats.
+    t.fake().set_behaviour(
+        n,
+        Behaviour {
+            error_writes: 2,
+            ..Behaviour::default()
+        },
+    );
+    t.settle();
+    let id = t.r.by_handle[&n];
+    assert_eq!(
+        t.r.wins[id].w.kind,
+        WindowKind::Floating,
+        "two errors keep it floating"
+    );
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    t.elapse(Duration::from_secs(2));
+    t.settle();
+    assert_eq!(
+        t.r.wins[id].w.kind,
+        WindowKind::Tiled,
+        "the third try tiles it"
+    );
+    assert_eq!(t.frame(n).w, 500.0);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+}
+
+#[test]
 fn new_window_lands_on_the_monitor_under_its_centre() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0), mon("m2", W)],

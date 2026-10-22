@@ -30,6 +30,15 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **A relaunched app's window tiles.** An app still launching answers
+  Accessibility with errors, so its first window could say its size was
+  not settable, or refuse the first frame write, and tatami took it at
+  its word: the window floated for good, on top of the tiles, and no
+  move key would touch it. Such a window is asked again half a second,
+  two seconds and five seconds later and tiled as soon as it can be.
+  A focus landing on a hidden window, which shows that workspace, is
+  now logged with the app and window, so a workspace that "went away"
+  can be traced.
 - **A laptop carried to a new desk spreads out.** Plugging the work
   laptop into the home monitors for the first time took the two work
   monitors away and brought three new ones in one change, and every

@@ -25,6 +25,9 @@ pub struct Behaviour {
     /// Sizes above this are cut to it, as macOS cuts a window to its
     /// screen.
     pub max_size: Option<Size>,
+    /// This many frame writes fail with an AX error first, as an app still
+    /// launching answers.
+    pub error_writes: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +164,17 @@ impl FakePlatform {
     /// A standard window. `WindowCreated` is queued only once the app is
     /// observed, as with real AX notifications.
     pub fn add_window(&self, pid: i32, title: &str, frame: Rect) -> WindowHandle {
+        self.add_window_with(pid, title, frame, true)
+    }
+
+    /// A window whose app, still launching, says its size is not settable.
+    pub fn add_window_with(
+        &self,
+        pid: i32,
+        title: &str,
+        frame: Rect,
+        resizable: bool,
+    ) -> WindowHandle {
         let mut st = self.st.borrow_mut();
         st.next_handle = st.next_handle.max(1) + 1;
         let handle = WindowHandle(st.next_handle);
@@ -173,7 +187,7 @@ impl FakePlatform {
             frame,
             minimized: false,
             fullscreen: false,
-            resizable: true,
+            resizable,
         };
         if st.observed.contains(&pid) {
             st.events.push(PlatformEvent::WindowCreated(info.clone()));
@@ -283,6 +297,10 @@ impl Platform for FakePlatform {
             order,
         });
         let win = st.window(w)?;
+        if win.behaviour.error_writes > 0 {
+            win.behaviour.error_writes -= 1;
+            return Err(PlatformError::Ax(-25204));
+        }
         let got = accept(&win.behaviour, win.info.frame, r);
         st.apply_frame(w, got);
         Ok(())

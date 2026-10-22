@@ -92,6 +92,15 @@ const SCREENS_SETTLE: Duration = Duration::from_secs(2);
 /// dock itself, or a monitor that blinks, is not a desk anyone arranged.
 const DESK_FILE_AFTER: Duration = Duration::from_secs(60);
 const FLASH_FOR: Duration = Duration::from_millis(2500);
+/// An app still launching answers Accessibility with errors: its window
+/// says its size is not settable, or the first frame write fails. Taken
+/// at its word, such a window floated for good and the keys were dead to
+/// it. It is asked again this long after each refusal, then left alone.
+const RETILE_AFTER: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
 /// How long the overview's highlight rests on a window before its hidden
 /// workspace is shown: long enough to arrow past, short enough to feel
 /// like a glance.
@@ -131,6 +140,9 @@ struct Managed {
     leaf: Option<NodeId>,
     /// Floating window's frame from before it was parked.
     float_frame: Option<Rect>,
+    /// Times a window floated for not being ready has been asked again
+    /// (`RETILE_AFTER`).
+    retile: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +251,8 @@ pub struct Reactor<P: Platform> {
     overview_peek_at: Option<Instant>,
     /// When the pending screen change is acted on (`SCREENS_SETTLE`).
     screens_at: Option<Instant>,
+    /// Windows floated for not being ready, and when to ask them again.
+    retile: Vec<(WindowId, Instant)>,
     /// The picked window's monitor: its peek is kept, the rest undone.
     overview_keep: Option<MonitorId>,
     /// The key list is shown under the outline (`?`).
@@ -505,6 +519,7 @@ impl<P: Platform> Reactor<P> {
             overview_peek_raised: false,
             overview_peek_at: None,
             screens_at: None,
+            retile: Vec::new(),
             overview_keep: None,
             overview_help: false,
             prompt: None,
@@ -839,6 +854,7 @@ impl<P: Platform> Reactor<P> {
             self.screens_at = None;
             self.on_screens_changed();
         }
+        self.retile_due();
         if self.overview_peek_at.is_some_and(|t| t <= now) {
             self.overview_peek_at = None;
             self.overview_peek();
@@ -875,6 +891,7 @@ impl<P: Platform> Reactor<P> {
             dr,
             pk,
             self.screens_at,
+            self.retile.iter().map(|r| r.1).min(),
             Some(self.next_app_scan),
         ]
         .into_iter()
@@ -967,6 +984,7 @@ impl<P: Platform> Reactor<P> {
                 self.wins[id].w.kind = WindowKind::Floating;
                 self.attach(id, ws, false);
                 self.relayout(ws);
+                self.ask_again(id);
             }
         }
         if let Some(ch) = self.overlay_pending.take() {
@@ -2594,7 +2612,14 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// Decide whether and how to manage a window: `(kind, rule workspace)`.
-    fn classify(&self, info: &WindowInfo, app: &AppInfo) -> Option<(WindowKind, Option<String>)> {
+    /// What a window is to us, the workspace a rule sends it to, and
+    /// whether it floats only because its app has not said it is resizable
+    /// yet (asked again later).
+    fn classify(
+        &self,
+        info: &WindowInfo,
+        app: &AppInfo,
+    ) -> Option<(WindowKind, Option<String>, bool)> {
         if info.role != "AXWindow" {
             return None;
         }
@@ -2617,16 +2642,18 @@ impl<P: Platform> Reactor<P> {
         if !standard && !dialog {
             return None;
         }
+        let float_rule = rule.is_some_and(|r| r.float);
         let kind = if info.fullscreen {
             WindowKind::NativeFullscreen
-        } else if rule.is_some_and(|r| r.float) || !info.resizable {
+        } else if float_rule || !info.resizable {
             // A fixed-size window can never fill a tile; it floats where
             // its app put it.
             WindowKind::Floating
         } else {
             WindowKind::Tiled
         };
-        Some((kind, rule.and_then(|r| r.workspace.clone())))
+        let provisional = kind == WindowKind::Floating && !float_rule;
+        Some((kind, rule.and_then(|r| r.workspace.clone()), provisional))
     }
 
     /// Start managing a window. `fresh`: it just appeared (inserted after the
@@ -2634,7 +2661,7 @@ impl<P: Platform> Reactor<P> {
     /// caller lays out.
     fn adopt(&mut self, info: WindowInfo, fresh: bool) {
         let app = self.app_info(info.pid);
-        let Some((kind, rule_ws)) = self.classify(&info, &app) else {
+        let Some((kind, rule_ws, provisional)) = self.classify(&info, &app) else {
             return;
         };
         let m = self.monitor_for_rect(&info.frame);
@@ -2658,9 +2685,13 @@ impl<P: Platform> Reactor<P> {
             ws,
             leaf: None,
             float_frame: None,
+            retile: 0,
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
+        if provisional {
+            self.ask_again(id);
+        }
         if info.minimized || kind == WindowKind::NativeFullscreen {
             return;
         }
@@ -2985,7 +3016,16 @@ impl<P: Platform> Reactor<P> {
                 }
                 return;
             }
-            // Cmd-tab or a click in the Dock reached a parked window.
+            // Cmd-tab or a click in the Dock reached a parked window; so
+            // does an app raising its own window (a link opening in the
+            // browser, a call starting). Either way the user is now
+            // looking for it.
+            tracing::info!(
+                app = %self.wins[id].w.app_name,
+                title = %self.wins[id].w.title,
+                workspace = %self.ws_name(ws),
+                "focus reached a hidden window; showing its workspace"
+            );
             let sw = self.model.switch(self.focused_monitor, ws);
             self.apply_switch(sw, false);
         }
@@ -3337,6 +3377,74 @@ impl<P: Platform> Reactor<P> {
     /// Re-read the window's native-fullscreen flag (only when its frame hints
     /// at a change) and move it in or out of the tree. Returns whether it is
     /// now in native fullscreen.
+    /// A window floated for not being ready (its app said its size was not
+    /// settable, or errored on the frame write) is asked again after
+    /// `RETILE_AFTER[n]`; past the last, it stays floating.
+    fn ask_again(&mut self, id: WindowId) {
+        let m = &mut self.wins[id];
+        let n = usize::from(m.retile);
+        match RETILE_AFTER.get(n) {
+            Some(d) => {
+                m.retile += 1;
+                let at = self.now + *d;
+                self.retile.retain(|r| r.0 != id);
+                self.retile.push((id, at));
+            }
+            None => tracing::info!(
+                app = %m.w.app_name,
+                title = %m.w.title,
+                "still not tileable after {} tries; floating it",
+                RETILE_AFTER.len()
+            ),
+        }
+    }
+
+    /// Tile the windows due for another look whose apps now say they are
+    /// resizable. A write that errors again floats them again, through
+    /// `unmanageable`, and asks once more.
+    fn retile_due(&mut self) {
+        let now = self.now;
+        let due: Vec<WindowId> = self
+            .retile
+            .iter()
+            .filter(|r| r.1 <= now)
+            .map(|r| r.0)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        self.retile.retain(|r| r.1 > now);
+        for id in due {
+            let Some(m) = self.wins.get(id) else {
+                continue;
+            };
+            if m.w.kind != WindowKind::Floating || m.w.minimized {
+                continue;
+            }
+            let (h, pid, ws) = (m.w.handle, m.w.pid, m.ws);
+            let ready = self
+                .p
+                .app_windows(pid)
+                .into_iter()
+                .find(|w| w.handle == h)
+                .is_some_and(|w| w.resizable);
+            if !ready {
+                self.ask_again(id);
+                continue;
+            }
+            tracing::info!(
+                app = %self.wins[id].w.app_name,
+                title = %self.wins[id].w.title,
+                "tileable after all; tiling it"
+            );
+            self.detach(id);
+            self.wins[id].w.kind = WindowKind::Tiled;
+            self.attach(id, ws, true);
+            self.relayout(ws);
+            self.dirty = true;
+        }
+    }
+
     fn check_native_fullscreen(&mut self, id: WindowId) -> bool {
         let (h, pid) = (self.wins[id].w.handle, self.wins[id].w.pid);
         let Some(info) = self.p.app_windows(pid).into_iter().find(|w| w.handle == h) else {

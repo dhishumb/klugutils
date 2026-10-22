@@ -218,7 +218,11 @@ position stops early. On giving up, `stubborn` records only the refused
 dimension (the other stays free to shrink) and the workspace is laid
 out again with that minimum. Stubborn is for life and skips verifies.
 A frame event matching `expected` is our own echo. A write that returns
-an AX *error* puts the window in `unmanageable`; `finish()` floats it.
+an AX *error* puts the window in `unmanageable`; `finish()` floats it
+and `ask_again` schedules another look (`RETILE_AFTER`: 0.5, 2 and 5 s),
+as `adopt` does for a window floated only because its app had not yet
+said its size is settable; `retile_due` tiles it once the app says so,
+and after the last look it stays floating.
 
 **Commands** (`reactor/commands.rs`):
 
