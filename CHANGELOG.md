@@ -4,6 +4,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] — 2026-10-23
+
+### Fixed
+
+- **Italic text stays in the configured font.** A family with no italic
+  face (FiraCode Nerd Font Mono, Monaco) matched nothing when a row
+  asked for `Style::Italic`, and cosmic-text shaped the run in whatever
+  proportional system font claimed the glyphs: Copilot's "thinking"
+  status and kludge's search prompt came out in a sans, misaligned from
+  the rest of the row. The renderer now checks the family once per font
+  change and shapes italic cells with its italic face, its oblique face,
+  or, when it has neither, its upright face.
+
 ## [2.5.0] — 2026-10-22
 
 ### Changed

@@ -105,6 +105,39 @@ fn has_upright_face(db: &fontdb::Database, family: &str) -> bool {
     })
 }
 
+/// The style italic cells are shaped in for `family`: its italic face,
+/// its oblique face, or its upright face when it has neither. Style is
+/// the one attribute cosmic-text matches exactly (weight is nearest),
+/// so asking a family with no italic face for `Style::Italic` matches
+/// nothing and the run lands in whatever proportional system font
+/// claims the glyphs: Copilot's italic "thinking" line and kludge's
+/// search prompt came out in a sans with FiraCode Nerd Font Mono. The
+/// platform monospace (`""`) is left to cosmic-text, which resolves it
+/// to a family that ships every style.
+fn italic_style(family: &str) -> Style {
+    if family.is_empty() {
+        return Style::Italic;
+    }
+    let fonts = font_db_scan();
+    let has = |style: fontdb::Style| {
+        fonts
+            .base
+            .faces()
+            .any(|f| f.style == style && f.families.iter().any(|(name, _)| name == family))
+    };
+    if has(fontdb::Style::Italic) {
+        Style::Italic
+    } else if has(fontdb::Style::Oblique) {
+        Style::Oblique
+    } else {
+        tracing::info!(
+            family,
+            "no italic face installed; italic text uses the upright face"
+        );
+        Style::Normal
+    }
+}
+
 /// Whether a face can draw text: it has an outline for `M`. Icon fonts
 /// have no `M`, and bitmap-only fonts (`GB18030 Bitmap` ships with
 /// macOS, flagged monospaced) have no outlines at all; both are
@@ -230,14 +263,14 @@ fn with_thread_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
 
 /// Load the faces rows will be shaped with — regular, bold, italic,
 /// bold italic — so the first real frame doesn't pay for parsing them.
-fn warm_faces(fs: &mut FontSystem, family: &str) {
+fn warm_faces(fs: &mut FontSystem, family: &str, slant: Style) {
     let mut probe = Buffer::new(fs, Metrics::new(14.0, 18.0));
     let base = Attrs::new().family(fam(family));
     let spans = [
         ("M", base),
         ("M", base.weight(Weight::BOLD)),
-        ("M", base.style(Style::Italic)),
-        ("M", base.weight(Weight::BOLD).style(Style::Italic)),
+        ("M", base.style(slant)),
+        ("M", base.weight(Weight::BOLD).style(slant)),
     ];
     probe.set_rich_text(fs, spans, base, Shaping::Advanced);
     probe.shape_until_scroll(fs, false);
@@ -245,8 +278,8 @@ fn warm_faces(fs: &mut FontSystem, family: &str) {
 
 /// Build (or refresh) every rayon worker's `FontSystem` and warm the
 /// configured faces, so the first real reshape frame pays neither.
-fn prewarm_font_systems(family: &str) {
-    rayon::broadcast(|_| with_thread_font_system(|fs| warm_faces(fs, family)));
+fn prewarm_font_systems(family: &str, slant: Style) {
+    rayon::broadcast(|_| with_thread_font_system(|fs| warm_faces(fs, family, slant)));
 }
 
 /// One row's deferred shape work, captured during the serial rect-build
@@ -274,6 +307,8 @@ struct CellRange {
 #[derive(Clone, Copy)]
 struct RowShaper<'a> {
     family: &'a str,
+    /// What italic cells ask for (`italic_style`).
+    slant: Style,
     default_color: [u8; 3],
     cell_width: f32,
     font_size: f32,
@@ -355,7 +390,7 @@ impl RowShaper<'_> {
             a = a.weight(Weight::BOLD);
         }
         if italic {
-            a = a.style(Style::Italic);
+            a = a.style(self.slant);
         }
         a
     }
@@ -469,6 +504,8 @@ pub struct Renderer {
     swash_cache: SwashCache,
     /// Configured font family; empty = platform monospace default.
     family: Arc<str>,
+    /// The style italic cells shape in for `family` (`italic_style`).
+    slant: Style,
     viewport: Viewport,
     atlas: TextAtlas,
     text_renderer: TextRenderer,
@@ -861,6 +898,7 @@ impl Renderer {
         theme: ThemeColors,
     ) -> Result<Self> {
         let family: Arc<str> = Arc::from(installed_family(family));
+        let slant = italic_style(&family);
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -961,11 +999,11 @@ impl Renderer {
         surface.configure(&device, &config);
 
         let mut font_system = font_db(&family).font_system();
-        warm_faces(&mut font_system, &family);
+        warm_faces(&mut font_system, &family, slant);
         // Pre-warm each rayon worker's thread-local FontSystem here so the
         // first reshape-heavy frame (often doom-emacs / lazyvim startup)
         // doesn't stall while N workers build systems and parse faces.
-        prewarm_font_systems(&family);
+        prewarm_font_systems(&family, slant);
         let swash_cache = SwashCache::new();
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
@@ -1004,6 +1042,7 @@ impl Renderer {
             font_system,
             swash_cache,
             family,
+            slant,
             viewport,
             atlas,
             text_renderer,
@@ -1184,8 +1223,9 @@ impl Renderer {
             if family.is_empty() != self.family.is_empty() {
                 self.font_system = font_db(family).font_system();
             }
-            warm_faces(&mut self.font_system, family);
-            prewarm_font_systems(family);
+            self.slant = italic_style(family);
+            warm_faces(&mut self.font_system, family, self.slant);
+            prewarm_font_systems(family, self.slant);
             self.family = Arc::from(family);
             // Shaped rows bake in the face.
             for st in self.pane_state.values_mut() {
@@ -3401,7 +3441,7 @@ impl Renderer {
                             attrs = attrs.weight(Weight::BOLD);
                         }
                         if c.italic() {
-                            attrs = attrs.style(Style::Italic);
+                            attrs = attrs.style(self.slant);
                         }
                         self.cursor_buffer.set_text(
                             &mut self.font_system,
@@ -3877,6 +3917,7 @@ impl Renderer {
         if !reshape_tasks.is_empty() {
             let default_color = self.theme.fg;
             let family: Arc<str> = self.family.clone();
+            let slant = self.slant;
             let (cell_width, font_size, line_height) =
                 (self.cell_width, self.font_size, self.line_height);
             let snap = glyph_snap();
@@ -3894,6 +3935,7 @@ impl Renderer {
                     };
                     let shaper = RowShaper {
                         family: &family,
+                        slant,
                         default_color,
                         cell_width,
                         font_size,
@@ -4529,6 +4571,57 @@ mod tests {
     }
 
     #[test]
+    fn italic_cells_stay_in_a_family_that_has_no_italic_face() {
+        // Monaco ships with macOS as a single upright face. Asking it for
+        // `Style::Italic` matched nothing, so an italic run (Copilot's
+        // "thinking" status, kludge's search prompt) shaped in a
+        // proportional sans while the rest of the row stayed monospace.
+        const FAMILY: &str = "Monaco";
+        if !family_usable(FAMILY) {
+            eprintln!("skipped: {FAMILY} is not installed");
+            return;
+        }
+        assert_eq!(italic_style(FAMILY), Style::Normal);
+        assert_eq!(italic_style(SNAP_FAMILY), Style::Italic);
+        assert_eq!(italic_style(""), Style::Italic);
+
+        let mut fs = font_db(FAMILY).font_system();
+        let shaper = RowShaper {
+            family: FAMILY,
+            slant: italic_style(FAMILY),
+            default_color: [255, 255, 255],
+            cell_width: estimate_cell_width(&mut fs, SNAP_FONT, SNAP_LINE, FAMILY),
+            font_size: SNAP_FONT,
+            line_height: SNAP_LINE,
+            snap: false,
+        };
+        let mut t = ply_term::Term::new(1, 20);
+        t.feed(b"\x1b[3mthinking\x1b[0m done");
+        let (text, spans, cells) = build_row_spans(&t, 0, &ThemeColors::default());
+        assert!(spans.iter().any(|s| s.italic), "{spans:?}");
+        let mut buf = Buffer::new(&mut fs, Metrics::new(SNAP_FONT, SNAP_LINE));
+        shaper.shape(&mut fs, &mut buf, &text, &spans, &cells);
+        let strays: Vec<String> = buf
+            .layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .filter(|g| {
+                !fs.db()
+                    .face(g.font_id)
+                    .is_some_and(|f| f.families.iter().any(|(n, _)| n == FAMILY))
+            })
+            .map(|g| {
+                let name = fs
+                    .db()
+                    .face(g.font_id)
+                    .map(|f| f.post_script_name.clone())
+                    .unwrap_or_default();
+                format!("{:?} in {name}", &text[g.start..g.end])
+            })
+            .collect();
+        assert!(strays.is_empty(), "glyphs outside {FAMILY}: {strays:?}");
+    }
+
+    #[test]
     fn snapped_row_keeps_its_glyphs_when_they_outgrow_the_line() {
         // A proportional face (what a half-installed family degraded to)
         // misfits every cell. Scaled up to 2.5×, the glyphs' ascent
@@ -4538,6 +4631,7 @@ mod tests {
         let mut fs = font_db(FAMILY).font_system();
         let shaper = RowShaper {
             family: FAMILY,
+            slant: italic_style(FAMILY),
             default_color: [255, 255, 255],
             cell_width: 12.0,
             font_size: 14.0,
@@ -4559,6 +4653,7 @@ mod tests {
     fn snap_shaper(fs: &mut FontSystem, snap: bool) -> RowShaper<'static> {
         RowShaper {
             family: SNAP_FAMILY,
+            slant: italic_style(SNAP_FAMILY),
             default_color: [255, 255, 255],
             cell_width: estimate_cell_width(fs, SNAP_FONT, SNAP_LINE, SNAP_FAMILY),
             font_size: SNAP_FONT,
