@@ -485,19 +485,21 @@ profile's `[http]` part (`_timeout_ms`, `_client_cert`, `_ca_cert`,
 
 ### `[http.providers]`
 
-The sidebar's providers checkbox ([http.md](http.md#providers)). Off
-while `valkey` or `prefix` is empty; the row says which. `url` is
-optional.
+The sidebar's providers checkbox ([http.md](http.md#providers)): `Enter`
+on a provider fills the body of your one runprovider request (`POST
+{{BASE}}/runprovider`, the request whose URL ends in `/runprovider`) in
+place. Off while `valkey` or `prefix` is empty; the row says which.
+The 5.8 `url` key is gone (the request's own URL is used); a document
+that still has it loads, the key ignored.
 
 | Key                | Type   | Default              | Effect |
 | ------------------ | ------ | -------------------- | ------ |
-| `url`              | string | `""`                 | Optional. The runprovider endpoint every new provider request posts to (`{{VAR}}` allowed, resolved at send). Empty: the URL of the `collection`'s template request - the first whose URL ends in `/runprovider` (any case, a trailing `/` ignored), else the first whose name contains `runprovider`, else its first request; with no request there, nothing is saved and the status says so |
-| `valkey`           | string | `""`                 | A Valkey connection alias (the Cloud tab's Valkey view: a `[manual]` connection, an `[aws]` cache of the profile, `profile`) or a `redis://` / `rediss://` URL |
+| `valkey`           | string | `""`                 | The Valkey connection: a `[manual]` connection's alias (the Cloud tab's Valkey view), an `[aws]` cache by its cache name, `profile`, or a `redis://` / `rediss://` URL. `profile` is the profile's own `VALKEY_URL` / `VALKEY_HOST`, not the Cloud tab's current connection; an ElastiCache entry is named by its cache name, the word before the host on its `[aws]` row. A profile without those keys says so and names its `[aws]` caches; an unknown name lists the connections there are |
 | `prefix`           | string | `""`                 | The key prefix the providers live under, e.g. `"adaptv2:dev:"` |
-| `schema_field`     | string | `"schema"`           | Where a provider's sample body is: the hash field (`HGET <prefix><name> schema`), else the key `<prefix><name>:schema` (then `<prefix><name>/schema`) |
-| `collection`       | string | `"providers"`        | The HTTP collection the provider requests are saved to |
-| `header`           | string | `"security_context"` | The collection-level header every provider request inherits, as `security_context: {{security_context}}` |
-| `security_context` | string | `""`                 | The shared security context: the value of `{{security_context}}` (copied to the providers collection's variable) |
+| `schema_field`     | string | `"schema"`           | Where a provider's schema is: the hash field (`HGET <prefix><name> schema`), else the key `<prefix><name>:schema` (then `<prefix><name>/schema`). A JSON Schema gives a generated sample; a plain sample body has its strings blanked |
+| `collection`       | string | `"providers"`        | The collection searched first for the runprovider request (after the open request tabs); every other collection is searched after it |
+| `header`           | string | `"security_context"` | The collection-level header the runprovider request inherits, as `security_context: {{security_context}}` |
+| `security_context` | string | `""`                 | The shared security context: the value of `{{security_context}}` (copied to the runprovider request's collection's variable) |
 
 The security context is a long JSON; keep it in a multi-line literal
 string, pasted in the Settings tab's raw mode (`R`) or `kludge config
@@ -505,9 +507,6 @@ edit`:
 
 ```toml
 [http.providers]
-# url is optional: leave it out to use the runprovider request already
-# in the providers collection.
-url = "{{BASE}}/runprovider"
 valkey = "adapt-dev"
 prefix = "adaptv2:dev:"
 security_context = '''

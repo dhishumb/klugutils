@@ -5815,6 +5815,8 @@ mod glyph_guard_tests {
             for (which, want) in [
                 ("off", "[ ] providers"),
                 ("list", "[x] providers  (3)"),
+                ("filter", "[x] providers  1 of 3  /add"),
+                ("delete", "delete  provider entry AddressValidation"),
                 ("unconfigured", "[ ] providers (set"),
             ] {
                 let tab = app.tab_mut(http).as_any_mut().unwrap();

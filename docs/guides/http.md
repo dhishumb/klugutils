@@ -160,72 +160,121 @@ a Vars sub-tab.)
 
 A checkbox row at the top of the Collections view lists the
 *providers* - APIs run through one `runprovider` endpoint as
-`{"input": {...}, "providername": "<name>"}` - read from Valkey, and
-saves each one you pick as a request to fill in. Configure it in
+`{"input": {...}, "providername": "<name>"}` - read from Valkey.
+`Enter` on one puts its body into **your one runprovider request**, in
+place: nothing is created, nothing is saved. Configure it in
 `[http.providers]` ([config.md](config.md#httpproviders)): `valkey` (a
-connection alias or a `redis://` URL) and `prefix`. Until both are set
-the row reads `[ ] providers (set [http.providers] valkey, prefix)`,
-naming the missing ones; a build without the Cloud addon reads `(needs
-the Cloud addon)`.
+connection) and `prefix`. Until both are set the row reads `[ ]
+providers (set [http.providers] valkey, prefix)`, naming the missing
+ones; a build without the Cloud addon reads `(needs the Cloud addon)`.
 
-**Where the URL comes from.** `url` is optional. Set, every new
-provider request posts to it. Empty, the URL is taken from a
-*template* request already in the providers collection (`collection`,
-default `providers`): the first request whose URL's last path segment
-is `runprovider` (any case, a trailing `/` ignored), else the first
-whose name contains `runprovider`, else the collection's first request.
-So putting your existing `runprovider` request into that collection is
-enough. With neither, `Enter` on a provider saves nothing (no
-collection is created, the row stays `[ ]`) and the status says
-`provider <name>: no URL - set [http.providers] url, or put the
-runprovider request in the providers collection first`. The new
-request's auth is `inherit`, so a token set on the collection or a
-folder applies; the template's own auth is not copied.
+**The runprovider request.** Make it once, an ordinary request in any
+collection: `POST {{BASE}}/runprovider`, the profile picking the
+environment through `{{BASE}}`. A provider's body goes into the first
+of:
+
+1. the request tab in front, when its URL's last path segment is
+   `runprovider` (any case; a trailing `/`, the query and the fragment
+   ignored);
+2. another open request tab with such a URL, in tab order (it comes to
+   the front);
+3. the first such request in the collection named `[http.providers]
+   collection` (default `providers`), when there is one;
+4. the first such request in any collection, collections in list order.
+
+(3) and (4) open it in a tab. Only a tab showing a saved request counts
+(the shared header goes on its collection). With none, nothing is read
+and the status says `provider <name>: no runprovider request open or in
+a collection - make one first (POST {{BASE}}/runprovider)`.
+
+`Enter` sets the body (JSON) and nothing else: the URL, method, auth,
+notes and name stay. The tab is marked modified (`+`), as a hand edit
+of the body is; `S` saves the request if you want that body kept on it.
 
 | Key | Does |
 | --- | --- |
 | `k` on the tree's first row | Up into the providers rows (`j` past the last goes back) |
-| `m` / `Enter` on `[ ] providers` | On: list `<prefix>*` on the connection, one row per provider; off: collapse (the collection stays) |
-| `Enter` / `l` / `o` on a provider | `[x]` (saved): open its request. `[ ]`: read its sample body, save a new request, open it |
-| `r` | List again |
+| `m` / `Enter` on `[ ] providers` | On: list `<prefix>*` on the connection, one row per provider; off: collapse |
+| `Enter` / `l` / `o` on a provider | Put its body into the runprovider request: its saved entry when it has one (`[x]`, no Valkey read), else a sample from its schema |
+| `s` on a provider | Save the runprovider request's current body as this provider's entry (`[x]`); also its own `security_context` header when it sets one |
+| `d` on a provider | Delete its entry: `y` deletes, any other key keeps it |
+| `/` | Filter the provider rows (any case, a substring); `Enter` keeps the filter, `Esc` clears it (also `Esc` on the rows while one is kept) |
+| `r` | List again (and read the entries again); the filter stays |
 
 A provider's name is the key's text after the prefix up to the next
 `:` or `/` (`adaptv2:dev:RepAvailability`,
 `adaptv2:dev:RepAvailability:schema` and `adaptv2:dev:RepAvailability/x`
-are all `RepAvailability`). `[x]` marks a provider the `providers`
-collection already has a request for: `Enter` opens it and reads
-nothing from Valkey.
+are all `RepAvailability`). While filtered the checkbox row reads `[x]
+providers  2 of 40  /rep`, and `j` / `k` move over the shown rows only.
 
-**The sample and the blank rule.** For a new one the tab asks `TYPE
-<prefix><name>`: a hash is read with `HGET <prefix><name> schema`,
-anything else with `GET <prefix><name>:schema` (then `/schema`;
-`[http.providers] schema_field` names the field). The text is JSON; its
-`input` object is the sample (or the whole object when there is none).
-The saved request is `POST <url>` (the URL above), a JSON body `{"input": <the sample>,
-"providername": "<name>"}` where **every string becomes `""`** and every
-number, bool, null, array and object keeps the sample's shape and order
-- the blanks are yours to fill. The sample itself goes into the
-request's Docs. The status says `provider <name>: N input field(s) to
-fill`; no schema saves an empty `input` (and says so); a schema that is
-not JSON is saved as the body text.
+**Entries.** An entry is a body you filled out once and reuse: `Enter`
+on a provider, fill the blanks in the body editor, `s` on the provider.
+It is kept in the `http/providers` table (one row per provider name:
+`{"v": 1, "name", "body", "header", "saved_at"}`), not in a collection,
+so the runprovider request stays one request. From then on `Enter` on
+that provider puts the entry's body back (status `provider <name>: body
+from the saved entry`) and its header: the entry's own
+`security_context` value is set on the request, or, when the entry has
+none, a request-level `security_context` header is removed so the
+collection's applies. `d` then `y` deletes the entry; the row goes back
+to `[ ]`.
 
-**The shared `security_context` header.** The `providers` collection
-(created on the first save, an ordinary collection: export it, run it,
-edit its requests) carries the collection-level header
-`security_context: {{security_context}}`, so every provider request
-sends it - nothing per request. `{{security_context}}` is a collection
-variable copied from `[http.providers] security_context` whenever the
+**The sample from the schema.** For a provider without an entry the tab
+asks `TYPE <prefix><name>`: a hash is read with `HGET <prefix><name>
+schema`, anything else with `GET <prefix><name>:schema` (then
+`/schema`; `[http.providers] schema_field` names the field). The value
+is a **JSON Schema** (an object with `$schema`, `type`, `properties`,
+`items`, `$ref`, `oneOf` / `anyOf` / `allOf`, `$defs` or `definitions`)
+and the body is a sample generated from it:
+
+- a `default`, else `examples[0]`, else `example`, else `const`, else
+  `enum[0]` is used as it is;
+- `$ref` resolves local references (`#/definitions/X`, `#/$defs/X`,
+  `#/components/schemas/X`, any JSON pointer); a remote or missing one
+  is `null`;
+- `allOf` merges its members (objects key by key, a later key wins),
+  `oneOf` / `anyOf` take their first;
+- `type` may be a list (`["string", "null"]` is a string); no `type`
+  with `properties` is an object, with `items` an array;
+- an object gets **every** property, in the schema's order (not only
+  `required`); an array one element; a string `""`, a number or integer
+  `0`, a boolean `false`;
+- a reference cycle stops at depth 12.
+
+A value that is JSON but not a schema is taken as a sample body, with
+every string blanked to `""` (numbers, bools, nulls, arrays and objects
+keep its shape and order). Either way, when the result has an `input`
+key (the schema described the whole body) its `input` is the input. The
+body is `{"input": <the sample>, "providername": "<name>"}`, and the
+status says `provider <name>: body from the schema (N fields; s saves it
+as the entry)`. No schema gives an empty `input` (`provider <name>: no
+schema under <prefix><name> - empty input`); a value that is not JSON is
+put in as text.
+
+**The shared `security_context` header.** The runprovider request's
+collection gets the collection-level header `security_context:
+{{security_context}}` (unless it has one of that name) and the
+collection variable `security_context`, copied from `[http.providers]
+security_context` on the first `Enter` and refreshed whenever the
 checkbox turns on and whenever the config changes (the config is the
-source; the copy lets `kludge http run providers` resolve it too, and
+source; the copy lets `kludge http run <collection>` resolve it too, and
 the headless runner reads the config when the copy is empty).
 security_context comes from [http.providers] security_context; to
 override for one request, set the header on the request: a
 `security_context` header on the request (a literal JSON, or another
-`{{var}}`) is saved with it and wins over the collection's
-(inheritance). The value is never drawn whole: not on a status line,
-the tree, the `{{var}}` hint (cut at 80 characters) or the chat context
+`{{var}}`) wins over the collection's (inheritance), and `s` keeps it
+in the entry. The value is never drawn whole: not on a status line, the
+tree, the `{{var}}` hint (cut at 80 characters) or the chat context
 (header values cut at 512); a request-history entry keeps the headers
 as sent, like any request.
+
+**When the list fails.** Errors are one line on the status row. `valkey
+= "profile"` means the profile's own `VALKEY_URL` / `VALKEY_HOST`, not
+the Cloud tab's current connection; a profile that sets neither says
+`valkey profile: the profile sets no VALKEY_URL / VALKEY_HOST; its [aws]
+caches are: orders, carts - name one of those in [http.providers]
+valkey`. An unknown name lists the connections there are (the stored
+`[manual]` aliases, then the `[aws]` cache names).
 
 ### Import
 
@@ -1526,6 +1575,7 @@ KV tables used (in `~/.kludge/kludge.db`):
 | Table              | Holds                                              |
 | ------------------ | -------------------------------------------------- |
 | `http/collections` | Per collection: `{ name, vars, auth, headers, folder_settings: { <folder>: { auth, headers, vars } }, folders, linked_path, requests: [{ folder, source_path, source_hash, asserts, examples, ... }] }` |
+| `http/providers` | Per provider (key = its name): `{ v: 1, name, body, header (the request's own security_context, or null), saved_at (unix s) }` - the providers checkbox's entries |
 | `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, request_name, collection, request, response: { status_text, headers, body_cut } }` (cap 1024) |
 | `http/history_body` | Per send (same key): the response body, cut at `[http] history_body_kb` |
 | `env/profiles`     | The profiles (shared; see [profiles.md](profiles.md)) |

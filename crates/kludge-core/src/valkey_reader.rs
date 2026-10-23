@@ -150,24 +150,55 @@ pub(crate) fn resolve_conn(
         return ValkeyConn::from_url("providers", c, ConnAuth::Manual)?.apply(env);
     }
     let name = c.to_ascii_lowercase();
+    let (own, shared) = elasticache::profile_caches(env);
+    let rows = elasticache::merge(&own, &shared);
+    // The `[aws]` caches by the name a user types (no `aws:` prefix).
+    let caches: Vec<&str> = rows
+        .iter()
+        .map(|r| r.id.strip_prefix(elasticache::AWS_ID).unwrap_or(&r.id))
+        .collect();
+    // `profile` is the profile's own VALKEY_URL / VALKEY_HOST, not the
+    // Cloud tab's current connection: say so before anything connects.
+    if name == connections::PROFILE_CONN
+        && env.get("VALKEY_URL").is_none()
+        && env.get("VALKEY_HOST").is_none()
+    {
+        return Err(format!(
+            "the profile sets no VALKEY_URL / VALKEY_HOST; its [aws] caches are: {} - name one of those in [http.providers] valkey",
+            or_none(&caches)
+        ));
+    }
     if let Some(r) = connections::resolve(env, conns, &name) {
         return r;
     }
-    let (own, shared) = elasticache::profile_caches(env);
     let id = if elasticache::is_aws_id(&name) {
         name.clone()
     } else {
         format!("{}{name}", elasticache::AWS_ID)
     };
-    match elasticache::merge(&own, &shared)
-        .iter()
-        .find(|r| r.id == id)
-    {
+    match rows.iter().find(|r| r.id == id) {
         Some(row) => check::aws_env(env, row),
-        None => Err(format!(
-            "no Valkey connection `{c}` in profile {} (the Cloud tab's Valkey view lists them)",
-            env.profile
-        )),
+        None => {
+            let known: Vec<&str> = conns
+                .iter()
+                .map(|c| c.name.as_str())
+                .chain(caches.iter().copied())
+                .collect();
+            Err(format!(
+                "no Valkey connection `{c}` in profile {} (the Cloud tab's Valkey view lists them); the connections are: {}",
+                env.profile,
+                or_none(&known)
+            ))
+        }
+    }
+}
+
+/// `names` joined for an error, or what to add when there are none.
+fn or_none(names: &[&str]) -> String {
+    if names.is_empty() {
+        "none - add one to ELASTICACHE_CACHES or a [manual] connection in the Cloud tab".into()
+    } else {
+        names.join(", ")
     }
 }
 
@@ -345,5 +376,51 @@ mod tests {
         );
         let e = wait(r.scan("redis://u:sekret@", "*")).unwrap_err();
         assert!(!e.contains("sekret"), "never the password: {e}");
+    }
+
+    /// `profile` with no VALKEY_URL / VALKEY_HOST in the profile names the
+    /// `[aws]` caches it could use instead, before anything connects; an
+    /// unknown alias lists the stored connections and the caches.
+    #[test]
+    fn the_profile_alias_without_keys_names_the_aws_caches() {
+        let rt = rt();
+        let (r, mock) = reader(&rt);
+        let e = wait(r.scan("profile", "*")).unwrap_err();
+        assert_eq!(
+            e,
+            "valkey profile: the profile sets no VALKEY_URL / VALKEY_HOST; its [aws] caches are: none - add one to ELASTICACHE_CACHES or a [manual] connection in the Cloud tab - name one of those in [http.providers] valkey"
+        );
+        // Two caches in `shared` (the Cloud tab's `[aws]` rows).
+        let store = EnvStore::new(r.kv.clone());
+        let mut shared = store
+            .load(kludge_storage::SHARED_PROFILE)
+            .unwrap()
+            .unwrap_or_else(|| kludge_storage::EnvProfile::new(kludge_storage::SHARED_PROFILE));
+        shared.set(
+            Section::Env,
+            elasticache::PROFILE_KEY,
+            "orders=orders-abc.serverless.use1.cache.amazonaws.com,clustercfg.carts.x1.use1.cache.amazonaws.com:6380",
+        );
+        store.save(&shared).unwrap();
+        let e = wait(r.scan("profile", "*")).unwrap_err();
+        assert_eq!(
+            e,
+            "valkey profile: the profile sets no VALKEY_URL / VALKEY_HOST; its [aws] caches are: orders, carts - name one of those in [http.providers] valkey"
+        );
+        assert!(mock.targets.lock().unwrap().is_empty(), "nothing connected");
+        let e = wait(r.scan("nope", "*")).unwrap_err();
+        assert!(
+            e.starts_with("valkey nope: no Valkey connection `nope`")
+                && e.ends_with("; the connections are: cache1, orders, carts"),
+            "{e}"
+        );
+
+        // A profile that sets VALKEY_URL: `profile` is that.
+        let mut dev = store.load("dev").unwrap().unwrap();
+        dev.set(Section::Env, "VALKEY_URL", "redis://own.local:6379");
+        store.save(&dev).unwrap();
+        wait(r.scan("profile", "adaptv2:qa:*")).unwrap();
+        let t = mock.targets.lock().unwrap().clone();
+        assert!(t.iter().all(|t| t.contains("own.local")), "{t:?}");
     }
 }

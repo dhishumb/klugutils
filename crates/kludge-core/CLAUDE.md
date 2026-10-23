@@ -1516,8 +1516,15 @@ hub's `CredCache` (`auth::source_in(env, ctx.cwd())`). The commands run
 on `hub.backends().kv` (the pool in the server; a `MockKv` in tests) on
 the shared runtime: `SCAN` pages of 1000 until done or 10 000 keys,
 `GET` / `HGET` (lossy UTF-8), `TYPE`. Errors are `valkey <conn>: <why>`,
-a URL's password masked. Test:
-`valkey_reader::tests::an_alias_or_a_url_resolves_and_an_unknown_alias_is_named`.
+a URL's password masked. `profile` with neither `VALKEY_URL` nor
+`VALKEY_HOST` in the profile is refused before anything connects: `the
+profile sets no VALKEY_URL / VALKEY_HOST; its [aws] caches are: <names>
+- name one of those in [http.providers] valkey` (the `merge(own,
+shared)` ids without `aws:`; `none - add one to ELASTICACHE_CACHES or a
+[manual] connection in the Cloud tab` when empty); an unknown alias ends
+`; the connections are: <stored aliases>, <cache names>`. Tests:
+`valkey_reader::tests::an_alias_or_a_url_resolves_and_an_unknown_alias_is_named`,
+`the_profile_alias_without_keys_names_the_aws_caches`.
 
 ## App tests run on a sandboxed session
 

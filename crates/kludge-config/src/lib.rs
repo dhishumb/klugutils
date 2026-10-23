@@ -118,40 +118,36 @@ impl Default for HttpConfig {
 }
 
 /// `[http.providers]` - the HTTP sidebar's providers checkbox: provider
-/// names and sample bodies read from Valkey, saved as requests to one
-/// `runprovider` endpoint. Off while `valkey` or `prefix` is empty; `url`
-/// is optional (empty = the URL of the collection's runprovider request).
+/// names and schemas read from Valkey; `Enter` on one fills the body of
+/// the one `runprovider` request in place. Off while `valkey` or `prefix`
+/// is empty. (A `url` key from 5.8.x is ignored: no `deny_unknown_fields`.)
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProvidersConfig {
-    /// The runprovider endpoint (`{{VAR}}` allowed, resolved at send).
-    /// Optional: empty takes the URL of the `collection`'s runprovider
-    /// request (its URL's last segment is `runprovider`, else its name
-    /// contains it, else the collection's first request); set, it wins.
-    pub url: String,
-    /// A Valkey connection alias (the Cloud tab's connections, the
-    /// profile's `[aws]` caches) or a bare `redis://` / `rediss://` URL.
+    /// A Valkey connection alias (a stored `[manual]` connection, an
+    /// `[aws]` cache by its cache name, or `profile` = the profile's own
+    /// `VALKEY_URL` / `VALKEY_HOST`) or a bare `redis://` / `rediss://` URL.
     pub valkey: String,
     /// The key prefix the providers live under (`adaptv2:dev:`).
     pub prefix: String,
-    /// The field (in a hash) or key suffix holding a provider's sample
-    /// request body.
+    /// The field (in a hash) or key suffix holding a provider's input
+    /// schema (a JSON Schema, or a sample body).
     pub schema_field: String,
-    /// The HTTP collection the provider requests are saved to.
+    /// The HTTP collection searched first for the `runprovider` request
+    /// (every other collection is searched after it).
     pub collection: String,
     /// The collection-level header every provider request inherits, as
     /// `<header>: {{<header>}}`.
     pub header: String,
-    /// The shared security context (a long JSON string): the `providers`
-    /// collection's variable `<header>`, so every provider request sends
-    /// it unless the request sets the header itself.
+    /// The shared security context (a long JSON string): the runprovider
+    /// request's collection's variable `<header>`, sent unless the request
+    /// sets the header itself.
     pub security_context: String,
 }
 
 impl Default for ProvidersConfig {
     fn default() -> Self {
         Self {
-            url: String::new(),
             valkey: String::new(),
             prefix: String::new(),
             schema_field: "schema".into(),
@@ -163,8 +159,7 @@ impl Default for ProvidersConfig {
 }
 
 impl ProvidersConfig {
-    /// The required keys still empty, in `valkey, prefix` order (`url` is
-    /// optional).
+    /// The required keys still empty, in `valkey, prefix` order.
     pub fn missing(&self) -> Vec<&'static str> {
         [("valkey", &self.valkey), ("prefix", &self.prefix)]
             .into_iter()
@@ -1836,31 +1831,30 @@ tree_start = "collapsed"
 history_body_kb = 256
 
 # The sidebar's [ ] providers checkbox: m on it lists the providers under
-# `prefix` on the Valkey connection `valkey`; Enter on one saves a request
-# to `url` in the `collection` collection, its body the provider's sample
-# (`schema_field`) with every string blanked. Off while valkey or prefix
-# is empty.
+# `prefix` on the Valkey connection `valkey`; Enter on one fills the body
+# of your one runprovider request (POST {{BASE}}/runprovider: the request
+# whose URL ends in /runprovider) in place - from the provider's saved
+# entry (s saves one, d deletes it), else a sample generated from its
+# schema (`schema_field`). Off while valkey or prefix is empty.
 [http.providers]
-# The runprovider endpoint ({{VAR}} allowed, resolved at send). Optional:
-# empty takes the URL of the runprovider request already in `collection`
-# (the request whose URL ends in /runprovider, else whose name contains
-# runprovider, else the collection's first request); set, it wins.
-url = ""
-# A Valkey connection alias (the Cloud tab's Valkey view, or an [aws] cache
-# of the profile) or a redis:// / rediss:// URL.
+# A Valkey connection: a [manual] connection's alias, an [aws] cache by its
+# cache name (the word before the host on its [aws] row in the Cloud tab),
+# or a redis:// / rediss:// URL. "profile" is the profile's own
+# VALKEY_URL / VALKEY_HOST, not the Cloud tab's current connection.
 valkey = ""
 # The key prefix the providers live under, e.g. "adaptv2:dev:".
 prefix = ""
 # The hash field (or `<prefix><name>:<field>` key) holding the sample body.
 schema_field = "schema"
-# The collection the provider requests are saved to.
+# The collection searched first for the runprovider request (then every
+# other collection).
 collection = "providers"
-# The collection-level header every provider request inherits, sent as
-# `security_context: {{security_context}}`; a request header of the same
-# name overrides it for that request.
+# The collection-level header the runprovider request inherits, sent as
+# `security_context: {{security_context}}`; a header of the same name on
+# the request overrides it (a provider's entry keeps its own).
 header = "security_context"
 # The shared security context: the value of {{security_context}} (the
-# providers collection's variable, refreshed from here). A long JSON fits
+# runprovider request's collection's variable, refreshed from here). A long JSON fits
 # in a multi-line literal string - paste it between the quotes, in the
 # Settings tab's raw mode or `kludge config edit`:
 #   security_context = '''{"user": "...", "entitlements": [...]}'''
@@ -2562,12 +2556,15 @@ mod tests {
         let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
         assert_eq!(shipped.http.providers, d, "DEFAULT_TOML = the struct");
         assert_eq!(d.missing(), vec!["valkey", "prefix"]);
-        let no_url = ProvidersConfig {
+        let set = ProvidersConfig {
             valkey: "dev".into(),
             prefix: "adaptv2:dev:".into(),
             ..d.clone()
         };
-        assert!(no_url.missing().is_empty(), "url is optional");
+        assert!(
+            set.missing().is_empty(),
+            "valkey and prefix are all it needs"
+        );
         assert_eq!(
             (d.schema_field.as_str(), d.collection.as_str()),
             ("schema", "providers")
@@ -2576,10 +2573,22 @@ mod tests {
         // An older document without the table loads.
         let cfg: Config = toml::from_str("[http]\nhistory_body_kb = 8\n").unwrap();
         assert_eq!(cfg.http.providers, d);
+        // A 5.8.x document with `url` still parses (the key is ignored).
         let cfg: Config = toml::from_str(
             "[http.providers]\nurl = \"{{BASE}}/runprovider\"\nvalkey = \"dev\"\nprefix = \"adaptv2:dev:\"\n",
         )
         .unwrap();
+        let (old, _) = Config::from_toml_str(
+            "[http.providers]\nurl = \"x\"\nvalkey = \"dev\"\nprefix = \"p:\"\n",
+        )
+        .expect("an old document with url loads");
+        assert_eq!(
+            (
+                old.http.providers.valkey.as_str(),
+                old.http.providers.prefix.as_str()
+            ),
+            ("dev", "p:")
+        );
         let p = &cfg.http.providers;
         assert!(p.missing().is_empty());
         assert_eq!(p.prefix, "adaptv2:dev:");

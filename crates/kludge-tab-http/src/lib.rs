@@ -979,6 +979,9 @@ enum Prompt {
     Run(TreeTarget),
     /// `X` in the Cookies view: empty the jar (y / n).
     ClearJar,
+    /// `d` on a provider row: delete its saved entry (`y`; any other key
+    /// cancels).
+    ProviderDelete(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1701,6 +1704,7 @@ impl HttpTab {
         };
         t.fold_all(false);
         t.sidebar_cursor = 0;
+        t.load_provider_entries();
         t.restore_strip();
         t
     }
@@ -2231,6 +2235,9 @@ impl HttpTab {
         if self.prompt.is_some() {
             return ("Here: prompt", HttpHere::State);
         }
+        if self.providers_typing() {
+            return ("Here: providers filter", HttpHere::State);
+        }
         if self.body_edit.is_some() {
             return ("Here: body editor", HttpHere::Table(HTTP_BODY_EDIT_HERE));
         }
@@ -2689,6 +2696,7 @@ impl HttpTab {
             Prompt::CloseTab => self.close_tab_now(),
             Prompt::Run(t) => self.start_run(t),
             Prompt::ClearJar => self.clear_jar(),
+            Prompt::ProviderDelete(name) => self.delete_provider_entry(&name),
         }
     }
 
@@ -2712,6 +2720,11 @@ impl HttpTab {
 
         if self.prompt.is_some() {
             self.handle_prompt_key(key.code);
+            return;
+        }
+
+        if self.providers_typing() {
+            self.providers_query_key(key.code);
             return;
         }
 
@@ -4290,6 +4303,10 @@ impl HttpTab {
                 KeyCode::Enter => self.submit_prompt(),
                 _ => {}
             },
+            Prompt::ProviderDelete(_) => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
+                _ => self.prompt = None,
+            },
             Prompt::Run(t) if code == KeyCode::Char('o') => {
                 let t = t.clone();
                 self.prompt = None;
@@ -5193,6 +5210,21 @@ impl HttpTab {
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]),
+                Prompt::ProviderDelete(name) => Line::from(vec![
+                    Span::styled(
+                        " delete ",
+                        Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("provider entry {}", providers::cut(name, 60)),
+                        Style::default().fg(Color::LightRed).bold(),
+                    ),
+                    Span::styled(
+                        " ? (y deletes, any other key keeps it) ",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
                 Prompt::ClearJar => Line::from(vec![
                     Span::styled(
                         " clear jar ",
@@ -5281,6 +5313,7 @@ impl Tab for HttpTab {
             || self.body_edit.is_some()
             || self.resp_captures()
             || self.prompt.is_some()
+            || self.providers_typing()
             || self.tree.captures()
             || self.coll_vars_capture()
             || self.prof_raw.is_some()
@@ -5302,6 +5335,7 @@ impl Tab for HttpTab {
         let typing = self.edit_target.is_some()
             || self.body_edit.is_some()
             || self.prompt.is_some()
+            || self.providers_typing()
             || self.history_open
             || self.tree.captures()
             || self.coll_vars_capture()
@@ -5583,6 +5617,12 @@ impl Tab for HttpTab {
                 ws.input.push_str(&kludge_tab_api::paste_line(text));
                 return;
             }
+            // The providers `/` filter being typed.
+            if let Some(q) = self.providers.query.as_mut() {
+                q.push_str(&kludge_tab_api::paste_line(text));
+                self.providers.refilter();
+                return;
+            }
             // The name prompts (new request / collection / env).
             if let Some(
                 Prompt::NewRequest(buf) | Prompt::NewCollection(buf) | Prompt::NewEnv(buf),
@@ -5611,12 +5651,16 @@ impl Tab for HttpTab {
         if self.history_open {
             return kludge_tab_api::here_hints(HTTP_HISTORY_HERE);
         }
+        if self.providers_typing() && self.prompt.is_none() {
+            return providers::HTTP_PROVIDERS_FILTER_HINTS.to_vec();
+        }
         if self.prompt.is_some() {
             return match self.prompt.as_ref().unwrap() {
                 Prompt::Run(_) => vec![("y", "run"), ("o", "options"), ("n/Esc", "cancel")],
                 Prompt::TreeDelete(_) | Prompt::CloseTab | Prompt::ClearJar => {
                     vec![("y/n", "confirm/cancel")]
                 }
+                Prompt::ProviderDelete(_) => vec![("y", "delete"), ("any other key", "cancel")],
                 _ => vec![("Enter", "submit"), ("Esc", "cancel")],
             };
         }

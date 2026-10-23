@@ -26,6 +26,9 @@ underneath.
   configs' refreshed ones (`manual:<sha256>`). Masked in the DB view.
   Expired rows are pruned (a refresh token's row keeps only that). See
   [Auth](#auth).
+- `http/providers` - the providers checkbox's entries, one row per
+  provider (key = its name): `{v: 1, name, body, header, saved_at}`. See
+  [Providers](#providers-providersrs-httpproviders).
 - `http/tabs` — the request strip, one row per session directory (key =
   `SessionCtx::cwd`): each tab's request by `(collection, folder, name)`,
   its working copy when dirty (or when it has no request), its sub-tabs,
@@ -1139,17 +1142,61 @@ glyph guard: `http:docs-subtab`, `http:vars-subtab`,
 
 A block above the collections tree, its own cursor
 (`ProvidersState::cursor`: `Some(0)` the `[ ] providers` row, `Some(i +
-1)` provider `i`, `None` = the tree has it). Hooked in three places:
+1)` shown row `i`, `None` = the tree has it). Hooked in four places:
 `tree_key` hands every key to `providers_key` while the block has the
 cursor (it returns `false` only for the area / global keys `] [ } { x s
-S A E H L C Y '` `Esc` `Tab`), and `k` on the tree's first row (any
-`j`/`k` on an empty tree) moves up into it; `render_sidebar` draws it
-first (`render_providers`, the children at most half the sidebar,
-scrolled) and dims the tree's highlight while the block has the cursor;
-`poll` merges its replies (`poll_providers`). Keys: `m` / `Enter` on the
-providers row toggle, `r` (`R` too) lists again, `Enter` / `l` / `o` on
-a provider opens its saved request or reads its schema and saves one.
+S A E H L C Y '` `Esc` `Tab` - `s` on a provider row and `Esc` with a
+kept filter are the block's), and `k` on the tree's first row (any
+`j`/`k` on an empty tree) moves up into it; `handle_key_inner` gives
+every key to `providers_query_key` while the `/` filter is typed
+(`providers_typing`, also in `captures_input` / `allows_leader`'s typing
+set, `here` = `Here: providers filter`, `hints` =
+`HTTP_PROVIDERS_FILTER_HINTS`; a paste goes into the query);
+`render_sidebar` draws it first (`render_providers`, the children at
+most half the sidebar, scrolled) and dims the tree's highlight while the
+block has the cursor; `poll` merges its replies (`poll_providers`).
 State is per session (the tab).
+
+Keys: `m` / `Enter` on the providers row toggle; `r` (`R` too) lists
+again and re-reads the entries, the filter kept; `/` (block open) types
+the filter - `ProvidersState::query`, every key text, `Enter` keeps it
+(`filter`), `Esc` clears both; `refilter` recomputes `shown` (indexes
+into `names`, case-insensitive substring) and clamps the cursor, so `j`
+/ `k` move over the shown rows only; the head row reads `[x] providers
+<shown> of <total>  /<q>` (the cursor mark at its end while typing).
+On a provider row: `Enter` / `l` / `o` fill (`open_provider`), `s` saves
+the entry (`save_provider_entry`), `d` asks `Prompt::ProviderDelete(name)`
+(the footer ` delete  provider entry <name> ? (y deletes, any other key
+keeps it)`; `y` / `Y` -> `delete_provider_entry`, any other key cancels).
+
+**The target** (`find_provider_target` -> `Target::{Slot(i), Saved(col,
+req)}`, `provider_target(name)` brings it to the front): the active tab
+when it shows a saved request whose live URL `is_runprovider` (last path
+segment `runprovider`, any case, trailing `/`, query, fragment
+ignored); else another open tab's (tab order, `switch_slot`); else the
+first such request of `providers_col()` (`[http.providers] collection`,
+any case); else of any collection in list order (both
+`open_request_tab`). A tab without a saved request never counts (the
+header goes on its collection). None: `provider <name>: no runprovider
+request open or in a collection - make one first (POST
+{{BASE}}/runprovider)`, checked before any Valkey read and again when
+the schema read lands (`fill_from_schema`). Nothing is ever created or
+saved: `apply_provider_body(col, body, HeaderSet)` runs
+`provider_setup(col)` on the target's collection (saved only on a
+change), sets `body` / `body_kind = Json`, the request's own `<header>`
+per `HeaderSet::{Keep, Set(v), Remove}`, and sets `dirty` +
+`strip_touched` when anything changed (a hand edit's rule). URL,
+method, auth, notes and name are never touched.
+
+**Entries** (`TREE_PROVIDERS` = `http/providers`, key = the name,
+`ProviderEntry { v: 1, name, body, header: Option<String>, saved_at }`,
+serde defaults): `load_entries` at `HttpTab::new` and on every listing;
+`[x]` = an entry. `Enter` with one: its body, `HeaderSet::Set(header)` or
+`Remove` when `None`, no Valkey read, status `provider <name>: body from
+the saved entry`. `s`: the target's body and its own enabled `<header>`
+value (the active tab's live fields, another slot's, or the saved
+request's - `s` opens nothing), status `provider <name>: entry saved (N
+bytes)`.
 
 Valkey goes through `kludge_tab_api::ValkeyReader` (`with_valkey`;
 kludge-core's `CloudValkeyReader` behind `tab-cloud`, none in the slim
@@ -1158,53 +1205,62 @@ profile)` before each call. Listing: one `scan(valkey, "<prefix>*")`,
 names by `provider_names` (after the prefix, up to `:` / `/`, deduped,
 sorted any case). Schema: `key_type` -> `hash`: `read(base,
 Some(schema_field))`; else `read(base:field)`, then `read(base/field)`
-(`SchemaRead` / `Step`). `body_from_schema`: `json::value_range(..,
-input)` when that is an object, else the whole text; `blank_strings`
-rewrites every string *value* to `""` in the source text (keys, order,
-numbers kept - no `serde_json::Value` round trip, which would re-sort);
-body = `json::pretty({"input": .., "providername": ..})`; the sample
-(pretty) goes to `SavedRequest::notes` (Docs). `save_provider` creates
-the collection on the first save. The URL (`provider_url`):
-`[http.providers] url` when set (it wins), else `template_url(collection)`
-over the providers collection - the first request whose URL's last path
-segment is `runprovider` (any case; trailing `/`, query and fragment
-ignored), else the first whose name contains `runprovider`, else the
-first request; requests with a blank URL are skipped. No URL: nothing is
-read (`open_provider` checks before the Valkey reads) or saved / created
-(`save_provider` checks again), status `provider <name>: no URL - set
-[http.providers] url, or put the runprovider request in the <collection>
-collection first`. The new request's auth kind is `Inherit` (set
-explicitly: `blank_request` gives `None`, which inherits nothing); the
-template's auth is not copied. The headless runner never reads `url`: it
-sends the saved requests as they are.
+(`SchemaRead` / `Step`). `body_from_schema(name, schema) -> (body,
+leaves, Filled::{Schema, Sample, Text, Empty})`: parsed into
+`schema::Json` (an order-keeping value: this crate's `serde_json` has
+no `preserve_order`, and turning it on would re-order every crate's
+`Map` through feature unification); `schema::is_json_schema` (an object
+with `$schema type properties items $ref oneOf anyOf allOf $defs
+definitions`, each holding what a schema holds there: `"type":
+"equity"` is not one) -> `schema::sample`, else `blank_strings` on the
+text (every string value `""`, keys / order / numbers kept); a result
+with an `input` key gives its `input`; body = `json::pretty({"input":
+.., "providername": ..})`. `schema::sample` per node: `default` /
+`examples[0]` / `example` / `const` / `enum[0]`; local `$ref` (any JSON
+pointer, `~0` / `~1`; unresolvable -> null); `allOf` merged (objects key
+by key, later wins in place, else the first); first of `oneOf` /
+`anyOf`; `type` string or array (first non-`null`), no `type` with
+`properties` = object, `items` = array; every property in order, one
+array element (a tuple's first), `"" 0 false null`; `DEPTH` 12 caps a
+cycle (`{}` / `[]` / null). Status `provider <name>: body from the schema
+(N fields; s saves it as the entry)` / `no <field> under <prefix><name>
+- empty input` / `<field> is not JSON - put in as text`.
 
 The shared header: `provider_setup(col)` gives the collection the
 header `<header>: {{<header>}}` (unless it has one) and the variable
 `<header>` = `[http.providers] security_context`;
 `sync_providers_collection` runs it from `config_changed`
-(`providers_config`) and on every toggle-on, writing only on a change.
-The headless runner (`HeadlessRun::providers`, set by `kludge http run`
-from the config) fills the variable in memory when the row's copy is
-empty (`providers_fill_headless`). A request's own header wins
-(`inherit::effective`). Never drawn whole: `cut` (80 in the `{{var}}`
-hover, 512 per header value in `chat_context`).
+(`providers_config`) and on every toggle-on over `provider_cols()` (the
+collections carrying `<header>: {{<header>}}`), writing only on a
+change. The headless runner (`HeadlessRun::providers`, set by `kludge
+http run` from the config) fills the variable in memory when the row's
+copy is empty (`providers_fill_headless`, over `provider_cols()` and
+`providers_col()`). A request's own header wins (`inherit::effective`).
+Never drawn whole: `cut` (80 in the `{{var}}` hover, 512 per header
+value in `chat_context`).
 
 Tests (`providers_tests.rs`, `MockValkeyReader`):
 `names_come_from_the_three_key_shapes`,
-`blanking_keeps_keys_order_and_non_strings` (the getMarketMovers
-example: seven strings), `unconfigured_or_without_the_cloud_addon_the_row_is_inert`,
-`m_lists_once_with_saved_marks_and_r_lists_again`,
-`enter_reads_the_schema_saves_the_blanked_request_and_opens_it` (hash /
-`:schema` / `/schema`), `a_missing_schema_saves_an_empty_input_and_errors_are_one_line`,
+`a_sample_still_blanks_and_a_json_schema_gives_a_sample`,
+`the_runprovider_url_is_its_last_segment`,
+`unconfigured_or_without_the_cloud_addon_the_row_is_inert`,
+`enter_fills_the_runprovider_request_in_front_in_place` (hash /
+`:schema` / `/schema`; no request added, nothing saved, the tab marked
+modified, the header + variable on its collection),
+`the_target_is_opened_found_anywhere_or_named`,
+`s_saves_the_entry_enter_fills_from_it_and_d_deletes_it`,
+`slash_filters_the_provider_rows`,
+`m_lists_once_with_entry_marks_and_r_lists_again`,
+`a_missing_schema_gives_an_empty_input_and_errors_are_one_line`,
+`a_json_schema_field_gives_a_sample_in_the_request`,
 `the_config_keeps_the_shared_variable_and_a_request_header_wins`,
 `the_headless_runner_sends_the_shared_header`,
-`the_here_table_and_help_name_the_override`,
+`the_here_table_and_help_name_the_keys_and_the_override`,
 `a_long_context_is_never_drawn_whole`,
-`template_url_picks_the_runprovider_request`,
-`an_empty_url_takes_the_collections_runprovider_request`,
-`an_empty_url_and_no_template_saves_nothing`,
-`a_configured_url_wins_over_the_template`,
-`only_valkey_and_prefix_are_required`; probe
+`only_valkey_and_prefix_are_required`; `providers/schema_tests.rs`
+(every sample rule, a realistic schema, a self-referencing `$ref`,
+`is_json_schema`, `Json` order and leaves); probe
 `probe_long_context_render_and_poll` (`#[ignore]`). kludge-core's glyph
 guard: `http:providers-off`, `http:providers-list`,
+`http:providers-filter`, `http:providers-delete`,
 `http:providers-unconfigured` (`show_providers_sample`).

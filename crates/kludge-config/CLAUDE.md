@@ -118,13 +118,16 @@ no-op.
   Read through `Tab::config_changed` (kludge-core calls it once when it
   builds the tab). `[http.providers]` (`ProvidersConfig`, all serde
   defaults so an older document loads): `valkey`, `prefix` (the
-  checkbox is off while either is empty: `missing()`), `url` (optional:
-  empty = the URL of the providers collection's runprovider request,
-  `kludge-tab-http` `template_url`; set, it wins), `schema_field`
-  (`"schema"`), `collection` (`"providers"`), `header`
-  (`"security_context"`), `security_context` (`""`, a long JSON in a
-  `'''` literal). Test `http_providers_default_off_and_parse`
-  (struct = `DEFAULT_TOML`).
+  checkbox is off while either is empty: `missing()`; `valkey =
+  "profile"` is the profile's own `VALKEY_URL` / `VALKEY_HOST`, an
+  `[aws]` cache is named by its cache name), `schema_field`
+  (`"schema"`), `collection` (`"providers"`: searched first for the
+  runprovider request), `header` (`"security_context"`),
+  `security_context` (`""`, a long JSON in a `'''` literal). `url` was
+  removed after 5.8.2 (the runprovider request's own URL is used); no
+  `deny_unknown_fields`, so a document with it still loads. Test
+  `http_providers_default_off_and_parse` (struct = `DEFAULT_TOML`, an old
+  `url = "x"` document parses).
 - `[notes]` (`NotesConfig`) — `vault` (default empty = off): a folder
   every note is also kept in as `<vault>/<category>/<slug>.md`, synced
   both ways by one worker per folder (a relative path is against the

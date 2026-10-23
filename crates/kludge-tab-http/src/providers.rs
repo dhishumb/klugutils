@@ -1,12 +1,11 @@
 //! The sidebar's providers checkbox (`[http.providers]`): provider names
-//! read from Valkey, each saved as a request to the one `runprovider`
-//! endpoint.
+//! read from Valkey; `Enter` on one fills the body of the one
+//! `runprovider` request in place.
 //!
 //! ```text
 //! +- Collections | Profiles --------+
-//! | [x] providers  (3)              |
+//! | [x] providers  2 of 3  /add     |
 //! |   [x] AddressValidation         |
-//! |   [ ] RepAvailability           |
 //! |   [ ] getMarketMovers           |
 //! | + api  (4)                      |
 //! ```
@@ -16,34 +15,42 @@
 //! first row goes up into it, `j` past its last row comes back. `m` /
 //! `Enter` on the providers row toggles it; on lists the keys
 //! (`SCAN <prefix>*` through the session's [`ValkeyReader`]), one child row
-//! per provider name - the text after the prefix up to the next `:` or `/`
-//! - marked `[x]` when the `providers` collection has a request of that
-//! name. `r` (or `R`) lists again. `Enter` on an unsaved provider reads its
-//! sample body (`TYPE <prefix><name>`: a hash -> `HGET .. <schema_field>`,
-//! else `GET <prefix><name>:<schema_field>`, then `/<schema_field>`) and
-//! saves a `POST <url>` request whose body is `{"input": <the sample with
-//! every string blanked>, "providername": "<name>"}`, then opens it; on a
-//! saved one it opens the request without reading Valkey. `<url>` is
-//! `[http.providers] url`, or, when that is empty, the URL of the
-//! collection's runprovider request (`template_url`); with neither,
-//! nothing is read or saved and the status line says so.
+//! per provider name (the text after the prefix up to the next `:` or
+//! `/`), marked `[x]` when the provider has a saved entry
+//! (`http/providers`). `r` lists again; `/` narrows the rows.
 //!
-//! The shared header: the `providers` collection carries a collection-level
+//! **The target** is the one runprovider request (`provider_target`): the
+//! request tab in front when its URL's last path segment is `runprovider`,
+//! else another open tab's, else the first such request of the
+//! `[http.providers] collection` collection, else of any collection (then
+//! opened in a tab). `Enter` on a provider puts a body into it - the
+//! provider's saved entry, else a sample generated from its schema
+//! (`TYPE <prefix><name>`: a hash -> `HGET .. <schema_field>`, else `GET
+//! <prefix><name>:<schema_field>`, then `/<schema_field>`; the sample by
+//! [`schema::sample`]) - and marks the tab modified, like a hand edit. No
+//! request is created or saved; `s` saves the target's body as the
+//! provider's entry, `d` deletes the entry.
+//!
+//! The shared header: the target's collection carries a collection-level
 //! header `<header>: {{<header>}}` and a collection variable `<header>`
 //! whose value is `[http.providers] security_context` (the config is the
 //! source: the copy on the row is refreshed on `config_changed` and on
 //! every toggle-on, so the headless runner resolves it too). A request
-//! overrides it by setting the same header itself (inheritance: the
-//! request's wins). The value never reaches a status line.
+//! overrides it by setting the same header itself (an entry keeps that
+//! override). The value never reaches a status line.
 //!
 //! The listing and the reads run on the reader's worker; `poll` merges
 //! them (`poll_providers`), never `render`.
 
+mod schema;
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use kludge_config::ProvidersConfig;
+use kludge_storage::KvStore;
 use kludge_tab_api::valkey::{Reply, ValkeyReader};
 use kludge_tab_api::{HelpSection, HereKey};
 use ratatui::{
@@ -53,15 +60,21 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use serde::{Deserialize, Serialize};
 
-use crate::{BodyKind, HttpTab, KvPair, Pane, StatusKind};
+use crate::{BodyKind, HttpTab, KvPair, Pane, Prompt, SidebarRef, StatusKind};
+
+use schema::Json;
+
+/// The saved provider entries: one row per provider (key = its name).
+pub(crate) const TREE_PROVIDERS: &str = "http/providers";
 
 /// The `?` Here table while the providers block has the cursor.
 pub(crate) const HTTP_PROVIDERS_HERE: &[HereKey] = &[
     (
         "j / k",
         "move",
-        "Rows of the providers list; k on the tree's first row comes up here, j past the last goes back",
+        "Rows of the providers list (the shown ones); k on the tree's first row comes up here, j past the last goes back",
     ),
     (
         "m / Enter",
@@ -70,13 +83,28 @@ pub(crate) const HTTP_PROVIDERS_HERE: &[HereKey] = &[
     ),
     (
         "Enter / l / o",
-        "open / save",
-        "A provider: open its saved request, or read its sample body from Valkey and save a new request (strings blanked) to fill in",
+        "fill",
+        "A provider: put its body into the runprovider request (the tab in front, another open tab, or the first in a collection) - its saved entry, else a sample from its schema; the tab is marked modified, nothing is saved",
+    ),
+    (
+        "s",
+        "save entry",
+        "Save the runprovider request's current body (and its own security_context header) as this provider's entry: [x]",
+    ),
+    (
+        "d",
+        "delete entry",
+        "Delete this provider's saved entry (y confirms)",
+    ),
+    (
+        "/",
+        "filter",
+        "Narrow the provider rows (any case); Enter keeps the filter, Esc clears it",
     ),
     (
         "r",
         "list again",
-        "Read the provider keys from Valkey again",
+        "Read the provider keys from Valkey (and the saved entries) again; the filter stays",
     ),
     (
         "security_context",
@@ -86,12 +114,55 @@ pub(crate) const HTTP_PROVIDERS_HERE: &[HereKey] = &[
     ("] / [", "area", "Leave the sidebar"),
 ];
 
+/// The Here rows while the `/` filter is typed.
+pub(crate) const HTTP_PROVIDERS_FILTER_HINTS: &[(&str, &str)] = &[
+    ("type", "narrow the rows"),
+    ("Enter", "keep the filter"),
+    ("Esc", "clear the filter"),
+];
+
 /// Keys the providers block hands on to the tab: the area keys (`] [`),
-/// the request tabs (`} { x`), send / save (`s S`), new collection (`A`),
-/// the sidebar views (`H L E C`), the URL yank (`Y`) and history (`'`).
+/// the request tabs (`} { x`), send / save (`s S`; `s` on a provider row
+/// is the block's), new collection (`A`), the sidebar views (`H L E C`),
+/// the URL yank (`Y`) and history (`'`).
 const PASS_KEYS: &str = "][}{xsSAHLECY'";
 
-/// A provider's sample body, being read.
+/// A provider's saved body (`http/providers`, key = the name).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProviderEntry {
+    #[serde(default = "entry_version")]
+    pub(crate) v: u32,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) body: String,
+    /// The request's own `<header>` value when it set one; `None` = the
+    /// collection's applies.
+    #[serde(default)]
+    pub(crate) header: Option<String>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub(crate) saved_at: u64,
+}
+
+fn entry_version() -> u32 {
+    1
+}
+
+/// Every saved entry, by name; a row that does not parse is skipped.
+pub(crate) fn load_entries(kv: &dyn KvStore) -> BTreeMap<String, ProviderEntry> {
+    kv.iter(TREE_PROVIDERS, 0, usize::MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let e: ProviderEntry = serde_json::from_slice(&v).ok()?;
+            let key = String::from_utf8(k).ok()?;
+            Some((key, e))
+        })
+        .collect()
+}
+
+/// A provider's schema, being read.
 struct SchemaRead {
     name: String,
     /// `<prefix><name>`.
@@ -120,11 +191,19 @@ enum Step {
 pub(crate) struct ProvidersState {
     /// The checkbox.
     pub(crate) on: bool,
-    /// `Some(0)` = the providers row, `Some(i + 1)` = provider `i`; `None`
-    /// = the collections tree has the cursor.
+    /// `Some(0)` = the providers row, `Some(i + 1)` = shown row `i`;
+    /// `None` = the collections tree has the cursor.
     pub(crate) cursor: Option<usize>,
     /// The provider names of the last listing, sorted.
     pub(crate) names: Vec<String>,
+    /// Indexes into `names` of the rows shown (the filter's).
+    pub(crate) shown: Vec<usize>,
+    /// The kept `/` filter.
+    pub(crate) filter: String,
+    /// The `/` filter being typed.
+    pub(crate) query: Option<String>,
+    /// The saved entries, by provider name.
+    pub(crate) entries: BTreeMap<String, ProviderEntry>,
     pub(crate) cfg: ProvidersConfig,
     pub(crate) reader: Option<Arc<dyn ValkeyReader>>,
     listing: Option<Reply<Vec<String>>>,
@@ -134,9 +213,41 @@ pub(crate) struct ProvidersState {
 }
 
 impl ProvidersState {
-    /// Rows in the block: the providers row, then (on) one per provider.
+    /// Rows in the block: the providers row, then (on) one per shown
+    /// provider.
     fn rows(&self) -> usize {
-        1 + if self.on { self.names.len() } else { 0 }
+        1 + if self.on { self.shown.len() } else { 0 }
+    }
+
+    /// What narrows the rows: the query being typed, else the kept filter.
+    fn needle(&self) -> &str {
+        self.query.as_deref().unwrap_or(&self.filter)
+    }
+
+    /// The name on shown row `i`.
+    fn shown_name(&self, i: usize) -> Option<&str> {
+        self.shown
+            .get(i)
+            .and_then(|&n| self.names.get(n))
+            .map(String::as_str)
+    }
+
+    /// Recompute the shown rows (case-insensitive substring) and keep the
+    /// cursor on a row.
+    pub(crate) fn refilter(&mut self) {
+        let needle = self.needle().to_lowercase();
+        self.shown = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| needle.is_empty() || n.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        self.top = 0;
+        let last = self.rows() - 1;
+        if let Some(c) = self.cursor {
+            self.cursor = Some(c.min(last));
+        }
     }
 }
 
@@ -196,52 +307,61 @@ pub(crate) fn blank_strings(src: &str) -> (String, usize) {
     (out, n)
 }
 
-/// The request body for provider `name` from its schema text: `(body,
-/// sample for the docs, blanked string count, whether it was JSON)`.
-pub(crate) fn body_from_schema(name: &str, schema: Option<&str>) -> (String, String, usize, bool) {
-    let quoted = serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""));
-    let Some(text) = schema.map(str::trim) else {
-        let body = format!("{{\"input\": {{}}, \"providername\": {quoted}}}");
-        return (pretty(&body), String::new(), 0, true);
-    };
-    if crate::json::error_at(text).is_some() {
-        return (text.to_string(), text.to_string(), 0, false);
-    }
-    let input = match crate::json::value_range(text, &[crate::asserts::Seg::Key("input".into())]) {
-        Some((s, e)) if text[s..e].starts_with('{') => &text[s..e],
-        _ => text,
-    };
-    let (blank, n) = blank_strings(input);
-    let body = format!("{{\"input\": {blank}, \"providername\": {quoted}}}");
-    (pretty(&body), pretty(input), n, true)
+/// Where a provider's body came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Filled {
+    /// A JSON Schema's sample.
+    Schema,
+    /// A sample body with its strings blanked.
+    Sample,
+    /// Not JSON: the text as it is.
+    Text,
+    /// No schema: an empty input.
+    Empty,
 }
 
-/// The URL of `collection`'s template request, for a provider request when
-/// `[http.providers] url` is empty: the first request whose URL's last
-/// path segment is `runprovider` (any case, a trailing `/`, query and
-/// fragment ignored), else the first whose name contains `runprovider`
-/// (any case), else the first request. Requests with a blank URL are
-/// skipped; `None` when no request has one.
-pub(crate) fn template_url(collection: &crate::Collection) -> Option<String> {
-    let with_url = || {
-        collection
-            .requests
-            .iter()
-            .filter(|r| !r.url.trim().is_empty())
+/// The request body for provider `name` from its schema text: `(body,
+/// the leaf values in its input, where it came from)`. A JSON Schema gives
+/// [`schema::sample`]; other JSON is a sample with every string blanked.
+/// When that is an object with an `input` key, its `input` is the input;
+/// the body is `{"input": <input>, "providername": "<name>"}`, pretty.
+pub(crate) fn body_from_schema(name: &str, schema: Option<&str>) -> (String, usize, Filled) {
+    let Some(text) = schema.map(str::trim) else {
+        return (body_of(name, Json::Obj(Vec::new())), 0, Filled::Empty);
     };
-    let last_segment = |url: &str| {
-        let path = url.trim().split(['?', '#']).next().unwrap_or("");
-        path.trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_lowercase()
+    let Some(parsed) = Json::parse(text) else {
+        return (text.to_string(), 0, Filled::Text);
     };
-    with_url()
-        .find(|r| last_segment(&r.url) == "runprovider")
-        .or_else(|| with_url().find(|r| r.name.to_lowercase().contains("runprovider")))
-        .or_else(|| with_url().next())
-        .map(|r| r.url.trim().to_string())
+    let (value, filled) = if schema::is_json_schema(&parsed) {
+        (schema::sample(&parsed), Filled::Schema)
+    } else {
+        let (blank, _) = blank_strings(text);
+        (Json::parse(&blank).unwrap_or(parsed), Filled::Sample)
+    };
+    let input = match value.get("input") {
+        Some(i) => i.clone(),
+        None => value,
+    };
+    let n = input.leaves();
+    (body_of(name, input), n, filled)
+}
+
+fn body_of(name: &str, input: Json) -> String {
+    let body = Json::Obj(vec![
+        ("input".into(), input),
+        ("providername".into(), Json::Str(name.to_string())),
+    ]);
+    pretty(&body.to_text())
+}
+
+/// Whether `url`'s last path segment is `runprovider` (any case; a
+/// trailing `/`, the query and the fragment ignored).
+pub(crate) fn is_runprovider(url: &str) -> bool {
+    let path = url.trim().split(['?', '#']).next().unwrap_or("");
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("runprovider"))
 }
 
 fn pretty(src: &str) -> String {
@@ -265,6 +385,22 @@ fn conn_label(conn: &str) -> String {
     }
 }
 
+/// Where the runprovider request is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    /// Open in request tab `i`.
+    Slot(usize),
+    /// Saved, not open: `(collection, request)`.
+    Saved(usize, usize),
+}
+
+/// What an apply does to the request's own `<header>`.
+enum HeaderSet {
+    Keep,
+    Set(String),
+    Remove,
+}
+
 impl HttpTab {
     /// Hand the tab a Valkey reader (kludge-core's, over the Cloud hub):
     /// without one the providers row says the Cloud addon is needed.
@@ -273,14 +409,20 @@ impl HttpTab {
         self
     }
 
-    /// `[http.providers]` (from `config_changed`): keep the providers
-    /// collection's shared variable in step with it.
+    /// `[http.providers]` (from `config_changed`): keep the shared
+    /// variable of every collection carrying the header in step with it.
     pub(crate) fn providers_config(&mut self, cfg: &ProvidersConfig) {
         self.providers.cfg = cfg.clone();
         self.sync_providers_collection();
     }
 
-    /// The providers collection's index, by name (any case).
+    /// Read the saved entries again (construction, `r`).
+    pub(crate) fn load_provider_entries(&mut self) {
+        self.providers.entries = load_entries(&*self.kv);
+    }
+
+    /// The `[http.providers] collection` collection's index, by name (any
+    /// case).
     pub(crate) fn providers_col(&self) -> Option<usize> {
         let want = self.providers.cfg.collection.trim();
         self.collections
@@ -288,14 +430,22 @@ impl HttpTab {
             .position(|c| c.name.eq_ignore_ascii_case(want))
     }
 
-    /// The saved request of provider `name`: `(collection, request)`.
-    fn provider_request(&self, name: &str) -> Option<(usize, usize)> {
-        let col = self.providers_col()?;
-        let req = self.collections[col]
-            .requests
-            .iter()
-            .position(|r| r.name == name)?;
-        Some((col, req))
+    /// The collections carrying the shared header (`<h>: {{<h>}}`): the
+    /// ones a provider was put into.
+    fn provider_cols(&self) -> Vec<usize> {
+        let header = self.providers.cfg.header.trim();
+        if header.is_empty() {
+            return Vec::new();
+        }
+        let placeholder = format!("{{{{{header}}}}}");
+        (0..self.collections.len())
+            .filter(|&i| {
+                self.collections[i]
+                    .headers
+                    .iter()
+                    .any(|h| h.key.eq_ignore_ascii_case(header) && h.value == placeholder)
+            })
+            .collect()
     }
 
     /// Give collection `col` the shared header (`<h>: {{<h>}}`, unless it
@@ -343,59 +493,162 @@ impl HttpTab {
         changed
     }
 
-    /// Refresh the providers collection's copy of the security context
-    /// (and its header) when it exists; a store write only on a change.
+    /// Refresh the copy of the security context on every collection that
+    /// carries the shared header; a store write only on a change.
     fn sync_providers_collection(&mut self) {
-        let Some(col) = self.providers_col() else {
-            return;
-        };
-        if self.provider_setup(col)
-            && let Err(e) = self.save_collection(col)
-        {
-            self.set_status(format!("providers: save failed: {e}"), StatusKind::Error);
+        for col in self.provider_cols() {
+            if self.provider_setup(col)
+                && let Err(e) = self.save_collection(col)
+            {
+                self.set_status(format!("providers: save failed: {e}"), StatusKind::Error);
+            }
         }
         self.sync_coll_vars();
     }
 
-    /// The headless runner: the providers collection's variable from the
-    /// config when the row's copy is empty (in memory; nothing saved).
+    /// The headless runner: the shared variable from the config on every
+    /// collection carrying the header (and the `[http.providers]
+    /// collection`) when the row's copy is empty (in memory; nothing
+    /// saved).
     pub(crate) fn providers_fill_headless(&mut self, cfg: &ProvidersConfig) {
         self.providers.cfg = cfg.clone();
-        let Some(col) = self.providers_col() else {
-            return;
-        };
+        let mut cols = self.provider_cols();
+        if let Some(c) = self.providers_col()
+            && !cols.contains(&c)
+        {
+            cols.push(c);
+        }
         let header = cfg.header.trim().to_string();
-        let c = &mut self.collections[col];
-        match c.vars.iter_mut().find(|v| v.key == header) {
-            Some(v) if v.value.is_empty() => v.value = cfg.security_context.clone(),
-            Some(_) => {}
-            None if !header.is_empty() => c.vars.push(KvPair {
-                key: header,
-                value: cfg.security_context.clone(),
-                enabled: true,
-                secret: false,
-            }),
-            None => {}
+        if header.is_empty() {
+            return;
+        }
+        for col in cols {
+            let c = &mut self.collections[col];
+            match c.vars.iter_mut().find(|v| v.key == header) {
+                Some(v) if v.value.is_empty() => v.value = cfg.security_context.clone(),
+                Some(_) => {}
+                None => c.vars.push(KvPair {
+                    key: header.clone(),
+                    value: cfg.security_context.clone(),
+                    enabled: true,
+                    secret: false,
+                }),
+            }
         }
     }
 
-    /// The URL a new provider request gets: `[http.providers] url` when
-    /// set, else the providers collection's template request's
-    /// (`template_url`); `Err` = the status line for provider `name`.
-    fn provider_url(&self, name: &str) -> Result<String, String> {
-        let cfg = &self.providers.cfg;
-        let url = cfg.url.trim();
-        if !url.is_empty() {
-            return Ok(url.to_string());
+    /// The runprovider request, without opening anything: the tab in
+    /// front, another open tab (tab order), the first in the `[http.
+    /// providers] collection` collection, the first in any collection.
+    /// Only a tab showing a saved request counts (the header goes on its
+    /// collection).
+    fn find_provider_target(&self) -> Option<Target> {
+        let saved = |r: Option<SidebarRef>| matches!(r, Some(SidebarRef::Request { .. }));
+        if saved(self.current) && is_runprovider(&self.url) {
+            return Some(Target::Slot(self.active_slot));
         }
-        self.providers_col()
-            .and_then(|c| template_url(&self.collections[c]))
-            .ok_or_else(|| {
-                format!(
-                    "provider {name}: no URL - set [http.providers] url, or put the runprovider request in the {} collection first",
-                    cfg.collection.trim()
-                )
-            })
+        if let Some(i) = (0..self.slots.len()).find(|&i| {
+            i != self.active_slot
+                && saved(self.slots[i].current)
+                && is_runprovider(&self.slots[i].url)
+        }) {
+            return Some(Target::Slot(i));
+        }
+        let first_in = |col: usize| {
+            self.collections[col]
+                .requests
+                .iter()
+                .position(|r| is_runprovider(&r.url))
+                .map(|req| Target::Saved(col, req))
+        };
+        if let Some(t) = self.providers_col().and_then(first_in) {
+            return Some(t);
+        }
+        (0..self.collections.len()).find_map(first_in)
+    }
+
+    /// The runprovider request, brought to the front (its tab, or opened in
+    /// one): `(collection, request)`; `Err` = the status line for provider
+    /// `name`.
+    fn provider_target(&mut self, name: &str) -> Result<(usize, usize), String> {
+        let none = || {
+            format!(
+                "provider {name}: no runprovider request open or in a collection - make one first (POST {{{{BASE}}}}/runprovider)"
+            )
+        };
+        match self.find_provider_target().ok_or_else(none)? {
+            Target::Slot(i) => {
+                if i != self.active_slot {
+                    self.switch_slot(i);
+                    self.strip_touched = Some(std::time::Instant::now());
+                }
+            }
+            Target::Saved(col, req) => {
+                self.open_request_tab(col, req);
+                if self.current != Some(SidebarRef::Request { col, req }) {
+                    // `open_request_tab` said why (twelve tabs open).
+                    let why = self.status.take().map(|(m, _)| m).unwrap_or_default();
+                    return Err(format!("provider {name}: {why}"));
+                }
+            }
+        }
+        match self.current {
+            Some(SidebarRef::Request { col, req }) => Ok((col, req)),
+            _ => Err(none()),
+        }
+    }
+
+    /// Put `body` into the runprovider request in front (`col`): JSON, the
+    /// shared header on its collection, its own header as `header` says;
+    /// marked modified when that changed anything (a hand edit's rule).
+    fn apply_provider_body(&mut self, col: usize, body: String, header: HeaderSet) {
+        if self.provider_setup(col) {
+            if let Err(e) = self.save_collection(col) {
+                self.set_status(format!("providers: save failed: {e}"), StatusKind::Error);
+            }
+            self.sync_coll_vars();
+        }
+        let mut changed = self.body != body || self.body_kind != BodyKind::Json;
+        self.body = body;
+        self.body_kind = BodyKind::Json;
+        let key = self.providers.cfg.header.trim().to_string();
+        if !key.is_empty() {
+            let own = self
+                .headers
+                .iter()
+                .position(|h| h.key.eq_ignore_ascii_case(&key));
+            match (header, own) {
+                (HeaderSet::Keep, _) | (HeaderSet::Remove, None) => {}
+                (HeaderSet::Remove, Some(i)) => {
+                    self.headers.remove(i);
+                    self.headers_cursor = self
+                        .headers_cursor
+                        .min(self.headers.len().saturating_sub(1));
+                    changed = true;
+                }
+                (HeaderSet::Set(v), Some(i)) => {
+                    let h = &mut self.headers[i];
+                    if h.value != v || !h.enabled {
+                        h.value = v;
+                        h.enabled = true;
+                        changed = true;
+                    }
+                }
+                (HeaderSet::Set(v), None) => {
+                    self.headers.push(KvPair {
+                        key,
+                        value: v,
+                        enabled: true,
+                        secret: false,
+                    });
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.strip_touched = Some(std::time::Instant::now());
+        }
     }
 
     /// Why the checkbox can't work, if it can't.
@@ -420,15 +673,17 @@ impl HttpTab {
             return;
         }
         self.providers.on = true;
+        self.providers.refilter();
         self.sync_providers_collection();
         self.list_providers();
     }
 
-    /// SCAN `<prefix>*` (on, `r`).
+    /// SCAN `<prefix>*` (on, `r`); the saved entries read again.
     fn list_providers(&mut self) {
         let Some(reader) = self.providers.reader.clone() else {
             return;
         };
+        self.load_provider_entries();
         let cfg = &self.providers.cfg;
         let pattern = format!("{}*", cfg.prefix);
         let conn = cfg.valkey.trim().to_string();
@@ -440,24 +695,12 @@ impl HttpTab {
         );
     }
 
-    /// `Enter` on provider `i`: open its request, or read its schema.
+    /// `Enter` on shown row `i`: the provider's entry into the runprovider
+    /// request, or read its schema for a sample.
     fn open_provider(&mut self, i: usize) {
-        let Some(name) = self.providers.names.get(i).cloned() else {
+        let Some(name) = self.providers.shown_name(i).map(str::to_string) else {
             return;
         };
-        if let Some((col, req)) = self.provider_request(&name) {
-            self.open_request_tab(col, req);
-            self.set_status(format!("provider {name}: opened"), StatusKind::Info);
-            return;
-        }
-        let Some(reader) = self.providers.reader.clone() else {
-            return;
-        };
-        // No URL to save it to: say so before reading Valkey.
-        if let Err(e) = self.provider_url(&name) {
-            self.set_status(e, StatusKind::Error);
-            return;
-        }
         if self.providers.reading.is_some() {
             self.set_status(
                 "providers: a schema read is in flight".into(),
@@ -465,6 +708,29 @@ impl HttpTab {
             );
             return;
         }
+        // No request to fill: say so before reading Valkey.
+        let (col, _) = match self.provider_target(&name) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(e, StatusKind::Error);
+                return;
+            }
+        };
+        if let Some(e) = self.providers.entries.get(&name).cloned() {
+            let header = match e.header {
+                Some(v) => HeaderSet::Set(v),
+                None => HeaderSet::Remove,
+            };
+            self.apply_provider_body(col, e.body, header);
+            self.set_status(
+                format!("provider {name}: body from the saved entry"),
+                StatusKind::Info,
+            );
+            return;
+        }
+        let Some(reader) = self.providers.reader.clone() else {
+            return;
+        };
         let base = format!("{}{name}", self.providers.cfg.prefix);
         reader.set_profile(&self.app_profile);
         let rx = reader.key_type(self.providers.cfg.valkey.trim(), &base);
@@ -477,6 +743,154 @@ impl HttpTab {
             base,
             step: Step::Type(rx),
         });
+    }
+
+    /// The schema read finished: its sample into the runprovider request
+    /// (found again: the tabs may have moved meanwhile).
+    fn fill_from_schema(&mut self, name: &str, schema: Option<&str>) {
+        let (col, _) = match self.provider_target(name) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(e, StatusKind::Error);
+                return;
+            }
+        };
+        let (body, n, filled) = body_from_schema(name, schema);
+        self.apply_provider_body(col, body, HeaderSet::Keep);
+        let cfg = &self.providers.cfg;
+        let msg = match filled {
+            Filled::Empty => format!(
+                "provider {name}: no {} under {}{name} - empty input",
+                cfg.schema_field, cfg.prefix
+            ),
+            Filled::Text => format!(
+                "provider {name}: {} is not JSON - put in as text",
+                cfg.schema_field
+            ),
+            Filled::Schema | Filled::Sample => format!(
+                "provider {name}: body from the schema ({n} fields; s saves it as the entry)"
+            ),
+        };
+        self.set_status(msg, StatusKind::Info);
+    }
+
+    /// `s` on shown row `i`: the runprovider request's current body (and
+    /// its own `<header>`) saved as the provider's entry.
+    fn save_provider_entry(&mut self, i: usize) {
+        let Some(name) = self.providers.shown_name(i).map(str::to_string) else {
+            return;
+        };
+        let Some(target) = self.find_provider_target() else {
+            self.set_status(
+                format!(
+                    "provider {name}: no runprovider request open or in a collection - make one first (POST {{{{BASE}}}}/runprovider)"
+                ),
+                StatusKind::Error,
+            );
+            return;
+        };
+        let (body, headers) = match target {
+            Target::Slot(s) if s == self.active_slot => (self.body.clone(), self.headers.clone()),
+            Target::Slot(s) => (self.slots[s].body.clone(), self.slots[s].headers.clone()),
+            Target::Saved(c, r) => {
+                let r = &self.collections[c].requests[r];
+                (r.body.clone(), r.headers.clone())
+            }
+        };
+        let key = self.providers.cfg.header.trim();
+        let header = (!key.is_empty())
+            .then(|| {
+                headers
+                    .iter()
+                    .find(|h| h.enabled && h.key.eq_ignore_ascii_case(key))
+                    .map(|h| h.value.clone())
+            })
+            .flatten();
+        let entry = ProviderEntry {
+            v: 1,
+            name: name.clone(),
+            body,
+            header,
+            saved_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        };
+        let bytes = match serde_json::to_vec(&entry) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status(format!("provider {name}: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        if let Err(e) = self.kv.put(TREE_PROVIDERS, name.as_bytes(), &bytes) {
+            self.set_status(
+                format!("provider {name}: save failed: {e}"),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let _ = self.kv.flush();
+        let n = entry.body.len();
+        self.providers.entries.insert(name.clone(), entry);
+        self.set_status(
+            format!("provider {name}: entry saved ({n} bytes)"),
+            StatusKind::Info,
+        );
+    }
+
+    /// `d` on shown row `i`: ask before deleting the provider's entry.
+    fn ask_delete_provider_entry(&mut self, i: usize) {
+        let Some(name) = self.providers.shown_name(i).map(str::to_string) else {
+            return;
+        };
+        if !self.providers.entries.contains_key(&name) {
+            self.set_status(format!("provider {name}: no saved entry"), StatusKind::Info);
+            return;
+        }
+        self.prompt = Some(Prompt::ProviderDelete(name));
+    }
+
+    /// `y` on the delete question.
+    pub(crate) fn delete_provider_entry(&mut self, name: &str) {
+        if let Err(e) = self.kv.delete(TREE_PROVIDERS, name.as_bytes()) {
+            self.set_status(
+                format!("provider {name}: delete failed: {e}"),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let _ = self.kv.flush();
+        self.providers.entries.remove(name);
+        self.set_status(format!("provider {name}: entry deleted"), StatusKind::Info);
+    }
+
+    /// Whether the `/` filter is being typed (it owns every key).
+    pub(crate) fn providers_typing(&self) -> bool {
+        self.providers.query.is_some()
+    }
+
+    /// A key while the `/` filter is typed: text narrows, `Enter` keeps,
+    /// `Esc` clears.
+    pub(crate) fn providers_query_key(&mut self, code: KeyCode) {
+        let p = &mut self.providers;
+        let Some(q) = p.query.as_mut() else {
+            return;
+        };
+        match code {
+            KeyCode::Char(c) => q.push(c),
+            KeyCode::Backspace => {
+                q.pop();
+            }
+            KeyCode::Enter => {
+                p.filter = p.query.take().unwrap_or_default();
+            }
+            KeyCode::Esc => {
+                p.query = None;
+                p.filter.clear();
+            }
+            _ => return,
+        }
+        p.refilter();
     }
 
     /// A key in the Collections view: the providers block's, when it has
@@ -514,9 +928,22 @@ impl HttpTab {
                     self.set_status("providers: off (m turns it on)".into(), StatusKind::Info);
                 }
             }
+            KeyCode::Char('/') => {
+                if self.providers.on {
+                    self.providers.query = Some(self.providers.filter.clone());
+                } else {
+                    self.set_status("providers: off (m turns it on)".into(), StatusKind::Info);
+                }
+            }
+            KeyCode::Esc if !self.providers.filter.is_empty() => {
+                self.providers.filter.clear();
+                self.providers.refilter();
+            }
             KeyCode::Enter | KeyCode::Char('l' | 'o') | KeyCode::Right if at > 0 => {
                 self.open_provider(at - 1)
             }
+            KeyCode::Char('s') if at > 0 => self.save_provider_entry(at - 1),
+            KeyCode::Char('d') if at > 0 => self.ask_delete_provider_entry(at - 1),
             // The area keys and the tab's globals still work here (passed
             // on, not bound: the tab's own arms handle them).
             KeyCode::Char(c) if PASS_KEYS.contains(c) => return false,
@@ -543,11 +970,8 @@ impl HttpTab {
                         Ok(keys) => {
                             let prefix = self.providers.cfg.prefix.clone();
                             self.providers.names = provider_names(&keys, &prefix);
-                            self.providers.top = 0;
+                            self.providers.refilter();
                             let n = self.providers.names.len();
-                            if let Some(c) = self.providers.cursor {
-                                self.providers.cursor = Some(c.min(self.providers.rows() - 1));
-                            }
                             self.set_status(
                                 format!("providers: {n} under {prefix}"),
                                 StatusKind::Info,
@@ -603,84 +1027,13 @@ impl HttpTab {
                 rx: reader.read(&conn, &format!("{}/{field}", read.base), None),
             },
             Ok(Got::Value(v)) => {
-                self.save_provider(&read.name, v.as_deref());
+                self.fill_from_schema(&read.name, v.as_deref());
                 return true;
             }
         };
         read.step = next;
         self.providers.reading = Some(read);
         true
-    }
-
-    /// Save provider `name`'s request (its body from `schema`) in the
-    /// providers collection - created with the shared header and variable
-    /// on the first save - and open it. Its URL is `provider_url`'s; with
-    /// none, nothing is saved or created.
-    fn save_provider(&mut self, name: &str, schema: Option<&str>) {
-        let cfg = self.providers.cfg.clone();
-        let url = match self.provider_url(name) {
-            Ok(u) => u,
-            Err(e) => {
-                self.set_status(e, StatusKind::Error);
-                return;
-            }
-        };
-        let (body, sample, n, json) = body_from_schema(name, schema);
-        let col = match self.providers_col() {
-            Some(c) => c,
-            None => {
-                let c = crate::Collection {
-                    name: cfg.collection.trim().to_string(),
-                    ..crate::Collection::default()
-                };
-                self.collections.push(c);
-                self.expanded.push(true);
-                let i = self.collections.len() - 1;
-                self.provider_setup(i);
-                i
-            }
-        };
-        self.provider_setup(col);
-        let mut r = crate::import::blank_request(name, "POST");
-        // Inherit (`blank_request` gives `None`, which inherits nothing):
-        // the collection's or a folder's auth / token applies. The
-        // template's own auth is not copied.
-        r.auth.kind = crate::AuthKind::Inherit;
-        r.url = url;
-        r.body_kind = BodyKind::Json;
-        r.body = body;
-        r.notes = sample;
-        self.collections[col].requests.push(r);
-        if let Err(e) = self.save_collection(col) {
-            self.collections[col].requests.pop();
-            self.set_status(
-                format!("provider {name}: save failed: {e}"),
-                StatusKind::Error,
-            );
-            return;
-        }
-        // A new collection re-sorts the list: find both again by name.
-        self.refresh_collections();
-        let Some((col, req)) = self.provider_request(name) else {
-            return;
-        };
-        if let Some(e) = self.expanded.get_mut(col) {
-            *e = true;
-        }
-        self.open_request_tab(col, req);
-        self.sync_coll_vars();
-        let msg = match (schema, json) {
-            (None, _) => format!(
-                "provider {name}: no {} under {}{name} - saved with an empty input",
-                cfg.schema_field, cfg.prefix
-            ),
-            (Some(_), false) => format!(
-                "provider {name}: {} is not JSON - saved as text",
-                cfg.schema_field
-            ),
-            (Some(_), true) => format!("provider {name}: {n} input field(s) to fill"),
-        };
-        self.set_status(msg, StatusKind::Info);
     }
 
     /// Draw the block at the top of the Collections view; the area left
@@ -707,9 +1060,9 @@ impl HttpTab {
         // The children get at most half the sidebar; they scroll.
         let room = (area.height / 2).saturating_sub(1).max(1) as usize;
         let children = if p.on {
-            p.names
+            p.shown
                 .len()
-                .max(usize::from(p.listing.is_some()))
+                .max(usize::from(p.listing.is_some() && p.names.is_empty()))
                 .min(room)
         } else {
             0
@@ -723,11 +1076,12 @@ impl HttpTab {
             }
         }
         let p = &self.providers;
+        let dim = Style::default().fg(Color::DarkGray);
         let mut lines = Vec::with_capacity(1 + children);
         let head = match self.providers_unavailable() {
             Some(why) => Line::from(vec![
                 Span::styled("[ ] providers", sel(cursor == Some(0)).fg(Color::DarkGray)),
-                Span::styled(format!(" ({why})"), Style::default().fg(Color::DarkGray)),
+                Span::styled(format!(" ({why})"), dim),
             ]),
             None => {
                 let mut v = vec![Span::styled(
@@ -738,26 +1092,34 @@ impl HttpTab {
                     },
                     sel(cursor == Some(0)).fg(Color::LightYellow),
                 )];
+                let needle = p.needle();
                 if p.on && p.listing.is_some() {
+                    v.push(Span::styled("  listing...", dim));
+                } else if p.on && (p.query.is_some() || !needle.is_empty()) {
                     v.push(Span::styled(
-                        "  listing...",
-                        Style::default().fg(Color::DarkGray),
+                        format!("  {} of {}  ", p.shown.len(), p.names.len()),
+                        dim,
                     ));
+                    v.push(Span::styled(
+                        format!("/{}", cut(needle, 40)),
+                        Style::default().fg(Color::LightCyan),
+                    ));
+                    if p.query.is_some() {
+                        v.push(kludge_tab_api::cursor_mark());
+                    }
                 } else if p.on {
-                    v.push(Span::styled(
-                        format!("  ({})", p.names.len()),
-                        Style::default().fg(Color::DarkGray),
-                    ));
+                    v.push(Span::styled(format!("  ({})", p.names.len()), dim));
                 }
                 Line::from(v)
             }
         };
         lines.push(head);
         if p.on {
-            for (i, name) in p.names.iter().enumerate().skip(p.top).take(children) {
-                let saved = self.provider_request(name).is_some();
+            for (row, &n) in p.shown.iter().enumerate().skip(p.top).take(children) {
+                let name = &p.names[n];
+                let saved = p.entries.contains_key(name);
                 let mark = if saved { "[x] " } else { "[ ] " };
-                let style = sel(cursor == Some(i + 1));
+                let style = sel(cursor == Some(row + 1));
                 lines.push(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(
@@ -772,7 +1134,11 @@ impl HttpTab {
             }
         }
         let h = (lines.len() as u16).min(area.height);
-        frame.render_widget(Paragraph::new(lines), Rect { height: h, ..area });
+        let block = Rect { height: h, ..area };
+        if self.providers.query.is_some() {
+            kludge_tab_api::place_cursor_at_mark(frame, block, &lines, false);
+        }
+        frame.render_widget(Paragraph::new(lines), block);
         Rect {
             y: area.y + h,
             height: area.height - h,
@@ -781,24 +1147,25 @@ impl HttpTab {
     }
 
     /// The glyph guard's providers states (kludge-core), over a mock
-    /// reader: `off`, `list` (three providers, the cursor on the first),
-    /// `unconfigured`.
+    /// reader: `off`, `list` (three providers, one with an entry, the
+    /// cursor on the first), `filter` (`/add` typed), `delete` (the
+    /// entry's delete question), `unconfigured`.
     pub fn show_providers_sample(&mut self, which: &str) {
         let m = Arc::new(kludge_tab_api::MockValkeyReader::new());
         for name in ["RepAvailability", "AddressValidation", "getMarketMovers"] {
             m.set_string(
                 &format!("sample:{name}:schema"),
-                "{\"input\": {\"a\": \"b\"}}",
+                "{\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}}}",
             );
         }
         self.providers = ProvidersState {
             reader: Some(m),
             ..ProvidersState::default()
         };
+        self.prompt = None;
         let cfg = match which {
             "unconfigured" => ProvidersConfig::default(),
             _ => ProvidersConfig {
-                url: "https://example.invalid/runprovider".into(),
                 valkey: "sample".into(),
                 prefix: "sample:".into(),
                 ..ProvidersConfig::default()
@@ -808,12 +1175,31 @@ impl HttpTab {
         self.focused = Pane::Sidebar;
         self.side_view = crate::profiles::SideView::Collections;
         self.providers.cursor = Some(0);
-        if which == "list" {
+        if matches!(which, "list" | "filter" | "delete") {
             self.toggle_providers();
             for _ in 0..4 {
                 self.poll_providers();
             }
+            // In memory only: the sample writes nothing.
+            self.providers.entries.insert(
+                "AddressValidation".into(),
+                ProviderEntry {
+                    v: 1,
+                    name: "AddressValidation".into(),
+                    body: "{}".into(),
+                    header: None,
+                    saved_at: 0,
+                },
+            );
             self.providers.cursor = Some(1);
+        }
+        match which {
+            "filter" => {
+                self.providers.query = Some("add".into());
+                self.providers.refilter();
+            }
+            "delete" => self.prompt = Some(Prompt::ProviderDelete("AddressValidation".into())),
+            _ => {}
         }
     }
 
