@@ -646,7 +646,8 @@ them, generalised. Check these before claiming daemon code works.
 - **Never signal a pid read from a file without proving it's yours.**
   `server.json` survives a crash; the pid gets recycled; `install.sh`
   runs `server stop` automatically. Check the socket answers *and* the
-  process's `comm` is kludge before `kill`.
+  process's `comm` is kludge - or `kl`, the second installed name a
+  daemon auto-started through it runs under (v5.8.2) - before `kill`.
 - **Nothing observable to the client before the session is registered.**
   Write `Welcome` after `spawn_session` + `registry.insert`, before
   `attach_client`. Otherwise a spawn panic leaves a client hung on a

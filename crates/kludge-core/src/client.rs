@@ -767,12 +767,22 @@ fn pid_is_kludge(pid: u32) -> bool {
         .args(["-o", "comm=", "-p", &pid.to_string()])
         .output();
     match out {
-        Ok(o) if o.status.success() => {
-            let comm = String::from_utf8_lossy(&o.stdout);
-            comm.trim().rsplit('/').next().is_some_and(|n| n.starts_with("kludge"))
-        }
+        Ok(o) if o.status.success() => comm_is_kludge(&String::from_utf8_lossy(&o.stdout)),
         _ => false,
     }
+}
+
+/// Is `comm` (what `ps -o comm=` prints: the binary's name, or its path
+/// on macOS) a kludge binary? `kludge`, `kludge-dev`, ... and `kl` - the
+/// second name `scripts/install.sh` links, under which `kl` auto-starts
+/// the daemon as `kl server --daemonize`. Through v5.8.1 only `kludge*`
+/// counted, so `kludge server stop` / `restart` (and the install
+/// script's stop) refused a server a `kl` had started.
+fn comm_is_kludge(comm: &str) -> bool {
+    comm.trim()
+        .rsplit('/')
+        .next()
+        .is_some_and(|n| n == "kl" || n.starts_with("kludge"))
 }
 
 /// Poll until nothing is listening, or `timeout` elapses.
@@ -873,6 +883,25 @@ mod tests {
     use kludge_ipc::ModelStatus;
 
     use super::*;
+
+    /// The stop guard takes a server started under either installed
+    /// name, as a bare name or a path, and nothing else.
+    #[test]
+    fn the_stop_guard_knows_both_installed_names() {
+        for ok in [
+            "kludge",
+            "kludge\n",
+            "/Users/x/.local/bin/kludge",
+            "kludge-dev",
+            "kl",
+            "/Users/x/.local/bin/kl\n",
+        ] {
+            assert!(comm_is_kludge(ok), "{ok:?}");
+        }
+        for no in ["", "klaus", "k", "/usr/bin/ssh", "zsh", "kludge/"] {
+            assert!(!comm_is_kludge(no), "{no:?}");
+        }
+    }
 
     fn info(id: SessionId, attached: bool, buffers: u32, age_secs: u64) -> SessionInfo {
         SessionInfo {

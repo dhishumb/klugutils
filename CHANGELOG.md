@@ -6,6 +6,33 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.8.2] — 2026-10-22
+
+**5.8.2** (patch): `kludge server stop` / `restart` and the install
+script's automatic stop refused a server that `kl` had auto-started.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.8.2 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** If you are on
+5.4-5.8.1 and attached through `kl`, the upgrade's automatic stop
+printed `couldn't stop the running server automatically`: the old
+daemon is still serving. Once, by hand: `kill $(jq .pid
+~/.kludge/run/server.json)` (or `pkill -f 'kl server --daemonize'`),
+then `kludge` starts a new one on the new binary.
+
+### Fixed
+
+- **A `kl`-started server could not be stopped** (`kludge-core`). The
+  stop guard proves the pid in `server.json` is kludge's before sending
+  SIGTERM by its process name, and accepted only `kludge*`. A daemon
+  auto-started through the second installed name runs as `kl server
+  --daemonize`, so `kludge server stop` / `restart` answered
+  `server.json names pid N but that isn't a kludge process` and
+  `install.sh --upgrade` left the old server up (its warning was easy to
+  miss under the `kludge upgraded.` line). `kl` now counts
+  (`client::comm_is_kludge`; test `the_stop_guard_knows_both_installed_names`).
+
 ## [5.8.1] — 2026-10-22
 
 **5.8.1** (patch): the providers checkbox no longer needs the
