@@ -12,6 +12,7 @@ pub mod project_detail;
 pub mod run;
 pub mod settings;
 pub mod sidebar;
+pub mod store;
 pub mod stories;
 pub mod story;
 
@@ -94,7 +95,8 @@ pub const STORY: usize = 3;
 pub const AGENT: usize = 4;
 pub const LINT: usize = 5;
 pub const SETTINGS: usize = 6;
-pub const LOGS: usize = 7;
+pub const STORE: usize = 7;
+pub const LOGS: usize = 8;
 /// How many leading tabs are project tabs.
 pub const PROJECT_TABS: usize = 3;
 

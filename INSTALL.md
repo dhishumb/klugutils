@@ -111,6 +111,13 @@ All optional; issei says in place what is missing.
   `PATH` as the shell you started it from.
 - **"the agent wants you to log in first"** — run the agent's own CLI
   once outside issei (`copilot login`) and log in.
+- **"token endpoint answered 401 (invalid_client …)"** — the *token:
+  client id* / *client secret* (or *username* / *password* with *grant*
+  = `password`) are not what the endpoint expects; *token: extra* adds
+  any field it wants beyond the standard ones.
+- **"the story API refused the token (HTTP 401)"** — the token endpoint
+  answered but the API does not take its token: check *token: scope* /
+  *audience*, and that *work: story api url* is the right service.
 - **"Jira refused the credentials (HTTP 401)"** — Cloud needs *jira auth*
   `basic` with your email and an API token; Data Center needs `bearer`
   with a PAT. A URL from another site than *jira url* is fetched from

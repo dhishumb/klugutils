@@ -63,9 +63,10 @@ Lint, settings, store and logs are global.
   (Rust binaries are built with symbols and exposed by pid), and issei
   writes `attach` entries into `.vscode/launch.json`. VS Code and nvim-dap
   both read that file.
-- **Work a story** (tabs 5 and 6). `a` adds a story by Jira key or issue
-  URL and fetches it (an API token in Settings), or opens your editor to
-  paste the text when there is no API; `n` writes one from scratch. `p`
+- **Work a story** (tabs 4 and 5). `a` adds a story by Jira key or issue
+  URL and fetches it (the story API or Jira, set in Settings), or opens
+  your editor to paste the text when there is neither; `n` writes one
+  from scratch. `p`
   picks the repos it touches among your projects, or clones one by URL.
   `b` puts every repo on a feature branch cut from an up-to-date base
   (`feature/{key}-{slug}` by default; dirty trees are refused). `s`
@@ -128,7 +129,8 @@ fields.
 | **4 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
 | **5 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 | **6 lint** | hygiene findings across every project; Enter jumps to the cell |
-| **7 settings** | everything else: timeouts, sample names, masking, and the Jira / agent / git rules of the story tabs |
+| **7 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the story tabs |
+| **8 store** | what issei keeps in its own SQLite store, read-only: every table with its row count, the selected table's rows (the first 500), Enter shows a row in full; secret env values and token / secret / password settings are masked; `r` reloads |
 | **9 logs** | issei's own log |
 
 `?` shows the keys of the current tab. Plain keys only, no Alt/Ctrl
@@ -201,13 +203,30 @@ enable *rust launch fallback* in Settings to also get a `launch` entry.
 
 ## The work half: Jira, branches, the agent
 
-**Jira.** Settings → *work: jira url* (`https://acme.atlassian.net` or
-your server), *jira user* (Cloud: the account email) and *jira token*
-(a Cloud API token from id.atlassian.com, or a Data Center personal
-access token with *jira auth* = `bearer`). issei calls the v2 REST API,
-which works on Cloud and Server alike, and keeps the summary,
-description, status and type. Without a token a story is still a story:
-`a` stores the key and URL and opens your editor to paste the text.
+**The story API.** Where Jira sits behind a work service, Settings →
+*work: story api url* names it, *story api method* (`POST`) and *story
+api body* (`{"key": "{key}"}`, `{key}` becomes `PRRP-1234`) shape the
+call, and the *token: …* settings get its bearer token from an OAuth
+endpoint first: *token: url*, *client id*, *client secret* (client
+credentials), or *grant* = `password` with *username* / *password*;
+*scope*, *audience*, *payload* (`form` or `json`) and *extra*
+(`k=v,k2=v2`) when the endpoint wants them. The token is kept in memory
+until it expires and fetched again after a 401. The reply is read as a
+Jira issue document wherever it sits (top level, `issue`, `data`,
+`issues[0]`); anything else lands in the story's text as it came, so
+you can see what the API said. The token and secret are masked in
+Settings and the store, never logged, and scrubbed from any error the
+endpoint echoes.
+
+**Jira directly.** Settings → *work: jira url*
+(`https://acme.atlassian.net` or your server), *jira user* (Cloud: the
+account email) and *jira token* (a Cloud API token from
+id.atlassian.com, or a Data Center personal access token with *jira
+auth* = `bearer`). issei calls the v2 REST API, which works on Cloud and
+Server alike, and keeps the summary, description, status and type. The
+story API wins when both are set. Without either a story is still a
+story: `a` stores the key and URL and opens your editor to paste the
+text.
 
 **Branches.** Every repo a story touches is a stored project (the env
 half's list), so the same repo serves both halves. *branch template*
@@ -226,6 +245,12 @@ command*, `copilot --acp` by default; `gemini --acp` and `codex-acp`
 speak the same protocol). So at home the story runs on aalpaca or
 Ollama and at work on Copilot, with no setting to flip. `local` and
 `acp` force one kind. Claude is not offered.
+
+On a machine with kludge, the first start copies its agents into these
+settings once: each `ollama`-kind agent becomes a local server (aalpaca
+first) and its `copilot` ACP agent the ACP command; claude is skipped.
+`issei kludge` shows what it finds and `issei kludge --apply` copies it
+again.
 
 On a local server issei is the agent: the model gets five tools
 (`read_file`, `list_files`, `search`, `write_file`, `run`), runs them
@@ -264,9 +289,11 @@ need kludge's embedding model). Never written, never required.
 | `launch/<project>.json` | the last generated attach configs |
 | `logs/issei.log` | the tool's own log (`ISSEI_LOG=debug` for more) |
 
-The store is a 0600 file in a 0700 directory and prod values sit in it in
-plaintext, as does the Jira token; secrets are masked in the grid and in
-Settings and never logged. Keep the directory out of backups you would
+The *store* tab (`8`) shows every table in `issei.db` with its rows,
+secrets masked. The store is a 0600 file in a 0700 directory and prod
+values sit in it in plaintext, as do the Jira token and the OAuth
+secret; secrets are masked in the grid, in Settings and on the store
+tab and never logged. Keep the directory out of backups you would
 not trust with your `.env` files. The agent sees the repos you point it
 at and whatever its own tools can reach; *auto approve* removes the one
 prompt standing between it and an edit.

@@ -25,7 +25,7 @@ use crate::{
         widgets::{Confirm, Prompt, plain},
         workspace::Shared,
     },
-    work::{WorkEvent, jira},
+    work::{WorkEvent, jira, story_api},
 };
 
 use super::{Nav, dim_cursor, nav, step};
@@ -98,12 +98,12 @@ impl StoryTab {
                 let tx = self.tx.clone();
                 let has_api = {
                     let ws = self.ws.borrow();
-                    !ws.cfg.work.jira_token.trim().is_empty()
+                    story_api::is_set(&ws.cfg.work) || !ws.cfg.work.jira_token.trim().is_empty()
                 };
                 let hint = if has_api {
-                    "the issue is fetched from Jira"
+                    "the issue is fetched (the story API, else Jira)"
                 } else {
-                    "no Jira token in Settings: the story is added empty and your editor opens to paste its text"
+                    "no story API or Jira token in Settings: the story is added empty and your editor opens to paste its text"
                 };
                 return KeyOutcome::Overlay(Box::new(
                     Prompt::new("add story: Jira key or issue URL", "", tx, |v| {
@@ -262,15 +262,14 @@ impl StoryTab {
                 return;
             }
         }
-        let (site, has_token) = {
-            let ws = self.ws.borrow();
-            (
-                jira::site(&ws.cfg.work, &r),
-                !ws.cfg.work.jira_token.trim().is_empty(),
-            )
-        };
+        let src = story_api::source(&self.ws.borrow().cfg.work, &r);
         let mut story = Story::new(r.key.clone());
-        if let Some(b) = &site {
+        if let Some(b) = src
+            .as_ref()
+            .ok()
+            .map(|s| s.site().to_string())
+            .or_else(|| jira::site(&self.ws.borrow().cfg.work, &r))
+        {
             story.url = Some(format!("{b}/browse/{}", r.key));
         }
         let mut ws = self.ws.borrow_mut();
@@ -282,26 +281,18 @@ impl StoryTab {
         if let Some(i) = ws.stories.iter().position(|s| s.key == story.key) {
             ws.select_story(i);
         }
-        match (site, has_token) {
-            (Some(base), true) => {
+        match src {
+            Ok(src) => {
                 let cfg = ws.cfg.work.clone();
+                ws.notice(format!("fetching {} from {}…", r.key, src.label()));
                 if let Some(e) = &ws.engine {
-                    e.fetch_story(cfg, base, r.key.clone());
+                    e.fetch_story(cfg, src, r.key.clone());
                     self.fetching.push(r.key.clone());
-                    ws.notice(format!("fetching {}…", r.key));
                 }
             }
-            (Some(_), false) => {
+            Err(why) => {
                 ws.notice(format!(
-                    "{} added; no Jira token in Settings, paste its text in the editor",
-                    r.key
-                ));
-                drop(ws);
-                self.suspend = edit_story_job(&self.ws, &story);
-            }
-            (None, _) => {
-                ws.notice(format!(
-                    "{} added; no Jira URL in Settings, paste its text in the editor",
+                    "{} added; {why}: paste its text in the editor",
                     r.key
                 ));
                 drop(ws);
@@ -430,18 +421,17 @@ pub(crate) fn fetch_selected(ws: &Shared) {
             base: None,
             key: story.key.clone(),
         });
-    let Some(site) = jira::site(&w.cfg.work, &r) else {
-        w.error("no Jira URL for this story and none in Settings (work: jira url)");
-        return;
+    let src = match story_api::source(&w.cfg.work, &r) {
+        Ok(s) => s,
+        Err(why) => {
+            w.error(format!("{why}; e edits the text by hand"));
+            return;
+        }
     };
-    if w.cfg.work.jira_token.trim().is_empty() {
-        w.error("no Jira token in Settings (work: jira token); e edits the text by hand");
-        return;
-    }
     let cfg = w.cfg.work.clone();
+    w.notice(format!("fetching {} from {}…", story.key, src.label()));
     if let Some(e) = &w.engine {
-        e.fetch_story(cfg, site, story.key.clone());
-        w.notice(format!("fetching {}…", story.key));
+        e.fetch_story(cfg, src, story.key.clone());
     }
 }
 

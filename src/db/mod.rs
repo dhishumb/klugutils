@@ -5,6 +5,7 @@
 //! The file is 0600 inside a 0700 directory because prod values sit in
 //! it in plaintext. Values are never logged.
 
+pub mod browse;
 mod envs;
 mod journal;
 mod projects;

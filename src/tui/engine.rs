@@ -45,11 +45,11 @@ impl Engine {
         Ok(Self { rt, sup, tx })
     }
 
-    /// Fetch `key` from `base` in the background.
-    pub fn fetch_story(&self, cfg: WorkConfig, base: String, key: String) {
+    /// Fetch `key` from `src` (the story API or Jira) in the background.
+    pub fn fetch_story(&self, cfg: WorkConfig, src: crate::work::story_api::Source, key: String) {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let result = crate::work::jira::fetch(&cfg, &base, &key)
+            let result = crate::work::story_api::fetch(&cfg, &src, &key)
                 .await
                 .map_err(|e| format!("{e:#}"));
             tx.app(Msg::Work(WorkEvent::Fetched { key, result }));

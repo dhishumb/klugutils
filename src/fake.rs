@@ -47,6 +47,15 @@ pub enum Fake {
         #[arg(long, default_value_t = 0)]
         slow_ms: u64,
     },
+    /// A scripted story API with its token endpoint: `POST /oauth2/token`
+    /// (client credentials, client id `fake-id`) answers `fake-token`;
+    /// `POST /story` with that bearer token and a body naming a key
+    /// answers a Jira issue document for it; `GET /tokens` says how many
+    /// tokens were issued. Prints `fake: listening on <port>` first.
+    Story {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
 }
 
 pub fn run(cmd: Fake) -> anyhow::Result<()> {
@@ -69,6 +78,7 @@ pub fn run(cmd: Fake) -> anyhow::Result<()> {
         }
         Fake::Acp { ask, slow_ms } => acp::run(ask, slow_ms),
         Fake::Ollama { port, slow_ms } => ollama::run(port, slow_ms),
+        Fake::Story { port } => story::run(port),
         Fake::Hang { ignore_term } => {
             if ignore_term {
                 // SAFETY: setting a signal disposition to SIG_IGN.
@@ -383,5 +393,130 @@ mod ollama {
         let line = format!("{v}\n");
         write!(conn, "{:x}\r\n{line}\r\n", line.len())?;
         conn.flush()
+    }
+}
+
+mod story {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    use serde_json::{Value, json};
+
+    pub fn run(port: u16) -> anyhow::Result<()> {
+        let l = TcpListener::bind(("127.0.0.1", port))?;
+        println!("fake: listening on {}", l.local_addr()?.port());
+        let tokens = Arc::new(AtomicUsize::new(0));
+        for conn in l.incoming() {
+            let conn = conn?;
+            let tokens = tokens.clone();
+            thread::spawn(move || {
+                let _ = serve(conn, &tokens);
+            });
+        }
+        Ok(())
+    }
+
+    fn reply(conn: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+        write!(
+            conn,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        conn.flush()
+    }
+
+    fn serve(mut conn: TcpStream, tokens: &AtomicUsize) -> anyhow::Result<()> {
+        let mut rd = BufReader::new(conn.try_clone()?);
+        let mut line = String::new();
+        rd.read_line(&mut line)?;
+        let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let mut len = 0usize;
+        let mut auth = String::new();
+        loop {
+            let mut h = String::new();
+            if rd.read_line(&mut h)? == 0 || h.trim().is_empty() {
+                break;
+            }
+            let lower = h.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+            if let Some(v) = h
+                .split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            {
+                auth = v.1.trim().to_string();
+            }
+        }
+        let mut body = vec![0u8; len];
+        rd.read_exact(&mut body)?;
+        let body = String::from_utf8_lossy(&body).to_string();
+        match path.as_str() {
+            "/oauth2/token" => {
+                if body.contains("grant_type=client_credentials")
+                    && body.contains("client_id=fake-id")
+                {
+                    tokens.fetch_add(1, Ordering::SeqCst);
+                    reply(
+                        &mut conn,
+                        "200 OK",
+                        &json!({"access_token": "fake-token", "expires_in": 3600, "token_type": "Bearer"}).to_string(),
+                    )?;
+                } else {
+                    reply(
+                        &mut conn,
+                        "401 Unauthorized",
+                        &json!({"error": "invalid_client", "error_description": "unknown client"})
+                            .to_string(),
+                    )?;
+                }
+            }
+            "/story" => {
+                if auth != "Bearer fake-token" {
+                    reply(&mut conn, "401 Unauthorized", r#"{"message": "no token"}"#)?;
+                } else {
+                    let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let key = req["key"]
+                        .as_str()
+                        .or_else(|| req["issueKey"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if key.is_empty() {
+                        reply(
+                            &mut conn,
+                            "400 Bad Request",
+                            r#"{"message": "no key in the body"}"#,
+                        )?;
+                    } else {
+                        let doc = json!({
+                            "key": key,
+                            "fields": {
+                                "summary": format!("Story {key} from the fake API"),
+                                "description": "h1. Goal\nDo the thing.\n* one\n* two",
+                                "status": {"name": "To Do"},
+                                "issuetype": {"name": "Story"}
+                            }
+                        });
+                        reply(&mut conn, "200 OK", &doc.to_string())?;
+                    }
+                }
+            }
+            "/tokens" => {
+                reply(
+                    &mut conn,
+                    "200 OK",
+                    &json!({"tokens": tokens.load(Ordering::SeqCst)}).to_string(),
+                )?;
+            }
+            _ => reply(&mut conn, "404 Not Found", "{}")?,
+        }
+        Ok(())
     }
 }

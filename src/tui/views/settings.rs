@@ -273,6 +273,155 @@ pub(crate) const FIELDS: &[Field] = &[
         },
     },
     Field {
+        label: "work: story api url",
+        kind: Kind::Text,
+        help: "a work API that answers with the Jira issue for a key; set, it is used instead of jira url + token",
+        get: |c| c.work.story_api_url.clone(),
+        set: |c, v| {
+            let v = v.trim();
+            if !v.is_empty() && !v.starts_with("http://") && !v.starts_with("https://") {
+                return Err("must start with http:// or https://".into());
+            }
+            c.work.story_api_url = v.to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: story api method",
+        kind: Kind::Text,
+        help: "POST (the usual), GET, PUT",
+        get: |c| c.work.story_api_method.clone(),
+        set: |c, v| {
+            let m = v.trim().to_ascii_uppercase();
+            if m.parse::<reqwest::Method>().is_err() || m.is_empty() {
+                return Err("an HTTP method: POST, GET, PUT".into());
+            }
+            c.work.story_api_method = m;
+            Ok(())
+        },
+    },
+    Field {
+        label: "work: story api body",
+        kind: Kind::Text,
+        help: "the request body; {key} is the story key, e.g. {\"key\": \"{key}\"}",
+        get: |c| c.work.story_api_body.clone(),
+        set: |c, v| {
+            c.work.story_api_body = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: url",
+        kind: Kind::Text,
+        help: "the OAuth token endpoint the story API's bearer token comes from; empty = no token",
+        get: |c| c.work.token_url.clone(),
+        set: |c, v| {
+            let v = v.trim();
+            if !v.is_empty() && !v.starts_with("http://") && !v.starts_with("https://") {
+                return Err("must start with http:// or https://".into());
+            }
+            c.work.token_url = v.to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: client id",
+        kind: Kind::Text,
+        help: "the OAuth client id",
+        get: |c| c.work.token_client_id.clone(),
+        set: |c, v| {
+            c.work.token_client_id = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: client secret",
+        kind: Kind::Secret,
+        help: "the OAuth client secret (client credentials grant)",
+        get: |c| c.work.token_client_secret.clone(),
+        set: |c, v| {
+            c.work.token_client_secret = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: grant",
+        kind: Kind::Text,
+        help: "client_credentials (id + secret) or password (id + username + password)",
+        get: |c| c.work.token_grant.clone(),
+        set: |c, v| match v.trim() {
+            "client_credentials" | "password" => {
+                c.work.token_grant = v.trim().to_string();
+                Ok(())
+            }
+            _ => Err("client_credentials or password".into()),
+        },
+    },
+    Field {
+        label: "token: username",
+        kind: Kind::Text,
+        help: "password grant only",
+        get: |c| c.work.token_username.clone(),
+        set: |c, v| {
+            c.work.token_username = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: password",
+        kind: Kind::Secret,
+        help: "password grant only",
+        get: |c| c.work.token_password.clone(),
+        set: |c, v| {
+            c.work.token_password = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: scope",
+        kind: Kind::Text,
+        help: "sent as scope when set",
+        get: |c| c.work.token_scope.clone(),
+        set: |c, v| {
+            c.work.token_scope = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: audience",
+        kind: Kind::Text,
+        help: "sent as audience when set",
+        get: |c| c.work.token_audience.clone(),
+        set: |c, v| {
+            c.work.token_audience = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "token: payload",
+        kind: Kind::Text,
+        help: "form (x-www-form-urlencoded, the usual) or json",
+        get: |c| c.work.token_payload.clone(),
+        set: |c, v| match v.trim() {
+            "form" | "json" => {
+                c.work.token_payload = v.trim().to_string();
+                Ok(())
+            }
+            _ => Err("form or json".into()),
+        },
+    },
+    Field {
+        label: "token: extra",
+        kind: Kind::Text,
+        help: "k=v,k2=v2 added to the token request body (\\, for a comma)",
+        get: |c| c.work.token_extra.clone(),
+        set: |c, v| {
+            crate::work::oauth::parse_extra(v)?;
+            c.work.token_extra = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
         label: "work: agent",
         kind: Kind::Text,
         help: "auto = the local servers in order, else the ACP command; or local / acp",
@@ -502,7 +651,8 @@ impl View<Msg> for SettingsView {
                 ])
             })
             .collect();
-        f.render_widget(Paragraph::new(lines), inner);
+        let scroll = (self.cursor + 1).saturating_sub(inner.height as usize) as u16;
+        f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {

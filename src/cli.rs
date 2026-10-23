@@ -35,6 +35,12 @@ pub enum Command {
     Alias { slug: String, alias: String },
     /// Check env hygiene across every project (exit 1 on errors).
     Lint,
+    /// Show the agents kludge's store knows and, with `--apply`, copy
+    /// them into the settings (local servers, ACP command; never claude).
+    Kludge {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Launch the apps of one or more projects headlessly, together;
     /// Ctrl-C stops them all.
     Launch {
@@ -108,6 +114,7 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
         Some(Command::List) => list(),
         Some(Command::Lint) => lint(),
+        Some(Command::Kludge { apply }) => kludge(apply),
         Some(Command::Launch {
             slugs,
             env,
@@ -264,6 +271,44 @@ fn lint() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn kludge(apply: bool) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    let path = crate::work::knowledge::kludge_db_path(&cfg.work.kludge_db);
+    let Some(agents) = crate::work::kludge::agents(&path)? else {
+        println!("no kludge store at {}", path.display());
+        return Ok(());
+    };
+    println!("kludge store: {}", path.display());
+    if agents.is_empty() {
+        println!("no agents configured there");
+    }
+    for a in &agents {
+        let what = if a.kind == "acp" {
+            a.command.join(" ")
+        } else {
+            format!("{} {}", a.endpoint, a.model).trim().to_string()
+        };
+        println!("  {:<10} {:<7} {what}", a.name, a.kind);
+    }
+    let lines = crate::work::kludge::apply(&mut cfg.work, &agents);
+    if lines.is_empty() {
+        println!("the settings match already");
+    } else if apply {
+        cfg.work.kludge_agents_imported = true;
+        cfg.save(&db)?;
+        for l in &lines {
+            println!("set {l}");
+        }
+    } else {
+        for l in &lines {
+            println!("would set {l}");
+        }
+        println!("(--apply writes them)");
+    }
+    Ok(())
+}
+
 fn restore() -> anyhow::Result<()> {
     let db = Db::open_default()?;
     if db.runs_open()?.is_empty() {
@@ -400,11 +445,9 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
                 s.summary = summary;
                 s.description = description;
                 s.source = StorySource::Manual;
-            } else if let Some(base) = &site
-                && !cfg.work.jira_token.trim().is_empty()
-            {
+            } else if let Ok(src) = crate::work::story_api::source(&cfg.work, &r) {
                 let rt = tokio::runtime::Runtime::new()?;
-                let f = rt.block_on(jira::fetch(&cfg.work, base, &r.key))?;
+                let f = rt.block_on(crate::work::story_api::fetch(&cfg.work, &src, &r.key))?;
                 s.summary = f.summary;
                 s.description = f.description;
                 s.status = f.status;

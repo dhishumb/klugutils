@@ -39,6 +39,30 @@ pub struct WorkConfig {
     pub jira_token: String,
     /// `basic` (Cloud: email + API token) or `bearer` (Data Center PAT).
     pub jira_auth: String,
+    /// A work API that answers with the Jira issue for a key; set, it
+    /// is used instead of Jira's REST API. Called with a bearer token
+    /// from the `token_*` endpoint when one is set.
+    pub story_api_url: String,
+    /// The HTTP method of that call.
+    pub story_api_method: String,
+    /// Its body; `{key}` is the story key.
+    pub story_api_body: String,
+    /// The OAuth token endpoint for the story API (empty = no token).
+    pub token_url: String,
+    pub token_client_id: String,
+    /// Secret.
+    pub token_client_secret: String,
+    /// `client_credentials` or `password`.
+    pub token_grant: String,
+    pub token_username: String,
+    /// Secret.
+    pub token_password: String,
+    pub token_scope: String,
+    pub token_audience: String,
+    /// `form` or `json`.
+    pub token_payload: String,
+    /// `k=v,k2=v2` added to the token request.
+    pub token_extra: String,
     /// Which agent: `auto` (the local servers, else the ACP command),
     /// `local`, or `acp`.
     pub agent: String,
@@ -68,6 +92,9 @@ pub struct WorkConfig {
     pub kludge_db: String,
     /// How many index chunks are attached to the first prompt.
     pub knowledge_chunks: usize,
+    /// The one-time copy of kludge's agents into the settings above
+    /// has run (set once it finds kludge's store).
+    pub kludge_agents_imported: bool,
 }
 
 impl Default for WorkConfig {
@@ -77,6 +104,19 @@ impl Default for WorkConfig {
             jira_user: String::new(),
             jira_token: String::new(),
             jira_auth: "basic".into(),
+            story_api_url: String::new(),
+            story_api_method: "POST".into(),
+            story_api_body: r#"{"key": "{key}"}"#.into(),
+            token_url: String::new(),
+            token_client_id: String::new(),
+            token_client_secret: String::new(),
+            token_grant: "client_credentials".into(),
+            token_username: String::new(),
+            token_password: String::new(),
+            token_scope: String::new(),
+            token_audience: String::new(),
+            token_payload: "form".into(),
+            token_extra: String::new(),
             agent: "auto".into(),
             local_servers: vec![
                 "aalpaca=http://127.0.0.1:11435".into(),
@@ -92,6 +132,7 @@ impl Default for WorkConfig {
             auto_approve: false,
             kludge_db: String::new(),
             knowledge_chunks: 12,
+            kludge_agents_imported: false,
         }
     }
 }

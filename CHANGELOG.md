@@ -61,6 +61,25 @@ All notable changes to issei are recorded here. The format follows
   of kludge's agent settings is gone (the index is still read).
 
 ### Added
+- **Story API**: a work service that answers with the Jira issue for a
+  key, called with a bearer token from an OAuth endpoint (client
+  credentials or password grant; the request and response plumbing is
+  copied from kludge's `kludge-oauth`). Settings: *work: story api url /
+  method / body* (`{key}` is the story key) and *token: url / client id
+  / client secret / grant / username / password / scope / audience /
+  payload / extra*. The token is cached until it expires; the reply is
+  read as a Jira issue wherever the document sits, else kept as text.
+  `issei fake story` plays the API and its token endpoint in tests.
+- **Store tab** (`8`): a read-only look at issei's own SQLite store.
+  Every table with its row count on the left; the selected table's rows
+  on the right (first 500, one line each); Enter shows one row in full.
+  Secret values are masked: env vars marked secret, and settings whose
+  key names a token, secret or password. `r` reloads.
+- **kludge's agents, once**: the first start on a machine with kludge
+  copies its `ollama`-kind agents into *work: local servers* (aalpaca
+  first) and its `copilot` ACP agent into *work: agent command*; claude
+  is never copied. `issei kludge` shows what it would do, `--apply`
+  does it again.
 - **Local model agent**: on aalpaca or Ollama issei runs the coding
   loop itself over the chat-with-tools wire: `read_file`,
   `list_files`, `search`, `write_file`, `run`, confined to the story's

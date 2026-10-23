@@ -11,7 +11,7 @@ use crate::tui::{
     views::{
         LINT, PROJECT_TABS, agent::AgentView, env_grid::EnvGridView, lint::LintView,
         project_detail::ProjectView, run::RunTab, settings::SettingsView, sidebar::ProjectTab,
-        stories::StoryTab, story::StoryView,
+        store::StoreView, stories::StoryTab, story::StoryView,
     },
     widgets::LogView,
     workspace::Workspace,
@@ -31,6 +31,14 @@ pub fn run_tui() -> anyhow::Result<()> {
         let mut w = ws.borrow_mut();
         let root = w.db.root().to_path_buf();
         w.engine = Some(crate::tui::engine::Engine::start(tx.clone(), root)?);
+        // Once: kludge's agents become the agent settings.
+        if let Some(lines) = crate::work::kludge::import_once(&mut w.cfg.work) {
+            let saved = w.cfg.save(&w.db);
+            match saved {
+                Ok(()) => w.notice(format!("from kludge: {}", lines.join("; "))),
+                Err(e) => w.error(e.to_string()),
+            }
+        }
     }
     let mut app = App::new(bus, Theme::default());
     // Project tabs carry the projects sidebar; the Apps tab is the one
@@ -65,6 +73,7 @@ pub fn run_tui() -> anyhow::Result<()> {
     )));
     app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(StoreView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(LogView::new("logs")));
     app.set_tab_dividers(&[PROJECT_TABS, LINT]);
     tracing::info!(

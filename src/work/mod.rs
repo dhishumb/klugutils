@@ -1,19 +1,24 @@
 //! The work half: a story (Jira or pasted) → the repos it touches, each
 //! on a feature branch → a coding agent driven from the TUI.
 //!
-//! Everything here is standalone: Jira over its REST API, git through
-//! the `git` binary, the agent either on a local model server (aalpaca,
-//! Ollama: `local`) or as an ACP child on stdio (`acp`, e.g.
-//! `copilot --acp`). kludge's store is read for its repo index when it
-//! exists and never required.
+//! Everything here is standalone: the story from a work API with an
+//! OAuth token (`story_api`, `oauth`) or from Jira over its REST API
+//! (`jira`), git through the `git` binary, the agent either on a local
+//! model server (aalpaca, Ollama: `local`) or as an ACP child on stdio
+//! (`acp`, e.g. `copilot --acp`). kludge's store is read for its repo
+//! index and, once, its agents (`kludge`) when it exists; it is never
+//! required.
 
 pub mod acp;
 pub mod git;
 pub mod jira;
+pub mod kludge;
 pub mod knowledge;
 pub mod local;
+pub mod oauth;
 pub mod prompt;
 pub mod session;
+pub mod story_api;
 
 use std::path::PathBuf;
 
