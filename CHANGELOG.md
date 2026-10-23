@@ -6,6 +6,35 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.8.1] — 2026-10-22
+
+**5.8.1** (patch): the providers checkbox no longer needs the
+`runprovider` URL repeated in config - a new provider request takes it
+from the request already in your collection.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.8.1 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.**
+
+### Changed
+
+- **HTTP providers: the URL comes from the collection**
+  (`kludge-tab-http`, `kludge-config`). `[http.providers] url` is
+  optional; only `valkey` and `prefix` are required (the row reads `[ ]
+  providers (set [http.providers] valkey, prefix)`). With `url` empty a
+  new provider request copies the URL of the collection's template
+  request - the first whose URL's last path segment is `runprovider`
+  (any case; a trailing `/`, query and fragment ignored), else the first
+  whose name contains `runprovider`, else the first request with a URL -
+  so a `{{BASE}}/runprovider` request keeps following the profile. A set
+  `url` still wins. With neither, `Enter` reads and saves nothing:
+  `provider <name>: no URL - set [http.providers] url, or put the
+  runprovider request in the <collection> collection first`. A new
+  provider request's auth is now `Inherit` (it was `None`, which took no
+  collection or folder token). `kludge http run` and the runner were
+  already URL-free.
+
 ## [5.8.0] — 2026-10-22
 
 **5.8.0** (minor): the second work bug round. The markdown viewer runs
