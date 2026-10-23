@@ -6,6 +6,76 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.9.0] — 2026-10-23
+
+**5.9.0** (minor): the providers checkbox after its first day at work.
+`Enter` on a provider fills the body of your one `runprovider` request
+in place - no request is created any more - from a saved entry, or from
+a sample built out of the provider's JSON Schema; `s` saves the filled
+body as that provider's entry, `/` filters the rows, and `valkey =
+"profile"` says what it needs when the profile has no Valkey keys.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.9.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** A config
+document that still sets `[http.providers] url` parses; the key is
+ignored. The requests v5.8.x saved into a `providers` collection stay
+as they are (delete them from the tree if you do not want them).
+
+### Changed
+
+- **HTTP providers fill the runprovider request in place**
+  (`kludge-tab-http`, `kludge-config`, `kludge-core`). The target is the
+  request whose URL ends in `/runprovider`: the tab in front, else
+  another open tab, else the first such request in the `[http.providers]
+  collection` collection, else in any collection (opened in a tab). With
+  none: `provider <name>: no runprovider request open or in a
+  collection - make one first (POST {{BASE}}/runprovider)`, and nothing
+  is read. `Enter` / `l` / `o` on a provider sets that request's body:
+  the provider's **saved entry** when one exists (no Valkey read), else
+  a sample built from the `schema` field; the request's collection gets
+  the `security_context: {{security_context}}` header and the variable
+  (any collection, not only `providers`), and the tab is marked
+  modified as a hand edit would. Nothing else on the request changes.
+  `s` on a provider row saves the request's current body (and its own
+  `security_context` header, when it sets one) as that provider's entry
+  in the new `http/providers` table; the row reads `[x]`. `d` deletes
+  the entry after `y`. `/` filters the rows (the checkbox row shows
+  `[x] providers  2 of 30  /rep`; `Enter` keeps it, `Esc` clears it);
+  `r` lists again. `[http.providers] url` is gone. `kludge http run` and
+  the runner fill the variable for every collection carrying the header.
+- **A sample from the JSON Schema** (`providers/schema.rs`). The
+  `schema` field is a JSON Schema, not a sample body: the sample takes
+  `default`, else `examples[0]` / `example`, else `const`, else
+  `enum[0]`; local `$ref`s (`#/definitions/..`, `#/$defs/..`, any
+  pointer) resolve against the root; `allOf` merges, `oneOf` / `anyOf`
+  take the first; a `type` list takes its first non-null; an object
+  lists every property in the schema's order, an array holds one sample
+  of `items`, strings are `""`, numbers `0`, booleans `false`; depth is
+  capped at 12. A field that is a plain sample object (no schema keys
+  with schema-shaped values) is still blanked as before; a schema that
+  describes the whole body (`properties.input`) is unwrapped. Property
+  order survives (an order-keeping JSON type of its own; serde_json's
+  `preserve_order` is not switched on).
+- **The `profile` alias says what it needs** (`kludge-core`). `valkey =
+  "profile"` means the profile's own `VALKEY_URL` / `VALKEY_HOST` - not
+  the Cloud tab's current connection. With neither set the status reads
+  `valkey profile: the profile sets no VALKEY_URL / VALKEY_HOST; its
+  [aws] caches are: <names> - name one of those in [http.providers]
+  valkey` (the `[aws]` row's short name, from the active and `shared`
+  profiles' `ELASTICACHE_CACHES`); an unknown alias lists the stored
+  aliases and the cache names.
+
+### Known
+
+- A runprovider tab whose URL was edited away still counts through its
+  saved request. A tab switch while a schema read is in flight fills
+  the target found when the read lands.
+- The ElastiCache IAM path through the HTTP tab is still untested
+  against a real cache (the credentials and the pooled connection are
+  the Cloud tab's).
+
 ## [5.8.2] — 2026-10-22
 
 **5.8.2** (patch): `kludge server stop` / `restart` and the install
