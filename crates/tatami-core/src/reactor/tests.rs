@@ -2310,18 +2310,74 @@ fn a_dead_app_is_swept_on_the_periodic_rescan() {
 }
 
 #[test]
-fn a_write_to_a_window_that_no_longer_exists_forgets_it() {
-    // AX -25212 on a ghost: the element is invalid, the window is gone.
+fn a_write_answered_no_window_keeps_the_window_and_tries_again() {
+    // Around a lock every live window's element is invalid for a moment,
+    // and a layout that ran then took each failed write as the window
+    // gone: it came back unmanaged behind another workspace, the keys
+    // dead to it. An error from a write of ours is not proof of anything.
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],
         &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
     );
-    t.fake().vanish_window(h[1]);
-    // Any layout that writes to it: a resize moves both frames.
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            invalid: 2,
+            ..Behaviour::default()
+        },
+    );
     t.focus(h[0]);
     t.ok("resize width +100");
-    assert!(!t.r.by_handle.contains_key(&h[1]));
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert!(t.r.by_handle.contains_key(&h[1]), "b is still managed");
+    assert_eq!(t.frame(h[0]).w, 600.0);
+    assert_eq!(t.frame(h[1]).w, 500.0, "b has not moved yet");
+    t.elapse(super::ERROR_RETRY[1]);
+    t.settle();
+    assert_eq!(
+        t.frame(h[1]),
+        r(600.0, 0.0, 400.0, H),
+        "and lands once its element answers again"
+    );
+}
+
+#[test]
+fn a_lock_and_unlock_is_not_a_screen_change() {
+    // macOS reports screen changes around a lock: no screens, then the
+    // same ones as before. Each ran a full layout while every element
+    // was still invalid, and filed the desk again. Nothing changed, so
+    // nothing is done.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            ignore_frames: true,
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start(f, cfg(), None);
+    t.out.clear();
+    t.replug(vec![]);
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    assert!(
+        !t.calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::SetFrame { .. })),
+        "no layout ran"
+    );
+    assert!(
+        !t.out.iter().any(|o| matches!(
+            o,
+            Outcome::Broadcast(IpcEvent::MonitorsChanged { .. }) | Outcome::Dirty
+        )),
+        "nothing announced or saved: {:?}",
+        t.out
+    );
+    // A monitor that really left is still acted on.
+    t.replug(vec![mon("m1", 0.0)]);
+    assert_eq!(t.r.order.len(), 1);
 }
 
 #[test]
@@ -2383,17 +2439,31 @@ fn a_saved_row_comes_back_as_master_and_stack_under_the_master_default() {
 }
 
 #[test]
-fn raising_a_window_that_no_longer_exists_forgets_it_instead() {
-    // TextEdit at home: a window closed a moment ago was raised to give
-    // it focus, which activated an app with no windows left, and that
-    // opened a new document. Gone is gone.
+fn raising_a_window_whose_element_is_invalid_keeps_it() {
+    // The platform refuses to activate an app for a window whose element
+    // is invalid (TextEdit woken with no windows opened a new one), and
+    // the reactor used to forget the window on that answer. A live
+    // window's element is invalid around a lock too; only the destroy
+    // event says gone.
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],
         &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
     );
     t.focus(h[0]);
-    t.fake().vanish_window(h[1]);
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            invalid: 1,
+            ..Behaviour::default()
+        },
+    );
     let _ = t.run("focus right");
+    assert!(
+        t.r.by_handle.contains_key(&h[1]),
+        "a failed raise is not a close"
+    );
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    t.event(PlatformEvent::WindowDestroyed(h[1]));
     assert!(!t.r.by_handle.contains_key(&h[1]));
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
 }

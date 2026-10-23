@@ -88,8 +88,14 @@ scripts/install.sh --upgrade                                                    
 - The terminate notification is not delivered for every quit either (a
   quit and relaunch of the same bundle, a re-exec). `sweep_dead_apps`
   asks the kernel (`app_alive`, `kill(pid, 0)`) on every rescan and app
-  launch, and a `NoWindow` answer to any call (AX -25212) forgets the
-  window in `finish`. A ghost tile is worse than a missed window.
+  launch. A ghost tile is worse than a missed window, but a `NoWindow`
+  answer (AX -25212) to a frame write or a raise of ours is not proof:
+  around a screen lock every live window's element is invalid, and
+  forgetting on that left real windows unmanaged behind a workspace.
+  Only a destroy event, a dead pid, or `NoWindow` from a close the user
+  asked for forgets a window. Lock and unlock also report screen changes
+  with no screens, then the same screens; `on_screens_changed` does
+  nothing for either.
 - A new standard window is always a tile; only a rule floats one. An
   app still launching says its size is not settable and errors on frame
   writes, and taking either as "cannot be tiled" left windows floating

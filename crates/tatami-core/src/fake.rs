@@ -30,6 +30,9 @@ pub struct Behaviour {
     pub error_writes: u8,
     /// This many frame reads answer nothing first.
     pub unreadable_frames: u8,
+    /// This many frame writes and raises answer `NoWindow` first, as a
+    /// live window's element does around a screen lock.
+    pub invalid: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,6 +329,10 @@ impl Platform for FakePlatform {
             order,
         });
         let win = st.window(w)?;
+        if win.behaviour.invalid > 0 {
+            win.behaviour.invalid -= 1;
+            return Err(PlatformError::NoWindow);
+        }
         if win.behaviour.error_writes > 0 {
             win.behaviour.error_writes -= 1;
             return Err(PlatformError::Ax(-25204));
@@ -338,7 +345,11 @@ impl Platform for FakePlatform {
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError> {
         let mut st = self.st.borrow_mut();
         st.calls.push(FakeCall::Raise(w));
-        st.window(w)?;
+        let win = st.window(w)?;
+        if win.behaviour.invalid > 0 {
+            win.behaviour.invalid -= 1;
+            return Err(PlatformError::NoWindow);
+        }
         if st.focused != Some(w) {
             st.focused = Some(w);
             st.events.push(PlatformEvent::WindowFocused(w));

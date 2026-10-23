@@ -219,8 +219,12 @@ so `sweep_dead_apps` (every `APP_SCAN_EVERY`, and first thing in
 (`Platform::app_alive`, `kill(pid, 0)`; AppKit is not asked, it keeps a
 stale record for a re-exec'd app) and runs the terminate path for the
 dead. A `PlatformError::NoWindow` (AX -25212, the element is invalid)
-from a frame write or a close queues the window in `gone`, forgotten in
-`finish` after the pass that found it.
+from a close the user asked for queues the window in `gone`, forgotten
+in `finish` after the pass that found it. The same answer to a frame
+write or a raise of ours is an error like any other, retried on
+`ERROR_RETRY` with the window kept: around a screen lock every live
+window's element is invalid for a moment, and a window forgotten then
+stayed on screen unmanaged.
 
 **Frame transactions** (`request_frame`, `verify_frames`). A request
 within 1 pt of the current or pending frame is skipped. Every write is
@@ -328,9 +332,10 @@ when identical panels share one (`#2`, `#3`… left to right, so the
 suffix repeats on every connection); `MonitorId`s live only while it
 is connected; order is left to right by `frame.x`. A screen change
 is acted on `SCREENS_SETTLE` (2 s) after the last one, since a dock
-reports its monitors one at a time. `on_screens_changed` then
-ignores an empty screen list (display sleep), refreshes matched
-monitors, gives new ones a workspace, moves a removed monitor's
+reports its monitors one at a time. `on_screens_changed` reads one
+snapshot and does nothing for an empty list (display sleep, a lock) or
+one identical to the monitors it has (an unlock), then refreshes
+matched monitors, gives new ones a workspace, moves a removed monitor's
 workspaces to the monitor that arrived in the same change at the same
 rank from the left (a dock swap), else hidden to the leftmost remaining
 one (per-monitor name clashes merge their windows), recomputes parking

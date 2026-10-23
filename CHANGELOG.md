@@ -19,6 +19,18 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **A lock and unlock no longer loses windows.** macOS reports screen
+  changes around a lock, with no screens and then the same ones as
+  before, while every window's Accessibility element is still invalid.
+  Each one ran a full layout, every write failed with "no window", and
+  that answer was taken as the window closed: it was dropped from the
+  layout and saved that way, and came back on screen unmanaged behind
+  whatever workspace was showing, missing from `list-windows`, the
+  keys dead to it. A screen change that reports nothing, or exactly
+  the monitors already known, now does nothing at all; and a failed
+  write or raise of tatami's own is retried, never proof that a window
+  is gone. Only a destroy event, a dead process, or a close you asked
+  for forgets one.
 - **Only a key moves the pointer.** With `mouse_follows_focus` on, every
   focus macOS reported dragged the pointer to that window's monitor,
   including windows that appeared on their own and a close handing

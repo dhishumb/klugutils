@@ -555,7 +555,8 @@ impl<P: Platform> Reactor<P> {
             scratch: Vec::new(),
             scratch_ids: Vec::new(),
         };
-        r.sync_screens();
+        let screens = distinct_screens(r.p.screens());
+        r.sync_screens(screens);
         r.rescan();
         let focus =
             r.p.focused_window()
@@ -998,6 +999,8 @@ impl<P: Platform> Reactor<P> {
 
     /// Apply deferred overlay/status/mode changes and hand back outcomes.
     fn finish(&mut self) -> Vec<Outcome> {
+        // Only a close the user asked for puts a window here: the one
+        // call whose `NoWindow` means what it says.
         while let Some(id) = self.gone.pop() {
             if let Some(m) = self.wins.get(id) {
                 tracing::info!(app = %m.w.app_name, title = %m.w.title, "window no longer exists; forgetting it");
@@ -2173,8 +2176,7 @@ impl<P: Platform> Reactor<P> {
 
     /// Read `screens()`, match by uuid, add new monitors, drop vanished ones
     /// (their workspaces move to a remaining monitor, merging on clashes).
-    fn sync_screens(&mut self) {
-        let screens = distinct_screens(self.p.screens());
+    fn sync_screens(&mut self, screens: Vec<MonitorInfo>) {
         if screens.is_empty() {
             // Display sleep or a reconfiguration in flight; keep what we have.
             return;
@@ -2255,16 +2257,36 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
+    /// The same monitors, each with the same name, frame, visible frame
+    /// and main flag it has now.
+    fn screens_unchanged(&self, screens: &[MonitorInfo]) -> bool {
+        screens.len() == self.monitors.len()
+            && screens
+                .iter()
+                .all(|s| self.monitors.values().any(|m| m.info == *s))
+    }
+
     fn on_screens_changed(&mut self) {
+        // One snapshot for the whole pass. Locking and unlocking the
+        // screen reports screen changes too, with no screens at all and
+        // then the same ones as before, while the windows' AX elements
+        // are still invalid; laying everything out again on those did
+        // nothing but fail writes. Nothing changed, nothing to do.
+        let screens = distinct_screens(self.p.screens());
+        if screens.is_empty() {
+            tracing::info!("screens: none reported; keeping the monitors as they were");
+            return;
+        }
+        if self.screens_unchanged(&screens) {
+            tracing::debug!("screens: unchanged");
+            return;
+        }
         // Leaving a desk: hand its layout to the daemon before the
         // vanished monitor's workspaces are folded into the rest, so what
         // is filed is the arrangement as it was, not the fallback.
         let before = self.desk_id();
-        let now_present: Vec<String> = distinct_screens(self.p.screens())
-            .into_iter()
-            .map(|s| s.uuid)
-            .collect();
-        let changing = !now_present.is_empty() && tatami_state::desk_id_of(&now_present) != before;
+        let now_present: Vec<&str> = screens.iter().map(|s| s.uuid.as_str()).collect();
+        let changing = tatami_state::desk_id_of(&now_present) != before;
         // Filed when it has a file to bring up to date, or stood long
         // enough to have been arranged.
         let filing = changing
@@ -2274,7 +2296,7 @@ impl<P: Platform> Reactor<P> {
         if changing {
             self.desk_since = self.now;
         }
-        self.sync_screens();
+        self.sync_screens(screens);
         // A desk never saved has nothing for the daemon to hand back; it
         // starts the way the config says a window should.
         if changing && !self.desks.iter().any(|d| d.id == self.desk_id()) {
@@ -3253,15 +3275,13 @@ impl<P: Platform> Reactor<P> {
             .set_window_frame(m.w.handle, rect, SetOrder::PosSizePos)
         {
             Ok(()) => false,
-            Err(PlatformError::NoWindow) => {
-                // The element is invalid: the window is gone and nobody
-                // said so. Forgotten once this pass is over.
-                m.w.expected = None;
-                self.gone.push(id);
-                return false;
-            }
             Err(e) => {
-                // The app is busy (launching, usually): try again later.
+                // The app is busy (launching, usually), or the element is
+                // invalid for the moment (every window's is, around a
+                // lock): try again later. An error from a write of ours
+                // says nothing about whether the window exists; a window
+                // taken for gone on one stayed on screen, unmanaged, and
+                // the keys were dead to it.
                 tracing::debug!(app = %m.w.app_name, title = %m.w.title, "frame write failed ({e}); retrying");
                 true
             }
@@ -3293,19 +3313,18 @@ impl<P: Platform> Reactor<P> {
         true
     }
 
-    /// Raise through the platform; a window it reports gone is forgotten
-    /// in `finish`. Never activate an app for a window that no longer
-    /// exists: a document app woken with no windows opens a new one.
+    /// Raise through the platform. The platform never activates an app
+    /// for a window whose element is invalid (a document app woken with
+    /// no windows opens a new one), and the window is kept: the element
+    /// of a live window is invalid around a lock too, and only a destroy
+    /// event, a dead process or a close the user asked for says gone.
     fn raise_h(&mut self, h: WindowHandle) -> bool {
         match self.p.raise(h) {
             Ok(()) => true,
-            Err(PlatformError::NoWindow) => {
-                if let Some(id) = self.by_handle.get(&h).copied() {
-                    self.gone.push(id);
-                }
+            Err(e) => {
+                tracing::debug!(window = ?h, "raise failed: {e}");
                 false
             }
-            Err(_) => false,
         }
     }
 
@@ -3392,11 +3411,6 @@ impl<P: Platform> Reactor<P> {
                             t.attempt = 1;
                             t.deadline = now + VERIFY_AFTER[0];
                         }
-                        Err(PlatformError::NoWindow) => {
-                            self.gone.push(tx.win);
-                            self.txs.swap_remove(i);
-                            continue;
-                        }
                         Err(_) => {
                             t.errors += 1;
                             t.deadline = now + ERROR_RETRY[usize::from(t.errors) - 1];
@@ -3422,11 +3436,6 @@ impl<P: Platform> Reactor<P> {
                     Ok(()) => {
                         t.deadline = now + VERIFY_AFTER[usize::from(t.attempt)];
                         t.attempt += 1;
-                    }
-                    Err(PlatformError::NoWindow) => {
-                        self.gone.push(tx.win);
-                        self.txs.swap_remove(i);
-                        continue;
                     }
                     Err(_) => {
                         t.errors = 1;
