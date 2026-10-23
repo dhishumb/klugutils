@@ -9,9 +9,9 @@ use crate::tui::{
     App, EventBus, RunOpts, Theme, TuiLogLayer,
     msg::Msg,
     views::{
-        LINT, PROJECT_TABS, agent::AgentView, debug::DebugView, env_grid::EnvGridView,
-        lint::LintView, project_detail::ProjectView, run::RunTab, settings::SettingsView,
-        sidebar::ProjectTab, stories::StoryTab, story::StoryView,
+        LINT, PROJECT_TABS, agent::AgentView, env_grid::EnvGridView, lint::LintView,
+        project_detail::ProjectView, run::RunTab, settings::SettingsView, sidebar::ProjectTab,
+        stories::StoryTab, story::StoryView,
     },
     widgets::LogView,
     workspace::Workspace,
@@ -44,10 +44,6 @@ pub fn run_tui() -> anyhow::Result<()> {
     ));
     app.push_view(project_tab(
         Box::new(EnvGridView::new(ws.clone(), tx.clone())),
-        false,
-    ));
-    app.push_view(project_tab(
-        Box::new(DebugView::new(ws.clone(), tx.clone())),
         false,
     ));
     app.push_view(project_tab(

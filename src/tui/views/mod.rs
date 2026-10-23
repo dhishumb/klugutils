@@ -4,7 +4,6 @@
 pub mod agent;
 pub mod browse;
 pub mod dashboard;
-pub mod debug;
 pub mod draft_review;
 pub mod env_grid;
 pub mod launch;
@@ -84,21 +83,20 @@ pub fn step(cursor: usize, n: usize, nav: Nav) -> Option<usize> {
     })
 }
 
-/// Tab indices, in the order the host pushes the views: the four
+/// Tab indices, in the order the host pushes the views: the three
 /// project tabs (they carry the projects sidebar), the two story tabs
 /// (the stories sidebar), then the global ones. The tab bar is flat:
 /// every tab has its digit, always.
 pub const APPS: usize = 0;
 pub const ENV: usize = 1;
-pub const DEBUG: usize = 2;
-pub const RUN: usize = 3;
-pub const STORY: usize = 4;
-pub const AGENT: usize = 5;
-pub const LINT: usize = 6;
-pub const SETTINGS: usize = 7;
-pub const LOGS: usize = 8;
+pub const RUN: usize = 2;
+pub const STORY: usize = 3;
+pub const AGENT: usize = 4;
+pub const LINT: usize = 5;
+pub const SETTINGS: usize = 6;
+pub const LOGS: usize = 7;
 /// How many leading tabs are project tabs.
-pub const PROJECT_TABS: usize = 4;
+pub const PROJECT_TABS: usize = 3;
 
 /// Word-wrap `text` to `width` columns (paragraph breaks kept; a word
 /// longer than the width is cut).

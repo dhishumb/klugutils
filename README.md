@@ -9,7 +9,7 @@ feature branches, and a coding agent (over ACP) doing the story while
 you watch and steer.
 
 ```
- issei   1 apps   2 env   3 debug   4 run   │  5 story   6 agent   │  7 lint   8 settings   9 logs
+ issei   1 apps   2 env   3 run   │  4 story   5 agent   │  6 lint   7 settings   8 store   9 logs
 ┌ projects ────────┐┌ payments — apps ───────────────────────────────────────┐
 │▾ payments      2 ││    app      kind    role     dir       port       run  │
 │    api         │ ││on  api      python  service  api       PORT=8000  uv … │
@@ -17,13 +17,13 @@ you watch and steer.
 │▸ billing       3 ││                                                        │
 ```
 
-Nine tabs, one digit each, always. On the first four the projects list
-is on the left and the tab belongs to the selected project (apps, env,
-debug, run). On *story* and *agent* the stories list takes the left.
-Lint, settings and logs are global.
+Nine tabs, one digit each, always. On the first three the projects
+list is on the left and the tab belongs to the selected project (apps,
+env, run). On *story* and *agent* the stories list takes the left.
+Lint, settings, store and logs are global.
 
 ```
- issei   1 apps   2 env   3 debug   4 run   │  5 story   6 agent   │  7 lint   8 settings   9 logs
+ issei   1 apps   2 env   3 run   │  4 story   5 agent   │  6 lint   7 settings   8 store   9 logs
 ┌ stories ────────┐┌ aalpaca · qwen3-30b-a3b — working…  turn 2 ┐┌ plan ──────────────────┐
 │◉ PAY-12  Add re…││you    sent PAY-12: the story, 2 re…││✓ read the handlers     │
 │○ PAY-15  Fix lo…││agent  I'll start with the API…     ││▸ add the refund route  │
@@ -122,14 +122,13 @@ fields.
 
 | Tab | What |
 |---|---|
-| **1 apps** | the selected app's fields, one list: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
+| **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
-| **3 debug** | the selected app's debugger fields and the project's `launch.json` entries with their env (Enter cycles it, `w` writes them now). The editor and the debug ports are in Settings |
-| **4 run** | env and mode on top (`Space` cycles them), then every project's apps (`Space` checks one or a whole project); Enter pre-flights then starts; then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
-| **5 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
-| **6 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
-| **7 lint** | hygiene findings across every project; Enter jumps to the cell |
-| **8 settings** | everything else: timeouts, sample names, masking, and the Jira / agent / git rules of the story tabs |
+| **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), then every project's apps (`Space` checks one or a whole project); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
+| **4 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
+| **5 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
+| **6 lint** | hygiene findings across every project; Enter jumps to the cell |
+| **7 settings** | everything else: timeouts, sample names, masking, and the Jira / agent / git rules of the story tabs |
 | **9 logs** | issei's own log |
 
 `?` shows the keys of the current tab. Plain keys only, no Alt/Ctrl

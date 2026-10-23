@@ -1,7 +1,7 @@
-//! Apps tab: the selected app's fields (its debugger fields live on
-//! the Debug tab). The projects tree on the left is what picks the
-//! project and the app; this tab is one list of fields: Enter edits
-//! or flips the one under the cursor, Space flips `enabled`.
+//! Apps tab: the selected app's fields, the debugger ones in a group
+//! at the end. The projects tree on the left is what picks the project
+//! and the app; this tab is one list of fields: Enter edits or flips
+//! the one under the cursor, Space flips `enabled`.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -48,7 +48,7 @@ pub(crate) enum Field {
 }
 
 /// Every editable field; `PromptId::AppField(i)` indexes this. The
-/// Apps tab shows the first [`APP_FIELDS`], the Debug tab the rest.
+/// first [`APP_FIELDS`] are the app, the rest its debugger.
 pub(crate) const FIELDS: [Field; 16] = [
     Field::Name,
     Field::Dir,
@@ -68,7 +68,7 @@ pub(crate) const FIELDS: [Field; 16] = [
     Field::DebugProgram,
 ];
 
-/// How many of [`FIELDS`] the Apps tab shows.
+/// Where the debugger group of [`FIELDS`] starts.
 pub(crate) const APP_FIELDS: usize = 12;
 
 impl Field {
@@ -297,20 +297,28 @@ impl View<Msg> for ProjectView {
             ]),
             Line::from(""),
         ];
-        lines.extend(FIELDS[..APP_FIELDS].iter().enumerate().map(|(i, fld)| {
+        for (i, fld) in FIELDS.iter().enumerate() {
+            if i == APP_FIELDS {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "  debugger  (the Run tab's debug mode uses these; w there writes launch.json)",
+                    Style::default().fg(theme.muted),
+                )));
+            }
             let style = if i == self.field {
                 Style::default().bg(theme.selection)
             } else {
                 Style::default()
             };
-            Line::from(vec![
+            lines.push(Line::from(vec![
                 Span::styled(format!("{:>14}  ", fld.label()), style.fg(theme.muted)),
                 Span::styled(format!("{:<40}", fld.get(a)), style),
                 Span::styled(format!("  {}", fld.hint()), style.fg(theme.muted)),
-            ])
-        }));
-        let scroll =
-            (self.field + 2).saturating_sub(inner.height.saturating_sub(1) as usize) as u16;
+            ]));
+        }
+        // The cursor's line: the two header lines, plus two for the group.
+        let cursor_line = self.field + 2 + if self.field >= APP_FIELDS { 2 } else { 0 };
+        let scroll = cursor_line.saturating_sub(inner.height.saturating_sub(1) as usize) as u16;
         f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
     }
 
@@ -323,7 +331,7 @@ impl View<Msg> for ProjectView {
                 Nav::Left => KeyOutcome::Pass,
                 Nav::Right => KeyOutcome::Consumed,
                 nv => {
-                    if let Some(i) = step(self.field, APP_FIELDS, nv) {
+                    if let Some(i) = step(self.field, FIELDS.len(), nv) {
                         self.field = i;
                     }
                     KeyOutcome::Consumed

@@ -93,7 +93,7 @@ All optional; issei says in place what is missing.
   change the value on the Env tab or stop the other process.
 - **Debug attach fails for a `vite` / `next` app** — the inspector went
   through `NODE_OPTIONS` and the package manager grabbed the port. Set a
-  direct debug command on the Debug tab (`e` on *debug*), e.g.
+  direct debug command on the Apps tab (the *debug* field), e.g.
   `node --inspect=127.0.0.1:{debug_port} node_modules/vite/bin/vite.js`.
 - **lldb attach refused on macOS** — allow Developer Tools access when
   prompted (or `DevToolsSecurity -enable`), or turn on *rust launch

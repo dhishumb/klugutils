@@ -36,6 +36,12 @@ All notable changes to issei are recorded here. The format follows
   the `launch.json` section only; the editor and port settings live in
   Settings. The Run picker's env and mode are its first two rows and
   Space cycles them like any toggle (`e` / `m` are gone).
+- **No Debug tab.** Its debugger fields are the last group of the Apps
+  tab's field list, and the `launch.json` attach entries are written
+  from the Run tab: pick the apps, set mode to debug, `w` writes them
+  (a debug run still rewrites them with live pids). Tabs are now
+  *1 apps 2 env 3 run │ 4 story 5 agent │ 6 lint 7 settings 8 store
+  9 logs*.
 - **The projects tree is folded.** `j` / `k` go project to project
   (they used to walk through every app of the open project first); `l`
   on a project opens its apps and `h` folds them, Enter goes straight

@@ -42,3 +42,6 @@ __debug_bin*
 
 # macOS Finder metadata
 .DS_Store
+
+# agent worktrees
+/.claude/worktrees/

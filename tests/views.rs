@@ -403,6 +403,9 @@ fn project_view_edits_fields() {
     let text = frame(&mut v, 120, 30);
     assert!(text.contains("npm run dev"), "{text}");
     assert!(text.contains("web  node service  on"), "{text}");
+    // The debugger fields are the last group of the same list.
+    assert!(text.contains("debugger"), "{text}");
+    assert!(text.contains("debug kind"), "{text}");
     // Space flips enabled from anywhere; Enter on the role row flips it.
     v.on_key(key(' '));
     assert!(!ws.borrow().app().unwrap().enabled);
@@ -719,7 +722,7 @@ mod layout {
     use super::*;
     use issei::tui::{
         msg::ConfirmId,
-        views::{debug::DebugView, project_detail::ProjectView, run::RunTab, sidebar::ProjectTab},
+        views::{project_detail::ProjectView, run::RunTab, sidebar::ProjectTab},
     };
 
     /// node-single plus rust-ws onboarded; the Apps tab wrapped as the
@@ -867,7 +870,7 @@ mod layout {
     }
 
     #[test]
-    fn debug_tab_edits_app_fields_and_writes_launch_json() {
+    fn run_picker_in_debug_mode_writes_launch_json() {
         // A private copy of the fixture, so `w` writes nowhere shared.
         let repo = tempfile::tempdir().unwrap();
         let src = fixture("node-single");
@@ -882,33 +885,27 @@ mod layout {
         issei::onboard::onboard(&db, draft).unwrap();
         let ws = Workspace::with_db(db).unwrap().shared();
         let bus: EventBus<Msg> = EventBus::new();
-        let mut v = DebugView::new(ws.clone(), bus.sender());
+        let mut v = RunTab::new(ws.clone(), bus.sender());
         let text = frame(&mut v, 130, 30);
         assert!(
-            !text.contains("editor command"),
-            "settings live in Settings: {text}"
+            !text.contains("launch.json"),
+            "run mode says nothing: {text}"
         );
-        assert!(text.contains("debug kind"), "{text}");
-        assert!(text.contains("launch.json"), "{text}");
-        assert!(text.contains("pr: web (local)"), "{text}");
-
-        // The app's debug fields sit above the env row: e opens a prompt.
-        v.on_key(key('G'));
-        v.on_key(key('k'));
-        assert!(matches!(v.on_key(key('e')), KeyOutcome::Overlay(_)));
-
-        // The env row (last editable) cycles on Enter; w writes the
-        // file into the repo.
-        v.on_key(key('G'));
-        v.on_key(code(KeyCode::Enter));
+        // g to the env row, j to mode, Space: run → debug; the panel
+        // explains the attach entries and w writes them into the repo.
+        v.on_key(key('g'));
+        v.on_key(key('j'));
+        v.on_key(key(' '));
         let text = frame(&mut v, 130, 30);
-        assert!(text.contains("pr: web (dev)"), "{text}");
+        assert!(text.contains("mode  debug"), "{text}");
+        assert!(text.contains("launch.json"), "{text}");
+        assert!(text.contains("w writes the attach entries"), "{text}");
         v.on_key(key('w'));
         let path = repo.path().join(".vscode/launch.json");
         assert!(path.exists(), "{:?}", ws.borrow().notice);
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(json["configurations"][0]["name"], "pr: web (dev)");
+        assert_eq!(json["configurations"][0]["name"], "pr: web (local)");
         let slug = ws.borrow().project().unwrap().slug.clone();
         assert!(store.path().join(format!("launch/{slug}.json")).exists());
     }

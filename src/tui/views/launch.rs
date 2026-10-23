@@ -2,7 +2,7 @@
 //! project in one list, env, mode; pre-flight; start. Apps from several
 //! projects start as one set and go down as one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -15,7 +15,7 @@ use ratatui::{
 
 use crate::{
     launch::{LaunchPlan, RunState, plan, ports, preflight},
-    model::{EnvName, Mode, Project},
+    model::{DebugKind, EnvName, Mode, Project},
     tui::{
         app::{KeyOutcome, View},
         event::UiSender,
@@ -107,6 +107,10 @@ impl LaunchView {
     fn is_on(&self, p: &Project, ai: usize) -> bool {
         self.selected
             .contains(&(p.slug.clone(), p.apps[ai].app_id.clone()))
+    }
+
+    fn is_on_any(&self, p: &Project) -> bool {
+        (0..p.apps.len()).any(|ai| self.is_on(p, ai))
     }
 
     fn set(&mut self, p: &Project, ai: usize, on: bool) {
@@ -212,6 +216,55 @@ impl LaunchView {
         }
     }
 
+    /// `w`: the attach entries for the checked apps, written now (no
+    /// pids: lldb entries ask the editor to pick the process), so the
+    /// editor is set up before a debug run; the run rewrites them.
+    fn write_launch_json(&mut self) {
+        let selection = self.selection();
+        let mut ws = self.ws.borrow_mut();
+        let sel: Vec<(&Project, Vec<String>)> = selection
+            .iter()
+            .map(|(p, ids)| {
+                let ids = ids
+                    .iter()
+                    .filter(|id| {
+                        p.apps
+                            .iter()
+                            .any(|a| &a.app_id == *id && a.debug_kind != DebugKind::None)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (p, ids)
+            })
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        if sel.is_empty() {
+            ws.error("no checked app has a debug kind (the Apps tab's debugger fields)");
+            return;
+        }
+        let sel: Vec<(&Project, &[String])> =
+            sel.iter().map(|(p, ids)| (*p, ids.as_slice())).collect();
+        let n: usize = sel.iter().map(|(_, ids)| ids.len()).sum();
+        let cfg = ws.cfg.clone();
+        let result = plan::build_many(&ws.db, &cfg, &sel, self.env, Mode::Debug, &ports::is_free)
+            .and_then(|plan| {
+                crate::debug::launch_json::write(
+                    &plan,
+                    &HashMap::new(),
+                    ws.db.root(),
+                    cfg.rust_launch_fallback,
+                )
+            });
+        match result {
+            Ok(path) => ws.notice(format!(
+                "wrote {n} entr{} to {}",
+                if n == 1 { "y" } else { "ies" },
+                path.display()
+            )),
+            Err(e) => ws.error(e.to_string()),
+        }
+    }
+
     fn start(&mut self) -> KeyOutcome<Msg> {
         let Some((plan, findings)) = self.checked.take() else {
             return KeyOutcome::Consumed;
@@ -262,6 +315,7 @@ impl View<Msg> for LaunchView {
             ("a", "all / none"),
             ("Enter", "pre-flight, then start"),
             ("!", "start despite warnings"),
+            ("w", "write launch.json"),
         ]
     }
 
@@ -373,6 +427,29 @@ impl View<Msg> for LaunchView {
         );
 
         let mut lines = Vec::new();
+        if self.mode == Mode::Debug {
+            let roots: Vec<String> = ws
+                .projects
+                .iter()
+                .filter(|p| self.is_on_any(p))
+                .map(|p| p.root.join(".vscode/launch.json").display().to_string())
+                .collect();
+            lines.push(Line::from(Span::styled(
+                "debug: apps start with their debugger listening; attach from the editor",
+                Style::default().fg(theme.muted),
+            )));
+            for r in roots {
+                lines.push(Line::from(Span::styled(
+                    format!("  {r}"),
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "  w writes the attach entries now; a debug run rewrites them with pids",
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(""));
+        }
         match &self.checked {
             None => lines.push(Line::from(Span::styled(
                 "Enter runs pre-flight on the checked apps",
@@ -500,6 +577,7 @@ impl View<Msg> for LaunchView {
                 }
                 self.preflight();
             }
+            KeyCode::Char('w') => self.write_launch_json(),
             KeyCode::Char('!') => {
                 if self.checked.is_none() {
                     self.preflight();
