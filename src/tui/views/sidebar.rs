@@ -1,14 +1,15 @@
 //! The projects sidebar every project tab carries, and the tab wrapper
 //! that draws it beside a content view.
 //!
-//! The sidebar is a tree: one row per project, the selected project
-//! expanded to its apps. Moving the cursor *is* selecting: the content
-//! on the right follows at once. `l` / Right / Enter move the keyboard
-//! into the content, `h` / Left (passed up by the content) bring it
-//! back, and `Tab` toggles; the focus is shared by every project tab
-//! (`Workspace::side`), so switching tabs keeps it. Only the pane with
-//! the keyboard shows a selection bar (`dim_cursor`), so there is one
-//! cursor on screen.
+//! The sidebar is a tree: one row per project, folded. `j` / `k` go
+//! project to project; `l` on a project unfolds its apps (the cursor
+//! moves onto the first), `h` on an app folds them again. Moving the
+//! cursor *is* selecting: the content on the right follows at once.
+//! Enter (or `l` on an app) moves the keyboard into the content, `h` /
+//! Left (passed up by the content) brings it back, and `Tab` toggles;
+//! the focus is shared by every project tab (`Workspace::side`), so
+//! switching tabs keeps it. Only the pane with the keyboard shows a
+//! selection bar (`dim_cursor`), so there is one cursor on screen.
 //!
 //! The letters act on the row under the cursor: on a project row `e`
 //! aliases, `d` removes and Space turns every app on or off; on an app
@@ -80,7 +81,7 @@ impl ProjectTab {
         let mut rows = Vec::new();
         for (pi, p) in ws.projects.iter().enumerate() {
             rows.push(Row::Project(pi));
-            if pi == ws.sel_project {
+            if pi == ws.sel_project && ws.side.on_app {
                 rows.extend((0..p.apps.len()).map(|ai| Row::App(pi, ai)));
             }
         }
@@ -195,9 +196,14 @@ impl ProjectTab {
     fn sidebar_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
         if let Some(nv) = nav(&key) {
             match nv {
+                // Right unfolds a project's apps; on an app it goes in.
                 Nav::Right => {
                     let mut ws = self.ws.borrow_mut();
-                    if ws.project().is_some() {
+                    if ws.side.on_app {
+                        ws.side.focus = false;
+                    } else if ws.project().is_some_and(|p| !p.apps.is_empty()) {
+                        ws.side.on_app = true;
+                    } else if ws.project().is_some() {
                         ws.side.focus = false;
                     }
                 }
@@ -316,8 +322,12 @@ impl ProjectTab {
             .map(|r| match *r {
                 Row::Project(pi) => {
                     let p = &ws.projects[pi];
-                    let open = pi == ws.sel_project;
-                    let count = format!("{}", p.apps.len());
+                    let open = pi == ws.sel_project && ws.side.on_app;
+                    let count = if open {
+                        String::new()
+                    } else {
+                        format!("{}", p.apps.len())
+                    };
                     let name_w = width.saturating_sub(2 + count.len() + 1);
                     ListItem::new(Line::from(vec![
                         Span::styled(
@@ -369,12 +379,12 @@ impl ProjectTab {
         } else if ws.side.on_app {
             vec![
                 Line::from(Span::styled("Space on/off  e edit", muted)),
-                Line::from(Span::styled("h project  l fields", muted)),
+                Line::from(Span::styled("h fold  l / Enter in", muted)),
             ]
         } else {
             vec![
+                Line::from(Span::styled("l apps  Enter into tab", muted)),
                 Line::from(Span::styled("a add  e alias  d del", muted)),
-                Line::from(Span::styled("r rescan  Space on/off", muted)),
             ]
         };
         f.render_widget(Paragraph::new(lines), foot);
@@ -409,17 +419,18 @@ impl View<Msg> for ProjectTab {
             };
             return if ws.side.on_app {
                 vec![
-                    ("j/k", "project / app"),
+                    ("j/k", "app"),
                     ("l / Enter", into),
+                    ("h", "fold"),
                     ("Space", "on / off"),
                     ("e", "edit"),
-                    ("a", "add project"),
                     ("r", "rescan"),
                 ]
             } else {
                 vec![
-                    ("j/k", "project / app"),
-                    ("l / Enter", into),
+                    ("j/k", "project"),
+                    ("l", "its apps"),
+                    ("Enter", into),
                     ("a", "add"),
                     ("e", "alias"),
                     ("d", "remove"),

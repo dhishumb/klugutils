@@ -742,31 +742,38 @@ mod layout {
     fn sidebar_tree_moves_the_selection_and_shares_focus() {
         let (_d, ws, _bus, mut tab) = two_projects();
         let text = frame(&mut tab, 120, 24);
-        assert!(text.contains("▾ node-single"), "{text}");
+        assert!(text.contains("▸ node-single"), "{text}");
         assert!(text.contains("▸ rust-ws"), "{text}");
-        assert!(text.contains("    web"), "{text}");
+        assert!(!text.contains("    web"), "{text}");
         assert!(text.contains("a add  e alias  d del"), "{text}");
-        assert!(text.contains("r rescan"), "{text}");
+        assert!(text.contains("l apps"), "{text}");
         assert!(ws.borrow().side.focus);
 
-        // j: onto the app row; the content shows that app.
-        tab.on_key(key('j'));
-        assert!(ws.borrow().side.on_app);
-        assert_eq!(ws.borrow().app().unwrap().app_id, "web");
-        // j again: the next project; its apps unfold, the first is shown.
+        // The tree is folded: j is the next project, its first app shown.
         tab.on_key(key('j'));
         assert_eq!(ws.borrow().project().unwrap().slug, "rust-ws");
         assert!(!ws.borrow().side.on_app);
         let text = frame(&mut tab, 120, 24);
-        assert!(text.contains("▾ rust-ws"), "{text}");
+        assert!(text.contains("▸ rust-ws"), "{text}");
         assert!(text.contains("rust-ws — "), "{text}");
-        // k: back to node-single, whose tree folds rust-ws.
+        // k: back to node-single.
         tab.on_key(key('k'));
         assert_eq!(ws.borrow().project().unwrap().slug, "node-single");
-
-        // l hands the keys to the content; h there (unused by the Apps
-        // table) brings them back; Tab toggles too.
+        // l unfolds its apps and lands on the first; j past the last app
+        // is the next project, folded again.
         tab.on_key(key('l'));
+        assert!(ws.borrow().side.on_app && ws.borrow().side.focus);
+        assert_eq!(ws.borrow().app().unwrap().app_id, "web");
+        let text = frame(&mut tab, 120, 24);
+        assert!(text.contains("▾ node-single"), "{text}");
+        tab.on_key(key('j'));
+        assert_eq!(ws.borrow().project().unwrap().slug, "rust-ws");
+        assert!(!ws.borrow().side.on_app);
+        tab.on_key(key('k'));
+
+        // Enter hands the keys to the content; h there (unused by the
+        // Apps view) brings them back; Tab toggles too.
+        tab.on_key(code(KeyCode::Enter));
         assert!(!ws.borrow().side.focus);
         let text = frame(&mut tab, 120, 24);
         assert!(text.contains("h: back to this list"), "{text}");
@@ -778,7 +785,7 @@ mod layout {
         tab.on_key(code(KeyCode::Left));
         assert!(ws.borrow().side.focus);
         // On an app row, h folds back onto the project row.
-        tab.on_key(key('j'));
+        tab.on_key(key('l'));
         assert!(ws.borrow().side.on_app);
         tab.on_key(key('h'));
         assert!(!ws.borrow().side.on_app);
@@ -1150,8 +1157,8 @@ fn sidebar_letters_follow_the_row_and_one_cursor_shows() {
     // The list has the keyboard: a bar there, none in the fields.
     let (side, content) = selected(&mut tab);
     assert!(side > 0 && content == 0, "{side} {content}");
-    // j onto the app row; Space turns it off and on without leaving.
-    tab.on_key(key('j'));
+    // l unfolds onto the app row; Space turns it off and on without leaving.
+    tab.on_key(key('l'));
     assert!(matches!(tab.on_key(key(' ')), KeyOutcome::Consumed));
     assert!(!ws.borrow().app().unwrap().enabled);
     tab.on_key(key(' '));

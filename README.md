@@ -101,8 +101,8 @@ Everything is done from inside, with one set of keys everywhere:
 | Keys | |
 |---|---|
 | `j` `k` or ↓ ↑ | move in any list, grid or pane |
-| `l` or → or Enter | go in: from the list on the left into the tab (the run tab's log is one more `l`) |
-| `h` or ← | go back to the list (`Tab` toggles list / tab too) |
+| `l` or → | go in: a project's apps, then the tab (the run tab's log is one more `l`); Enter goes straight into the tab |
+| `h` or ← | go back: to the list on the left, then fold the apps (`Tab` toggles list / tab too) |
 | `g` `G`, Home End, `J` `K`, PgUp PgDn | top, bottom, a page |
 | `a` `e` `d` `r` | add, edit (or alias), delete (always asks), refresh (rescan, re-sync, re-fetch, relaunch) |
 | Space, Enter | toggle, open / do |
@@ -110,13 +110,15 @@ Everything is done from inside, with one set of keys everywhere:
 | `1`-`9`, `[` `]` | the tab with that number (from anywhere), previous / next tab |
 | `?` `q` | the current tab's keys, quit |
 
-The projects list on the left is a tree of projects and their apps, and
-the tabs follow the cursor. Only the pane with the keyboard shows a
-selection bar: `l` moves it into the tab, `h` brings it back. The
-letters act on the row under the cursor: on a project row `a` browses
-for a repo to add, `e` gives the project an alias, `d` removes it, `r`
-rescans and Space turns every app on or off; on an app row Space turns
-that app on or off and `e` goes to its fields.
+The projects list on the left is a folded tree: `j` / `k` go project
+to project and the tabs follow, `l` on a project opens its apps (and
+`j` / `k` walk them, `h` folds them again), Enter moves the keyboard
+into the tab and `h` brings it back. Only the pane with the keyboard
+shows a selection bar. The letters act on the row under the cursor: on
+a project row `a` browses for a repo to add, `e` gives the project an
+alias, `d` removes it, `r` rescans and Space turns every app on or off;
+on an app row Space turns that app on or off and `e` goes to its
+fields.
 
 | Tab | What |
 |---|---|

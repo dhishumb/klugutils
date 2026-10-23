@@ -36,6 +36,10 @@ All notable changes to issei are recorded here. The format follows
   the `launch.json` section only; the editor and port settings live in
   Settings. The Run picker's env and mode are its first two rows and
   Space cycles them like any toggle (`e` / `m` are gone).
+- **The projects tree is folded.** `j` / `k` go project to project
+  (they used to walk through every app of the open project first); `l`
+  on a project opens its apps and `h` folds them, Enter goes straight
+  into the tab. The count after a folded project says how many apps.
 - **One cursor, letters follow the row.** Only the pane with the
   keyboard shows a selection bar (the fields on the right had one even
   while `j`/`k` moved the tree, so it was not clear which list a key
