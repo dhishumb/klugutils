@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-10-23
+
 ### Changed
 
 - **A new window no longer takes the master.** With `attach = "master"`
