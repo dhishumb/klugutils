@@ -99,12 +99,15 @@ fn names_secret(key: &str) -> bool {
 
 /// Every string under a secret-named field of a JSON document replaced
 /// by [`MASK`] (a settings value is a JSON object with the secrets
-/// inside, e.g. `work.jira_token`). An empty string stays empty.
+/// inside, e.g. `work.jira_token`). An empty string stays empty, and a
+/// field holding `KEY=value` pairs keeps the keys (see [`mask_pairs`]).
 pub fn mask_json(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(o) => {
             for (k, child) in o.iter_mut() {
                 if names_secret(k) {
+                    // Whole value, never pair by pair: a token may
+                    // itself contain `=` (base64 padding).
                     if let serde_json::Value::String(s) = child
                         && !s.is_empty()
                     {
@@ -116,8 +119,34 @@ pub fn mask_json(v: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Array(a) => a.iter_mut().for_each(mask_json),
+        serde_json::Value::String(s) => *s = mask_pairs(s),
         _ => {}
     }
+}
+
+/// `KEY=value` pairs (one string, comma-separated) with the value of a
+/// secret-named key replaced by [`MASK`]: the agent env and the token
+/// endpoint's extra fields are typed as pairs and can hold a token.
+/// Anything that is not such a pair is returned unchanged.
+pub fn mask_pairs(s: &str) -> String {
+    if !s.contains('=') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for (i, part) in s.split(',').enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match part.split_once('=') {
+            Some((k, v)) if !v.trim().is_empty() && crate::envfile::is_secret_key(k.trim()) => {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(MASK);
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
 }
 
 /// The first `limit` rows of `table`, every value as text, secrets
@@ -209,7 +238,7 @@ mod tests {
         db.settings_set("mask_secrets", "true").unwrap();
         db.settings_set(
             "work",
-            r#"{"jira_url":"https://j","jira_token":"t-2","token_client_secret":"s-2","agent_env":["A=1"],"empty_token":""}"#,
+            r#"{"jira_url":"https://j","jira_token":"t-2","token_client_secret":"s-2","agent_env":["A=1","GH_TOKEN=ghp-real"],"token_extra":"audience=x,client_secret=sh","local_servers":["aalpaca=http://127.0.0.1:11435"],"empty_token":""}"#,
         )
         .unwrap();
         let got = rows(&db, "settings", 100).unwrap();
@@ -228,7 +257,45 @@ mod tests {
         );
         assert!(work.contains("\"empty_token\":\"\""), "{work}");
         assert!(!work.contains("t-2") && !work.contains("s-2"), "{work}");
+        // Pairs: a secret-named key hides its value, the rest stay
+        // readable (they are what the user edits).
+        assert!(work.contains("\"A=1\""), "{work}");
+        assert!(work.contains(&format!("GH_TOKEN={MASK}")), "{work}");
+        assert!(
+            work.contains(&format!("\"token_extra\":\"{MASK}\"")),
+            "a token-named field is masked whole, it may be one secret: {work}"
+        );
+        assert!(
+            work.contains("aalpaca=http://127.0.0.1:11435"),
+            "a server is not a secret: {work}"
+        );
+        assert!(
+            !work.contains("ghp-real") && !work.contains("=sh"),
+            "{work}"
+        );
         assert_eq!(rows(&db, "settings", 2).unwrap().len(), 2, "limit");
+        // A base64 secret keeps its padding hidden: never split on `=`.
+        db.settings_set("work", r#"{"jira_token":"YWJjZA==","b":"x"}"#)
+            .unwrap();
+        let got = rows(&db, "settings", 100).unwrap();
+        let work = got.iter().find(|r| r[0] == "work").unwrap()[1].clone();
+        assert!(
+            work.contains(&format!("\"jira_token\":\"{MASK}\"")) && !work.contains("YWJjZA"),
+            "{work}"
+        );
+    }
+
+    #[test]
+    fn pairs_hide_only_the_secret_side() {
+        assert_eq!(mask_pairs("GH_TOKEN=x"), format!("GH_TOKEN={MASK}"));
+        assert_eq!(
+            mask_pairs("audience=a, client_secret=s"),
+            format!("audience=a, client_secret={MASK}")
+        );
+        assert_eq!(mask_pairs("A=1,B=2"), "A=1,B=2");
+        assert_eq!(mask_pairs("TOKEN_URL=https://t"), "TOKEN_URL=https://t");
+        assert_eq!(mask_pairs("GH_TOKEN="), "GH_TOKEN=");
+        assert_eq!(mask_pairs("no pairs here"), "no pairs here");
     }
 
     #[test]

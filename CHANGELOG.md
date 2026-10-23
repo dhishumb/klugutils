@@ -74,7 +74,10 @@ All notable changes to issei are recorded here. The format follows
   Every table with its row count on the left; the selected table's rows
   on the right (first 500, one line each); Enter shows one row in full.
   Secret values are masked: env vars marked secret, and settings whose
-  key names a token, secret or password. `r` reloads.
+  key names a token, secret or password. A setting that holds
+  `KEY=value` pairs (*work: agent env*, *token: extra*) keeps its keys
+  and hides a secret key's value, on the Settings tab too, since
+  kludge's agent env can carry a token. `r` reloads.
 - **kludge's agents, once**: the first start on a machine with kludge
   copies its `ollama`-kind agents into *work: local servers* (aalpaca
   first) and its `copilot` ACP agent into *work: agent command*; claude

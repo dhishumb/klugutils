@@ -107,7 +107,12 @@ never add a bare name that could match a module or a fixture.
   teardown (SIGTERM, grace, SIGKILL), backups journaled *before* a file
   is touched, restore on every exit path including `q` and crashes.
 - Secrets: env files 0600; masked in the grid; never logged; never in
-  `launch.json` unless `rust_launch_fallback` is on.
+  `launch.json` unless `rust_launch_fallback` is on. A setting that
+  holds `KEY=value` pairs (agent env, the token endpoint's extra
+  fields) is rendered through `db::browse::mask_pairs`, which hides the
+  value of a key `envfile::is_secret_key` matches and keeps the keys
+  readable; a setting that is one secret is masked whole, never split
+  on `=` (a token may be base64).
 - issei is standalone: borrow code from kludge/sono by **copying**, never
   by path dependency. Nothing in the work half may require kludge, a
   particular agent, a model server, or Jira access to exist: read what

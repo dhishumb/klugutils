@@ -293,7 +293,9 @@ The *store* tab (`8`) shows every table in `issei.db` with its rows,
 secrets masked. The store is a 0600 file in a 0700 directory and prod
 values sit in it in plaintext, as do the Jira token and the OAuth
 secret; secrets are masked in the grid, in Settings and on the store
-tab and never logged. Keep the directory out of backups you would
+tab and never logged. A setting that holds `KEY=value` pairs (*work:
+agent env*, *token: extra*) shows its keys and hides the value of a
+secret-named one, so a token copied in from kludge is not on screen. Keep the directory out of backups you would
 not trust with your `.env` files. The agent sees the repos you point it
 at and whatever its own tools can reach; *auto approve* removes the one
 prompt standing between it and an edit.

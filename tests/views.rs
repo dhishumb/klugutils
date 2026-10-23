@@ -1123,6 +1123,26 @@ fn settings_mask_the_jira_token() {
     assert!(text.contains("••••"), "{text}");
 }
 
+/// Pair settings (the agent env, the token endpoint's extra fields) show
+/// their keys and hide a secret value: kludge's agent env can carry a
+/// token, and the table is on screen all the time.
+#[test]
+fn settings_show_pair_keys_and_hide_pair_secrets() {
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    {
+        let mut w = ws.borrow_mut();
+        w.cfg.work.agent_env = vec!["GH_TOKEN=ghp-real".into()];
+        w.cfg.work.token_extra = "aud=x,client_secret=sh".into();
+    }
+    let mut v = SettingsView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 200, 60);
+    assert!(!text.contains("ghp-real"), "{text}");
+    assert!(!text.contains("=sh"), "{text}");
+    assert!(text.contains("GH_TOKEN=***"), "{text}");
+    assert!(text.contains("aud=x,client_secret=***"), "{text}");
+}
+
 /// The projects sidebar: letters act on the row under the cursor, and
 /// only the pane with the keyboard shows a selection bar.
 #[test]

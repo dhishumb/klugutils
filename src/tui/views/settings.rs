@@ -30,6 +30,9 @@ pub(crate) enum Kind {
     Bool,
     Number,
     List,
+    /// `KEY=value` pairs: a secret-named key's value is shown masked
+    /// (the pairs themselves stay readable, they are what is edited).
+    Pairs,
     /// Shown masked; edited in a masked prompt.
     Secret,
 }
@@ -412,7 +415,7 @@ pub(crate) const FIELDS: &[Field] = &[
     },
     Field {
         label: "token: extra",
-        kind: Kind::Text,
+        kind: Kind::Pairs,
         help: "k=v,k2=v2 added to the token request body (\\, for a comma)",
         get: |c| c.work.token_extra.clone(),
         set: |c, v| {
@@ -487,7 +490,7 @@ pub(crate) const FIELDS: &[Field] = &[
     },
     Field {
         label: "work: agent env",
-        kind: Kind::List,
+        kind: Kind::Pairs,
         help: "KEY=value pairs for the agent process, comma-separated",
         get: |c| c.work.agent_env.join(", "),
         set: |c, v| {
@@ -639,6 +642,7 @@ impl View<Msg> for SettingsView {
                 };
                 let value = match fld.kind {
                     Kind::Secret if !(fld.get)(&ws.cfg).is_empty() => "••••••••".to_string(),
+                    Kind::Pairs => crate::db::browse::mask_pairs(&(fld.get)(&ws.cfg)),
                     _ => (fld.get)(&ws.cfg),
                 };
                 Line::from(vec![
