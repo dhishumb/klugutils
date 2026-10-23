@@ -119,11 +119,15 @@ impl Default for HttpConfig {
 
 /// `[http.providers]` - the HTTP sidebar's providers checkbox: provider
 /// names and sample bodies read from Valkey, saved as requests to one
-/// `runprovider` endpoint. Off while `url`, `valkey` or `prefix` is empty.
+/// `runprovider` endpoint. Off while `valkey` or `prefix` is empty; `url`
+/// is optional (empty = the URL of the collection's runprovider request).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProvidersConfig {
     /// The runprovider endpoint (`{{VAR}}` allowed, resolved at send).
+    /// Optional: empty takes the URL of the `collection`'s runprovider
+    /// request (its URL's last segment is `runprovider`, else its name
+    /// contains it, else the collection's first request); set, it wins.
     pub url: String,
     /// A Valkey connection alias (the Cloud tab's connections, the
     /// profile's `[aws]` caches) or a bare `redis://` / `rediss://` URL.
@@ -159,17 +163,14 @@ impl Default for ProvidersConfig {
 }
 
 impl ProvidersConfig {
-    /// The required keys still empty, in `url, valkey, prefix` order.
+    /// The required keys still empty, in `valkey, prefix` order (`url` is
+    /// optional).
     pub fn missing(&self) -> Vec<&'static str> {
-        [
-            ("url", &self.url),
-            ("valkey", &self.valkey),
-            ("prefix", &self.prefix),
-        ]
-        .into_iter()
-        .filter(|(_, v)| v.trim().is_empty())
-        .map(|(k, _)| k)
-        .collect()
+        [("valkey", &self.valkey), ("prefix", &self.prefix)]
+            .into_iter()
+            .filter(|(_, v)| v.trim().is_empty())
+            .map(|(k, _)| k)
+            .collect()
     }
 }
 
@@ -1837,10 +1838,13 @@ history_body_kb = 256
 # The sidebar's [ ] providers checkbox: m on it lists the providers under
 # `prefix` on the Valkey connection `valkey`; Enter on one saves a request
 # to `url` in the `collection` collection, its body the provider's sample
-# (`schema_field`) with every string blanked. Off while url, valkey or
-# prefix is empty.
+# (`schema_field`) with every string blanked. Off while valkey or prefix
+# is empty.
 [http.providers]
-# The runprovider endpoint ({{VAR}} allowed, resolved at send).
+# The runprovider endpoint ({{VAR}} allowed, resolved at send). Optional:
+# empty takes the URL of the runprovider request already in `collection`
+# (the request whose URL ends in /runprovider, else whose name contains
+# runprovider, else the collection's first request); set, it wins.
 url = ""
 # A Valkey connection alias (the Cloud tab's Valkey view, or an [aws] cache
 # of the profile) or a redis:// / rediss:// URL.
@@ -2557,7 +2561,13 @@ mod tests {
         assert_eq!(Config::default().http.providers, d);
         let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
         assert_eq!(shipped.http.providers, d, "DEFAULT_TOML = the struct");
-        assert_eq!(d.missing(), vec!["url", "valkey", "prefix"]);
+        assert_eq!(d.missing(), vec!["valkey", "prefix"]);
+        let no_url = ProvidersConfig {
+            valkey: "dev".into(),
+            prefix: "adaptv2:dev:".into(),
+            ..d.clone()
+        };
+        assert!(no_url.missing().is_empty(), "url is optional");
         assert_eq!(
             (d.schema_field.as_str(), d.collection.as_str()),
             ("schema", "providers")

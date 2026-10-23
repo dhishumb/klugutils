@@ -117,8 +117,10 @@ no-op.
   up to this many KB (`http/history_body`), 0 keeps none.
   Read through `Tab::config_changed` (kludge-core calls it once when it
   builds the tab). `[http.providers]` (`ProvidersConfig`, all serde
-  defaults so an older document loads): `url`, `valkey`, `prefix` (the
-  checkbox is off while any is empty: `missing()`), `schema_field`
+  defaults so an older document loads): `valkey`, `prefix` (the
+  checkbox is off while either is empty: `missing()`), `url` (optional:
+  empty = the URL of the providers collection's runprovider request,
+  `kludge-tab-http` `template_url`; set, it wins), `schema_field`
   (`"schema"`), `collection` (`"providers"`), `header`
   (`"security_context"`), `security_context` (`""`, a long JSON in a
   `'''` literal). Test `http_providers_default_off_and_parse`

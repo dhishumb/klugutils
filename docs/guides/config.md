@@ -486,11 +486,12 @@ profile's `[http]` part (`_timeout_ms`, `_client_cert`, `_ca_cert`,
 ### `[http.providers]`
 
 The sidebar's providers checkbox ([http.md](http.md#providers)). Off
-while `url`, `valkey` or `prefix` is empty; the row says which.
+while `valkey` or `prefix` is empty; the row says which. `url` is
+optional.
 
 | Key                | Type   | Default              | Effect |
 | ------------------ | ------ | -------------------- | ------ |
-| `url`              | string | `""`                 | The runprovider endpoint every provider request posts to (`{{VAR}}` allowed, resolved at send) |
+| `url`              | string | `""`                 | Optional. The runprovider endpoint every new provider request posts to (`{{VAR}}` allowed, resolved at send). Empty: the URL of the `collection`'s template request - the first whose URL ends in `/runprovider` (any case, a trailing `/` ignored), else the first whose name contains `runprovider`, else its first request; with no request there, nothing is saved and the status says so |
 | `valkey`           | string | `""`                 | A Valkey connection alias (the Cloud tab's Valkey view: a `[manual]` connection, an `[aws]` cache of the profile, `profile`) or a `redis://` / `rediss://` URL |
 | `prefix`           | string | `""`                 | The key prefix the providers live under, e.g. `"adaptv2:dev:"` |
 | `schema_field`     | string | `"schema"`           | Where a provider's sample body is: the hash field (`HGET <prefix><name> schema`), else the key `<prefix><name>:schema` (then `<prefix><name>/schema`) |
@@ -504,6 +505,8 @@ edit`:
 
 ```toml
 [http.providers]
+# url is optional: leave it out to use the runprovider request already
+# in the providers collection.
 url = "{{BASE}}/runprovider"
 valkey = "adapt-dev"
 prefix = "adaptv2:dev:"

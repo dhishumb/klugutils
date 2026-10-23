@@ -1164,7 +1164,19 @@ rewrites every string *value* to `""` in the source text (keys, order,
 numbers kept - no `serde_json::Value` round trip, which would re-sort);
 body = `json::pretty({"input": .., "providername": ..})`; the sample
 (pretty) goes to `SavedRequest::notes` (Docs). `save_provider` creates
-the collection on the first save.
+the collection on the first save. The URL (`provider_url`):
+`[http.providers] url` when set (it wins), else `template_url(collection)`
+over the providers collection - the first request whose URL's last path
+segment is `runprovider` (any case; trailing `/`, query and fragment
+ignored), else the first whose name contains `runprovider`, else the
+first request; requests with a blank URL are skipped. No URL: nothing is
+read (`open_provider` checks before the Valkey reads) or saved / created
+(`save_provider` checks again), status `provider <name>: no URL - set
+[http.providers] url, or put the runprovider request in the <collection>
+collection first`. The new request's auth kind is `Inherit` (set
+explicitly: `blank_request` gives `None`, which inherits nothing); the
+template's auth is not copied. The headless runner never reads `url`: it
+sends the saved requests as they are.
 
 The shared header: `provider_setup(col)` gives the collection the
 header `<header>: {{<header>}}` (unless it has one) and the variable
@@ -1187,7 +1199,12 @@ example: seven strings), `unconfigured_or_without_the_cloud_addon_the_row_is_ine
 `the_config_keeps_the_shared_variable_and_a_request_header_wins`,
 `the_headless_runner_sends_the_shared_header`,
 `the_here_table_and_help_name_the_override`,
-`a_long_context_is_never_drawn_whole`; probe
+`a_long_context_is_never_drawn_whole`,
+`template_url_picks_the_runprovider_request`,
+`an_empty_url_takes_the_collections_runprovider_request`,
+`an_empty_url_and_no_template_saves_nothing`,
+`a_configured_url_wins_over_the_template`,
+`only_valkey_and_prefix_are_required`; probe
 `probe_long_context_render_and_poll` (`#[ignore]`). kludge-core's glyph
 guard: `http:providers-off`, `http:providers-list`,
 `http:providers-unconfigured` (`show_providers_sample`).

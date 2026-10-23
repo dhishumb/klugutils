@@ -180,9 +180,10 @@ fn unconfigured_or_without_the_cloud_addon_the_row_is_inert() {
     let mut t = tab(&rt, kv.clone(), Some(m.clone()), ProvidersConfig::default());
     let sc = screen(&mut t, 260, 30);
     assert!(
-        sc.contains("[ ] providers (set [http.providers] url, valkey, prefix)"),
+        sc.contains("[ ] providers (set [http.providers] valkey, prefix)"),
         "{sc}"
     );
+    assert!(!row_of(&sc, "[ ] providers").contains("url"), "{sc}");
     press(&mut t, KeyCode::Char('k'));
     keys(&mut t, "m\n");
     t.poll();
@@ -595,4 +596,191 @@ fn probe_long_context_render_and_poll() {
         "200 KB context: render median {:?} max {:?}, poll median {:?} max {:?}",
         render[25], render[49], poll[25], poll[49]
     );
+}
+
+/// A collection named `name` holding `reqs` as `(name, url)`, saved.
+fn put_collection(kv: &dyn KvStore, name: &str, reqs: &[(&str, &str)]) {
+    let mut c = crate::Collection {
+        name: name.into(),
+        ..crate::Collection::default()
+    };
+    for (n, u) in reqs {
+        let mut r = crate::import::blank_request(n, "POST");
+        r.url = (*u).into();
+        c.requests.push(r);
+    }
+    crate::import::save_row(kv, &c).unwrap();
+}
+
+fn coll(reqs: &[(&str, &str)]) -> crate::Collection {
+    let mut c = crate::Collection::default();
+    for (n, u) in reqs {
+        let mut r = crate::import::blank_request(n, "GET");
+        r.url = (*u).into();
+        c.requests.push(r);
+    }
+    c
+}
+
+#[test]
+fn template_url_picks_the_runprovider_request() {
+    // The URL's last segment wins over an earlier request.
+    let c = coll(&[
+        ("health", "https://x/health"),
+        ("run", "https://x/api/runprovider"),
+    ]);
+    assert_eq!(
+        template_url(&c).as_deref(),
+        Some("https://x/api/runprovider")
+    );
+    // Any case, a trailing `/`, a query, a `{{VAR}}` base.
+    for u in ["https://x/API/RunProvider/", "{{BASE}}/runprovider?debug=1"] {
+        let c = coll(&[("health", "https://x/health"), ("run", u)]);
+        assert_eq!(template_url(&c).as_deref(), Some(u));
+    }
+    // No URL ends in runprovider: a request named like it.
+    let c = coll(&[
+        ("health", "https://x/health"),
+        ("RunProvider", "https://x/gw/exec"),
+    ]);
+    assert_eq!(template_url(&c).as_deref(), Some("https://x/gw/exec"));
+    // Neither: the first request.
+    let c = coll(&[("a", "https://x/a"), ("b", "https://x/b")]);
+    assert_eq!(template_url(&c).as_deref(), Some("https://x/a"));
+    // A segment that only contains the word is not it.
+    let c = coll(&[("a", "https://x/a"), ("b", "https://x/runproviders")]);
+    assert_eq!(template_url(&c).as_deref(), Some("https://x/a"));
+    // Empty, or only blank URLs: none.
+    assert_eq!(template_url(&crate::Collection::default()), None);
+    assert_eq!(template_url(&coll(&[("runprovider", "  ")])), None);
+}
+
+#[test]
+fn an_empty_url_takes_the_collections_runprovider_request() {
+    let rt = rt();
+    let m = mock();
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    put_collection(
+        &*kv,
+        "providers",
+        &[
+            ("health", "https://gw/health"),
+            ("runprovider", "https://gw/runprovider"),
+        ],
+    );
+    let mut t = tab(&rt, kv.clone(), Some(m.clone()), cfg(""));
+    listed(&mut t);
+    assert!(t.providers.on, "url empty is configured");
+    keys(&mut t, "jj\n");
+    drain(&mut t);
+    assert_eq!(
+        status(&t),
+        "provider getMarketMovers: 7 input field(s) to fill"
+    );
+    let (col, req) = t.provider_request("getMarketMovers").unwrap();
+    let r = &t.collections[col].requests[req];
+    assert_eq!(
+        (r.method.as_str(), r.url.as_str()),
+        ("POST", "https://gw/runprovider")
+    );
+    assert_eq!(r.body_kind, crate::BodyKind::Json);
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["providername"], "getMarketMovers");
+    assert_eq!(v["input"].as_object().unwrap().len(), 7);
+    // The collection's / a folder's auth applies to it.
+    assert_eq!(r.auth.kind, crate::AuthKind::Inherit);
+    assert!(screen(&mut t, 120, 30).contains("[x] getMarketMovers"));
+    // In the store, beside the template.
+    let stored = crate::load_collections(&*kv);
+    let c = stored.iter().find(|c| c.name == "providers").unwrap();
+    assert_eq!(c.requests.len(), 3);
+}
+
+#[test]
+fn an_empty_url_and_no_template_saves_nothing() {
+    let rt = rt();
+    let want = "provider getMarketMovers: no URL - set [http.providers] url, or put the runprovider request in the providers collection first";
+    // No collection at all.
+    let m = mock();
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let mut t = tab(&rt, kv.clone(), Some(m.clone()), cfg(""));
+    listed(&mut t);
+    m.clear_calls();
+    keys(&mut t, "jj\n");
+    drain(&mut t);
+    assert_eq!(status(&t), want);
+    assert!(m.calls().is_empty(), "no read for a request it can't save");
+    assert!(t.providers_col().is_none(), "no collection created");
+    assert!(crate::load_collections(&*kv).is_empty());
+    let sc = screen(&mut t, 120, 30);
+    assert!(
+        row_of(&sc, "getMarketMovers").contains("[ ] getMarketMovers"),
+        "{sc}"
+    );
+    // The save path refuses too (the schema read already done).
+    t.save_provider("getMarketMovers", Some(MOVERS));
+    assert_eq!(status(&t), want);
+    assert!(t.providers_col().is_none());
+    assert!(crate::load_collections(&*kv).is_empty());
+
+    // An empty providers collection: the same, nothing added to it.
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    put_collection(&*kv, "providers", &[]);
+    let mut t = tab(&rt, kv.clone(), Some(mock()), cfg(""));
+    listed(&mut t);
+    keys(&mut t, "jj\n");
+    drain(&mut t);
+    assert_eq!(status(&t), want);
+    t.save_provider("getMarketMovers", Some(MOVERS));
+    assert_eq!(status(&t), want);
+    assert!(t.provider_request("getMarketMovers").is_none());
+    let stored = crate::load_collections(&*kv);
+    let c = stored.iter().find(|c| c.name == "providers").unwrap();
+    assert!(c.requests.is_empty());
+    let sc = screen(&mut t, 120, 30);
+    assert!(
+        row_of(&sc, "getMarketMovers").contains("[ ] getMarketMovers"),
+        "{sc}"
+    );
+}
+
+#[test]
+fn a_configured_url_wins_over_the_template() {
+    let rt = rt();
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    put_collection(
+        &*kv,
+        "providers",
+        &[("runprovider", "https://gw/runprovider")],
+    );
+    let mut t = tab(&rt, kv, Some(mock()), cfg("{{BASE}}/runprovider"));
+    listed(&mut t);
+    keys(&mut t, "jj\n");
+    drain(&mut t);
+    let (col, req) = t.provider_request("getMarketMovers").unwrap();
+    assert_eq!(t.collections[col].requests[req].url, "{{BASE}}/runprovider");
+}
+
+#[test]
+fn only_valkey_and_prefix_are_required() {
+    let rt = rt();
+    let m = mock();
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let p = ProvidersConfig {
+        valkey: "dev-cache".into(),
+        ..ProvidersConfig::default()
+    };
+    let mut t = tab(&rt, kv.clone(), Some(m.clone()), p);
+    let sc = screen(&mut t, 260, 30);
+    assert!(
+        sc.contains("[ ] providers (set [http.providers] prefix)"),
+        "{sc}"
+    );
+    // url alone empty: configured, the row toggles.
+    let mut t = tab(&rt, kv, Some(m.clone()), cfg(""));
+    let sc = screen(&mut t, 260, 30);
+    assert!(!sc.contains("(set [http.providers]"), "{sc}");
+    listed(&mut t);
+    assert!(t.providers.on);
+    assert_eq!(m.calls(), vec![format!("SCAN dev-cache {PREFIX}*")]);
 }

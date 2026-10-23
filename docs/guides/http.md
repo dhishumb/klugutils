@@ -162,11 +162,25 @@ A checkbox row at the top of the Collections view lists the
 *providers* - APIs run through one `runprovider` endpoint as
 `{"input": {...}, "providername": "<name>"}` - read from Valkey, and
 saves each one you pick as a request to fill in. Configure it in
-`[http.providers]` ([config.md](config.md#httpproviders)): `url`,
-`valkey` (a connection alias or a `redis://` URL) and `prefix`. Until
-all three are set the row reads `[ ] providers (set [http.providers]
-url, valkey, prefix)`, naming the missing ones; a build without the
-Cloud addon reads `(needs the Cloud addon)`.
+`[http.providers]` ([config.md](config.md#httpproviders)): `valkey` (a
+connection alias or a `redis://` URL) and `prefix`. Until both are set
+the row reads `[ ] providers (set [http.providers] valkey, prefix)`,
+naming the missing ones; a build without the Cloud addon reads `(needs
+the Cloud addon)`.
+
+**Where the URL comes from.** `url` is optional. Set, every new
+provider request posts to it. Empty, the URL is taken from a
+*template* request already in the providers collection (`collection`,
+default `providers`): the first request whose URL's last path segment
+is `runprovider` (any case, a trailing `/` ignored), else the first
+whose name contains `runprovider`, else the collection's first request.
+So putting your existing `runprovider` request into that collection is
+enough. With neither, `Enter` on a provider saves nothing (no
+collection is created, the row stays `[ ]`) and the status says
+`provider <name>: no URL - set [http.providers] url, or put the
+runprovider request in the providers collection first`. The new
+request's auth is `inherit`, so a token set on the collection or a
+folder applies; the template's own auth is not copied.
 
 | Key | Does |
 | --- | --- |
@@ -187,7 +201,7 @@ nothing from Valkey.
 anything else with `GET <prefix><name>:schema` (then `/schema`;
 `[http.providers] schema_field` names the field). The text is JSON; its
 `input` object is the sample (or the whole object when there is none).
-The saved request is `POST <url>`, a JSON body `{"input": <the sample>,
+The saved request is `POST <url>` (the URL above), a JSON body `{"input": <the sample>,
 "providername": "<name>"}` where **every string becomes `""`** and every
 number, bool, null, array and object keeps the sample's shape and order
 - the blanks are yours to fill. The sample itself goes into the

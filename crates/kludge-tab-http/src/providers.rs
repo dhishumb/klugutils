@@ -23,7 +23,10 @@
 //! else `GET <prefix><name>:<schema_field>`, then `/<schema_field>`) and
 //! saves a `POST <url>` request whose body is `{"input": <the sample with
 //! every string blanked>, "providername": "<name>"}`, then opens it; on a
-//! saved one it opens the request without reading Valkey.
+//! saved one it opens the request without reading Valkey. `<url>` is
+//! `[http.providers] url`, or, when that is empty, the URL of the
+//! collection's runprovider request (`template_url`); with neither,
+//! nothing is read or saved and the status line says so.
 //!
 //! The shared header: the `providers` collection carries a collection-level
 //! header `<header>: {{<header>}}` and a collection variable `<header>`
@@ -213,6 +216,34 @@ pub(crate) fn body_from_schema(name: &str, schema: Option<&str>) -> (String, Str
     (pretty(&body), pretty(input), n, true)
 }
 
+/// The URL of `collection`'s template request, for a provider request when
+/// `[http.providers] url` is empty: the first request whose URL's last
+/// path segment is `runprovider` (any case, a trailing `/`, query and
+/// fragment ignored), else the first whose name contains `runprovider`
+/// (any case), else the first request. Requests with a blank URL are
+/// skipped; `None` when no request has one.
+pub(crate) fn template_url(collection: &crate::Collection) -> Option<String> {
+    let with_url = || {
+        collection
+            .requests
+            .iter()
+            .filter(|r| !r.url.trim().is_empty())
+    };
+    let last_segment = |url: &str| {
+        let path = url.trim().split(['?', '#']).next().unwrap_or("");
+        path.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    with_url()
+        .find(|r| last_segment(&r.url) == "runprovider")
+        .or_else(|| with_url().find(|r| r.name.to_lowercase().contains("runprovider")))
+        .or_else(|| with_url().next())
+        .map(|r| r.url.trim().to_string())
+}
+
 fn pretty(src: &str) -> String {
     crate::json::pretty(src).map_or_else(|| src.to_string(), |p| p.text)
 }
@@ -348,6 +379,25 @@ impl HttpTab {
         }
     }
 
+    /// The URL a new provider request gets: `[http.providers] url` when
+    /// set, else the providers collection's template request's
+    /// (`template_url`); `Err` = the status line for provider `name`.
+    fn provider_url(&self, name: &str) -> Result<String, String> {
+        let cfg = &self.providers.cfg;
+        let url = cfg.url.trim();
+        if !url.is_empty() {
+            return Ok(url.to_string());
+        }
+        self.providers_col()
+            .and_then(|c| template_url(&self.collections[c]))
+            .ok_or_else(|| {
+                format!(
+                    "provider {name}: no URL - set [http.providers] url, or put the runprovider request in the {} collection first",
+                    cfg.collection.trim()
+                )
+            })
+    }
+
     /// Why the checkbox can't work, if it can't.
     fn providers_unavailable(&self) -> Option<String> {
         if self.providers.reader.is_none() {
@@ -403,6 +453,11 @@ impl HttpTab {
         let Some(reader) = self.providers.reader.clone() else {
             return;
         };
+        // No URL to save it to: say so before reading Valkey.
+        if let Err(e) = self.provider_url(&name) {
+            self.set_status(e, StatusKind::Error);
+            return;
+        }
         if self.providers.reading.is_some() {
             self.set_status(
                 "providers: a schema read is in flight".into(),
@@ -559,9 +614,17 @@ impl HttpTab {
 
     /// Save provider `name`'s request (its body from `schema`) in the
     /// providers collection - created with the shared header and variable
-    /// on the first save - and open it.
+    /// on the first save - and open it. Its URL is `provider_url`'s; with
+    /// none, nothing is saved or created.
     fn save_provider(&mut self, name: &str, schema: Option<&str>) {
         let cfg = self.providers.cfg.clone();
+        let url = match self.provider_url(name) {
+            Ok(u) => u,
+            Err(e) => {
+                self.set_status(e, StatusKind::Error);
+                return;
+            }
+        };
         let (body, sample, n, json) = body_from_schema(name, schema);
         let col = match self.providers_col() {
             Some(c) => c,
@@ -579,7 +642,11 @@ impl HttpTab {
         };
         self.provider_setup(col);
         let mut r = crate::import::blank_request(name, "POST");
-        r.url = cfg.url.trim().to_string();
+        // Inherit (`blank_request` gives `None`, which inherits nothing):
+        // the collection's or a folder's auth / token applies. The
+        // template's own auth is not copied.
+        r.auth.kind = crate::AuthKind::Inherit;
+        r.url = url;
         r.body_kind = BodyKind::Json;
         r.body = body;
         r.notes = sample;
