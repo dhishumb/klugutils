@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "2.5.0"
+version = "2.5.1"
 license = "MIT"
 authors = ["vikram <vikramgupta2@gmail.com>"]
 
