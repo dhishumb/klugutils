@@ -273,6 +273,13 @@ impl Platform for MacPlatform {
         pid > 0 && matches!(kill(Pid::from_raw(pid), None), Ok(()) | Err(Errno::EPERM))
     }
 
+    fn live_windows(&self) -> Vec<WindowHandle> {
+        apps::all_window_ids()
+            .into_iter()
+            .map(|id| WindowHandle(u64::from(id)))
+            .collect()
+    }
+
     /// Only windows on the current Space are visible to `AXWindows`.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {
         if pid <= 0 {

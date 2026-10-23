@@ -2583,8 +2583,35 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
+    /// A managed window the window server no longer has is gone, whatever
+    /// its app said. Chromium (Chrome, and every Electron app: Bruno, VS
+    /// Code, Teams) closes windows without the destroy notification often
+    /// enough that a tile stayed for a window that was not there. The
+    /// window server needs no Accessibility, so a lock does not blind it;
+    /// still, a list with none of our windows in it is one that is not
+    /// answering about us, and is not believed.
+    fn sweep_vanished_windows(&mut self) {
+        let live = self.p.live_windows();
+        if live.is_empty() {
+            return;
+        }
+        let ours: Vec<(WindowId, WindowHandle)> =
+            self.wins.iter().map(|(id, m)| (id, m.w.handle)).collect();
+        if !ours.iter().any(|(_, h)| live.contains(h)) {
+            return;
+        }
+        for (id, h) in ours {
+            if !live.contains(&h) {
+                let m = &self.wins[id].w;
+                tracing::info!(app = %m.app_name, title = %m.title, "the window server no longer has the window; forgetting it");
+                self.forget_window(id);
+            }
+        }
+    }
+
     fn rescan_new_apps(&mut self) {
         self.sweep_dead_apps();
+        self.sweep_vanished_windows();
         let new: Vec<AppInfo> = self
             .p
             .running_apps()

@@ -294,6 +294,15 @@ impl Platform for FakePlatform {
         self.st.borrow().apps.iter().any(|a| a.pid == pid)
     }
 
+    fn live_windows(&self) -> Vec<WindowHandle> {
+        self.st
+            .borrow()
+            .windows
+            .iter()
+            .map(|w| w.info.handle)
+            .collect()
+    }
+
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {
         self.st
             .borrow()

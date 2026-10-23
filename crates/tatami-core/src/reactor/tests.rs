@@ -2310,6 +2310,59 @@ fn a_dead_app_is_swept_on_the_periodic_rescan() {
 }
 
 #[test]
+fn a_window_the_window_server_no_longer_has_is_forgotten_on_the_rescan() {
+    // Chromium (Chrome, Bruno, every Electron app) closes a window
+    // without the destroy notification often enough that a tile stayed
+    // for a window that was not there. The window server knows.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.fake().vanish_window(h[1]);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&h[1]), "b is gone");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a has the monitor");
+}
+
+#[test]
+fn a_window_list_with_none_of_ours_is_not_believed() {
+    // Should the window server ever answer without our windows in it,
+    // forgetting them all is the one thing worse than a ghost.
+    let mut c = cfg();
+    c.rules.push(Rule {
+        app_id: Some("com.x".into()),
+        ignore: true,
+        ..Rule::default()
+    });
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let x = f.add_app("com.x", "X");
+    f.add_window(x, "not ours", r(0.0, 0.0, 100.0, 100.0));
+    let mut t = start(f, c, None);
+    t.fake().vanish_window(h[0]);
+    t.fake().vanish_window(h[1]);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(t.r.by_handle.contains_key(&h[0]) && t.r.by_handle.contains_key(&h[1]));
+}
+
+#[test]
+fn picture_in_picture_floats_whatever_the_browser() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.fake().add_app("com.brave.Browser", "Brave");
+    let pip = t
+        .fake()
+        .add_window(pid, "Picture in Picture", r(600.0, 500.0, 320.0, 180.0));
+    t.settle();
+    let id = t.r.by_handle[&pip];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a keeps the monitor");
+}
+
+#[test]
 fn a_write_answered_no_window_keeps_the_window_and_tries_again() {
     // Around a lock every live window's element is invalid for a moment,
     // and a layout that ran then took each failed write as the window

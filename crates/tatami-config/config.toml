@@ -42,8 +42,9 @@ timeout_s = 60               # stop waiting for a relaunched app's windows after
 ignore = []                  # bundle ids never relaunched
 
 # Rules are checked in order, yours before the built-in ones (System
-# Settings, Calculator, Archive Utility, Installer and Digital Color Meter
-# float). Match on app_id, app_name_regex or title_regex; then float = true,
+# Settings, Calculator, Archive Utility, Installer, Digital Color Meter and
+# any browser's "Picture in Picture" window float). Match on app_id,
+# app_name_regex or title_regex; then float = true,
 # workspace = "3" or ignore = true (leave the window entirely alone).
 # [[rules]]
 # app_id = "com.google.Chrome"

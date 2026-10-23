@@ -6,6 +6,24 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **Picture in Picture floats.** Every Chromium browser's video popout
+  is a standard window with that title, and it was tiled: half a
+  screen for a video. A built-in rule floats it; your own rules still
+  come first.
+
+### Fixed
+
+- **A window Chrome or an Electron app closed is no longer a ghost.**
+  Chromium does not always send the "window destroyed" notification,
+  so a closed Bruno or Chrome window could keep its tile, half a screen
+  of nothing that the keys still moved around. Every 3 s the window
+  server, which needs no Accessibility and is not blinded by a lock, is
+  asked which windows exist, and a managed one it no longer lists is
+  forgotten. A list with none of tatami's windows in it is ignored
+  rather than believed.
+
 ## [1.2.0] - 2026-10-23
 
 ### Changed

@@ -386,9 +386,9 @@ tatami list-windows --all --json  # the same with monitor, kind, focus
 Some windows cannot fill a tile and tatami floats them:
 
 - apps whose window refuses to be resized at all (utility panels);
-- System Settings, Calculator, Archive Utility, Installer and Digital
-  Color Meter, by built-in rules (your own `[[rules]]` are checked
-  first and win);
+- System Settings, Calculator, Archive Utility, Installer, Digital
+  Color Meter and any browser's Picture in Picture window, by built-in
+  rules (your own `[[rules]]` are checked first and win);
 - dialogs and sheets, which are never adopted unless a rule names them.
 
 Apps with a **minimum width** (many Electron apps, Finder, browsers at

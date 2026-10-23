@@ -86,9 +86,55 @@ pub fn front_window() -> Option<(i32, u32)> {
         .map(|(pid, id, _)| (pid, id))
 }
 
+/// The id of every window the window server has, on any Space, on screen
+/// or not, minimized or not. No Accessibility involved: this is what
+/// says whether a window still exists when its app never said it closed.
+pub fn all_window_ids() -> Vec<u32> {
+    use objc2_core_foundation::CFDictionary;
+    use objc2_core_graphics::{
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowNumber,
+    };
+    let mut out = Vec::new();
+    let Some(list) = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements,
+        kCGNullWindowID,
+    ) else {
+        return out;
+    };
+    // SAFETY: a framework constant, valid for the process lifetime.
+    let id_k = unsafe { kCGWindowNumber };
+    for i in 0..list.count() {
+        // SAFETY: `i` is in range; each element of this list is a CFDictionary.
+        let d = unsafe { &*(list.value_at_index(i) as *const CFDictionary) };
+        if let Some(id) = dict_num(d, id_k) {
+            out.push(id as u32);
+        }
+    }
+    out
+}
+
+/// The number under `key`, if the dictionary has one.
+fn dict_num(
+    d: &objc2_core_foundation::CFDictionary,
+    key: &objc2_core_foundation::CFString,
+) -> Option<i64> {
+    use objc2_core_foundation::{CFNumber, CFNumberType, CFString};
+    // SAFETY: the key is a valid CFString; a present value is a CFNumber.
+    let v = unsafe { d.value(key as *const CFString as *const _) };
+    if v.is_null() {
+        return None;
+    }
+    let mut n: i64 = 0;
+    // SAFETY: `v` is a live CFNumber owned by the dictionary; `n` is a valid i64 slot.
+    let ok = unsafe {
+        (*(v as *const CFNumber)).value(CFNumberType::SInt64Type, (&mut n as *mut i64).cast())
+    };
+    ok.then_some(n)
+}
+
 /// On-screen normal-layer windows front to back: (owner pid, window id, owner name).
 fn window_list() -> Vec<(i32, u32, String)> {
-    use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString};
+    use objc2_core_foundation::{CFDictionary, CFString};
     use objc2_core_graphics::{
         CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowLayer,
         kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
@@ -100,19 +146,7 @@ fn window_list() -> Vec<(i32, u32, String)> {
     ) else {
         return out;
     };
-    let num = |d: &CFDictionary, key: &CFString| -> Option<i64> {
-        // SAFETY: the key is a valid CFString; a present value is a CFNumber.
-        let v = unsafe { d.value(key as *const CFString as *const _) };
-        if v.is_null() {
-            return None;
-        }
-        let mut n: i64 = 0;
-        // SAFETY: `v` is a live CFNumber owned by the dictionary; `n` is a valid i64 slot.
-        let ok = unsafe {
-            (*(v as *const CFNumber)).value(CFNumberType::SInt64Type, (&mut n as *mut i64).cast())
-        };
-        ok.then_some(n)
-    };
+    let num = dict_num;
     for i in 0..list.count() {
         // SAFETY: `i` is in range; each element of this list is a CFDictionary.
         let d = unsafe { &*(list.value_at_index(i) as *const CFDictionary) };

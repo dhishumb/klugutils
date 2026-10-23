@@ -224,7 +224,12 @@ in `finish` after the pass that found it. The same answer to a frame
 write or a raise of ours is an error like any other, retried on
 `ERROR_RETRY` with the window kept: around a screen lock every live
 window's element is invalid for a moment, and a window forgotten then
-stayed on screen unmanaged.
+stayed on screen unmanaged. `sweep_vanished_windows` (same cadence)
+asks the window server for every window id it has, on any Space
+(`Platform::live_windows`, `CGWindowListCopyWindowInfo` with
+`kCGWindowListOptionAll`) and forgets a managed window that is not
+there: Chromium, and so every Electron app, closes windows without the
+destroy notification. A list with none of our windows is not believed.
 
 **Frame transactions** (`request_frame`, `verify_frames`). A request
 within 1 pt of the current or pending frame is skipped. Every write is

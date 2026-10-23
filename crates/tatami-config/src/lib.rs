@@ -425,7 +425,15 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 pub static BUILTIN_RULES: std::sync::LazyLock<Vec<Rule>> = std::sync::LazyLock::new(builtin_rules);
 
 fn builtin_rules() -> Vec<Rule> {
-    [
+    let float = Rule {
+        app_id: None,
+        app_name_regex: None,
+        title_regex: None,
+        float: true,
+        workspace: None,
+        ignore: false,
+    };
+    let mut rules: Vec<Rule> = [
         "com.apple.systempreferences",
         "com.apple.calculator",
         "com.apple.archiveutility",
@@ -435,13 +443,16 @@ fn builtin_rules() -> Vec<Rule> {
     .into_iter()
     .map(|id| Rule {
         app_id: Some(id.to_string()),
-        app_name_regex: None,
-        title_regex: None,
-        float: true,
-        workspace: None,
-        ignore: false,
+        ..float.clone()
     })
-    .collect()
+    .collect();
+    // Every Chromium browser's picture-in-picture window is a standard
+    // window with this title; tiled, it took half a screen for a video.
+    rules.push(Rule {
+        title_regex: Some("^Picture in Picture$".to_string()),
+        ..float
+    });
+    rules
 }
 
 /// `$TATAMI_CONFIG`, else `$XDG_CONFIG_HOME/tatami/config.toml`, else

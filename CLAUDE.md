@@ -92,8 +92,10 @@ scripts/install.sh --upgrade                                                    
   answer (AX -25212) to a frame write or a raise of ours is not proof:
   around a screen lock every live window's element is invalid, and
   forgetting on that left real windows unmanaged behind a workspace.
-  Only a destroy event, a dead pid, or `NoWindow` from a close the user
-  asked for forgets a window. Lock and unlock also report screen changes
+  Only a destroy event, a dead pid, a close the user asked for, or the
+  window server no longer listing the window (`live_windows`, checked
+  on every rescan; Chromium and Electron skip the destroy notification)
+  forgets a window. A list with none of our windows in it is ignored. Lock and unlock also report screen changes
   with no screens, then the same screens; `on_screens_changed` does
   nothing for either.
 - A new standard window is always a tile; only a rule floats one. An

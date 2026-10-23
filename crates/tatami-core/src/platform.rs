@@ -244,6 +244,12 @@ pub trait Platform {
     /// and relaunch of the same bundle), and a window of a dead pid kept
     /// as a tile is a ghost that takes half the screen.
     fn app_alive(&self, pid: i32) -> bool;
+    /// Every window the window server has, on any Space, minimized or
+    /// not; empty when it cannot say. Chromium (Chrome, every Electron
+    /// app) does not always send the destroy notification for a closed
+    /// window, so the window server, which needs no Accessibility, is
+    /// what says whether a window still exists.
+    fn live_windows(&self) -> Vec<WindowHandle>;
     /// Windows of one app, in no particular order. Only windows worth
     /// managing are returned (role `AXWindow`); the reactor filters by subrole.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo>;

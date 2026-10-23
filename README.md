@@ -115,7 +115,7 @@ timeout_s = 60
 ignore = []                    # bundle ids never relaunched
 
 [[rules]]                      # yours are checked first; built-in rules float System Settings,
-app_id = "com.apple.calculator" # Calculator, Archive Utility, Installer, Digital Color Meter
+app_id = "com.apple.calculator" # Calculator, Archive Utility, Installer, Digital Color Meter, Picture in Picture
 float = true                   # or workspace = "3", or ignore = true
 
 [keys]
