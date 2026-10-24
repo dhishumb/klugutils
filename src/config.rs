@@ -69,7 +69,7 @@ impl Default for Config {
             theme: Theme::Auto,
             background_color: "rgba(28, 28, 30, 0.85)".into(),
             text_color: "#f0f0f0".into(),
-            panel_width: 560,
+            panel_width: 640,
             panel_rows: 8,
             history_size: 100,
             capture_paused: false,
@@ -281,7 +281,7 @@ mod tests {
     fn defaults_paste_on_select_and_size_the_panel() {
         let d = Config::default();
         assert!(d.paste_on_select);
-        assert_eq!((d.panel_width, d.panel_rows), (560, 8));
+        assert_eq!((d.panel_width, d.panel_rows), (640, 8));
         let mut s = d.clone();
         s.sanitize();
         assert_eq!(s, d, "defaults are already sane");
@@ -340,7 +340,7 @@ mod tests {
         let cfg = load_from(&p).expect("a config with legacy keys still loads");
         assert_eq!(cfg.history_size, 42, "known keys are kept");
         assert!(!cfg.paste_on_select, "an explicit choice is kept");
-        assert_eq!(cfg.panel_width, 560, "missing new keys take defaults");
+        assert_eq!(cfg.panel_width, 640, "missing new keys take defaults");
 
         let saved = std::fs::read_to_string(&p).unwrap();
         for k in LEGACY_KEYS {

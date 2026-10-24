@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.1.1 — 2026-10-24
+
+- **Shorter panel, not narrower.** 3.1.0 read "thinner" as width; it
+  meant height. The default `panel_width` is back to 640, and the bands
+  shrink instead: header 38 pt (was 44), rows 30 pt (was 36), footer
+  20 pt (was 24), thumbnails 24 pt, slightly smaller search and row
+  fonts. Eight rows now take 298 pt instead of 356.
+
 ## v3.1.0 — 2026-10-24
 
 The last of the Hoarder name goes, and the panel gets a tab for images
@@ -11,8 +19,8 @@ and files.
   `PINNED` still shows pinned items of every kind, and `Tab`/`⇧Tab`
   cycle through all four. The panel sizes itself for the current tab's
   rows before its first frame, as before.
-- **Thinner panel.** Default `panel_width` is 560 (was 640); the range is
-  still 360–1200 and an explicit value in `config.json` is kept.
+- **Thinner panel.** Default `panel_width` is 560 (was 640). (Reverted
+  in 3.1.1, which makes the panel shorter instead.)
 - **Repository and certificate renamed.** The repo is
   `github.com/dhishumb/pluck` (GitHub redirects the old URL) and the
   signing certificate is `pluck-codesign`. Because the app's TCC and

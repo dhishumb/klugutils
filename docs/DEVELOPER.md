@@ -159,7 +159,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `migrate.rs`     | One-shot `~/.hoarder` → `~/.pluck` (see above): `migrate_dir` (testable on any two dirs), `legacy_items` (`permanent`+`history` or a 2.7+ `items.json`), the marker |
 | `cli.rs`         | Hand-rolled argument parsing (`parse`, pure), role selection for a bare `pluck` (`role`, `Launch`, `BUNDLE_ID`), the usage table (`usage()`, built from `brand`), and the client side of `copy/paste/ls/rm/pin/clear/show/status/daemon …`; `agent_summary` / `restarts_summary` for `status` and Settings |
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` for clients; Windows stubs return "unsupported" |
-| `app.rs`         | `PluckApp`: the centred panel (44 pt header, 36 pt rows, 24 pt footer), show/hide, resize-to-content, keyboard handling, the all/pinned/secrets list, paste flow; `rows_on_show` for the native show path |
+| `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, the all/pinned/secrets list, paste flow; `rows_on_show` for the native show path |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
@@ -384,9 +384,9 @@ cdhash and change every build. See gotcha #7.
 
 ### The panel's bands
 
-The panel draws three fixed bands — the 44 pt header (search field,
-`TEXT · MEDIA · PINNED · SECRETS`), the list (36 pt rows, `item_spacing.y = 0`),
-the 24 pt footer (key hints or the Accessibility hint) — each in its own
+The panel draws three fixed bands — the 38 pt header (search field,
+`TEXT · MEDIA · PINNED · SECRETS`), the list (30 pt rows, `item_spacing.y = 0`),
+the 20 pt footer (key hints or the Accessibility hint) — each in its own
 `UiBuilder::max_rect`, so the window height is exactly
 `panel_height(rows)`. Keyboard shortcuts are consumed at the top of the
 frame with `InputState::consume_key` so the search `TextEdit` never sees
@@ -610,7 +610,7 @@ tests too. Everything touching the window, the pasteboard, or the
 keychain is manual:
 
 - Capture 3 strings → panel → see all 3 newest-first on All, the panel
-  640×176 (44 + 3 × 36 + 24)
+  640×148 (38 + 3 × 30 + 20)
 - Filter, ↓/↑, Enter — pastes the right item into a target app
 - Click a row — same as Enter
 - Pin (`Ctrl+p`) — the row gets a dot on All and shows on Pinned; evict via FIFO — survives

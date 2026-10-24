@@ -1,5 +1,5 @@
 //! The panel: a centred, Spotlight-like palette — a 44 pt header with the
-//! search field and the `TEXT · MEDIA · PINNED · SECRETS` tabs, 36 pt rows, and a
+//! search field and the `TEXT · MEDIA · PINNED · SECRETS` tabs, 30 pt rows, and a
 //! 24 pt key-hint footer. It resizes to the rows it shows. One
 //! `eframe::App`; the window stays hidden until a hotkey or `pluck show`
 //! arrives on the event channel.
@@ -152,8 +152,8 @@ const FOOTER_HEIGHT: f32 = platform::PANEL_FOOTER as f32;
 /// Left/right padding inside the panel.
 const PAD: f32 = 12.0;
 /// Thumbnail edge in points; decoded at 2× for Retina.
-const THUMB_PT: f32 = 28.0;
-const THUMB_PX: u32 = 56;
+const THUMB_PT: f32 = 24.0;
+const THUMB_PX: u32 = 48;
 const TABS_WIDTH: f32 = 236.0;
 /// Room reserved at the right of a row for the "⌃⇧N" slot badge.
 const BADGE_WIDTH: f32 = 34.0;
@@ -690,7 +690,7 @@ impl PluckApp {
         let edit = egui::TextEdit::singleline(&mut self.query)
             .hint_text(RichText::new(hint).color(pal.dim))
             .text_color(pal.fg)
-            .font(FontId::proportional(16.0))
+            .font(FontId::proportional(15.0))
             .frame(egui::Frame::NONE)
             .lock_focus(true)
             .desired_width((ui.available_width() - TABS_WIDTH).max(60.0));
@@ -806,7 +806,7 @@ impl PluckApp {
         }
 
         let mut clicked = None;
-        let font = FontId::proportional(13.5);
+        let font = FontId::proportional(13.0);
         let mark_pinned = matches!(self.tab, Tab::Text | Tab::Media);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])

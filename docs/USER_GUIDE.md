@@ -23,7 +23,7 @@ It has three parts:
 The panel is as tall as the rows it shows: it shrinks while you type and
 fewer items match, and grows up to **Panel rows** (Settings →
 Appearance, default 8) before the list scrolls. Width is Settings →
-Appearance → **Panel width** (default 560).
+Appearance → **Panel width** (default 640).
 
 - **Text** tab — text items, newest first; pinned ones are marked with
   a dot. Each row is one line; newlines collapse to spaces and long text
@@ -310,7 +310,7 @@ quit hotkey (2.8.0).
 - **Background** / **Text colour** — used when "Follow system theme" is
   off. Accept `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)` or
   a basic color name (`white`, `black`, `transparent`).
-- **Panel width (pt)** — 360 to 1200, default 560. Drag the number or
+- **Panel width (pt)** — 360 to 1200, default 640. Drag the number or
   click it to type.
 - **Panel rows** — the most rows the panel shows before the list
   scrolls, 3 to 20, default 8. With fewer matches the panel is shorter.

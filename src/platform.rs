@@ -30,11 +30,11 @@ pub enum ActivationPolicy {
     Accessory,
 }
 
-/// Panel geometry in points (decision 10): a 44 pt search header, 36 pt
-/// rows and a 24 pt key-hint footer.
-pub const PANEL_HEADER: f64 = 44.0;
-pub const PANEL_ROW: f64 = 36.0;
-pub const PANEL_FOOTER: f64 = 24.0;
+/// Panel geometry in points (decision 10, trimmed in 3.1.1): a 38 pt
+/// search header, 30 pt rows and a 20 pt key-hint footer.
+pub const PANEL_HEADER: f64 = 38.0;
+pub const PANEL_ROW: f64 = 30.0;
+pub const PANEL_FOOTER: f64 = 20.0;
 /// The panel's top edge sits this far down its monitor (Spotlight-like:
 /// dead centre would cover what the user is looking at).
 pub const PANEL_TOP_FRACTION: f64 = 0.30;
@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(y, -163.0 + 0.30 * 1440.0);
         assert_eq!(y, -163.0 + 432.0);
         assert_eq!(w, 640.0);
-        assert_eq!(h, 44.0 + 8.0 * 36.0 + 24.0);
+        assert_eq!(h, 38.0 + 8.0 * 30.0 + 20.0);
     }
 
     #[test]
