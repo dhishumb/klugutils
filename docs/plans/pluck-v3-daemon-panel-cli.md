@@ -123,7 +123,12 @@ tuning timings.
    (`crypto::encrypt`), capped by `max_image_bytes` (default 20 MiB);
    files are stored as paths and pasted back as file URLs via
    `set_files`, so pasting into Finder copies the files. Capture priority
-   on a clipboard change: files → image → text; `html`/`rtf` are not kept.
+   on a clipboard change: files → text → image; `html`/`rtf` are not kept.
+   Text wins over image because Excel, Keynote and browsers put a
+   rendered image next to copied text, and the user wants the text;
+   an image is recorded only when the payload has no text. (Amended
+   2026-10-23 after the Milestone 2 review; M2 shipped files → image →
+   text and M3 corrects it.)
    Dedupe: text by content (as today); images by (byte length, 64-bit
    hash of bytes); files by the path list. All saves are atomic: write
    `<file>.tmp`, `fsync`, `rename`.
