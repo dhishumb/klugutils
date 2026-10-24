@@ -69,15 +69,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Kind marker used by the panel rows and `pluck ls`.
-    pub fn glyph(&self) -> &'static str {
-        match self {
-            Kind::Text(_) => "¶",
-            Kind::Image { .. } => "▣",
-            Kind::Files(_) => "▤",
-        }
-    }
-
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Kind::Text(t) => Some(t),

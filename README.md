@@ -35,8 +35,7 @@ short-lived clients that talk to it over a private Unix socket
   you came from (needs Accessibility on macOS; without it the item goes
   to the clipboard, focus goes back, and the footer says `⌘v to paste`).
 - **Text, images and files** — screenshots and copied images are kept as
-  encrypted PNGs with thumbnails; Finder files as their paths. Rows are
-  marked `¶` text, `▣` image, `▤` files.
+  encrypted PNGs with thumbnails; Finder files as their paths.
 - **Command line** — `pluck copy` / `paste` / `ls` / `rm` / `pin` /
   `clear` / `show` / `status` / `settings` / `daemon …`, table below.
 - **Pins, names, slots** — `⌃p` pins an item (never evicted), `⌃l` names

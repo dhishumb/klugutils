@@ -369,7 +369,7 @@ impl PluckApp {
         let accent = Color32::from_rgb(10, 132, 255);
         if dark {
             Palette {
-                bg: custom_bg.unwrap_or(Color32::from_rgba_unmultiplied(30, 30, 32, 247)),
+                bg: custom_bg.unwrap_or(Color32::from_rgba_unmultiplied(30, 30, 32, 217)),
                 fg: custom_fg.unwrap_or(Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
                 dim: Color32::from_rgba_unmultiplied(255, 255, 255, 110),
                 border: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
@@ -379,7 +379,7 @@ impl PluckApp {
             }
         } else {
             Palette {
-                bg: custom_bg.unwrap_or(Color32::from_rgba_unmultiplied(250, 250, 250, 250)),
+                bg: custom_bg.unwrap_or(Color32::from_rgba_unmultiplied(250, 250, 250, 225)),
                 fg: custom_fg.unwrap_or(Color32::from_rgba_unmultiplied(0, 0, 0, 220)),
                 dim: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 border: Color32::from_rgba_unmultiplied(0, 0, 0, 26),
@@ -828,11 +828,9 @@ impl PluckApp {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(bg, 6.0, pal.hover);
                     }
-                    let (label, slot, glyph, pinned) = match item {
-                        Row::Item(e) => {
-                            (e.label.as_deref(), e.slot, Some(e.kind.glyph()), e.pinned)
-                        }
-                        Row::Secret(r) => (None, r.slot, None, false),
+                    let (label, slot, pinned) = match item {
+                        Row::Item(e) => (e.label.as_deref(), e.slot, e.pinned),
+                        Row::Secret(r) => (None, r.slot, false),
                     };
                     let cy = rect.center().y;
                     // Pin marker column (TEXT and MEDIA tabs).
@@ -844,18 +842,6 @@ impl PluckApp {
                         );
                     }
                     let mut left = rect.left() + PAD + 12.0;
-                    if let Some(g) = glyph {
-                        ui.painter().text(
-                            egui::pos2(left, cy),
-                            egui::Align2::LEFT_CENTER,
-                            g,
-                            // Hack (egui's monospace font) has ¶ ▣ ▤; the
-                            // proportional family has no ▤.
-                            FontId::monospace(12.0),
-                            pal.dim,
-                        );
-                        left += 18.0;
-                    }
                     if let Some(it) = image {
                         let cell = egui::Rect::from_min_size(
                             egui::pos2(left, cy - THUMB_PT / 2.0),

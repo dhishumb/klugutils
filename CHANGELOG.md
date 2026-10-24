@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.1.2 — 2026-10-24
+
+- **No kind mark on panel rows.** Rows no longer start with `¶`, `▣` or
+  `▤`; the MEDIA tab and the thumbnail already say what an item is.
+  `pluck ls` keeps its kind column.
+- **Slightly translucent panel.** With "Follow system theme" on, the
+  background is now 85 % opaque in dark mode and 88 % in light (was 97 %
+  and 98 %), so a little of the window behind shows through. A custom
+  `background_color` is still used verbatim.
+
 ## v3.1.1 — 2026-10-24
 
 - **Shorter panel, not narrower.** 3.1.0 read "thinner" as width; it

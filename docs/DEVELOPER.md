@@ -528,8 +528,8 @@ log's start count) so the UI thread never blocks on either; buttons run
 
 14. **egui's fonts have no `▤`, `⌃`, `⌘`, `⌥`, `⌫` or `⏎`.** The default
     fonts are Ubuntu-Light + emoji fallbacks for proportional text, Hack
-    for monospace; only Hack has all of `¶ ▣ ▤`, so the row glyphs are
-    drawn with `FontId::monospace`. None of them has the macOS key
+    for monospace; only Hack has all of `¶ ▣ ▤` (the `pluck ls` kind
+    marks; the panel rows dropped theirs in 3.1.2). None of them has the macOS key
     glyphs (checked against the cmaps of all four bundled fonts), so slot
     badges and hints drew boxes until 2.8.0, which adds
     `/System/Library/Fonts/Apple Symbols.ttf` as a fallback to both

@@ -14,9 +14,9 @@ It has three parts:
 
 - a **header** with the search field and the `TEXT · MEDIA · PINNED · SECRETS`
   tabs;
-- the **list**, one row per item: a kind mark (`¶` text, `▣` image,
-  `▤` files), the item's name if it has one, a one-line preview, a small
-  thumbnail for images, and the slot hotkey if one is bound;
+- the **list**, one row per item: the item's name if it has one, a
+  one-line preview, a small thumbnail for images, and the slot hotkey if
+  one is bound;
 - a **footer** with the keys: `↵ paste  ⌃p pin  ⌃e secret  ⌃, settings
   esc`.
 
@@ -306,7 +306,8 @@ quit hotkey (2.8.0).
 ### Appearance
 
 - **Follow system theme** — on by default. The panel tracks the OS
-  Light/Dark mode in real time.
+  Light/Dark mode in real time, with a slightly translucent background
+  (about 85 % opaque).
 - **Background** / **Text colour** — used when "Follow system theme" is
   off. Accept `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)` or
   a basic color name (`white`, `black`, `transparent`).
