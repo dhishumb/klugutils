@@ -1,19 +1,22 @@
 mod app;
 mod autostart;
-mod clipboard;
+mod cli;
 mod color;
 mod config;
 mod crypto;
 mod focus;
+mod ipc;
 mod log;
 mod paste;
 mod paths;
 mod platform;
 mod secrets;
 mod settings;
+mod store;
 
 use std::str::FromStr;
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -37,34 +40,29 @@ pub enum Event {
     Quit,
 }
 
-const USAGE: &str = "\
-Usage: hoarder [--version | --help]
-
-Tray-resident clipboard manager. Runs until quit (Ctrl+Shift+q by default,
-Settings → Quit Hoarder, or the tray menu). Data lives in ~/.hoarder/.
-Keybinds and settings: docs/USER_GUIDE.md.";
-
 fn main() {
-    // Cheap flags first: the installer smoke-tests with `--version`, and
-    // neither flag should spin up a window, a clipboard watcher, or touch
-    // ~/.hoarder/. LaunchServices may still pass `-psn_…` on some macOS
-    // versions when launched from Finder — ignore it.
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--version" | "-V" => {
-                println!("hoarder {}", env!("CARGO_PKG_VERSION"));
-                return;
-            }
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return;
-            }
-            a if a.starts_with("-psn") => {}
-            other => {
-                eprintln!("hoarder: ignoring unknown argument {other:?}");
-            }
+    // Parse first: the installer smoke-tests with `--version`, and no
+    // client command may spin up a window, a clipboard watcher, or touch
+    // the store files. A bare `hoarder` reads stdin only when something is
+    // piped in.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let bare = args.iter().all(|a| a.starts_with("-psn_"));
+    let cmd = match cli::parse(&args, bare && cli::stdin_is_data()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("hoarder: {e}\n\n{}", cli::USAGE);
+            std::process::exit(cli::USAGE_EXIT);
         }
+    };
+    match cmd {
+        cli::Command::Daemon => run_daemon(),
+        other => std::process::exit(cli::run(other)),
     }
+}
+
+/// The long-lived process: store, clipboard watcher, socket server,
+/// hotkeys, tray and the (usually hidden) popup.
+fn run_daemon() {
     install_panic_hook();
     // A copy started by our LaunchAgent must not exit when another copy
     // holds the lock: with KeepAlive, launchd would start it again every
@@ -85,7 +83,8 @@ fn main() {
     let cfg = config::init();
 
     secrets::init();
-    clipboard::start_capture();
+    store::start_capture();
+    ipc::serve();
     autostart::sync_on_startup();
     // The synthesized paste keystroke needs the Accessibility grant. When
     // that mode is on, ask now (the system dialog) rather than silently
@@ -127,6 +126,7 @@ fn main() {
         Box::new(move |cc| {
             platform::init_app();
             let (tx, rx) = mpsc::channel();
+            let _ = UI.set((tx.clone(), cc.egui_ctx.clone()));
             let hotkeys = register_hotkeys(&cfg, tx.clone(), &cc.egui_ctx);
             let tray = build_tray(tx, &cc.egui_ctx);
             Ok(Box::new(app::HoarderApp::new(
@@ -173,6 +173,28 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
     if tx.send(event).is_ok() {
         ctx.request_repaint();
     }
+}
+
+/// The UI's event channel and context, for threads that were not handed
+/// them (the socket server). Set once the event loop is up.
+static UI: OnceLock<(mpsc::Sender<Event>, egui::Context)> = OnceLock::new();
+
+/// `dispatch` from the socket server (`hoarder show`).
+pub fn dispatch_external(event: Event) -> ipc::Response {
+    match UI.get() {
+        Some((tx, ctx)) => {
+            dispatch(tx, ctx, event);
+            ipc::Response::Ok
+        }
+        None => ipc::Response::Error("the panel is not ready yet; try again in a moment".into()),
+    }
+}
+
+/// Whether the show hotkey is registered, for `hoarder status`.
+static HOTKEYS_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn hotkeys_ok() -> bool {
+    HOTKEYS_OK.load(Ordering::Relaxed)
 }
 
 /// Log any panic with its location and a backtrace, then abort. A
@@ -256,7 +278,7 @@ fn acquire_instance_lock(wait: bool) -> bool {
 /// The registered global shortcuts. Dropping the manager unregisters
 /// them, so the app keeps it alive for the whole run.
 pub struct Hotkeys {
-    _manager: GlobalHotKeyManager,
+    _manager: Option<GlobalHotKeyManager>,
 }
 
 /// "CmdOrCtrl" is the Electron/Tauri spelling users expect in config.json;
@@ -283,14 +305,16 @@ fn normalize_accel(accel: &str) -> String {
 }
 
 fn register_hotkeys(cfg: &config::Config, tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Hotkeys {
+    if store::isolated() {
+        eprintln!("hoarder: {} is set; no global hotkeys", store::ISOLATED_ENV);
+        return Hotkeys { _manager: None };
+    }
     let manager = match GlobalHotKeyManager::new() {
         Ok(m) => m,
         Err(e) => {
             eprintln!("hoarder: FAILED to create global hotkey manager: {e}");
             // Keep running: the tray icon still opens the popup.
-            return Hotkeys {
-                _manager: GlobalHotKeyManager::new().expect("hotkey manager"),
-            };
+            return Hotkeys { _manager: None };
         }
     };
 
@@ -325,6 +349,10 @@ fn register_hotkeys(cfg: &config::Config, tx: mpsc::Sender<Event>, ctx: &egui::C
         register_one(&manager, hotkey, &accel, event, &mut by_id);
     }
 
+    HOTKEYS_OK.store(
+        by_id.iter().any(|(_, e)| *e == Event::Toggle),
+        Ordering::Relaxed,
+    );
     let ctx = ctx.clone();
     thread::Builder::new()
         .name("hotkeys".into())
@@ -342,7 +370,9 @@ fn register_hotkeys(cfg: &config::Config, tx: mpsc::Sender<Event>, ctx: &egui::C
         })
         .expect("spawn hotkey thread");
 
-    Hotkeys { _manager: manager }
+    Hotkeys {
+        _manager: Some(manager),
+    }
 }
 
 fn register_one(

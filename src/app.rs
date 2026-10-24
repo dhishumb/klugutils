@@ -2,8 +2,9 @@
 //! pinned, and secrets. One `eframe::App`; the window stays hidden until
 //! a hotkey or tray click arrives on the event channel.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextWrapping};
@@ -12,12 +13,12 @@ use egui::{
     ThemePreference, Ui, ViewportCommand,
 };
 
-use crate::clipboard::{self, Entry, SlotItem, Snapshot};
 use crate::color;
 use crate::config::{self, Config, Theme};
 use crate::platform::{self, MOD_LABEL};
 use crate::secrets::{self, SecretRef};
 use crate::settings;
+use crate::store::{self, Item, Kind, SlotItem, Snapshot};
 use crate::{Event, Hotkeys, focus, paste};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,10 +76,18 @@ enum View {
     Settings,
 }
 
+/// One row of the list: a stored item, or a secret (Secrets tab).
 #[derive(Clone)]
-enum Item {
-    Entry(Entry),
+enum Row {
+    Item(Item),
     Secret(SecretRef),
+}
+
+/// An image row's thumbnail: decoded off the UI thread, then uploaded.
+enum Thumb {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed,
 }
 
 /// Mirrors `HoarderApp::visible` for the bridge threads in `main.rs`, which
@@ -90,6 +99,11 @@ pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 /// the OS makes it key. Don't treat that as the user clicking away.
 const FOCUS_GRACE: Duration = Duration::from_millis(1000);
 const ROW_HEIGHT: f32 = 22.0;
+/// Image rows are taller to fit the thumbnail.
+const IMAGE_ROW_HEIGHT: f32 = 34.0;
+/// Thumbnail edge in points; decoded at 2× for Retina.
+const THUMB_PT: f32 = 28.0;
+const THUMB_PX: u32 = 56;
 const TABS_WIDTH: f32 = 170.0;
 /// Room reserved at the right of a row for the "⌃⇧N" slot badge.
 const BADGE_WIDTH: f32 = 34.0;
@@ -144,6 +158,14 @@ pub struct HoarderApp {
     theme_pref: Option<ThemePreference>,
 
     settings: settings::Panel,
+
+    /// Image thumbnails by item id; entries for items that are gone are
+    /// dropped when the snapshot changes.
+    thumbs: HashMap<u64, Thumb>,
+    /// Decode requests to the one thumbnail worker thread (one decode
+    /// at a time: a list of large screenshots must not decode all at once).
+    thumb_req: Sender<(u64, Kind)>,
+    thumb_rx: Receiver<(u64, Option<egui::ColorImage>)>,
 }
 
 impl HoarderApp {
@@ -164,6 +186,24 @@ impl HoarderApp {
             s.spacing.button_padding = egui::vec2(8.0, 3.0);
         });
         let cfg = config::get();
+        let (thumb_tx, thumb_rx) = mpsc::channel::<(u64, Option<egui::ColorImage>)>();
+        let (thumb_req, thumb_work) = mpsc::channel::<(u64, Kind)>();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("thumbnails".into())
+            .spawn(move || {
+                for (id, kind) in thumb_work {
+                    let img = decode_thumb(&kind);
+                    if img.is_none() {
+                        eprintln!("hoarder: thumbnail for #{id} unavailable");
+                    }
+                    if thumb_tx.send((id, img)).is_err() {
+                        break;
+                    }
+                    repaint.request_repaint();
+                }
+            })
+            .expect("spawn thumbnail thread");
         Self {
             rx,
             _hotkeys: hotkeys,
@@ -186,6 +226,9 @@ impl HoarderApp {
             cfg,
             theme_pref: None,
             settings: settings::Panel,
+            thumbs: HashMap::new(),
+            thumb_req,
+            thumb_rx,
         }
     }
 
@@ -229,14 +272,54 @@ impl HoarderApp {
     }
 
     fn sync_snapshot(&mut self) {
-        let g = clipboard::generation();
+        let g = store::generation();
         if g != self.snap_gen {
             self.snap_gen = g;
-            let s = clipboard::snapshot();
+            let s = store::snapshot();
             if s != self.snap {
                 self.snap = s;
+                let live: std::collections::HashSet<u64> =
+                    self.snap.items.iter().map(|i| i.id).collect();
+                self.thumbs.retain(|id, _| live.contains(id));
             }
         }
+    }
+
+    /// Upload thumbnails the decoder threads have finished.
+    fn receive_thumbs(&mut self, ctx: &egui::Context) {
+        while let Ok((id, img)) = self.thumb_rx.try_recv() {
+            if !self.thumbs.contains_key(&id) {
+                continue; // the item went away meanwhile
+            }
+            let t = match img {
+                Some(img) => Thumb::Ready(ctx.load_texture(
+                    format!("thumb-{id}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                )),
+                None => Thumb::Failed,
+            };
+            self.thumbs.insert(id, t);
+        }
+    }
+
+    /// The thumbnail for an image item, starting its decode on first use.
+    fn thumb(&mut self, item: &Item) -> Option<egui::TextureHandle> {
+        match self.thumbs.get(&item.id) {
+            Some(Thumb::Ready(t)) => return Some(t.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        let queued = self.thumb_req.send((item.id, item.kind.clone())).is_ok();
+        self.thumbs.insert(
+            item.id,
+            if queued {
+                Thumb::Loading
+            } else {
+                Thumb::Failed
+            },
+        );
+        None
     }
 
     fn palette(&self, ctx: &egui::Context) -> Palette {
@@ -343,11 +426,11 @@ impl HoarderApp {
 
     /// Hide, give focus back to the app that had it, and paste on a
     /// worker thread (keychain fetch + clipboard write + key synth).
-    fn paste_item(&mut self, ctx: &egui::Context, item: Item) {
+    fn paste_item(&mut self, ctx: &egui::Context, row: Row) {
         self.hide(ctx);
-        std::thread::spawn(move || match item {
-            Item::Entry(e) => paste::paste_text(e.text.to_string(), true),
-            Item::Secret(s) => match secrets::fetch(s.id) {
+        std::thread::spawn(move || match row {
+            Row::Item(item) => paste::paste_item(item, true),
+            Row::Secret(s) => match secrets::fetch(s.id) {
                 Ok(v) => paste::paste_secret(v, true),
                 Err(e) => eprintln!("hoarder: secret fetch failed: {e}"),
             },
@@ -362,29 +445,37 @@ impl HoarderApp {
         paste_slot_direct_with(slot, true);
     }
 
-    fn items(&self) -> Vec<Item> {
+    fn items(&self) -> Vec<Row> {
         let q = match self.mode {
             Mode::Search => self.query.trim().to_lowercase(),
             Mode::SaveSecret { .. } | Mode::Rename { .. } => String::new(),
         };
         let matches = |t: &str| q.is_empty() || t.to_lowercase().contains(&q);
-        let entry_matches = |e: &Entry| matches(&e.text) || e.label.as_deref().is_some_and(matches);
+        // Text content, labels and file basenames are searchable.
+        let item_matches = |e: &Item| {
+            e.label.as_deref().is_some_and(matches)
+                || match &e.kind {
+                    Kind::Text(t) => matches(t),
+                    Kind::Files(f) => {
+                        q.is_empty() || store::basenames(f).iter().any(|b| matches(b))
+                    }
+                    Kind::Image { .. } => q.is_empty(),
+                }
+        };
         match self.tab {
             Tab::Clips => self
                 .snap
-                .history
-                .iter()
-                .filter(|e| entry_matches(e))
+                .unpinned()
+                .filter(|e| item_matches(e))
                 .cloned()
-                .map(Item::Entry)
+                .map(Row::Item)
                 .collect(),
             Tab::Pinned => self
                 .snap
-                .permanent
-                .iter()
-                .filter(|e| entry_matches(e))
+                .pinned()
+                .filter(|e| item_matches(e))
                 .cloned()
-                .map(Item::Entry)
+                .map(Row::Item)
                 .collect(),
             Tab::Secrets => self
                 .snap
@@ -392,7 +483,7 @@ impl HoarderApp {
                 .iter()
                 .filter(|s| matches(&s.label))
                 .cloned()
-                .map(Item::Secret)
+                .map(Row::Secret)
                 .collect(),
         }
     }
@@ -406,7 +497,7 @@ impl HoarderApp {
         self.focus_search = true;
     }
 
-    fn handle_keys(&mut self, ctx: &egui::Context, items: &[Item]) {
+    fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         // Control, not ⌘: plyterm and friends use ⌘-hold chords, and the
         // popup's keys should never collide with those habits.
@@ -445,26 +536,26 @@ impl HoarderApp {
                 self.switch_tab(self.tab.prev());
             }
             if consume(cmd, Key::P)
-                && let Some(Item::Entry(e)) = items.get(self.selected)
+                && let Some(Row::Item(e)) = items.get(self.selected)
             {
-                clipboard::toggle_pin(e.id);
+                store::toggle_pin(e.id);
             }
             if consume(cmd, Key::E) {
                 match items.get(self.selected) {
-                    Some(Item::Entry(e)) => {
+                    Some(Row::Item(e)) if matches!(e.kind, Kind::Text(_)) => {
                         self.mode = Mode::SaveSecret { entry_id: e.id };
                         self.query.clear();
                         self.focus_search = true;
                     }
-                    _ => eprintln!("hoarder: nothing to save as secret"),
+                    _ => eprintln!("hoarder: nothing to save as secret (only text can be)"),
                 }
             }
             if consume(cmd, Key::Backspace) || consume(cmd, Key::Delete) {
                 match items.get(self.selected) {
-                    Some(Item::Entry(e)) => {
-                        clipboard::delete_entry(e.id);
+                    Some(Row::Item(e)) => {
+                        store::delete_entry(e.id);
                     }
-                    Some(Item::Secret(s)) => clipboard::delete_secret(s.id),
+                    Some(Row::Secret(s)) => store::delete_secret(s.id),
                     None => {}
                 }
             }
@@ -474,7 +565,7 @@ impl HoarderApp {
             // ⌘L: name the highlighted item (secrets: rename).
             if consume(cmd, Key::L) {
                 match items.get(self.selected) {
-                    Some(Item::Entry(e)) => {
+                    Some(Row::Item(e)) => {
                         self.mode = Mode::Rename {
                             id: e.id,
                             is_secret: false,
@@ -482,7 +573,7 @@ impl HoarderApp {
                         self.query = e.label.clone().unwrap_or_default();
                         self.focus_search = true;
                     }
-                    Some(Item::Secret(r)) => {
+                    Some(Row::Secret(r)) => {
                         self.mode = Mode::Rename {
                             id: r.id,
                             is_secret: true,
@@ -499,14 +590,14 @@ impl HoarderApp {
             for (key, slot) in DIGIT_KEYS {
                 if consume(cmd, key) {
                     match items.get(self.selected) {
-                        Some(Item::Entry(e)) => {
+                        Some(Row::Item(e)) => {
                             if self.tab == Tab::Clips {
-                                clipboard::toggle_pin(e.id);
+                                store::toggle_pin(e.id);
                             }
-                            clipboard::assign_slot(e.id, slot);
+                            store::assign_slot(e.id, slot);
                         }
-                        Some(Item::Secret(r)) => {
-                            clipboard::assign_slot(r.id, slot);
+                        Some(Row::Secret(r)) => {
+                            store::assign_slot(r.id, slot);
                         }
                         None => {}
                     }
@@ -522,7 +613,7 @@ impl HoarderApp {
                 }
                 Mode::SaveSecret { entry_id } => {
                     let label = self.query.trim().to_string();
-                    if !label.is_empty() && clipboard::save_as_secret(entry_id, label) {
+                    if !label.is_empty() && store::save_as_secret(entry_id, label) {
                         self.mode = Mode::Search;
                         self.query.clear();
                         self.hide(ctx);
@@ -531,9 +622,9 @@ impl HoarderApp {
                 Mode::Rename { id, is_secret } => {
                     let label = self.query.trim().to_string();
                     let ok = if is_secret {
-                        clipboard::rename_secret(id, label)
+                        store::rename_secret(id, label)
                     } else {
-                        clipboard::set_label(id, Some(label))
+                        store::set_label(id, Some(label))
                     };
                     if ok {
                         self.mode = Mode::Search;
@@ -629,11 +720,11 @@ impl HoarderApp {
         ui.add_space(4.0);
     }
 
-    fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, items: &[Item]) -> Option<usize> {
+    fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, items: &[Row]) -> Option<usize> {
         if items.is_empty() {
             let total = match self.tab {
-                Tab::Clips => self.snap.history.len(),
-                Tab::Pinned => self.snap.permanent.len(),
+                Tab::Clips => self.snap.unpinned().count(),
+                Tab::Pinned => self.snap.pinned().count(),
                 Tab::Secrets => self.snap.secrets.len(),
             };
             let msg = match (self.tab, total) {
@@ -658,8 +749,17 @@ impl HoarderApp {
             .show(ui, |ui| {
                 for (i, item) in items.iter().enumerate() {
                     let selected = i == self.selected;
+                    let image = match item {
+                        Row::Item(it) if matches!(it.kind, Kind::Image { .. }) => Some(it),
+                        _ => None,
+                    };
+                    let height = if image.is_some() {
+                        IMAGE_ROW_HEIGHT
+                    } else {
+                        ROW_HEIGHT
+                    };
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ROW_HEIGHT),
+                        egui::vec2(ui.available_width(), height),
                         Sense::click(),
                     );
                     if selected {
@@ -667,12 +767,53 @@ impl HoarderApp {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, 4.0, pal.hover);
                     }
-                    let (label, slot) = match item {
-                        Item::Entry(e) => (e.label.as_deref(), e.slot),
-                        Item::Secret(r) => (None, r.slot),
+                    let (label, slot, glyph) = match item {
+                        Row::Item(e) => (e.label.as_deref(), e.slot, Some(e.kind.glyph())),
+                        Row::Secret(r) => (None, r.slot, None),
                     };
+                    let mut left = rect.left() + 6.0;
+                    if let Some(g) = glyph {
+                        ui.painter().text(
+                            egui::pos2(left, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            g,
+                            // Hack (egui's monospace font) has ¶ ▣ ▤; the
+                            // proportional family has no ▤.
+                            FontId::monospace(12.0),
+                            pal.dim,
+                        );
+                        left += 16.0;
+                    }
+                    if let Some(it) = image {
+                        let cell = egui::Rect::from_min_size(
+                            egui::pos2(left, rect.center().y - THUMB_PT / 2.0),
+                            egui::vec2(THUMB_PT, THUMB_PT),
+                        );
+                        if let Some(tex) = self.thumb(it) {
+                            let sz = tex.size_vec2();
+                            let scale = THUMB_PT / sz.x.max(sz.y).max(1.0);
+                            let fit = egui::Rect::from_center_size(cell.center(), sz * scale);
+                            ui.painter().image(
+                                tex.id(),
+                                fit,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().rect_stroke(
+                                cell,
+                                3.0,
+                                Stroke::new(1.0, pal.border),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        left += THUMB_PT + 8.0;
+                    }
                     let text_width =
-                        rect.width() - 12.0 - if slot.is_some() { BADGE_WIDTH } else { 0.0 };
+                        rect.right() - 6.0 - left - if slot.is_some() { BADGE_WIDTH } else { 0.0 };
                     let mut job = LayoutJob {
                         wrap: TextWrapping::truncate_at_width(text_width),
                         ..Default::default()
@@ -693,8 +834,7 @@ impl HoarderApp {
                         );
                     }
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    let pos =
-                        egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
+                    let pos = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
                     ui.painter().galley(pos, galley, pal.fg);
                     if let Some(n) = slot {
                         ui.painter().text(
@@ -725,12 +865,12 @@ pub fn paste_slot_direct(slot: usize) {
 }
 
 fn paste_slot_direct_with(slot: usize, restore_focus: bool) {
-    let Some(item) = clipboard::snapshot().nth(slot) else {
+    let Some(item) = store::snapshot().nth(slot) else {
         eprintln!("hoarder: slot {} is empty", slot + 1);
         return;
     };
     std::thread::spawn(move || match item {
-        SlotItem::Entry(e) => paste::paste_text(e.text.to_string(), restore_focus),
+        SlotItem::Item(e) => paste::paste_item(e, restore_focus),
         SlotItem::Secret(s) => match secrets::fetch(s.id) {
             Ok(v) => paste::paste_secret(v, restore_focus),
             Err(e) => eprintln!("hoarder: slot secret fetch failed: {e}"),
@@ -739,23 +879,38 @@ fn paste_slot_direct_with(slot: usize, restore_focus: bool) {
 }
 
 /// One line per row: newlines and tabs collapse to a space, long text is
-/// truncated at layout time.
-fn preview(item: &Item) -> String {
-    match item {
-        Item::Entry(e) => e
-            .text
-            .chars()
-            .map(|c| {
-                if matches!(c, '\n' | '\r' | '\t') {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .take(200)
-            .collect(),
-        Item::Secret(s) => s.label.clone(),
+/// truncated at layout time. Files show their basenames, images their size.
+fn preview(row: &Row) -> String {
+    match row {
+        Row::Item(e) => match &e.kind {
+            Kind::Text(t) => t
+                .chars()
+                .map(|c| {
+                    if matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .take(200)
+                .collect(),
+            Kind::Image { w, h, .. } => format!("{w}×{h} image"),
+            Kind::Files(f) => store::basenames(f).join(", "),
+        },
+        Row::Secret(s) => s.label.clone(),
     }
+}
+
+/// Decode an image item's blob into a thumbnail at most `THUMB_PX` on a side.
+fn decode_thumb(kind: &Kind) -> Option<egui::ColorImage> {
+    let png = store::read_blob(kind).ok()?;
+    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()?;
+    let rgba = img.thumbnail(THUMB_PX, THUMB_PX).to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
 }
 
 impl eframe::App for HoarderApp {
@@ -772,6 +927,7 @@ impl eframe::App for HoarderApp {
         }
         self.sync_config(&ctx);
         self.sync_snapshot();
+        self.receive_thumbs(&ctx);
 
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_event(&ctx, ev);

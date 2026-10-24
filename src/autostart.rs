@@ -41,7 +41,10 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// The LaunchAgent plist for `exe`, with launchd's own stderr going to
-/// `stderr_path`. Pure so the content can be tested.
+/// `stderr_path`. Runs `exe daemon` (2.7.0+; a bare `hoarder` with data on
+/// stdin would copy it instead). Pure so the content can be tested; a
+/// plist without the `daemon` argument no longer matches
+/// `plist_is_current` and is rewritten on the next start.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn plist_xml(exe: &str, stderr_path: &str) -> String {
     format!(
@@ -54,6 +57,7 @@ pub fn plist_xml(exe: &str, stderr_path: &str) -> String {
 	<key>ProgramArguments</key>
 	<array>
 		<string>{exe}</string>
+		<string>daemon</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -364,7 +368,7 @@ mod tests {
         );
         for want in [
             "<key>Label</key>\n\t<string>Hoarder</string>",
-            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Applications/Hoarder.app/Contents/MacOS/hoarder</string>\n\t</array>",
+            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Applications/Hoarder.app/Contents/MacOS/hoarder</string>\n\t\t<string>daemon</string>\n\t</array>",
             "<key>RunAtLoad</key>\n\t<true/>",
             "<key>KeepAlive</key>\n\t<true/>",
             "<key>ThrottleInterval</key>\n\t<integer>5</integer>",

@@ -1,5 +1,45 @@
 # Changelog
 
+## v2.7.0 — 2026-10-23
+
+- **Images and files are clipboard items now.** A copied screenshot or
+  image is kept as a PNG (encrypted, in `~/.hoarder/blobs/<id>.png`,
+  skipped above `max_image_bytes`, default 20 MiB) and shows a thumbnail
+  in the popup; copied Finder files are kept as their paths and paste
+  back as files. When a copy carries several kinds, files win over an
+  image, which wins over text. Rows are marked `¶` text, `▣` image,
+  `▤` files; search also matches file names. The same image (same
+  bytes) or the same files copied again move to the top instead of
+  being stored twice, as text already did. Only text can become a
+  secret.
+- **Command line.** `hoarder copy` (stdin text; `--image` for PNG;
+  `FILE...` for files; `--image FILE.png`), `hoarder paste [-n N]
+  [--image] [--clipboard]`, `hoarder ls [-n N]`, `rm N`, `pin N`,
+  `clear`, `show`, `status`, `daemon`. `echo hi | hoarder` copies, like
+  `xclip`. The commands talk to the running Hoarder over
+  `~/.hoarder/hoarder.sock` (owner-only); Hoarder itself is now
+  `hoarder daemon`, and a bare `hoarder` with nothing piped in still
+  starts it. macOS only for now; on Windows the commands say
+  "unsupported". Unknown options print the usage and exit 2.
+- **One history file.** Clips and pins are stored together in
+  `items.json` (pinned items flagged; `history_size` counts unpinned
+  items only). The first start converts `permanent.json` and
+  `history.json` into it and keeps them as `*.migrated`. Checked on a
+  copy of this machine's 2.5.1 data: 100 history items and both secrets
+  came across. Pinned items now stay where they are in the list when
+  pinned or unpinned, so positional slot hotkeys count pinned items in
+  the Pinned tab's order (newest copy first) rather than pin order.
+- An `items.json` that cannot be decrypted is moved aside to
+  `items.json.corrupt` instead of being overwritten by an empty list.
+- The LaunchAgent now runs `hoarder daemon`; an existing plist is
+  rewritten on the next start.
+- Tests: 54 unit tests (store dedupe/eviction/migration, every IPC
+  message through JSON, a 1 MiB image through base64, CLI parsing), and
+  an `#[ignore]` end-to-end test (`cargo test -- --ignored`) that drives
+  a real daemon in a scratch `HOARDER_HOME` with `HOARDER_ISOLATED=1`
+  (no clipboard, no hotkeys) through copy / paste / ls, a `kill -9` and
+  restart.
+
 ## v2.6.0 — 2026-10-23
 
 - **Fix: history could vanish after a crash or power loss.** Every file

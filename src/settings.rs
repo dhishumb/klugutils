@@ -146,7 +146,7 @@ impl Panel {
                     let v = cfg.persist_history;
                     config::update(|c| c.persist_history = v);
                     if !v {
-                        crate::clipboard::clear_persisted_history();
+                        crate::store::clear_persisted_history();
                     }
                 }
                 if ui

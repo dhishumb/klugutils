@@ -6,41 +6,56 @@ bit us on the way here.
 ## Architecture at a glance
 
 ```
-┌────────────────────────────────────────────────────────┐
+  hoarder copy|paste|ls|rm|pin|clear|show|status   (cli.rs, client role)
+                       │  newline-delimited JSON, one request per
+                       │  connection (ipc.rs: Request / Response)
+                       ▼
+             ~/.hoarder/hoarder.sock (0600)
+                       │
+┌──────────────────────┴─────────────────────────────────┐
+│ hoarder daemon                                         │
+│  ipc server thread ── store::* directly; Show/Settings │
+│                       via main::dispatch_external      │
 │ winit event loop (via eframe), main thread             │
 │  ├─ one egui viewport: frameless, transparent,         │
 │  │   always-on-top, starts hidden, lives forever       │
 │  ├─ tray icon + muda menu            (tray-icon)       │
 │  ├─ global hotkeys: toggle, slots 1..9, quit           │
 │  │                                   (global-hotkey)   │
-│  └─ app::HoarderApp — draws the popup, owns UI state   │
+│  └─ app::HoarderApp — draws the popup, owns UI state,  │
+│      thumbnail textures (decoded on worker threads)    │
 └──────────────────────┬─────────────────────────────────┘
                        │ mpsc<Event> + Context::request_repaint
                        │ from three bridge threads
                        │ (hotkey / tray click / tray menu receivers)
                        │
-    clipboard-rs change watcher (background thread)
+    clipboard-rs change watcher (background thread):
+    files → image (PNG) → text
                        │
                        ▼
             ┌──────────────────────────┐
-            │  clipboard::State        │
+            │  store::State            │
             │  (Arc<Mutex<...>>)       │
-            │  ├─ history: VecDeque    │
-            │  ├─ permanent: Vec       │
+            │  ├─ items: Vec<Item>     │
+            │  │   newest first, Kind: │
+            │  │   Text|Image|Files,   │
+            │  │   pinned flag         │
             │  └─ secrets: Vec<Ref>    │
             └──────────┬───────────────┘
                        │
                        ▼
                 ~/.hoarder/
                 ├─ config.json     (plaintext UI prefs)
-                ├─ history.json    (XChaCha20-Poly1305)
-                ├─ permanent.json  (XChaCha20-Poly1305)
+                ├─ items.json      (XChaCha20-Poly1305)
+                ├─ blobs/<id>.png  (XChaCha20-Poly1305, image bytes)
                 ├─ secrets.json    (XChaCha20-Poly1305, metadata only)
                 ├─ .key            (32-byte AEAD key, mode 0600)
+                ├─ hoarder.sock    (CLI socket, mode 0600)
                 ├─ hoarder.log(.1) (stderr, appended, rotated at 1 MiB)
-                └─ launchd.log     (launchd's stderr: pre-log-install output only)
-                + ~/Library/LaunchAgents/Hoarder.plist (KeepAlive; when
-                  "Launch at login" is on)
+                ├─ launchd.log     (launchd's stderr: pre-log-install output only)
+                └─ *.json.migrated (pre-2.7 history/permanent, converted once)
+                + ~/Library/LaunchAgents/Hoarder.plist (KeepAlive, runs
+                  `hoarder daemon`; when "Launch at login" is on)
                 + OS keychain (macOS Keychain / Windows Credential Manager;
                   service "Hoarder", one entry per secret value)
 ```
@@ -57,20 +72,22 @@ to pick up clipboard and config changes.
 
 | File             | Responsibility                                                                                |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| `main.rs`        | Entry, instance lock, eframe launch, hotkey + tray registration, bridge threads, `Event`      |
+| `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, eframe launch, hotkey + tray registration, bridge threads, `Event`) or a client command; `dispatch_external` for the socket server |
+| `cli.rs`         | Hand-rolled argument parsing (`parse`, pure) and the client side of `copy/paste/ls/rm/pin/clear/show/status`; bare `hoarder` copies stdin when it is a pipe or file, else runs the daemon |
+| `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` for clients; Windows stubs return "unsupported" |
 | `app.rs`         | `HoarderApp`: show/hide, keyboard handling, the clips/pinned/secrets list, paste flow         |
 | `settings.rs`    | The in-popup Settings view (egui widgets, saves as you type)                                  |
 | `platform.rs`    | macOS: accessory activation policy, all-Spaces window, cursor monitor. Windows: cursor monitor |
 | `color.rs`       | CSS-ish color string parser for the custom theme                                              |
 | `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`), JSON I/O    |
-| `clipboard.rs`   | `Entry`, `State`, `Snapshot`, `SlotItem`; capture watcher; pin/unpin; save-as-secret; persist |
+| `store.rs`       | `Item`, `Kind` (text / image / files), `State`, `Snapshot`, `SlotItem`; capture watcher (files → image → text); dedupe + eviction; pin/unpin; save-as-secret; `items.json` + encrypted `blobs/`; one-shot `permanent`+`history` → `items` conversion |
 | `secrets.rs`     | `SecretRef`, keyring-core store init, per-id keychain CRUD, encrypted metadata I/O            |
-| `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write + synthesized `Cmd/Ctrl+v` via `enigo` |
+| `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write (`set_text` / `set_image` / `set_files`) + synthesized `Cmd/Ctrl+v` via `enigo`; `put_on_clipboard` writes an item with capture suppressed |
 | `focus.rs`       | Remember the frontmost app before the popup takes focus; re-activate it before pasting (macOS + Windows) |
 | `autostart.rs`   | Writes/loads `~/Library/LaunchAgents/Hoarder.plist` (KeepAlive) via `launchctl`; reconciles it with `config.autostart` on launch; unloads it before Quit. macOS only, "unsupported" elsewhere |
 | `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.hoarder/hoarder.log`, appended, rotated to `.1` past 1 MiB, every line timestamped to the ms; `flush()` before `_exit`/abort |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the JSON files; key in `~/.hoarder/.key` (0600)                   |
-| `paths.rs`       | All persistence paths under `~/.hoarder/` (`$HOARDER_HOME` overrides); `atomic_write` (tmp → fsync → rename); legacy migration from `Application Support` |
+| `paths.rs`       | All persistence paths under `~/.hoarder/` (`$HOARDER_HOME` overrides), `blobs/`, the socket name; `atomic_write` (tmp → fsync → rename); legacy migration from `Application Support` |
 
 ## Key dependencies
 
@@ -79,7 +96,9 @@ to pick up clipboard and config changes.
 | `eframe` + `egui`       | UI. Native immediate-mode rendering (glow), no webview         |
 | `global-hotkey`         | System-wide shortcuts; events arrive on a crossbeam receiver   |
 | `tray-icon` (+ `muda`)  | Tray icon and its right-click menu                             |
-| `clipboard-rs`          | Cross-platform clipboard reads + change notifications          |
+| `clipboard-rs`          | Cross-platform clipboard reads/writes (text, image, files) + change notifications |
+| `image` (png only)      | Thumbnails for image rows; PNG validation for `copy --image`   |
+| `base64`                | Image bytes inside the socket's JSON                           |
 | `enigo`                 | Synthesized `Cmd+v` / `Ctrl+v` keystroke after paste           |
 | `keyring-core` + native store crates | OS keychain (Apple / Windows) for secret values   |
 | `chacha20poly1305`      | AEAD for the encrypted JSON files                              |
@@ -103,8 +122,9 @@ cargo build --release
 First launch creates `~/.hoarder/` (with `.key`) and `config.json` with defaults.
 
 ```bash
-cargo test            # unit tests: clipboard insert/dedupe/cap, crypto round-trips
-hoarder --version     # prints the version and exits; used by the installer's smoke test
+cargo test                  # unit tests: store insert/dedupe/cap, ipc, cli parsing, crypto, …
+cargo test -- --ignored     # macOS: real daemon in a scratch HOARDER_HOME, driven by the CLI
+hoarder --version           # prints the version and exits; used by the installer's smoke test
 ```
 
 ### Install scripts (`scripts/`)
@@ -131,21 +151,52 @@ cdhash and change every build. See gotcha #7.
 
 ### Capture path
 
-1. `main` calls `clipboard::start_capture()` after `paths::migrate_legacy()`
-   and `config::init()`.
-2. `start_capture` loads `permanent.json` and `secrets.json` metadata,
-   restoring state and advancing `NEXT_ID` past the max persisted id, then
-   spawns a thread that builds a `ClipboardWatcherContext::<Handler>`.
-3. `Handler::on_clipboard_change` reads `available_formats()` first. If
-   any UTI matches the sensitive list and `config.skip_sensitive_clipboard`
-   is on, the payload is dropped. Otherwise `get_text()` is called and
-   `push_text` runs.
-4. `push_text` drops payloads over `config.max_entry_bytes`, then calls the
-   pure `insert_text` helper: identical to the newest entry or to a pinned
-   entry → no-op; already deeper in history → moved to the front keeping
-   its id; otherwise a new entry. It evicts past `history_size`, drops the
-   lock, bumps the `GENERATION` counter, and calls `save_history()`.
-   `insert_text` has no global state so it's unit-tested directly.
+1. `run_daemon` calls `store::start_capture()` after `paths::migrate_legacy()`
+   and `config::init()`, then `ipc::serve()`.
+2. `start_capture` converts a pre-2.7 `permanent.json` + `history.json`
+   into `items.json` if that file does not exist yet
+   (`migrate_layout_in`: permanent → `pinned: true` first, then history
+   newest first; the old files become `*.migrated`). It loads
+   `items.json` (an unreadable one is moved to `items.json.corrupt`, never
+   overwritten) and `secrets.json` metadata, applies the caps, advances
+   `NEXT_ID` past every persisted id, deletes blobs no item refers to, and
+   spawns the watcher thread (`ClipboardWatcherContext::<Handler>`).
+3. `capture_current` checks `available_formats()` for the sensitive UTIs
+   and `capture_paused`, then reads the clipboard in priority order:
+   `has(Files)`/`get_files`, then `has(Image)`/`get_image` → `to_png`,
+   then `get_text`. A payload matching the suppressed `Fingerprint` (our
+   own clipboard write) is skipped; anything else goes to `push`.
+4. `push` applies the size caps (`max_entry_bytes` for text,
+   `max_image_bytes` for the PNG), validates image PNGs, writes a new
+   image's encrypted blob, then calls the pure `insert`: same content as a
+   pinned item or the newest item → no-op; same content deeper in the
+   list → moved to the front keeping its id; otherwise a new item. Same
+   content means text equality, image `(len, DefaultHasher)` over the PNG
+   bytes, or the same path list. `evict` then drops the oldest unpinned
+   items past `history_size` (pinned items never count or go), their
+   blobs are deleted, `GENERATION` is bumped and `items.json` saved.
+   `insert` has no global state so it's unit-tested directly.
+
+### Command line path
+
+1. `main` parses the arguments (`cli::parse`, pure). `daemon` (or no
+   arguments with a terminal or `/dev/null` on stdin) runs the daemon;
+   everything else is a client and exits with its status (usage error 2,
+   failure 1).
+2. The client connects to `hoarder.sock`, writes one JSON `Request` line,
+   half-closes, and reads one `Response` line. A missing socket or a
+   refused connection is "daemon not running".
+3. The daemon's `ipc` thread accepts, spawns a thread per connection
+   (30 s I/O timeout, request size capped from the config), and answers
+   from `store` directly. `Copy` stores through `push(…, explicit)`
+   (recorded even while paused) and then `paste::put_on_clipboard`
+   writes it with capture suppressed. `Show`/`ShowSettings` go through
+   `main::dispatch_external` → `dispatch`, the same path as the hotkeys.
+   `Quit` answers, then calls `quit_now`.
+4. The socket is bound as `.sock.tmp`, chmodded 0600 and renamed to
+   `hoarder.sock`, so it is never reachable with wider permissions; a
+   stale socket from a killed daemon is removed first (the daemon holds
+   the instance lock, so nothing else owns it).
 
 ### Show path
 
@@ -162,14 +213,18 @@ cdhash and change every build. See gotcha #7.
 
 ### Paste path
 
-1. `Enter` or a row click resolves the selected `Item`; a slot hotkey
+1. `Enter` or a row click resolves the selected `Row`; a slot hotkey
    resolves `Snapshot::nth(n)` instead.
 2. `paste_item` hides the viewport and calls `focus::restore_prev_app()`
    on the UI thread, then spawns a worker thread.
 3. The worker fetches the keychain value for secrets, sleeps 100 ms (the
    hide and the focus hand-back need a moment in the window server),
    writes the value to the OS clipboard via `clipboard-rs`, waits 20 ms,
-   and synthesizes `Cmd+v` (`Ctrl+v` off-mac) via `enigo`.
+   and synthesizes `Cmd+v` (`Ctrl+v` off-mac) via `enigo`. Images are
+   decrypted from their blob and written with `set_image`, files with
+   `set_files` (file URLs); both suppress their own capture (for images,
+   the RGBA PNG clipboard-rs will hand back) and move the item to the
+   front with `store::touch`, as re-copying a text does.
 4. Slot hotkeys only hand focus back when the popup was actually open —
    otherwise the target app is already frontmost and re-activating a
    stale PID would steal the paste.
@@ -179,17 +234,21 @@ cdhash and change every build. See gotcha #7.
 - `config::update(|c| ...)` mutates the in-memory `Config`, bumps
   `config::generation()`, and writes `config.json` synchronously. The
   popup compares the generation counter once per frame (one atomic
-  load) and only clones the `Config` when it moved. The clipboard state
-  has the same `clipboard::generation()` scheme. Hidden, the popup runs
-  no frames at all.
-- `Entry.text` is `Arc<str>`, so the per-frame `items()` list is pointer
-  copies, and `Snapshot == Snapshot` short-circuits on pointer equality
-  for unchanged entries. `serde`'s `rc` feature makes it serialize as a
-  plain string.
-- `save_history`, `save_permanent`, `save_secrets_metadata` all
-  serialize to JSON bytes → `crypto::encrypt(&bytes)` →
-  `paths::atomic_write`. They fire on every mutation that touches the
-  corresponding `State` slice. Every file Hoarder writes (`config.json`
+  load) and only clones the `Config` when it moved. The store has the
+  same `store::generation()` scheme. Hidden, the popup runs no frames at
+  all.
+- `Kind::Text` holds an `Arc<str>`, so the per-frame `items()` list is
+  pointer copies, and `Snapshot == Snapshot` short-circuits on pointer
+  equality for unchanged items. `serde`'s `rc` feature makes it
+  serialize as a plain string. Image items hold only metadata (`w`, `h`,
+  the blob path relative to the data dir, `len`, `hash`); the bytes are
+  read from the blob on paste, `hoarder paste`, and for thumbnails
+  (decoded on a worker thread, uploaded as a texture, cached per id and
+  dropped when the item goes).
+- `save_items` and `save_secrets_metadata` serialize to JSON bytes →
+  `crypto::encrypt(&bytes)` → `paths::atomic_write`. They fire on every
+  mutation that touches the corresponding `State` slice. With
+  `persist_history` off, `save_items` writes the pinned items only. Every file Hoarder writes (`config.json`
   and `.key` too) goes through `atomic_write`: `<file>.tmp` (0600),
   fsync, rename over the old file, fsync the directory. A crash mid-save
   leaves the previous file, which still decrypts, never a truncated one.
@@ -208,6 +267,10 @@ cdhash and change every build. See gotcha #7.
   `start_watch` returns. Store locks recover from poison
   (`clipboard::lock`), and a `heartbeat items=N captures=M` line every
   10 minutes shows whether capture is still moving.
+- `HOARDER_ISOLATED=1` runs a daemon with no clipboard watcher, no
+  system-clipboard writes and no global hotkeys. The integration test
+  sets it (with `HOARDER_HOME`) so a scratch daemon never feeds test data
+  to, or steals hotkeys from, a Hoarder you are actually using.
 - `crypto::decrypt` recognizes the `b"HRDR1\0"` magic header. Files that
   don't have it are treated as legacy plaintext-JSON and silently migrated
   on first load (the next `save_*` call rewrites them encrypted).
@@ -325,16 +388,29 @@ labelled in the UI; `Snapshot::nth` defines their order.
     `Hoarder.plist` without `KeepAlive`; `sync_on_startup` rewrites it.
     With `HOARDER_HOME` set, the LaunchAgent is never touched.
 
+13. **A Unix socket path is at most 103 bytes** (macOS `sun_path`).
+    A deep `$HOARDER_HOME` (a sandbox's scratch dir, for instance) makes
+    `bind`/`connect` fail with "path must be shorter than SUN_LEN"; both
+    errors now say how long the path is. The daemon binds a *shorter*
+    temporary name (`.sock.tmp`) and renames it, so the temporary name
+    never fails where the real one would fit.
+
+14. **egui's proportional font has no `▤`.** The default fonts are
+    Ubuntu-Light + emoji fallbacks for proportional text, Hack for
+    monospace; only Hack has all of `¶ ▣ ▤`, so the row glyphs are drawn
+    with `FontId::monospace`.
+
 ## Adding a feature
 
 A typical mini-flow:
 
 1. If it has persisted state, add a field to `config::Config` (remember
    `#[serde(default)]`) and a default in `Default for Config`.
-2. If it has clipboard-side logic, add a function in `clipboard.rs`.
-   State mutations live there and should always end with a
-   `save_history()`, `save_permanent()`, etc., that writes through the
-   `crypto` layer.
+2. If it has clipboard-side logic, add a function in `store.rs`.
+   State mutations live there and should always end with
+   `save_items()` (and `secrets::save_metadata` for secrets), which
+   write through the `crypto` layer. If the CLI needs it, add a
+   `Request` variant in `ipc.rs` and a subcommand in `cli.rs`.
 3. If it has UI, add it to `app.rs` (`draw_header` / `draw_list`) or the
    settings panel in `settings.rs`. Settings widgets mutate the cached
    `Config` and call `config::update` in the same frame.
@@ -347,9 +423,14 @@ A typical mini-flow:
 
 ## Testing
 
-`cargo test` covers the pure pieces: `clipboard::insert_text` (ordering,
-cap, move-to-front dedupe, pinned no-op), `Snapshot::nth`, store-lock
-poison recovery, the `crypto` AEAD round-trip / tamper / legacy-plaintext
+`cargo test` covers the pure pieces: `store::insert` (ordering, cap,
+eviction skipping pinned items, move-to-front dedupe for text / images /
+files, pinned no-op), `Snapshot::nth`, store-lock poison recovery, the
+`permanent`+`history` → `items` conversion (fixture written with
+`crypto::encrypt_with`, idempotent, unreadable files left in place),
+every IPC `Request`/`Response` through serde_json and a 1 MiB image
+through base64, CLI parsing and `ls` formatting, the stability of
+clipboard-rs's PNG re-encode that image suppression relies on, the `crypto` AEAD round-trip / tamper / legacy-plaintext
 detection, `paths::atomic_write` (no `.tmp` left; a simulated kill
 between tmp write and rename leaves the old file decryptable), the log
 sink (append, rotation at 1 MiB + 1 byte, timestamp on every line), the
@@ -374,6 +455,13 @@ pasteboard, or the keychain is manual:
 - Verify `~/.hoarder/history.json` is binary (`xxd` shows `HRDR1\0`)
 - `grep -c <known-text>` in `~/.hoarder/*.json` returns 0
 
+`cargo test -- --ignored` (macOS, needs the GUI session) runs
+`tests/cli_roundtrip.rs`: it starts `hoarder daemon` with a scratch
+`HOARDER_HOME` and `HOARDER_ISOLATED=1`, then `copy` (stdin text, an
+image file, two files), `paste` (byte-identical PNG), `ls`, `kill -9`,
+restart, checks all three items and that `items.json` decrypts, then
+`status`, `pin`, `clear`, `rm`.
+
 Windows is type-checked from macOS with
 `cargo check --release --target x86_64-pc-windows-gnu`; running it needs a
 Windows machine.
@@ -383,5 +471,5 @@ Windows machine.
 - Windows verification pass on real hardware, plus an install script
 - Linux (tray + hotkeys compile; untested)
 - Live hotkey rebinding (re-register on config change instead of restart)
-- Image clipboard support (`clipboard-rs` already exposes it)
+- Windows transport for the command line (named pipes)
 - "Clear all history" button in Settings

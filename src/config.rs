@@ -38,6 +38,9 @@ pub struct Config {
     /// Clipboard payloads larger than this (in bytes) are not captured.
     /// Bounds memory: history is `history_size × max_entry_bytes` at worst.
     pub max_entry_bytes: usize,
+    /// Clipboard images whose PNG encoding is larger than this (in bytes)
+    /// are not captured. Image bytes live encrypted in `blobs/<id>.png`.
+    pub max_image_bytes: usize,
     /// Selecting an item (Enter / click / slot hotkey) also sends the OS
     /// paste keystroke into the previous app. Off by default: the item
     /// goes to the clipboard, focus returns to your app, you press ⌘v /
@@ -56,6 +59,8 @@ pub struct Config {
 /// 1 MiB. Plenty for any text you'd want to paste; keeps a stray 200 MB
 /// copy of a log file from living in RAM (and on disk, encrypted) forever.
 pub const DEFAULT_MAX_ENTRY_BYTES: usize = 1024 * 1024;
+/// 20 MiB: a full-screen Retina screenshot as PNG fits comfortably.
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 impl Default for Config {
     fn default() -> Self {
@@ -77,6 +82,7 @@ impl Default for Config {
             slot_modifier: "Ctrl+Shift".into(),
             quit_hotkey: "Ctrl+Shift+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             paste_on_select: false,
             trim_newlines: true,
             autostart_path: String::new(),
@@ -106,6 +112,24 @@ pub fn get() -> Config {
         .read()
         .unwrap()
         .clone()
+}
+
+/// Re-read `config.json` (after another process edited it) and make it
+/// current. Keeps the in-memory config when the file is missing or
+/// unreadable.
+pub fn reload() -> Config {
+    let state = STATE.get().expect("config not initialized");
+    match try_load() {
+        Some(cfg) => {
+            *state.write().unwrap() = cfg.clone();
+            GENERATION.fetch_add(1, Ordering::Release);
+            cfg
+        }
+        None => {
+            eprintln!("hoarder: config reload: config.json unreadable; keeping the current config");
+            get()
+        }
+    }
 }
 
 pub fn update<F: FnOnce(&mut Config)>(f: F) {
@@ -157,6 +181,7 @@ impl Config {
     pub fn sanitize(&mut self) {
         self.history_size = self.history_size.clamp(1, 1000);
         self.max_entry_bytes = self.max_entry_bytes.clamp(1024, 64 * 1024 * 1024);
+        self.max_image_bytes = self.max_image_bytes.clamp(64 * 1024, 256 * 1024 * 1024);
         self.popup_width = self.popup_width.clamp(240, 2000);
         self.popup_height = self.popup_height.clamp(200, 2000);
         self.margin_top = self.margin_top.clamp(0, 200);

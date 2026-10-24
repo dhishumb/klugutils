@@ -78,7 +78,8 @@ open the right Settings pane) until the grant is in place.
 
 `Ctrl+Shift+1`–`Ctrl+Shift+9` select a slot without opening the popup
 (copy it; with "Paste on select" also paste it). By default
-slot 1 is the first pinned item, then recent clips, then secrets. To make
+slot 1 is the first pinned item (in the order the Pinned tab shows them,
+newest copy first), then recent clips, then secrets. To make
 a slot always mean one specific item, highlight it in the Pinned or
 Secrets tab and press `Ctrl+N`: the row gets a `⌃⇧N` badge and that key is
 taken away from whatever had it. Press `Ctrl+N` again on the same item to
@@ -98,29 +99,77 @@ unbind. On the Clips tab `Ctrl+N` pins the clip first.
 - **Right-click** opens the menu: `Show Hoarder`, `Settings…`,
   `Quit Hoarder`
 
+## Command line
+
+The `hoarder` binary is also a client for the running Hoarder. It talks
+to it over `~/.hoarder/hoarder.sock` (owner-only); it never reads the
+store files itself. If Hoarder is not running every command says
+`daemon not running; start it with hoarder daemon` and exits 1.
+
+| Command | What it does |
+| --- | --- |
+| `hoarder copy` | Store stdin as text and put it on the clipboard (like `pbcopy`). |
+| `hoarder copy --image` | Store stdin (PNG bytes) as an image. |
+| `hoarder copy FILE...` | Store the files (as absolute paths) — pasting into Finder copies them. |
+| `hoarder copy --image FILE.png` | Store the image in `FILE.png`. |
+| `echo hi \| hoarder` | No subcommand with something piped in: same as `hoarder copy`. |
+| `hoarder paste [-n N]` | Print item N (0 = newest): text as-is, an image as PNG bytes, files one path per line. |
+| `hoarder paste --image > out.png` | The newest image (with `-n N`: fail unless item N is an image). |
+| `hoarder paste -n N --clipboard` | Put item N on the clipboard instead of printing it (it moves to the top). |
+| `hoarder ls [-n N]` | One line per item: `index  kind  age  preview`, newest first. |
+| `hoarder rm N` | Remove item N (and its image file). |
+| `hoarder pin N` | Pin or unpin item N. |
+| `hoarder clear` | Remove every unpinned item. Pinned items and secrets stay. |
+| `hoarder show` | Open the popup. |
+| `hoarder status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version. |
+| `hoarder daemon` | Run Hoarder itself (what the login item and Finder start). |
+
+Item numbers are positions in the list `hoarder ls` prints, which holds
+pinned and unpinned items newest first. Secrets are never reachable from
+the command line. Kinds: `¶` text, `▣` image, `▤` files. A wrong option
+prints the usage and exits 2; any other failure exits 1.
+
+`hoarder` with no arguments and nothing piped in starts Hoarder, as
+before. A `hoarder copy` is recorded even while capture is paused (you
+asked for it explicitly), and is not recorded a second time when it
+lands on the clipboard. The command line is macOS-only for now.
+
 ## Sections explained
 
 ### Recent (FIFO history)
 
-Every plain-text clipboard copy is captured here, newest at top. The cap is
-configurable (`history_size`, default 100, max 1000). When the cap is
-exceeded the oldest unpinned item is evicted.
+Every clipboard copy is captured here, newest at top: copied files
+(`▤`, kept as their paths) win over an image (`▣`, kept as PNG), which
+wins over text (`¶`), so copying a file in Finder records the file, not
+its icon or name. Image rows show a small thumbnail; file rows show the
+file names. The search box matches text, names and file names. The cap
+is configurable (`history_size`, default 100, max 1000) and counts
+unpinned items only; when it is exceeded the oldest unpinned item is
+evicted (an image's file with it).
 
-Copying text that is already in Recent moves that item back to the top
-(same id, fresh timestamp) rather than adding a duplicate. Copying text
-that matches a Pinned item leaves Recent alone. Copies larger than **Max
-item size** (default 1 MiB) are skipped entirely.
+Copying something that is already in Recent moves that item back to the
+top (same id, fresh timestamp) rather than adding a duplicate — the same
+text, the same image bytes, or the same list of files. Copying something
+that matches a Pinned item leaves Recent alone. Text larger than **Max
+item size** (default 1 MiB) and images whose PNG is larger than
+`max_image_bytes` in `config.json` (default 20 MiB) are skipped.
 
-Items are persisted to `~/.hoarder/history.json` (encrypted with
-XChaCha20-Poly1305) unless **Persist history across restarts** is turned
-off in Settings.
+Selecting an image pastes the image; selecting files pastes file
+references (into Finder: a copy of the files). Only text can become a
+Secret.
+
+Items are persisted to `~/.hoarder/items.json`, image bytes to
+`~/.hoarder/blobs/<id>.png` (all encrypted with XChaCha20-Poly1305).
+With **Persist history across restarts** off, only pinned items are
+written to `items.json`.
 
 ### Pinned
 
-Highlight any clip and press `Ctrl+p` to pin it: it moves to the top block
-of the Clips tab with a blue bar on its left. Pinned items live in
-`permanent.json` (also encrypted) and never get evicted by FIFO. `Ctrl+p`
-on a pinned row un-pins it (moves back to the front of Recent).
+Highlight any clip and press `Ctrl+p` (or run `hoarder pin N`) to pin
+it: it moves from the Clips tab to the Pinned tab. Pinned items are
+flagged in `items.json` and never get evicted by FIFO. `Ctrl+p` on a
+pinned row un-pins it; it goes back to Clips at its place in the
+newest-first order.
 
 ### Secrets
 

@@ -1,14 +1,80 @@
-//! Put text on the clipboard, hand focus back to whatever app had it
+//! Put an item on the clipboard, hand focus back to whatever app had it
 //! before the popup opened and — if `paste_on_select` is on — synthesize
 //! the paste chord there. Blocking; run it on a thread.
 
 use std::thread;
 use std::time::Duration;
 
-use clipboard_rs::{Clipboard, ClipboardContext};
+use clipboard_rs::common::RustImage;
+use clipboard_rs::{Clipboard, ClipboardContext, RustImageData};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
+use crate::store::{self, Fingerprint, Item, Kind};
 use crate::{config, focus};
+
+/// Paste any item: text as before; images via `set_image`, files as file
+/// URLs via `set_files` (so pasting into Finder copies the files). For
+/// images and files our own clipboard write is not recorded again; the
+/// item moves to the front instead, as a re-copied text does.
+pub fn paste_item(item: Item, restore_focus: bool) {
+    if let Kind::Text(t) = &item.kind {
+        paste_text(t.to_string(), restore_focus);
+        return;
+    }
+    let synth = config::get().paste_on_select;
+    hand_back_focus(restore_focus);
+    if let Err(e) = put_on_clipboard(&item) {
+        eprintln!("hoarder: clipboard write failed: {e}");
+        return;
+    }
+    store::touch(item.id);
+    if !synth {
+        eprintln!("hoarder: item on the clipboard; paste with Cmd/Ctrl+v");
+        return;
+    }
+    thread::sleep(Duration::from_millis(20));
+    if let Err(e) = synthesize_paste() {
+        eprintln!(
+            "hoarder: paste synth failed ({e}); the item is on the clipboard, use Cmd/Ctrl+v"
+        );
+    }
+}
+
+/// Write `item` to the system clipboard with capture suppressed, so the
+/// watcher does not record it a second time. Used by `paste_item` and by
+/// the daemon for `hoarder copy`. A no-op (Ok) in an isolated daemon.
+pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
+    if store::isolated() {
+        eprintln!("hoarder: isolated; not writing the system clipboard");
+        return Ok(());
+    }
+    let ctx = ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?;
+    match &item.kind {
+        Kind::Text(t) => {
+            store::suppress_capture_of(Fingerprint::Text(t.to_string()));
+            ctx.set_text(t.to_string())
+        }
+        Kind::Image { .. } => {
+            let png = store::read_blob(&item.kind)?;
+            let img = RustImageData::from_bytes(&png).map_err(|e| format!("decode image: {e}"))?;
+            // The watcher sees the image re-encoded (clipboard-rs writes
+            // and reads RGBA PNG); suppress that encoding, not ours.
+            let canonical = img.to_png().map_err(|e| format!("encode image: {e}"))?;
+            store::suppress_capture_of(Fingerprint::of_png(canonical.get_bytes()));
+            ctx.set_image(img)
+        }
+        Kind::Files(files) => {
+            store::suppress_capture_of(Fingerprint::Files(files.clone()));
+            ctx.set_files(
+                files
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            )
+        }
+    }
+    .map_err(|e| format!("clipboard write: {e:?}"))
+}
 
 /// How long a secret stays on the clipboard waiting for the user's own
 /// ⌘v when the paste keystroke is not synthesized.
@@ -21,7 +87,7 @@ const SECRET_LINGER: Duration = Duration::from_secs(30);
 /// Hoarder is still the active app when the keystroke fires and the paste
 /// goes nowhere.
 pub fn paste_text(text: String, restore_focus: bool) {
-    let text = crate::clipboard::tidy(text);
+    let text = store::tidy(text);
     let synth = config::get().paste_on_select;
     hand_back_focus(restore_focus);
 
@@ -71,7 +137,7 @@ pub fn paste_secret(value: String, restore_focus: bool) {
     };
     let previous = ctx.get_text().ok().filter(|t| !t.is_empty());
 
-    crate::clipboard::suppress_capture_of(&value);
+    store::suppress_capture_of(Fingerprint::Text(value.clone()));
     if let Err(e) = ctx.set_text(value.clone()) {
         eprintln!("hoarder: clipboard set_text failed: {e:?}");
         return;
@@ -102,7 +168,7 @@ pub fn paste_secret(value: String, restore_focus: bool) {
     match previous {
         Some(prev) => {
             // Already in history; don't let it bubble to the front again.
-            crate::clipboard::suppress_capture_of(&prev);
+            store::suppress_capture_of(Fingerprint::Text(prev.clone()));
             let _ = ctx.set_text(prev);
         }
         None => {
@@ -165,4 +231,46 @@ fn synthesize_chord(letter: char) -> Result<(), String> {
         .map_err(|e| e.to_string());
     });
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `put_on_clipboard` suppresses the image as clipboard-rs will hand it
+    /// back to the watcher: decoded, re-encoded as RGBA PNG. That only works
+    /// if re-encoding what clipboard-rs wrote gives the same bytes again.
+    #[test]
+    fn clipboard_png_encoding_is_stable_so_suppression_matches() {
+        // An RGB (no alpha) PNG with non-default compression: not what
+        // clipboard-rs would produce itself.
+        let img =
+            image::RgbImage::from_fn(5, 3, |x, y| image::Rgb([x as u8 * 50, y as u8 * 80, 7]));
+        let mut original = Vec::new();
+        img.write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
+            &mut original,
+            image::codecs::png::CompressionType::Best,
+            image::codecs::png::FilterType::Sub,
+        ))
+        .unwrap();
+
+        let written = RustImageData::from_bytes(&original)
+            .unwrap()
+            .to_png()
+            .unwrap();
+        let read_back = RustImageData::from_bytes(written.get_bytes())
+            .unwrap()
+            .to_png()
+            .unwrap();
+        assert_ne!(
+            written.get_bytes(),
+            &original[..],
+            "clipboard-rs re-encodes"
+        );
+        assert_eq!(
+            Fingerprint::of_png(read_back.get_bytes()),
+            Fingerprint::of_png(written.get_bytes()),
+            "the watcher's fingerprint must equal the suppressed one"
+        );
+    }
 }

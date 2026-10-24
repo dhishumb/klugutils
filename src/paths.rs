@@ -45,6 +45,18 @@ pub fn file(name: &str) -> Option<PathBuf> {
     Some(dir()?.join(name))
 }
 
+/// Encrypted image bytes, one `<id>.png` per image item.
+pub const BLOBS_DIR: &str = "blobs";
+/// The daemon's Unix socket (see `ipc`).
+pub const SOCKET_FILE: &str = "hoarder.sock";
+
+/// Returns `~/.hoarder/blobs/` (created if missing).
+pub fn blobs_dir() -> Option<PathBuf> {
+    let d = dir()?.join(BLOBS_DIR);
+    let _ = fs::create_dir_all(&d);
+    Some(d)
+}
+
 /// One-time copy from the pre-v0.1 location (used by builds where files lived
 /// in `~/Library/Application Support/Hoarder/`). Idempotent — only copies files
 /// that don't already exist in the new location.

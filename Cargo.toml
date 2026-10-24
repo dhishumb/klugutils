@@ -1,6 +1,6 @@
 [package]
 name = "hoarder"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2024"
 build = "build.rs"
 description = "Tray-resident clipboard manager for macOS and Windows in Rust + egui"
@@ -11,6 +11,7 @@ keywords = ["clipboard", "macos", "windows", "tray", "egui"]
 categories = ["command-line-utilities"]
 
 [dependencies]
+base64 = "0.22"
 chacha20poly1305 = "0.10.1"
 clipboard-rs = "0.3.4"
 directories = "6.0.0"
@@ -18,6 +19,9 @@ eframe = { version = "0.36", default-features = false, features = ["default_font
 egui = "0.36"
 enigo = "0.6.1"
 global-hotkey = "0.8"
+# PNG only: decodes clipboard images for panel thumbnails and validates
+# `hoarder copy --image` input. Same version clipboard-rs already pulls in.
+image = { version = "0.25", default-features = false, features = ["png"] }
 keyring-core = "1.0.0"
 raw-window-handle = "0.6"
 serde = { version = "1.0.228", features = ["derive", "rc"] }

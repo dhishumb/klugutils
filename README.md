@@ -49,6 +49,15 @@ per-install key in `~/.hoarder/.key`.
   directly, no UI. Bind any pinned item or secret to a slot with
   `Ctrl+1`–`Ctrl+9`; unbound slots follow list order.
 - **Names** — `Ctrl+l` gives a pinned clip a short name to search by.
+- **Text, images and files** — a copied screenshot or image is kept as
+  an encrypted PNG (with a thumbnail in the popup), copied Finder files
+  as their paths (pasting them into Finder copies the files again). Rows
+  are marked `¶` text, `▣` image, `▤` files.
+- **Command line** — `hoarder copy` / `paste` / `ls` / `rm` / `pin` /
+  `clear` / `show` / `status`, in the spirit of `pbcopy`/`xclip`:
+  `echo hi | hoarder`, `hoarder paste -n 2`, `hoarder copy --image
+  shot.png`, `hoarder copy *.pdf`. The CLI talks to the running Hoarder
+  over a private Unix socket (macOS; not yet on Windows).
 - **Search-as-you-type** filtering with `↑↓` navigation and `Enter` to
   paste.
 - **Three tabs** — `clips` (recent history), `pinned`, `secrets`; `Tab`
@@ -65,8 +74,8 @@ per-install key in `~/.hoarder/.key`.
 - **Sensitive-clipboard skip** (macOS) — payloads tagged with
   `org.nspasteboard.ConcealedType`, `TransientType`, etc. (1Password,
   Bitwarden, Keychain Access) are never recorded.
-- **Encrypted persistence** — `history.json`, `permanent.json`, and
-  `secrets.json` are XChaCha20-Poly1305 blobs on disk.
+- **Encrypted persistence** — `items.json`, the image files under
+  `blobs/`, and `secrets.json` are XChaCha20-Poly1305 blobs on disk.
 - **Paste on select (optional)** — Hoarder can also send the `⌘v`
   keystroke itself (Settings → Paste; needs Accessibility). Off by
   default: selecting copies, you paste.
@@ -179,11 +188,16 @@ Everything lives under `~/.hoarder/`:
 | File             | Contents                                          | Encrypted? |
 | ---------------- | ------------------------------------------------- | ---------- |
 | `config.json`    | UI prefs, hotkeys, sizes, toggles                 | No         |
-| `history.json`   | FIFO clipboard ring (default cap: 100, max: 1000) | Yes        |
-| `permanent.json` | Pinned items                                      | Yes        |
+| `items.json`     | Every clip, newest first; pinned ones flagged (history cap: 100 unpinned, max 1000) | Yes |
+| `blobs/<id>.png` | Image bytes of image clips                        | Yes        |
 | `secrets.json`   | Metadata for keychain-backed secrets              | Yes        |
 | `.key`           | 32-byte XChaCha20-Poly1305 key, mode `0600`       | —          |
 | `hoarder.lock`   | Single-instance lock (empty)                      | —          |
+| `hoarder.sock`   | The command line's socket to the running Hoarder, mode `0600` | — |
+
+Before 2.7.0 history and pins lived in `history.json` and
+`permanent.json`; 2.7.0 converts them into `items.json` on its first
+start and keeps the originals as `*.migrated`.
 
 Actual secret **values** are in the macOS Keychain under service `Hoarder`
 (one entry per saved secret, keyed by the secret's id).
