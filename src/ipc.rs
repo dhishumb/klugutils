@@ -256,7 +256,12 @@ fn handle(req: Request) -> Response {
             Response::Ok
         }
         Request::Status => {
-            let (items, pinned, secrets) = store::counts();
+            let store::Counts {
+                items,
+                pinned,
+                secrets,
+                ..
+            } = store::counts();
             Response::Status {
                 pid: std::process::id(),
                 uptime_s: STARTED.get().map_or(0, |t| t.elapsed().as_secs()),

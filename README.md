@@ -29,7 +29,8 @@ short-lived clients that talk to it over a private Unix socket
 - **Centred panel** — `⌃⇧v` (rebindable) or `pluck show` opens a search
   palette on the monitor your cursor is on, a third of the way down, on
   any Space. It is as tall as its matches (up to 8 rows by default),
-  with `ALL · PINNED · SECRETS` tabs and a one-line footer of keys.
+  with `TEXT · MEDIA · PINNED · SECRETS` tabs (images and files have
+  their own tab) and a one-line footer of keys.
 - **Paste where you were** — selecting an item pastes it into the app
   you came from (needs Accessibility on macOS; without it the item goes
   to the clipboard, focus goes back, and the footer says `⌘v to paste`).
@@ -59,7 +60,7 @@ release downloads and no CI. **Requires Rust 1.85+** from
 [rustup.rs](https://rustup.rs) and the Xcode command line tools.
 
 ```bash
-git clone https://github.com/dhishumb/hoarder.git pluck
+git clone https://github.com/dhishumb/pluck.git
 cd pluck
 ./scripts/install.sh
 ```
@@ -69,7 +70,7 @@ cd pluck
 inside it, retires a Hoarder install if there is one, installs and
 starts the LaunchAgent (`pluck daemon install`), and checks that
 `pluck status` says `running`. It signs with a local self-signed
-certificate (`hoarder-codesign`, created on the first run with one
+certificate (`pluck-codesign`, created on the first run with one
 password prompt) so the Accessibility grant and Keychain access survive
 upgrades. `./scripts/install.sh --help` lists the knobs (`PREFIX`,
 `SKIP_BUILD`, `PLUCK_SKIP_CODESIGN`, `PLUCK_SKIP_MACAPP`, …).
@@ -131,7 +132,7 @@ command line.
 | `⌃⇧c` | anywhere | Copy in the current app |
 | `⌃⇧1`–`⌃⇧9` | anywhere | Paste slot N without opening the panel |
 | type / `↑↓` / `⏎` | panel | Filter / move / paste the item |
-| `Tab` | panel | All → Pinned → Secrets |
+| `Tab` | panel | Text → Media → Pinned → Secrets |
 | `⌃p` · `⌃l` · `⌃e` | panel | Pin · name · save as a Secret |
 | `⌃1`–`⌃9` | panel | Bind the item to slot N |
 | `⌃⌫` | panel | Delete the item |

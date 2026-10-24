@@ -21,15 +21,15 @@
 # Knobs:
 #   PLUCK_SKIP_CODESIGN=1       don't sign (falls back to ad-hoc in make-dmg)
 #   PLUCK_CODESIGN_CERT=<name>  use an existing identity instead of
-#                               auto-creating "hoarder-codesign"
+#                               auto-creating "pluck-codesign"
 #
-# The default identity keeps its pre-3.0 name, "hoarder-codesign": it is
-# the certificate already trusted in the login keychain, and creating a
-# "pluck-codesign" would only cost another trust prompt for no gain. The
-# TCC and keychain identity of the app is its bundle id plus this
-# certificate, so the name of the certificate does not matter.
+# The default identity is "pluck-codesign" (3.1.0+). Builds up to 3.0.0
+# were signed with "hoarder-codesign"; that certificate can be deleted in
+# Keychain Access once no Hoarder-era build is left. Switching identity
+# costs a one-time re-grant of Accessibility for Pluck and, for Secrets
+# the old build saved, one "allow" Keychain prompt each when first read.
 
-PLUCK_DEFAULT_CERT="hoarder-codesign"
+PLUCK_DEFAULT_CERT="pluck-codesign"
 
 _cs_info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 _cs_ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }

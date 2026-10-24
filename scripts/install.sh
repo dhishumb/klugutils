@@ -34,9 +34,8 @@
 #   PLUCK_NO_RELAUNCH=1     ./scripts/install.sh --upgrade   # keep the old one running
 #
 # On macOS the .app is signed with a local self-signed certificate
-# ("hoarder-codesign", the pre-3.0 one; created on first run with one
-# password prompt) so the Accessibility grant and saved Secrets survive
-# upgrades. ~/.local/bin/pluck is a symlink to the bundle's binary: one
+# ("pluck-codesign"; created on first run with one password prompt) so
+# the Accessibility grant and saved Secrets survive upgrades. ~/.local/bin/pluck is a symlink to the bundle's binary: one
 # binary, one code identity, and the CLI and the daemon can never be on
 # different versions.
 

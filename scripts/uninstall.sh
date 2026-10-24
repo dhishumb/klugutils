@@ -146,9 +146,9 @@ purge_keychain "$OLD_KEYCHAIN_SERVICE"
 
 cat <<'EOF'
 
-The "hoarder-codesign" certificate the installer created (it signs Pluck
-too) is still in your login keychain; delete it in Keychain Access if you
-no longer build Pluck.
+The "pluck-codesign" certificate the installer created (and the older
+"hoarder-codesign", if a pre-3.1 installer made one) is still in your
+login keychain; delete it in Keychain Access if you no longer build Pluck.
 
 Done.
 EOF

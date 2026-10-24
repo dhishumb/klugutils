@@ -1,11 +1,11 @@
 [package]
 name = "pluck"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 build = "build.rs"
 description = "Pluck: a clipboard manager with a centred panel and an xclip-style CLI for text, images and files (macOS; Windows compiles)"
-homepage = "https://github.com/dhishumb/hoarder"
-repository = "https://github.com/dhishumb/hoarder"
+homepage = "https://github.com/dhishumb/pluck"
+repository = "https://github.com/dhishumb/pluck"
 license = "MIT"
 keywords = ["clipboard", "xclip", "pbcopy", "macos", "cli"]
 categories = ["command-line-utilities"]

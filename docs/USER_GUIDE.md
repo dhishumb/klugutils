@@ -12,7 +12,7 @@ keeps running.
 screen your mouse cursor is on**, its top edge a third of the way down.
 It has three parts:
 
-- a **header** with the search field and the `ALL · PINNED · SECRETS`
+- a **header** with the search field and the `TEXT · MEDIA · PINNED · SECRETS`
   tabs;
 - the **list**, one row per item: a kind mark (`¶` text, `▣` image,
   `▤` files), the item's name if it has one, a one-line preview, a small
@@ -23,11 +23,14 @@ It has three parts:
 The panel is as tall as the rows it shows: it shrinks while you type and
 fewer items match, and grows up to **Panel rows** (Settings →
 Appearance, default 8) before the list scrolls. Width is Settings →
-Appearance → **Panel width** (default 640).
+Appearance → **Panel width** (default 560).
 
-- **All** tab — every item, newest first; pinned items are marked with a
-  dot. Each row is one line; newlines collapse to spaces and long text
+- **Text** tab — text items, newest first; pinned ones are marked with
+  a dot. Each row is one line; newlines collapse to spaces and long text
   is cut with an ellipsis.
+- **Media** tab — images and files (documents, folders), newest first,
+  with a thumbnail for images and the file names for files. Pinned ones
+  are marked the same way.
 - **Pinned** tab — items you pinned with `Ctrl+p`. They never get
   evicted and survive restarts.
 - **Secrets** tab — one line per saved secret showing its label. The
@@ -83,7 +86,7 @@ If you'd rather always paste yourself, turn off **Settings → General →
 | `↑` / `↓`       | Move selection within the filtered list                                 |
 | `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; ⌘v pastes) |
 | `Esc`           | Hide the panel                                                          |
-| `Tab` / `⇧Tab`  | Cycle through the All, Pinned and Secrets tabs                          |
+| `Tab` / `⇧Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
 | `Ctrl+p`         | Pin / unpin the highlighted clip                                        |
 | `Ctrl+l`         | Name the highlighted clip / pinned item (rename a secret)               |
 | `Ctrl+1`..`Ctrl+9`| Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)    |
@@ -108,7 +111,7 @@ newest copy first), then recent clips, then secrets. To make
 a slot always mean one specific item, highlight it in the Pinned or
 Secrets tab and press `Ctrl+N`: the row gets a `⌃⇧N` badge and that key is
 taken away from whatever had it. Press `Ctrl+N` again on the same item to
-unbind. On an unpinned item (All tab) `Ctrl+N` pins it first.
+unbind. On an unpinned item (Text or Media tab) `Ctrl+N` pins it first.
 
 ### Save-Secret mode (after `Ctrl+e`)
 
@@ -207,7 +210,7 @@ written to `items.json`.
 ### Pinned
 
 Highlight any item and press `Ctrl+p` (or run `pluck pin N`) to pin
-it: it gets a dot on the All tab and appears on the Pinned tab. Pinned
+it: it gets a dot on its Text or Media tab and appears on the Pinned tab. Pinned
 items are flagged in `items.json` and never get evicted by FIFO.
 `Ctrl+p` on a pinned row un-pins it; it stays at its place in the
 newest-first order.
@@ -307,7 +310,7 @@ quit hotkey (2.8.0).
 - **Background** / **Text colour** — used when "Follow system theme" is
   off. Accept `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)` or
   a basic color name (`white`, `black`, `transparent`).
-- **Panel width (pt)** — 360 to 1200, default 640. Drag the number or
+- **Panel width (pt)** — 360 to 1200, default 560. Drag the number or
   click it to type.
 - **Panel rows** — the most rows the panel shows before the list
   scrolls, 3 to 20, default 8. With fewer matches the panel is shorter.

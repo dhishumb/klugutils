@@ -1,5 +1,5 @@
 //! The panel: a centred, Spotlight-like palette — a 44 pt header with the
-//! search field and the `ALL · PINNED · SECRETS` tabs, 36 pt rows, and a
+//! search field and the `TEXT · MEDIA · PINNED · SECRETS` tabs, 36 pt rows, and a
 //! 24 pt key-hint footer. It resizes to the rows it shows. One
 //! `eframe::App`; the window stays hidden until a hotkey or `pluck show`
 //! arrives on the event channel.
@@ -24,18 +24,22 @@ use crate::{Event, focus, paste};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
-    /// Every item, pinned and not, newest first; pinned ones are marked.
-    All,
+    /// Text items, pinned and not, newest first; pinned ones are marked.
+    Text,
+    /// Images and files (documents, folders), newest first; pinned marked.
+    Media,
+    /// Pinned items of every kind.
     Pinned,
     Secrets,
 }
 
 impl Tab {
-    const TABS: [Tab; 3] = [Tab::All, Tab::Pinned, Tab::Secrets];
+    const TABS: [Tab; 4] = [Tab::Text, Tab::Media, Tab::Pinned, Tab::Secrets];
 
     fn label(self) -> &'static str {
         match self {
-            Tab::All => "ALL",
+            Tab::Text => "TEXT",
+            Tab::Media => "MEDIA",
             Tab::Pinned => "PINNED",
             Tab::Secrets => "SECRETS",
         }
@@ -43,33 +47,47 @@ impl Tab {
 
     fn next(self) -> Tab {
         match self {
-            Tab::All => Tab::Pinned,
+            Tab::Text => Tab::Media,
+            Tab::Media => Tab::Pinned,
             Tab::Pinned => Tab::Secrets,
-            Tab::Secrets => Tab::All,
+            Tab::Secrets => Tab::Text,
         }
     }
 
     fn prev(self) -> Tab {
         match self {
-            Tab::All => Tab::Secrets,
-            Tab::Pinned => Tab::All,
+            Tab::Text => Tab::Secrets,
+            Tab::Media => Tab::Text,
+            Tab::Pinned => Tab::Media,
             Tab::Secrets => Tab::Pinned,
         }
     }
 
     fn index(self) -> u8 {
         match self {
-            Tab::All => 0,
-            Tab::Pinned => 1,
-            Tab::Secrets => 2,
+            Tab::Text => 0,
+            Tab::Media => 1,
+            Tab::Pinned => 2,
+            Tab::Secrets => 3,
         }
     }
 
     fn from_index(i: u8) -> Tab {
         match i {
-            1 => Tab::Pinned,
-            2 => Tab::Secrets,
-            _ => Tab::All,
+            1 => Tab::Media,
+            2 => Tab::Pinned,
+            3 => Tab::Secrets,
+            _ => Tab::Text,
+        }
+    }
+
+    /// Does this tab list `item`? (Secrets lists none; they are not items.)
+    fn lists(self, item: &Item) -> bool {
+        match self {
+            Tab::Text => !item.kind.is_media(),
+            Tab::Media => item.kind.is_media(),
+            Tab::Pinned => item.pinned,
+            Tab::Secrets => false,
         }
     }
 }
@@ -115,11 +133,12 @@ static TAB: AtomicU8 = AtomicU8::new(0);
 /// tab (the search is cleared on show), at most `panel_rows`. Safe from
 /// any thread.
 pub fn rows_on_show(panel_rows: usize) -> usize {
-    let (items, pinned, secrets) = store::counts();
+    let c = store::counts();
     let n = match Tab::from_index(TAB.load(Ordering::Relaxed)) {
-        Tab::All => items,
-        Tab::Pinned => pinned,
-        Tab::Secrets => secrets,
+        Tab::Text => c.text,
+        Tab::Media => c.media,
+        Tab::Pinned => c.pinned,
+        Tab::Secrets => c.secrets,
     };
     platform::visible_rows(n, panel_rows)
 }
@@ -135,7 +154,7 @@ const PAD: f32 = 12.0;
 /// Thumbnail edge in points; decoded at 2× for Retina.
 const THUMB_PT: f32 = 28.0;
 const THUMB_PX: u32 = 56;
-const TABS_WIDTH: f32 = 190.0;
+const TABS_WIDTH: f32 = 236.0;
 /// Room reserved at the right of a row for the "⌃⇧N" slot badge.
 const BADGE_WIDTH: f32 = 34.0;
 
@@ -239,7 +258,7 @@ impl PluckApp {
             window_configured: false,
             monitor: None,
             applied: None,
-            tab: Tab::All,
+            tab: Tab::Text,
             mode: Mode::Search,
             query: String::new(),
             selected: 0,
@@ -495,18 +514,11 @@ impl PluckApp {
                 }
         };
         match self.tab {
-            Tab::All => self
+            Tab::Text | Tab::Media | Tab::Pinned => self
                 .snap
                 .items
                 .iter()
-                .filter(|e| item_matches(e))
-                .cloned()
-                .map(Row::Item)
-                .collect(),
-            Tab::Pinned => self
-                .snap
-                .pinned()
-                .filter(|e| item_matches(e))
+                .filter(|e| self.tab.lists(e) && item_matches(e))
                 .cloned()
                 .map(Row::Item)
                 .collect(),
@@ -769,12 +781,14 @@ impl PluckApp {
     fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, items: &[Row]) -> Option<usize> {
         if items.is_empty() {
             let total = match self.tab {
-                Tab::All => self.snap.items.len(),
-                Tab::Pinned => self.snap.pinned().count(),
                 Tab::Secrets => self.snap.secrets.len(),
+                tab => self.snap.items.iter().filter(|e| tab.lists(e)).count(),
             };
             let msg = match (self.tab, total) {
-                (Tab::All, 0) => "Nothing copied yet.".to_string(),
+                (Tab::Text, 0) => "No text copied yet.".to_string(),
+                (Tab::Media, 0) => {
+                    "No images or files yet. Copy one in Finder or any app.".to_string()
+                }
                 (Tab::Pinned, 0) => {
                     format!("No pinned items. Select one and press {MOD_LABEL}p.")
                 }
@@ -793,7 +807,7 @@ impl PluckApp {
 
         let mut clicked = None;
         let font = FontId::proportional(13.5);
-        let mark_pinned = self.tab == Tab::All;
+        let mark_pinned = matches!(self.tab, Tab::Text | Tab::Media);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -821,7 +835,7 @@ impl PluckApp {
                         Row::Secret(r) => (None, r.slot, None, false),
                     };
                     let cy = rect.center().y;
-                    // Pin marker column (ALL tab only).
+                    // Pin marker column (TEXT and MEDIA tabs).
                     if mark_pinned && pinned {
                         ui.painter().circle_filled(
                             egui::pos2(rect.left() + PAD + 3.0, cy),
@@ -1088,5 +1102,53 @@ impl eframe::App for PluckApp {
             // hidden, frames only run on request_repaint from main::dispatch.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    fn item(kind: Kind, pinned: bool) -> Item {
+        Item {
+            id: 1,
+            kind,
+            captured_at: SystemTime::UNIX_EPOCH,
+            label: None,
+            slot: None,
+            pinned,
+        }
+    }
+
+    #[test]
+    fn tabs_split_text_from_media_and_round_trip_their_index() {
+        let text = item(Kind::Text(Arc::from("hi")), false);
+        let files = item(Kind::Files(vec![PathBuf::from("/a")]), true);
+        let image = item(
+            Kind::Image {
+                w: 1,
+                h: 1,
+                png: PathBuf::from("blobs/1.png"),
+                len: 1,
+                hash: 1,
+            },
+            false,
+        );
+        assert!(Tab::Text.lists(&text) && !Tab::Text.lists(&files) && !Tab::Text.lists(&image));
+        assert!(!Tab::Media.lists(&text) && Tab::Media.lists(&files) && Tab::Media.lists(&image));
+        assert!(Tab::Pinned.lists(&files) && !Tab::Pinned.lists(&text));
+        assert!(!Tab::Secrets.lists(&files));
+        for t in Tab::TABS {
+            assert_eq!(Tab::from_index(t.index()), t);
+        }
+        let mut t = Tab::Text;
+        for _ in 0..Tab::TABS.len() {
+            assert_eq!(t.next().prev(), t);
+            t = t.next();
+        }
+        assert_eq!(t, Tab::Text);
     }
 }

@@ -227,7 +227,7 @@ machine builds its own binary).
 | `uninstall.sh`    | Bootout + stop + remove the plist, the symlink, the app; `--purge` (asks unless `--yes`) also `~/.pluck`, `~/.pluck`, `/Applications/Pluck.app` and the `Pluck` / `Pluck` keychain items. |
 | `bundle-app.sh`   | `dist/Pluck.app` (executable `pluck`, bundle id `com.dhishumb.pluck`, `LSUIElement=true`); `--install` copies to `/Applications`. |
 | `make-dmg.sh`     | `dist/Pluck-<v>.dmg` for a Mac that won't build from source.                         |
-| `codesign-lib.sh` | Sourced by the above. Creates/uses the self-signed cert, still named `hoarder-codesign` (renaming it would cost a trust prompt and change nothing: the app's identity is bundle id + cert). |
+| `codesign-lib.sh` | Sourced by the above. Creates/uses the self-signed cert `pluck-codesign` (3.1.0+; builds up to 3.0.0 used `hoarder-codesign`). The app's identity is bundle id + cert, so changing the cert re-prompts for Accessibility and Keychain once. |
 
 Signing with one stable self-signed identity is what makes the
 Accessibility (TCC) grant and Keychain ACLs survive upgrades — both key
@@ -385,7 +385,7 @@ cdhash and change every build. See gotcha #7.
 ### The panel's bands
 
 The panel draws three fixed bands — the 44 pt header (search field,
-`ALL · PINNED · SECRETS`), the list (36 pt rows, `item_spacing.y = 0`),
+`TEXT · MEDIA · PINNED · SECRETS`), the list (36 pt rows, `item_spacing.y = 0`),
 the 24 pt footer (key hints or the Accessibility hint) — each in its own
 `UiBuilder::max_rect`, so the window height is exactly
 `panel_height(rows)`. Keyboard shortcuts are consumed at the top of the

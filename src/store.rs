@@ -85,6 +85,11 @@ impl Kind {
         }
     }
 
+    /// Images and files: the panel's MEDIA tab; text has its own.
+    pub fn is_media(&self) -> bool {
+        !matches!(self, Kind::Text(_))
+    }
+
     /// Same content as far as dedupe is concerned: text by content,
     /// images by (byte length, hash), files by the path list.
     fn same_content(&self, other: &Kind) -> bool {
@@ -305,10 +310,27 @@ pub fn by_index(index: usize) -> Option<Item> {
 }
 
 /// `(items, pinned, secrets)` counts for `pluck status`.
-pub fn counts() -> (usize, usize, usize) {
+/// Item counts by panel tab (plus the total), for sizing the panel before
+/// its first frame and for `pluck status`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub items: usize,
+    pub text: usize,
+    pub media: usize,
+    pub pinned: usize,
+    pub secrets: usize,
+}
+
+pub fn counts() -> Counts {
     let s = lock(state());
-    let pinned = s.items.iter().filter(|i| i.pinned).count();
-    (s.items.len(), pinned, s.secrets.len())
+    let media = s.items.iter().filter(|i| i.kind.is_media()).count();
+    Counts {
+        items: s.items.len(),
+        text: s.items.len() - media,
+        media,
+        pinned: s.items.iter().filter(|i| i.pinned).count(),
+        secrets: s.secrets.len(),
+    }
 }
 
 fn state() -> &'static Arc<Mutex<State>> {

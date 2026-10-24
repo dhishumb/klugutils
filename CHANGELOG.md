@@ -1,5 +1,28 @@
 # Changelog
 
+## v3.1.0 — 2026-10-24
+
+The last of the Hoarder name goes, and the panel gets a tab for images
+and files.
+
+- **Tabs are `TEXT · MEDIA · PINNED · SECRETS`.** Text and media (images,
+  files, folders) no longer share one list: `TEXT` is the old `ALL`
+  without them, `MEDIA` is them alone, newest first with thumbnails.
+  `PINNED` still shows pinned items of every kind, and `Tab`/`⇧Tab`
+  cycle through all four. The panel sizes itself for the current tab's
+  rows before its first frame, as before.
+- **Thinner panel.** Default `panel_width` is 560 (was 640); the range is
+  still 360–1200 and an explicit value in `config.json` is kept.
+- **Repository and certificate renamed.** The repo is
+  `github.com/dhishumb/pluck` (GitHub redirects the old URL) and the
+  signing certificate is `pluck-codesign`. Because the app's TCC and
+  Keychain identity is bundle id + certificate, this upgrade asks once
+  for the certificate trust, once to re-enable Pluck under Accessibility,
+  and once per Secret saved by an older build the first time it is read.
+  The `hoarder-codesign` certificate can be deleted in Keychain Access.
+- Only `brand::legacy` and `migrate.rs` still spell the old name; they
+  are what moves a `~/.hoarder` into `~/.pluck`.
+
 ## v3.0.0 — 2026-10-24
 
 **Hoarder is now Pluck.** The command is `pluck`, the app `Pluck.app`
