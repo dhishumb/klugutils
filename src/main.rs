@@ -14,21 +14,21 @@ mod secrets;
 mod settings;
 mod store;
 
+use std::cell::RefCell;
 use std::str::FromStr;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{OnceLock, RwLock};
 use std::thread;
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-/// Everything that can wake the (usually hidden) popup from outside the
-/// UI thread: hotkeys, tray clicks, tray menu items. Delivered over an
-/// mpsc channel and followed by `Context::request_repaint`, which is what
-/// gets eframe to run a frame on a hidden window.
+/// Everything that can wake the (usually hidden) panel from outside the
+/// UI thread: global hotkeys and the socket server (`hoarder show`).
+/// Delivered over an mpsc channel and followed by
+/// `Context::request_repaint`, which is what gets eframe to run a frame on
+/// a hidden window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Toggle,
@@ -37,7 +37,6 @@ pub enum Event {
     PasteSlot(usize),
     /// Perform the OS copy in the frontmost app (global copy chord).
     Copy,
-    Quit,
 }
 
 fn main() {
@@ -61,7 +60,8 @@ fn main() {
 }
 
 /// The long-lived process: store, clipboard watcher, socket server,
-/// hotkeys, tray and the (usually hidden) popup.
+/// hotkeys and the (usually hidden) panel. No tray icon: the panel opens
+/// with the hotkey or `hoarder show`, Settings with `Ctrl+,` inside it.
 fn run_daemon() {
     install_panic_hook();
     // A copy started by our LaunchAgent must not exit when another copy
@@ -103,9 +103,14 @@ fn run_daemon() {
     }
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Hoarder")
+        // A tiler rule can match this title (decision 16); Milestone 5
+        // renames it to "Pluck panel".
+        .with_title(PANEL_TITLE)
         .with_app_id("hoarder")
-        .with_inner_size([cfg.popup_width as f32, cfg.popup_height as f32])
+        .with_inner_size([
+            cfg.panel_width as f32,
+            platform::panel_height(cfg.panel_rows) as f32,
+        ])
         .with_decorations(false)
         .with_always_on_top()
         .with_transparent(true)
@@ -126,15 +131,9 @@ fn run_daemon() {
         Box::new(move |cc| {
             platform::init_app();
             let (tx, rx) = mpsc::channel();
-            let _ = UI.set((tx.clone(), cc.egui_ctx.clone()));
-            let hotkeys = register_hotkeys(&cfg, tx.clone(), &cc.egui_ctx);
-            let tray = build_tray(tx, &cc.egui_ctx);
-            Ok(Box::new(app::HoarderApp::new(
-                &cc.egui_ctx,
-                rx,
-                hotkeys,
-                tray,
-            )))
+            let _ = UI.set((tx, cc.egui_ctx.clone()));
+            init_hotkeys(&cfg);
+            Ok(Box::new(app::HoarderApp::new(&cc.egui_ctx, rx)))
         }),
     );
     if let Err(e) = result {
@@ -142,20 +141,23 @@ fn run_daemon() {
     }
 }
 
-/// Deliver an external event to the app. Called on the hotkey / tray
+/// The panel window's title. Tiler rules and the `System Events` check
+/// tell the panel apart by it.
+pub const PANEL_TITLE: &str = "Hoarder panel";
+
+/// Deliver an external event to the app. Called on the hotkey and socket
 /// threads, so it must not touch UI state directly.
 ///
 /// A hidden eframe window never runs a frame (see
 /// `platform::present_window`), so anything that must work while hidden
-/// is done here, and anything that opens the popup first makes the
-/// window visible natively so that the repaint we ask for actually
-/// happens.
+/// is done here, and anything that opens the panel first makes the
+/// window visible natively (centred, sized for the rows it will show) so
+/// that the repaint we ask for actually happens.
 fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
     let visible = app::VISIBLE.load(Ordering::Acquire);
     match event {
-        Event::Quit => quit_now(),
         Event::Copy => {
-            // Never needs the popup; the hotkey thread can do it directly.
+            // Never needs the panel; the hotkey thread can do it directly.
             // The global-hotkey layer has already swallowed the chord, so
             // the modifiers the user is holding don't leak into the synth.
             thread::spawn(paste::synthesize_copy);
@@ -166,7 +168,9 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
             return;
         }
         Event::Toggle | Event::Show | Event::ShowSettings if !visible => {
-            platform::present_window(config::get());
+            let cfg = config::get();
+            let rows = app::rows_on_show(event == Event::ShowSettings, cfg.panel_rows);
+            platform::present_window(cfg, rows);
         }
         _ => {}
     }
@@ -275,10 +279,23 @@ fn acquire_instance_lock(wait: bool) -> bool {
     }
 }
 
-/// The registered global shortcuts. Dropping the manager unregisters
-/// them, so the app keeps it alive for the whole run.
+/// The registered global shortcuts. The manager lives for the whole run
+/// (dropping it unregisters everything); `apply` swaps the registrations
+/// for those in a new config without restarting.
 pub struct Hotkeys {
-    _manager: Option<GlobalHotKeyManager>,
+    manager: Option<GlobalHotKeyManager>,
+    registered: Vec<(HotKey, String)>,
+}
+
+/// Hotkey id → what it does, read by the listener thread. Rebuilt by
+/// `Hotkeys::apply`.
+static HOTKEY_TABLE: RwLock<Vec<(u32, Event)>> = RwLock::new(Vec::new());
+
+thread_local! {
+    /// The UI (main) thread's hotkeys. Registration happens on the main
+    /// thread (AppKit's event target; the Win32 manager's hidden window),
+    /// so the socket thread reaches it through `platform::on_main_thread`.
+    static HOTKEYS: RefCell<Option<Hotkeys>> = const { RefCell::new(None) };
 }
 
 /// "CmdOrCtrl" is the Electron/Tauri spelling users expect in config.json;
@@ -304,182 +321,133 @@ fn normalize_accel(accel: &str) -> String {
     out
 }
 
-fn register_hotkeys(cfg: &config::Config, tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Hotkeys {
-    if store::isolated() {
-        eprintln!("hoarder: {} is set; no global hotkeys", store::ISOLATED_ENV);
-        return Hotkeys { _manager: None };
-    }
-    let manager = match GlobalHotKeyManager::new() {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("hoarder: FAILED to create global hotkey manager: {e}");
-            // Keep running: the tray icon still opens the popup.
-            return Hotkeys { _manager: None };
-        }
-    };
-
-    // (accelerator, what it does). All three come from config.json so the
-    // user can pick modifiers that don't need Shift.
-    let mut bindings: Vec<(String, Event)> = vec![
+/// (accelerator, what it does) for every global shortcut in `cfg`.
+fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
+    let mut out: Vec<(String, Event)> = vec![
         (normalize_accel(&cfg.toggle_hotkey), Event::Toggle),
         (normalize_accel(&cfg.copy_hotkey), Event::Copy),
     ];
     let slot_mod = normalize_accel(&cfg.slot_modifier);
     for n in 1..=9usize {
-        bindings.push((format!("{slot_mod}+{n}"), Event::PasteSlot(n - 1)));
+        out.push((format!("{slot_mod}+{n}"), Event::PasteSlot(n - 1)));
     }
-    bindings.push((normalize_accel(&cfg.quit_hotkey), Event::Quit));
+    out
+}
 
-    let mut by_id: Vec<(u32, Event)> = Vec::new();
-    for (accel, event) in bindings {
-        let hotkey = match HotKey::from_str(&accel) {
-            Ok(h) => h,
+impl Hotkeys {
+    fn new() -> Self {
+        if store::isolated() {
+            eprintln!("hoarder: {} is set; no global hotkeys", store::ISOLATED_ENV);
+            return Hotkeys {
+                manager: None,
+                registered: Vec::new(),
+            };
+        }
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(m) => Some(m),
             Err(e) => {
-                eprintln!("hoarder: FAILED to parse hotkey {accel:?}: {e}");
-                if event == Event::Toggle {
-                    let fallback = normalize_accel(&config::Config::default().toggle_hotkey);
-                    eprintln!("hoarder: falling back to {fallback}");
-                    if let Ok(h) = HotKey::from_str(&fallback) {
-                        register_one(&manager, h, &fallback, event, &mut by_id);
-                    }
-                }
-                continue;
+                // Keep running: `hoarder show` still opens the panel.
+                eprintln!("hoarder: FAILED to create global hotkey manager: {e}");
+                None
             }
         };
-        register_one(&manager, hotkey, &accel, event, &mut by_id);
+        Hotkeys {
+            manager,
+            registered: Vec::new(),
+        }
     }
 
-    HOTKEYS_OK.store(
-        by_id.iter().any(|(_, e)| *e == Event::Toggle),
-        Ordering::Relaxed,
-    );
-    let ctx = ctx.clone();
+    /// Unregister every shortcut, then register the ones in `cfg` and
+    /// rebuild the id → event table. Each step is logged.
+    fn apply(&mut self, cfg: &config::Config) {
+        let Some(manager) = &self.manager else {
+            HOTKEYS_OK.store(false, Ordering::Relaxed);
+            return;
+        };
+        for (hotkey, accel) in self.registered.drain(..) {
+            match manager.unregister(hotkey) {
+                Ok(()) => eprintln!("hoarder: unregistered global shortcut {accel}"),
+                Err(e) => eprintln!("hoarder: FAILED to unregister global shortcut {accel}: {e}"),
+            }
+        }
+        let mut table: Vec<(u32, Event)> = Vec::new();
+        for (accel, event) in bindings(cfg) {
+            let (hotkey, accel) = match HotKey::from_str(&accel) {
+                Ok(h) => (h, accel),
+                Err(e) => {
+                    eprintln!("hoarder: FAILED to parse hotkey {accel:?}: {e}");
+                    if event != Event::Toggle {
+                        continue;
+                    }
+                    let fallback = normalize_accel(&config::Config::default().toggle_hotkey);
+                    eprintln!("hoarder: falling back to {fallback}");
+                    match HotKey::from_str(&fallback) {
+                        Ok(h) => (h, fallback),
+                        Err(_) => continue,
+                    }
+                }
+            };
+            match manager.register(hotkey) {
+                Ok(()) => {
+                    eprintln!("hoarder: registered global shortcut {accel}");
+                    table.push((hotkey.id(), event));
+                    self.registered.push((hotkey, accel));
+                }
+                Err(e) => eprintln!("hoarder: FAILED to register global shortcut {accel}: {e}"),
+            }
+        }
+        HOTKEYS_OK.store(
+            table.iter().any(|(_, e)| *e == Event::Toggle),
+            Ordering::Relaxed,
+        );
+        *HOTKEY_TABLE.write().unwrap_or_else(|p| p.into_inner()) = table;
+    }
+}
+
+/// Create the hotkey manager on the UI thread, register `cfg`'s shortcuts
+/// and start the listener thread. Call once `UI` is set.
+fn init_hotkeys(cfg: &config::Config) {
+    let mut hotkeys = Hotkeys::new();
+    hotkeys.apply(cfg);
+    let listening = hotkeys.manager.is_some();
+    HOTKEYS.with(|h| *h.borrow_mut() = Some(hotkeys));
+    if !listening {
+        return;
+    }
     thread::Builder::new()
         .name("hotkeys".into())
-        .spawn(move || {
+        .spawn(|| {
             for ev in GlobalHotKeyEvent::receiver().iter() {
                 if ev.state() != HotKeyState::Pressed {
                     continue;
                 }
-                let Some((_, event)) = by_id.iter().find(|(id, _)| *id == ev.id()) else {
+                let event = HOTKEY_TABLE
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .find(|(id, _)| *id == ev.id())
+                    .map(|(_, e)| *e);
+                let (Some(event), Some((tx, ctx))) = (event, UI.get()) else {
                     continue;
                 };
                 eprintln!("hoarder: hotkey {event:?}");
-                dispatch(&tx, &ctx, *event);
+                dispatch(tx, ctx, event);
             }
         })
         .expect("spawn hotkey thread");
-
-    Hotkeys {
-        _manager: Some(manager),
-    }
 }
 
-fn register_one(
-    manager: &GlobalHotKeyManager,
-    hotkey: HotKey,
-    accel: &str,
-    event: Event,
-    by_id: &mut Vec<(u32, Event)>,
-) {
-    match manager.register(hotkey) {
-        Ok(()) => {
-            eprintln!("hoarder: registered global shortcut {accel}");
-            by_id.push((hotkey.id(), event));
-        }
-        Err(e) => eprintln!("hoarder: FAILED to register global shortcut {accel}: {e}"),
-    }
-}
-
-fn build_tray(tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Option<tray_icon::TrayIcon> {
-    const TRAY_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray.rgba"));
-    const TRAY_SIZE: u32 = 64;
-
-    // build.rs draws the glyph black-on-transparent for macOS template
-    // tinting. Windows and Linux trays don't tint, and their bars are
-    // usually dark, so flip the glyph to white there.
-    let mut rgba = TRAY_RGBA.to_vec();
-    if !cfg!(target_os = "macos") {
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[0] = 255;
-            px[1] = 255;
-            px[2] = 255;
-        }
-    }
-    let icon = match tray_icon::Icon::from_rgba(rgba, TRAY_SIZE, TRAY_SIZE) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("hoarder: tray icon decode failed: {e}");
-            return None;
-        }
-    };
-
-    let menu = Menu::new();
-    let show = MenuItem::new("Show Hoarder", true, None);
-    let settings = MenuItem::new("Settings…", true, None);
-    let quit = MenuItem::new("Quit Hoarder", true, None);
-    let _ = menu.append_items(&[&show, &settings, &PredefinedMenuItem::separator(), &quit]);
-    let (show_id, settings_id, quit_id) =
-        (show.id().clone(), settings.id().clone(), quit.id().clone());
-
-    let builder = TrayIconBuilder::new()
-        .with_tooltip("Hoarder")
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false);
-    #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_templated(icon);
-    #[cfg(not(target_os = "macos"))]
-    let builder = builder.with_icon(icon);
-    let tray = match builder.build() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("hoarder: tray icon failed: {e}");
-            return None;
-        }
-    };
-
-    {
-        let (tx, ctx) = (tx.clone(), ctx.clone());
-        thread::Builder::new()
-            .name("tray-events".into())
-            .spawn(move || {
-                for ev in TrayIconEvent::receiver().iter() {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = ev
-                    {
-                        eprintln!("hoarder: tray click");
-                        dispatch(&tx, &ctx, Event::Toggle);
-                    }
-                }
-            })
-            .expect("spawn tray thread");
-    }
-    {
-        let ctx = ctx.clone();
-        thread::Builder::new()
-            .name("tray-menu".into())
-            .spawn(move || {
-                for ev in MenuEvent::receiver().iter() {
-                    let event = if ev.id() == &show_id {
-                        Event::Show
-                    } else if ev.id() == &settings_id {
-                        Event::ShowSettings
-                    } else if ev.id() == &quit_id {
-                        Event::Quit
-                    } else {
-                        continue;
-                    };
-                    eprintln!("hoarder: tray menu {event:?}");
-                    dispatch(&tx, &ctx, event);
-                }
-            })
-            .expect("spawn menu thread");
-    }
-
-    Some(tray)
+/// Re-register the global hotkeys from the current config: IPC `Reload`
+/// and a hotkey edit in Settings. Safe from any thread.
+pub fn reload_hotkeys() {
+    let cfg = config::get();
+    eprintln!("hoarder: re-registering global hotkeys");
+    platform::on_main_thread(move || {
+        HOTKEYS.with(|h| match h.borrow_mut().as_mut() {
+            Some(hotkeys) => hotkeys.apply(&cfg),
+            None => eprintln!("hoarder: hotkeys are not set up yet; nothing to re-register"),
+        });
+    });
 }
 
 /// Terminate the process unconditionally.

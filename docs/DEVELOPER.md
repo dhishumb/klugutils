@@ -13,24 +13,26 @@ bit us on the way here.
              ~/.hoarder/hoarder.sock (0600)
                        │
 ┌──────────────────────┴─────────────────────────────────┐
-│ hoarder daemon                                         │
+│ hoarder daemon                (no tray, no Dock icon)  │
 │  ipc server thread ── store::* directly; Show/Settings │
-│                       via main::dispatch_external      │
+│                       via main::dispatch_external;     │
+│                       Reload → config + hotkeys        │
 │ winit event loop (via eframe), main thread             │
-│  ├─ one egui viewport: frameless, transparent,         │
-│  │   always-on-top, starts hidden, lives forever       │
-│  ├─ tray icon + muda menu            (tray-icon)       │
-│  ├─ global hotkeys: toggle, slots 1..9, quit           │
-│  │                                   (global-hotkey)   │
-│  └─ app::HoarderApp — draws the popup, owns UI state,  │
-│      thumbnail textures (decoded on worker threads)    │
+│  ├─ one egui viewport "Hoarder panel": frameless,      │
+│  │   transparent, AXFloatingWindow subrole, floating   │
+│  │   level, not movable, starts hidden, lives forever  │
+│  ├─ global hotkeys: toggle, copy, slots 1..9           │
+│  │   (global-hotkey; re-registered on Reload)          │
+│  └─ app::HoarderApp — draws the centred panel, owns    │
+│      UI state, sizes the viewport to its rows,         │
+│      thumbnail textures (decoded on a worker thread)   │
 └──────────────────────┬─────────────────────────────────┘
                        │ mpsc<Event> + Context::request_repaint
-                       │ from three bridge threads
-                       │ (hotkey / tray click / tray menu receivers)
+                       │ from the hotkey listener thread and
+                       │ the ipc server (main::dispatch)
                        │
     clipboard-rs change watcher (background thread):
-    files → image (PNG) → text
+    files → text → image (PNG)
                        │
                        ▼
             ┌──────────────────────────┐
@@ -61,29 +63,31 @@ bit us on the way here.
 ```
 
 The window is hidden almost all the time, and eframe only runs a frame
-when something asks for one. The three bridge threads block on the
-`global-hotkey` / `tray-icon` / `muda` receivers, push an `Event` on an
-mpsc channel and call `Context::request_repaint()`; `HoarderApp::ui`
-drains the channel at the top of the frame and shows/hides the viewport
-with `ViewportCommand`s. While visible it asks for a repaint every 250 ms
-to pick up clipboard and config changes.
+when something asks for one. The hotkey listener thread (blocking on the
+`global-hotkey` receiver) and the socket server go through
+`main::dispatch`, which pushes an `Event` on an mpsc channel and calls
+`Context::request_repaint()`; `HoarderApp::ui` drains the channel at the
+top of the frame and shows/hides the viewport with `ViewportCommand`s.
+While visible it asks for a repaint every 250 ms to pick up clipboard
+and config changes. There is no tray icon (2.8.0): the panel opens with
+the hotkey or `hoarder show`, Settings with `Ctrl+,` inside it.
 
 ## Module map (`src/`)
 
 | File             | Responsibility                                                                                |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, eframe launch, hotkey + tray registration, bridge threads, `Event`) or a client command; `dispatch_external` for the socket server |
+| `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, eframe launch, `Event`) or a client command; `Hotkeys` (one manager for the run, `apply` unregisters everything and registers a config's shortcuts, id → event table read by the listener thread), `reload_hotkeys`; `dispatch_external` for the socket server |
 | `cli.rs`         | Hand-rolled argument parsing (`parse`, pure) and the client side of `copy/paste/ls/rm/pin/clear/show/status`; bare `hoarder` copies stdin when it is a pipe or file, else runs the daemon |
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` for clients; Windows stubs return "unsupported" |
-| `app.rs`         | `HoarderApp`: show/hide, keyboard handling, the clips/pinned/secrets list, paste flow         |
-| `settings.rs`    | The in-popup Settings view (egui widgets, saves as you type)                                  |
-| `platform.rs`    | macOS: accessory activation policy, all-Spaces window, cursor monitor. Windows: cursor monitor |
+| `app.rs`         | `HoarderApp`: the centred panel (44 pt header, 36 pt rows, 24 pt footer), show/hide, resize-to-content, keyboard handling, the all/pinned/secrets list, paste flow; `rows_on_show` for the native show path |
+| `settings.rs`    | The Settings view inside the panel (egui widgets, saves as you type; hotkey edits re-register on leaving the field) |
+| `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
 | `color.rs`       | CSS-ish color string parser for the custom theme                                              |
 | `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`), JSON I/O    |
-| `store.rs`       | `Item`, `Kind` (text / image / files), `State`, `Snapshot`, `SlotItem`; capture watcher (files → image → text); dedupe + eviction; pin/unpin; save-as-secret; `items.json` + encrypted `blobs/`; one-shot `permanent`+`history` → `items` conversion |
+| `store.rs`       | `Item`, `Kind` (text / image / files), `State`, `Snapshot`, `SlotItem`; capture watcher (files → text → image, `pick_payload`); dedupe + eviction; pin/unpin; save-as-secret; `items.json` + encrypted `blobs/`; one-shot `permanent`+`history` → `items` conversion |
 | `secrets.rs`     | `SecretRef`, keyring-core store init, per-id keychain CRUD, encrypted metadata I/O            |
-| `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write (`set_text` / `set_image` / `set_files`) + synthesized `Cmd/Ctrl+v` via `enigo`; `put_on_clipboard` writes an item with capture suppressed |
-| `focus.rs`       | Remember the frontmost app before the popup takes focus; re-activate it before pasting (macOS + Windows) |
+| `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write (`set_text` / `set_image` / `set_files`) + synthesized `Cmd/Ctrl+v` via `enigo` when `paste_on_select` is on and Accessibility is trusted (else copy + focus hand-back); `put_on_clipboard` writes an item with capture suppressed |
+| `focus.rs`       | Remember the frontmost app before the panel takes focus; re-activate it before pasting (macOS + Windows) |
 | `autostart.rs`   | Writes/loads `~/Library/LaunchAgents/Hoarder.plist` (KeepAlive) via `launchctl`; reconciles it with `config.autostart` on launch; unloads it before Quit. macOS only, "unsupported" elsewhere |
 | `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.hoarder/hoarder.log`, appended, rotated to `.1` past 1 MiB, every line timestamped to the ms; `flush()` before `_exit`/abort |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the JSON files; key in `~/.hoarder/.key` (0600)                   |
@@ -95,9 +99,8 @@ to pick up clipboard and config changes.
 | ----------------------- | -------------------------------------------------------------- |
 | `eframe` + `egui`       | UI. Native immediate-mode rendering (glow), no webview         |
 | `global-hotkey`         | System-wide shortcuts; events arrive on a crossbeam receiver   |
-| `tray-icon` (+ `muda`)  | Tray icon and its right-click menu                             |
 | `clipboard-rs`          | Cross-platform clipboard reads/writes (text, image, files) + change notifications |
-| `image` (png only)      | Thumbnails for image rows; PNG validation for `copy --image`   |
+| `image` (png only)      | Thumbnails for image rows; PNG validation for `copy --image`; app icon PNGs in `build.rs` |
 | `base64`                | Image bytes inside the socket's JSON                           |
 | `enigo`                 | Synthesized `Cmd+v` / `Ctrl+v` keystroke after paste           |
 | `keyring-core` + native store crates | OS keychain (Apple / Windows) for secret values   |
@@ -162,9 +165,12 @@ cdhash and change every build. See gotcha #7.
    `NEXT_ID` past every persisted id, deletes blobs no item refers to, and
    spawns the watcher thread (`ClipboardWatcherContext::<Handler>`).
 3. `capture_current` checks `available_formats()` for the sensitive UTIs
-   and `capture_paused`, then reads the clipboard in priority order:
-   `has(Files)`/`get_files`, then `has(Image)`/`get_image` → `to_png`,
-   then `get_text`. A payload matching the suppressed `Fingerprint` (our
+   and `capture_paused`, then reads the clipboard in priority order
+   (`pick_payload`, pure and unit-tested; each reader runs only if the
+   ones before it came back empty): `has(Files)`/`get_files`, then
+   `get_text`, then `has(Image)`/`get_image` → `to_png`. Text beats an
+   image because Excel, Keynote and browsers put a rendered picture next
+   to copied text. A payload matching the suppressed `Fingerprint` (our
    own clipboard write) is skipped; anything else goes to `push`.
 4. `push` applies the size caps (`max_entry_bytes` for text,
    `max_image_bytes` for the PNG), validates image PNGs, writes a new
@@ -200,21 +206,34 @@ cdhash and change every build. See gotcha #7.
 
 ### Show path
 
-1. A hotkey / tray thread sends `Event::Toggle` and calls
-   `request_repaint()`.
-2. `HoarderApp::ui` drains the channel. `show()` snapshots the frontmost
-   app (`focus::capture_prev_app`), resets the search state, asks
-   `platform::popup_position` for the top-right of the monitor under the
-   cursor, and sends `OuterPosition`, `Visible(true)` and `Focus`
-   viewport commands.
-3. For the first 500 ms after showing, "viewport not focused" is ignored;
-   after that, losing focus hides the popup (that's how clicking
-   elsewhere closes it).
+1. The hotkey thread (or `hoarder show` via the socket) calls
+   `main::dispatch(Event::Toggle | Show)`. While hidden, `dispatch`
+   first calls `platform::present_window(cfg, app::rows_on_show(..))`:
+   on the main queue it captures the frontmost app, sets the NSWindow
+   frame to `center_panel_origin(cursor monitor, panel_width, rows)`,
+   orders it front and runs the activation retries. Then it sends the
+   `Event` and calls `request_repaint()`.
+2. `HoarderApp::ui` drains the channel. `show()` captures the frontmost
+   app again, resets the search state and the view (List), remembers the
+   cursor's monitor, and sends `InnerSize` + `OuterPosition` for the
+   rows the list will show (`platform::panel_viewport_frame`), then
+   `Visible(true)` and `Focus`. The log says `panel shown (N rows)`.
+3. Every frame, `fit_to_content` compares (width, rows) with what was
+   last applied and, when the filtered row count changed, resizes and
+   re-centres on the monitor the panel opened on (so moving the mouse
+   while typing never moves it). `InnerSize` goes first: on macOS a
+   resize keeps the bottom edge, so the top must be put back.
+4. For the first 1 s after showing, "viewport not focused" is ignored;
+   after that, losing focus hides the panel (that's how clicking
+   elsewhere closes it). `Esc` hides it too.
 
 ### Paste path
 
 1. `Enter` or a row click resolves the selected `Row`; a slot hotkey
-   resolves `Snapshot::nth(n)` instead.
+   resolves `Snapshot::nth(n)` instead. The keystroke is sent only when
+   `paste_on_select` is on *and* `accessibility_trusted(false)` (checked
+   per paste); otherwise the item is copied, focus is handed back, and
+   the footer has told the user to press ⌘v. Secrets then linger 30 s.
 2. `paste_item` hides the viewport and calls `focus::restore_prev_app()`
    on the UI thread, then spawns a worker thread.
 3. The worker fetches the keychain value for secrets, sleeps 100 ms (the
@@ -225,17 +244,19 @@ cdhash and change every build. See gotcha #7.
    `set_files` (file URLs); both suppress their own capture (for images,
    the RGBA PNG clipboard-rs will hand back) and move the item to the
    front with `store::touch`, as re-copying a text does.
-4. Slot hotkeys only hand focus back when the popup was actually open —
+4. Slot hotkeys only hand focus back when the panel was actually open —
    otherwise the target app is already frontmost and re-activating a
    stale PID would steal the paste.
 
 ### Persistence
 
 - `config::update(|c| ...)` mutates the in-memory `Config`, bumps
-  `config::generation()`, and writes `config.json` synchronously. The
-  popup compares the generation counter once per frame (one atomic
+  `config::generation()`, and writes `config.json` synchronously. Loading
+  drops keys earlier versions wrote (`popup_*`, `margin_*`,
+  `quit_hotkey`) by rewriting the file when it still has them. The
+  panel compares the generation counter once per frame (one atomic
   load) and only clones the `Config` when it moved. The store has the
-  same `store::generation()` scheme. Hidden, the popup runs no frames at
+  same `store::generation()` scheme. Hidden, the panel runs no frames at
   all.
 - `Kind::Text` holds an `Arc<str>`, so the per-frame `items()` list is
   pointer copies, and `Snapshot == Snapshot` short-circuits on pointer
@@ -277,10 +298,15 @@ cdhash and change every build. See gotcha #7.
 
 ### Settings as a view
 
-The popup hosts two views in one viewport, switched by `View`.
-`View::List` draws the search field, the `clips · pinned · secrets` tab
-row and the list; `View::Settings` draws `settings::Panel` inside the same
-rounded frame. Keyboard shortcuts are consumed at the top of the frame
+The panel hosts two views in one viewport, switched by `View`.
+`View::List` draws three fixed bands — the 44 pt header (search field,
+`ALL · PINNED · SECRETS`), the list (36 pt rows, `item_spacing.y = 0`),
+the 24 pt footer (key hints or the Accessibility hint) — each in its own
+`UiBuilder::max_rect`, so the window height is exactly `panel_height(rows)`;
+`View::Settings` draws `settings::Panel` over the whole frame at the full
+`panel_rows` height. A hotkey field reports `Action::HotkeysChanged` when
+it loses focus after an edit (and a pending edit is applied when Settings
+closes); the app then calls `main::reload_hotkeys`. Keyboard shortcuts are consumed at the top of the frame
 with `InputState::consume_key` so the search `TextEdit` never sees them
 (`lock_focus(true)` keeps `Tab` from moving egui focus). The search box
 re-takes focus whenever nothing else has it. Slot hotkeys are not
@@ -305,10 +331,10 @@ labelled in the UI; `Snapshot::nth` defines their order.
    upgrades; for `cargo run` dev builds the annoyance remains.
 
 3. **Focus restoration through unbundled launches**. When you `cargo
-   run` from a terminal and the popup hides, macOS sometimes bounces
+   run` from a terminal and the panel hides, macOS sometimes bounces
    focus back to the launching terminal (the parent process) instead of
    the user's intended target app. Fix: `focus::capture_prev_app` snapshots
-   `NSWorkspace.frontmostApplication` *before* the popup steals focus, and
+   `NSWorkspace.frontmostApplication` *before* the panel steals focus, and
    `focus::restore_prev_app` re-activates that exact app via
    `NSRunningApplication.activateWithOptions` before the synth-paste
    fires. Windows does the same with `GetForegroundWindow` /
@@ -328,14 +354,14 @@ labelled in the UI; `Snapshot::nth` defines their order.
    re-registers when it differs. Register the executable, never the
    `.app` directory: launchd execs the path directly.
 
-6. **The popup lived on one Space**. A window is bound to the Space that
+6. **The panel lived on one Space**. A window is bound to the Space that
    was active when it was created (at login: usually Desktop 1), so the
    hotkey on any other Space "showed" it somewhere else.
    `platform::configure_window` sets `CanJoinAllSpaces |
    FullScreenAuxiliary` on the NSWindow, reached through
    `raw-window-handle` on the first frame.
 
-7. **The popup opened on the primary monitor**. With several displays the
+7. **The panel opened on the primary monitor**. With several displays the
    primary one is often the laptop screen off to one side.
    `platform::cursor_monitor` (NSScreen + `NSEvent.mouseLocation` /
    `MonitorFromPoint`) picks the monitor under the cursor.
@@ -347,20 +373,20 @@ labelled in the UI; `Snapshot::nth` defines their order.
 8. **Hidden windows never get a frame**. `Context::request_repaint()`
    only makes eframe call winit's `request_redraw`, and AppKit does not
    deliver redraws to a window that is ordered out (the first frame after
-   startup is the one exception, which hid this bug). So the bridge
-   threads go through `main::dispatch`: when the popup is hidden, a
+   startup is the one exception, which hid this bug). So the hotkey and socket
+   threads go through `main::dispatch`: when the panel is hidden, a
    show/toggle first calls `platform::present_window`, which positions
    the NSWindow / HWND and orders it front natively (on the main thread
    via `dispatch2` on macOS), and only then sends the `Event` and asks for
-   a repaint. Slot pastes and quit while hidden are handled on the bridge
-   thread without a frame. `app::VISIBLE` mirrors the app's state for
+   a repaint. Slot pastes and the copy chord while hidden are handled on
+   the hotkey thread without a frame. `app::VISIBLE` mirrors the app's state for
    this decision. The app must also not loop on `request_repaint_after`
    while hidden.
 
 9. **Focus-loss hides, including right after show**. The viewport reports
    `focused == Some(false)` for a frame or two after `Visible(true)`
-   until the OS makes it key. `FOCUS_GRACE` (500 ms) covers that; without
-   it the popup hid itself immediately.
+   until the OS makes it key. `FOCUS_GRACE` (1 s) covers that; without
+   it the panel hid itself immediately.
 
 10. **enigo must synthesize on the main thread (macOS)**. Mapping a
     letter to a key code goes through Text Services Manager, which
@@ -395,10 +421,33 @@ labelled in the UI; `Snapshot::nth` defines their order.
     temporary name (`.sock.tmp`) and renames it, so the temporary name
     never fails where the real one would fit.
 
-14. **egui's proportional font has no `▤`.** The default fonts are
-    Ubuntu-Light + emoji fallbacks for proportional text, Hack for
-    monospace; only Hack has all of `¶ ▣ ▤`, so the row glyphs are drawn
-    with `FontId::monospace`.
+14. **egui's fonts have no `▤`, `⌃`, `⌘`, `⌥`, `⌫` or `⏎`.** The default
+    fonts are Ubuntu-Light + emoji fallbacks for proportional text, Hack
+    for monospace; only Hack has all of `¶ ▣ ▤`, so the row glyphs are
+    drawn with `FontId::monospace`. None of them has the macOS key
+    glyphs (checked against the cmaps of all four bundled fonts), so slot
+    badges and hints drew boxes until 2.8.0, which adds
+    `/System/Library/Fonts/Apple Symbols.ttf` as a fallback to both
+    families (`platform::symbol_font`, macOS only).
+
+15. **A borderless winit window is an `AXStandardWindow`, so tilers tile
+    it.** tatami (and yabai, AeroSpace) manage a window when its AX role
+    is `AXWindow` and its subrole `AXStandardWindow`; measured on
+    2026-10-23, the 2.7 popup (style mask Borderless | Resizable |
+    Miniaturizable) reported exactly that and escaped tatami only
+    because the daemon is an Accessory-policy app. `configure_window`
+    now calls `setAccessibilitySubrole(NSAccessibilityFloatingWindowSubrole)`
+    (`NSWindow` conforms to `NSAccessibility` in objc2-app-kit 0.3.2),
+    `setLevel(NSFloatingWindowLevel)` explicitly (winit's always-on-top
+    is the same level, but this is now logged), adds `Transient |
+    IgnoresCycle` to the collection behaviour and `setMovable(false)`.
+    The log line `window subrole AXFloatingWindow level 3 movable false`
+    confirms it; `osascript -e 'tell application "System Events" to tell
+    (first process whose unix id is <pid>) to get subrole of every
+    window'` must say `AXFloatingWindow` and `tatami list-windows --json`
+    must not list the panel. Address the process by pid: `process
+    "hoarder"` resolves to whichever `hoarder` System Events finds first.
+    The window title is `Hoarder panel` so a title rule can single it out.
 
 ## Adding a feature
 
@@ -436,22 +485,29 @@ between tmp write and rename leaves the old file decryptable), the log
 sink (append, rotation at 1 MiB + 1 byte, timestamp on every line), the
 LaunchAgent plist (keys, escaping, `plutil -lint`), the color parser and
 the hotkey spelling normalizer. Tests write only to
-`$TMPDIR/hoarder-test-*`. Everything touching the window, the
-pasteboard, or the keychain is manual:
+`$TMPDIR/hoarder-test-*`. The panel placement (`center_panel_origin`
+for a 2560×1440 monitor at (3432, −163)), the row clamp, the config
+defaults / clamps / legacy-key cleanup and the capture priority are unit
+tests too. Everything touching the window, the pasteboard, or the
+keychain is manual:
 
-- Capture 3 strings → popup → see all 3 newest-first on Clips
+- Capture 3 strings → panel → see all 3 newest-first on All, the panel
+  640×176 (44 + 3 × 36 + 24)
 - Filter, ↓/↑, Enter — pastes the right item into a target app
 - Click a row — same as Enter
-- Pin (`Ctrl+p`) — clip moves to the Pinned tab; evict via FIFO — survives
-- Save secret (`Ctrl+e` → label → Enter) — moves out of Clips, into
+- Pin (`Ctrl+p`) — the row gets a dot on All and shows on Pinned; evict via FIFO — survives
+- Save secret (`Ctrl+e` → label → Enter) — moves out of All, into
   Secrets; restart app, secret still there
 - Enter on a secret — value pastes (after Accessibility grant)
 - `Ctrl+Backspace` on a secret — disappears from both `secrets.json` and
   Keychain Access.app
 - Pause capture toggle — header shows `paused`, new copies don't enter
   the list
-- Toggle theme switch — popup recolors live without restart
-- Hotkey on a second monitor / another Space — popup appears there
+- Toggle theme switch — panel recolors live without restart
+- Hotkey on a second monitor / another Space — panel appears centred there
+- With tatami running: the subrole / `list-windows` check in gotcha 15
+- Change the toggle hotkey in Settings, leave the field — the log shows
+  every shortcut unregistered and registered again; the new chord works
 - Verify `~/.hoarder/history.json` is binary (`xxd` shows `HRDR1\0`)
 - `grep -c <known-text>` in `~/.hoarder/*.json` returns 0
 
@@ -469,7 +525,6 @@ Windows machine.
 ## Roadmap
 
 - Windows verification pass on real hardware, plus an install script
-- Linux (tray + hotkeys compile; untested)
-- Live hotkey rebinding (re-register on config change instead of restart)
+- Linux (hotkeys compile; untested)
 - Windows transport for the command line (named pipes)
 - "Clear all history" button in Settings

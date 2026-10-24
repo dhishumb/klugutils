@@ -1,18 +1,13 @@
-//! Generates Hoarder's icons at build time so we don't have to commit binary
-//! PNG assets to the repo.
+//! Generates Hoarder's app icon at build time so we don't have to commit
+//! binary PNG assets to the repo. (There is no tray icon since 2.8.0.)
 //!
 //! Outputs:
-//!   - `$OUT_DIR/tray.rgba` — 64×64 raw RGBA bytes, monochrome template
-//!     image, embedded in the binary via `include_bytes!`.
 //!   - `target/icons/icon-{N}.png` — 16/32/64/128/256/512/1024 px colored
 //!     PNGs used by `scripts/bundle-app.sh` to build the `.icns` for
 //!     `Hoarder.app`.
 //!
-//! Design: three stacked rounded bars (clipboard pile motif).
-//!   - Tray version is black/alpha so macOS template tinting works in both
-//!     light and dark menubars.
-//!   - App-icon version sits on a 22%-rounded dark-navy square in macOS
-//!     Big-Sur style with white bars.
+//! Design: three stacked white rounded bars (clipboard pile motif) on a
+//! 22%-rounded dark-navy square, macOS Big Sur style.
 
 use image::{ImageBuffer, Rgba, RgbaImage};
 use std::env;
@@ -23,11 +18,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-
-    // Tray icon — raw RGBA bytes for include_bytes!
-    let tray = draw_tray(64);
-    let tray_path = out_dir.join("tray.rgba");
-    fs::write(&tray_path, tray.into_raw()).expect("write tray.rgba");
 
     // App icon PNGs at multiple sizes for the .app bundle. Put them in a stable
     // location so scripts/bundle-app.sh can find them without poking around
@@ -46,24 +36,6 @@ fn main() {
         img.save(icon_dir.join(format!("icon-{sz}.png")))
             .expect("save app icon");
     }
-}
-
-fn draw_tray(size: u32) -> RgbaImage {
-    let mut img = ImageBuffer::from_pixel(size, size, Rgba([0, 0, 0, 0]));
-    let s = size as i64;
-    let bar_h = (s / 10).max(2);
-    let bar_w = s * 5 / 8;
-    let radius = bar_h / 3;
-    let x = (s - bar_w) / 2;
-    let center_y = s / 2;
-    let gap = bar_h * 2;
-    let y0 = center_y - gap - bar_h / 2;
-    for i in 0..3 {
-        let y = y0 + i * gap;
-        let alpha = (255 - i * 35).max(140) as u8;
-        fill_rounded_rect(&mut img, x, y, bar_w, bar_h, radius, Rgba([0, 0, 0, alpha]));
-    }
-    img
 }
 
 fn draw_app(size: u32) -> RgbaImage {

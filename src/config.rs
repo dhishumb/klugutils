@@ -19,10 +19,11 @@ pub struct Config {
     pub theme: Theme,
     pub background_color: String,
     pub text_color: String,
-    pub popup_width: u32,
-    pub popup_height: u32,
-    pub margin_top: i32,
-    pub margin_right: i32,
+    /// Panel width in points (360–1200).
+    pub panel_width: u32,
+    /// Most list rows the panel shows before it scrolls (3–20); with
+    /// fewer matches it shrinks to fit them.
+    pub panel_rows: usize,
     pub history_size: usize,
     pub capture_paused: bool,
     pub autostart: bool,
@@ -34,7 +35,6 @@ pub struct Config {
     pub copy_hotkey: String,
     /// Modifier(s) for the slot hotkeys: `<slot_modifier>+1` … `+9`.
     pub slot_modifier: String,
-    pub quit_hotkey: String,
     /// Clipboard payloads larger than this (in bytes) are not captured.
     /// Bounds memory: history is `history_size × max_entry_bytes` at worst.
     pub max_entry_bytes: usize,
@@ -42,9 +42,10 @@ pub struct Config {
     /// are not captured. Image bytes live encrypted in `blobs/<id>.png`.
     pub max_image_bytes: usize,
     /// Selecting an item (Enter / click / slot hotkey) also sends the OS
-    /// paste keystroke into the previous app. Off by default: the item
-    /// goes to the clipboard, focus returns to your app, you press ⌘v /
-    /// Ctrl+v. On macOS the keystroke needs the Accessibility grant.
+    /// paste keystroke into the previous app. On by default. On macOS the
+    /// keystroke needs the Accessibility grant; without it the item goes
+    /// to the clipboard, focus returns to your app, and the panel footer
+    /// says to press ⌘v.
     pub paste_on_select: bool,
     /// Drop line breaks at the start and end of a clip. A whole-line
     /// terminal selection otherwise carries a newline that pastes as an
@@ -68,10 +69,8 @@ impl Default for Config {
             theme: Theme::Auto,
             background_color: "rgba(28, 28, 30, 0.85)".into(),
             text_color: "#f0f0f0".into(),
-            popup_width: 460,
-            popup_height: 340,
-            margin_top: 36,
-            margin_right: 8,
+            panel_width: 640,
+            panel_rows: 8,
             history_size: 100,
             capture_paused: false,
             autostart: false,
@@ -80,10 +79,9 @@ impl Default for Config {
             toggle_hotkey: "Ctrl+Shift+v".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
             slot_modifier: "Ctrl+Shift".into(),
-            quit_hotkey: "Ctrl+Shift+q".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
-            paste_on_select: false,
+            paste_on_select: true,
             trim_newlines: true,
             autostart_path: String::new(),
         }
@@ -161,15 +159,43 @@ fn load_or_default() -> Config {
 }
 
 fn try_load() -> Option<Config> {
-    let p = path()?;
-    let s = std::fs::read_to_string(&p).ok()?;
-    let mut cfg: Config = serde_json::from_str(&s).ok()?;
+    load_from(&path()?)
+}
+
+/// Keys earlier versions wrote that no longer mean anything: the corner
+/// popup's size and margins (2.8.0: `panel_width` / `panel_rows`) and the
+/// quit hotkey (2.8.0: quitting is Settings → Quit or `Quit` over IPC).
+const LEGACY_KEYS: [&str; 5] = [
+    "popup_width",
+    "popup_height",
+    "margin_top",
+    "margin_right",
+    "quit_hotkey",
+];
+
+/// Parse a config.json body: the sanitized config, and whether the file
+/// should be rewritten (values were clamped or migrated, or it still
+/// holds keys this version dropped).
+fn parse(s: &str) -> Option<(Config, bool)> {
+    let raw: serde_json::Value = serde_json::from_str(s).ok()?;
+    let stale = raw
+        .as_object()
+        .is_some_and(|o| LEGACY_KEYS.iter().any(|k| o.contains_key(*k)));
+    let mut cfg: Config = serde_json::from_value(raw).ok()?;
     let as_loaded = cfg.clone();
     cfg.sanitize();
-    if cfg != as_loaded {
-        // Clamped or migrated values: write them back so config.json
-        // shows what is actually in effect.
-        let _ = save(&cfg);
+    let rewrite = stale || cfg != as_loaded;
+    Some((cfg, rewrite))
+}
+
+fn load_from(p: &std::path::Path) -> Option<Config> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let (cfg, rewrite) = parse(&s)?;
+    if rewrite {
+        // Clamped or migrated values, or dropped keys: write it back so
+        // config.json shows what is actually in effect.
+        eprintln!("hoarder: config.json rewritten (sanitized / legacy keys dropped)");
+        let _ = save_to(p, &cfg);
     }
     Some(cfg)
 }
@@ -182,10 +208,8 @@ impl Config {
         self.history_size = self.history_size.clamp(1, 1000);
         self.max_entry_bytes = self.max_entry_bytes.clamp(1024, 64 * 1024 * 1024);
         self.max_image_bytes = self.max_image_bytes.clamp(64 * 1024, 256 * 1024 * 1024);
-        self.popup_width = self.popup_width.clamp(240, 2000);
-        self.popup_height = self.popup_height.clamp(200, 2000);
-        self.margin_top = self.margin_top.clamp(0, 200);
-        self.margin_right = self.margin_right.clamp(0, 200);
+        self.panel_width = self.panel_width.clamp(360, 1200);
+        self.panel_rows = self.panel_rows.clamp(3, 20);
         let d = Config::default();
         // Every former default (1.x ⌘⇧, the brief 2.2.x Alt chords, the
         // 2.2.2 ⌘⇧ spelling) moves to the current one; a custom chord the
@@ -210,19 +234,86 @@ impl Config {
         if m.is_empty() || ["Alt", "CmdOrCtrl+Alt", "CmdOrCtrl+Shift"].contains(&m) {
             self.slot_modifier = d.slot_modifier;
         }
-        let q = self.quit_hotkey.trim();
-        if q.is_empty() || ["Alt+Q", "CmdOrCtrl+Alt+q", "CmdOrCtrl+Shift+q"].contains(&q) {
-            self.quit_hotkey = d.quit_hotkey;
-        }
     }
 }
 
 fn save(cfg: &Config) -> std::io::Result<()> {
     let p =
         path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config dir"))?;
+    save_to(&p, cfg)
+}
+
+fn save_to(p: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let s = serde_json::to_string_pretty(cfg).expect("config serialize");
-    crate::paths::atomic_write(&p, s.as_bytes())
+    crate::paths::atomic_write(p, s.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_paste_on_select_and_size_the_panel() {
+        let d = Config::default();
+        assert!(d.paste_on_select);
+        assert_eq!((d.panel_width, d.panel_rows), (640, 8));
+        let mut s = d.clone();
+        s.sanitize();
+        assert_eq!(s, d, "defaults are already sane");
+    }
+
+    #[test]
+    fn panel_size_is_clamped() {
+        let mut c = Config {
+            panel_width: 100,
+            panel_rows: 99,
+            ..Config::default()
+        };
+        c.sanitize();
+        assert_eq!((c.panel_width, c.panel_rows), (360, 20));
+        c.panel_width = 5000;
+        c.panel_rows = 0;
+        c.sanitize();
+        assert_eq!((c.panel_width, c.panel_rows), (1200, 3));
+    }
+
+    #[test]
+    fn legacy_keys_load_and_are_gone_after_save() {
+        let dir = std::env::temp_dir().join(format!("hoarder-test-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(
+            &p,
+            r#"{
+  "popup_width": 460,
+  "popup_height": 340,
+  "margin_top": 36,
+  "margin_right": 8,
+  "quit_hotkey": "Ctrl+Shift+q",
+  "history_size": 42,
+  "paste_on_select": false,
+  "toggle_hotkey": "Ctrl+Shift+v"
+}"#,
+        )
+        .unwrap();
+
+        let cfg = load_from(&p).expect("a config with legacy keys still loads");
+        assert_eq!(cfg.history_size, 42, "known keys are kept");
+        assert!(!cfg.paste_on_select, "an explicit choice is kept");
+        assert_eq!(cfg.panel_width, 640, "missing new keys take defaults");
+
+        let saved = std::fs::read_to_string(&p).unwrap();
+        for k in LEGACY_KEYS {
+            assert!(!saved.contains(k), "{k} still in {saved}");
+        }
+        assert!(saved.contains("\"panel_rows\""));
+        let (again, rewrite) = parse(&saved).unwrap();
+        assert_eq!(again, cfg);
+        assert!(!rewrite, "a clean file is not rewritten again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

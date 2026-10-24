@@ -1,6 +1,7 @@
 //! Put an item on the clipboard, hand focus back to whatever app had it
-//! before the popup opened and — if `paste_on_select` is on — synthesize
-//! the paste chord there. Blocking; run it on a thread.
+//! before the panel opened and — if `paste_on_select` is on and the OS
+//! lets us — synthesize the paste chord there. Blocking; run it on a
+//! thread.
 
 use std::thread;
 use std::time::Duration;
@@ -21,7 +22,7 @@ pub fn paste_item(item: Item, restore_focus: bool) {
         paste_text(t.to_string(), restore_focus);
         return;
     }
-    let synth = config::get().paste_on_select;
+    let synth = should_synthesize();
     hand_back_focus(restore_focus);
     if let Err(e) = put_on_clipboard(&item) {
         eprintln!("hoarder: clipboard write failed: {e}");
@@ -80,15 +81,15 @@ pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
 /// ⌘v when the paste keystroke is not synthesized.
 const SECRET_LINGER: Duration = Duration::from_secs(30);
 
-/// The caller hides the popup (a viewport command, applied after the
+/// The caller hides the panel (a viewport command, applied after the
 /// current frame) and calls this on a worker thread. With `restore_focus`
-/// the app that was frontmost before the popup opened is re-activated
+/// the app that was frontmost before the panel opened is re-activated
 /// first — that has to happen *after* the hide has been processed, or
 /// Hoarder is still the active app when the keystroke fires and the paste
 /// goes nowhere.
 pub fn paste_text(text: String, restore_focus: bool) {
     let text = store::tidy(text);
-    let synth = config::get().paste_on_select;
+    let synth = should_synthesize();
     hand_back_focus(restore_focus);
 
     match ClipboardContext::new() {
@@ -125,7 +126,7 @@ pub fn paste_text(text: String, restore_focus: bool) {
 /// Without the synthesized keystroke the secret waits on the clipboard
 /// for the user's own ⌘v — until the clipboard changes or 30 s pass.
 pub fn paste_secret(value: String, restore_focus: bool) {
-    let synth = config::get().paste_on_select;
+    let synth = should_synthesize();
     hand_back_focus(restore_focus);
 
     let ctx = match ClipboardContext::new() {
@@ -176,6 +177,22 @@ pub fn paste_secret(value: String, restore_focus: bool) {
         }
     }
     eprintln!("hoarder: secret removed from the system clipboard");
+}
+
+/// Whether to send the paste keystroke: `paste_on_select` is on and, on
+/// macOS, the Accessibility grant is in place. Without the grant the
+/// keystroke is silently dropped by the OS, so fall back to copy + focus
+/// hand-back (the panel footer tells the user to press ⌘v). Checked on
+/// every paste, so granting access takes effect without a restart.
+fn should_synthesize() -> bool {
+    if !config::get().paste_on_select {
+        return false;
+    }
+    if crate::platform::accessibility_trusted(false) {
+        return true;
+    }
+    eprintln!("hoarder: accessibility not trusted; copying only (paste with Cmd+v)");
+    false
 }
 
 /// Wait for the hide to land, re-activate the previous app (on the main

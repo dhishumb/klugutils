@@ -1,6 +1,6 @@
 //! OS-specific glue that egui/eframe don't cover: app activation policy,
-//! macOS Spaces, and "which monitor is the cursor on" for positioning the
-//! popup. Everything here is a no-op on platforms it doesn't apply to.
+//! macOS Spaces and tiling-WM opt-out, and "which monitor is the cursor
+//! on" for centring the panel. Everything here is a no-op on platforms it doesn't apply to.
 
 use crate::config::Config;
 
@@ -20,27 +20,60 @@ pub struct MonitorRect {
     pub scale: f64,
 }
 
-/// Top-left corner of the popup in native global coordinates (see
-/// `MonitorRect`), on the monitor the cursor is on.
-fn native_popup_origin(cfg: &Config) -> Option<(f64, f64, MonitorRect)> {
-    let m = cursor_monitor()?;
-    let unit = native_unit_scale(&m);
-    let x = m.x + m.w - cfg.popup_width as f64 * unit - cfg.margin_right as f64 * unit;
-    let y = m.y + cfg.margin_top as f64 * unit;
-    Some((x, y, m))
+/// Panel geometry in points (decision 10): a 44 pt search header, 36 pt
+/// rows and a 24 pt key-hint footer.
+pub const PANEL_HEADER: f64 = 44.0;
+pub const PANEL_ROW: f64 = 36.0;
+pub const PANEL_FOOTER: f64 = 24.0;
+/// The panel's top edge sits this far down its monitor (Spotlight-like:
+/// dead centre would cover what the user is looking at).
+pub const PANEL_TOP_FRACTION: f64 = 0.30;
+
+/// Panel height in points for `rows` list rows.
+pub fn panel_height(rows: usize) -> f64 {
+    PANEL_HEADER + rows as f64 * PANEL_ROW + PANEL_FOOTER
 }
 
-/// Where to put the popup so it sits at the top-right of the monitor the
-/// mouse cursor is on, as an egui viewport position (logical points in
-/// eframe's coordinate space, which it multiplies by `pixels_per_point`).
-pub fn popup_position(cfg: &Config, pixels_per_point: f32) -> Option<egui::Pos2> {
-    let (x, y, m) = native_popup_origin(cfg)?;
+/// Rows the panel makes room for: the visible items, at most
+/// `panel_rows`, and at least one (an empty list shows a one-line hint).
+pub fn visible_rows(items: usize, panel_rows: usize) -> usize {
+    items.clamp(1, panel_rows.max(1))
+}
+
+/// The panel's frame `(x, y, w, h)` on `monitor`, in that monitor's native
+/// units (see `MonitorRect`): `width` points wide, centred horizontally,
+/// its top edge at 30 % of the monitor's height, tall enough for `rows`
+/// rows. On macOS the native unit is the point; on Windows it is the
+/// physical pixel, so `width` and the height are scaled by the monitor's
+/// DPI factor, as the old corner placement did.
+pub fn center_panel_origin(monitor: MonitorRect, width: f64, rows: usize) -> (f64, f64, f64, f64) {
+    let unit = native_unit_scale(&monitor);
+    let w = width * unit;
+    let h = panel_height(rows) * unit;
+    let x = monitor.x + (monitor.w - w) / 2.0;
+    let y = monitor.y + PANEL_TOP_FRACTION * monitor.h;
+    (x, y, w, h)
+}
+
+/// Where to put the panel on `monitor`, as an egui viewport position and
+/// inner size (logical points in eframe's coordinate space, which it
+/// multiplies by `pixels_per_point`).
+pub fn panel_viewport_frame(
+    monitor: MonitorRect,
+    cfg: &Config,
+    rows: usize,
+    pixels_per_point: f32,
+) -> (egui::Pos2, egui::Vec2) {
+    let (x, y, w, h) = center_panel_origin(monitor, cfg.panel_width as f64, rows);
     let (vx, vy) = native_to_viewport(x, y, pixels_per_point);
     eprintln!(
-        "hoarder: position popup at ({x:.0}, {y:.0}) size {}x{} on monitor origin ({:.0}, {:.0}) {:.0}w scale {}",
-        cfg.popup_width, cfg.popup_height, m.x, m.y, m.w, m.scale
+        "hoarder: position panel at ({x:.0}, {y:.0}) size {w:.0}x{h:.0} ({rows} rows) on monitor origin ({:.0}, {:.0}) {:.0}x{:.0} scale {}",
+        monitor.x, monitor.y, monitor.w, monitor.h, monitor.scale
     );
-    Some(egui::pos2(vx as f32, vy as f32))
+    (
+        egui::pos2(vx as f32, vy as f32),
+        egui::vec2(cfg.panel_width as f32, panel_height(rows) as f32),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -78,19 +111,20 @@ mod imp {
     use objc2::rc::Retained;
     use objc2::runtime::NSObjectProtocol;
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSView, NSWindow,
+        NSAccessibility, NSAccessibilityFloatingWindowSubrole, NSApplication,
+        NSApplicationActivationPolicy, NSEvent, NSFloatingWindowLevel, NSScreen, NSView, NSWindow,
         NSWindowCollectionBehavior,
     };
-    use objc2_foundation::{MainThreadMarker, NSPoint};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use crate::config::Config;
 
-    /// The popup's NSWindow, retained once for the life of the process so
-    /// `present_window` can reach it from the hotkey/tray threads.
+    /// The panel's NSWindow, retained once for the life of the process so
+    /// `present_window` can reach it from the hotkey and socket threads.
     static WINDOW: AtomicUsize = AtomicUsize::new(0);
 
-    /// No Dock icon, no app menu: Hoarder is a tray/menu-bar app. The
+    /// No Dock icon, no app menu: Hoarder is a background daemon. The
     /// `.app` bundle also sets `LSUIElement`, which covers the first frame
     /// before this runs; this handles the bare binary.
     pub fn init_app() {
@@ -101,10 +135,18 @@ mod imp {
             .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     }
 
-    /// The popup is summoned by a global hotkey from whatever Space the user
+    /// The panel is summoned by a global hotkey from whatever Space the user
     /// is on. Without `CanJoinAllSpaces` it lives on the Space that was
     /// active when Hoarder launched; `FullScreenAuxiliary` lets it appear
     /// over a full-screen app.
+    ///
+    /// Tiling window managers (tatami, yabai, AeroSpace) manage a window
+    /// whose AX subrole is `AXStandardWindow`, which is what a borderless
+    /// winit window reports. Declaring `AXFloatingWindow` makes every
+    /// subrole-based tiler skip it; the floating level keeps it above the
+    /// tiles; `Transient | IgnoresCycle` keeps it out of Mission Control
+    /// and the ⌘` cycle; it is not movable because we place it on every
+    /// show (decision 16).
     pub fn configure_window(handle: &impl HasWindowHandle) {
         let Ok(h) = handle.window_handle() else {
             return;
@@ -121,24 +163,41 @@ mod imp {
         };
         let behavior = window.collectionBehavior()
             | NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary;
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Transient
+            | NSWindowCollectionBehavior::IgnoresCycle;
         window.setCollectionBehavior(behavior);
+        // SAFETY: an AppKit-provided NSString constant, valid for the life
+        // of the process.
+        let floating = unsafe { NSAccessibilityFloatingWindowSubrole };
+        window.setAccessibilitySubrole(Some(floating));
+        window.setLevel(NSFloatingWindowLevel);
+        window.setMovable(false);
         eprintln!(
             "hoarder: window collection behavior {:?}",
             window.collectionBehavior()
         );
+        eprintln!(
+            "hoarder: window subrole {} level {} movable {}",
+            window
+                .accessibilitySubrole()
+                .map_or_else(|| "(none)".to_string(), |s| s.to_string()),
+            window.level(),
+            window.isMovable()
+        );
         WINDOW.store(Retained::into_raw(window) as usize, Ordering::Release);
     }
 
-    /// Order the popup window front *natively*, from any thread.
+    /// Order the panel window front *natively*, from any thread, centred
+    /// on the cursor's monitor and sized for `rows` rows.
     ///
     /// eframe only ever schedules a winit redraw, and AppKit never
-    /// delivers one to a window that is ordered out — so a hidden popup
+    /// delivers one to a window that is ordered out — so a hidden panel
     /// never runs a frame, and the `Event` that should show it is never
     /// processed. Making the window visible first (positioned, not key)
     /// lets the following `request_repaint` produce a frame; the app
     /// then sends `Focus` and takes over.
-    pub fn present_window(cfg: Config) {
+    pub fn present_window(cfg: Config, rows: usize) {
         dispatch2::DispatchQueue::main().exec_async(move || {
             let ptr = WINDOW.load(Ordering::Acquire);
             if ptr == 0 {
@@ -154,14 +213,23 @@ mod imp {
             // paste hands focus back to that app. (The app's own capture
             // in `show()` runs a frame later, when we're already active.)
             crate::focus::capture_prev_app();
-            if let Some((x, y_top, _)) = super::native_popup_origin(&cfg) {
+            if let Some(m) = cursor_monitor() {
+                let (x, y_top, w, h) =
+                    super::center_panel_origin(m, cfg.panel_width as f64, rows);
                 // AppKit frames have a bottom-left origin relative to the
                 // menu-bar screen; convert from our top-left space.
                 let origin_h = NSScreen::screens(mtm)
                     .firstObject()
                     .map_or(0.0, |s| s.frame().size.height);
-                let h = window.frame().size.height;
-                window.setFrameOrigin(NSPoint::new(x, origin_h - (y_top + h)));
+                let frame = NSRect::new(
+                    NSPoint::new(x, origin_h - (y_top + h)),
+                    NSSize::new(w, h),
+                );
+                window.setFrame_display(frame, true);
+                eprintln!(
+                    "hoarder: present panel at ({x:.0}, {y_top:.0}) size {w:.0}x{h:.0} on monitor origin ({:.0}, {:.0}) {:.0}x{:.0}",
+                    m.x, m.y, m.w, m.h
+                );
             }
             if !window.isVisible() {
                 window.orderFrontRegardless();
@@ -170,9 +238,9 @@ mod imp {
         });
     }
 
-    /// Make Hoarder the active app and the popup its key window, and keep
+    /// Make Hoarder the active app and the panel its key window, and keep
     /// checking for a short while: on macOS 14+ activation is cooperative
-    /// and a request can be refused, which leaves the popup visible but
+    /// and a request can be refused, which leaves the panel visible but
     /// typing into the previous app. Retries are scheduled on the main
     /// queue so the UI never blocks.
     fn activate_and_key(window: &NSWindow, mtm: MainThreadMarker, attempt: u32) {
@@ -207,7 +275,7 @@ mod imp {
     /// Accessibility grant). With `prompt`, the system "would like to
     /// control this computer" dialog is shown when it isn't; once the app
     /// is in the Accessibility list macOS never prompts again, even if
-    /// the entry is stale, so the popup also shows a banner.
+    /// the entry is stale, so the panel footer also shows a hint.
     pub fn accessibility_trusted(prompt: bool) -> bool {
         use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
         #[link(name = "ApplicationServices", kind = "framework")]
@@ -303,7 +371,7 @@ mod imp {
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, HWND_TOPMOST, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+        GetCursorPos, HWND_TOPMOST, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
         SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
     };
 
@@ -320,10 +388,11 @@ mod imp {
         }
     }
 
-    /// Show the popup window without activating it, from any thread (Win32
-    /// window calls are allowed cross-thread). See the macOS version for
-    /// why this exists.
-    pub fn present_window(cfg: Config) {
+    /// Show the panel window without activating it, from any thread (Win32
+    /// window calls are allowed cross-thread), centred on the cursor's
+    /// monitor and sized for `rows` rows, in physical pixels. See the
+    /// macOS version for why this exists.
+    pub fn present_window(cfg: Config, rows: usize) {
         let raw = HWND_PTR.load(Ordering::Acquire);
         if raw == 0 {
             return;
@@ -332,15 +401,16 @@ mod imp {
         crate::focus::capture_prev_app();
         // SAFETY: plain Win32 calls on a window handle we own.
         unsafe {
-            if let Some((x, y, _)) = super::native_popup_origin(&cfg) {
+            if let Some(m) = cursor_monitor() {
+                let (x, y, w, h) = super::center_panel_origin(m, cfg.panel_width as f64, rows);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
                     x as i32,
                     y as i32,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    w as i32,
+                    h as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
             if !IsWindowVisible(hwnd).as_bool() {
@@ -405,7 +475,7 @@ mod imp {
 
     pub fn init_app() {}
     pub fn configure_window(_handle: &impl HasWindowHandle) {}
-    pub fn present_window(_cfg: crate::config::Config) {}
+    pub fn present_window(_cfg: crate::config::Config, _rows: usize) {}
     pub fn key_is_down(_vk: u16) -> bool {
         false
     }
@@ -441,6 +511,24 @@ pub fn on_main_thread<F: FnOnce() + Send>(f: F) {
 #[cfg(not(target_os = "macos"))]
 pub fn on_main_thread<F: FnOnce() + Send>(f: F) {
     f();
+}
+
+/// A system font with the key glyphs egui's bundled fonts lack (`⌃ ⌘ ⌥
+/// ⌫ ⏎`; Hack has only `⇧ ↵`), loaded as a fallback so the footer hints
+/// and slot badges don't render as boxes. macOS only: elsewhere the hints
+/// spell out `Ctrl+`.
+pub fn symbol_font() -> Option<Vec<u8>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let path = "/System/Library/Fonts/Apple Symbols.ttf";
+    match std::fs::read(path) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!("hoarder: no symbol font ({path}: {e}); key glyphs may show as boxes");
+            None
+        }
+    }
 }
 
 /// Render an accelerator string for the UI: `Ctrl+Shift+v` → `⌃⇧v` on
@@ -482,7 +570,7 @@ pub fn accel_label(accel: &str) -> String {
     }
 }
 
-/// The in-popup leader for on-screen hints: Control everywhere (⌃ glyph
+/// The in-panel leader for on-screen hints: Control everywhere (⌃ glyph
 /// on macOS).
 pub const MOD_LABEL: &str = if cfg!(target_os = "macos") {
     "⌃"
@@ -492,7 +580,33 @@ pub const MOD_LABEL: &str = if cfg!(target_os = "macos") {
 
 #[cfg(test)]
 mod tests {
-    use super::accel_label;
+    use super::{MonitorRect, accel_label, center_panel_origin, visible_rows};
+
+    #[test]
+    fn panel_is_centred_at_thirty_percent_of_the_cursor_monitor() {
+        let m = MonitorRect {
+            x: 3432.0,
+            y: -163.0,
+            w: 2560.0,
+            h: 1440.0,
+            scale: 1.0,
+        };
+        let (x, y, w, h) = center_panel_origin(m, 640.0, 8);
+        assert_eq!(x, 3432.0 + (2560.0 - 640.0) / 2.0);
+        assert_eq!(x, 3432.0 + 960.0);
+        assert_eq!(y, -163.0 + 0.30 * 1440.0);
+        assert_eq!(y, -163.0 + 432.0);
+        assert_eq!(w, 640.0);
+        assert_eq!(h, 44.0 + 8.0 * 36.0 + 24.0);
+    }
+
+    #[test]
+    fn rows_follow_the_matches_up_to_panel_rows() {
+        assert_eq!(visible_rows(0, 8), 1, "room for the empty-list hint");
+        assert_eq!(visible_rows(3, 8), 3);
+        assert_eq!(visible_rows(50, 8), 8);
+        assert_eq!(visible_rows(50, 20), 20);
+    }
 
     #[test]
     fn labels_follow_the_platform() {

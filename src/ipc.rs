@@ -40,7 +40,7 @@ pub enum Request {
     /// Remove every unpinned item.
     Clear,
     Status,
-    /// Re-read config.json.
+    /// Re-read config.json and re-register the global hotkeys from it.
     Reload,
     Quit,
 }
@@ -267,8 +267,8 @@ fn handle(req: Request) -> Response {
         }
         Request::Reload => {
             crate::config::reload();
-            // Re-registering hotkeys on reload is milestone 3.
-            eprintln!("hoarder: config reloaded (hotkey changes still need a restart)");
+            eprintln!("hoarder: config reloaded");
+            crate::reload_hotkeys();
             Response::Ok
         }
         // Answered (and flushed) by the connection handler before exiting.

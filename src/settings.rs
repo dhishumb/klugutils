@@ -1,6 +1,7 @@
-//! The in-popup Settings view. Every change is written to config.json
+//! The in-panel Settings view. Every change is written to config.json
 //! immediately ("saves as you type"); the app picks it up through
-//! `config::generation()`.
+//! `config::generation()`. Global hotkeys are re-registered when a hotkey
+//! field is left (focus moves on, Enter, or Done) after an edit.
 
 use egui::{Align, Layout, RichText, Ui};
 
@@ -12,15 +13,21 @@ pub enum Action {
     None,
     Close,
     Quit,
+    /// A hotkey field was edited and then left: re-register the global
+    /// hotkeys from the config.
+    HotkeysChanged,
 }
 
 #[derive(Default)]
-pub struct Panel;
+pub struct Panel {
+    /// A hotkey field changed since the hotkeys were last applied.
+    hotkeys_dirty: bool,
+}
 
 impl Panel {
     /// Draw the panel. `cfg` is the app's cached copy; edits are applied
     /// to it and persisted through `config::update` in the same frame so
-    /// the live popup (size, theme) follows without a round trip.
+    /// the live panel (size, theme) follows without a round trip.
     pub fn ui(&mut self, ui: &mut Ui, cfg: &mut Config) -> Action {
         let mut action = Action::None;
         let dim = ui.visuals().weak_text_color();
@@ -64,34 +71,31 @@ impl Panel {
                 }
 
                 section(ui, "Layout");
-                let mut w = cfg.popup_width as i64;
-                if number_row(ui, "Width (px)", &mut w, 240, 2000, "Popup width. Applies immediately.") {
-                    cfg.popup_width = w as u32;
-                    config::update(|c| c.popup_width = w as u32);
+                let mut w = cfg.panel_width as i64;
+                if number_row(ui, "Width (pt)", &mut w, 360, 1200, "Panel width. Applies immediately.") {
+                    cfg.panel_width = w as u32;
+                    config::update(|c| c.panel_width = w as u32);
                 }
-                let mut h = cfg.popup_height as i64;
-                if number_row(ui, "Height (px)", &mut h, 200, 2000, "Popup height. Applies immediately.") {
-                    cfg.popup_height = h as u32;
-                    config::update(|c| c.popup_height = h as u32);
-                }
-                let mut mt = cfg.margin_top as i64;
-                if number_row(ui, "Top margin", &mut mt, 0, 200, "Pixels from the top of the screen.") {
-                    cfg.margin_top = mt as i32;
-                    config::update(|c| c.margin_top = mt as i32);
-                }
-                let mut mr = cfg.margin_right as i64;
-                if number_row(ui, "Right margin", &mut mr, 0, 200, "Pixels from the right edge of the screen.") {
-                    cfg.margin_right = mr as i32;
-                    config::update(|c| c.margin_right = mr as i32);
+                let mut rows = cfg.panel_rows as i64;
+                if number_row(
+                    ui,
+                    "Rows",
+                    &mut rows,
+                    3,
+                    20,
+                    "Most rows the panel shows before it scrolls; it shrinks when fewer items match.",
+                ) {
+                    cfg.panel_rows = rows as usize;
+                    config::update(|c| c.panel_rows = rows as usize);
                 }
 
                 section(ui, "Paste");
                 if ui
                     .checkbox(&mut cfg.paste_on_select, "Paste on select (send the paste keystroke)")
                     .on_hover_text(
-                        "Off: Enter / click / slot hotkey puts the item on the clipboard and returns \
-                         you to your app; press ⌘v (Ctrl+v) to paste. On: Hoarder also sends that \
-                         keystroke for you — needs Accessibility permission on macOS.",
+                        "On: Enter / click / slot hotkey pastes into the app you came from (needs \
+                         Accessibility permission on macOS; without it the item is copied and you \
+                         press ⌘v). Off: the item goes to the clipboard and you paste yourself.",
                     )
                     .changed()
                 {
@@ -173,26 +177,36 @@ impl Panel {
                 }
 
                 section(ui, "Keybinds");
-                if text_row(ui, "Toggle popup", &mut cfg.toggle_hotkey, "Ctrl+Shift+v · Ctrl+Space · CmdOrCtrl+Shift+v") {
+                let mut left = false;
+                let (changed, l) = hotkey_row(ui, "Toggle panel", &mut cfg.toggle_hotkey, "Ctrl+Shift+v · Ctrl+Space · CmdOrCtrl+Shift+v");
+                left |= l;
+                if changed {
+                    self.hotkeys_dirty = true;
                     let v = cfg.toggle_hotkey.clone();
                     config::update(|c| c.toggle_hotkey = v);
                 }
-                if text_row(ui, "Copy", &mut cfg.copy_hotkey, "Ctrl+Shift+c  (sends the OS copy keystroke)") {
+                let (changed, l) = hotkey_row(ui, "Copy", &mut cfg.copy_hotkey, "Ctrl+Shift+c  (sends the OS copy keystroke)");
+                left |= l;
+                if changed {
+                    self.hotkeys_dirty = true;
                     let v = cfg.copy_hotkey.clone();
                     config::update(|c| c.copy_hotkey = v);
                 }
-                if text_row(ui, "Slot modifier", &mut cfg.slot_modifier, "Ctrl+Shift · CmdOrCtrl+Shift  (+1…9 selects a slot)") {
+                let (changed, l) = hotkey_row(ui, "Slot modifier", &mut cfg.slot_modifier, "Ctrl+Shift · CmdOrCtrl+Shift  (+1…9 selects a slot)");
+                left |= l;
+                if changed {
+                    self.hotkeys_dirty = true;
                     let v = cfg.slot_modifier.clone();
                     config::update(|c| c.slot_modifier = v);
                 }
-                if text_row(ui, "Quit", &mut cfg.quit_hotkey, "Ctrl+Shift+q") {
-                    let v = cfg.quit_hotkey.clone();
-                    config::update(|c| c.quit_hotkey = v);
+                if left && self.hotkeys_dirty {
+                    self.hotkeys_dirty = false;
+                    action = Action::HotkeysChanged;
                 }
-                ui.label(RichText::new("Restart Hoarder to apply changed global keys.").size(10.0).color(dim));
+                ui.label(RichText::new("Global keys apply when you leave the field.").size(10.0).color(dim));
                 ui.label(
                     RichText::new(format!(
-                        "In the popup: {MOD_LABEL}p pin · {MOD_LABEL}e save as secret · {MOD_LABEL}l name · \
+                        "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}e save as secret · {MOD_LABEL}l name · \
                          {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete · {MOD_LABEL}, settings · Tab switch tabs"
                     ))
                     .size(10.0)
@@ -216,6 +230,12 @@ impl Panel {
 
         action
     }
+
+    /// Settings is closing (Done / Esc): whether a hotkey edit is still
+    /// waiting to be applied.
+    pub fn take_pending_hotkeys(&mut self) -> bool {
+        std::mem::take(&mut self.hotkeys_dirty)
+    }
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -238,6 +258,20 @@ fn text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
                 .desired_width(f32::INFINITY),
         )
         .changed()
+    })
+    .inner
+}
+
+/// `text_row` for an accelerator: (changed, the field lost focus).
+fn hotkey_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> (bool, bool) {
+    ui.horizontal(|ui| {
+        ui.add_sized([110.0, 18.0], egui::Label::new(label));
+        let r = ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(f32::INFINITY),
+        );
+        (r.changed(), r.lost_focus())
     })
     .inner
 }

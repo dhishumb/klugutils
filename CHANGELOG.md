@@ -1,5 +1,85 @@
 # Changelog
 
+## v2.8.0 — 2026-10-23
+
+- **The popup is now a centred panel.** It opens on the monitor your
+  cursor is on, centred horizontally with its top edge at 30 % of that
+  screen's height (Spotlight-like), instead of in the top-right corner
+  where it was easy to miss on a wide desktop. It is `panel_width` wide
+  (default 640, 360–1200) and exactly as tall as it needs to be: a 44 pt
+  search header, one 36 pt row per match up to `panel_rows` (default 8,
+  3–20), and a 24 pt footer. It shrinks and grows as the search narrows
+  or the list changes, staying on the monitor it opened on. Settings
+  (`Ctrl+,`) uses the full height.
+- **Tabs are `ALL · PINNED · SECRETS`.** ALL shows every item, pinned
+  ones marked with a dot; PINNED and SECRETS are as before. Every key
+  binding is unchanged (`Ctrl+1`–`9` on an unpinned item pins it first,
+  as on the old Clips tab). The panel reopens on the list, not on
+  Settings.
+- **Key hints in a footer**: `↵ paste  ⌃p pin  ⌃e secret  ⌃, settings
+  esc`. The key glyphs (`⌃ ⌘ ⏎ ⌫`) come from the system's Apple Symbols
+  font; egui's own fonts don't have them, so slot badges and Settings
+  hints used to show boxes.
+- **Paste on select is the default again.** Enter, click and the slot
+  hotkeys paste into the app you came from. If Accessibility is not
+  granted, Hoarder copies the item and hands focus back instead of
+  sending a keystroke the OS would drop, and the footer says `⌘v to
+  paste · click to enable Accessibility` (click opens the right System
+  Settings pane). Secrets take the same fallback: they wait on the
+  clipboard for your `⌘v` for 30 s instead of being cleared half a
+  second after a dropped paste. An existing `config.json` keeps its
+  current `paste_on_select` value.
+- **Tiling window managers leave the panel alone.** The panel window now
+  reports the `AXFloatingWindow` accessibility subrole (a borderless
+  winit window reports `AXStandardWindow`, which tatami, yabai and
+  AeroSpace tile), sits at the floating window level, is left out of
+  Mission Control and the ⌘` cycle, and cannot be dragged. Its title is
+  `Hoarder panel`. Checked with tatami running, panel shown with
+  `hoarder show` on a scratch daemon:
+
+  ```
+  $ osascript -e 'tell application "System Events" to tell (first process whose unix id is 82907) to get {name, subrole, position, size} of every window'
+  Hoarder panel, AXFloatingWindow, 4392, 269, 640, 104
+  $ tatami list-windows --json
+  [{"app":"Plyterm","bundle_id":"com.dhishumb.plyterm","focused":true,"frame":{"h":1424.0,"w":2544.0,"x":3440.0,"y":-155.0},"handle":11076,"kind":"tiled","minimized":false,"monitor":"05A72D2C-7A0E-4CF0-BE7F-76B5732F9D96","title":"ply","workspace":"1"}]
+  ```
+
+  The panel is not in tatami's list, the list is byte-identical with the
+  panel shown and hidden (the tile did not re-layout), and the log shows
+  `window subrole AXFloatingWindow level 3 movable false` and collection
+  behaviour 329 (CanJoinAllSpaces | Transient | IgnoresCycle |
+  FullScreenAuxiliary). Position: the cursor was on the 2560×1440
+  monitor at (3432, −163); 3432 + (2560 − 640)/2 = 4392 and
+  −163 + 0.30 × 1440 = 269, height 44 + 1 × 36 + 24 = 104 for one item.
+  With 3, 5 and 15 items the window measured 640×176, 640×248 and
+  640×356 (capped at 8 rows), top edge fixed at 269; after `hoarder
+  clear` it shrank back to 640×104. Not verified: the three-monitor
+  20-press run (`cliclick` is not installed, so the cursor could not be
+  moved between monitors) and the Accessibility footer on screen (the
+  test daemon inherited the terminal's Accessibility grant).
+- **No tray icon.** Open the panel with `Ctrl+Shift+v` or `hoarder
+  show`; Settings is `Ctrl+,` inside it. The `tray-icon` dependency,
+  its two listener threads and the tray glyph are gone.
+- **No quit hotkey.** `Ctrl+Shift+q` is no longer registered (under
+  launchd's KeepAlive it would only cause a restart). Quit with
+  Settings → Quit Hoarder; the socket's `Quit` request still works.
+- **Hotkey changes apply without a restart.** Editing a hotkey in
+  Settings re-registers all global hotkeys when you leave the field
+  (or close Settings); a `Reload` request on the socket does the same
+  after re-reading `config.json`. Each unregister/register is logged.
+- **Capture prefers text over an image.** When a copy carries both (a
+  cell range from Excel, a slide from Keynote, a selection in a
+  browser), the text is kept; an image is recorded only when there is no
+  text. Files still win over both. (2.7.0 preferred the image.)
+- `config.json`: `popup_width`, `popup_height`, `margin_top`,
+  `margin_right` and `quit_hotkey` are dropped (a file that still has
+  them loads normally and is rewritten without them); `panel_width` and
+  `panel_rows` are new.
+- Tests: 60 unit tests (new: panel placement for the 2560×1440 monitor
+  at (3432, −163), row clamping, config defaults and clamps, legacy keys
+  dropped on save, capture priority files → text → image), and the
+  `#[ignore]` end-to-end test.
+
 ## v2.7.0 — 2026-10-23
 
 - **Images and files are clipboard items now.** A copied screenshot or

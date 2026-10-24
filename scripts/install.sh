@@ -236,13 +236,13 @@ Next steps:
                             Accessibility permission (System Settings →
                             Privacy & Security → Accessibility). Grant it
                             once; it persists across upgrades.
-  - Open the popup:         ⌃⇧v          Settings: ⌃,  inside the popup
+  - Open the panel:         ⌃⇧v  (or: hoarder show)   Settings: ⌃,  inside the panel
   - Launch at login:        Settings → Startup → "Launch at login"
-  - Quit:                   ⌃⇧q, Settings → Quit Hoarder, or right-click the tray icon
+  - Quit:                   Settings → Quit Hoarder (there is no tray icon)
 
 Keybinds (full reference: docs/USER_GUIDE.md):
-  ⌃⇧v        toggle popup          ⌃⇧1..9   paste slot N directly
-  ↑↓ / ⏎     select / paste        Tab      clips ⇄ secrets
+  ⌃⇧v        toggle panel          ⌃⇧1..9   paste slot N directly
+  ↑↓ / ⏎     select / paste        Tab      all → pinned → secrets
   ⌃p         pin / unpin           ⌃e       save selected as a Secret
   ⌃⌫         delete selected secret
 

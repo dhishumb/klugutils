@@ -1,13 +1,13 @@
 [package]
 name = "hoarder"
-version = "2.7.0"
+version = "2.8.0"
 edition = "2024"
 build = "build.rs"
-description = "Tray-resident clipboard manager for macOS and Windows in Rust + egui"
+description = "Keyboard-driven clipboard manager daemon with a centred panel and a CLI, for macOS and Windows, in Rust + egui"
 homepage = "https://github.com/dhishumb/hoarder"
 repository = "https://github.com/dhishumb/hoarder"
 license = "MIT"
-keywords = ["clipboard", "macos", "windows", "tray", "egui"]
+keywords = ["clipboard", "macos", "windows", "cli", "egui"]
 categories = ["command-line-utilities"]
 
 [dependencies]
@@ -26,7 +26,6 @@ keyring-core = "1.0.0"
 raw-window-handle = "0.6"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"
-tray-icon = "0.26"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }

@@ -8,8 +8,8 @@
 //! - Persisted as `items.json` (encrypted, `atomic_write`). The pre-2.7
 //!   `permanent.json` + `history.json` pair is converted once
 //!   (`migrate_layout_in`).
-//! - Capture: the clipboard watcher thread reads files, then an image,
-//!   then text (the first one present wins), and `push`es it. The CLI's
+//! - Capture: the clipboard watcher thread reads files, then text, then
+//!   an image (the first one present wins), and `push`es it. The CLI's
 //!   `copy` goes through the same `push`.
 
 use std::collections::HashSet;
@@ -435,25 +435,51 @@ fn capture_current() {
     }
 }
 
-/// Capture priority: files, then an image, then text. Finder puts the
-/// file's icon and name on the clipboard next to the file URL, so files
-/// must win; an app copying an image often adds a text fallback.
+/// Read the clipboard in capture priority order (see `pick_payload`).
 fn read_clipboard(ctx: &ClipboardContext) -> Option<Payload> {
-    if ctx.has(ContentFormat::Files)
-        && let Ok(files) = ctx.get_files()
-        && !files.is_empty()
-    {
-        return Some(Payload::Files(
-            files.into_iter().map(PathBuf::from).collect(),
-        ));
+    pick_payload(
+        || {
+            if !ctx.has(ContentFormat::Files) {
+                return None;
+            }
+            ctx.get_files()
+                .ok()
+                .map(|f| f.into_iter().map(PathBuf::from).collect())
+        },
+        || ctx.get_text().ok(),
+        || {
+            if !ctx.has(ContentFormat::Image) {
+                return None;
+            }
+            match ctx.get_image().and_then(|img| img.to_png()) {
+                Ok(png) => Some(png.get_bytes().to_vec()),
+                Err(e) => {
+                    eprintln!("hoarder: clipboard image unreadable ({e})");
+                    None
+                }
+            }
+        },
+    )
+}
+
+/// Capture priority: files, then text, then an image; each reader runs
+/// only if everything before it came back empty. Finder puts the file's
+/// icon and name on the clipboard next to the file URL, so files must
+/// win. Text wins over an image because Excel, Keynote and browsers put a
+/// rendered picture next to copied text and the text is what the user
+/// wants; an image is recorded only when the payload has no text.
+fn pick_payload(
+    files: impl FnOnce() -> Option<Vec<PathBuf>>,
+    text: impl FnOnce() -> Option<String>,
+    image: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Payload> {
+    if let Some(f) = files().filter(|f| !f.is_empty()) {
+        return Some(Payload::Files(f));
     }
-    if ctx.has(ContentFormat::Image) {
-        match ctx.get_image().and_then(|img| img.to_png()) {
-            Ok(png) => return Some(Payload::Image(png.get_bytes().to_vec())),
-            Err(e) => eprintln!("hoarder: clipboard image unreadable ({e}); trying text"),
-        }
+    if let Some(t) = text().filter(|t| !t.is_empty()) {
+        return Some(Payload::Text(t));
     }
-    ctx.get_text().ok().map(Payload::Text)
+    image().filter(|png| !png.is_empty()).map(Payload::Image)
 }
 
 /// Returns true if the current clipboard advertises a UTI signalling that the
@@ -1241,6 +1267,40 @@ mod tests {
         assert_eq!(h[0].id, 1, "moved to the front");
         // The surviving item keeps its own blob path.
         assert!(matches!(&h[0].kind, Kind::Image { png, .. } if png == Path::new("blobs/1.png")));
+    }
+
+    #[test]
+    fn capture_priority_is_files_then_text_then_image() {
+        let files = || Some(vec![PathBuf::from("/a")]);
+        let text = || Some("hi".to_string());
+        let png = || Some(vec![1u8, 2, 3]);
+        let none_f = || None::<Vec<PathBuf>>;
+        let none_t = || None::<String>;
+        let none_i = || None::<Vec<u8>>;
+
+        assert!(matches!(
+            pick_payload(files, text, png),
+            Some(Payload::Files(f)) if f == [PathBuf::from("/a")]
+        ));
+        // Text next to a rendered image (Excel, Keynote, a browser): the
+        // text wins, and the image is never even read.
+        assert!(matches!(
+            pick_payload(none_f, text, || -> Option<Vec<u8>> {
+                panic!("image read although text was present")
+            }),
+            Some(Payload::Text(t)) if t == "hi"
+        ));
+        // No text: the image.
+        assert!(matches!(
+            pick_payload(none_f, none_t, png),
+            Some(Payload::Image(b)) if b == [1, 2, 3]
+        ));
+        // Empty readings fall through.
+        assert!(matches!(
+            pick_payload(|| Some(Vec::new()), || Some(String::new()), png),
+            Some(Payload::Image(_))
+        ));
+        assert!(pick_payload(none_f, none_t, none_i).is_none());
     }
 
     #[test]
