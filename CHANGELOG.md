@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-10-24
+
 ### Fixed
 
 - **Reminders and prompts float instead of taking a pane.** An Outlook
