@@ -123,7 +123,10 @@ mod imp {
             | NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary;
         window.setCollectionBehavior(behavior);
-        eprintln!("hoarder: window collection behavior {:?}", window.collectionBehavior());
+        eprintln!(
+            "hoarder: window collection behavior {:?}",
+            window.collectionBehavior()
+        );
         WINDOW.store(Retained::into_raw(window) as usize, Ordering::Release);
     }
 
@@ -209,7 +212,9 @@ mod imp {
         use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
         #[link(name = "ApplicationServices", kind = "framework")]
         unsafe extern "C" {
-            fn AXIsProcessTrustedWithOptions(options: *const NSDictionary<NSString, NSNumber>) -> bool;
+            fn AXIsProcessTrustedWithOptions(
+                options: *const NSDictionary<NSString, NSNumber>,
+            ) -> bool;
         }
         let opts = NSDictionary::from_slices(
             &[ns_string!("AXTrustedCheckOptionPrompt")],
@@ -293,13 +298,13 @@ mod imp {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow,
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        GetCursorPos, HWND_TOPMOST, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
     };
 
     static HWND_PTR: AtomicIsize = AtomicIsize::new(0);
@@ -442,7 +447,11 @@ pub fn on_main_thread<F: FnOnce() + Send>(f: F) {
 /// macOS, `Ctrl+Shift+v` elsewhere. Key letters are shown lowercase: a
 /// capital reads as "hold Shift", which these chords never need.
 pub fn accel_label(accel: &str) -> String {
-    let parts: Vec<&str> = accel.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = accel
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
     if cfg!(target_os = "macos") {
         parts
             .iter()
@@ -463,13 +472,23 @@ pub fn accel_label(accel: &str) -> String {
                 _ if p.len() == 1 => p.to_lowercase(),
                 _ => {
                     let mut c = p.chars();
-                    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase())
+                    c.next().map_or(String::new(), |f| {
+                        f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
+                    })
                 }
             })
             .collect::<Vec<_>>()
             .join("+")
     }
 }
+
+/// The in-popup leader for on-screen hints: Control everywhere (⌃ glyph
+/// on macOS).
+pub const MOD_LABEL: &str = if cfg!(target_os = "macos") {
+    "⌃"
+} else {
+    "Ctrl+"
+};
 
 #[cfg(test)]
 mod tests {
@@ -486,7 +505,3 @@ mod tests {
         }
     }
 }
-
-/// The in-popup leader for on-screen hints: Control everywhere (⌃ glyph
-/// on macOS).
-pub const MOD_LABEL: &str = if cfg!(target_os = "macos") { "⌃" } else { "Ctrl+" };

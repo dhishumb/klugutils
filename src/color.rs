@@ -34,7 +34,12 @@ fn parse_hex(hex: &str) -> Option<Color32> {
     let short = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|n| n * 17);
     match hex.len() {
         3 => Some(Color32::from_rgb(short(0)?, short(1)?, short(2)?)),
-        4 => Some(Color32::from_rgba_unmultiplied(short(0)?, short(1)?, short(2)?, short(3)?)),
+        4 => Some(Color32::from_rgba_unmultiplied(
+            short(0)?,
+            short(1)?,
+            short(2)?,
+            short(3)?,
+        )),
         6 => Some(Color32::from_rgb(v(0)?, v(2)?, v(4)?)),
         8 => Some(Color32::from_rgba_unmultiplied(v(0)?, v(2)?, v(4)?, v(6)?)),
         _ => None,

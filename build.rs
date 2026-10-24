@@ -2,12 +2,11 @@
 //! PNG assets to the repo.
 //!
 //! Outputs:
-//!   - `$OUT_DIR/tray.rgba`         — 64×64 raw RGBA bytes, monochrome
-//!                                    template image, embedded in the binary
-//!                                    via `include_bytes!`.
-//!   - `target/icons/icon-{N}.png`  — 16/32/64/128/256/512/1024 px colored
-//!                                    PNGs used by `scripts/bundle-app.sh`
-//!                                    to build the `.icns` for `Hoarder.app`.
+//!   - `$OUT_DIR/tray.rgba` — 64×64 raw RGBA bytes, monochrome template
+//!     image, embedded in the binary via `include_bytes!`.
+//!   - `target/icons/icon-{N}.png` — 16/32/64/128/256/512/1024 px colored
+//!     PNGs used by `scripts/bundle-app.sh` to build the `.icns` for
+//!     `Hoarder.app`.
 //!
 //! Design: three stacked rounded bars (clipboard pile motif).
 //!   - Tray version is black/alpha so macOS template tinting works in both
@@ -96,15 +95,7 @@ fn draw_app(size: u32) -> RgbaImage {
     img
 }
 
-fn fill_rounded_rect(
-    img: &mut RgbaImage,
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-    r: i64,
-    color: Rgba<u8>,
-) {
+fn fill_rounded_rect(img: &mut RgbaImage, x: i64, y: i64, w: i64, h: i64, r: i64, color: Rgba<u8>) {
     let r2 = r * r;
     for py in y..(y + h) {
         for px in x..(x + w) {
@@ -123,6 +114,8 @@ fn fill_rounded_rect(
     }
 }
 
+// Plain geometry; a struct for the rect would only rename the arguments.
+#[allow(clippy::too_many_arguments)]
 fn inside_rounded(px: i64, py: i64, x: i64, y: i64, w: i64, h: i64, r: i64, r2: i64) -> bool {
     let dx = px - x;
     let dy = py - y;

@@ -59,9 +59,14 @@ impl Tab {
 enum Mode {
     Search,
     /// The search field is the label for the secret being created.
-    SaveSecret { entry_id: u64 },
+    SaveSecret {
+        entry_id: u64,
+    },
     /// The search field is the new name for an entry or secret (⌘L).
-    Rename { id: u64, is_secret: bool },
+    Rename {
+        id: u64,
+        is_secret: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,9 +154,12 @@ impl HoarderApp {
         tray: Option<tray_icon::TrayIcon>,
     ) -> Self {
         ctx.all_styles_mut(|s| {
-            s.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
-            s.text_styles.insert(TextStyle::Button, FontId::proportional(12.5));
-            s.text_styles.insert(TextStyle::Small, FontId::proportional(10.5));
+            s.text_styles
+                .insert(TextStyle::Body, FontId::proportional(13.0));
+            s.text_styles
+                .insert(TextStyle::Button, FontId::proportional(12.5));
+            s.text_styles
+                .insert(TextStyle::Small, FontId::proportional(10.5));
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
             s.spacing.button_padding = egui::vec2(8.0, 3.0);
         });
@@ -360,8 +368,7 @@ impl HoarderApp {
             Mode::SaveSecret { .. } | Mode::Rename { .. } => String::new(),
         };
         let matches = |t: &str| q.is_empty() || t.to_lowercase().contains(&q);
-        let entry_matches =
-            |e: &Entry| matches(&e.text) || e.label.as_deref().is_some_and(matches);
+        let entry_matches = |e: &Entry| matches(&e.text) || e.label.as_deref().is_some_and(matches);
         match self.tab {
             Tab::Clips => self
                 .snap
@@ -437,10 +444,10 @@ impl HoarderApp {
             if consume(Modifiers::SHIFT, Key::Tab) {
                 self.switch_tab(self.tab.prev());
             }
-            if consume(cmd, Key::P) {
-                if let Some(Item::Entry(e)) = items.get(self.selected) {
-                    clipboard::toggle_pin(e.id);
-                }
+            if consume(cmd, Key::P)
+                && let Some(Item::Entry(e)) = items.get(self.selected)
+            {
+                clipboard::toggle_pin(e.id);
             }
             if consume(cmd, Key::E) {
                 match items.get(self.selected) {
@@ -468,12 +475,18 @@ impl HoarderApp {
             if consume(cmd, Key::L) {
                 match items.get(self.selected) {
                     Some(Item::Entry(e)) => {
-                        self.mode = Mode::Rename { id: e.id, is_secret: false };
+                        self.mode = Mode::Rename {
+                            id: e.id,
+                            is_secret: false,
+                        };
                         self.query = e.label.clone().unwrap_or_default();
                         self.focus_search = true;
                     }
                     Some(Item::Secret(r)) => {
-                        self.mode = Mode::Rename { id: r.id, is_secret: true };
+                        self.mode = Mode::Rename {
+                            id: r.id,
+                            is_secret: true,
+                        };
                         self.query = r.label.clone();
                         self.focus_search = true;
                     }
@@ -539,7 +552,9 @@ impl HoarderApp {
             let hint = match self.mode {
                 Mode::Search => "Search",
                 Mode::SaveSecret { .. } => "Name this secret, then ⏎",
-                Mode::Rename { is_secret: true, .. } => "Rename secret, then ⏎",
+                Mode::Rename {
+                    is_secret: true, ..
+                } => "Rename secret, then ⏎",
                 Mode::Rename { .. } => "Name this item (empty clears), then ⏎",
             };
             let edit = egui::TextEdit::singleline(&mut self.query)
@@ -596,8 +611,14 @@ impl HoarderApp {
         .size(11.0)
         .color(pal.accent);
         let r = ui
-            .add(egui::Label::new(text).sense(Sense::click()).selectable(false))
-            .on_hover_text("Or turn off \"Paste on select\" in Settings and paste with ⌘v yourself.");
+            .add(
+                egui::Label::new(text)
+                    .sense(Sense::click())
+                    .selectable(false),
+            )
+            .on_hover_text(
+                "Or turn off \"Paste on select\" in Settings and paste with ⌘v yourself.",
+            );
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -617,7 +638,9 @@ impl HoarderApp {
             };
             let msg = match (self.tab, total) {
                 (Tab::Clips, 0) => "Nothing copied yet.".to_string(),
-                (Tab::Pinned, 0) => format!("No pinned clips. Select a clip and press {MOD_LABEL}p."),
+                (Tab::Pinned, 0) => {
+                    format!("No pinned clips. Select a clip and press {MOD_LABEL}p.")
+                }
                 (Tab::Secrets, 0) => format!("No secrets. Select a clip and press {MOD_LABEL}e."),
                 _ => "No matches.".to_string(),
             };
@@ -648,18 +671,30 @@ impl HoarderApp {
                         Item::Entry(e) => (e.label.as_deref(), e.slot),
                         Item::Secret(r) => (None, r.slot),
                     };
-                    let text_width = rect.width() - 12.0 - if slot.is_some() { BADGE_WIDTH } else { 0.0 };
-                    let mut job = LayoutJob::default();
-                    job.wrap = TextWrapping::truncate_at_width(text_width);
+                    let text_width =
+                        rect.width() - 12.0 - if slot.is_some() { BADGE_WIDTH } else { 0.0 };
+                    let mut job = LayoutJob {
+                        wrap: TextWrapping::truncate_at_width(text_width),
+                        ..Default::default()
+                    };
                     if let Some(label) = label {
                         job.append(label, 0.0, egui::TextFormat::simple(font.clone(), pal.fg));
                         job.append("  ", 0.0, egui::TextFormat::simple(font.clone(), pal.dim));
-                        job.append(&preview(item), 0.0, egui::TextFormat::simple(font.clone(), pal.dim));
+                        job.append(
+                            &preview(item),
+                            0.0,
+                            egui::TextFormat::simple(font.clone(), pal.dim),
+                        );
                     } else {
-                        job.append(&preview(item), 0.0, egui::TextFormat::simple(font.clone(), pal.fg));
+                        job.append(
+                            &preview(item),
+                            0.0,
+                            egui::TextFormat::simple(font.clone(), pal.fg),
+                        );
                     }
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    let pos = egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
+                    let pos =
+                        egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
                     ui.painter().galley(pos, galley, pal.fg);
                     if let Some(n) = slot {
                         ui.painter().text(
@@ -710,7 +745,13 @@ fn preview(item: &Item) -> String {
         Item::Entry(e) => e
             .text
             .chars()
-            .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+            .map(|c| {
+                if matches!(c, '\n' | '\r' | '\t') {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .take(200)
             .collect(),
         Item::Secret(s) => s.label.clone(),

@@ -220,15 +220,24 @@ impl Panel {
 
 fn section(ui: &mut Ui, title: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(title.to_uppercase()).size(10.0).strong().color(ui.visuals().weak_text_color()));
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .size(10.0)
+            .strong()
+            .color(ui.visuals().weak_text_color()),
+    );
 }
 
 /// Label + single-line text field. Returns true when the text changed.
 fn text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
     ui.horizontal(|ui| {
         ui.add_sized([110.0, 18.0], egui::Label::new(label));
-        ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY))
-            .changed()
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
     })
     .inner
 }

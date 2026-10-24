@@ -5,10 +5,10 @@
 mod imp {
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    #[allow(deprecated)]
-    use objc2_app_kit::NSApplicationActivationOptions;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObjectProtocol};
+    #[allow(deprecated)]
+    use objc2_app_kit::NSApplicationActivationOptions;
     use objc2_app_kit::{NSApplication, NSRunningApplication, NSWorkspace};
     use objc2_foundation::{MainThreadMarker, NSArray, NSDictionary, NSString, ns_string};
 
@@ -22,7 +22,10 @@ mod imp {
         let workspace = NSWorkspace::sharedWorkspace();
         if let Some(app) = workspace.frontmostApplication() {
             let pid = app.processIdentifier();
-            let name = app.localizedName().map(|n| n.to_string()).unwrap_or_default();
+            let name = app
+                .localizedName()
+                .map(|n| n.to_string())
+                .unwrap_or_default();
             if pid == our_pid {
                 return;
             }
@@ -38,7 +41,9 @@ mod imp {
                     PREV_PID.store(pid, Ordering::Relaxed);
                     eprintln!("hoarder: previous app = {name} (pid {pid}, via window list)");
                 }
-                None => eprintln!("hoarder: previous app = {name} with no pid; will deactivate instead"),
+                None => {
+                    eprintln!("hoarder: previous app = {name} with no pid; will deactivate instead")
+                }
             }
         }
     }
@@ -98,9 +103,9 @@ mod imp {
             deactivate();
             return;
         }
-        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(
-            pid as libc::pid_t,
-        ) else {
+        let Some(app) =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t)
+        else {
             eprintln!("hoarder: previous app pid {pid} is gone");
             deactivate();
             return;
@@ -117,7 +122,10 @@ mod imp {
             #[allow(deprecated)]
             app.activateWithOptions(opts)
         };
-        eprintln!("hoarder: restore focus to pid {pid}: {}", if ok { "ok" } else { "refused" });
+        eprintln!(
+            "hoarder: restore focus to pid {pid}: {}",
+            if ok { "ok" } else { "refused" }
+        );
         if !ok {
             deactivate();
         }
