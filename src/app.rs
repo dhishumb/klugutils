@@ -19,7 +19,6 @@ use crate::color;
 use crate::config::{self, Config, Theme};
 use crate::platform::{self, MOD_LABEL, MonitorRect};
 use crate::secrets::{self, SecretRef};
-use crate::settings;
 use crate::store::{self, Item, Kind, SlotItem, Snapshot};
 use crate::{Event, focus, paste};
 
@@ -89,12 +88,6 @@ enum Mode {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum View {
-    List,
-    Settings,
-}
-
 /// One row of the list: a stored item, or a secret (Secrets tab).
 #[derive(Clone)]
 enum Row {
@@ -119,12 +112,9 @@ pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 static TAB: AtomicU8 = AtomicU8::new(0);
 
 /// Rows the panel will show when it next opens: every item of the current
-/// tab (the search is cleared on show), at most `panel_rows`; Settings
-/// gets the full height. Safe from any thread.
-pub fn rows_on_show(settings: bool, panel_rows: usize) -> usize {
-    if settings {
-        return panel_rows;
-    }
+/// tab (the search is cleared on show), at most `panel_rows`. Safe from
+/// any thread.
+pub fn rows_on_show(panel_rows: usize) -> usize {
     let (items, pinned, secrets) = store::counts();
     let n = match Tab::from_index(TAB.load(Ordering::Relaxed)) {
         Tab::All => items,
@@ -189,7 +179,6 @@ pub struct HoarderApp {
 
     tab: Tab,
     mode: Mode,
-    view: View,
     query: String,
     selected: usize,
     scroll_to_selected: bool,
@@ -200,8 +189,6 @@ pub struct HoarderApp {
     cfg: Config,
     cfg_gen: u64,
     theme_pref: Option<ThemePreference>,
-
-    settings: settings::Panel,
 
     /// Image thumbnails by item id; entries for items that are gone are
     /// dropped when the snapshot changes.
@@ -224,21 +211,7 @@ impl HoarderApp {
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
             s.spacing.button_padding = egui::vec2(8.0, 3.0);
         });
-        if let Some(bytes) = platform::symbol_font() {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "symbols".into(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("symbols".into());
-            }
-            ctx.set_fonts(fonts);
-        }
+        install_symbol_font(ctx);
         let cfg = config::get();
         let (thumb_tx, thumb_rx) = mpsc::channel::<(u64, Option<egui::ColorImage>)>();
         let (thumb_req, thumb_work) = mpsc::channel::<(u64, Kind)>();
@@ -268,7 +241,6 @@ impl HoarderApp {
             applied: None,
             tab: Tab::All,
             mode: Mode::Search,
-            view: View::List,
             query: String::new(),
             selected: 0,
             scroll_to_selected: false,
@@ -278,7 +250,6 @@ impl HoarderApp {
             cfg_gen: config::generation(),
             cfg,
             theme_pref: None,
-            settings: settings::Panel::default(),
             thumbs: HashMap::new(),
             thumb_req,
             thumb_rx,
@@ -404,10 +375,7 @@ impl HoarderApp {
 
     /// Rows the panel should have room for right now.
     fn wanted_rows(&self, items: usize) -> usize {
-        match self.view {
-            View::Settings => self.cfg.panel_rows,
-            View::List => platform::visible_rows(items, self.cfg.panel_rows),
-        }
+        platform::visible_rows(items, self.cfg.panel_rows)
     }
 
     /// Size the viewport for `rows` rows and centre it on the monitor it
@@ -440,7 +408,6 @@ impl HoarderApp {
         self.query.clear();
         self.selected = 0;
         self.mode = Mode::Search;
-        self.view = View::List;
         self.scroll_to_selected = true;
         self.focus_search = true;
         self.monitor = platform::cursor_monitor();
@@ -478,12 +445,9 @@ impl HoarderApp {
                     self.show(ctx);
                 }
             }
-            Event::ShowSettings => {
-                if !self.visible {
-                    self.show(ctx);
-                }
-                self.view = View::Settings;
-            }
+            // The Settings window is its own process (main::open_settings
+            // has already spawned it); just get out of its way.
+            Event::ShowSettings => self.hide(ctx),
             Event::PasteSlot(n) => self.paste_slot(ctx, n),
             // Handled on the hotkey thread (main::dispatch); never queued.
             Event::Copy => {}
@@ -573,13 +537,6 @@ impl HoarderApp {
         // panel's keys should never collide with those habits.
         let cmd = Modifiers::CTRL;
 
-        if self.view == View::Settings {
-            if consume(Modifiers::NONE, Key::Escape) {
-                self.close_settings();
-            }
-            return;
-        }
-
         let in_save = !matches!(self.mode, Mode::Search);
         if consume(Modifiers::NONE, Key::Escape) {
             if in_save {
@@ -629,7 +586,8 @@ impl HoarderApp {
                 }
             }
             if consume(cmd, Key::Comma) {
-                self.view = View::Settings;
+                self.hide(ctx);
+                crate::open_settings();
             }
             // ⌘L: name the highlighted item (secrets: rename).
             if consume(cmd, Key::L) {
@@ -702,14 +660,6 @@ impl HoarderApp {
                     }
                 }
             }
-        }
-    }
-
-    fn close_settings(&mut self) {
-        self.view = View::List;
-        self.focus_search = true;
-        if self.settings.take_pending_hotkeys() {
-            crate::reload_hotkeys();
         }
     }
 
@@ -967,6 +917,28 @@ impl HoarderApp {
 
 /// Slot hotkeys (⌃⇧1–9 by default) paste without the panel: slot 1 is the first
 /// pinned item, then recent clips, then secrets. Safe from any thread.
+/// Add the system's Apple Symbols font as a fallback to both families,
+/// for the `⌃ ⌘ ⌥ ⌫ ⏎` glyphs egui's own fonts lack. The panel and the
+/// Settings window both call it.
+pub fn install_symbol_font(ctx: &egui::Context) {
+    let Some(bytes) = platform::symbol_font() else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "symbols".into(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("symbols".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
 pub fn paste_slot_direct(slot: usize) {
     paste_slot_direct_with(slot, false);
 }
@@ -1068,21 +1040,6 @@ impl eframe::App for HoarderApp {
             .show(root, |ui| {
                 ui.visuals_mut().override_text_color = Some(pal.fg);
                 let full = ui.max_rect();
-                if self.view == View::Settings {
-                    let inner = full.shrink2(egui::vec2(PAD, 8.0));
-                    let action = ui
-                        .scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-                            self.settings.ui(ui, &mut self.cfg)
-                        })
-                        .inner;
-                    match action {
-                        settings::Action::Close => self.close_settings(),
-                        settings::Action::Quit => crate::quit_now(),
-                        settings::Action::HotkeysChanged => crate::reload_hotkeys(),
-                        settings::Action::None => {}
-                    }
-                    return;
-                }
                 let header = Rect::from_min_size(full.min, egui::vec2(full.width(), HEADER_HEIGHT));
                 let footer = Rect::from_min_max(
                     egui::pos2(full.left(), full.bottom() - FOOTER_HEIGHT),

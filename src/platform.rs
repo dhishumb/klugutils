@@ -20,6 +20,16 @@ pub struct MonitorRect {
     pub scale: f64,
 }
 
+/// How the process appears to the OS: `Accessory` (the daemon: no Dock
+/// icon, no menu bar) or `Regular` (the Settings window: a Dock icon and
+/// a normal app window while it is open). macOS only; elsewhere a no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum ActivationPolicy {
+    Regular,
+    Accessory,
+}
+
 /// Panel geometry in points (decision 10): a 44 pt search header, 36 pt
 /// rows and a 24 pt key-hint footer.
 pub const PANEL_HEADER: f64 = 44.0;
@@ -112,7 +122,8 @@ mod imp {
     use objc2::runtime::NSObjectProtocol;
     use objc2_app_kit::{
         NSAccessibility, NSAccessibilityFloatingWindowSubrole, NSApplication,
-        NSApplicationActivationPolicy, NSEvent, NSFloatingWindowLevel, NSScreen, NSView, NSWindow,
+        NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
+        NSFloatingWindowLevel, NSRunningApplication, NSScreen, NSView, NSWindow,
         NSWindowCollectionBehavior,
     };
     use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
@@ -128,11 +139,55 @@ mod imp {
     /// `.app` bundle also sets `LSUIElement`, which covers the first frame
     /// before this runs; this handles the bare binary.
     pub fn init_app() {
+        set_activation_policy(super::ActivationPolicy::Accessory);
+    }
+
+    /// Set the app's activation policy. Main thread only (eframe's
+    /// creator closure is); elsewhere it does nothing.
+    pub fn set_activation_policy(policy: super::ActivationPolicy) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            eprintln!("hoarder: set_activation_policy({policy:?}) off the main thread; ignored");
+            return;
+        };
+        let ns = match policy {
+            super::ActivationPolicy::Regular => NSApplicationActivationPolicy::Regular,
+            super::ActivationPolicy::Accessory => NSApplicationActivationPolicy::Accessory,
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        if app.activationPolicy() == ns {
+            eprintln!("hoarder: activation policy {policy:?} (already)");
+            return;
+        }
+        let ok = app.setActivationPolicy(ns);
+        eprintln!(
+            "hoarder: activation policy {policy:?}{}",
+            if ok && app.activationPolicy() == ns {
+                ""
+            } else {
+                " (refused)"
+            }
+        );
+    }
+
+    /// Bring this app to the front (the Settings window on open). On
+    /// macOS 14+ `activateIgnoringOtherApps` is the same as `activate`.
+    pub fn activate_app() {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        NSApplication::sharedApplication(mtm)
-            .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+
+    /// Bring another running app (a Settings window that is already open)
+    /// to the front. Best effort: the system may refuse when we are not
+    /// the active app.
+    pub fn activate_pid(pid: i32) -> bool {
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+            return false;
+        };
+        #[allow(deprecated)]
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
     }
 
     /// The panel is summoned by a global hotkey from whatever Space the user
@@ -378,6 +433,11 @@ mod imp {
     static HWND_PTR: AtomicIsize = AtomicIsize::new(0);
 
     pub fn init_app() {}
+    pub fn set_activation_policy(_policy: super::ActivationPolicy) {}
+    pub fn activate_app() {}
+    pub fn activate_pid(_pid: i32) -> bool {
+        false
+    }
 
     pub fn configure_window(handle: &impl HasWindowHandle) {
         let Ok(h) = handle.window_handle() else {
@@ -474,6 +534,11 @@ mod imp {
     use raw_window_handle::HasWindowHandle;
 
     pub fn init_app() {}
+    pub fn set_activation_policy(_policy: super::ActivationPolicy) {}
+    pub fn activate_app() {}
+    pub fn activate_pid(_pid: i32) -> bool {
+        false
+    }
     pub fn configure_window(_handle: &impl HasWindowHandle) {}
     pub fn present_window(_cfg: crate::config::Config, _rows: usize) {}
     pub fn key_is_down(_vk: u16) -> bool {

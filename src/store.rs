@@ -726,6 +726,25 @@ fn evict(items: &mut Vec<Item>, cap: usize) -> Vec<Item> {
     out
 }
 
+/// `history_size` changed (Settings → `Reload`): evict down to the new
+/// cap now rather than at the next capture.
+pub fn apply_history_cap() {
+    let cap = config::get().history_size;
+    let mut s = lock(state());
+    let evicted = evict(&mut s.items, cap);
+    drop(s);
+    if evicted.is_empty() {
+        return;
+    }
+    remove_blobs(&evicted);
+    bump_generation();
+    save_items();
+    eprintln!(
+        "hoarder: history size {cap}: evicted {} item(s)",
+        evicted.len()
+    );
+}
+
 /// Flip `id`'s pinned flag in place. Unpinning can push the unpinned count
 /// over the cap, which evicts the oldest unpinned item. Returns the new
 /// pinned state, or None if the id wasn't found.

@@ -88,6 +88,18 @@ fn hoarder(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
     child.wait_with_output().expect("wait hoarder")
 }
 
+/// One raw JSON request line over the socket; the response line.
+fn raw_request(home: &Path, line: &str) -> String {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(home.join("hoarder.sock")).expect("connect");
+    s.write_all(format!("{line}\n").as_bytes()).unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut out = String::new();
+    BufReader::new(&s).read_line(&mut out).unwrap();
+    out.trim_end().to_string()
+}
+
 /// Run and require success; returns stdout.
 fn ok(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Vec<u8> {
     let out = hoarder(home, args, stdin);
@@ -244,6 +256,36 @@ fn copy_paste_list_survive_a_kill_9() {
         "{status}"
     );
     assert!(status.contains("items 3 (0 pinned)"), "{status}");
+    // A scratch home has its own LaunchAgent label, never installed here;
+    // the log has two daemon starts (before and after the kill -9).
+    assert!(
+        status.contains("agent: not installed, not loaded (Hoarder.scratch-"),
+        "{status}"
+    );
+    assert!(status.contains("restarts since "), "{status}");
+    assert!(status.contains(": 2 (last "), "{status}");
+
+    // Settings writes config.json and sends Reload; the daemon re-reads
+    // every field and logs which ones changed.
+    let cfg_path = home.join("config.json");
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(cfg.contains("\"panel_rows\": 8"), "{cfg}");
+    std::fs::write(
+        &cfg_path,
+        cfg.replace("\"panel_rows\": 8", "\"panel_rows\": 5"),
+    )
+    .unwrap();
+    assert_eq!(raw_request(&home, "\"Reload\""), "\"Ok\"");
+    // The log is written by a pump thread; give it a moment.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let log = loop {
+        let log = std::fs::read_to_string(home.join("hoarder.log")).unwrap_or_default();
+        if log.contains("config reloaded (panel_rows)") || Instant::now() > deadline {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(log.contains("config reloaded (panel_rows)"), "{log}");
 
     // pin / rm / clear keep their promises.
     assert_eq!(ok_text(&home, &["pin", "2"]), "pinned 2\n");
@@ -264,6 +306,8 @@ fn copy_paste_list_survive_a_kill_9() {
     drop(daemon);
     let gone = hoarder(&home, &["status"], None);
     assert_eq!(gone.status.code(), Some(1));
+    let gone_out = String::from_utf8_lossy(&gone.stdout);
+    assert!(gone_out.starts_with("not running\nagent: "), "{gone_out}");
     assert!(
         String::from_utf8_lossy(&gone.stderr).contains("daemon not running"),
         "{}",

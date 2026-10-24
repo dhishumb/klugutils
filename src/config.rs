@@ -103,6 +103,26 @@ pub fn init() -> Config {
     cfg
 }
 
+/// Whether `init` has run in this process (the CLI never loads the config
+/// unless a command needs it).
+pub fn is_initialized() -> bool {
+    STATE.get().is_some()
+}
+
+/// The `config.json` keys whose values differ between `old` and `new`
+/// (sorted), for the daemon's `Reload` log line.
+pub fn changed_fields(old: &Config, new: &Config) -> Vec<String> {
+    let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) =
+        (serde_json::to_value(old), serde_json::to_value(new))
+    else {
+        return Vec::new();
+    };
+    a.iter()
+        .filter(|(k, v)| b.get(*k) != Some(*v))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 pub fn get() -> Config {
     STATE
         .get()
@@ -263,6 +283,20 @@ mod tests {
         let mut s = d.clone();
         s.sanitize();
         assert_eq!(s, d, "defaults are already sane");
+    }
+
+    #[test]
+    fn changed_fields_names_what_moved() {
+        let a = Config::default();
+        let b = Config {
+            panel_width: 800,
+            theme: Theme::Custom,
+            ..a.clone()
+        };
+        let mut got = changed_fields(&a, &b);
+        got.sort();
+        assert_eq!(got, ["panel_width", "theme"]);
+        assert!(changed_fields(&a, &a).is_empty());
     }
 
     #[test]

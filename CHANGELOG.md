@@ -1,5 +1,118 @@
 # Changelog
 
+## v2.9.0 — 2026-10-23
+
+- **Settings is an app.** Opening Hoarder from Spotlight, Finder or the
+  Dock (or `hoarder settings`, or `Ctrl+,` in the panel) opens
+  **Hoarder Settings**: a normal, resizable 520×620 window with a Dock
+  icon while it is open, which a tiling window manager tiles like any
+  app window. The daemon stays a background process with no Dock icon.
+  Sections: General (Launch at login, Paste on select, Trim line
+  breaks), Capture (history size, text cap, image cap — new in the UI —,
+  skip password-manager copies, pause, keep history), Hotkeys (show,
+  copy chord, slot modifier), Appearance (theme, custom colours, panel
+  width, rows), Daemon (running / pid / uptime / items, the LaunchAgent's
+  state, restarts since the log began; Restart daemon, Quit daemon, Open
+  log, or Start daemon when it is not running) and About (version, data
+  dir, socket, config, log, agent). Only one window opens at a time; a
+  second one brings the first forward. The Settings view inside the
+  panel is gone (nothing opened it any more).
+- **Every setting applies to the running daemon at once.** The window
+  saves `config.json` and sends `Reload`; the daemon re-reads every
+  field, logs which ones changed (`config reloaded (panel_width)`),
+  re-registers the global hotkeys only when a hotkey changed, evicts at
+  once when the history size is lowered, and rewrites `items.json` when
+  history persistence is turned off. A hotkey field applies when you
+  leave it or press Enter, so a half-typed chord is never registered.
+  Without a running daemon the window still edits `config.json`.
+- **What a bare `hoarder` does depends on how it was started.** From
+  LaunchServices (`__CFBundleIdentifier` is `com.dhishumb.hoarder`, or a
+  `-psn_` argument) it opens Settings; with something piped in it copies
+  it, as before; in a terminal it opens the panel, or runs the daemon
+  when none is running (also when the socket is stale after a
+  `kill -9`). The LaunchAgent runs `hoarder daemon` explicitly, as
+  since 2.7.0, and `scripts/install.sh` now relaunches with
+  `open -a Hoarder.app --args daemon`.
+- **`hoarder daemon start|stop|restart|install|uninstall|status`.**
+  `install` writes `~/Library/LaunchAgents/Hoarder.plist` and loads it
+  (same as Settings → Launch at login); `start` bootstraps or kickstarts
+  it, or starts an unsupervised background daemon when no agent is
+  installed; `stop` boots the agent out (so KeepAlive does not restart
+  it) and asks a daemon that still answers to quit; `restart` is
+  `launchctl kickstart -k`; `uninstall` unloads and removes it; `status`
+  prints the agent's state. A bare `hoarder daemon` still runs the
+  daemon in the terminal. Settings → Launch at login *off* only removes
+  the plist: a daemon launchd is running keeps running until you quit it
+  or log out.
+- **`hoarder status` shows supervision**: `agent: installed, loaded, pid
+  N, runs N, last exit …` and `restarts since <first log line>: N (last
+  <time>)`, counted from `hoarder: starting` lines in `hoarder.log`.
+  With no daemon it prints `not running` and those two lines (exit 1).
+- **Scratch homes get their own agent.** With `HOARDER_HOME` set, the
+  agent is `Hoarder.scratch-<hash of the path>` and its plist passes
+  `HOARDER_HOME` (and `HOARDER_ISOLATED`) to the job, so install /
+  start / stop / uninstall can be tested without touching the real
+  `Hoarder` agent. A scratch daemon still never installs or loads an
+  agent by itself, and an isolated one no longer shows the
+  Accessibility prompt (a launchd-run scratch binary is not trusted, so
+  2.8.0's isolated job would have put the system dialog on screen).
+- `src/autostart.rs` became `src/launchagent.rs`; the plist for the real
+  agent is byte-for-byte what 2.7.0–2.8.0 wrote, so upgrading does not
+  rewrite or reload it.
+- `hoarder status | head -1` and friends end quietly on a closed pipe
+  instead of panicking.
+- Checked with tatami running, on scratch homes (`HOARDER_HOME` under
+  `$TMPDIR`, `HOARDER_ISOLATED=1`, `Ctrl+Alt+Shift` hotkeys); the
+  installed 2.5.1 and its `Hoarder` agent were left alone:
+
+  ```
+  $ osascript -e 'tell application "System Events" to tell (first process whose unix id is 90663) to get {name, subrole, position, size} of every window'
+  Hoarder Settings, AXStandardWindow, 4843, -155, 1141, 1424
+  $ osascript -e 'tell application "System Events" to get {name, visible, frontmost, background only} of (first process whose unix id is 90663)'
+  hoarder, true, true, false
+  $ tatami list-windows --json        (trimmed)
+  {"app":"hoarder","bundle_id":null,"focused":true,"frame":{"h":1424.0,"w":1141.0,"x":4843.0,"y":-155.0},"handle":11487,"kind":"tiled",…,"title":"Hoarder Settings","workspace":"1"}
+  ```
+
+  Launched through LaunchServices from a scratch copy of the bundle
+  (`open -n -a …/Hoarder.app --env HOARDER_HOME=…`, `LSUIElement`
+  true, no arguments) it opened Settings, logged `activation policy
+  Regular` (switched from the bundle's Accessory), the Dock's item list
+  included `Hoarder`, and tatami listed `Hoarder | Hoarder Settings |
+  tiled | com.dhishumb.hoarder`. Typing 800 into Panel width:
+
+  ```
+  2026-10-24 00:16:22.963 hoarder: ipc reload
+  2026-10-24 00:16:22.963 hoarder: config reloaded (panel_width)
+  $ hoarder show; osascript … (daemon pid 90585) … get {name, subrole, position, size} of every window
+  Hoarder panel, AXFloatingWindow, 4312, 269, 800, 104
+  ```
+
+  (3432 + (2560 − 800)/2 = 4312.) Changing Show panel to
+  `Ctrl+Alt+Shift+b` on a non-isolated scratch daemon logged `config
+  reloaded (toggle_hotkey)`, `unregistered global shortcut
+  Ctrl+Alt+Shift+v`, `registered global shortcut Ctrl+Alt+Shift+b`, and
+  the new chord toggled the panel. The scratch agent went through
+  `daemon install` (job pid answering `status`, plist with
+  `EnvironmentVariables` HOARDER_HOME / HOARDER_ISOLATED), `restart`
+  (`runs 2, last exit signal Terminated: 15`), `kill -9` (back in under
+  7 s: `runs 3, last exit signal Killed: 9`, `restarts since …: 3`),
+  `stop` (still down 6 s later), `start`, Settings → Launch at login off
+  and on, and `uninstall` (`launchctl list` no longer shows it). A
+  Settings window spawned by the agent's daemon (own process group)
+  survived `daemon restart` and `daemon stop`. Not verified: a launch
+  from the real `/Applications/Hoarder.app` via Spotlight (the
+  installed copy is still 2.5.1; that is Milestone 5's install), and
+  mouse clicks in the window — synthesized clicks did not register in
+  egui here, so the window was driven with Tab / Space / typing.
+- Tests: 70 unit tests (new: role selection for our bundle id, another
+  app's bundle id, `-psn_`, piped stdin, with and without a daemon
+  socket; `daemon` subcommand parsing; the `launchctl print` parser on
+  two captured samples; the real plist byte-identical to 2.8.0; scratch
+  label and its environment; the log's start counter; config
+  changed-field list), and the `#[ignore]` end-to-end test now also
+  checks the agent and restart lines of `status` and a raw `Reload`.
+
 ## v2.8.0 — 2026-10-23
 
 - **The popup is now a centred panel.** It opens on the monitor your

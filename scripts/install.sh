@@ -169,7 +169,7 @@ install_macapp
 relaunch_running_app() {
     if [[ "$WAS_RUNNING" != "1" ]]; then return; fi
     if [[ -n "${HOARDER_NO_RELAUNCH:-}" ]]; then
-        info "HOARDER_NO_RELAUNCH=1 — the running Hoarder keeps the old build until you quit it (⌃⇧q)"
+        info "HOARDER_NO_RELAUNCH=1 — the running Hoarder keeps the old build until you run: hoarder daemon restart"
         return
     fi
     echo
@@ -183,10 +183,12 @@ relaunch_running_app() {
         pkill -KILL -x hoarder 2>/dev/null || true
         sleep 0.5
     fi
+    # 2.9.0+: opening the bare .app opens the Settings window, so name the
+    # daemon role explicitly.
     if [[ "$IS_MAC" == "1" && -d "$APP" && "${HOARDER_SKIP_MACAPP:-0}" != "1" ]]; then
-        open -a "$APP" && ok "relaunched $APP"
+        open -a "$APP" --args daemon && ok "relaunched $APP (daemon)"
     else
-        nohup "$BIN_DIR/hoarder" >/dev/null 2>&1 &
+        nohup "$BIN_DIR/hoarder" daemon >/dev/null 2>&1 &
         disown 2>/dev/null || true
         ok "relaunched $BIN_DIR/hoarder in the background"
     fi
@@ -221,10 +223,10 @@ echo
 bold "Hoarder installed."
 path_hint
 
-if [[ "$IS_MAC" == "1" && -d "$APP" ]]; then
-    LAUNCH="open -a Hoarder        (or Spotlight → Hoarder)"
+if [[ "$IS_MAC" == "1" ]]; then
+    LAUNCH="hoarder daemon install   (starts it now, at login, and after a crash)"
 else
-    LAUNCH="hoarder &"
+    LAUNCH="hoarder daemon &"
 fi
 
 cat <<EOF
@@ -236,9 +238,10 @@ Next steps:
                             Accessibility permission (System Settings →
                             Privacy & Security → Accessibility). Grant it
                             once; it persists across upgrades.
-  - Open the panel:         ⌃⇧v  (or: hoarder show)   Settings: ⌃,  inside the panel
-  - Launch at login:        Settings → Startup → "Launch at login"
-  - Quit:                   Settings → Quit Hoarder (there is no tray icon)
+  - Open the panel:         ⌃⇧v  (or: hoarder show)
+  - Settings:               Spotlight → Hoarder, hoarder settings, or ⌃, in the panel
+  - Launch at login:        Settings → General → "Launch at login" (= hoarder daemon install)
+  - Stop:                   hoarder daemon stop, or Settings → Daemon → Quit daemon
 
 Keybinds (full reference: docs/USER_GUIDE.md):
   ⌃⇧v        toggle panel          ⌃⇧1..9   paste slot N directly

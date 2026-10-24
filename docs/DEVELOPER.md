@@ -6,7 +6,11 @@ bit us on the way here.
 ## Architecture at a glance
 
 ```
-  hoarder copy|paste|ls|rm|pin|clear|show|status   (cli.rs, client role)
+  launchd ── ~/Library/LaunchAgents/Hoarder.plist (KeepAlive) ── runs `hoarder daemon`
+     ▲          (launchagent.rs: install / bootstrap / bootout / kickstart / print)
+     │
+  hoarder copy|paste|ls|rm|pin|clear|show|status|daemon …   (cli.rs, client role)
+  hoarder settings  (settings_app.rs: own eframe process, Regular policy, Dock icon)
                        │  newline-delimited JSON, one request per
                        │  connection (ipc.rs: Request / Response)
                        ▼
@@ -14,9 +18,11 @@ bit us on the way here.
                        │
 ┌──────────────────────┴─────────────────────────────────┐
 │ hoarder daemon                (no tray, no Dock icon)  │
-│  ipc server thread ── store::* directly; Show/Settings │
-│                       via main::dispatch_external;     │
-│                       Reload → config + hotkeys        │
+│  ipc server thread ── store::* directly; Show via      │
+│                       main::dispatch_external;         │
+│                       ShowSettings spawns `hoarder     │
+│                       settings`; Reload →              │
+│                       main::reload_config              │
 │ winit event loop (via eframe), main thread             │
 │  ├─ one egui viewport "Hoarder panel": frameless,      │
 │  │   transparent, AXFloatingWindow subrole, floating   │
@@ -70,17 +76,59 @@ when something asks for one. The hotkey listener thread (blocking on the
 top of the frame and shows/hides the viewport with `ViewportCommand`s.
 While visible it asks for a repaint every 250 ms to pick up clipboard
 and config changes. There is no tray icon (2.8.0): the panel opens with
-the hotkey or `hoarder show`, Settings with `Ctrl+,` inside it.
+the hotkey or `hoarder show`. Settings (2.9.0) is a separate process,
+`hoarder settings`: opening Hoarder.app, `Ctrl+,` in the panel and the
+`ShowSettings` request all start it.
+
+### Role selection (a bare `hoarder`)
+
+`cli::role` (pure; `cli::Launch::detect` gathers its inputs, and only
+for a bare invocation) decides what `hoarder` with no command does:
+
+1. `__CFBundleIdentifier == cli::BUNDLE_ID` (`com.dhishumb.hoarder`;
+   LaunchServices sets it to the launched app's id, while a shell
+   inherits its *terminal's* id) or a `-psn_…` argument → **Settings**
+   (Finder, Spotlight, Dock);
+2. stdin is a FIFO or a regular file → **copy** it (`echo hi | hoarder`);
+3. the daemon socket exists → **show** the panel; if `show` then finds
+   nobody (a stale socket after `kill -9`), `main` runs the daemon;
+4. otherwise → run the **daemon**, so a bare `hoarder` works on a fresh
+   machine.
+
+The LaunchAgent always passes `daemon` explicitly. Processes we spawn
+(`launchagent::spawn_detached`: Settings from the daemon, a daemon from
+Settings) drop `__CFBundleIdentifier` and `XPC_SERVICE_NAME` and get
+their own process group, so they pick their role from their arguments,
+never believe they are the agent's job, and survive launchd stopping
+the job (which signals its process group).
+
+### LaunchAgent label and scratch homes
+
+The real agent is label `Hoarder`, plist
+`~/Library/LaunchAgents/Hoarder.plist`. With `$HOARDER_HOME` set the
+label is `Hoarder.scratch-<8 hex of FNV-1a(HOARDER_HOME)>`
+(`launchagent::label_for`, stable across builds), the plist sits next
+to the real one under that name, and it carries `EnvironmentVariables`
+`HOARDER_HOME` (and `HOARDER_ISOLATED` when the installer had it), so
+the scratch job runs against the scratch data dir. `hoarder daemon
+install|start|stop|restart|uninstall` and Settings → Launch at login act
+on that label, so they can be tested without touching the user's agent;
+a scratch daemon never installs or loads an agent on its own
+(`sync_on_startup` is skipped). Always `hoarder daemon uninstall` a
+scratch agent when done. An isolated daemon also never shows the
+Accessibility prompt (it only checks), since a launchd-run scratch
+binary is not trusted and the prompt would land in front of the user.
 
 ## Module map (`src/`)
 
 | File             | Responsibility                                                                                |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, eframe launch, `Event`) or a client command; `Hotkeys` (one manager for the run, `apply` unregisters everything and registers a config's shortcuts, id → event table read by the listener thread), `reload_hotkeys`; `dispatch_external` for the socket server |
-| `cli.rs`         | Hand-rolled argument parsing (`parse`, pure) and the client side of `copy/paste/ls/rm/pin/clear/show/status`; bare `hoarder` copies stdin when it is a pipe or file, else runs the daemon |
+| `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, eframe launch, `Event`), the Settings window, or a client command; `Hotkeys` (one manager for the run, `apply` unregisters everything and registers a config's shortcuts, id → event table read by the listener thread), `reload_hotkeys`; `reload_config` (IPC `Reload`: re-read config.json, log the changed fields, re-register hotkeys if they changed, apply a lower history size, honour persist-off); `open_settings`; `dispatch_external` for the socket server |
+| `cli.rs`         | Hand-rolled argument parsing (`parse`, pure), role selection for a bare `hoarder` (`role`, `Launch`, `BUNDLE_ID`), and the client side of `copy/paste/ls/rm/pin/clear/show/status/daemon …`; `agent_summary` / `restarts_summary` for `status` and Settings |
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` for clients; Windows stubs return "unsupported" |
 | `app.rs`         | `HoarderApp`: the centred panel (44 pt header, 36 pt rows, 24 pt footer), show/hide, resize-to-content, keyboard handling, the all/pinned/secrets list, paste flow; `rows_on_show` for the native show path |
-| `settings.rs`    | The Settings view inside the panel (egui widgets, saves as you type; hotkey edits re-register on leaving the field) |
+| `settings.rs`    | The Settings sections General / Capture / Hotkeys / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
+| `settings_app.rs`| `hoarder settings`: the `Hoarder Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
 | `color.rs`       | CSS-ish color string parser for the custom theme                                              |
 | `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`), JSON I/O    |
@@ -88,7 +136,7 @@ the hotkey or `hoarder show`, Settings with `Ctrl+,` inside it.
 | `secrets.rs`     | `SecretRef`, keyring-core store init, per-id keychain CRUD, encrypted metadata I/O            |
 | `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write (`set_text` / `set_image` / `set_files`) + synthesized `Cmd/Ctrl+v` via `enigo` when `paste_on_select` is on and Accessibility is trusted (else copy + focus hand-back); `put_on_clipboard` writes an item with capture suppressed |
 | `focus.rs`       | Remember the frontmost app before the panel takes focus; re-activate it before pasting (macOS + Windows) |
-| `autostart.rs`   | Writes/loads `~/Library/LaunchAgents/Hoarder.plist` (KeepAlive) via `launchctl`; reconciles it with `config.autostart` on launch; unloads it before Quit. macOS only, "unsupported" elsewhere |
+| `launchagent.rs` | The LaunchAgent: `plist_xml` (pure), `label` (scratch label under `$HOARDER_HOME`), `install` / `uninstall` / `is_installed` / `is_loaded` / `status` (`launchctl print`, parsed by `parse_print`) / `start` (bootstrap or kickstart) / `stop` (bootout) / `restart` (kickstart -k); `sync_on_startup` (reconcile with `config.autostart`), `before_quit`; the `control_start/stop/restart` used by `hoarder daemon …` and Settings; `spawn_detached`. macOS only, "unsupported" elsewhere |
 | `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.hoarder/hoarder.log`, appended, rotated to `.1` past 1 MiB, every line timestamped to the ms; `flush()` before `_exit`/abort |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the JSON files; key in `~/.hoarder/.key` (0600)                   |
 | `paths.rs`       | All persistence paths under `~/.hoarder/` (`$HOARDER_HOME` overrides), `blobs/`, the socket name; `atomic_write` (tmp → fsync → rename); legacy migration from `Application Support` |
@@ -185,10 +233,11 @@ cdhash and change every build. See gotcha #7.
 
 ### Command line path
 
-1. `main` parses the arguments (`cli::parse`, pure). `daemon` (or no
-   arguments with a terminal or `/dev/null` on stdin) runs the daemon;
-   everything else is a client and exits with its status (usage error 2,
-   failure 1).
+1. `main` parses the arguments (`cli::parse`, pure; a bare `hoarder`
+   goes through `cli::role`, see above). `daemon` runs the daemon,
+   `settings` the Settings window; everything else is a client and
+   exits with its status (usage error 2, failure 1; a client that
+   writes into a closed pipe dies of SIGPIPE quietly, like `cat`).
 2. The client connects to `hoarder.sock`, writes one JSON `Request` line,
    half-closes, and reads one `Response` line. A missing socket or a
    refused connection is "daemon not running".
@@ -196,9 +245,11 @@ cdhash and change every build. See gotcha #7.
    (30 s I/O timeout, request size capped from the config), and answers
    from `store` directly. `Copy` stores through `push(…, explicit)`
    (recorded even while paused) and then `paste::put_on_clipboard`
-   writes it with capture suppressed. `Show`/`ShowSettings` go through
-   `main::dispatch_external` → `dispatch`, the same path as the hotkeys.
-   `Quit` answers, then calls `quit_now`.
+   writes it with capture suppressed. `Show` goes through
+   `main::dispatch_external` → `dispatch`, the same path as the hotkeys;
+   `ShowSettings` spawns `hoarder settings` (and hides a visible panel).
+   `Reload` calls `main::reload_config`. `Quit` answers, then calls
+   `quit_now`.
 4. The socket is bound as `.sock.tmp`, chmodded 0600 and renamed to
    `hoarder.sock`, so it is never reachable with wider permissions; a
    stale socket from a killed daemon is removed first (the daemon holds
@@ -296,21 +347,34 @@ cdhash and change every build. See gotcha #7.
   don't have it are treated as legacy plaintext-JSON and silently migrated
   on first load (the next `save_*` call rewrites them encrypted).
 
-### Settings as a view
+### The panel's bands
 
-The panel hosts two views in one viewport, switched by `View`.
-`View::List` draws three fixed bands — the 44 pt header (search field,
+The panel draws three fixed bands — the 44 pt header (search field,
 `ALL · PINNED · SECRETS`), the list (36 pt rows, `item_spacing.y = 0`),
 the 24 pt footer (key hints or the Accessibility hint) — each in its own
-`UiBuilder::max_rect`, so the window height is exactly `panel_height(rows)`;
-`View::Settings` draws `settings::Panel` over the whole frame at the full
-`panel_rows` height. A hotkey field reports `Action::HotkeysChanged` when
-it loses focus after an edit (and a pending edit is applied when Settings
-closes); the app then calls `main::reload_hotkeys`. Keyboard shortcuts are consumed at the top of the frame
-with `InputState::consume_key` so the search `TextEdit` never sees them
-(`lock_focus(true)` keeps `Tab` from moving egui focus). The search box
-re-takes focus whenever nothing else has it. Slot hotkeys are not
-labelled in the UI; `Snapshot::nth` defines their order.
+`UiBuilder::max_rect`, so the window height is exactly
+`panel_height(rows)`. Keyboard shortcuts are consumed at the top of the
+frame with `InputState::consume_key` so the search `TextEdit` never sees
+them (`lock_focus(true)` keeps `Tab` from moving egui focus). The search
+box re-takes focus whenever nothing else has it. Slot hotkeys are not
+labelled in the UI; `Snapshot::nth` defines their order. `Ctrl+,` hides
+the panel and calls `main::open_settings` (until 2.9.0 Settings was a
+second view inside this viewport).
+
+### Settings as an app
+
+`settings_app::run` takes `settings.lock` (a second copy reads the pid
+in it, activates that app and exits), loads the config, and opens a
+normal eframe window: decorated, resizable, `Hoarder Settings`, 520×620,
+and switches the process to the Regular activation policy so it gets a
+Dock icon (the bundle's `LSUIElement` starts it as Accessory). It never
+calls `platform::configure_window`, so it reports `AXStandardWindow` and
+tilers tile it, unlike the panel. Edits go through `config::update`
+(atomic save) and a `Reload` request; the daemon's `reload_config` logs
+`config reloaded (<changed keys>)`. A poll thread refreshes the Daemon
+section every 2 s (`Status` over the socket, `launchctl print`, the
+log's start count) so the UI thread never blocks on either; buttons run
+`launchagent::control_*` on a worker thread.
 
 ## Gotchas, in the order we hit them
 
@@ -407,12 +471,16 @@ labelled in the UI; `Snapshot::nth` defines their order.
     2026-10-23: a `KeepAlive` job that exits 0 is started again every
     `ThrottleInterval` (5 s). Hence: a LaunchAgent copy that loses the
     instance lock waits on it instead of exiting; `quit_now` calls
-    `autostart::before_quit`, which boots the agent out first; and a copy
-    that *is* the job never boots itself out from the Settings toggle
-    (`launchctl bootout` would kill it) — the plist change applies at the
-    next login. Before 2.6.0 the `auto-launch` crate wrote the same
-    `Hoarder.plist` without `KeepAlive`; `sync_on_startup` rewrites it.
-    With `HOARDER_HOME` set, the LaunchAgent is never touched.
+    `launchagent::before_quit`, which boots the agent out first;
+    `hoarder daemon stop` and Settings → Quit daemon boot it out before
+    asking the daemon to quit; a copy that *is* the job never boots
+    itself out on install / uninstall (`launchctl bootout` would kill
+    it) — the plist change applies at the next login; and Settings →
+    Launch at login off only removes the plist, leaving a running job
+    alone until logout. Before 2.6.0 the `auto-launch` crate wrote the
+    same `Hoarder.plist` without `KeepAlive`; `sync_on_startup` rewrites
+    it. With `HOARDER_HOME` set, only the scratch label is ever touched
+    (see "LaunchAgent label and scratch homes").
 
 13. **A Unix socket path is at most 103 bytes** (macOS `sun_path`).
     A deep `$HOARDER_HOME` (a sandbox's scratch dir, for instance) makes
@@ -460,9 +528,12 @@ A typical mini-flow:
    `save_items()` (and `secrets::save_metadata` for secrets), which
    write through the `crypto` layer. If the CLI needs it, add a
    `Request` variant in `ipc.rs` and a subcommand in `cli.rs`.
-3. If it has UI, add it to `app.rs` (`draw_header` / `draw_list`) or the
-   settings panel in `settings.rs`. Settings widgets mutate the cached
-   `Config` and call `config::update` in the same frame.
+3. If it has UI, add it to `app.rs` (`draw_header` / `draw_list`) or a
+   section in `settings.rs`. Settings widgets mutate the window's cached
+   `Config`, call `config::update` in the same frame and mark
+   `Edits::saved`; the window then sends `Reload`. If the daemon must do
+   more than read the new value where it uses it, add that to
+   `main::reload_config`.
 4. If it has a keyboard shortcut, add a `consume_key` arm to
    `HoarderApp::handle_keys`. Consume it there — if the `TextEdit` sees
    the key first it will eat it.
@@ -483,8 +554,14 @@ clipboard-rs's PNG re-encode that image suppression relies on, the `crypto` AEAD
 detection, `paths::atomic_write` (no `.tmp` left; a simulated kill
 between tmp write and rename leaves the old file decryptable), the log
 sink (append, rotation at 1 MiB + 1 byte, timestamp on every line), the
-LaunchAgent plist (keys, escaping, `plutil -lint`), the color parser and
-the hotkey spelling normalizer. Tests write only to
+LaunchAgent plist (keys, escaping, `plutil -lint`, the real agent's
+plist byte-identical to 2.7–2.8, the scratch label and its
+`EnvironmentVariables`), the `launchctl print` parser on captured
+samples, role selection for a bare `hoarder` (our bundle id, another
+app's bundle id, `-psn_`, piped stdin, with and without a daemon
+socket), `daemon start|stop|…` parsing, the log's start counter, the
+config's changed-field list, the color parser and the hotkey spelling
+normalizer. Tests write only to
 `$TMPDIR/hoarder-test-*`. The panel placement (`center_panel_origin`
 for a 2560×1440 monitor at (3432, −163)), the row clamp, the config
 defaults / clamps / legacy-key cleanup and the capture priority are unit
@@ -506,8 +583,17 @@ keychain is manual:
 - Toggle theme switch — panel recolors live without restart
 - Hotkey on a second monitor / another Space — panel appears centred there
 - With tatami running: the subrole / `list-windows` check in gotcha 15
-- Change the toggle hotkey in Settings, leave the field — the log shows
-  every shortcut unregistered and registered again; the new chord works
+- Change the toggle hotkey in Settings, leave the field — the daemon log
+  shows `config reloaded (toggle_hotkey)` and every shortcut unregistered
+  and registered again; the new chord works
+- `hoarder settings` (scratch `HOARDER_HOME`): `osascript -e 'tell
+  application "System Events" to tell (first process whose unix id is
+  <pid>) to get {name, subrole} of every window'` says `Hoarder
+  Settings, AXStandardWindow`; `tatami list-windows --json` lists it as
+  `tiled`; the Dock shows it while open
+- Scratch agent: `HOARDER_HOME=<scratch> hoarder daemon install`, then
+  `restart`, `kill -9` (back within 5 s), `stop` (stays down), `start`,
+  `uninstall`; `launchctl list | grep scratch` is empty afterwards
 - Verify `~/.hoarder/history.json` is binary (`xxd` shows `HRDR1\0`)
 - `grep -c <known-text>` in `~/.hoarder/*.json` returns 0
 
@@ -516,7 +602,9 @@ keychain is manual:
 `HOARDER_HOME` and `HOARDER_ISOLATED=1`, then `copy` (stdin text, an
 image file, two files), `paste` (byte-identical PNG), `ls`, `kill -9`,
 restart, checks all three items and that `items.json` decrypts, then
-`status`, `pin`, `clear`, `rm`.
+`status` (including the scratch agent line and `restarts since …: 2`),
+a raw `Reload` after editing `config.json` (the log names
+`panel_rows`), `pin`, `clear`, `rm`.
 
 Windows is type-checked from macOS with
 `cargo check --release --target x86_64-pc-windows-gnu`; running it needs a

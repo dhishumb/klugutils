@@ -59,8 +59,12 @@ no Dock icon, no menu-bar icon and no Cmd-Tab entry, and persists history
 - **Command line** — `hoarder copy` / `paste` / `ls` / `rm` / `pin` /
   `clear` / `show` / `status`, in the spirit of `pbcopy`/`xclip`:
   `echo hi | hoarder`, `hoarder paste -n 2`, `hoarder copy --image
-  shot.png`, `hoarder copy *.pdf`. The CLI talks to the running Hoarder
-  over a private Unix socket (macOS; not yet on Windows).
+  shot.png`, `hoarder copy *.pdf`. A bare `hoarder` in a terminal opens
+  the panel. The CLI talks to the running daemon over a private Unix
+  socket (macOS; not yet on Windows).
+- **Supervised daemon** — `hoarder daemon install` writes a LaunchAgent
+  that starts the daemon at login and restarts it within 5 s if it ever
+  exits; `hoarder daemon start|stop|restart|uninstall|status` control it.
 - **Search-as-you-type** filtering with `↑↓` navigation and `Enter` to
   paste.
 - **Three tabs** — `ALL` (every item, pinned ones marked), `PINNED`,
@@ -70,9 +74,12 @@ no Dock icon, no menu-bar icon and no Cmd-Tab entry, and persists history
 - **Secrets** — `Ctrl+e` moves a clip out of history into the OS keychain
   (macOS Keychain, Windows Credential Manager). Values are fetched on
   demand, never persisted in plaintext.
-- **Settings inside the panel** — `Ctrl+,` swaps the panel to settings
-  (theme, colors, panel width and rows, history size, hotkeys, autostart,
-  capture pause, password-manager skip). Hotkey changes apply at once.
+- **Settings is an app** — open Hoarder from Spotlight (or run
+  `hoarder settings`, or press `Ctrl+,` in the panel) for a normal
+  window with a Dock icon while it is open: launch at login, paste on
+  select, capture limits, hotkeys, theme, panel size, and the daemon's
+  status with Restart / Quit / Open log. Every change applies to the
+  running daemon at once, hotkeys included.
 - **OS-aware light/dark theme**, or custom colors.
 - **Sensitive-clipboard skip** (macOS) — payloads tagged with
   `org.nspasteboard.ConcealedType`, `TransientType`, etc. (1Password,
@@ -104,9 +111,11 @@ cd hoarder
 
 `install.sh` builds the release binary, installs it to `~/.local/bin/hoarder`
 (`PREFIX=/usr/local` to change that), and on macOS builds
-`/Applications/Hoarder.app` — `LSUIElement=true`, so there is no Dock-icon
-flash, no Cmd-Tab entry and no menu-bar icon. Launch it from Spotlight
-or with `open -a Hoarder`.
+`/Applications/Hoarder.app`. Opening Hoarder.app (Spotlight, Finder,
+`open -a Hoarder`) opens the **Settings window**; the clipboard daemon
+itself runs in the background with no Dock icon, no Cmd-Tab entry and no
+menu-bar icon (the bundle is `LSUIElement=true`; only the Settings window
+switches itself to a regular app while it is open).
 
 On macOS the installer also signs both with a local self-signed certificate
 (`hoarder-codesign`, created on the first run with one password prompt).
@@ -129,11 +138,13 @@ cargo build --release
 .\target\release\hoarder.exe
 ```
 
-Hoarder runs in the background with no tray icon; `Ctrl+Shift+v` opens
-the panel and `Ctrl+,` inside it opens Settings. Launch at login is not
-supported on Windows in this build, and neither is the command line
-(the `hoarder` subcommands say "unsupported"; a named-pipe transport is
-planned). All `Cmd` shortcuts in the docs are `Ctrl` on Windows.
+Run `hoarder.exe daemon`: it stays in the background with no tray icon;
+`Ctrl+Shift+v` opens the panel and `Ctrl+,` inside it opens the Settings
+window (`hoarder.exe settings`). Launch at login and `hoarder daemon
+start|stop|install|…` are not supported on Windows in this build, and
+neither is the command line (the `hoarder` subcommands say
+"unsupported"; a named-pipe transport is planned). All `Cmd` shortcuts
+in the docs are `Ctrl` on Windows.
 
 ### Upgrading
 
@@ -171,7 +182,8 @@ signature: it opens, but their Accessibility grant won't persist across
 ## First-time setup
 
 ```bash
-open -a Hoarder     # or: hoarder &
+hoarder daemon install   # start now, at every login, and after any crash
+# or, without the LaunchAgent: hoarder daemon start
 ```
 
 1. **Grant Accessibility permission** when macOS prompts at launch
@@ -184,18 +196,22 @@ open -a Hoarder     # or: hoarder &
 3. Copy some text, hit `⌃⇧v` again, arrow-down to it, **`⏎`** — it is
    pasted into the app you were in.
 
-There is no menu-bar or tray icon. Settings lives inside the panel:
-**`⌃⇧v`** (or `hoarder show`), then **`⌃,`**. To quit, use Settings →
-Quit Hoarder.
+There is no menu-bar or tray icon. Settings is its own window: open
+Hoarder from Spotlight, run `hoarder settings`, or press **`⌃,`** in the
+panel. To stop the daemon, use Settings → Daemon → Quit daemon or
+`hoarder daemon stop` (both unload the LaunchAgent first, so launchd
+does not restart it; it comes back at the next login).
 
-To start automatically on login: open Settings → Startup → "Launch at
-login".
+To start automatically on login: Settings → General → "Launch at login"
+(the same as `hoarder daemon install`).
 
 ### Tiling window managers
 
 The panel reports the `AXFloatingWindow` subrole, so tatami, yabai and
 AeroSpace skip it without any configuration. If you want a belt-and-braces
-rule anyway, match the panel by its title (`Hoarder panel`) only:
+rule anyway, match the panel by its title (`Hoarder panel`) only. The
+Settings window (`Hoarder Settings`) is a normal app window and is tiled
+like one.
 
 ```toml
 # tatami config.toml
@@ -218,6 +234,11 @@ Everything lives under `~/.hoarder/`:
 | `.key`           | 32-byte XChaCha20-Poly1305 key, mode `0600`       | —          |
 | `hoarder.lock`   | Single-instance lock (empty)                      | —          |
 | `hoarder.sock`   | The command line's socket to the running Hoarder, mode `0600` | — |
+| `hoarder.log`    | The daemon's log (appended, rotated at 1 MiB); `hoarder status` counts restarts in it | — |
+| `settings.lock`  | Keeps the Settings window to one at a time (holds its pid) | — |
+
+The LaunchAgent is `~/Library/LaunchAgents/Hoarder.plist` (label
+`Hoarder`), written by `hoarder daemon install` or Launch at login.
 
 Before 2.7.0 history and pins lived in `history.json` and
 `permanent.json`; 2.7.0 converts them into `items.json` on its first
@@ -239,7 +260,7 @@ stay small:
 
 - History is bounded two ways: `history_size` items (default 100, max
   1000) × `max_entry_bytes` per item (default 1 MiB; Settings → Capture →
-  *Max item size*). Oversized copies are skipped, not truncated.
+  *Text cap*). Oversized copies are skipped, not truncated.
 - Copying something already in history moves it to the top instead of
   adding a duplicate.
 - Entry text is reference-counted, so the UI's filtering and rendering

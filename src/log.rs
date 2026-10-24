@@ -309,11 +309,71 @@ mod imp {
     }
 }
 
+/// Daemon starts recorded in the current log file, for `hoarder status`
+/// and the Settings window: when the file begins, how many
+/// `hoarder: starting` lines it holds, and the last one's time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Starts {
+    /// Timestamp of the file's first line.
+    pub log_start: Option<String>,
+    pub count: usize,
+    pub last: Option<String>,
+}
+
+/// The line marker `main::run_daemon` logs on every start.
+pub const START_MARKER: &str = "hoarder: starting (";
+
+/// The `YYYY-MM-DD HH:MM:SS.mmm` prefix of a log line, if it has one.
+fn line_timestamp(line: &str) -> Option<&str> {
+    let ts = line.get(..23)?;
+    let b = ts.as_bytes();
+    (b[0].is_ascii_digit() && b[4] == b'-' && b[10] == b' ' && b[19] == b'.').then_some(ts)
+}
+
+/// Pure part of `starts`.
+pub fn starts_in(text: &str) -> Starts {
+    let mut s = Starts::default();
+    for line in text.lines() {
+        if s.log_start.is_none() {
+            s.log_start = line_timestamp(line).map(str::to_string);
+        }
+        if line.contains(START_MARKER) {
+            s.count += 1;
+            s.last = line_timestamp(line).map(str::to_string);
+        }
+    }
+    s
+}
+
+/// `starts_in` over `~/.hoarder/hoarder.log`; None when there is no log.
+pub fn starts() -> Option<Starts> {
+    let path = crate::paths::file(FILE_NAME)?;
+    let bytes = fs::read(path).ok()?;
+    Some(starts_in(&String::from_utf8_lossy(&bytes)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const TS: &str = "2026-10-23 12:34:56.789";
+
+    #[test]
+    fn starts_are_counted_from_the_log() {
+        let log = "2026-10-20 09:00:00.001 hoarder: starting (build 2.8.0, pid 1)\n\
+                   2026-10-20 09:00:00.010 hoarder: ipc: listening on /x\n\
+                   a continuation line without a timestamp\n\
+                   2026-10-22 17:30:12.345 hoarder: starting (build 2.9.0, pid 2)\n";
+        assert_eq!(
+            starts_in(log),
+            Starts {
+                log_start: Some("2026-10-20 09:00:00.001".into()),
+                count: 2,
+                last: Some("2026-10-22 17:30:12.345".into()),
+            }
+        );
+        assert_eq!(starts_in(""), Starts::default());
+    }
 
     fn fixed() -> impl FnMut() -> String {
         || TS.to_string()

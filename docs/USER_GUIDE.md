@@ -17,9 +17,9 @@ It has three parts:
   esc`.
 
 The panel is as tall as the rows it shows: it shrinks while you type and
-fewer items match, and grows up to **Rows** (Settings → Layout, default
-8) before the list scrolls. Width is Settings → Layout → **Width**
-(default 640).
+fewer items match, and grows up to **Panel rows** (Settings →
+Appearance, default 8) before the list scrolls. Width is Settings →
+Appearance → **Panel width** (default 640).
 
 - **All** tab — every item, newest first; pinned items are marked with a
   dot. Each row is one line; newlines collapse to spaces and long text
@@ -58,7 +58,7 @@ press `⌘v` yourself, or click the footer to open the right System
 Settings pane. The footer goes back to the key hints the next time the
 panel opens after the grant.
 
-If you'd rather always paste yourself, turn off **Settings → Paste →
+If you'd rather always paste yourself, turn off **Settings → General →
 "Paste on select"**.
 
 ## Keybinds
@@ -85,7 +85,7 @@ If you'd rather always paste yourself, turn off **Settings → Paste →
 | `Ctrl+1`..`Ctrl+9`| Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)    |
 | `Ctrl+e`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Ctrl+Backspace` | Delete the highlighted clip, pinned item or secret (also `Ctrl+Forward-Delete`) |
-| `Ctrl+,`         | Switch the panel to Settings (`Esc` or Done goes back)                  |
+| `Ctrl+,`         | Close the panel and open the Settings window                            |
 
 ### Naming (after `Ctrl+l`)
 
@@ -117,15 +117,18 @@ unbind. On an unpinned item (All tab) `Ctrl+N` pins it first.
 ### No tray icon
 
 Since 2.8.0 Hoarder has no menu-bar or tray icon. Open the panel with
-`Ctrl+Shift+v` or `hoarder show`; Settings is `Ctrl+,` inside it; quit
-with Settings → Quit Hoarder.
+`Ctrl+Shift+v`, `hoarder show` or a bare `hoarder` in a terminal. Open
+Settings from Spotlight (Hoarder), with `hoarder settings`, or with
+`Ctrl+,` in the panel. Stop the daemon with Settings → Daemon → Quit
+daemon or `hoarder daemon stop`.
 
 ## Command line
 
 The `hoarder` binary is also a client for the running Hoarder. It talks
 to it over `~/.hoarder/hoarder.sock` (owner-only); it never reads the
-store files itself. If Hoarder is not running every command says
-`daemon not running; start it with hoarder daemon` and exits 1.
+store files itself. If the daemon is not running every command says
+`daemon not running; start it with hoarder daemon` and exits 1
+(`hoarder daemon start` starts it in the background).
 
 | Command | What it does |
 | --- | --- |
@@ -142,16 +145,26 @@ store files itself. If Hoarder is not running every command says
 | `hoarder pin N` | Pin or unpin item N. |
 | `hoarder clear` | Remove every unpinned item. Pinned items and secrets stay. |
 | `hoarder show` | Open the panel. |
-| `hoarder status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version. |
-| `hoarder daemon` | Run Hoarder itself (what the login item and Finder start). |
+| `hoarder status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <first log line>: N` (daemon starts in the current `hoarder.log`). Without a daemon it prints `not running` and the agent lines, and exits 1. |
+| `hoarder settings` | Open the Settings window (what opening Hoarder.app does). |
+| `hoarder daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
+| `hoarder daemon install` | Write `~/Library/LaunchAgents/Hoarder.plist` and load it: the daemon starts now, at every login, and within 5 s of any exit. Same as Settings → Launch at login. |
+| `hoarder daemon uninstall` | Unload the agent (stopping the daemon it runs) and remove the plist. |
+| `hoarder daemon start` | Start the daemon: through the agent when it is installed, otherwise in the background without supervision. |
+| `hoarder daemon stop` | Unload the agent (so launchd does not restart it), then ask a daemon that still answers to quit. The agent loads again at the next login. |
+| `hoarder daemon restart` | `launchctl kickstart -k` the agent; without one, quit and start again. |
+| `hoarder daemon status` | The agent's state (installed, loaded, pid, runs, last exit), its plist path, and whether a daemon answers. |
 
 Item numbers are positions in the list `hoarder ls` prints, which holds
 pinned and unpinned items newest first. Secrets are never reachable from
 the command line. Kinds: `¶` text, `▣` image, `▤` files. A wrong option
 prints the usage and exits 2; any other failure exits 1.
 
-`hoarder` with no arguments and nothing piped in starts Hoarder, as
-before. A `hoarder copy` is recorded even while capture is paused (you
+`hoarder` with no arguments picks what to do: launched by Finder,
+Spotlight or the Dock it opens Settings; with something piped in it
+copies it; in a terminal it opens the panel, or, when no daemon is
+running yet, runs the daemon (so a bare `hoarder` works on a fresh
+machine). A `hoarder copy` is recorded even while capture is paused (you
 asked for it explicitly), and is not recorded a second time when it
 lands on the clipboard. The command line is macOS-only for now.
 
@@ -210,83 +223,110 @@ focused app.
 `Ctrl+Backspace` (or `Ctrl+Forward-Delete`) on a highlighted Secret removes
 both the keychain entry and the metadata.
 
-## Settings (inside the panel, `Ctrl+,`)
+## Settings
 
-### Appearance
+Settings is its own window, **Hoarder Settings**: open Hoarder from
+Spotlight or Finder, run `hoarder settings`, or press `Ctrl+,` in the
+panel. While it is open Hoarder has a Dock icon (the daemon itself never
+does), and a tiling window manager tiles the window like any other.
+Only one opens at a time; opening it again brings the open one forward.
 
-- **Follow system theme** — on by default. The panel tracks the OS
-  Light/Dark mode in real time.
-- **Background** / **Text color** — only shown when "Follow system theme"
-  is off. Accept `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`
-  or a basic color name (`white`, `black`, `transparent`).
+Every change is saved to `~/.hoarder/config.json` at once and the
+running daemon re-reads it (a `Reload` request on its socket; the log
+says `config reloaded (<fields>)`). Theme, panel size, capture settings
+and hotkeys all apply without a restart. With no daemon running the
+window still edits `config.json`; the daemon reads it when it starts.
 
-### Layout
+### General
 
-- **Width (pt)** — panel width, 360 to 1200, default 640. Drag the
-  number or double-click it to type. Applied live.
-- **Rows** — the most rows the panel shows before the list scrolls, 3 to
-  20, default 8. With fewer matches the panel is shorter.
-
-(`popup_width`, `popup_height`, `margin_top`, `margin_right` and
-`quit_hotkey` from earlier versions are dropped from `config.json` on the
-first start of 2.8.0.)
-
-### Paste
-
+- **Launch at login** — installs `~/Library/LaunchAgents/Hoarder.plist`
+  (label `Hoarder`) and loads it with `launchctl`, like `hoarder daemon
+  install`: the daemon starts now, at every login, and launchd restarts
+  it within 5 s if it ever exits. Turning it off removes the plist; a
+  daemon launchd is running keeps running until you quit it or log out.
+  macOS only; on macOS Sequoia+ you'll see a background-item notice the
+  first time.
 - **Paste on select** — on by default. Selecting an item also sends the
   paste keystroke to the app you came from. Needs Accessibility on macOS;
   without it Hoarder copies only and the footer says so. Off: the item
   goes to the clipboard and you press `⌘v` yourself.
-
-### Capture
-
 - **Trim surrounding line breaks** — on by default. Newlines at the very
   start or end of a copied item are dropped (a whole-line selection in a
   terminal otherwise pastes with an extra Enter). Lines inside the item
   are kept. Applied when capturing and again when you select an item, so
   clips recorded before this setting existed are cleaned too.
-- **History size** — 1 to 1000. New cap is honored on the next capture.
-- **Max item size (KB)** — 1 KB to 64 MB, default 1024 KB. Larger copies
+
+### Capture
+
+- **History size** — 1 to 1000 unpinned items. Lowering it evicts the
+  oldest unpinned items at once.
+- **Text cap (KB)** — 1 KB to 64 MB, default 1024 KB. Larger text copies
   are not recorded (the clipboard itself is untouched). Together with
   History size this bounds how much memory Hoarder can hold. Lowering it
   also drops oversized items from the persisted history on the next
-  launch.
-- **Pause capture** — when on, the clipboard watcher discards everything.
-  Existing history is preserved. A dim `paused` shows next to the tabs.
-- **Persist history across restarts** — on by default. Turning off deletes
-  `history.json` immediately and keeps future captures in memory only.
+  start.
+- **Image cap (MB)** — 1 to 256, default 20. Images whose PNG is larger
+  are not recorded.
 - **Skip password-manager copies** — on by default. Hoarder reads the
   pasteboard's UTI list and drops any payload tagged
   `org.nspasteboard.ConcealedType`, `org.nspasteboard.TransientType`,
   `org.nspasteboard.AutoGeneratedType`,
   `com.agilebits.onepassword.concealed`, or `com.apple.is-sensitive`.
+- **Pause capture** — when on, the clipboard watcher discards everything.
+  Existing history is preserved. A dim `paused` shows next to the tabs.
+- **Keep history across restarts** — on by default. Turning it off
+  rewrites `items.json` with the pinned items only and keeps future
+  captures in memory.
 
-### Startup
+### Hotkeys
 
-- **Launch at login** — installs `~/Library/LaunchAgents/Hoarder.plist`
-  and loads it with `launchctl`. launchd also restarts Hoarder within 5 s
-  if it ever crashes. Settings → Quit Hoarder unloads it,
-  so quitting really quits until the next login. macOS only; on macOS
-  Sequoia+ you'll see a one-time background-item notice the first time.
-
-### Keybinds
-
-- **Toggle panel** — the global hotkey, default `Ctrl+Shift+v`. Format is
+- **Show panel** — the global hotkey, default `Ctrl+Shift+v`. Format is
   `global-hotkey`'s accelerator syntax: modifiers joined by `+`, ending
-  with the key — e.g. `CmdOrCtrl+Shift+v`, `CmdOrCtrl+Shift+v`, `Ctrl+Space`,
-  `Super+P`. `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
-- **Copy** — default `Ctrl+Shift+c`. Hoarder sends the OS copy keystroke
-  to the app you're in; plain `Ctrl+c` is deliberately not used because
-  it is the interrupt key in terminals.
+  with the key — e.g. `CmdOrCtrl+Shift+v`, `Ctrl+Space`, `Super+P`.
+  `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
+- **Copy chord** — default `Ctrl+Shift+c`. Hoarder sends the OS copy
+  keystroke to the app you're in; plain `Ctrl+c` is deliberately not
+  used because it is the interrupt key in terminals.
 - **Slot modifier** — the modifier(s) in front of `1`–`9` for the slot
-  hotkeys, default `Ctrl+Shift` (so `Ctrl+Shift+1` … `Ctrl+Shift+9`). `CmdOrCtrl+Shift` works too.
-There is no quit hotkey any more (2.8.0): quit with Settings → Quit
-Hoarder.
+  hotkeys, default `Ctrl+Shift` (so `Ctrl+Shift+1` … `Ctrl+Shift+9`).
+  `CmdOrCtrl+Shift` works too.
 
-Changes apply as soon as you leave the field (or close Settings): every
-global hotkey is unregistered and registered again from the new values,
-no restart needed. A `Reload` request on the socket does the same after
-re-reading `config.json`.
+A hotkey is applied when you leave its field or press Enter (a
+half-typed chord is never registered): the daemon unregisters every
+global hotkey and registers them again from the new values. There is no
+quit hotkey (2.8.0).
+
+### Appearance
+
+- **Follow system theme** — on by default. The panel tracks the OS
+  Light/Dark mode in real time.
+- **Background** / **Text colour** — used when "Follow system theme" is
+  off. Accept `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)` or
+  a basic color name (`white`, `black`, `transparent`).
+- **Panel width (pt)** — 360 to 1200, default 640. Drag the number or
+  click it to type.
+- **Panel rows** — the most rows the panel shows before the list
+  scrolls, 3 to 20, default 8. With fewer matches the panel is shorter.
+
+(`popup_width`, `popup_height`, `margin_top`, `margin_right` and
+`quit_hotkey` from earlier versions are dropped from `config.json` on the
+first start of 2.8.0.)
+
+### Daemon
+
+Whether the daemon answers (pid, uptime, version, item counts, whether
+its hotkeys registered), the LaunchAgent's state (`agent: installed,
+loaded, pid …`) and `restarts since <first log line>: N`, refreshed every
+2 s. **Restart daemon** (`launchctl kickstart -k` when the agent is
+loaded), **Quit daemon** (unloads the agent first, like `hoarder daemon
+stop`), **Open log** (`~/.hoarder/hoarder.log`). When it is not running:
+**Start daemon** (through the agent if installed, else a background
+`hoarder daemon`).
+
+### About
+
+Version, data directory, socket, config and log paths, and the
+LaunchAgent's label and plist path.
 
 ## Privacy & security
 
@@ -346,14 +386,14 @@ tccutil reset Accessibility com.dhishumb.hoarder
 ```
 
 then enable it again when the dialog appears. `~/.hoarder/hoarder.log`
-(written when Hoarder is launched from Finder or the login item; each
+(written by the daemon whenever its stderr is not a terminal; each
 line timestamped, kept across launches, rotated to `hoarder.log.1` past
 1 MiB) says `accessibility: trusted` or `NOT trusted` at startup, and
 records each paste attempt.
 
 **`hoarder` exits immediately with "another instance is already running".**
 That's the single-instance lock (`~/.hoarder/hoarder.lock`). Use the one
-that's running (⌃⇧v), or quit it first (Settings → Quit Hoarder).
+that's running (⌃⇧v), or stop it first (`hoarder daemon stop`).
 
 **A Keychain prompt appears when pasting a Secret after upgrading.** The
 secret was saved by an earlier build with a different code identity. Click

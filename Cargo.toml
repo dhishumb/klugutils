@@ -1,6 +1,6 @@
 [package]
 name = "hoarder"
-version = "2.8.0"
+version = "2.9.0"
 edition = "2024"
 build = "build.rs"
 description = "Keyboard-driven clipboard manager daemon with a centred panel and a CLI, for macOS and Windows, in Rust + egui"

@@ -3,8 +3,9 @@
 //! connection. Image bytes travel base64-encoded.
 //!
 //! The daemon runs `serve` on a thread; requests act on `store` directly,
-//! `Show`/`ShowSettings` go through `main::dispatch_external`. Clients call
-//! `request`. Windows: not implemented yet (named pipes are a follow-up);
+//! `Show`/`ShowSettings` go through `main::dispatch_external` (Settings
+//! is spawned as its own process), `Reload` through `main::reload_config`.
+//! Clients call `request`. Windows: not implemented yet (named pipes are a follow-up);
 //! both sides return "unsupported".
 
 use std::path::PathBuf;
@@ -40,7 +41,8 @@ pub enum Request {
     /// Remove every unpinned item.
     Clear,
     Status,
-    /// Re-read config.json and re-register the global hotkeys from it.
+    /// Re-read config.json and apply it (theme, panel size, capture
+    /// settings; hotkeys are re-registered when they changed).
     Reload,
     Quit,
 }
@@ -266,9 +268,7 @@ fn handle(req: Request) -> Response {
             }
         }
         Request::Reload => {
-            crate::config::reload();
-            eprintln!("hoarder: config reloaded");
-            crate::reload_hotkeys();
+            crate::reload_config();
             Response::Ok
         }
         // Answered (and flushed) by the connection handler before exiting.

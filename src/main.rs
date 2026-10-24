@@ -1,17 +1,18 @@
 mod app;
-mod autostart;
 mod cli;
 mod color;
 mod config;
 mod crypto;
 mod focus;
 mod ipc;
+mod launchagent;
 mod log;
 mod paste;
 mod paths;
 mod platform;
 mod secrets;
 mod settings;
+mod settings_app;
 mod store;
 
 use std::cell::RefCell;
@@ -42,11 +43,16 @@ pub enum Event {
 fn main() {
     // Parse first: the installer smoke-tests with `--version`, and no
     // client command may spin up a window, a clipboard watcher, or touch
-    // the store files. A bare `hoarder` reads stdin only when something is
-    // piped in.
+    // the store files. Only a bare `hoarder` looks at its surroundings
+    // (bundle id, stdin, the daemon socket) to pick a role (`cli::role`).
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let bare = args.iter().all(|a| a.starts_with("-psn_"));
-    let cmd = match cli::parse(&args, bare && cli::stdin_is_data()) {
+    let bare = cli::is_bare(&args);
+    let launch = if bare {
+        cli::Launch::detect()
+    } else {
+        cli::Launch::default()
+    };
+    let cmd = match cli::parse(&args, &launch) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("hoarder: {e}\n\n{}", cli::USAGE);
@@ -55,19 +61,51 @@ fn main() {
     };
     match cmd {
         cli::Command::Daemon => run_daemon(),
-        other => std::process::exit(cli::run(other)),
+        cli::Command::Settings => std::process::exit(settings_app::run()),
+        // A bare `hoarder` found a socket; if it is stale (the daemon was
+        // killed), become the daemon instead of failing.
+        cli::Command::Show if bare => match ipc::request(&ipc::Request::Show) {
+            Ok(ipc::Response::Ok) => {}
+            Err(e) if e == ipc::DAEMON_NOT_RUNNING => run_daemon(),
+            Ok(ipc::Response::Error(e)) | Err(e) => {
+                eprintln!("hoarder: {e}");
+                std::process::exit(1);
+            }
+            Ok(other) => {
+                eprintln!("hoarder: unexpected response from the daemon: {other:?}");
+                std::process::exit(1);
+            }
+        },
+        other => {
+            restore_sigpipe();
+            std::process::exit(cli::run(other))
+        }
+    }
+}
+
+/// A client writing to a closed pipe (`hoarder status | head -1`) should
+/// end quietly, as `ls` or `cat` do, instead of panicking in `println!`.
+/// Rust ignores SIGPIPE by default; clients only (the daemon writes to
+/// sockets whose peer may have gone and must survive that).
+fn restore_sigpipe() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: resetting a signal disposition to its default, before any
+    // threads that could be writing exist.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 }
 
 /// The long-lived process: store, clipboard watcher, socket server,
 /// hotkeys and the (usually hidden) panel. No tray icon: the panel opens
-/// with the hotkey or `hoarder show`, Settings with `Ctrl+,` inside it.
+/// with the hotkey or `hoarder show`; Settings is its own process
+/// (`hoarder settings`, `Ctrl+,` in the panel, or Hoarder.app).
 fn run_daemon() {
     install_panic_hook();
     // A copy started by our LaunchAgent must not exit when another copy
     // holds the lock: with KeepAlive, launchd would start it again every
     // 5 s. It waits and takes over if the other copy goes away.
-    if !acquire_instance_lock(autostart::launched_by_agent()) {
+    if !acquire_instance_lock(launchagent::launched_by_agent()) {
         eprintln!("hoarder: another instance is already running; exiting");
         return;
     }
@@ -85,7 +123,7 @@ fn run_daemon() {
     secrets::init();
     store::start_capture();
     ipc::serve();
-    autostart::sync_on_startup();
+    launchagent::sync_on_startup();
     // The synthesized paste keystroke needs the Accessibility grant. When
     // that mode is on, ask now (the system dialog) rather than silently
     // dropping the first paste.
@@ -93,7 +131,9 @@ fn run_daemon() {
         eprintln!(
             "hoarder: paste on select is off; items go to the clipboard, you press Cmd/Ctrl+v"
         );
-    } else if platform::accessibility_trusted(true) {
+    } else if platform::accessibility_trusted(!store::isolated()) {
+        // (A scratch, isolated daemon only checks: it must not put a
+        // system prompt in front of the user.)
         eprintln!("hoarder: accessibility: trusted");
     } else {
         eprintln!(
@@ -167,9 +207,17 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
             app::paste_slot_direct(n);
             return;
         }
-        Event::Toggle | Event::Show | Event::ShowSettings if !visible => {
+        Event::ShowSettings => {
+            open_settings();
+            if !visible {
+                return;
+            }
+            // Visible: the app hides the panel so the window is not
+            // behind it.
+        }
+        Event::Toggle | Event::Show if !visible => {
             let cfg = config::get();
-            let rows = app::rows_on_show(event == Event::ShowSettings, cfg.panel_rows);
+            let rows = app::rows_on_show(cfg.panel_rows);
             platform::present_window(cfg, rows);
         }
         _ => {}
@@ -183,14 +231,67 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
 /// them (the socket server). Set once the event loop is up.
 static UI: OnceLock<(mpsc::Sender<Event>, egui::Context)> = OnceLock::new();
 
-/// `dispatch` from the socket server (`hoarder show`).
+/// `dispatch` from the socket server (`hoarder show`). Settings needs no
+/// panel, so it works before the event loop is up too.
 pub fn dispatch_external(event: Event) -> ipc::Response {
     match UI.get() {
+        None if event == Event::ShowSettings => {
+            open_settings();
+            ipc::Response::Ok
+        }
         Some((tx, ctx)) => {
             dispatch(tx, ctx, event);
             ipc::Response::Ok
         }
         None => ipc::Response::Error("the panel is not ready yet; try again in a moment".into()),
+    }
+}
+
+/// Open the Settings window: `hoarder settings` as its own detached
+/// process (a Regular app with a Dock icon, decision 2). A second one
+/// brings the open window forward instead (`settings_app::run`).
+pub fn open_settings() {
+    match launchagent::spawn_detached(&["settings"]) {
+        Ok(pid) => eprintln!("hoarder: settings: opened (pid {pid})"),
+        Err(e) => eprintln!("hoarder: settings: could not open: {e}"),
+    }
+}
+
+/// IPC `Reload`: re-read config.json (another process — the Settings
+/// window — wrote it) and apply what changed. Most settings are read
+/// where they are used (capture caps, pause, paste on select, trim) and
+/// the panel re-reads theme and size through `config::generation`; the
+/// rest needs a nudge: hotkeys are re-registered, a lower history size
+/// evicts now, turning persistence off rewrites items.json.
+pub fn reload_config() {
+    let old = config::get();
+    let new = config::reload();
+    let changed = config::changed_fields(&old, &new);
+    eprintln!(
+        "hoarder: config reloaded ({})",
+        if changed.is_empty() {
+            "no changes".to_string()
+        } else {
+            changed.join(", ")
+        }
+    );
+    let hotkeys_changed = old.toggle_hotkey != new.toggle_hotkey
+        || old.copy_hotkey != new.copy_hotkey
+        || old.slot_modifier != new.slot_modifier;
+    // Also retry when registration had failed (another app held a chord).
+    // An isolated daemon has none to register.
+    if !store::isolated() && (hotkeys_changed || !hotkeys_ok()) {
+        reload_hotkeys();
+    }
+    if new.history_size < old.history_size {
+        store::apply_history_cap();
+    }
+    if old.persist_history && !new.persist_history {
+        store::clear_persisted_history();
+    }
+    if let Some((_, ctx)) = UI.get() {
+        // A visible panel picks up theme / size on its next frame.
+        ctx.request_repaint();
     }
 }
 
@@ -453,7 +554,7 @@ pub fn reload_hotkeys() {
 /// Terminate the process unconditionally.
 pub fn quit_now() -> ! {
     eprintln!("hoarder: quit_now");
-    autostart::before_quit();
+    launchagent::before_quit();
     log::flush();
     platform::exit_now()
 }

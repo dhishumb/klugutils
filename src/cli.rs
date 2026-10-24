@@ -11,8 +11,17 @@ use crate::ipc::{self, Request, Response, WireItem, WireKind};
 
 pub const USAGE: &str = "\
 Usage:
-  hoarder                       run the daemon (or, with data piped in, copy it)
-  hoarder daemon                run the daemon: clipboard watcher, hotkeys, panel
+  hoarder                       open the panel; with data piped in, copy it; with
+                                no daemon running, run the daemon
+  hoarder settings              open the Settings window (also: Hoarder.app)
+  hoarder daemon                run the daemon here: clipboard watcher, hotkeys, panel
+  hoarder daemon start|stop|restart
+                                through the LaunchAgent when it is installed
+                                (stop unloads it so launchd does not restart it)
+  hoarder daemon install|uninstall
+                                write and load / unload and remove the LaunchAgent
+                                (launch at login, restart on crash)
+  hoarder daemon status         the LaunchAgent's state (installed, loaded, pid)
   hoarder copy                  copy stdin as text
   hoarder copy --image          copy stdin as a PNG image
   hoarder copy FILE...          copy files (as file references, like Finder)
@@ -26,15 +35,102 @@ Usage:
   hoarder pin N                 pin or unpin item N
   hoarder clear                 remove every unpinned item
   hoarder show                  open the panel
-  hoarder status                is the daemon running? pid, uptime, counts
+  hoarder status                is the daemon running? pid, uptime, counts, agent
   hoarder --version | --help
 
 Kinds: ¶ text  ▣ image  ▤ files. Data lives in ~/.hoarder/ ($HOARDER_HOME).
 Keybinds and settings: docs/USER_GUIDE.md.";
 
+/// LaunchServices puts the launched app's bundle id here; a shell
+/// inherits its terminal's id instead (decision 3).
+pub const BUNDLE_ID_ENV: &str = "__CFBundleIdentifier";
+
+/// Our bundle id (`scripts/bundle-app.sh` writes the same one). Milestone 5
+/// renames it to `com.dhishumb.pluck`.
+pub const BUNDLE_ID: &str = "com.dhishumb.hoarder";
+
+/// What stdin is, for the bare-`hoarder` rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stdin {
+    /// A terminal, `/dev/null`, a socket: nothing to copy.
+    #[default]
+    Other,
+    /// A pipe (FIFO) or a regular file: `echo hi | hoarder` copies.
+    Data,
+}
+
+/// The facts the bare-`hoarder` rule depends on, injected so `role` is
+/// pure (`Launch::detect` reads them from the process).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// `$__CFBundleIdentifier`.
+    pub bundle_id: Option<String>,
+    pub stdin: Stdin,
+    /// The daemon's socket exists.
+    pub daemon_socket: bool,
+}
+
+impl Launch {
+    pub fn detect() -> Launch {
+        Launch {
+            bundle_id: std::env::var(BUNDLE_ID_ENV).ok(),
+            stdin: if stdin_is_data() {
+                Stdin::Data
+            } else {
+                Stdin::Other
+            },
+            daemon_socket: socket_exists(),
+        }
+    }
+}
+
+/// What a `hoarder` with no command does (decision 3):
+/// 1. launched by LaunchServices (Finder, Spotlight, Dock: our bundle id
+///    in `__CFBundleIdentifier`, or a `-psn_…` argument) → Settings;
+/// 2. data on stdin → copy it (the xclip habit);
+/// 3. a daemon socket exists → show the panel;
+/// 4. otherwise → run the daemon, so a bare `hoarder` on a fresh machine
+///    still works.
+///
+/// The LaunchAgent always passes `daemon` explicitly. Pure.
+pub fn role(args: &[String], launch: &Launch) -> Command {
+    let by_launch_services = args.iter().any(|a| a.starts_with("-psn_"))
+        || launch.bundle_id.as_deref() == Some(BUNDLE_ID);
+    if by_launch_services {
+        Command::Settings
+    } else if launch.stdin == Stdin::Data {
+        Command::Copy(CopySource::StdinText)
+    } else if launch.daemon_socket {
+        Command::Show
+    } else {
+        Command::Daemon
+    }
+}
+
+/// `args` names no command (only LaunchServices' `-psn_…`, or nothing).
+pub fn is_bare(args: &[String]) -> bool {
+    args.iter().all(|a| a.starts_with("-psn_"))
+}
+
+/// `hoarder daemon <action>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentCmd {
+    Start,
+    Stop,
+    Restart,
+    Install,
+    Uninstall,
+    Status,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Run the daemon in this process.
     Daemon,
+    /// Control the daemon / its LaunchAgent.
+    Agent(AgentCmd),
+    /// The Settings window (its own process).
+    Settings,
     Copy(CopySource),
     Paste {
         index: Option<usize>,
@@ -91,18 +187,16 @@ fn number(what: &str, s: Option<&String>) -> Result<usize, UsageError> {
     }
 }
 
-/// Parse the arguments after the program name. `stdin_is_data` decides
-/// what a bare `hoarder` does: copy what is piped in (the xclip habit) or
-/// run the daemon (launchd, Finder, a terminal). LaunchServices' `-psn_…`
-/// argument is ignored.
-pub fn parse(args: &[String], stdin_is_data: bool) -> Result<Command, UsageError> {
+/// Parse the arguments after the program name. A bare `hoarder` (no
+/// command; LaunchServices' `-psn_…` argument does not count) is decided
+/// by `role` from `launch`.
+pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
+    if is_bare(args) {
+        return Ok(role(args, launch));
+    }
     let args: Vec<&String> = args.iter().filter(|a| !a.starts_with("-psn_")).collect();
     let Some((first, rest)) = args.split_first() else {
-        return Ok(if stdin_is_data {
-            Command::Copy(CopySource::StdinText)
-        } else {
-            Command::Daemon
-        });
+        return Ok(role(&[], launch));
     };
     let no_args = |cmd: Command| -> Result<Command, UsageError> {
         match rest.first() {
@@ -113,7 +207,24 @@ pub fn parse(args: &[String], stdin_is_data: bool) -> Result<Command, UsageError
     match first.as_str() {
         "--version" | "-V" => no_args(Command::Version),
         "--help" | "-h" | "help" => no_args(Command::Help),
-        "daemon" => no_args(Command::Daemon),
+        "settings" => no_args(Command::Settings),
+        "daemon" => {
+            let Some((action, extra)) = rest.split_first() else {
+                return Ok(Command::Daemon);
+            };
+            if let Some(a) = extra.first() {
+                return err(format!("daemon {action}: unexpected argument {a:?}"));
+            }
+            Ok(Command::Agent(match action.as_str() {
+                "start" => AgentCmd::Start,
+                "stop" => AgentCmd::Stop,
+                "restart" => AgentCmd::Restart,
+                "install" => AgentCmd::Install,
+                "uninstall" => AgentCmd::Uninstall,
+                "status" => AgentCmd::Status,
+                other => return err(format!("daemon: unknown action {other:?}")),
+            }))
+        }
         "clear" => no_args(Command::Clear),
         "show" => no_args(Command::Show),
         "status" => no_args(Command::Status),
@@ -207,6 +318,21 @@ pub fn stdin_is_data() -> bool {
     false
 }
 
+/// The daemon's socket file exists (it may be stale after a `kill -9`;
+/// `main` falls back to running the daemon when `show` finds nobody).
+#[cfg(unix)]
+fn socket_exists() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    ipc::socket_path()
+        .and_then(|p| std::fs::symlink_metadata(p).ok())
+        .is_some_and(|m| m.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn socket_exists() -> bool {
+    false
+}
+
 /// Run a client command; returns the process exit status.
 pub fn run(cmd: Command) -> i32 {
     let result = match cmd {
@@ -218,7 +344,8 @@ pub fn run(cmd: Command) -> i32 {
             println!("{USAGE}");
             Ok(())
         }
-        Command::Daemon => Err("internal: the daemon is not a client command".into()),
+        Command::Daemon | Command::Settings => Err("internal: not a client command".into()),
+        Command::Agent(a) => agent(a),
         Command::Copy(src) => copy(src),
         Command::Paste {
             index,
@@ -464,8 +591,113 @@ fn ls(limit: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
+/// `agent: installed, loaded, pid 7545, … (Hoarder)`: the LaunchAgent's
+/// state as `hoarder status` and Settings print it. Pure.
+pub fn agent_summary(
+    installed: bool,
+    status: Option<&crate::launchagent::AgentStatus>,
+    label: &str,
+) -> String {
+    let mut parts = vec![if installed {
+        "installed".to_string()
+    } else {
+        "not installed".to_string()
+    }];
+    match status {
+        Some(st) => {
+            parts.push("loaded".into());
+            match st.pid {
+                Some(pid) => parts.push(format!("pid {pid}")),
+                None => parts.push(st.state.clone()),
+            }
+            if let Some(runs) = st.runs {
+                parts.push(format!("runs {runs}"));
+            }
+            if let Some(e) = &st.last_exit {
+                parts.push(format!("last exit {e}"));
+            }
+        }
+        None => parts.push("not loaded".into()),
+    }
+    format!("agent: {} ({label})", parts.join(", "))
+}
+
+/// `agent_summary` for this machine (runs `launchctl print`).
+pub fn agent_line() -> String {
+    use crate::launchagent as la;
+    agent_summary(la::is_installed(), la::status().as_ref(), &la::label())
+}
+
+/// `restarts since <log start>: N (last <time>)`. Pure.
+pub fn restarts_summary(s: &crate::log::Starts) -> String {
+    let mut line = format!(
+        "restarts since {}: {}",
+        s.log_start.as_deref().unwrap_or("log start"),
+        s.count
+    );
+    if let Some(last) = &s.last {
+        line.push_str(&format!(" (last {last})"));
+    }
+    line
+}
+
+/// `restarts since <log start>: N` from the current log file.
+pub fn restarts_line() -> Option<String> {
+    crate::log::starts().map(|s| restarts_summary(&s))
+}
+
+fn print_supervision() {
+    println!("{}", agent_line());
+    if let Some(l) = restarts_line() {
+        println!("{l}");
+    }
+}
+
+fn agent(a: AgentCmd) -> Result<(), String> {
+    use crate::launchagent as la;
+    let msg = match a {
+        AgentCmd::Status => {
+            println!("{}", agent_line());
+            if let Some(p) = la::plist_path() {
+                println!("plist {}", p.display());
+            }
+            println!(
+                "daemon {}",
+                if la::daemon_status().is_some() {
+                    "answering"
+                } else {
+                    "not running"
+                }
+            );
+            return Ok(());
+        }
+        AgentCmd::Install => {
+            // Mirror the choice in config.json (`autostart`), as Settings
+            // does, so the daemon's startup check keeps it.
+            crate::config::init();
+            la::install()?;
+            format!("installed and loaded {}", la::label())
+        }
+        AgentCmd::Uninstall => {
+            crate::config::init();
+            la::uninstall(true)?;
+            format!("unloaded and removed {}", la::label())
+        }
+        AgentCmd::Start => la::control_start()?,
+        AgentCmd::Stop => la::control_stop()?,
+        AgentCmd::Restart => la::control_restart()?,
+    };
+    println!("{msg}");
+    Ok(())
+}
+
 fn status() -> Result<(), String> {
-    match ipc::request(&Request::Status) {
+    let r = ipc::request(&Request::Status);
+    if matches!(&r, Err(e) if e == ipc::DAEMON_NOT_RUNNING) {
+        println!("not running");
+        print_supervision();
+    }
+    match r {
         Ok(Response::Status {
             pid,
             uptime_s,
@@ -488,6 +720,7 @@ fn status() -> Result<(), String> {
             if let Some(p) = ipc::socket_path() {
                 println!("socket {}", p.display());
             }
+            print_supervision();
             Ok(())
         }
         other => Err(failure(other)),
@@ -498,9 +731,84 @@ fn status() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
     fn p(args: &[&str]) -> Result<Command, UsageError> {
-        let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        parse(&v, false)
+        parse(&strings(args), &Launch::default())
+    }
+
+    fn launch(bundle_id: Option<&str>, stdin: Stdin, daemon_socket: bool) -> Launch {
+        Launch {
+            bundle_id: bundle_id.map(str::to_string),
+            stdin,
+            daemon_socket,
+        }
+    }
+
+    #[test]
+    fn launch_services_opens_settings() {
+        // Finder / Spotlight / Dock: LaunchServices sets our bundle id.
+        let ours = launch(Some("com.dhishumb.hoarder"), Stdin::Other, true);
+        assert_eq!(parse(&[], &ours), Ok(Command::Settings));
+        // Even with no daemon, and whatever stdin is.
+        let ours = launch(Some(BUNDLE_ID), Stdin::Data, false);
+        assert_eq!(parse(&[], &ours), Ok(Command::Settings));
+        // The older -psn_ argument means the same.
+        let plain = launch(None, Stdin::Other, false);
+        assert_eq!(
+            parse(&strings(&["-psn_0_1"]), &plain),
+            Ok(Command::Settings)
+        );
+        // An explicit command still wins over the bundle id.
+        let ours = launch(Some(BUNDLE_ID), Stdin::Other, true);
+        assert_eq!(parse(&strings(&["daemon"]), &ours), Ok(Command::Daemon));
+        assert_eq!(parse(&strings(&["status"]), &ours), Ok(Command::Status));
+    }
+
+    #[test]
+    fn a_terminal_shows_the_panel_or_runs_the_daemon() {
+        // A shell inherits its terminal's bundle id, not ours.
+        let term = launch(Some("com.dhishumb.plyterm"), Stdin::Other, true);
+        assert_eq!(parse(&[], &term), Ok(Command::Show));
+        // No daemon socket yet (a fresh machine): run the daemon.
+        let fresh = launch(Some("com.dhishumb.plyterm"), Stdin::Other, false);
+        assert_eq!(parse(&[], &fresh), Ok(Command::Daemon));
+        assert_eq!(
+            parse(&[], &launch(None, Stdin::Other, false)),
+            Ok(Command::Daemon)
+        );
+    }
+
+    #[test]
+    fn piped_stdin_copies() {
+        for socket in [true, false] {
+            let piped = launch(Some("com.dhishumb.plyterm"), Stdin::Data, socket);
+            assert_eq!(parse(&[], &piped), Ok(Command::Copy(CopySource::StdinText)));
+        }
+        assert!(is_bare(&[]));
+        assert!(is_bare(&strings(&["-psn_0_1"])));
+        assert!(!is_bare(&strings(&["show"])));
+    }
+
+    #[test]
+    fn daemon_actions_parse() {
+        assert_eq!(p(&["daemon"]), Ok(Command::Daemon));
+        for (word, cmd) in [
+            ("start", AgentCmd::Start),
+            ("stop", AgentCmd::Stop),
+            ("restart", AgentCmd::Restart),
+            ("install", AgentCmd::Install),
+            ("uninstall", AgentCmd::Uninstall),
+            ("status", AgentCmd::Status),
+        ] {
+            assert_eq!(p(&["daemon", word]), Ok(Command::Agent(cmd)));
+        }
+        assert!(matches!(p(&["daemon", "reboot"]), Err(UsageError(_))));
+        assert!(matches!(p(&["daemon", "start", "now"]), Err(UsageError(_))));
+        assert_eq!(p(&["settings"]), Ok(Command::Settings));
+        assert!(matches!(p(&["settings", "x"]), Err(UsageError(_))));
     }
 
     #[test]
@@ -564,12 +872,20 @@ mod tests {
 
     #[test]
     fn bare_invocation_depends_on_stdin() {
-        assert_eq!(parse(&[], false), Ok(Command::Daemon));
-        assert_eq!(parse(&[], true), Ok(Command::Copy(CopySource::StdinText)));
-        // LaunchServices' process serial number is not an argument.
+        let none = launch(None, Stdin::Other, false);
+        assert_eq!(parse(&[], &none), Ok(Command::Daemon));
+        let piped = launch(None, Stdin::Data, false);
+        assert_eq!(parse(&[], &piped), Ok(Command::Copy(CopySource::StdinText)));
+        // LaunchServices' process serial number is not a command: it
+        // marks a Finder/Spotlight launch.
         assert_eq!(
-            parse(&["-psn_0_12345".to_string()], false),
-            Ok(Command::Daemon)
+            parse(&strings(&["-psn_0_12345"]), &none),
+            Ok(Command::Settings)
+        );
+        // …and is ignored in front of a real command.
+        assert_eq!(
+            parse(&strings(&["-psn_0_12345", "ls"]), &none),
+            Ok(Command::Ls { limit: None })
         );
     }
 
