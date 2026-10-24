@@ -1,12 +1,14 @@
-//! An OAuth 2 token for the story API: client credentials or password
-//! grant against a token endpoint, the token cached in memory until it
+//! An OAuth 2 token for the story API: the client credentials grant
+//! against a token endpoint, the token cached in memory until it
 //! expires. The request shapes and the response reader are copied from
-//! kludge's `kludge-oauth` crate (MIT), minus its profile-key presets:
-//! issei has one endpoint, set in Settings (*token: …*).
+//! kludge's `kludge-oauth` crate (MIT), minus its profile-key presets
+//! and its password grant: issei has one endpoint, set in Settings
+//! (*token: …*), with a client id and secret. An endpoint that wants
+//! another `grant_type` or more fields gets them from *token: extra*.
 //!
 //! Nothing here logs or prints a secret or a token: `Debug` masks them,
-//! and an error the server echoed is scrubbed of the client secret and
-//! the password before it is shown.
+//! and an error the server echoed is scrubbed of the client secret
+//! before it is shown.
 
 use std::{
     fmt,
@@ -22,22 +24,8 @@ pub const MASK: &str = "********";
 /// The token lifetime when the answer has no `expires_in`.
 pub const DEFAULT_TTL_SECS: u64 = 3600;
 
-/// The OAuth grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grant {
-    ClientCredentials,
-    Password,
-}
-
-impl Grant {
-    /// The `grant_type` value.
-    pub fn grant_type(self) -> &'static str {
-        match self {
-            Self::ClientCredentials => "client_credentials",
-            Self::Password => "password",
-        }
-    }
-}
+/// The `grant_type` sent (an extra of that name replaces it).
+pub const GRANT_TYPE: &str = "client_credentials";
 
 /// How the token request's body is encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,13 +41,10 @@ pub enum Payload {
 #[derive(Clone, PartialEq, Eq)]
 pub struct TokenConfig {
     url: String,
-    grant: Grant,
     payload: Payload,
     client_id: String,
     client_secret: String,
     scope: String,
-    username: String,
-    password: String,
     audience: String,
     /// `token: extra`'s body fields.
     extra: Vec<(String, String)>,
@@ -72,13 +57,10 @@ impl fmt::Debug for TokenConfig {
         let extra: Vec<(&str, &str)> = self.extra.iter().map(|(k, _)| (k.as_str(), MASK)).collect();
         f.debug_struct("TokenConfig")
             .field("url", &self.url)
-            .field("grant", &self.grant)
             .field("payload", &self.payload)
             .field("client_id", &self.client_id)
             .field("client_secret", &mask(&self.client_secret))
             .field("scope", &self.scope)
-            .field("username", &self.username)
-            .field("password", &mask(&self.password))
             .field("audience", &self.audience)
             .field("extra", &extra)
             .field("ttl_secs", &self.ttl_secs)
@@ -167,11 +149,6 @@ impl TokenConfig {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err("token: url must start with http:// or https://".into());
         }
-        let grant = match cfg.token_grant.trim() {
-            "" | "client_credentials" => Grant::ClientCredentials,
-            "password" => Grant::Password,
-            _ => return Err("token: grant must be client_credentials or password".into()),
-        };
         let payload = match cfg.token_payload.trim() {
             "" | "form" => Payload::Form,
             "json" => Payload::Json,
@@ -182,26 +159,15 @@ impl TokenConfig {
             return Err("set token: client id in Settings".into());
         }
         let client_secret = cfg.token_client_secret.trim().to_string();
-        let username = cfg.token_username.trim().to_string();
-        let password = cfg.token_password.trim().to_string();
-        match grant {
-            Grant::ClientCredentials if client_secret.is_empty() => {
-                return Err("set token: client secret in Settings".into());
-            }
-            Grant::Password if username.is_empty() || password.is_empty() => {
-                return Err("set token: username and token: password in Settings".into());
-            }
-            _ => {}
+        if client_secret.is_empty() {
+            return Err("set token: client secret in Settings".into());
         }
         Ok(Self {
             url,
-            grant,
             payload,
             client_id,
             client_secret,
             scope: cfg.token_scope.trim().to_string(),
-            username,
-            password,
             audience: cfg.token_audience.trim().to_string(),
             extra: parse_extra(&cfg.token_extra)?,
             ttl_secs: DEFAULT_TTL_SECS,
@@ -212,24 +178,15 @@ impl TokenConfig {
         &self.url
     }
 
-    pub fn grant(&self) -> Grant {
-        self.grant
-    }
-
-    /// The body fields of the grant: `grant_type`, the client, the
-    /// grant's own, scope / audience when set, then the extras (an
-    /// extra with a standard name replaces it).
+    /// The body fields: `grant_type`, the client, scope / audience when
+    /// set, then the extras (an extra with a standard name replaces it).
     fn body_fields(&self) -> Vec<(String, String)> {
         let mut fields: Vec<(String, String)> = vec![
-            ("grant_type".into(), self.grant.grant_type().into()),
+            ("grant_type".into(), GRANT_TYPE.into()),
             ("client_id".into(), self.client_id.clone()),
         ];
         if !self.client_secret.is_empty() {
             fields.push(("client_secret".into(), self.client_secret.clone()));
-        }
-        if self.grant == Grant::Password {
-            fields.push(("username".into(), self.username.clone()));
-            fields.push(("password".into(), self.password.clone()));
         }
         if !self.scope.is_empty() {
             fields.push(("scope".into(), self.scope.clone()));
@@ -286,13 +243,11 @@ impl TokenConfig {
         Ok(t)
     }
 
-    /// `text` with the client secret, the password and every extra
-    /// value replaced by [`MASK`] (an error the server echoed).
+    /// `text` with the client secret and every extra value replaced by
+    /// [`MASK`] (an error the server echoed).
     pub fn scrub(&self, text: &str) -> String {
         let mut out = text.to_string();
-        let secrets = [&self.client_secret, &self.password]
-            .into_iter()
-            .chain(self.extra.iter().map(|(_, v)| v));
+        let secrets = std::iter::once(&self.client_secret).chain(self.extra.iter().map(|(_, v)| v));
         for s in secrets {
             if s.len() >= 3 {
                 out = out.replace(s.as_str(), MASK);
@@ -305,8 +260,8 @@ impl TokenConfig {
     /// secrets, which change the token only along with these.
     fn cache_key(&self) -> String {
         format!(
-            "{}|{:?}|{}|{}|{}|{}",
-            self.url, self.grant, self.client_id, self.scope, self.username, self.audience
+            "{}|{}|{}|{}",
+            self.url, self.client_id, self.scope, self.audience
         )
     }
 }
@@ -459,7 +414,6 @@ mod tests {
     #[test]
     fn client_credentials_form_request() {
         let c = TokenConfig::from_work(&cfg()).unwrap();
-        assert_eq!(c.grant(), Grant::ClientCredentials);
         let r = c.request();
         assert_eq!(r.url, "https://login.example.com/oauth2/token");
         assert_eq!(
@@ -478,20 +432,16 @@ mod tests {
     }
 
     #[test]
-    fn password_grant_json_payload_and_extras() {
+    fn json_payload_and_extras() {
         let mut w = cfg();
-        w.token_grant = "password".into();
         w.token_payload = "json".into();
-        w.token_username = "me".into();
-        w.token_password = "pw".into();
         w.token_audience = "aud".into();
-        w.token_extra = "resource=r1,scope=other\\,one".into();
+        w.token_extra = "resource=r1,scope=other\\,one,grant_type=urn:esg".into();
         let c = TokenConfig::from_work(&w).unwrap();
         let r = c.request();
         let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
-        assert_eq!(v["grant_type"], "password");
-        assert_eq!(v["username"], "me");
-        assert_eq!(v["password"], "pw");
+        assert_eq!(v["grant_type"], "urn:esg", "an extra renames the grant");
+        assert_eq!(v["client_id"], "cid");
         assert_eq!(v["audience"], "aud");
         assert_eq!(v["resource"], "r1");
         assert_eq!(
@@ -515,9 +465,6 @@ mod tests {
                 .unwrap_err()
                 .contains("client secret")
         );
-        let mut w = cfg();
-        w.token_grant = "password".into();
-        assert!(TokenConfig::from_work(&w).unwrap_err().contains("username"));
         let mut w = cfg();
         w.token_extra = "novalue".into();
         assert!(

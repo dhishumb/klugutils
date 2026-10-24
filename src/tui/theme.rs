@@ -18,7 +18,9 @@ pub struct Theme {
     pub bg: Color,
     /// Fill for popups; `None` keeps the terminal's default background.
     pub overlay_bg: Option<Color>,
-    /// Background of the selected row / button.
+    /// Background of the selected row / button: the one cursor on
+    /// screen, so it has to stand out from any terminal background
+    /// (a slate blue; muted text stays readable on it).
     pub selection: Color,
 }
 
@@ -35,7 +37,7 @@ impl Default for Theme {
             fg: Color::Reset,
             bg: Color::Reset,
             overlay_bg: Some(Color::Rgb(0x14, 0x16, 0x20)),
-            selection: Color::Rgb(0x2b, 0x30, 0x3f),
+            selection: Color::Rgb(0x3b, 0x4b, 0x78),
         }
     }
 }

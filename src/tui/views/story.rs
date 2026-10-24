@@ -1,8 +1,9 @@
 //! Work tab 1: the selected story — its text, the repos it is worked
-//! on in with their branches, and the keys that move it along: `r`
+//! on in with their branches, and the keys that move it along: `p`
 //! pick repos (or clone one), `b` put every repo on its feature branch,
-//! `s` start the agent, `e` edit the text, `f` fetch it again, `x`
-//! mark done.
+//! `w` write the plan file (`.issei/<KEY>.md` in the first repo) and
+//! open it, `s` start the agent on that file, `e` edit the text, `r`
+//! fetch it again, `x` mark done.
 
 use std::path::PathBuf;
 
@@ -18,26 +19,32 @@ use ratatui::{
 use crate::{
     model::{Project, StoryRepo, StoryState},
     tui::{
-        app::{KeyOutcome, View},
+        app::{KeyOutcome, SuspendJob, View},
         event::UiSender,
-        msg::{Msg, PickId, PromptId},
+        msg::{ConfirmId, Msg, PickId, PromptId},
         theme::Theme,
-        widgets::{Picker, Prompt, plain},
+        widgets::{Confirm, Picker, Prompt, plain},
         workspace::Shared,
     },
     work::{
-        AgentBackend, WorkEvent, acp::AgentSpec, git, knowledge, local::LocalSpec, prompt,
+        AgentBackend, WorkEvent, acp::AgentSpec, git, local::LocalSpec, plan, prompt,
         session::AgentState,
     },
 };
 
-use super::{AGENT, Nav, PAGE, empty_hint, nav, stories::fetch_selected, with_notice};
+use super::{
+    AGENT, Nav, PAGE, empty_hint, nav,
+    stories::{editor_job, fetch_selected},
+    with_notice,
+};
 
 pub struct StoryView {
     ws: Shared,
     tx: UiSender<Msg>,
     scroll: u16,
     pending: Option<Box<dyn View<Msg>>>,
+    /// An editor job opened from a message handler (the plan file).
+    suspend: Option<SuspendJob<Msg>>,
 }
 
 impl StoryView {
@@ -47,6 +54,7 @@ impl StoryView {
             tx,
             scroll: 0,
             pending: None,
+            suspend: None,
         }
     }
 
@@ -312,7 +320,7 @@ pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
     let story = w.story().cloned().ok_or("no story selected")?;
     let story_id = story.id.ok_or("story has no id")?;
     if story.repos.is_empty() {
-        return Err("pick the repos first (r)".into());
+        return Err("pick the repos first (p)".into());
     }
     if let Some(r) = story.repos.iter().find(|r| r.branch.is_none()) {
         return Err(format!(
@@ -342,48 +350,37 @@ pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
     if !cwd.is_dir() {
         return Err(format!("{} is not a directory", cwd.display()));
     }
-    // Context: the team's standards and what kludge's index knows.
-    let standards = prompt::standards_text(&cfg.standards);
-    let kdb = knowledge::kludge_db_path(&cfg.kludge_db);
-    let per_repo = cfg.knowledge_chunks.max(1) / story.repos.len().max(1);
-    let mut chunks = Vec::new();
-    let query = format!("{} {}", story.summary, story.description);
-    for r in &story.repos {
-        match knowledge::search(&kdb, &r.root, &query, per_repo.max(1)) {
-            Ok(mut c) => chunks.append(&mut c),
-            Err(e) => tracing::warn!("kludge index: {e}"),
-        }
-    }
-    let first = prompt::initial(&story, &story.repos, &standards, &chunks);
+    // The brief: the plan file in the first repo, written now when it
+    // is not there yet (w writes and opens it beforehand).
+    let rel = plan::rel(&story.key);
+    let (path, fresh) = plan::ensure(&cwd, &story.key, || plan::document(&cfg, &story))
+        .map_err(|e| format!("{e:#}"))?;
+    let doc = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let first = prompt::handover(&story.key, &rel, &cwd, &doc);
     let history = w.db.list_turns(story_id).unwrap_or_default();
     let mut state = AgentState::new(story_id, history);
     state.system(
         &w.db,
         format!(
-            "starting {} in {}{}",
+            "starting {} in {}; the brief is {rel} ({})",
             backend.describe(),
             cwd.display(),
-            if chunks.is_empty() {
-                String::new()
+            if fresh {
+                "written now"
             } else {
-                format!(" with {} index chunk(s) from kludge", chunks.len())
+                "as you left it"
             }
         ),
     );
     let label = format!(
-        "sent {}: the story, {} repo(s), the rules{}{}",
+        "sent {}: {rel} ({}: the story, {} repo(s), the rules, the plan section)",
         story.key,
-        story.repos.len(),
-        if standards.trim().is_empty() {
-            ""
+        if fresh {
+            "written now"
         } else {
-            ", the coding standards"
+            "as you left it"
         },
-        if chunks.is_empty() {
-            String::new()
-        } else {
-            format!(", {} index chunk(s)", chunks.len())
-        }
+        story.repos.len(),
     );
     state.queued = Some((first, label));
     state.root = Some(cwd.clone());
@@ -453,6 +450,7 @@ impl View<Msg> for StoryView {
         vec![
             ("p", "pick repos"),
             ("b", "branches"),
+            ("w", "write plan"),
             ("s", "start agent"),
             ("e", "edit text"),
             ("r", "fetch again"),
@@ -463,6 +461,10 @@ impl View<Msg> for StoryView {
 
     fn take_overlay(&mut self) -> Option<Box<dyn View<Msg>>> {
         self.pending.take()
+    }
+
+    fn take_suspend(&mut self) -> Option<SuspendJob<Msg>> {
+        self.suspend.take()
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
@@ -647,6 +649,7 @@ impl View<Msg> for StoryView {
                     return KeyOutcome::Suspend(job);
                 }
             }
+            KeyCode::Char('w') => return self.write_plan(),
             KeyCode::Char('r') => fetch_selected(&self.ws),
             KeyCode::Char('x') => self.toggle_done(),
             _ => return KeyOutcome::Pass,
@@ -696,11 +699,137 @@ impl View<Msg> for StoryView {
                 self.prepared(*story_id, slug, branch, result);
                 true
             }
+            Msg::Confirm(ConfirmId::OverwritePlan(story_id), yes) => {
+                // Yes: rewrite from the story, then open; no: open as is.
+                let story = self.ws.borrow().story().cloned();
+                if let Some(s) = story.filter(|s| s.id == Some(*story_id)) {
+                    let root = s.repos[0].root.clone();
+                    let written = if *yes {
+                        let cfg = self.ws.borrow().cfg.work.clone();
+                        plan::write(&root, &s.key, &plan::document(&cfg, &s))
+                            .map(|_| ())
+                            .map_err(|e| format!("{e:#}"))
+                    } else {
+                        Ok(())
+                    };
+                    match written {
+                        Ok(()) => self.suspend = self.open_plan_job(&root, &s.key, *story_id),
+                        Err(e) => self.ws.borrow_mut().error(e),
+                    }
+                }
+                true
+            }
+            Msg::PlanEdited {
+                story_id,
+                path,
+                error,
+            } => {
+                let mut ws = self.ws.borrow_mut();
+                match error {
+                    Some(e) => ws.error(format!("{}: {e}", path.display())),
+                    None => {
+                        let key = ws
+                            .stories
+                            .iter()
+                            .find(|s| s.id == Some(*story_id))
+                            .map(|s| s.key.clone())
+                            .unwrap_or_default();
+                        ws.notice(format!(
+                            "{} saved; s hands it to the agent",
+                            plan::rel(&key)
+                        ));
+                    }
+                }
+                true
+            }
             Msg::Reload => {
                 self.scroll = 0;
                 false
             }
             _ => false,
         }
+    }
+}
+
+impl StoryView {
+    /// `w`: the plan file for the selected story — written from the
+    /// story when it is not there (then opened in the editor), else a
+    /// Confirm: rewrite it, or open it as it is.
+    fn write_plan(&mut self) -> KeyOutcome<Msg> {
+        let (story, cfg) = {
+            let w = self.ws.borrow();
+            (w.story().cloned(), w.cfg.work.clone())
+        };
+        let Some(story) = story else {
+            return KeyOutcome::Consumed;
+        };
+        let Some(story_id) = story.id else {
+            return KeyOutcome::Consumed;
+        };
+        let Some(first) = story.repos.first() else {
+            self.ws
+                .borrow_mut()
+                .error("pick the repos first (p): the plan file lives in the first one");
+            return KeyOutcome::Consumed;
+        };
+        let root = first.root.clone();
+        if !root.is_dir() {
+            self.ws
+                .borrow_mut()
+                .error(format!("{} is not a directory", root.display()));
+            return KeyOutcome::Consumed;
+        }
+        let rel = plan::rel(&story.key);
+        if plan::exists(&root, &story.key) {
+            let tx = self.tx.clone();
+            return KeyOutcome::Overlay(Box::new(Confirm::new(
+                "plan file",
+                format!(
+                    "`{rel}` exists in {}. Rewrite it from the story? Your edits there are lost; n opens it as it is.",
+                    first.slug
+                ),
+                true,
+                tx,
+                move |yes| Some(Msg::Confirm(ConfirmId::OverwritePlan(story_id), yes)),
+            )));
+        }
+        if let Err(e) = plan::write(&root, &story.key, &plan::document(&cfg, &story)) {
+            self.ws.borrow_mut().error(format!("{e:#}"));
+            return KeyOutcome::Consumed;
+        }
+        self.ws
+            .borrow_mut()
+            .notice(format!("{rel} written in {}", first.slug));
+        match self.open_plan_job(&root, &story.key, story_id) {
+            Some(job) => KeyOutcome::Suspend(job),
+            None => KeyOutcome::Consumed,
+        }
+    }
+
+    /// The editor on the plan file; `None` when the editor is not set.
+    fn open_plan_job(
+        &self,
+        root: &std::path::Path,
+        key: &str,
+        story_id: i64,
+    ) -> Option<SuspendJob<Msg>> {
+        let path = plan::path(root, key);
+        let argv = self
+            .ws
+            .borrow()
+            .cfg
+            .editor_argv(root, std::slice::from_ref(&path));
+        if argv.first().is_none_or(|c| c.trim().is_empty()) {
+            self.ws.borrow_mut().notice(format!(
+                "{} written; no editor set (Settings → editor)",
+                plan::rel(key)
+            ));
+            return None;
+        }
+        Some(editor_job(argv, move |error| Msg::PlanEdited {
+            story_id,
+            path,
+            error,
+        }))
     }
 }

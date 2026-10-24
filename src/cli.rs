@@ -102,6 +102,14 @@ pub enum StoryCmd {
         #[arg(long)]
         base: Option<String>,
     },
+    /// Write the plan file (`.issei/<KEY>.md` in the story's first repo)
+    /// when it is not there yet, and print its path.
+    Plan {
+        key: String,
+        /// Rewrite it from the story even when it exists.
+        #[arg(long)]
+        force: bool,
+    },
     /// Remove a story and its transcript (repos and branches are untouched).
     Remove { key: String },
 }
@@ -501,6 +509,38 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
                         .join(",")
                 );
             }
+            Ok(())
+        }
+        StoryCmd::Plan { key, force } => {
+            let s = db
+                .get_story(&key)?
+                .ok_or_else(|| anyhow::anyhow!("no story `{key}`"))?;
+            let Some(first) = s.repos.first() else {
+                anyhow::bail!("{key} has no repos (story add --repos, or p in the TUI)");
+            };
+            let (path, fresh) = if force {
+                (
+                    crate::work::plan::write(
+                        &first.root,
+                        &s.key,
+                        &crate::work::plan::document(&cfg.work, &s),
+                    )?,
+                    true,
+                )
+            } else {
+                crate::work::plan::ensure(&first.root, &s.key, || {
+                    crate::work::plan::document(&cfg.work, &s)
+                })?
+            };
+            println!(
+                "{} ({})",
+                path.display(),
+                if fresh {
+                    "written"
+                } else {
+                    "kept; --force rewrites it"
+                }
+            );
             Ok(())
         }
         StoryCmd::Show { key } => {

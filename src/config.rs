@@ -47,16 +47,13 @@ pub struct WorkConfig {
     pub story_api_method: String,
     /// Its body; `{key}` is the story key.
     pub story_api_body: String,
-    /// The OAuth token endpoint for the story API (empty = no token).
+    /// The OAuth token endpoint for the story API (empty = no token);
+    /// client credentials grant (`token_extra` can override
+    /// `grant_type` for an endpoint that wants another name).
     pub token_url: String,
     pub token_client_id: String,
     /// Secret.
     pub token_client_secret: String,
-    /// `client_credentials` or `password`.
-    pub token_grant: String,
-    pub token_username: String,
-    /// Secret.
-    pub token_password: String,
     pub token_scope: String,
     pub token_audience: String,
     /// `form` or `json`.
@@ -110,9 +107,6 @@ impl Default for WorkConfig {
             token_url: String::new(),
             token_client_id: String::new(),
             token_client_secret: String::new(),
-            token_grant: "client_credentials".into(),
-            token_username: String::new(),
-            token_password: String::new(),
             token_scope: String::new(),
             token_audience: String::new(),
             token_payload: "form".into(),

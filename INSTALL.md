@@ -112,9 +112,9 @@ All optional; issei says in place what is missing.
 - **"the agent wants you to log in first"** — run the agent's own CLI
   once outside issei (`copilot login`) and log in.
 - **"token endpoint answered 401 (invalid_client …)"** — the *token:
-  client id* / *client secret* (or *username* / *password* with *grant*
-  = `password`) are not what the endpoint expects; *token: extra* adds
-  any field it wants beyond the standard ones.
+  client id* / *client secret* are not what the endpoint expects;
+  *token: extra* adds any field it wants beyond the standard ones
+  (`grant_type=…` there replaces the client credentials one).
 - **"the story API refused the token (HTTP 401)"** — the token endpoint
   answered but the API does not take its token: check *token: scope* /
   *audience*, and that *work: story api url* is the right service.

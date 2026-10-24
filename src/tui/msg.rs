@@ -45,6 +45,13 @@ pub enum Msg {
         path: PathBuf,
         error: Option<String>,
     },
+    /// The external editor returned from a story's plan file
+    /// (`.issei/<KEY>.md` in its first repo); nothing to read back.
+    PlanEdited {
+        story_id: i64,
+        path: PathBuf,
+        error: Option<String>,
+    },
 }
 
 /// What a picked file is for.
@@ -93,6 +100,8 @@ pub enum ConfirmId {
     RestoreBackups,
     DeleteStory(String),
     StopAgent,
+    /// Rewrite this story's plan file from the story (its edits lost).
+    OverwritePlan(i64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

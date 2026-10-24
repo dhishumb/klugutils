@@ -1,7 +1,9 @@
-//! The first message of an agent session: the story, where the code
-//! is, the branch rules, the team's coding standards and whatever the
-//! repo index knows that sounds related. Plain text; the agent reads
-//! the repos itself from there.
+//! The brief for an agent session: the story, where the code is, the
+//! branch rules, the team's coding standards, whatever the repo index
+//! knows that sounds related, and a plan section. [`initial`] is that
+//! document (written to the story's plan file, see [`super::plan`]);
+//! [`handover`] is the first message, which hands the agent the file
+//! verbatim. Plain text; the agent reads the repos itself from there.
 
 use crate::model::{Story, StoryRepo};
 
@@ -81,9 +83,26 @@ pub fn initial(story: &Story, repos: &[StoryRepo], standards: &str, chunks: &[Ch
         }
     }
     out.push_str(
-        "\nStart by reading the relevant code, then outline a short plan before editing.\n",
+        "\n## Plan\n\n\
+         _Steps, files, checks. Fill this in before starting, or leave it: the agent \
+         reads the code, proposes one here and waits for a yes._\n\n1. \n",
     );
     out
+}
+
+/// The first message: where the brief is and what to do with it, then
+/// the brief itself as it is on disk (so edits made in the editor are
+/// what the agent gets).
+pub fn handover(key: &str, rel: &str, root: &std::path::Path, doc: &str) -> String {
+    format!(
+        "Your brief for {key} is `{rel}` at the root of {} (it follows, verbatim). \
+         It is the source of truth. If its Plan section is empty, read the code it \
+         points at, write a short plan into that section and wait for a yes before \
+         editing anything else; if it has one, follow it. Keep the file current as \
+         you go.\n\n---\n\n{}",
+        root.display(),
+        doc.trim_end()
+    )
 }
 
 #[cfg(test)]
@@ -121,6 +140,19 @@ mod tests {
         ] {
             assert!(p.contains(want), "missing {want:?} in:\n{p}");
         }
+        assert!(p.ends_with("## Plan\n\n_Steps, files, checks. Fill this in before starting, or leave it: the agent reads the code, proposes one here and waits for a yes._\n\n1. \n"), "{p}");
+        let h = handover(
+            "PAY-12",
+            ".issei/PAY-12.md",
+            std::path::Path::new("/r/api"),
+            &p,
+        );
+        assert!(
+            h.starts_with("Your brief for PAY-12 is `.issei/PAY-12.md` at the root of /r/api"),
+            "{h}"
+        );
+        assert!(h.contains("wait for a yes"));
+        assert!(h.ends_with("\n\n1."), "{h}");
         let bare = initial(&Story::new("X-1"), &[], "", &[]);
         assert!(bare.contains("(no description)"));
         assert!(bare.contains("No repository was chosen"));

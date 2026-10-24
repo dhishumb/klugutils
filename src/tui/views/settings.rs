@@ -56,6 +56,35 @@ pub(crate) fn bool_of(v: &str) -> bool {
     matches!(v.trim(), "true" | "yes" | "1" | "on")
 }
 
+/// The groups of [`FIELDS`], each by the label of its first field;
+/// rendered as a heading over its rows (the cursor skips headings).
+pub(crate) const GROUPS: &[(&str, &str)] = &[
+    ("editor command", "editor"),
+    ("node debug port base", "debug ports"),
+    ("ready timeout (s)", "timeouts"),
+    ("sample file names", "env store"),
+    ("work: jira url", "jira"),
+    (
+        "work: story api url",
+        "story API  (a work service that answers with the Jira issue; {key} = the story key)",
+    ),
+    (
+        "token: url",
+        "token endpoint  (the story API's bearer token: client credentials)",
+    ),
+    ("work: agent", "agent"),
+    ("work: clone dir", "branches and handover"),
+    ("work: kludge db", "kludge"),
+];
+
+/// The heading that starts at field `i`, if any.
+pub(crate) fn group_at(i: usize) -> Option<&'static str> {
+    GROUPS
+        .iter()
+        .find(|(first, _)| *first == FIELDS[i].label)
+        .map(|(_, title)| *title)
+}
+
 pub(crate) const FIELDS: &[Field] = &[
     Field {
         label: "editor command",
@@ -348,39 +377,6 @@ pub(crate) const FIELDS: &[Field] = &[
         },
     },
     Field {
-        label: "token: grant",
-        kind: Kind::Text,
-        help: "client_credentials (id + secret) or password (id + username + password)",
-        get: |c| c.work.token_grant.clone(),
-        set: |c, v| match v.trim() {
-            "client_credentials" | "password" => {
-                c.work.token_grant = v.trim().to_string();
-                Ok(())
-            }
-            _ => Err("client_credentials or password".into()),
-        },
-    },
-    Field {
-        label: "token: username",
-        kind: Kind::Text,
-        help: "password grant only",
-        get: |c| c.work.token_username.clone(),
-        set: |c, v| {
-            c.work.token_username = v.trim().to_string();
-            Ok(())
-        },
-    },
-    Field {
-        label: "token: password",
-        kind: Kind::Secret,
-        help: "password grant only",
-        get: |c| c.work.token_password.clone(),
-        set: |c, v| {
-            c.work.token_password = v.trim().to_string();
-            Ok(())
-        },
-    },
-    Field {
         label: "token: scope",
         kind: Kind::Text,
         help: "sent as scope when set",
@@ -630,32 +626,45 @@ impl View<Msg> for SettingsView {
             .border_style(Style::default().fg(theme.muted));
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let lines: Vec<Line> = FIELDS
-            .iter()
-            .enumerate()
-            .map(|(i, fld)| {
-                let sel = i == self.cursor;
-                let style = if sel {
-                    Style::default().bg(theme.selection)
-                } else {
+        let mut lines: Vec<Line> = Vec::with_capacity(FIELDS.len() + 2 * GROUPS.len());
+        let mut cursor_line = 0;
+        for (i, fld) in FIELDS.iter().enumerate() {
+            if let Some(title) = group_at(i) {
+                if i > 0 {
+                    lines.push(Line::from(""));
+                }
+                lines.push(Line::from(Span::styled(
+                    format!("  {title}"),
                     Style::default()
-                };
-                let value = match fld.kind {
-                    Kind::Secret if !(fld.get)(&ws.cfg).is_empty() => "••••••••".to_string(),
-                    Kind::Pairs => crate::db::browse::mask_pairs(&(fld.get)(&ws.cfg)),
-                    _ => (fld.get)(&ws.cfg),
-                };
-                Line::from(vec![
-                    Span::styled(format!("{:>26}  ", fld.label), style.fg(theme.muted)),
-                    Span::styled(
-                        format!("{:<24}", crate::tui::text::truncate(&value, 24)),
-                        style.add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("  {}", fld.help), style.fg(theme.muted)),
-                ])
-            })
-            .collect();
-        let scroll = (self.cursor + 1).saturating_sub(inner.height as usize) as u16;
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            if i == self.cursor {
+                cursor_line = lines.len();
+            }
+            let style = if i == self.cursor {
+                Style::default().bg(theme.selection)
+            } else {
+                Style::default()
+            };
+            let value = match fld.kind {
+                Kind::Secret if !(fld.get)(&ws.cfg).is_empty() => "••••••••".to_string(),
+                Kind::Pairs => crate::db::browse::mask_pairs(&(fld.get)(&ws.cfg)),
+                _ => (fld.get)(&ws.cfg),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:>26}  ", fld.label), style.fg(theme.muted)),
+                Span::styled(
+                    format!("{:<24}", crate::tui::text::truncate(&value, 24)),
+                    style.add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", fld.help), style.fg(theme.muted)),
+            ]));
+        }
+        // Keep the cursor's row in view (its heading, one line up, comes
+        // along whenever two lines fit).
+        let scroll = (cursor_line + 1).saturating_sub(inner.height.max(1) as usize) as u16;
         f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
     }
 

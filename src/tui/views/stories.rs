@@ -486,7 +486,20 @@ pub(crate) fn edit_story_job(ws: &Shared, story: &Story) -> Option<SuspendJob<Ms
     }
     let argv = w.cfg.editor_argv(&dir, std::slice::from_ref(&path));
     drop(w);
-    Some(Box::new(move || {
+    Some(editor_job(argv, move |error| Msg::StoryEdited {
+        story_id,
+        path,
+        error,
+    }))
+}
+
+/// A suspend job that runs the editor command and turns its exit into a
+/// message (`None` = it exited cleanly).
+pub(crate) fn editor_job(
+    argv: Vec<String>,
+    done: impl FnOnce(Option<String>) -> Msg + Send + 'static,
+) -> SuspendJob<Msg> {
+    Box::new(move || {
         let error = match argv.split_first() {
             Some((cmd, args)) => match std::process::Command::new(cmd).args(args).status() {
                 Ok(s) if s.success() => None,
@@ -495,12 +508,8 @@ pub(crate) fn edit_story_job(ws: &Shared, story: &Story) -> Option<SuspendJob<Ms
             },
             None => Some("no editor configured (Settings → editor)".into()),
         };
-        Msg::StoryEdited {
-            story_id,
-            path,
-            error,
-        }
-    }))
+        done(error)
+    })
 }
 
 impl View<Msg> for StoryTab {

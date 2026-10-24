@@ -50,6 +50,20 @@ fn workspace() -> (tempfile::TempDir, Shared) {
     (dir, ws)
 }
 
+/// A recursive copy (fixtures are small).
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
 fn frame(view: &mut dyn View<Msg>, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| view.render(f, f.area(), &Theme::default()))
@@ -1121,6 +1135,186 @@ fn settings_mask_the_jira_token() {
     assert!(text.contains("work: jira token"), "{text}");
     assert!(!text.contains("sekrit"), "{text}");
     assert!(text.contains("••••"), "{text}");
+}
+
+/// The settings table is grouped under headings; the cursor skips them
+/// and the row under it is the one with the selection bar.
+#[test]
+fn settings_are_grouped_and_scroll_to_the_cursor() {
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = SettingsView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 160, 72);
+    for h in [
+        "  editor",
+        "  debug ports",
+        "  timeouts",
+        "  env store",
+        "  jira",
+        "  story API",
+        "  token endpoint",
+        "  agent",
+        "  branches and handover",
+        "  kludge",
+    ] {
+        assert!(text.contains(h), "missing heading {h:?} in:\n{text}");
+    }
+    assert!(
+        !text.contains("token: grant")
+            && !text.contains("token: username")
+            && !text.contains("token: password"),
+        "{text}"
+    );
+    // Far down the list on a short screen: the row under the cursor is shown.
+    for _ in 0..40 {
+        v.on_key(code(KeyCode::Down));
+    }
+    let text = frame(&mut v, 160, 12);
+    assert!(
+        text.contains("work: agent")
+            || text.contains("work: clone dir")
+            || text.contains("work: branch template"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("editor command"),
+        "scrolled past the top: {text}"
+    );
+}
+
+/// `w` on the story tab writes `.issei/<KEY>.md` into the first repo
+/// (kept out of git through .git/info/exclude) and opens it; a second
+/// `w` asks before rewriting; `s` hands the agent the file as it is.
+#[test]
+fn story_w_writes_the_plan_file_and_s_hands_it_over() {
+    use issei::{
+        model::{StoryRepo, StoryState},
+        tui::msg::{ConfirmId, PromptId},
+        work::plan,
+    };
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut tab = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(StoryView::new(ws.clone(), bus.sender())),
+        true,
+    );
+    // A story on a temp copy of the fixture (a repo root is its
+    // project's root, so the plan file must land in a temp dir, never
+    // in tests/fixtures), with a .git dir, on its branch.
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&fixture("node-single"), &tmp.path().join("node-single"));
+    // Onboarding stores the canonical root (macOS: /private/var, not /var).
+    let root = tmp.path().join("node-single").canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let draft = detect::scan(&root, &Config::default()).unwrap();
+    issei::onboard::onboard(&ws.borrow().db, draft).unwrap();
+    ws.borrow_mut().reload().unwrap();
+    let pid = ws
+        .borrow()
+        .projects
+        .iter()
+        .find(|p| p.root == root)
+        .and_then(|p| p.id)
+        .unwrap();
+    tab.on_key(key('n'));
+    tab.on_msg(&Msg::Prompt(PromptId::NewStoryKey, Some("PAY-7".into())));
+    let _ = tab.take_suspend();
+    let sid = ws
+        .borrow()
+        .db
+        .get_story("PAY-7")
+        .unwrap()
+        .unwrap()
+        .id
+        .unwrap();
+    ws.borrow()
+        .db
+        .set_story_repos(
+            sid,
+            &[StoryRepo {
+                project_id: pid,
+                slug: String::new(),
+                root: root.clone(),
+                branch: Some("feature/pay-7".into()),
+            }],
+        )
+        .unwrap();
+    let repo = &root;
+    ws.borrow_mut().reload().unwrap();
+    ws.borrow_mut().wside.focus = false;
+    {
+        let mut w = ws.borrow_mut();
+        w.cfg.editor.command = "true".into();
+        w.cfg.work.agent = "acp".into();
+        w.cfg.work.agent_command = vec!["true".into(), "--acp".into()];
+        w.cfg.work.kludge_db = repo.join("none.db").display().to_string();
+    }
+    // w: written, then the editor job (not run here).
+    assert!(matches!(tab.on_key(key('w')), KeyOutcome::Suspend(_)));
+    let path = plan::path(repo, "PAY-7");
+    let doc = std::fs::read_to_string(&path).unwrap();
+    assert!(doc.starts_with("# PAY-7"), "{doc}");
+    assert!(doc.contains("## Plan"), "{doc}");
+    assert!(doc.contains("feature/pay-7"), "{doc}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap(),
+        ".issei/\n"
+    );
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains(".issei/PAY-7.md written")
+    );
+    // Edit it by hand; a second w asks, and "no" opens it as it is.
+    std::fs::write(&path, format!("{doc}\n1. hand-written step\n")).unwrap();
+    assert!(matches!(tab.on_key(key('w')), KeyOutcome::Overlay(_)));
+    tab.on_msg(&Msg::Confirm(ConfirmId::OverwritePlan(sid), false));
+    assert!(tab.take_suspend().is_some(), "opens the kept file");
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("hand-written")
+    );
+    // The editor came back: a notice, nothing read back.
+    tab.on_msg(&Msg::PlanEdited {
+        story_id: sid,
+        path: path.clone(),
+        error: None,
+    });
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains(".issei/PAY-7.md saved")
+    );
+    // s: the first message is the file as edited, named by its path.
+    assert!(matches!(tab.on_key(key('s')), KeyOutcome::Goto(_)));
+    let (first, label) = ws.borrow().agent.as_ref().unwrap().queued.clone().unwrap();
+    assert!(
+        first.starts_with("Your brief for PAY-7 is `.issei/PAY-7.md` at the root of"),
+        "{first}"
+    );
+    assert!(first.contains("hand-written step"), "{first}");
+    assert!(label.contains(".issei/PAY-7.md (as you left it"), "{label}");
+    assert_eq!(
+        ws.borrow().db.get_story("PAY-7").unwrap().unwrap().state,
+        StoryState::Working
+    );
+    // "yes" rewrites from the story: the hand-written step is gone.
+    ws.borrow_mut().agent = None;
+    tab.on_msg(&Msg::Confirm(ConfirmId::OverwritePlan(sid), true));
+    assert!(tab.take_suspend().is_some());
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("hand-written")
+    );
+    pump(&bus, &mut tab);
 }
 
 /// Pair settings (the agent env, the token endpoint's extra fields) show

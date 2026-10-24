@@ -16,6 +16,7 @@ pub mod kludge;
 pub mod knowledge;
 pub mod local;
 pub mod oauth;
+pub mod plan;
 pub mod prompt;
 pub mod session;
 pub mod story_api;

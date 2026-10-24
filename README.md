@@ -126,7 +126,7 @@ fields.
 | **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
 | **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), then every project's apps (`Space` checks one or a whole project); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
-| **4 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `s` start the agent, `e` edit the text, `r` fetch again, `x` done |
+| **4 story** | the selected story's text, state and repos with their branches; `p` pick repos, `b` branches, `w` write the plan file and open it, `s` start the agent on it, `e` edit the text, `r` fetch again, `x` done |
 | **5 agent** | the chat with the agent and its activity feed; `i` type, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 | **6 lint** | hygiene findings across every project; Enter jumps to the cell |
 | **7 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the story tabs |
@@ -207,10 +207,10 @@ enable *rust launch fallback* in Settings to also get a `launch` entry.
 *work: story api url* names it, *story api method* (`POST`) and *story
 api body* (`{"key": "{key}"}`, `{key}` becomes `PRRP-1234`) shape the
 call, and the *token: …* settings get its bearer token from an OAuth
-endpoint first: *token: url*, *client id*, *client secret* (client
-credentials), or *grant* = `password` with *username* / *password*;
-*scope*, *audience*, *payload* (`form` or `json`) and *extra*
-(`k=v,k2=v2`) when the endpoint wants them. The token is kept in memory
+endpoint first: *token: url*, *client id* and *client secret* (the
+client credentials grant); *scope*, *audience*, *payload* (`form` or
+`json`) and *extra* (`k=v,k2=v2`, which also renames `grant_type` for
+an endpoint that wants its own) when it wants them. The token is kept in memory
 until it expires and fetched again after a 401. The reply is read as a
 Jira issue document wherever it sits (top level, `issue`, `data`,
 `issues[0]`); anything else lands in the story's text as it came, so
@@ -236,6 +236,19 @@ start from (empty = the remote's default). `b` fetches, fast-forwards the
 base and creates the branch, or checks it out if it exists; a dirty tree
 or a base that cannot fast-forward stops it with the reason. Missing
 repos are cloned under *clone dir* and onboarded on the spot.
+
+**The plan file.** The handover to the agent is a markdown file,
+`.issei/<KEY>.md` at the root of the story's first repo: the story, the
+repos and their branches, the rules, your *coding standards*, related
+code from kludge's index when there is one, and a **Plan** section.
+`w` writes it from the story and opens it in your editor, so you can
+lay out the steps yourself before anything runs; `s` writes it if it is
+not there yet and hands the agent the file as it is on disk, telling it
+to propose a plan in that section and wait for a yes when you left it
+empty, or to follow yours when you did not. A second `w` asks before
+rewriting it (n opens it as it is). The directory is kept out of git
+through `.git/info/exclude`, so the team's repo is untouched;
+`issei story plan <KEY>` writes it from the shell.
 
 **The agent.** Two kinds, and *work: agent* = `auto` (the default)
 picks: the **local model servers** first, in the order of *work: local

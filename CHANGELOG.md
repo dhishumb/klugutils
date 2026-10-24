@@ -6,6 +6,16 @@ All notable changes to issei are recorded here. The format follows
 ## [Unreleased]
 
 ### Changed
+- **The cursor can be seen.** The selection bar was a near-black blue
+  that vanished on most terminals; it is a slate blue now, on every
+  list, grid and table (arrows and `hjkl` both move it, everywhere).
+- **Settings in groups.** The table is headed: editor, debug ports,
+  timeouts, env store, jira, story API, token endpoint, agent, branches
+  and handover, kludge. The cursor skips the headings.
+- **Token endpoint: client credentials only.** The password grant and
+  its *token: grant / username / password* settings are gone: a client
+  id and secret are what the story API's endpoint takes. An endpoint
+  that wants another `grant_type` gets it from *token: extra*.
 - **Keys**: one vocabulary everywhere. `hjkl` and the arrows move in
   every list, grid and pane; `l` / Right / Enter go in (the list into
   the tab, the apps table into its fields pane, the run's app list into
@@ -61,13 +71,21 @@ All notable changes to issei are recorded here. The format follows
   of kludge's agent settings is gone (the index is still read).
 
 ### Added
+- **The plan file**: the handover to the agent is `.issei/<KEY>.md` at
+  the root of the story's first repo (the story, repos and branches,
+  rules, coding standards, related code, and a Plan section). `w` on the
+  story tab writes it and opens it in the editor; `s` writes it when
+  missing and sends the agent the file as it is on disk, asking it to
+  propose a plan there and wait for a yes when the section is empty. A
+  second `w` asks before rewriting. `.issei/` goes into the repo's
+  `.git/info/exclude`, never its `.gitignore`. `issei story plan <KEY>`
+  does the same from the shell.
 - **Story API**: a work service that answers with the Jira issue for a
   key, called with a bearer token from an OAuth endpoint (client
-  credentials or password grant; the request and response plumbing is
-  copied from kludge's `kludge-oauth`). Settings: *work: story api url /
-  method / body* (`{key}` is the story key) and *token: url / client id
-  / client secret / grant / username / password / scope / audience /
-  payload / extra*. The token is cached until it expires; the reply is
+  credentials; the request and response plumbing is copied from
+  kludge's `kludge-oauth`). Settings: *work: story api url / method /
+  body* (`{key}` is the story key) and *token: url / client id / client
+  secret / scope / audience / payload / extra*. The token is cached until it expires; the reply is
   read as a Jira issue wherever the document sits, else kept as text.
   `issei fake story` plays the API and its token endpoint in tests.
 - **Store tab** (`8`): a read-only look at issei's own SQLite store.

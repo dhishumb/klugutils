@@ -45,7 +45,7 @@ never add a bare name that could match a module or a fixture.
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
 | `launch/` | `plan` (`build_many`: one plan may span projects, app ids then `slug/app`, each `AppLaunch` carries its project and root) → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
 | `debug/` | `launch.json` attach entries (JSONC-tolerant merge, one file per repo in the plan), editor hook |
-| `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `story_api` (a work API that answers with the issue; `source` decides API vs Jira vs paste), `oauth` (the bearer token for it: client credentials / password grant, in-memory cache, copied from kludge-oauth without its profile presets; never logs a secret), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `local` (the agent on a local model server: Ollama chat wire with tools, aalpaca → Ollama, five tools confined to the story's repos, the same `AgentEvent`s / `AgentHandle`), `AgentBackend` + `spawn_agent` (auto = local servers, else ACP), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the first message), `knowledge` (kludge's chunk index, lexical), `kludge` (its `[[agents]]`, read-only: copied into the settings once at start, `issei kludge`) |
+| `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `story_api` (a work API that answers with the issue; `source` decides API vs Jira vs paste), `oauth` (the bearer token for it: client credentials grant, in-memory cache, copied from kludge-oauth without its profile presets or password grant; never logs a secret), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `local` (the agent on a local model server: Ollama chat wire with tools, aalpaca → Ollama, five tools confined to the story's repos, the same `AgentEvent`s / `AgentHandle`), `AgentBackend` + `spawn_agent` (auto = local servers, else ACP), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the brief and the first message), `plan` (the brief as `.issei/<KEY>.md` in the story's first repo, kept out of git via `.git/info/exclude`; `w` writes and opens it, `s` sends it as it is on disk), `knowledge` (kludge's chunk index, lexical), `kludge` (its `[[agents]]`, read-only: copied into the settings once at start, `issei kludge`) |
 | `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, prepare, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the three project tabs (`project_detail`, `env_grid`, `run` = `launch` + `dashboard`) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `lint`, `settings`, `store` (the SQLite tables, read-only, secrets masked via `db::browse`) and the log view are shared by both halves |
 | `cli`, `fake` | subcommands; stand-in apps for tests |
 | `scripts/` | `install.sh`, `release.sh`, `check.sh` (the gate), `hooks/pre-push` |
@@ -89,8 +89,9 @@ never add a bare name that could match a module or a fixture.
   tabs are flat and `1`-`9` always reach them: **no view consumes a
   digit**, `[` `]` `?` `q` or Esc-with-nothing-open. Letters are the
   same on every tab: `a` add, `e` edit, `d` delete (always a Confirm),
-  `r` refresh, Space toggle; a new key must fit that or go in `?` with
-  a reason. Inside a tab there is **one level**: the sidebar tree is
+  `r` refresh, Space toggle, `w` write a file (the Run tab's
+  `launch.json`, the story tab's plan file); a new key must fit that or
+  go in `?` with a reason. Inside a tab there is **one level**: the sidebar tree is
   the only selector of project / app / story (folded: `j` / `k` are
   one project per press, `l` opens a project's apps, `h` folds them,
   Enter goes into the tab), and a tab is one list or grid under it (the run dashboard's log pane is the one exception).
@@ -139,4 +140,7 @@ never add a bare name that could match a module or a fixture.
   tables).
 - Tests: fixtures under `tests/fixtures/`; views are tested headlessly
   with `TestBackend` (`tests/views.rs`); the orchestrator against
-  `issei fake` (`tests/orchestrator.rs`).
+  `issei fake` (`tests/orchestrator.rs`). A test that writes into a
+  repo (the plan file, `launch.json`, branches) works on a temp copy of
+  a fixture, never the fixture itself: a story repo's root is its
+  project's root, whatever `StoryRepo::root` was passed in.
