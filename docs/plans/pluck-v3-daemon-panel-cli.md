@@ -47,7 +47,7 @@ tuning timings.
 
 ### Decisions
 
-1. **Name: Pluck.** Binary `pluck`, bundle `Pluck.app`, bundle id
+1. **Name: Pluck** (confirmed by the user, 2026-10-23). Binary `pluck`, bundle `Pluck.app`, bundle id
    `com.dhishumb.pluck`, data dir `~/.pluck`, keychain service `Pluck`,
    LaunchAgent label `com.dhishumb.pluck`. Reason: a short verb for the
    gesture (pluck an item, it lands where you were); `pluck` is unused on
@@ -211,6 +211,36 @@ tuning timings.
     positioning code; `Hoarder-*.dmg` files and `dist/` from the repo
     (they are build outputs; `make-dmg.sh` stays).
 
+16. **Tiling window managers must never tile the panel, and it must sit
+    above the tiles.** The user runs tatami (`~/source/rust/aerospace`)
+    everywhere. tatami's `classify` manages a window only when its AX
+    role is `AXWindow` and its subrole is `AXStandardWindow` (or
+    `AXDialog` with a matching rule); yabai and AeroSpace apply the same
+    subrole test. Measured on 2026-10-23: the current Hoarder popup
+    (winit, `decorations(false)`, style mask Borderless|Resizable|
+    Miniaturizable) reports **`AXStandardWindow`**, so any tiler that
+    observes the process would tile it. It escapes tatami today only
+    because the daemon is an Accessory-policy app. The panel therefore
+    declares itself, in `platform::configure_window`, right after the
+    collection behaviour:
+    - `window.setAccessibilitySubrole(NSAccessibilityFloatingWindowSubrole)`
+      (NSWindow conforms to `NSAccessibility`; objc2-app-kit 0.3.2 exposes
+      the setter) so every subrole-based tiler skips it;
+    - `window.setLevel(NSFloatingWindowLevel)` explicitly (winit's
+      `always_on_top` already maps to `kCGFloatingWindowLevel`; keep it
+      explicit and logged) so it draws above tiled windows;
+    - collection behaviour adds `Transient | IgnoresCycle` to the existing
+      `CanJoinAllSpaces | FullScreenAuxiliary`, so it is not a
+      Mission Control / ⌘` cycle participant;
+    - `setMovable(false)`; the panel is placed by us on every show.
+    The Settings window is a normal titled, resizable window and *should*
+    be tiled like any app window; it sets none of the above. The daemon
+    keeps the Accessory activation policy. The README documents the
+    optional belt-and-braces tatami rule for the panel only
+    (`[[rules]] app_id = "com.dhishumb.pluck" title_regex = "^Pluck panel$"
+    ignore = true`); the panel's title is `Pluck panel`, the settings
+    window's is `Pluck Settings`, so a title rule can tell them apart.
+
 ### Out of scope for this plan
 
 Windows CLI transport (named pipes), Linux, rich-text/HTML capture,
@@ -253,7 +283,9 @@ Modified:
 - `src/paths.rs` — `~/.pluck`, `blobs/`, socket and log paths,
   `PLUCK_HOME` env override for tests.
 - `src/platform.rs` — `center_panel_origin` replaces
-  `native_popup_origin`; `set_activation_policy(Regular|Accessory)`.
+  `native_popup_origin`; `set_activation_policy(Regular|Accessory)`;
+  `configure_window` sets the `AXFloatingWindow` subrole, floating
+  level, `Transient | IgnoresCycle`, not movable (decision 16).
 - `src/paste.rs` — paste `Kind::Image`/`Kind::Files` via `set_image` /
   `set_files`; fallback path when Accessibility is missing.
 - `src/secrets.rs` — service name from `brand`, optional per-ref legacy
@@ -316,6 +348,14 @@ the builder before each milestone commit):
   items and `items.json` decrypts.
 - `pluck status` reports `running`, pid, item count.
 
+- Tiler check, with tatami running: show the panel via `osascript` and
+  run `osascript -e 'tell application "System Events" to tell process
+  "pluck" to get subrole of every window'` → `AXFloatingWindow`;
+  `tatami list-windows --json` does not list the panel; the panel is
+  drawn above the tiled windows on that monitor and the tiles do not
+  re-layout when it appears or disappears. Open `pluck settings`:
+  `tatami list-windows --json` lists it as `tiled`.
+
 Manual (recorded in the CHANGELOG entry):
 - 20 presses of `Ctrl+Shift+v` via `osascript` with the cursor on each
   of the three monitors: 20/20 show the panel centred on that monitor
@@ -353,6 +393,10 @@ Noise to control for:
 - **Old Hoarder** must be fully stopped (`launchctl list | grep -i
   hoarder` empty, no `hoarder` process); two clipboard watchers skew
   capture counts and both would fight for the same hotkey.
+- **tatami** stays running during every manual check (it is the real
+  environment); its `list-windows --json` is the oracle for "not
+  managed". A re-layout of the tiles when the panel shows is a failure
+  even if the panel itself looks right.
 - **Monitor layout** held constant within a latency run; positions are
   computed per show, so switching displays mid-run is fine for
   correctness but muddles latency.
@@ -370,8 +414,8 @@ panel, an `xclip`-style CLI and a standalone Settings window. Read
 `src/platform.rs`, `src/paste.rs` first; everything about focus
 hand-back, activation retries, Spaces behaviour, the Accessibility
 banner, secrets and encryption is correct today and must be carried
-over, not reinvented. Decisions 1–15 above are settled; do not reopen
-them. Work in five milestones, each ending in `cargo test`, `cargo
+over, not reinvented. Decisions 1–16 above are settled (the name Pluck was confirmed by the
+user on 2026-10-23); do not reopen them. Work in five milestones, each ending in `cargo test`, `cargo
 clippy --all-targets -- -D warnings`, a CHANGELOG entry, a version bump
 in the `vX.Y.Z: summary` style, and `git add -A && git commit && git
 push origin main` (the repo owner wants every change pushed without
@@ -406,7 +450,10 @@ the viewport to content each show; `panel_width`/`panel_rows` config
 with `sanitize` dropping the old keys; `paste_on_select` default true
 with the no-Accessibility fallback and footer hint; tabs `ALL · PINNED ·
 SECRETS`. Remove `tray-icon`, the tray bridge threads, `Event::Quit` and
-the quit hotkey; `Reload` request re-registers hotkeys. Tests:
+the quit hotkey; `Reload` request re-registers hotkeys. `platform::configure_window` additionally applies decision 16
+(`AXFloatingWindow` subrole, `NSFloatingWindowLevel`, `Transient |
+IgnoresCycle`, not movable, title `Pluck panel`); verify with the tiler
+check in the tests section while tatami is running. Tests:
 `center_panel_origin`, config default/migration. Manual: the 20-press
 check on three monitors; record the result in the CHANGELOG.
 
