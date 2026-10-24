@@ -385,11 +385,15 @@ tatami list-windows --all --json  # the same with monitor, kind, focus
 
 Some windows cannot fill a tile and tatami floats them:
 
-- apps whose window refuses to be resized at all (utility panels);
+- windows that say they are dialogs: modal, or fixed-size with the
+  zoom button greyed out (a reminder, a permissions prompt, a settings
+  window that calls itself a standard window). A rule that names the
+  window overrides this: `float = false` in it keeps the window a tile;
 - System Settings, Calculator, Archive Utility, Installer, Digital
   Color Meter and any browser's Picture in Picture window, by built-in
   rules (your own `[[rules]]` are checked first and win);
-- dialogs and sheets, which are never adopted unless a rule names them.
+- dialogs and sheets by subrole, which are never adopted unless a rule
+  names them.
 
 Apps with a **minimum width** (many Electron apps, Finder, browsers at
 narrow widths) do tile, but never below that width. Your resizes always

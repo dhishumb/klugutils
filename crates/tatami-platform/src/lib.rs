@@ -21,7 +21,7 @@ use objc2_application_services::AXError;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CGPoint, CGSize};
 use tatami_core::{
     AppInfo, EventSink, KeySink, MenuItem, MonitorInfo, OverlayContent, Platform, PlatformError,
-    PlatformEvent, SetOrder, WindowInfo,
+    PlatformEvent, SetOrder, Shape, WindowInfo,
 };
 use tatami_protocol::{Rect, WindowHandle};
 
@@ -230,7 +230,7 @@ impl Shared {
             frame: Rect::new(p.x, p.y, sz.width, sz.height),
             minimized: b(5),
             fullscreen: b(6),
-            resizable: el.is_settable("AXSize"),
+            shape: shape_of(el),
         })
     }
 
@@ -251,6 +251,21 @@ impl Shared {
                 el.set_point("AXPosition", pos)
             }
         }
+    }
+}
+
+/// Three reads: settable size, `AXModal`, and the zoom button with its
+/// `AXEnabled`. A missing zoom button counts only when the close button
+/// answers, so an app that is not answering at all stays `None`.
+fn shape_of(el: &AxElement) -> Shape {
+    let zoomable = match el.attr_element("AXZoomButton") {
+        Ok(b) => Some(b.attr_bool("AXEnabled").unwrap_or(true)),
+        Err(_) => el.attr_element("AXCloseButton").ok().map(|_| false),
+    };
+    Shape {
+        resizable: el.is_settable("AXSize"),
+        modal: el.attr_bool("AXModal").unwrap_or(false),
+        zoomable,
     }
 }
 
@@ -278,6 +293,13 @@ impl Platform for MacPlatform {
             .into_iter()
             .map(|id| WindowHandle(u64::from(id)))
             .collect()
+    }
+
+    fn window_shape(&self, w: WindowHandle) -> Option<Shape> {
+        let (_, el) = self.shared.win(w).ok()?;
+        // A window that cannot say what role it has is not answering.
+        el.attr_string("AXRole").ok()?;
+        Some(shape_of(&el))
     }
 
     /// Only windows on the current Space are visible to `AXWindows`.

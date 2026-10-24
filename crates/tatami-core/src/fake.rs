@@ -11,7 +11,7 @@ use tatami_protocol::{Rect, Size, WindowHandle};
 
 use crate::platform::{
     AppInfo, MenuItem, MonitorInfo, OverlayContent, Platform, PlatformError, PlatformEvent,
-    SetOrder, WindowInfo,
+    SetOrder, Shape, WindowInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -169,16 +169,17 @@ impl FakePlatform {
     /// A standard window. `WindowCreated` is queued only once the app is
     /// observed, as with real AX notifications.
     pub fn add_window(&self, pid: i32, title: &str, frame: Rect) -> WindowHandle {
-        self.add_window_with(pid, title, frame, true)
+        self.add_window_with(pid, title, frame, Shape::document())
     }
 
-    /// A window whose app, still launching, says its size is not settable.
+    /// A window with the shape it reports: a dialog, or an app still
+    /// launching that says its size is not settable.
     pub fn add_window_with(
         &self,
         pid: i32,
         title: &str,
         frame: Rect,
-        resizable: bool,
+        shape: Shape,
     ) -> WindowHandle {
         let mut st = self.st.borrow_mut();
         st.next_handle = st.next_handle.max(1) + 1;
@@ -192,7 +193,7 @@ impl FakePlatform {
             frame,
             minimized: false,
             fullscreen: false,
-            resizable,
+            shape,
         };
         if st.observed.contains(&pid) {
             st.events.push(PlatformEvent::WindowCreated(info.clone()));
@@ -238,9 +239,11 @@ impl FakePlatform {
     /// The user drags or resizes a window.
     /// Mark a window fixed-size (its app refuses `AXSize` writes). Set it
     /// before the reactor adopts the window.
-    pub fn set_resizable(&self, w: WindowHandle, on: bool) {
+    /// The app changes its mind about a window's shape (it finished
+    /// launching).
+    pub fn set_shape(&self, w: WindowHandle, shape: Shape) {
         if let Ok(win) = self.st.borrow_mut().window(w) {
-            win.info.resizable = on;
+            win.info.shape = shape;
         }
     }
 
@@ -301,6 +304,10 @@ impl Platform for FakePlatform {
             .iter()
             .map(|w| w.info.handle)
             .collect()
+    }
+
+    fn window_shape(&self, w: WindowHandle) -> Option<Shape> {
+        self.st.borrow_mut().window(w).ok().map(|x| x.info.shape)
     }
 
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {

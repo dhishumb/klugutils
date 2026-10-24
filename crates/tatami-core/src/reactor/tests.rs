@@ -10,7 +10,7 @@ use super::{Outcome, OverviewItem, Reactor};
 use crate::fake::{Behaviour, FakeCall, FakePlatform};
 use crate::parking::is_parked;
 use crate::platform::{
-    KeyDisposition, Mods, MonitorInfo, Platform, PlatformEvent, RawKeyEvent, SetOrder,
+    KeyDisposition, Mods, MonitorInfo, Platform, PlatformEvent, RawKeyEvent, SetOrder, Shape,
 };
 use crate::tree::{Leaf, NodeKind};
 use crate::window::WindowKind;
@@ -379,9 +379,15 @@ fn a_new_window_is_tiled_whatever_its_app_says_about_its_size() {
     // from the writes instead.
     let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
-    let n = t
-        .fake()
-        .add_window_with(pid, "new", r(10.0, 10.0, 100.0, 100.0), false);
+    let n = t.fake().add_window_with(
+        pid,
+        "new",
+        r(10.0, 10.0, 100.0, 100.0),
+        Shape {
+            resizable: false,
+            ..Shape::document()
+        },
+    );
     t.settle();
     let id = t.r.by_handle[&n];
     assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
@@ -2347,6 +2353,82 @@ fn a_window_list_with_none_of_ours_is_not_believed() {
     t.elapse(super::APP_SCAN_EVERY);
     t.settle();
     assert!(t.r.by_handle.contains_key(&h[0]) && t.r.by_handle.contains_key(&h[1]));
+}
+
+#[test]
+fn a_window_that_calls_itself_a_dialog_floats() {
+    // An Outlook reminder and a permissions prompt at work: standard
+    // windows by subrole, fixed-size with the zoom button disabled, or
+    // modal. Tiled, each took a pane and pushed the layout around.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.fake().add_app("com.outlook", "Outlook");
+    let fixed = Shape {
+        resizable: false,
+        modal: false,
+        zoomable: Some(false),
+    };
+    let reminder =
+        t.fake()
+            .add_window_with(pid, "1 Reminder", r(300.0, 300.0, 400.0, 200.0), fixed);
+    let modal = Shape {
+        modal: true,
+        ..Shape::document()
+    };
+    let prompt =
+        t.fake()
+            .add_window_with(pid, "Allow access?", r(350.0, 350.0, 300.0, 150.0), modal);
+    t.settle();
+    for w in [reminder, prompt] {
+        assert_eq!(t.r.wins[t.r.by_handle[&w]].w.kind, WindowKind::Floating);
+    }
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a keeps the monitor");
+    // Silence is not a word: an app still launching answers nothing
+    // about its buttons and its window is a tile.
+    let mute = Shape {
+        resizable: false,
+        modal: false,
+        zoomable: None,
+    };
+    let main = t
+        .fake()
+        .add_window_with(pid, "Inbox", r(10.0, 10.0, 100.0, 100.0), mute);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&main]].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0, "and shares the monitor");
+}
+
+#[test]
+fn a_window_floated_on_its_word_tiles_once_it_says_otherwise() {
+    // The main window of an app still launching can describe itself as
+    // a dialog; it is asked again and tiled when the description changes,
+    // but only for SHAPE_RECHECK_FOR, so a real dialog is not pestered.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.fake().add_app("com.b", "B");
+    let fixed = Shape {
+        resizable: false,
+        modal: false,
+        zoomable: Some(false),
+    };
+    let b = t
+        .fake()
+        .add_window_with(pid, "b", r(300.0, 300.0, 400.0, 200.0), fixed);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&b]].w.kind, WindowKind::Floating);
+    t.fake().set_shape(b, Shape::document());
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&b]].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0, "a and b share the monitor");
+    // Past the window, a change of word changes nothing.
+    let c = t
+        .fake()
+        .add_window_with(pid, "c", r(300.0, 300.0, 400.0, 200.0), fixed);
+    t.settle();
+    t.elapse(super::SHAPE_RECHECK_FOR);
+    t.fake().set_shape(c, Shape::document());
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&c]].w.kind, WindowKind::Floating);
 }
 
 #[test]

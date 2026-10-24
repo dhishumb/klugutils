@@ -205,7 +205,7 @@ fn windows(mut p: MacPlatform, only: Option<i32>) -> Result<(), String> {
         for w in ws {
             n += 1;
             println!(
-                "{:>7} {:>6} {:<18.18} {:<20} {:<22} min={} fs={} rz={} {:?}",
+                "{:>7} {:>6} {:<18.18} {:<20} {:<22} min={} fs={} rz={} modal={} zoom={} dialog={} {:?}",
                 w.handle.0,
                 w.pid,
                 app.name,
@@ -213,7 +213,14 @@ fn windows(mut p: MacPlatform, only: Option<i32>) -> Result<(), String> {
                 fmt_rect(&w.frame),
                 w.minimized as u8,
                 w.fullscreen as u8,
-                w.resizable as u8,
+                w.shape.resizable as u8,
+                w.shape.modal as u8,
+                match w.shape.zoomable {
+                    Some(true) => "y",
+                    Some(false) => "n",
+                    None => "?",
+                },
+                w.shape.dialog_like() as u8,
                 w.title
             );
         }

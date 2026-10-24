@@ -142,8 +142,7 @@ to decide, so tests are deterministic. Entry points:
 Each returns `Outcome`s: `Dirty` (persist, debounced), `Broadcast`
 (an `IpcEvent` for subscribers), `Exec` (`exec-and-forget`, run via
 `/bin/sh -c`), `Exit`, `ReloadConfig`. Overlay, status text, menu and
-the `ModeChanged` event are applied once per call in `finish()`, which
-also floats any window whose app errored on a frame write.
+the `ModeChanged` event are applied once per call in `finish()`.
 
 The daemon's `step()` is the door: one `try_borrow_mut` of the
 `RefCell<Daemon>` (a re-entry is skipped with a warning), the closure,
@@ -173,9 +172,14 @@ passes to the app rather than vanish. `KeyState` applies `mode`,
 Color Meter); the first match wins, so a user rule replaces the
 built-in. `ignore` drops the window. Subrole must be `AXStandardWindow`
 (or `AXDialog` if a rule matched). Native fullscreen is left alone
-until it exits; a float rule floats; the rest tile, after the focused
-leaf (at start-up, left to right). A
-rule's `workspace` creates and targets that workspace.
+until it exits; a float rule floats, and so does a window no rule
+names whose `Shape` says dialog (`AXModal`, or size not settable with
+the zoom button disabled or absent while the close button answers; an
+unanswering app proves nothing); the rest tile, after the focused leaf
+(at start-up, left to right). A window floated on its own word carries
+`shape_until` and `recheck_shapes` (every rescan, for
+`SHAPE_RECHECK_FOR`) tiles it as soon as `Platform::window_shape` says
+otherwise. A rule's `workspace` creates and targets that workspace.
 
 **Tree** (`core/src/tree.rs`). One `SlotMap` arena for all workspace
 roots, so moving a window between workspaces is a re-link. Containers
@@ -245,7 +249,8 @@ echo. A write that returns an AX *error* means the app is busy: the
 transaction retries on `ERROR_RETRY` (0.5, 2, 5 s) and past the last
 try leaves the window where it is until the next layout, learning
 nothing about its size. The window is a tile throughout: `classify`
-floats only by rule, never on what the app says about its size.
+floats by rule or by the window's own word, never on a write that
+failed.
 
 **Commands** (`reactor/commands.rs`):
 

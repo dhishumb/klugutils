@@ -6,6 +6,19 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Reminders and prompts float instead of taking a pane.** An Outlook
+  reminder, a permissions prompt, a settings window: standard windows
+  by subrole, so each one tiled and pushed the layout around. A window
+  that says it is a dialog, modal or fixed-size with its zoom button
+  greyed out, now floats. Only the window's own word counts: an app
+  still launching that answers nothing about its buttons tiles as
+  always, and a window floated on its word is asked again for ten
+  seconds and tiled the moment it describes itself as a normal window,
+  so nothing can get stuck floating the way launch-time floats once
+  did. A rule that names the window overrides this either way.
+
 ## [1.3.0] - 2026-10-23
 
 ### Added

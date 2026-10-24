@@ -651,7 +651,7 @@ impl<P: Platform> Reactor<P> {
         ok()
     }
 
-    fn apply_layout_arg(&mut self, id: WindowId, arg: LayoutArg) -> bool {
+    pub(super) fn apply_layout_arg(&mut self, id: WindowId, arg: LayoutArg) -> bool {
         let m = &self.wins[id];
         let (kind, leaf, ws) = (m.w.kind, m.leaf, m.ws);
         match arg {
@@ -660,6 +660,8 @@ impl<P: Platform> Reactor<P> {
                     return false;
                 }
                 self.detach(id);
+                // The user's call; the window's own word no longer counts.
+                self.wins[id].shape_until = None;
                 self.wins[id].w.kind = WindowKind::Floating;
                 self.attach(id, ws, false);
                 self.raise_h(self.wins[id].w.handle);
@@ -670,6 +672,7 @@ impl<P: Platform> Reactor<P> {
                     return false;
                 }
                 self.detach(id);
+                self.wins[id].shape_until = None;
                 self.wins[id].w.kind = WindowKind::Tiled;
                 self.attach(id, ws, true);
                 true

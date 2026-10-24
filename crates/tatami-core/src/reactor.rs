@@ -106,6 +106,12 @@ const ERROR_RETRY: [Duration; 3] = [
 /// that ignored writes while launching would otherwise keep its launch
 /// size as a minimum for the daemon's life.
 const STUBBORN_FOR: Duration = Duration::from_secs(30);
+/// A window floated on its own word (modal, or fixed-size with no zoom)
+/// is asked again on every rescan for this long and tiled as soon as it
+/// says otherwise: an app still launching can describe its main window
+/// as a dialog, and a main window floating with the keys dead to it is
+/// the thing tatami must never do.
+const SHAPE_RECHECK_FOR: Duration = Duration::from_secs(10);
 /// How long the overview's highlight rests on a window before its hidden
 /// workspace is shown: long enough to arrow past, short enough to feel
 /// like a glance.
@@ -152,6 +158,8 @@ struct Managed {
     /// The size last refused, so the re-probe every `STUBBORN_FOR` does
     /// not warn about the same refusal again.
     last_refused: Option<tatami_protocol::Size>,
+    /// Floated on the window's own word; asked again until then.
+    shape_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -2609,9 +2617,39 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
+    /// Windows floated on their own word are asked again; one that no
+    /// longer calls itself a dialog is tiled.
+    fn recheck_shapes(&mut self) {
+        let now = self.now;
+        let due: Vec<(WindowId, WindowHandle)> = self
+            .wins
+            .iter()
+            .filter(|(_, m)| m.shape_until.is_some())
+            .map(|(id, m)| (id, m.w.handle))
+            .collect();
+        for (id, h) in due {
+            let m = &mut self.wins[id];
+            if m.w.kind != WindowKind::Floating || m.shape_until.is_some_and(|t| t <= now) {
+                m.shape_until = None;
+                continue;
+            }
+            if self.p.window_shape(h).is_some_and(|s| !s.dialog_like()) {
+                let m = &mut self.wins[id];
+                m.shape_until = None;
+                tracing::info!(app = %m.w.app_name, title = %m.w.title, "window no longer calls itself a dialog; tiling it");
+                if self.apply_layout_arg(id, tatami_protocol::LayoutArg::Tiling) {
+                    let ws = self.wins[id].ws;
+                    self.relayout(ws);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     fn rescan_new_apps(&mut self) {
         self.sweep_dead_apps();
         self.sweep_vanished_windows();
+        self.recheck_shapes();
         let new: Vec<AppInfo> = self
             .p
             .running_apps()
@@ -2713,7 +2751,13 @@ impl<P: Platform> Reactor<P> {
     /// says about its size while launching is not trusted (a window that
     /// floats is dead to the keys), and a size it insists on is learned
     /// from the frame writes.
-    fn classify(&self, info: &WindowInfo, app: &AppInfo) -> Option<(WindowKind, Option<String>)> {
+    /// What to do with a window: its kind, a rule's workspace, and
+    /// whether it floats on its own word rather than a rule's.
+    fn classify(
+        &self,
+        info: &WindowInfo,
+        app: &AppInfo,
+    ) -> Option<(WindowKind, Option<String>, bool)> {
         if info.role != "AXWindow" {
             return None;
         }
@@ -2736,14 +2780,21 @@ impl<P: Platform> Reactor<P> {
         if !standard && !dialog {
             return None;
         }
+        // A window that names itself a dialog floats unless a rule names
+        // it: a rule is the user's word and makes its own call.
+        let on_word = rule.is_none() && info.shape.dialog_like();
         let kind = if info.fullscreen {
             WindowKind::NativeFullscreen
-        } else if rule.is_some_and(|r| r.float) {
+        } else if rule.is_some_and(|r| r.float) || on_word {
             WindowKind::Floating
         } else {
             WindowKind::Tiled
         };
-        Some((kind, rule.and_then(|r| r.workspace.clone())))
+        Some((
+            kind,
+            rule.and_then(|r| r.workspace.clone()),
+            on_word && kind == WindowKind::Floating,
+        ))
     }
 
     /// Start managing a window. `fresh`: it just appeared (inserted after the
@@ -2751,7 +2802,7 @@ impl<P: Platform> Reactor<P> {
     /// caller lays out.
     fn adopt(&mut self, info: WindowInfo, fresh: bool) {
         let app = self.app_info(info.pid);
-        let Some((kind, rule_ws)) = self.classify(&info, &app) else {
+        let Some((kind, rule_ws, on_word)) = self.classify(&info, &app) else {
             return;
         };
         let m = self.monitor_for_rect(&info.frame);
@@ -2777,6 +2828,7 @@ impl<P: Platform> Reactor<P> {
             float_frame: None,
             stubborn_until: None,
             last_refused: None,
+            shape_until: on_word.then(|| self.now + SHAPE_RECHECK_FOR),
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;

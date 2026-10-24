@@ -98,12 +98,17 @@ scripts/install.sh --upgrade                                                    
   forgets a window. A list with none of our windows in it is ignored. Lock and unlock also report screen changes
   with no screens, then the same screens; `on_screens_changed` does
   nothing for either.
-- A new standard window is always a tile; only a rule floats one. An
-  app still launching says its size is not settable and errors on frame
-  writes, and taking either as "cannot be tiled" left windows floating
-  for good with the keys dead to them. Errors are retried on a slow
-  clock (`ERROR_RETRY`) with the window a tile throughout; a refused
-  size is a minimum for `STUBBORN_FOR`, not for life.
+- A new standard window is always a tile; a rule floats one, or the
+  window's own word that it is a dialog (`Shape::dialog_like`: `AXModal`,
+  or size not settable *and* the zoom button disabled or absent while
+  the close button answers). An app still launching says its size is
+  not settable and errors on frame writes, and taking either alone as
+  "cannot be tiled" left windows floating for good with the keys dead
+  to them; silence from AX is therefore never evidence, and a window
+  floated on its word is asked again for `SHAPE_RECHECK_FOR` and tiled
+  the moment it says otherwise. Errors are retried on a slow clock
+  (`ERROR_RETRY`) with the window a tile throughout; a refused size is
+  a minimum for `STUBBORN_FOR`, not for life.
 - Hidden workspaces park windows with exactly 1pt still on their own
   monitor (`parking.rs`); the corner is chosen so nothing peeks onto a
   neighbour. On quit/SIGTERM everything is un-parked. After a `kill -9`

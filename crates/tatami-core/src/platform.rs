@@ -41,9 +41,41 @@ pub struct WindowInfo {
     pub minimized: bool,
     /// macOS native fullscreen (`AXFullScreen`).
     pub fullscreen: bool,
-    /// Whether the app lets its size be set (`AXSize` settable). Fixed-size
-    /// windows (System Settings, Calculator, most dialogs) float.
+    pub shape: Shape,
+}
+
+/// What a window says about its own shape: the evidence that it is a
+/// dialog (a reminder, a permissions prompt, a settings sheet that calls
+/// itself a standard window) rather than a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Shape {
+    /// `AXSize` is settable.
     pub resizable: bool,
+    /// `AXModal`.
+    pub modal: bool,
+    /// The zoom button as the title bar shows it: `Some(true)` present and
+    /// enabled, `Some(false)` disabled, or absent while the close button
+    /// answers; `None` when Accessibility did not answer at all, as an app
+    /// still launching does not.
+    pub zoomable: Option<bool>,
+}
+
+impl Shape {
+    /// An ordinary document window.
+    pub fn document() -> Self {
+        Self {
+            resizable: true,
+            modal: false,
+            zoomable: Some(true),
+        }
+    }
+
+    /// Modal, or fixed-size with no working zoom button. Either is the
+    /// window's own word, backed by an answering Accessibility tree; a
+    /// silent one proves nothing and the window tiles.
+    pub fn dialog_like(&self) -> bool {
+        self.modal || (!self.resizable && self.zoomable == Some(false))
+    }
 }
 
 /// Order of AX attribute writes. Some apps clamp a size set before the
@@ -250,6 +282,9 @@ pub trait Platform {
     /// window, so the window server, which needs no Accessibility, is
     /// what says whether a window still exists.
     fn live_windows(&self) -> Vec<WindowHandle>;
+    /// The window's shape as it reports it now; `None` for a window that
+    /// is gone or an app that does not answer.
+    fn window_shape(&self, w: WindowHandle) -> Option<Shape>;
     /// Windows of one app, in no particular order. Only windows worth
     /// managing are returned (role `AXWindow`); the reactor filters by subrole.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo>;
