@@ -1,6 +1,6 @@
 [package]
 name = "hoarder"
-version = "2.5.1"
+version = "2.6.0"
 edition = "2024"
 build = "build.rs"
 description = "Tray-resident clipboard manager for macOS and Windows in Rust + egui"
@@ -11,7 +11,6 @@ keywords = ["clipboard", "macos", "windows", "tray", "egui"]
 categories = ["command-line-utilities"]
 
 [dependencies]
-auto-launch = "0.6.0"
 chacha20poly1305 = "0.10.1"
 clipboard-rs = "0.3.4"
 directories = "6.0.0"
@@ -45,3 +44,8 @@ windows-native-keyring-store = "1.1.0"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+# A panic anywhere aborts the process (after the panic hook has logged it)
+# instead of leaving a half-dead app; launchd's KeepAlive restarts it.
+panic = "abort"

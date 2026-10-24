@@ -44,7 +44,12 @@ warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
 bold "Uninstalling Hoarder"
 
-# 1. Stop it.
+# 1. Stop it. The 2.6.0+ LaunchAgent has KeepAlive, so unload it first or
+#    launchd restarts the process we are about to kill.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    launchctl bootout "gui/$(id -u)/Hoarder" >/dev/null 2>&1 \
+        && info "unloaded the Hoarder LaunchAgent" || true
+fi
 if pgrep -x hoarder >/dev/null 2>&1; then
     info "stopping the running Hoarder…"
     pkill -TERM -x hoarder 2>/dev/null || true

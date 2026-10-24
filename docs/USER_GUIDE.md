@@ -179,9 +179,11 @@ both the keychain entry and the metadata.
 
 ### Startup
 
-- **Launch at login** — uses the `auto-launch` crate. Toggling triggers an
-  immediate enable/disable; on macOS Sequoia+ you'll see a one-time
-  permission prompt the first time.
+- **Launch at login** — installs `~/Library/LaunchAgents/Hoarder.plist`
+  and loads it with `launchctl`. launchd also restarts Hoarder within 5 s
+  if it ever crashes. Quit (`Ctrl+Shift+q` or Settings → Quit) unloads it,
+  so quitting really quits until the next login. macOS only; on macOS
+  Sequoia+ you'll see a one-time background-item notice the first time.
 
 ### Keybinds
 
@@ -253,9 +255,10 @@ tccutil reset Accessibility com.dhishumb.hoarder
 ```
 
 then enable it again when the dialog appears. `~/.hoarder/hoarder.log`
-(written when Hoarder is launched from Finder or the login item) says
-`accessibility: trusted` or `NOT trusted` at startup, and records each
-paste attempt.
+(written when Hoarder is launched from Finder or the login item; each
+line timestamped, kept across launches, rotated to `hoarder.log.1` past
+1 MiB) says `accessibility: trusted` or `NOT trusted` at startup, and
+records each paste attempt.
 
 **`hoarder` exits immediately with "another instance is already running".**
 That's the single-instance lock (`~/.hoarder/hoarder.lock`). Use the one

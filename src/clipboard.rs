@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 use clipboard_rs::{
     Clipboard, ClipboardContext, ClipboardHandler, ClipboardWatcher, ClipboardWatcherContext,
@@ -65,7 +65,11 @@ impl Snapshot {
         {
             return Some(SlotItem::Entry(e.clone()));
         }
-        if let Some(r) = self.secrets.iter().find(|r| r.slot.is_some() && r.slot == slot) {
+        if let Some(r) = self
+            .secrets
+            .iter()
+            .find(|r| r.slot.is_some() && r.slot == slot)
+        {
             return Some(SlotItem::Secret(r.clone()));
         }
         let p = self.permanent.len();
@@ -90,11 +94,11 @@ static SUPPRESS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Don't record `text` when it next appears on the clipboard.
 pub fn suppress_capture_of(text: &str) {
-    *SUPPRESS.lock().unwrap() = Some(text.to_string());
+    *lock(&SUPPRESS) = Some(text.to_string());
 }
 
 fn take_suppressed_if(text: &str) -> bool {
-    let mut g = SUPPRESS.lock().unwrap();
+    let mut g = lock(&SUPPRESS);
     if g.as_deref() == Some(text) {
         *g = None;
         true
@@ -102,7 +106,29 @@ fn take_suppressed_if(text: &str) -> bool {
         false
     }
 }
+
+/// Lock `m`, recovering from poison. A thread that panicked while holding
+/// the store lock leaves the data as it was at the panic — every mutation
+/// here is a few in-memory steps — and that last state is far better than
+/// every later `lock().unwrap()` panicking in turn, which would stop capture
+/// for good while the popup kept showing stale history.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| {
+        eprintln!("hoarder: recovered a poisoned lock; continuing with the last good state");
+        m.clear_poison();
+        poisoned.into_inner()
+    })
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Clipboard texts the watcher has handed to `push_text` since start, for
+/// the heartbeat: a count that stops moving while you copy means capture
+/// has stalled.
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+/// How often the heartbeat line is logged.
+const HEARTBEAT: Duration = Duration::from_secs(10 * 60);
+/// Pause before rebuilding a clipboard watcher that stopped or failed.
+const WATCHER_RESTART_DELAY: Duration = Duration::from_secs(1);
 /// Bumped on every mutation of `State`. The UI polls this (one atomic
 /// load) and only takes a full `snapshot()` when it has changed.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -116,7 +142,7 @@ fn bump_generation() {
 }
 
 pub fn snapshot() -> Snapshot {
-    let s = state().lock().unwrap();
+    let s = lock(state());
     Snapshot {
         permanent: s.permanent.clone(),
         history: s.history.iter().cloned().collect(),
@@ -134,7 +160,7 @@ pub fn start_capture() {
         if max_id >= NEXT_ID.load(Ordering::Relaxed) {
             NEXT_ID.store(max_id + 1, Ordering::Relaxed);
         }
-        state().lock().unwrap().permanent = items;
+        lock(state()).permanent = items;
     }
     let secret_refs = secrets::load_metadata();
     if !secret_refs.is_empty() {
@@ -142,55 +168,82 @@ pub fn start_capture() {
         if max_id >= NEXT_ID.load(Ordering::Relaxed) {
             NEXT_ID.store(max_id + 1, Ordering::Relaxed);
         }
-        state().lock().unwrap().secrets = secret_refs;
+        lock(state()).secrets = secret_refs;
     }
-    if config::get().persist_history {
-        if let Some(items) = load_history() {
-            let max_id = items.iter().map(|e| e.id).max().unwrap_or(0);
-            if max_id >= NEXT_ID.load(Ordering::Relaxed) {
-                NEXT_ID.store(max_id + 1, Ordering::Relaxed);
-            }
-            let cfg = config::get();
-            let cap = cfg.history_size.max(1);
-            let mut s = state().lock().unwrap();
-            // Drop anything over the size cap too, so lowering the cap (or
-            // upgrading from a version without one) frees memory on restart.
-            for entry in items
-                .into_iter()
-                .filter(|e| e.text.len() <= cfg.max_entry_bytes)
-                .take(cap)
-            {
-                s.history.push_back(entry);
-            }
-            drop(s);
-            // Re-save immediately so any legacy plaintext file gets rewritten
-            // encrypted at startup, without waiting for the next mutation.
-            save_history();
+    if config::get().persist_history
+        && let Some(items) = load_history()
+    {
+        let max_id = items.iter().map(|e| e.id).max().unwrap_or(0);
+        if max_id >= NEXT_ID.load(Ordering::Relaxed) {
+            NEXT_ID.store(max_id + 1, Ordering::Relaxed);
         }
+        let cfg = config::get();
+        let cap = cfg.history_size.max(1);
+        let mut s = lock(state());
+        // Drop anything over the size cap too, so lowering the cap (or
+        // upgrading from a version without one) frees memory on restart.
+        for entry in items
+            .into_iter()
+            .filter(|e| e.text.len() <= cfg.max_entry_bytes)
+            .take(cap)
+        {
+            s.history.push_back(entry);
+        }
+        drop(s);
+        // Re-save immediately so any legacy plaintext file gets rewritten
+        // encrypted at startup, without waiting for the next mutation.
+        save_history();
     }
     // Same for permanent — re-save to ensure encryption.
     save_permanent();
     bump_generation();
 
-    std::thread::spawn(move || {
-        if let Ok(ctx) = ClipboardContext::new()
-            && !is_sensitive_payload(&ctx)
-            && let Ok(text) = ctx.get_text()
-        {
-            push_text(text);
-        }
+    std::thread::Builder::new()
+        .name("clipboard-watch".into())
+        .spawn(supervise_watcher)
+        .expect("spawn clipboard watcher");
+    std::thread::Builder::new()
+        .name("heartbeat".into())
+        .spawn(heartbeat)
+        .expect("spawn heartbeat");
+}
 
-        let watcher = ClipboardWatcherContext::<Handler>::new();
-        let mut watcher = match watcher {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("hoarder: clipboard watcher init failed: {e:?}");
-                return;
+/// The capture thread. `start_watch` is meant to run forever; if it ever
+/// returns (or the watcher cannot be built), log it and build a new one a
+/// second later instead of letting capture end silently.
+fn supervise_watcher() {
+    if let Ok(ctx) = ClipboardContext::new()
+        && !is_sensitive_payload(&ctx)
+        && let Ok(text) = ctx.get_text()
+    {
+        push_text(text);
+    }
+    loop {
+        match ClipboardWatcherContext::<Handler>::new() {
+            Ok(mut watcher) => {
+                watcher.add_handler(Handler);
+                eprintln!("hoarder: clipboard watcher started");
+                watcher.start_watch();
+                eprintln!("hoarder: clipboard watcher stopped; restarting");
             }
+            Err(e) => {
+                eprintln!("hoarder: clipboard watcher init failed: {e:?}; retrying");
+            }
+        }
+        std::thread::sleep(WATCHER_RESTART_DELAY);
+    }
+}
+
+fn heartbeat() {
+    loop {
+        std::thread::sleep(HEARTBEAT);
+        let items = {
+            let s = lock(state());
+            s.history.len() + s.permanent.len()
         };
-        watcher.add_handler(Handler);
-        watcher.start_watch();
-    });
+        let captures = CAPTURES.load(Ordering::Relaxed);
+        eprintln!("hoarder: heartbeat items={items} captures={captures}");
+    }
 }
 
 struct Handler;
@@ -242,10 +295,15 @@ pub fn tidy(text: String) -> String {
         return text;
     }
     let t = text.trim_matches(['\n', '\r']);
-    if t.len() == text.len() { text } else { t.to_string() }
+    if t.len() == text.len() {
+        text
+    } else {
+        t.to_string()
+    }
 }
 
 fn push_text(text: String) {
+    CAPTURES.fetch_add(1, Ordering::Relaxed);
     let text = tidy(text);
     if text.is_empty() {
         return;
@@ -263,7 +321,7 @@ fn push_text(text: String) {
         return;
     }
     let cap = cfg.history_size.max(1);
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
     let State {
         history, permanent, ..
     } = &mut *s;
@@ -326,7 +384,7 @@ fn insert_text(
 /// Move an entry from history → permanent (pin) or permanent → history-front (unpin).
 /// Returns the new pinned state, or None if the id wasn't found anywhere.
 pub fn toggle_pin(id: u64) -> Option<bool> {
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
 
     if let Some(idx) = s.permanent.iter().position(|e| e.id == id) {
         let entry = s.permanent.remove(idx);
@@ -361,7 +419,7 @@ pub fn toggle_pin(id: u64) -> Option<bool> {
 /// in the OS keychain and removes the original entry from memory + persisted
 /// permanent.json. Returns true on success.
 pub fn save_as_secret(id: u64, label: String) -> bool {
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
 
     let value = if let Some(idx) = s.history.iter().position(|e| e.id == id) {
         let entry = s.history.remove(idx).unwrap();
@@ -378,7 +436,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
     if let Err(e) = secrets::save(id, &value) {
         eprintln!("hoarder: secret save failed: {e}");
         // Put the entry back so we don't lose data
-        let mut s = state().lock().unwrap();
+        let mut s = lock(state());
         s.history.push_front(Entry {
             id,
             text: value,
@@ -391,7 +449,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
         return false;
     }
 
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
     s.secrets.push(SecretRef {
         id,
         label: label.clone(),
@@ -421,7 +479,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
 
 /// Name (or un-name, with `None`) a history/pinned entry.
 pub fn set_label(id: u64, label: Option<String>) -> bool {
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
     let State {
         history, permanent, ..
     } = &mut *s;
@@ -432,7 +490,9 @@ pub fn set_label(id: u64, label: Option<String>) -> bool {
     else {
         return false;
     };
-    e.label = label.filter(|l| !l.trim().is_empty()).map(|l| l.trim().to_string());
+    e.label = label
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string());
     drop(s);
     bump_generation();
     save_permanent();
@@ -446,7 +506,7 @@ pub fn rename_secret(id: u64, label: String) -> bool {
     if label.is_empty() {
         return false;
     }
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
     let Some(r) = s.secrets.iter_mut().find(|r| r.id == id) else {
         return false;
     };
@@ -463,7 +523,7 @@ pub fn rename_secret(id: u64, label: String) -> bool {
 /// away from whoever had it. Assigning the slot an item already has clears
 /// it. Returns the item's new slot, or None if `id` was not found.
 pub fn assign_slot(id: u64, slot: u8) -> Option<Option<u8>> {
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
     let State {
         history,
         permanent,
@@ -515,7 +575,7 @@ fn assign_slot_in(
 
 /// Remove a clip (history or pinned) outright.
 pub fn delete_entry(id: u64) -> bool {
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
     let before = s.history.len() + s.permanent.len();
     s.history.retain(|e| e.id != id);
     s.permanent.retain(|e| e.id != id);
@@ -531,7 +591,7 @@ pub fn delete_entry(id: u64) -> bool {
 }
 
 pub fn delete_secret(id: u64) {
-    let mut s = state().lock().unwrap();
+    let mut s = lock(state());
     s.secrets.retain(|r| r.id != id);
     let refs = s.secrets.clone();
     drop(s);
@@ -567,7 +627,7 @@ fn save_history() {
     let Some(p) = history_path() else {
         return;
     };
-    let history: Vec<Entry> = state().lock().unwrap().history.iter().cloned().collect();
+    let history: Vec<Entry> = lock(state()).history.iter().cloned().collect();
     let Ok(json) = serde_json::to_vec(&history) else {
         eprintln!("hoarder: failed to serialize history");
         return;
@@ -579,7 +639,7 @@ fn save_history() {
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(e) = std::fs::write(&p, blob) {
+    if let Err(e) = crate::paths::atomic_write(&p, &blob) {
         eprintln!("hoarder: failed to write history: {e}");
     }
 }
@@ -612,7 +672,7 @@ fn save_permanent() {
     let Some(p) = permanent_path() else {
         return;
     };
-    let permanent = state().lock().unwrap().permanent.clone();
+    let permanent = lock(state()).permanent.clone();
     let Ok(json) = serde_json::to_vec(&permanent) else {
         eprintln!("hoarder: failed to serialize permanent");
         return;
@@ -624,7 +684,7 @@ fn save_permanent() {
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(e) = std::fs::write(&p, blob) {
+    if let Err(e) = crate::paths::atomic_write(&p, &blob) {
         eprintln!("hoarder: failed to write permanent: {e}");
     }
 }
@@ -682,7 +742,11 @@ mod tests {
         let mut h = VecDeque::from([entry(3, "c"), entry(2, "b"), entry(1, "a")]);
         assert!(insert_text(&mut h, &[], "a", 10, || 99));
         assert_eq!(texts(&h), ["a", "c", "b"]);
-        assert_eq!(h.front().unwrap().id, 1, "dedupe must not allocate a new id");
+        assert_eq!(
+            h.front().unwrap().id,
+            1,
+            "dedupe must not allocate a new id"
+        );
         assert_eq!(h.len(), 3, "dedupe must not grow history");
     }
 
@@ -725,8 +789,40 @@ mod tests {
         snap.secrets[0].slot = Some(1);
         snap.history[0].slot = Some(3);
         assert!(matches!(snap.nth(0), Some(SlotItem::Secret(s)) if s.id == 3));
-        assert!(matches!(snap.nth(1), Some(SlotItem::Entry(e)) if e.id == 2), "slot 2 falls back to position");
+        assert!(
+            matches!(snap.nth(1), Some(SlotItem::Entry(e)) if e.id == 2),
+            "slot 2 falls back to position"
+        );
         assert!(matches!(snap.nth(2), Some(SlotItem::Entry(e)) if e.id == 2));
+    }
+
+    #[test]
+    fn poisoned_store_lock_keeps_last_good_state() {
+        {
+            let mut s = lock(state());
+            s.history.clear();
+            s.history.push_front(entry(41, "last good"));
+        }
+        let crashed = std::thread::spawn(|| {
+            let _guard = lock(state());
+            panic!("simulated panic while holding the store lock");
+        })
+        .join();
+        assert!(crashed.is_err());
+        assert!(
+            state().is_poisoned(),
+            "the panic must have poisoned the lock"
+        );
+
+        let snap = snapshot();
+        assert_eq!(
+            texts(&snap.history.iter().cloned().collect()),
+            ["last good"]
+        );
+        assert!(!state().is_poisoned(), "recovery clears the poison");
+        // And the store keeps working afterwards.
+        lock(state()).history.push_front(entry(42, "after"));
+        assert_eq!(snapshot().history.len(), 2);
     }
 
     #[test]
@@ -734,15 +830,27 @@ mod tests {
         let mut permanent = vec![entry(1, "p")];
         let mut history = VecDeque::from([entry(2, "h")]);
         let mut secrets = vec![secret(3, "s")];
-        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 1, 4), Some(Some(4)));
+        assert_eq!(
+            assign_slot_in(&mut permanent, &mut history, &mut secrets, 1, 4),
+            Some(Some(4))
+        );
         assert_eq!(permanent[0].slot, Some(4));
         // Same slot to a secret steals it.
-        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 3, 4), Some(Some(4)));
+        assert_eq!(
+            assign_slot_in(&mut permanent, &mut history, &mut secrets, 3, 4),
+            Some(Some(4))
+        );
         assert_eq!(permanent[0].slot, None);
         assert_eq!(secrets[0].slot, Some(4));
         // Assigning the slot it already has clears it.
-        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 3, 4), Some(None));
+        assert_eq!(
+            assign_slot_in(&mut permanent, &mut history, &mut secrets, 3, 4),
+            Some(None)
+        );
         assert_eq!(secrets[0].slot, None);
-        assert_eq!(assign_slot_in(&mut permanent, &mut history, &mut secrets, 99, 1), None);
+        assert_eq!(
+            assign_slot_in(&mut permanent, &mut history, &mut secrets, 99, 1),
+            None
+        );
     }
 }

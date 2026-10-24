@@ -36,7 +36,11 @@ bit us on the way here.
                 ├─ history.json    (XChaCha20-Poly1305)
                 ├─ permanent.json  (XChaCha20-Poly1305)
                 ├─ secrets.json    (XChaCha20-Poly1305, metadata only)
-                └─ .key            (32-byte AEAD key, mode 0600)
+                ├─ .key            (32-byte AEAD key, mode 0600)
+                ├─ hoarder.log(.1) (stderr, appended, rotated at 1 MiB)
+                └─ launchd.log     (launchd's stderr: pre-log-install output only)
+                + ~/Library/LaunchAgents/Hoarder.plist (KeepAlive; when
+                  "Launch at login" is on)
                 + OS keychain (macOS Keychain / Windows Credential Manager;
                   service "Hoarder", one entry per secret value)
 ```
@@ -63,9 +67,10 @@ to pick up clipboard and config changes.
 | `secrets.rs`     | `SecretRef`, keyring-core store init, per-id keychain CRUD, encrypted metadata I/O            |
 | `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write + synthesized `Cmd/Ctrl+v` via `enigo` |
 | `focus.rs`       | Remember the frontmost app before the popup takes focus; re-activate it before pasting (macOS + Windows) |
-| `autostart.rs`   | Wraps `auto-launch`; reconciles `config.autostart` with OS state on every launch              |
+| `autostart.rs`   | Writes/loads `~/Library/LaunchAgents/Hoarder.plist` (KeepAlive) via `launchctl`; reconciles it with `config.autostart` on launch; unloads it before Quit. macOS only, "unsupported" elsewhere |
+| `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.hoarder/hoarder.log`, appended, rotated to `.1` past 1 MiB, every line timestamped to the ms; `flush()` before `_exit`/abort |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the JSON files; key in `~/.hoarder/.key` (0600)                   |
-| `paths.rs`       | All persistence paths under `~/.hoarder/`; legacy migration from `Application Support`        |
+| `paths.rs`       | All persistence paths under `~/.hoarder/` (`$HOARDER_HOME` overrides); `atomic_write` (tmp → fsync → rename); legacy migration from `Application Support` |
 
 ## Key dependencies
 
@@ -78,7 +83,6 @@ to pick up clipboard and config changes.
 | `enigo`                 | Synthesized `Cmd+v` / `Ctrl+v` keystroke after paste           |
 | `keyring-core` + native store crates | OS keychain (Apple / Windows) for secret values   |
 | `chacha20poly1305`      | AEAD for the encrypted JSON files                              |
-| `auto-launch`           | Login items / autostart                                        |
 | `objc2-app-kit`         | macOS: activation policy, Spaces, NSScreen, focus restoration  |
 | `windows`               | Windows: monitor lookup, foreground window                     |
 | `raw-window-handle`     | Reach the NSWindow behind the eframe viewport                  |
@@ -112,7 +116,7 @@ machine builds its own binary).
 | Script            | Role                                                                                 |
 | ----------------- | ------------------------------------------------------------------------------------ |
 | `install.sh`      | Build → `~/.local/bin/hoarder` → sign → smoke test → `Hoarder.app` → relaunch. `--upgrade` skips the first-run notes. |
-| `uninstall.sh`    | Stop, remove binary/.app/login item; `--purge` / `--keep` for `~/.hoarder/`.         |
+| `uninstall.sh`    | Unload the LaunchAgent, stop, remove binary/.app/login item; `--purge` / `--keep` for `~/.hoarder/`. |
 | `bundle-app.sh`   | `dist/Hoarder.app` with `LSUIElement=true`; `--install` copies to `/Applications`.   |
 | `make-dmg.sh`     | `dist/Hoarder-<v>.dmg` for a Mac that won't build from source.                       |
 | `codesign-lib.sh` | Sourced by the above. Creates/uses the `hoarder-codesign` self-signed cert.          |
@@ -183,8 +187,27 @@ cdhash and change every build. See gotcha #7.
   for unchanged entries. `serde`'s `rc` feature makes it serialize as a
   plain string.
 - `save_history`, `save_permanent`, `save_secrets_metadata` all
-  serialize to JSON bytes → `crypto::encrypt(&bytes)` → file write. They
-  fire on every mutation that touches the corresponding `State` slice.
+  serialize to JSON bytes → `crypto::encrypt(&bytes)` →
+  `paths::atomic_write`. They fire on every mutation that touches the
+  corresponding `State` slice. Every file Hoarder writes (`config.json`
+  and `.key` too) goes through `atomic_write`: `<file>.tmp` (0600),
+  fsync, rename over the old file, fsync the directory. A crash mid-save
+  leaves the previous file, which still decrypts, never a truncated one.
+
+### Supervision and logging
+
+- `main` takes the instance lock, *then* calls `log::install()`, so a
+  second launch never touches the running copy's log. A copy started by
+  the LaunchAgent (`XPC_SERVICE_NAME == "Hoarder"`) that finds the lock
+  taken waits for it instead of exiting (see gotcha 12).
+- The panic hook logs `hoarder: panic: <msg> at <location>` and a forced
+  backtrace, flushes the log and aborts; release builds use
+  `panic = "abort"`. With "Launch at login" on, launchd restarts Hoarder
+  within 5 s.
+- The capture thread rebuilds the clipboard watcher a second after
+  `start_watch` returns. Store locks recover from poison
+  (`clipboard::lock`), and a `heartbeat items=N captures=M` line every
+  10 minutes shows whether capture is still moving.
 - `crypto::decrypt` recognizes the `b"HRDR1\0"` magic header. Files that
   don't have it are treated as legacy plaintext-JSON and silently migrated
   on first load (the next `save_*` call rewrites them encrypted).
@@ -235,9 +258,9 @@ labelled in the UI; `Snapshot::nth` defines their order.
    can't. The lock is released by the kernel on any exit path, including
    `libc::_exit`.
 
-5. **Autostart path drift**. `auto-launch` registers an absolute path. When
+5. **Autostart path drift**. The LaunchAgent records an absolute path. When
    the binary moves (1.0.x `~/.cargo/bin` → `/Applications/Hoarder.app`)
-   the login item points at nothing and `is_enabled()` still says true.
+   the agent points at nothing while the plist still exists.
    `config.autostart_path` remembers what was registered; `sync_on_startup`
    re-registers when it differs. Register the executable, never the
    `.app` directory: launchd execs the path directly.
@@ -291,6 +314,17 @@ labelled in the UI; `Snapshot::nth` defines their order.
     the one native store crate per platform (`apple-native-keyring-store`,
     `windows-native-keyring-store`) instead.
 
+12. **KeepAlive restarts every exit, including clean ones.** Measured
+    2026-10-23: a `KeepAlive` job that exits 0 is started again every
+    `ThrottleInterval` (5 s). Hence: a LaunchAgent copy that loses the
+    instance lock waits on it instead of exiting; `quit_now` calls
+    `autostart::before_quit`, which boots the agent out first; and a copy
+    that *is* the job never boots itself out from the Settings toggle
+    (`launchctl bootout` would kill it) — the plist change applies at the
+    next login. Before 2.6.0 the `auto-launch` crate wrote the same
+    `Hoarder.plist` without `KeepAlive`; `sync_on_startup` rewrites it.
+    With `HOARDER_HOME` set, the LaunchAgent is never touched.
+
 ## Adding a feature
 
 A typical mini-flow:
@@ -314,9 +348,14 @@ A typical mini-flow:
 ## Testing
 
 `cargo test` covers the pure pieces: `clipboard::insert_text` (ordering,
-cap, move-to-front dedupe, pinned no-op), `Snapshot::nth`, the `crypto`
-AEAD round-trip / tamper / legacy-plaintext detection, the color parser
-and the hotkey spelling normalizer. Everything touching the window, the
+cap, move-to-front dedupe, pinned no-op), `Snapshot::nth`, store-lock
+poison recovery, the `crypto` AEAD round-trip / tamper / legacy-plaintext
+detection, `paths::atomic_write` (no `.tmp` left; a simulated kill
+between tmp write and rename leaves the old file decryptable), the log
+sink (append, rotation at 1 MiB + 1 byte, timestamp on every line), the
+LaunchAgent plist (keys, escaping, `plutil -lint`), the color parser and
+the hotkey spelling normalizer. Tests write only to
+`$TMPDIR/hoarder-test-*`. Everything touching the window, the
 pasteboard, or the keychain is manual:
 
 - Capture 3 strings → popup → see all 3 newest-first on Clips

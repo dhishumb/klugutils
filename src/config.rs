@@ -168,7 +168,13 @@ impl Config {
         // stealing ⌘-chords from apps like plyterm that use ⌘ as a leader.
         let t = self.toggle_hotkey.trim();
         if t.is_empty()
-            || ["CmdOrCtrl+Shift+V", "CmdOrCtrl+Shift+v", "Alt+V", "CmdOrCtrl+Alt+v"].contains(&t)
+            || [
+                "CmdOrCtrl+Shift+V",
+                "CmdOrCtrl+Shift+v",
+                "Alt+V",
+                "CmdOrCtrl+Alt+v",
+            ]
+            .contains(&t)
         {
             self.toggle_hotkey = d.toggle_hotkey;
         }
@@ -187,11 +193,11 @@ impl Config {
 }
 
 fn save(cfg: &Config) -> std::io::Result<()> {
-    let p = path()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config dir"))?;
+    let p =
+        path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config dir"))?;
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let s = serde_json::to_string_pretty(cfg).expect("config serialize");
-    std::fs::write(p, s)
+    crate::paths::atomic_write(&p, s.as_bytes())
 }

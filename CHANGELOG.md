@@ -1,5 +1,42 @@
 # Changelog
 
+## v2.6.0 — 2026-10-23
+
+- **Fix: history could vanish after a crash or power loss.** Every file
+  (`history.json`, `permanent.json`, `secrets.json`, `config.json`, the
+  `.key`) is now written to `<file>.tmp`, fsynced and renamed into place,
+  so an interrupted save leaves the previous file intact and decryptable
+  instead of a truncated one that loads as empty history. Files are
+  created owner-only (0600).
+- **The log survives relaunches.** `~/.hoarder/hoarder.log` is appended
+  to instead of truncated on every launch, rotates to `hoarder.log.1`
+  past 1 MiB, and every line starts with a local timestamp to the
+  millisecond. It is opened only after the single-instance check, so a
+  second launch from Spotlight no longer wipes the running copy's log.
+- **Launch at login now supervises Hoarder.** The LaunchAgent
+  (`~/Library/LaunchAgents/Hoarder.plist`) is written by Hoarder itself
+  with `KeepAlive`, a 5 s `ThrottleInterval` and launchd's own output in
+  `~/.hoarder/launchd.log`; an existing pre-2.6 plist is rewritten on the
+  first launch. If Hoarder crashes, launchd restarts it within 5 s.
+  Quit (`Ctrl+Shift+q`, Settings → Quit) unloads the agent first, so quit
+  still means quit until the next login. The `auto-launch` dependency is
+  gone; on Windows, Launch at login is not supported in this build (the
+  toggle logs "unsupported").
+- **Capture can no longer stop silently.** If the clipboard watcher ever
+  returns, it is rebuilt a second later (`clipboard watcher stopped;
+  restarting` in the log). A panic while the history lock is held no
+  longer poisons every later access; Hoarder carries on with the last
+  good state. A `heartbeat items=N captures=M` line every 10 minutes
+  shows that capture is still moving.
+- **Crashes are logged, then end cleanly.** A panic logs its message,
+  location and a backtrace, then aborts (release builds use
+  `panic = "abort"`), rather than leaving a half-working app that shows
+  stale history.
+- `HOARDER_HOME` overrides `~/.hoarder` (data, lock and log); such a
+  scratch instance never touches the real LaunchAgent.
+- `scripts/uninstall.sh` unloads the LaunchAgent before stopping Hoarder,
+  so launchd doesn't restart it mid-uninstall.
+
 ## v2.5.1 — 2026-10-11
 
 - **Fix: pasting a clip typed an extra Enter.** Whole-line selections

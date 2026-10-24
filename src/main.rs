@@ -5,6 +5,7 @@ mod color;
 mod config;
 mod crypto;
 mod focus;
+mod log;
 mod paste;
 mod paths;
 mod platform;
@@ -64,13 +65,23 @@ fn main() {
             }
         }
     }
-    paths::migrate_legacy();
-    route_stderr_to_log();
-    eprintln!("hoarder: starting (build {})", env!("CARGO_PKG_VERSION"));
-    if !acquire_instance_lock() {
+    install_panic_hook();
+    // A copy started by our LaunchAgent must not exit when another copy
+    // holds the lock: with KeepAlive, launchd would start it again every
+    // 5 s. It waits and takes over if the other copy goes away.
+    if !acquire_instance_lock(autostart::launched_by_agent()) {
         eprintln!("hoarder: another instance is already running; exiting");
         return;
     }
+    // Only now, holding the lock: a second launch must never touch the
+    // running instance's log.
+    log::install();
+    eprintln!(
+        "hoarder: starting (build {}, pid {})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
+    paths::migrate_legacy();
     let cfg = config::init();
 
     secrets::init();
@@ -80,7 +91,9 @@ fn main() {
     // that mode is on, ask now (the system dialog) rather than silently
     // dropping the first paste.
     if !cfg.paste_on_select {
-        eprintln!("hoarder: paste on select is off; items go to the clipboard, you press Cmd/Ctrl+v");
+        eprintln!(
+            "hoarder: paste on select is off; items go to the clipboard, you press Cmd/Ctrl+v"
+        );
     } else if platform::accessibility_trusted(true) {
         eprintln!("hoarder: accessibility: trusted");
     } else {
@@ -116,7 +129,12 @@ fn main() {
             let (tx, rx) = mpsc::channel();
             let hotkeys = register_hotkeys(&cfg, tx.clone(), &cc.egui_ctx);
             let tray = build_tray(tx, &cc.egui_ctx);
-            Ok(Box::new(app::HoarderApp::new(&cc.egui_ctx, rx, hotkeys, tray)))
+            Ok(Box::new(app::HoarderApp::new(
+                &cc.egui_ctx,
+                rx,
+                hotkeys,
+                tray,
+            )))
         }),
     );
     if let Err(e) = result {
@@ -157,28 +175,32 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
     }
 }
 
-/// When launched from Finder or the login item, stderr goes nowhere, so
-/// every "paste synth failed" is lost. Send it to `~/.hoarder/hoarder.log`
-/// instead (truncated on each launch). A terminal launch keeps its tty.
-fn route_stderr_to_log() {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: plain fd query.
-        if unsafe { libc::isatty(2) } == 1 {
-            return;
-        }
-        let Some(path) = paths::file("hoarder.log") else {
-            return;
-        };
-        let Ok(file) = std::fs::File::create(&path) else {
-            return;
-        };
-        // SAFETY: dup2 onto fd 2; the File is leaked so the fd stays open.
-        if unsafe { libc::dup2(file.as_raw_fd(), 2) } != -1 {
-            std::mem::forget(file);
-        }
-    }
+/// Log any panic with its location and a backtrace, then abort. A
+/// half-dead process (a panicked capture thread, a poisoned lock) would
+/// keep showing stale history; a clean abort lets launchd's KeepAlive
+/// restart Hoarder with its data intact. Release builds also set
+/// `panic = "abort"`, so nothing unwinds past this hook.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(non-string payload)".into());
+        let at = info
+            .location()
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "unknown location".into());
+        let thread = std::thread::current();
+        eprintln!(
+            "hoarder: panic: {msg} at {at} (thread {})",
+            thread.name().unwrap_or("unnamed")
+        );
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        log::flush();
+        std::process::abort();
+    }));
 }
 
 /// Single-instance guard. Two copies of Hoarder would both watch the
@@ -186,7 +208,10 @@ fn route_stderr_to_log() {
 /// hotkeys (the second one's registrations silently fail). Lock a file
 /// under ~/.hoarder/ for the lifetime of the process; the OS releases it
 /// when we exit, however we exit (`_exit` included).
-fn acquire_instance_lock() -> bool {
+///
+/// With `wait`, block until the other instance releases the lock instead
+/// of giving up (the LaunchAgent copy, see `main`).
+fn acquire_instance_lock(wait: bool) -> bool {
     use std::fs::{File, TryLockError};
     use std::sync::OnceLock;
     static LOCK: OnceLock<File> = OnceLock::new();
@@ -206,6 +231,20 @@ fn acquire_instance_lock() -> bool {
             let _ = LOCK.set(file);
             true
         }
+        Err(TryLockError::WouldBlock) if wait => {
+            eprintln!("hoarder: another instance is running; standing by until it exits");
+            match file.lock() {
+                Ok(()) => {
+                    eprintln!("hoarder: the other instance exited; taking over");
+                    let _ = LOCK.set(file);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("hoarder: waiting for the instance lock failed ({e})");
+                    false
+                }
+            }
+        }
         Err(TryLockError::WouldBlock) => false,
         Err(TryLockError::Error(e)) => {
             eprintln!("hoarder: instance lock failed ({e}); continuing");
@@ -223,7 +262,11 @@ pub struct Hotkeys {
 /// "CmdOrCtrl" is the Electron/Tauri spelling users expect in config.json;
 /// global-hotkey only knows the concrete modifier.
 fn normalize_accel(accel: &str) -> String {
-    let platform_mod = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    let platform_mod = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
     let mut out = String::with_capacity(accel.len());
     for (i, part) in accel.split('+').enumerate() {
         if i > 0 {
@@ -327,7 +370,7 @@ fn build_tray(tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Option<tray_icon:
     // usually dark, so flip the glyph to white there.
     let mut rgba = TRAY_RGBA.to_vec();
     if !cfg!(target_os = "macos") {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 255;
             px[1] = 255;
             px[2] = 255;
@@ -346,7 +389,8 @@ fn build_tray(tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Option<tray_icon:
     let settings = MenuItem::new("Settings…", true, None);
     let quit = MenuItem::new("Quit Hoarder", true, None);
     let _ = menu.append_items(&[&show, &settings, &PredefinedMenuItem::separator(), &quit]);
-    let (show_id, settings_id, quit_id) = (show.id().clone(), settings.id().clone(), quit.id().clone());
+    let (show_id, settings_id, quit_id) =
+        (show.id().clone(), settings.id().clone(), quit.id().clone());
 
     let builder = TrayIconBuilder::new()
         .with_tooltip("Hoarder")
@@ -411,6 +455,8 @@ fn build_tray(tx: mpsc::Sender<Event>, ctx: &egui::Context) -> Option<tray_icon:
 /// Terminate the process unconditionally.
 pub fn quit_now() -> ! {
     eprintln!("hoarder: quit_now");
+    autostart::before_quit();
+    log::flush();
     platform::exit_now()
 }
 
@@ -420,13 +466,28 @@ mod tests {
 
     #[test]
     fn cmd_or_ctrl_is_resolved() {
-        let want = if cfg!(target_os = "macos") { "Cmd+Shift+V" } else { "Ctrl+Shift+V" };
+        let want = if cfg!(target_os = "macos") {
+            "Cmd+Shift+V"
+        } else {
+            "Ctrl+Shift+V"
+        };
         assert_eq!(normalize_accel("CmdOrCtrl+Shift+V"), want);
-        assert_eq!(normalize_accel("commandorcontrol+shift+v"), want.to_lowercase().replacen(
-            if cfg!(target_os = "macos") { "cmd" } else { "ctrl" },
-            if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" },
-            1,
-        ));
+        assert_eq!(
+            normalize_accel("commandorcontrol+shift+v"),
+            want.to_lowercase().replacen(
+                if cfg!(target_os = "macos") {
+                    "cmd"
+                } else {
+                    "ctrl"
+                },
+                if cfg!(target_os = "macos") {
+                    "Cmd"
+                } else {
+                    "Ctrl"
+                },
+                1,
+            )
+        );
         assert_eq!(normalize_accel("Alt+Space"), "Alt+Space");
     }
 }

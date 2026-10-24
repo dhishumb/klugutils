@@ -109,7 +109,7 @@ pub fn save_metadata(refs: &[SecretRef]) {
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(e) = std::fs::write(&p, blob) {
+    if let Err(e) = crate::paths::atomic_write(&p, &blob) {
         eprintln!("hoarder: failed to save secrets metadata: {e}");
     }
 }

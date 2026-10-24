@@ -31,12 +31,12 @@ static KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
 fn load_or_create_key() -> Option<[u8; 32]> {
     let path = crate::paths::file(KEY_FILE)?;
     if let Ok(s) = std::fs::read_to_string(&path) {
-        if let Some(bytes) = from_hex(s.trim()) {
-            if bytes.len() == 32 {
-                let mut k = [0u8; 32];
-                k.copy_from_slice(&bytes);
-                return Some(k);
-            }
+        if let Some(bytes) = from_hex(s.trim())
+            && bytes.len() == 32
+        {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&bytes);
+            return Some(k);
         }
         eprintln!("hoarder: encryption key file is malformed; regenerating");
     }
@@ -45,14 +45,11 @@ fn load_or_create_key() -> Option<[u8; 32]> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(e) = std::fs::write(&path, to_hex(&k)) {
+    // Created 0600 from the first byte (atomic_write), never readable by
+    // others even briefly.
+    if let Err(e) = crate::paths::atomic_write(&path, to_hex(&k).as_bytes()) {
         eprintln!("hoarder: failed to write key file: {e}");
         return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Some(k)
 }
@@ -78,7 +75,7 @@ pub fn has_magic(blob: &[u8]) -> bool {
     blob.len() >= MAGIC.len() + NONCE_LEN && &blob[..MAGIC.len()] == MAGIC
 }
 
-fn encrypt_with(key: &[u8; 32], plaintext: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn encrypt_with(key: &[u8; 32], plaintext: &[u8]) -> Option<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
@@ -91,7 +88,7 @@ fn encrypt_with(key: &[u8; 32], plaintext: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decrypt_with(key: &[u8; 32], blob: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decrypt_with(key: &[u8; 32], blob: &[u8]) -> Option<Vec<u8>> {
     if !has_magic(blob) {
         return None;
     }
@@ -111,14 +108,14 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(s.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let hi = nibble_val(chunk[0])?;
-        let lo = nibble_val(chunk[1])?;
+    for &[h, l] in bytes.as_chunks::<2>().0 {
+        let hi = nibble_val(h)?;
+        let lo = nibble_val(l)?;
         out.push((hi << 4) | lo);
     }
     Some(out)
@@ -173,7 +170,9 @@ mod tests {
     #[test]
     fn plaintext_json_is_not_mistaken_for_a_blob() {
         assert!(!has_magic(b"[]"));
-        assert!(!has_magic(b"[{\"id\":1,\"text\":\"legacy plaintext history\"}]"));
+        assert!(!has_magic(
+            b"[{\"id\":1,\"text\":\"legacy plaintext history\"}]"
+        ));
         assert!(decrypt_with(&K, b"[]").is_none());
     }
 
