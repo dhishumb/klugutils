@@ -1,13 +1,13 @@
 [package]
-name = "hoarder"
-version = "2.9.0"
+name = "pluck"
+version = "3.0.0"
 edition = "2024"
 build = "build.rs"
-description = "Keyboard-driven clipboard manager daemon with a centred panel and a CLI, for macOS and Windows, in Rust + egui"
+description = "Pluck: a clipboard manager with a centred panel and an xclip-style CLI for text, images and files (macOS; Windows compiles)"
 homepage = "https://github.com/dhishumb/hoarder"
 repository = "https://github.com/dhishumb/hoarder"
 license = "MIT"
-keywords = ["clipboard", "macos", "windows", "cli", "egui"]
+keywords = ["clipboard", "xclip", "pbcopy", "macos", "cli"]
 categories = ["command-line-utilities"]
 
 [dependencies]
@@ -20,7 +20,7 @@ egui = "0.36"
 enigo = "0.6.1"
 global-hotkey = "0.8"
 # PNG only: decodes clipboard images for panel thumbnails and validates
-# `hoarder copy --image` input. Same version clipboard-rs already pulls in.
+# `pluck copy --image` input. Same version clipboard-rs already pulls in.
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring-core = "1.0.0"
 raw-window-handle = "0.6"

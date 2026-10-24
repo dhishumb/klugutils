@@ -1,4 +1,4 @@
-//! Daemon ⇄ CLI protocol: a Unix domain socket at `~/.hoarder/hoarder.sock`
+//! Daemon ⇄ CLI protocol: a Unix domain socket at `~/.pluck/pluck.sock`
 //! (mode 0600), newline-delimited JSON, one request and one response per
 //! connection. Image bytes travel base64-encoded.
 //!
@@ -19,7 +19,7 @@ use crate::store::{self, Item, Kind};
 pub enum Request {
     Show,
     ShowSettings,
-    /// Store `kind` (as `hoarder copy` does) and put it on the clipboard.
+    /// Store `kind` (as `pluck copy` does) and put it on the clipboard.
     Copy {
         kind: WireKind,
     },
@@ -67,7 +67,7 @@ pub enum Response {
 /// An item as it crosses the socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireItem {
-    /// Position in the list (0 = newest), as `hoarder ls` numbers it.
+    /// Position in the list (0 = newest), as `pluck ls` numbers it.
     pub index: usize,
     pub id: u64,
     /// Seconds since the Unix epoch.
@@ -203,10 +203,10 @@ fn handle(req: Request) -> Response {
                 return Response::Error("item vanished after copy".into());
             };
             if let Err(e) = crate::paste::put_on_clipboard(item) {
-                eprintln!("hoarder: copy: stored #{id}, but {e}");
+                say!("copy: stored #{id}, but {e}");
                 return Response::Error(format!("stored, but {e}"));
             }
-            eprintln!("hoarder: ipc copy → #{id}");
+            say!("ipc copy → #{id}");
             match wire_item(index, item, false) {
                 Ok(w) => Response::Item(w),
                 Err(e) => Response::Error(e),
@@ -294,7 +294,7 @@ const TMP_SOCKET_FILE: &str = ".sock.tmp";
 const MAX_SOCKET_PATH: usize = 103;
 
 /// Explains the cryptic "shorter than SUN_LEN" error for a deep
-/// `$HOARDER_HOME`.
+/// `$PLUCK_HOME`.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn too_long_hint(path: &std::path::Path) -> String {
     let n = path.as_os_str().len();
@@ -323,13 +323,13 @@ mod imp {
     pub fn serve() {
         let _ = STARTED.set(Instant::now());
         let Some(path) = socket_path() else {
-            eprintln!("hoarder: ipc: no data directory; CLI disabled");
+            say!("ipc: no data directory; CLI disabled");
             return;
         };
         match std::fs::remove_file(&path) {
-            Ok(()) => eprintln!("hoarder: ipc: removed stale socket {}", path.display()),
+            Ok(()) => say!("ipc: removed stale socket {}", path.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("hoarder: ipc: could not remove {}: {e}", path.display()),
+            Err(e) => say!("ipc: could not remove {}: {e}", path.display()),
         }
         // Bind under a temporary name, restrict it to the owner, then
         // rename into place: the socket is never reachable with wider
@@ -341,8 +341,8 @@ mod imp {
         let listener = match UnixListener::bind(&tmp) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!(
-                    "hoarder: ipc: bind {} failed: {e}{}; CLI disabled",
+                say!(
+                    "ipc: bind {} failed: {e}{}; CLI disabled",
                     tmp.display(),
                     too_long_hint(&path)
                 );
@@ -352,14 +352,14 @@ mod imp {
         if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
             .and_then(|()| std::fs::rename(&tmp, &path))
         {
-            eprintln!(
-                "hoarder: ipc: could not publish {}: {e}; CLI disabled",
+            say!(
+                "ipc: could not publish {}: {e}; CLI disabled",
                 path.display()
             );
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        eprintln!("hoarder: ipc: listening on {}", path.display());
+        say!("ipc: listening on {}", path.display());
         std::thread::Builder::new()
             .name("ipc".into())
             .spawn(move || {
@@ -371,7 +371,7 @@ mod imp {
                                 .spawn(move || connection(stream));
                         }
                         Err(e) => {
-                            eprintln!("hoarder: ipc: accept failed: {e}");
+                            say!("ipc: accept failed: {e}");
                             std::thread::sleep(Duration::from_millis(100));
                         }
                     }
@@ -399,7 +399,7 @@ mod imp {
                         req,
                         Request::Status | Request::List { .. } | Request::Get { .. }
                     ) {
-                        eprintln!("hoarder: ipc {}", request_name(&req));
+                        say!("ipc {}", request_name(&req));
                     }
                     (handle(req), quit)
                 }
@@ -409,7 +409,7 @@ mod imp {
         let mut out = match serde_json::to_vec(&resp) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("hoarder: ipc: serialize response: {e}");
+                say!("ipc: serialize response: {e}");
                 return;
             }
         };
@@ -472,18 +472,25 @@ mod imp {
         let _ = handle; // keeps the daemon-side dispatcher compiled
         let _ = max_request_bytes;
         let _ = IO_TIMEOUT;
-        eprintln!("hoarder: ipc: the command line is unsupported on this platform");
+        say!("ipc: the command line is unsupported on this platform");
     }
 
     pub fn request(_req: &Request) -> Result<Response, String> {
-        Err("the hoarder command line is unsupported on this platform".into())
+        Err(format!(
+            "the {} command line is unsupported on this platform",
+            crate::brand::CLI
+        ))
     }
 }
 
 pub use imp::{request, serve};
 
 #[cfg_attr(not(unix), allow(dead_code))]
-pub const DAEMON_NOT_RUNNING: &str = "daemon not running; start it with `hoarder daemon`";
+pub const DAEMON_NOT_RUNNING: &str = concat!(
+    "daemon not running; start it with `",
+    cli_name!(),
+    " daemon`"
+);
 
 #[cfg_attr(not(unix), allow(dead_code))]
 fn request_name(req: &Request) -> &'static str {

@@ -1,5 +1,149 @@
 # Changelog
 
+## v3.0.0 — 2026-10-24
+
+**Hoarder is now Pluck.** The command is `pluck`, the app `Pluck.app`
+(bundle id `com.dhishumb.pluck`), the data directory `~/.pluck`, the
+LaunchAgent `com.dhishumb.pluck`, the keychain service `Pluck`. This
+release closes the arc that started with 2.6.0: Hoarder was a tray app
+with a text-only corner popup that nothing restarted when it died and
+that could lose its history on a crash; Pluck is a launchd-supervised
+daemon with a centred panel, an `xclip`-style command line for text,
+images and files, and a Settings app.
+
+What changed between 2.5.1 and 3.0.0, in one place:
+
+- **Nothing is lost on a crash** (2.6.0): every file is written to
+  `<file>.tmp`, fsynced and renamed; the log is appended, rotated at
+  1 MiB and timestamped to the millisecond; a panic logs a backtrace and
+  aborts; the clipboard watcher restarts itself; a poisoned lock keeps
+  the last good state; a heartbeat line every 10 minutes.
+- **Supervised** (2.6.0, 2.9.0): a LaunchAgent with `KeepAlive` restarts
+  the daemon within 5 s of any exit; `pluck daemon
+  start|stop|restart|install|uninstall|status` and Settings → Daemon
+  control it; `pluck status` shows the agent and how often the daemon
+  restarted.
+- **Text, images and files, one list** (2.7.0, 2.8.0): images as
+  encrypted PNGs with thumbnails, Finder files as paths that paste back
+  as files; capture priority files → text → image; pinned items flagged
+  in one `items.json`.
+- **Command line** (2.7.0): `pluck copy` / `paste` / `ls` / `rm` / `pin`
+  / `clear` / `show` / `status` over a private Unix socket;
+  `echo hi | pluck` copies, like `xclip`.
+- **Centred panel, no tray** (2.8.0): Spotlight-like, on the monitor
+  under the cursor, as tall as its matches, `ALL · PINNED · SECRETS`;
+  paste on select is on by default with a no-Accessibility fallback;
+  tiling window managers leave it alone (`AXFloatingWindow`).
+- **Settings is an app** (2.9.0): Spotlight → Pluck, `pluck settings` or
+  `⌃,`; every change applies to the running daemon at once.
+
+New in 3.0.0:
+
+- **`src/brand.rs`** holds every form of the name: app and command
+  name, bundle id, agent label, keychain service, data dir,
+  `PLUCK_HOME` / `PLUCK_ISOLATED`, the window titles (`Pluck panel`,
+  `Pluck Settings`), the socket / lock / log file names (`pluck.sock`,
+  `pluck.lock`, `pluck.log`, `launchd.log`) and the `pluck:` log prefix
+  (one `say!` macro writes every log line). The usage text is built from
+  it and aligns itself. The scripts carry the same names in variables at
+  their top. The pre-3.0 names live in `brand::legacy`, read only by the
+  migration.
+- **`scripts/install.sh`** builds and signs `/Applications/Pluck.app`,
+  makes `~/.local/bin/pluck` a symlink to the binary inside it (one
+  binary, so the CLI and the daemon can never be on different versions,
+  and TCC sees one identity), retires Hoarder (boots out its `Hoarder`
+  agent, stops the `hoarder` process, removes `Hoarder.plist` and
+  `~/.local/bin/hoarder`; keeps `/Applications/Hoarder.app` and
+  `~/.hoarder`), runs `pluck daemon install`, and waits up to 10 s for
+  `pluck status` to say `running`. `--upgrade` restarts the supervised
+  daemon (`pluck daemon restart`). `scripts/uninstall.sh` stops and
+  removes Pluck; `--purge` (asks first, unless `--yes`) also deletes
+  `~/.pluck`, `~/.hoarder`, `/Applications/Hoarder.app` and the Secret
+  values under the `Pluck` and `Hoarder` keychain services. The signing
+  certificate keeps its name, `hoarder-codesign` (a new one would cost a
+  trust prompt and change nothing).
+- **New icon**: an amber guitar pick on deep indigo, drawn by `build.rs`.
+- The LaunchAgent records the bundle's binary even when `pluck daemon
+  install` runs through the `~/.local/bin` symlink, and writes
+  `config.json` (`autostart`) *before* loading the agent, so the daemon
+  it starts never sees launch-at-login off.
+- If the old `Hoarder` agent is still loaded, the daemon log and `pluck
+  status` say so (two clipboard managers would fight over `⌃⇧v`).
+- `.gitignore` covers `dist/` and `*.dmg`; the old `Hoarder.app` and
+  `Hoarder-1.0.*.dmg` build outputs in the checkout are gone.
+
+### Migrating from Hoarder
+
+Run `./scripts/install.sh`. The first time the Pluck daemon starts it
+finds `~/.hoarder` and no `~/.pluck/items.json`, and moves everything
+over before it loads anything: the `.key` (so every file and image blob
+decrypts unchanged), history and pins (`history.json` + `permanent.json`
+from 2.6 and earlier, or a 2.7+ `items.json`, plus `blobs/`), the
+secrets' labels, and `config.json` (dropped keys removed, new ones at
+their defaults: `paste_on_select` is on). Launch at login follows the
+Pluck agent, not the old `autostart_path`. `~/.hoarder` is left as it
+was, plus a `MIGRATED-TO-PLUCK` file saying when and what; it is never
+read again (delete it, or `uninstall.sh --purge`). Secret **values** are
+not touched at startup: each one moves from the `Hoarder` to the `Pluck`
+keychain service the first time you paste it (saved under `Pluck`, then
+the old entry deleted, then `secrets.json` updated; if the save fails it
+keeps reading the old entry), so a keychain prompt, if macOS shows one,
+appears while you are there to answer it. Pluck has a new bundle id, so
+macOS asks for **Accessibility** again; until you allow it, a picked item
+goes to the clipboard and the footer says `⌘v to paste`. A file that
+cannot be read is skipped, named in the log and the marker, and left in
+`~/.hoarder`.
+
+- Installed on this machine (2.5.1 running as pid 7545 under the old
+  agent and a LaunchServices job):
+
+  ```
+  $ ./scripts/install.sh
+  ▸ unloaded the Hoarder LaunchAgent
+  ▸ stopping the running Hoarder…
+  ▸ removed ~/Library/LaunchAgents/Hoarder.plist
+  ▸ removed ~/.local/bin/hoarder
+  installed and loaded com.dhishumb.pluck
+  ✓ daemon running:
+  $ pluck status
+  running
+  pid 4810
+  items 100 (0 pinned)
+  secrets 2
+  hotkeys ok
+  version 3.0.0
+  agent: installed, loaded, pid 4810, runs 1 (com.dhishumb.pluck)
+  $ pluck ls | wc -l
+       100
+  $ launchctl list | grep -i hoarder; pgrep -x hoarder   (both empty)
+  $ pluck show; osascript -e 'tell application "System Events" to tell (first process whose unix id is 4810) to get {name, subrole} of every window'
+  Pluck panel, AXFloatingWindow
+  $ tatami list-windows --json      (2 windows: ply, and the system Accessibility prompt; no Pluck)
+  2026-10-24 00:45:12.326 pluck: migrate: ~/.hoarder → ~/.pluck: 100 items (0 pinned), 2 secrets (values move from keychain service "Hoarder" to "Pluck" on first use), 0 image blobs, config.json converted, key copied
+  ```
+
+  `./scripts/install.sh --upgrade` afterwards restarted it through
+  launchd (`runs 2, last exit signal Terminated: 15`), did not migrate
+  again, and the panel check gave the same answers.
+  The same conversion was first run on a copy of `~/.hoarder`: 100
+  items, 2 secret refs with `service = "Hoarder"`, legacy files
+  byte-identical afterwards. Not verified here: pasting a migrated
+  secret (the lazy keychain move needs a real paste, with Accessibility
+  granted for the new bundle id), and a launch of `Pluck.app` from
+  Spotlight.
+- Tests: 74 unit tests (new: the migration of a 2.5-era fixture written
+  with `crypto::encrypt_with` — 3 history items, 1 pinned, 1 secret ref,
+  a config with `popup_width` and the old binary as `autostart_path` —
+  into 4 items, 1 ref marked `Hoarder`, a sanitized config, legacy files
+  untouched, a second run a no-op and the marker stopping a re-import; a
+  2.7+ `items.json` with an image blob into a dir that already has its
+  own key (blob re-encrypted, launch-at-login from the installed agent);
+  an unreadable file skipped while the rest moves; the lazy keychain
+  move's save-then-delete order; the usage table; the two in-place
+  `permanent` + `history` conversion tests in `store` became the
+  migration tests), and the `#[ignore]` end-to-end test against the
+  renamed binary.
+
 ## v2.9.0 — 2026-10-23
 
 - **Settings is an app.** Opening Hoarder from Spotlight, Finder or the

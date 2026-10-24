@@ -1,5 +1,4 @@
 /target
-/dist
-# pre-1.1 build outputs at the repo root
-/Hoarder.app
-/Hoarder-*.dmg
+# build outputs: dist/Pluck.app, dist/Pluck-<version>.dmg
+dist/
+*.dmg

@@ -144,7 +144,7 @@ pub fn reload() -> Config {
             cfg
         }
         None => {
-            eprintln!("hoarder: config reload: config.json unreadable; keeping the current config");
+            say!("config reload: config.json unreadable; keeping the current config");
             get()
         }
     }
@@ -159,12 +159,14 @@ pub fn update<F: FnOnce(&mut Config)>(f: F) {
     };
     GENERATION.fetch_add(1, Ordering::Release);
     if let Err(e) = save(&to_save) {
-        eprintln!("hoarder: config save failed: {e}");
+        say!("config save failed: {e}");
     }
 }
 
+pub const FILE: &str = "config.json";
+
 pub fn path() -> Option<PathBuf> {
-    crate::paths::file("config.json")
+    crate::paths::file(FILE)
 }
 
 fn load_or_default() -> Config {
@@ -196,7 +198,7 @@ const LEGACY_KEYS: [&str; 5] = [
 /// Parse a config.json body: the sanitized config, and whether the file
 /// should be rewritten (values were clamped or migrated, or it still
 /// holds keys this version dropped).
-fn parse(s: &str) -> Option<(Config, bool)> {
+pub(crate) fn parse(s: &str) -> Option<(Config, bool)> {
     let raw: serde_json::Value = serde_json::from_str(s).ok()?;
     let stale = raw
         .as_object()
@@ -214,7 +216,7 @@ fn load_from(p: &std::path::Path) -> Option<Config> {
     if rewrite {
         // Clamped or migrated values, or dropped keys: write it back so
         // config.json shows what is actually in effect.
-        eprintln!("hoarder: config.json rewritten (sanitized / legacy keys dropped)");
+        say!("config.json rewritten (sanitized / legacy keys dropped)");
         let _ = save_to(p, &cfg);
     }
     Some(cfg)
@@ -233,7 +235,7 @@ impl Config {
         let d = Config::default();
         // Every former default (1.x ⌘⇧, the brief 2.2.x Alt chords, the
         // 2.2.2 ⌘⇧ spelling) moves to the current one; a custom chord the
-        // user typed is kept. 2.3.0 switched to Control so Hoarder stops
+        // user typed is kept. 2.3.0 switched to Control so the app stops
         // stealing ⌘-chords from apps like plyterm that use ⌘ as a leader.
         let t = self.toggle_hotkey.trim();
         if t.is_empty()
@@ -263,7 +265,7 @@ fn save(cfg: &Config) -> std::io::Result<()> {
     save_to(&p, cfg)
 }
 
-fn save_to(p: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+pub(crate) fn save_to(p: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -316,7 +318,7 @@ mod tests {
 
     #[test]
     fn legacy_keys_load_and_are_gone_after_save() {
-        let dir = std::env::temp_dir().join(format!("hoarder-test-config-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pluck-test-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.json");

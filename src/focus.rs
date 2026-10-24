@@ -1,4 +1,4 @@
-//! Track and restore which application had focus before Hoarder's popup
+//! Track and restore which application had focus before Pluck's panel
 //! grabbed it, so the synthesized paste keystroke lands in the right place.
 
 #[cfg(target_os = "macos")]
@@ -31,7 +31,7 @@ mod imp {
             }
             if pid > 0 {
                 PREV_PID.store(pid, Ordering::Relaxed);
-                eprintln!("hoarder: previous app = {name} (pid {pid})");
+                say!("previous app = {name} (pid {pid})");
                 return;
             }
             // Apps launched through a shim script (Plyterm.app) report
@@ -39,10 +39,10 @@ mod imp {
             match frontmost_window_owner(our_pid) {
                 Some(pid) => {
                     PREV_PID.store(pid, Ordering::Relaxed);
-                    eprintln!("hoarder: previous app = {name} (pid {pid}, via window list)");
+                    say!("previous app = {name} (pid {pid}, via window list)");
                 }
                 None => {
-                    eprintln!("hoarder: previous app = {name} with no pid; will deactivate instead")
+                    say!("previous app = {name} with no pid; will deactivate instead")
                 }
             }
         }
@@ -88,7 +88,7 @@ mod imp {
     fn deactivate() {
         if let Some(mtm) = MainThreadMarker::new() {
             NSApplication::sharedApplication(mtm).deactivate();
-            eprintln!("hoarder: deactivated; previous app should regain focus");
+            say!("deactivated; previous app should regain focus");
         }
     }
 
@@ -106,7 +106,7 @@ mod imp {
         let Some(app) =
             NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t)
         else {
-            eprintln!("hoarder: previous app pid {pid} is gone");
+            say!("previous app pid {pid} is gone");
             deactivate();
             return;
         };
@@ -122,8 +122,8 @@ mod imp {
             #[allow(deprecated)]
             app.activateWithOptions(opts)
         };
-        eprintln!(
-            "hoarder: restore focus to pid {pid}: {}",
+        say!(
+            "restore focus to pid {pid}: {}",
             if ok { "ok" } else { "refused" }
         );
         if !ok {

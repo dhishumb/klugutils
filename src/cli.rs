@@ -9,57 +9,116 @@ use std::time::SystemTime;
 
 use crate::ipc::{self, Request, Response, WireItem, WireKind};
 
-pub const USAGE: &str = "\
-Usage:
-  hoarder                       open the panel; with data piped in, copy it; with
-                                no daemon running, run the daemon
-  hoarder settings              open the Settings window (also: Hoarder.app)
-  hoarder daemon                run the daemon here: clipboard watcher, hotkeys, panel
-  hoarder daemon start|stop|restart
-                                through the LaunchAgent when it is installed
-                                (stop unloads it so launchd does not restart it)
-  hoarder daemon install|uninstall
-                                write and load / unload and remove the LaunchAgent
-                                (launch at login, restart on crash)
-  hoarder daemon status         the LaunchAgent's state (installed, loaded, pid)
-  hoarder copy                  copy stdin as text
-  hoarder copy --image          copy stdin as a PNG image
-  hoarder copy FILE...          copy files (as file references, like Finder)
-  hoarder copy --image FILE.png copy the image in FILE.png
-  hoarder paste [-n N]          print item N (default 0, the newest): text as-is,
-                                images as PNG bytes, files one path per line
-        --image                 the newest image (or check that item N is one)
-        --clipboard             put the item on the clipboard instead
-  hoarder ls [-n N]             list items (index, kind, age, preview)
-  hoarder rm N                  remove item N
-  hoarder pin N                 pin or unpin item N
-  hoarder clear                 remove every unpinned item
-  hoarder show                  open the panel
-  hoarder status                is the daemon running? pid, uptime, counts, agent
-  hoarder --version | --help
+/// `pluck --help`: one row per command (arguments after the command name,
+/// then what it does; continuation lines start with an empty first column).
+const USAGE_ROWS: &[(&str, &str)] = &[
+    ("", "open the panel; with data piped in, copy it; with"),
+    ("", "no daemon running, run the daemon"),
+    ("settings", "open the Settings window (also: {app}.app)"),
+    (
+        "daemon",
+        "run the daemon here: clipboard watcher, hotkeys, panel",
+    ),
+    (
+        "daemon start|stop|restart",
+        "through the LaunchAgent when it is installed",
+    ),
+    ("", "(stop unloads it so launchd does not restart it)"),
+    (
+        "daemon install|uninstall",
+        "write and load / unload and remove the LaunchAgent",
+    ),
+    ("", "(launch at login, restart on crash)"),
+    (
+        "daemon status",
+        "the LaunchAgent's state (installed, loaded, pid)",
+    ),
+    ("copy", "copy stdin as text"),
+    ("copy --image", "copy stdin as a PNG image"),
+    (
+        "copy FILE...",
+        "copy files (as file references, like Finder)",
+    ),
+    ("copy --image FILE.png", "copy the image in FILE.png"),
+    (
+        "paste [-n N]",
+        "print item N (default 0, the newest): text as-is,",
+    ),
+    ("", "images as PNG bytes, files one path per line"),
+    (
+        "  --image",
+        "the newest image (or check that item N is one)",
+    ),
+    ("  --clipboard", "put the item on the clipboard instead"),
+    ("ls [-n N]", "list items (index, kind, age, preview)"),
+    ("rm N", "remove item N"),
+    ("pin N", "pin or unpin item N"),
+    ("clear", "remove every unpinned item"),
+    ("show", "open the panel"),
+    (
+        "status",
+        "is the daemon running? pid, uptime, counts, agent",
+    ),
+    ("--version | --help", ""),
+];
 
-Kinds: ¶ text  ▣ image  ▤ files. Data lives in ~/.hoarder/ ($HOARDER_HOME).
-Keybinds and settings: docs/USER_GUIDE.md.";
+/// The usage text, with the names from `brand`.
+pub fn usage() -> String {
+    use crate::brand::{APP_NAME, CLI, DATA_DIR, HOME_ENV};
+    let first = |args: &str| -> String {
+        if args.starts_with("  --") {
+            // An option of the command above, indented under it.
+            format!("{}{args}", " ".repeat(CLI.len() + 1))
+        } else if args.is_empty() {
+            CLI.to_string()
+        } else {
+            format!("{CLI} {args}")
+        }
+    };
+    let width = USAGE_ROWS
+        .iter()
+        .map(|(a, _)| first(a).chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::from("Usage:\n");
+    for (i, (args, what)) in USAGE_ROWS.iter().enumerate() {
+        // A row with no arguments after the first one continues the
+        // description above it.
+        let col = if args.is_empty() && i > 0 {
+            String::new()
+        } else {
+            first(args)
+        };
+        let what = what.replace("{app}", APP_NAME);
+        let line = format!("  {col:<width$}  {what}");
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "\nKinds: ¶ text  ▣ image  ▤ files. Data lives in ~/{DATA_DIR}/ (${HOME_ENV}).\n\
+         Keybinds and settings: docs/USER_GUIDE.md."
+    ));
+    out
+}
 
 /// LaunchServices puts the launched app's bundle id here; a shell
 /// inherits its terminal's id instead (decision 3).
 pub const BUNDLE_ID_ENV: &str = "__CFBundleIdentifier";
 
-/// Our bundle id (`scripts/bundle-app.sh` writes the same one). Milestone 5
-/// renames it to `com.dhishumb.pluck`.
-pub const BUNDLE_ID: &str = "com.dhishumb.hoarder";
+/// Our bundle id (`scripts/bundle-app.sh` writes the same one).
+pub const BUNDLE_ID: &str = crate::brand::BUNDLE_ID;
 
-/// What stdin is, for the bare-`hoarder` rule.
+/// What stdin is, for the bare-`pluck` rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stdin {
     /// A terminal, `/dev/null`, a socket: nothing to copy.
     #[default]
     Other,
-    /// A pipe (FIFO) or a regular file: `echo hi | hoarder` copies.
+    /// A pipe (FIFO) or a regular file: `echo hi | pluck` copies.
     Data,
 }
 
-/// The facts the bare-`hoarder` rule depends on, injected so `role` is
+/// The facts the bare-`pluck` rule depends on, injected so `role` is
 /// pure (`Launch::detect` reads them from the process).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Launch {
@@ -84,12 +143,12 @@ impl Launch {
     }
 }
 
-/// What a `hoarder` with no command does (decision 3):
+/// What a `pluck` with no command does (decision 3):
 /// 1. launched by LaunchServices (Finder, Spotlight, Dock: our bundle id
 ///    in `__CFBundleIdentifier`, or a `-psn_…` argument) → Settings;
 /// 2. data on stdin → copy it (the xclip habit);
 /// 3. a daemon socket exists → show the panel;
-/// 4. otherwise → run the daemon, so a bare `hoarder` on a fresh machine
+/// 4. otherwise → run the daemon, so a bare `pluck` on a fresh machine
 ///    still works.
 ///
 /// The LaunchAgent always passes `daemon` explicitly. Pure.
@@ -112,7 +171,7 @@ pub fn is_bare(args: &[String]) -> bool {
     args.iter().all(|a| a.starts_with("-psn_"))
 }
 
-/// `hoarder daemon <action>`.
+/// `pluck daemon <action>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentCmd {
     Start,
@@ -187,7 +246,7 @@ fn number(what: &str, s: Option<&String>) -> Result<usize, UsageError> {
     }
 }
 
-/// Parse the arguments after the program name. A bare `hoarder` (no
+/// Parse the arguments after the program name. A bare `pluck` (no
 /// command; LaunchServices' `-psn_…` argument does not count) is decided
 /// by `role` from `launch`.
 pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
@@ -295,7 +354,7 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
 }
 
 /// True when stdin is a pipe or a regular file (not a terminal, not
-/// /dev/null): `echo hi | hoarder` means copy.
+/// /dev/null): `echo hi | pluck` means copy.
 #[cfg(unix)]
 pub fn stdin_is_data() -> bool {
     use std::os::fd::AsFd;
@@ -337,11 +396,11 @@ fn socket_exists() -> bool {
 pub fn run(cmd: Command) -> i32 {
     let result = match cmd {
         Command::Version => {
-            println!("hoarder {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", crate::brand::CLI, env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Command::Help => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(())
         }
         Command::Daemon | Command::Settings => Err("internal: not a client command".into()),
@@ -372,7 +431,7 @@ pub fn run(cmd: Command) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("hoarder: {e}");
+            say!("{e}");
             1
         }
     }
@@ -424,7 +483,10 @@ fn copy(src: CopySource) -> Result<(), String> {
                 return Err("nothing to copy (stdin was empty)".into());
             }
             let text = String::from_utf8(bytes).map_err(|_| {
-                "stdin is not UTF-8 text (for a PNG use `hoarder copy --image`)".to_string()
+                format!(
+                    "stdin is not UTF-8 text (for a PNG use `{} copy --image`)",
+                    crate::brand::CLI
+                )
             })?;
             WireKind::Text(text)
         }
@@ -492,10 +554,10 @@ fn paste(index: Option<usize>, image: bool, clipboard: bool) -> Result<(), Strin
         WireKind::Text(t) => out.write_all(t.as_bytes()),
         WireKind::Image { png, .. } => {
             if std::io::stdout().is_terminal() {
-                return Err(
-                    "refusing to write PNG bytes to a terminal; redirect it: hoarder paste > out.png"
-                        .into(),
-                );
+                return Err(format!(
+                    "refusing to write PNG bytes to a terminal; redirect it: {} paste > out.png",
+                    crate::brand::CLI
+                ));
             }
             out.write_all(png)
         }
@@ -544,7 +606,7 @@ pub fn glyph(kind: &WireKind) -> &'static str {
 
 const LS_PREVIEW_CHARS: usize = 72;
 
-/// One `hoarder ls` line: `index  glyph  age  preview`.
+/// One `pluck ls` line: `index  glyph  age  preview`.
 pub fn ls_line(it: &WireItem, now: u64) -> String {
     let body = match &it.kind {
         WireKind::Text(t) => t
@@ -591,8 +653,8 @@ fn ls(limit: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
-/// `agent: installed, loaded, pid 7545, … (Hoarder)`: the LaunchAgent's
-/// state as `hoarder status` and Settings print it. Pure.
+/// `agent: installed, loaded, pid 7545, … (Pluck)`: the LaunchAgent's
+/// state as `pluck status` and Settings print it. Pure.
 pub fn agent_summary(
     installed: bool,
     status: Option<&crate::launchagent::AgentStatus>,
@@ -650,6 +712,9 @@ fn print_supervision() {
     println!("{}", agent_line());
     if let Some(l) = restarts_line() {
         println!("{l}");
+    }
+    if !crate::paths::home_overridden() && crate::launchagent::legacy_agent_loaded() {
+        println!("{}", crate::launchagent::legacy_agent_warning());
     }
 }
 
@@ -750,7 +815,7 @@ mod tests {
     #[test]
     fn launch_services_opens_settings() {
         // Finder / Spotlight / Dock: LaunchServices sets our bundle id.
-        let ours = launch(Some("com.dhishumb.hoarder"), Stdin::Other, true);
+        let ours = launch(Some("com.dhishumb.pluck"), Stdin::Other, true);
         assert_eq!(parse(&[], &ours), Ok(Command::Settings));
         // Even with no daemon, and whatever stdin is.
         let ours = launch(Some(BUNDLE_ID), Stdin::Data, false);
@@ -932,6 +997,31 @@ mod tests {
             ..it
         };
         assert_eq!(ls_line(&img, 1000 + 7200), "  3  ▣    2h  4×2 PNG, 2 KB");
+    }
+
+    #[test]
+    fn usage_is_aligned_and_names_the_command() {
+        let u = usage();
+        assert!(u.starts_with("Usage:\n"));
+        let rows: Vec<&str> = u.lines().skip(1).take_while(|l| !l.is_empty()).collect();
+        assert_eq!(rows.len(), USAGE_ROWS.len());
+        let col = rows[2].find("open the Settings").unwrap();
+        for r in rows.iter().filter(|r| !r.contains("--version")) {
+            assert!(r.starts_with("  "), "{r:?}");
+            assert_eq!(&r[col - 2..col], "  ", "{r:?}");
+            assert_ne!(
+                &r[col..col + 1],
+                " ",
+                "descriptions start in one column: {r:?}"
+            );
+        }
+        assert!(
+            rows[2]
+                .trim_start()
+                .starts_with(&format!("{} settings", crate::brand::CLI))
+        );
+        assert!(u.contains(&format!("also: {}.app)", crate::brand::APP_NAME)));
+        assert!(u.contains(crate::brand::HOME_ENV));
     }
 
     #[test]

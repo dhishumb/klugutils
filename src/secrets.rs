@@ -1,3 +1,7 @@
+//! Secrets: the value lives in the OS keychain (one entry per secret,
+//! service `brand::KEYCHAIN_SERVICE`, account = the id), the label and
+//! slot in `secrets.json` (encrypted like the other data files).
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -5,7 +9,7 @@ use std::time::SystemTime;
 use keyring_core::Entry;
 use serde::{Deserialize, Serialize};
 
-const SERVICE: &str = "Hoarder";
+use crate::brand::KEYCHAIN_SERVICE;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRef {
@@ -15,11 +19,23 @@ pub struct SecretRef {
     /// Explicit slot hotkey (1–9) assigned with ⌘N. See `Snapshot::nth`.
     #[serde(default)]
     pub slot: Option<u8>,
+    /// The keychain service holding the value when it is not
+    /// `KEYCHAIN_SERVICE`: a ref carried over by `migrate` whose value
+    /// still sits under the pre-3.0 service. The first successful fetch
+    /// moves the value and clears this (`store::fetch_secret`). Absent in
+    /// the file (None) means the current service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+/// The keychain service `r`'s value is stored under.
+pub fn service_of(r: &SecretRef) -> &str {
+    r.service.as_deref().unwrap_or(KEYCHAIN_SERVICE)
 }
 
 pub fn init() {
     if let Err(e) = pick_default_store() {
-        eprintln!("hoarder: no OS keychain available ({e}); secrets disabled");
+        say!("no OS keychain available ({e}); secrets disabled");
     }
 }
 
@@ -48,21 +64,29 @@ fn pick_default_store() -> Result<(), keyring_core::Error> {
     )))
 }
 
-/// Save `value` to the OS keychain under `id`. Returns Ok on success.
+fn entry(service: &str, id: u64) -> Result<Entry, String> {
+    Entry::new(service, &id.to_string()).map_err(|e| format!("{e}"))
+}
+
+/// Save `value` to the OS keychain under `id` (current service). Returns
+/// Ok on success.
 pub fn save(id: u64, value: &str) -> Result<(), String> {
-    let entry = Entry::new(SERVICE, &id.to_string()).map_err(|e| format!("{e}"))?;
-    entry.set_password(value).map_err(|e| format!("{e}"))
+    entry(KEYCHAIN_SERVICE, id)?
+        .set_password(value)
+        .map_err(|e| format!("{e}"))
 }
 
-/// Fetch the value for `id` from the OS keychain.
-pub fn fetch(id: u64) -> Result<String, String> {
-    let entry = Entry::new(SERVICE, &id.to_string()).map_err(|e| format!("{e}"))?;
-    entry.get_password().map_err(|e| format!("{e}"))
+/// Fetch the value for `id` from the keychain service `service` (see
+/// `service_of`; callers go through `store::fetch_secret`).
+pub fn fetch_from(service: &str, id: u64) -> Result<String, String> {
+    entry(service, id)?
+        .get_password()
+        .map_err(|e| format!("{e}"))
 }
 
-/// Delete the value for `id` from the OS keychain. Ignores "not found".
-pub fn delete(id: u64) -> Result<(), String> {
-    let entry = Entry::new(SERVICE, &id.to_string()).map_err(|e| format!("{e}"))?;
+/// Delete the value for `id` under `service`. Ignores "not found".
+pub fn delete_from(service: &str, id: u64) -> Result<(), String> {
+    let entry = entry(service, id)?;
     match entry.delete_credential() {
         Ok(()) => Ok(()),
         Err(keyring_core::Error::NoEntry) => Ok(()),
@@ -70,8 +94,10 @@ pub fn delete(id: u64) -> Result<(), String> {
     }
 }
 
+pub const METADATA_FILE: &str = "secrets.json";
+
 pub fn metadata_path() -> Option<PathBuf> {
-    crate::paths::file("secrets.json")
+    crate::paths::file(METADATA_FILE)
 }
 
 pub fn load_metadata() -> Vec<SecretRef> {
@@ -87,7 +113,7 @@ pub fn load_metadata() -> Vec<SecretRef> {
     // Legacy plaintext fallback (one-time migration). Re-save immediately so
     // the on-disk file is encrypted from now on.
     if let Ok(items) = serde_json::from_slice::<Vec<SecretRef>>(&bytes) {
-        eprintln!("hoarder: migrating secrets.json from plaintext to encrypted");
+        say!("migrating secrets.json from plaintext to encrypted");
         save_metadata(&items);
         return items;
     }
@@ -99,17 +125,17 @@ pub fn save_metadata(refs: &[SecretRef]) {
         return;
     };
     let Ok(json) = serde_json::to_vec(refs) else {
-        eprintln!("hoarder: failed to serialize secrets metadata");
+        say!("failed to serialize secrets metadata");
         return;
     };
     let Some(blob) = crate::crypto::encrypt(&json) else {
-        eprintln!("hoarder: encrypt failed; refusing to write plaintext secrets metadata");
+        say!("encrypt failed; refusing to write plaintext secrets metadata");
         return;
     };
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Err(e) = crate::paths::atomic_write(&p, &blob) {
-        eprintln!("hoarder: failed to save secrets metadata: {e}");
+        say!("failed to save secrets metadata: {e}");
     }
 }

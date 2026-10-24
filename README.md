@@ -1,277 +1,206 @@
-```
-; ; ; ; ; ; ; ; ; ; ; ; ; ; ; ;
- ;   ;   ;   ;   ;   ;   ;   ;
-  ; ;     ; ;     ; ;     ; ;
-   ;       ;       ;       ;
-    & & & &         & & & &
-     &   &           &   &
-      & &             & &
-       &               &
-        | | | | | | | |
-         |   |   |   |
-          | |     | |
-           |       |
-            : : : :
-             :   :
-              : :
-               :
+# Pluck
+
+A clipboard manager for macOS: a **centred, keyboard-driven panel** that
+pastes any recent copy back into the app you were in, and an
+**`xclip`-style command line** for the same history — text, images and
+files alike. Pure Rust on [egui](https://github.com/emilk/egui);
+history encrypted at rest; secrets in the Keychain. (Formerly Hoarder;
+see [Migrating from Hoarder](#migrating-from-hoarder).)
+
+```bash
+echo hi | pluck            # copy (like pbcopy / xclip)
+pluck paste -n 2           # print the third-newest item
+pluck copy --image shot.png
+pluck copy *.pdf           # files, pasted back into Finder as files
+pluck ls                   # index, kind, age, preview
 ```
 
-# Hoarder
+Press **`⌃⇧v`** anywhere for the panel: type to filter, `↑↓`, `⏎` pastes.
 
-A background clipboard manager for macOS and Windows, written in pure
-Rust on [egui](https://github.com/emilk/egui). It captures everything you
-copy; a hotkey opens a centred, keyboard-driven panel so you can paste
-any of the last N items, pin the ones you reuse, and stash the sensitive
-ones in the OS keychain. A `pbcopy`/`xclip`-style command line talks to
-the same history.
+## How it works
 
-> "copy paste things into nothingness"
-
----
-
-## Why
-
-Most clipboard managers are GUI-first, mouse-first, and store history as
-plaintext on disk. Hoarder is keyboard-first (the panel is a search field
-over a list of one-line clips, nothing else), runs in the background with
-no Dock icon, no menu-bar icon and no Cmd-Tab entry, and persists history
-**encrypted at rest** with a per-install key in `~/.hoarder/.key`.
+`launchd` keeps one `pluck daemon` running (clipboard watcher, store,
+hotkeys, the hidden panel); the `pluck` CLI and the Settings window are
+short-lived clients that talk to it over a private Unix socket
+(`~/.pluck/pluck.sock`). One binary, three roles, picked by subcommand.
 
 ## Features
 
-- **Control all the way** — `Ctrl+Shift+c` copies in whatever app you're
-  in (Hoarder sends the OS copy keystroke), so ⌘ stays free for apps
-  that use it as a leader.
-- **Centred panel** — `Ctrl+Shift+v` (same on Windows, rebindable) or
-  `hoarder show` opens a focused search palette centred on the screen
-  your cursor is on, a third of the way down, on any Space / virtual
-  desktop. It is as tall as the matches it shows (up to 8 rows by
-  default) and has a one-line footer of key hints.
-- **Slot hotkeys** — `Ctrl+Shift+1` through `Ctrl+Shift+9` paste slot N
-  directly, no UI. Bind any pinned item or secret to a slot with
-  `Ctrl+1`–`Ctrl+9`; unbound slots follow list order.
-- **Names** — `Ctrl+l` gives a pinned clip a short name to search by.
-- **Text, images and files** — a copied screenshot or image is kept as
-  an encrypted PNG (with a thumbnail in the panel), copied Finder files
-  as their paths (pasting them into Finder copies the files again). Rows
-  are marked `¶` text, `▣` image, `▤` files.
-- **Command line** — `hoarder copy` / `paste` / `ls` / `rm` / `pin` /
-  `clear` / `show` / `status`, in the spirit of `pbcopy`/`xclip`:
-  `echo hi | hoarder`, `hoarder paste -n 2`, `hoarder copy --image
-  shot.png`, `hoarder copy *.pdf`. A bare `hoarder` in a terminal opens
-  the panel. The CLI talks to the running daemon over a private Unix
-  socket (macOS; not yet on Windows).
-- **Supervised daemon** — `hoarder daemon install` writes a LaunchAgent
-  that starts the daemon at login and restarts it within 5 s if it ever
-  exits; `hoarder daemon start|stop|restart|uninstall|status` control it.
-- **Search-as-you-type** filtering with `↑↓` navigation and `Enter` to
-  paste.
-- **Three tabs** — `ALL` (every item, pinned ones marked), `PINNED`,
-  `SECRETS`; `Tab` cycles through them.
-- **Pinned clips** — `Ctrl+p` to pin/unpin; pinned clips get their own tab
-  and survive FIFO eviction and restarts.
-- **Secrets** — `Ctrl+e` moves a clip out of history into the OS keychain
-  (macOS Keychain, Windows Credential Manager). Values are fetched on
-  demand, never persisted in plaintext.
-- **Settings is an app** — open Hoarder from Spotlight (or run
-  `hoarder settings`, or press `Ctrl+,` in the panel) for a normal
-  window with a Dock icon while it is open: launch at login, paste on
-  select, capture limits, hotkeys, theme, panel size, and the daemon's
-  status with Restart / Quit / Open log. Every change applies to the
-  running daemon at once, hotkeys included.
-- **OS-aware light/dark theme**, or custom colors.
-- **Sensitive-clipboard skip** (macOS) — payloads tagged with
-  `org.nspasteboard.ConcealedType`, `TransientType`, etc. (1Password,
-  Bitwarden, Keychain Access) are never recorded.
-- **Encrypted persistence** — `items.json`, the image files under
-  `blobs/`, and `secrets.json` are XChaCha20-Poly1305 blobs on disk.
-- **Paste on select** — selecting an item pastes it into the app you
-  came from (on by default; needs Accessibility on macOS). Without the
-  grant, selecting copies and returns you to your app, and the panel's
-  footer says `⌘v to paste · click to enable Accessibility`.
-- **Focus restoration** — pastes land in the app you were in before
-  opening the panel, not the terminal that launched Hoarder.
-- **Tiling window managers leave it alone** — the panel declares itself
-  a floating window (`AXFloatingWindow`), so tatami, yabai and AeroSpace
-  don't tile it, and it floats above the tiles.
+- **Centred panel** — `⌃⇧v` (rebindable) or `pluck show` opens a search
+  palette on the monitor your cursor is on, a third of the way down, on
+  any Space. It is as tall as its matches (up to 8 rows by default),
+  with `ALL · PINNED · SECRETS` tabs and a one-line footer of keys.
+- **Paste where you were** — selecting an item pastes it into the app
+  you came from (needs Accessibility on macOS; without it the item goes
+  to the clipboard, focus goes back, and the footer says `⌘v to paste`).
+- **Text, images and files** — screenshots and copied images are kept as
+  encrypted PNGs with thumbnails; Finder files as their paths. Rows are
+  marked `¶` text, `▣` image, `▤` files.
+- **Command line** — `pluck copy` / `paste` / `ls` / `rm` / `pin` /
+  `clear` / `show` / `status` / `settings` / `daemon …`, table below.
+- **Pins, names, slots** — `⌃p` pins an item (never evicted), `⌃l` names
+  it, `⌃1`–`⌃9` binds it to a slot pasted by `⌃⇧1`–`⌃⇧9` without
+  opening the panel.
+- **Secrets** — `⌃e` moves a text item into the macOS Keychain; only its
+  label stays on disk (encrypted). Password-manager copies are never
+  recorded.
+- **Control all the way** — `⌃⇧c` copies in the current app, so ⌘ stays
+  free for apps that use it as a leader.
+- **Supervised** — the LaunchAgent restarts the daemon within 5 s of any
+  exit; files are written atomically, the log survives restarts, and
+  `pluck status` shows how often it restarted.
+- **Tiling window managers leave the panel alone** — it is an
+  `AXFloatingWindow` above the tiles (see [Tilers](#tiling-window-managers)).
 
 ## Install
 
-This is a private repo: clone it and build on your own machine. There are
-no release downloads or CI builds. **Requires Rust 1.85+** from
-[rustup.rs](https://rustup.rs) and, on macOS, the Xcode command line
-tools.
+A private repo: clone it and build on your own machine. There are no
+release downloads and no CI. **Requires Rust 1.85+** from
+[rustup.rs](https://rustup.rs) and the Xcode command line tools.
 
 ```bash
-git clone https://github.com/dhishumb/hoarder.git
-cd hoarder
+git clone https://github.com/dhishumb/hoarder.git pluck
+cd pluck
 ./scripts/install.sh
 ```
 
-`install.sh` builds the release binary, installs it to `~/.local/bin/hoarder`
-(`PREFIX=/usr/local` to change that), and on macOS builds
-`/Applications/Hoarder.app`. Opening Hoarder.app (Spotlight, Finder,
-`open -a Hoarder`) opens the **Settings window**; the clipboard daemon
-itself runs in the background with no Dock icon, no Cmd-Tab entry and no
-menu-bar icon (the bundle is `LSUIElement=true`; only the Settings window
-switches itself to a regular app while it is open).
-
-On macOS the installer also signs both with a local self-signed certificate
-(`hoarder-codesign`, created on the first run with one password prompt).
-That gives every build the same code identity, so the Accessibility grant
-and your saved Secrets survive upgrades instead of resetting each time.
-Skip with `HOARDER_SKIP_CODESIGN=1`; skip the .app with
-`HOARDER_SKIP_MACAPP=1`. `./scripts/install.sh --help` lists every knob.
+`install.sh` builds the release binary, assembles and signs
+`/Applications/Pluck.app`, links `~/.local/bin/pluck` to the binary
+inside it, retires a Hoarder install if there is one, installs and
+starts the LaunchAgent (`pluck daemon install`), and checks that
+`pluck status` says `running`. It signs with a local self-signed
+certificate (`hoarder-codesign`, created on the first run with one
+password prompt) so the Accessibility grant and Keychain access survive
+upgrades. `./scripts/install.sh --help` lists the knobs (`PREFIX`,
+`SKIP_BUILD`, `PLUCK_SKIP_CODESIGN`, `PLUCK_SKIP_MACAPP`, …).
 
 ```bash
-hoarder --version   # → hoarder 2.0.0
+pluck --version       # pluck 3.0.0
+pluck status          # running, pid, items, agent, restarts
 ```
 
-### Windows
+**First run:** macOS asks for **Accessibility** for Pluck (System
+Settings → Privacy & Security → Accessibility) — the prompt appears when
+the daemon starts or on the first paste. Until you allow it, a picked
+item lands on the clipboard and you press `⌘v`.
 
-There is no installer script for Windows yet. Build and run the binary
-directly:
+Upgrade: `git pull && ./scripts/install.sh --upgrade` (restarts the
+daemon on the new build). Uninstall: `./scripts/uninstall.sh` (keeps
+`~/.pluck`); `--purge` also deletes the data, the old `~/.hoarder`,
+`/Applications/Hoarder.app` and the Secret values in the Keychain (asks
+first; `--yes` skips the question). `./scripts/make-dmg.sh` packs
+`dist/Pluck-<version>.dmg` for a Mac that won't build from source.
 
-```powershell
-cargo build --release
-.\target\release\hoarder.exe
-```
+### Migrating from Hoarder
 
-Run `hoarder.exe daemon`: it stays in the background with no tray icon;
-`Ctrl+Shift+v` opens the panel and `Ctrl+,` inside it opens the Settings
-window (`hoarder.exe settings`). Launch at login and `hoarder daemon
-start|stop|install|…` are not supported on Windows in this build, and
-neither is the command line (the `hoarder` subcommands say
-"unsupported"; a named-pipe transport is planned). All `Cmd` shortcuts
-in the docs are `Ctrl` on Windows.
+`install.sh` stops Hoarder (its `Hoarder` LaunchAgent and `hoarder`
+process), removes its plist and `~/.local/bin/hoarder`, and leaves
+`/Applications/Hoarder.app` and `~/.hoarder` alone. The first time the
+Pluck daemon starts it copies `~/.hoarder` into `~/.pluck`: the key,
+history and pins, image blobs, secret labels and settings. Secret
+values move from the `Hoarder` to the `Pluck` keychain service one by
+one, the first time you paste each. `~/.hoarder/MIGRATED-TO-PLUCK`
+records what moved; `~/.hoarder` is never read again. Details in the
+[changelog](CHANGELOG.md#migrating-from-hoarder).
 
-### Upgrading
+## Command line
 
-```bash
-cd hoarder
-git pull
-./scripts/install.sh --upgrade
-```
+| Command | What it does |
+| --- | --- |
+| `pluck copy` | Store stdin as text and put it on the clipboard (`pbcopy`). `echo hi \| pluck` is the same. |
+| `pluck copy --image [FILE.png]` | Store a PNG from stdin or the file. |
+| `pluck copy FILE...` | Store files (as absolute paths); pasting into Finder copies them. |
+| `pluck paste [-n N]` | Print item N (0 = newest): text as-is, images as PNG bytes, files one path per line. |
+| `pluck paste --image > out.png` | The newest image. `--clipboard` puts the item on the clipboard instead. |
+| `pluck ls [-n N]` | `index  kind  age  preview`, newest first. |
+| `pluck rm N` · `pluck pin N` · `pluck clear` | Remove item N · pin/unpin it · remove every unpinned item. |
+| `pluck show` | Open the panel. A bare `pluck` in a terminal does the same. |
+| `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
+| `pluck settings` | The Settings window (also: Spotlight → Pluck). |
+| `pluck daemon install\|uninstall` | Write and load / unload and remove the LaunchAgent (launch at login, restart on crash). |
+| `pluck daemon start\|stop\|restart\|status` | Control the daemon through launchd. `stop` unloads the agent so it stays stopped until the next login. |
 
-Rebuilds, replaces the binary and the .app, and if Hoarder is running
-relaunches it on the new build (`HOARDER_NO_RELAUNCH=1` to leave it alone).
-Your `~/.hoarder/` is never touched. Upgrading from 1.0.x removes the old
-`~/.cargo/bin/hoarder` so it can't shadow the new one, and the first paste
-of a saved Secret may show one Keychain prompt — click *Always Allow*.
+Usage errors exit 2, other failures 1. Secrets are not reachable from the
+command line.
 
-### Uninstall
+## Keys
 
-```bash
-cd hoarder
-./scripts/uninstall.sh            # asks before deleting ~/.hoarder/
-./scripts/uninstall.sh --purge    # deletes it without asking
-```
+| Key | Where | Action |
+| --- | --- | --- |
+| `⌃⇧v` | anywhere | Toggle the panel |
+| `⌃⇧c` | anywhere | Copy in the current app |
+| `⌃⇧1`–`⌃⇧9` | anywhere | Paste slot N without opening the panel |
+| type / `↑↓` / `⏎` | panel | Filter / move / paste the item |
+| `Tab` | panel | All → Pinned → Secrets |
+| `⌃p` · `⌃l` · `⌃e` | panel | Pin · name · save as a Secret |
+| `⌃1`–`⌃9` | panel | Bind the item to slot N |
+| `⌃⌫` | panel | Delete the item |
+| `⌃,` | panel | Open Settings |
+| `Esc` | panel | Close |
 
-Stops any running instance, removes the binary, `/Applications/Hoarder.app`,
-and the login item.
+Everything is on Control, also on Windows. Full reference:
+[User Guide](docs/USER_GUIDE.md).
 
-### Sharing a build
+## Settings
 
-`./scripts/make-dmg.sh` packs the .app into `dist/Hoarder-<version>.dmg`
-for a Mac that won't build from source. Note the local signing cert only
-exists in your keychain, so on the other machine it behaves like an ad-hoc
-signature: it opens, but their Accessibility grant won't persist across
-.dmg installs. Cloning and running `scripts/install.sh` there is better.
+Open **Pluck** from Spotlight or Finder, run `pluck settings`, or press
+`⌃,` in the panel: a normal window with a Dock icon while it is open.
+General (launch at login, paste on select, trim line breaks), Capture
+(history size, text and image caps, skip password-manager copies,
+pause), Hotkeys, Appearance (theme, colours, panel width and rows),
+Daemon (status, Restart, Quit, Open log), About. Every change applies to
+the running daemon at once.
 
-## First-time setup
+## Tiling window managers
 
-```bash
-hoarder daemon install   # start now, at every login, and after any crash
-# or, without the LaunchAgent: hoarder daemon start
-```
-
-1. **Grant Accessibility permission** when macOS prompts at launch
-   (System Settings → Privacy & Security → Accessibility) — required for
-   the synthesized `⌘v` keystroke. Until granted, selecting an item puts
-   it on the clipboard and returns you to your app, and the panel's
-   footer says `⌘v to paste · click to enable Accessibility` (clicking it
-   opens the right Settings pane).
-2. Press **`⌃⇧v`** (or run `hoarder show`) to open the panel.
-3. Copy some text, hit `⌃⇧v` again, arrow-down to it, **`⏎`** — it is
-   pasted into the app you were in.
-
-There is no menu-bar or tray icon. Settings is its own window: open
-Hoarder from Spotlight, run `hoarder settings`, or press **`⌃,`** in the
-panel. To stop the daemon, use Settings → Daemon → Quit daemon or
-`hoarder daemon stop` (both unload the LaunchAgent first, so launchd
-does not restart it; it comes back at the next login).
-
-To start automatically on login: Settings → General → "Launch at login"
-(the same as `hoarder daemon install`).
-
-### Tiling window managers
-
-The panel reports the `AXFloatingWindow` subrole, so tatami, yabai and
-AeroSpace skip it without any configuration. If you want a belt-and-braces
-rule anyway, match the panel by its title (`Hoarder panel`) only. The
-Settings window (`Hoarder Settings`) is a normal app window and is tiled
-like one.
+The panel reports the `AXFloatingWindow` subrole and sits at the
+floating window level, so tatami, yabai and AeroSpace do not tile it and
+it draws above the tiles. Nothing to configure. If you want a
+belt-and-braces rule anyway, match the panel by its title only; the
+Settings window (`Pluck Settings`) is a normal app window and should be
+tiled.
 
 ```toml
 # tatami config.toml
 [[rules]]
-app_id = "com.dhishumb.hoarder"
-title_regex = "^Hoarder panel$"
+app_id = "com.dhishumb.pluck"
+title_regex = "^Pluck panel$"
 ignore = true
 ```
 
-## File locations
+## Files
 
-Everything lives under `~/.hoarder/`:
+Everything lives under `~/.pluck/` (`$PLUCK_HOME` overrides it, for
+tests and scratch daemons):
 
-| File             | Contents                                          | Encrypted? |
-| ---------------- | ------------------------------------------------- | ---------- |
-| `config.json`    | UI prefs, hotkeys, sizes, toggles                 | No         |
-| `items.json`     | Every clip, newest first; pinned ones flagged (history cap: 100 unpinned, max 1000) | Yes |
-| `blobs/<id>.png` | Image bytes of image clips                        | Yes        |
-| `secrets.json`   | Metadata for keychain-backed secrets              | Yes        |
-| `.key`           | 32-byte XChaCha20-Poly1305 key, mode `0600`       | —          |
-| `hoarder.lock`   | Single-instance lock (empty)                      | —          |
-| `hoarder.sock`   | The command line's socket to the running Hoarder, mode `0600` | — |
-| `hoarder.log`    | The daemon's log (appended, rotated at 1 MiB); `hoarder status` counts restarts in it | — |
-| `settings.lock`  | Keeps the Settings window to one at a time (holds its pid) | — |
+| File | Contents | Encrypted |
+| --- | --- | --- |
+| `config.json` | Settings | no |
+| `items.json` | Every item, newest first; pinned ones flagged | yes |
+| `blobs/<id>.png` | Image items | yes |
+| `secrets.json` | Secret labels (values are in the Keychain, service `Pluck`) | yes |
+| `.key` | The XChaCha20-Poly1305 key, mode 0600 | — |
+| `pluck.sock` | The CLI's socket, mode 0600 | — |
+| `pluck.log` | The daemon's log: appended, timestamped, rotated at 1 MiB | — |
+| `launchd.log` | launchd's own output for the job (normally empty) | — |
+| `pluck.lock`, `settings.lock` | Single-instance locks | — |
 
-The LaunchAgent is `~/Library/LaunchAgents/Hoarder.plist` (label
-`Hoarder`), written by `hoarder daemon install` or Launch at login.
+The LaunchAgent is `~/Library/LaunchAgents/com.dhishumb.pluck.plist`.
 
-Before 2.7.0 history and pins lived in `history.json` and
-`permanent.json`; 2.7.0 converts them into `items.json` on its first
-start and keeps the originals as `*.migrated`.
+## Windows
 
-Actual secret **values** are in the macOS Keychain under service `Hoarder`
-(one entry per saved secret, keyed by the secret's id).
+The crate compiles for Windows (`cargo check --target
+x86_64-pc-windows-gnu`) and `pluck.exe daemon` runs the daemon: hotkeys,
+the panel, capture, Settings via `⌃,`. There is no installer, no launch
+at login, and no command line yet — the CLI's transport is a Unix
+socket, so the client commands answer "unsupported" on Windows; a
+named-pipe transport is a follow-up.
 
 ## Documentation
 
-- [User Guide](docs/USER_GUIDE.md) — every keybind, setting, and flow
-- [Developer Guide](docs/DEVELOPER.md) — architecture, modules, and gotchas
-- [Changelog](CHANGELOG.md) — release notes
-
-## Memory footprint
-
-Hoarder is meant to run in the background for weeks, so it is built to
-stay small:
-
-- History is bounded two ways: `history_size` items (default 100, max
-  1000) × `max_entry_bytes` per item (default 1 MiB; Settings → Capture →
-  *Text cap*). Oversized copies are skipped, not truncated.
-- Copying something already in history moves it to the top instead of
-  adding a duplicate.
-- Entry text is reference-counted, so the UI's filtering and rendering
-  never copy clipboard contents; the pollers that keep the panel fresh
-  check a change counter rather than cloning state on a timer.
-- A lock file under `~/.hoarder/` ensures only one instance runs.
-
-## Status
-
-**v1.2.0** — macOS verified; Linux / Windows code paths exist but aren't
-tested. See [CHANGELOG](CHANGELOG.md) for known limitations.
+- [User Guide](docs/USER_GUIDE.md) — every key, setting and flow
+- [Developer Guide](docs/DEVELOPER.md) — architecture, modules, gotchas
+- [Changelog](CHANGELOG.md)
 
 ## License
 

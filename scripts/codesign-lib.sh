@@ -4,7 +4,7 @@
 # Why sign at all, for a private app nobody downloads from the internet?
 # Two macOS subsystems key on the *code identity* of the binary:
 #
-#   - TCC (Accessibility, which Hoarder needs to synthesize ⌘V). An ad-hoc
+#   - TCC (Accessibility, which Pluck needs to synthesize ⌘V). An ad-hoc
 #     or unsigned binary gets a fresh cdhash every build, so every upgrade
 #     silently loses the Accessibility grant and the user has to toggle it
 #     off and on again in System Settings.
@@ -19,11 +19,17 @@
 # developer account.
 #
 # Knobs:
-#   HOARDER_SKIP_CODESIGN=1       don't sign (falls back to ad-hoc in make-dmg)
-#   HOARDER_CODESIGN_CERT=<name>  use an existing identity instead of
-#                                 auto-creating "hoarder-codesign"
+#   PLUCK_SKIP_CODESIGN=1       don't sign (falls back to ad-hoc in make-dmg)
+#   PLUCK_CODESIGN_CERT=<name>  use an existing identity instead of
+#                               auto-creating "hoarder-codesign"
+#
+# The default identity keeps its pre-3.0 name, "hoarder-codesign": it is
+# the certificate already trusted in the login keychain, and creating a
+# "pluck-codesign" would only cost another trust prompt for no gain. The
+# TCC and keychain identity of the app is its bundle id plus this
+# certificate, so the name of the certificate does not matter.
 
-HOARDER_DEFAULT_CERT="hoarder-codesign"
+PLUCK_DEFAULT_CERT="hoarder-codesign"
 
 _cs_info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 _cs_ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
@@ -76,7 +82,7 @@ EOF
     # An empty PKCS#12 password trips a long-standing "MAC verification
     # failed" bug in `security import`; use a fixed local-only one. The
     # bundle is deleted right after import.
-    local p12_pass="hoarder-codesign-installer"
+    local p12_pass="pluck-codesign-installer"
     if ! "$ossl" pkcs12 -export \
             -inkey "$tmpdir/key.pem" -in "$tmpdir/cert.pem" \
             -out "$tmpdir/bundle.p12" \
@@ -115,13 +121,13 @@ EOF
 # Prints nothing (and returns 1) when signing should be skipped.
 resolve_codesign_identity() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return 1; fi
-    if [[ "${HOARDER_SKIP_CODESIGN:-0}" == "1" ]]; then
-        _cs_info "HOARDER_SKIP_CODESIGN=1 — not signing"
+    if [[ "${PLUCK_SKIP_CODESIGN:-0}" == "1" ]]; then
+        _cs_info "PLUCK_SKIP_CODESIGN=1 — not signing"
         return 1
     fi
-    local cert="${HOARDER_CODESIGN_CERT:-$HOARDER_DEFAULT_CERT}"
+    local cert="${PLUCK_CODESIGN_CERT:-$PLUCK_DEFAULT_CERT}"
     if ! codesign_identity_exists "$cert"; then
-        if [[ "$cert" == "$HOARDER_DEFAULT_CERT" ]]; then
+        if [[ "$cert" == "$PLUCK_DEFAULT_CERT" ]]; then
             create_codesign_cert "$cert" >&2 || return 1
         else
             # The user named a cert explicitly; don't surprise them by

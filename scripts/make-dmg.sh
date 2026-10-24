@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Pack dist/Hoarder.app into a drag-to-Applications .dmg.
+# Pack dist/Pluck.app into a drag-to-Applications .dmg.
 #
 # For handing a build to someone on another Mac without having them
 # clone and build. The repo is private and there are no GitHub releases;
 # share the .dmg however you like.
 #
-# Output: dist/Hoarder-<version>.dmg
+# Output: dist/Pluck-<version>.dmg  (gitignored)
 #
 # Usage:
-#   ./scripts/make-dmg.sh          # builds dist/Hoarder.app first if missing
+#   ./scripts/make-dmg.sh          # builds dist/Pluck.app first if missing
 #
 # The bundle is signed by bundle-app.sh (stable local cert when available,
 # ad-hoc otherwise). Note that the local cert exists only in YOUR login
@@ -31,16 +31,19 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-APP="$REPO_ROOT/dist/Hoarder.app"
+# The name (src/brand.rs has the same one).
+APP_NAME="Pluck"
+
+APP="$REPO_ROOT/dist/${APP_NAME}.app"
 if [[ ! -d "$APP" ]]; then
-    info "dist/Hoarder.app not found — building it first…"
+    info "dist/${APP_NAME}.app not found — building it first…"
     ./scripts/bundle-app.sh
 fi
 
 VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
-DMG="$REPO_ROOT/dist/Hoarder-${VERSION}.dmg"
+DMG="$REPO_ROOT/dist/${APP_NAME}-${VERSION}.dmg"
 
-STAGING="$(mktemp -d)/Hoarder-${VERSION}"
+STAGING="$(mktemp -d)/${APP_NAME}-${VERSION}"
 mkdir -p "$STAGING"
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
@@ -48,11 +51,11 @@ ln -s /Applications "$STAGING/Applications"
 rm -f "$DMG"
 info "packing $(basename "$DMG")…"
 hdiutil create \
-    -volname "Hoarder ${VERSION}" \
+    -volname "${APP_NAME} ${VERSION}" \
     -srcfolder "$STAGING" \
     -ov -format UDZO \
     "$DMG" >/dev/null
 rm -rf "$(dirname "$STAGING")"
 
 ok "wrote $DMG"
-echo "    To install: open the dmg, drag Hoarder.app onto Applications."
+echo "    To install: open the dmg, drag ${APP_NAME}.app onto Applications."

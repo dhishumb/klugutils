@@ -1,12 +1,12 @@
-//! End to end: a real `hoarder daemon` in a scratch `HOARDER_HOME`, driven
-//! by the `hoarder` CLI over its socket. macOS only (the daemon opens a
+//! End to end: a real `pluck daemon` in a scratch `PLUCK_HOME`, driven
+//! by the `pluck` CLI over its socket. macOS only (the daemon opens a
 //! hidden window, so it needs a GUI session); run with
 //! `cargo test -- --ignored`.
 //!
-//! The daemon runs with `HOARDER_ISOLATED=1`: no clipboard watcher, no
+//! The daemon runs with `PLUCK_ISOLATED=1`: no clipboard watcher, no
 //! system clipboard writes, no global hotkeys. It therefore never touches
-//! the user's clipboard, their running Hoarder, `~/.hoarder` or the
-//! LaunchAgent (`HOARDER_HOME` keeps the data, lock, socket and log in
+//! the user's clipboard, their running daemon, `~/.pluck` or the
+//! LaunchAgent (`PLUCK_HOME` keeps the data, lock, socket and log in
 //! the temp dir, and the LaunchAgent code is skipped when it is set).
 
 #![cfg(target_os = "macos")]
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_hoarder");
+const BIN: &str = env!("CARGO_BIN_EXE_pluck");
 
 struct Daemon {
     child: Child,
@@ -26,8 +26,8 @@ impl Daemon {
     fn start(home: &Path) -> Daemon {
         let child = Command::new(BIN)
             .arg("daemon")
-            .env("HOARDER_HOME", home)
-            .env("HOARDER_ISOLATED", "1")
+            .env("PLUCK_HOME", home)
+            .env("PLUCK_ISOLATED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -36,7 +36,7 @@ impl Daemon {
         let d = Daemon { child };
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let out = hoarder(home, &["status"], None);
+            let out = pluck(home, &["status"], None);
             if out.status.success() {
                 break;
             }
@@ -68,11 +68,11 @@ impl Drop for Daemon {
     }
 }
 
-fn hoarder(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
+fn pluck(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
     let mut child = Command::new(BIN)
         .args(args)
-        .env("HOARDER_HOME", home)
-        .env("HOARDER_ISOLATED", "1")
+        .env("PLUCK_HOME", home)
+        .env("PLUCK_ISOLATED", "1")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -81,18 +81,18 @@ fn hoarder(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn hoarder");
+        .expect("spawn pluck");
     if let Some(bytes) = stdin {
         child.stdin.take().unwrap().write_all(bytes).unwrap();
     }
-    child.wait_with_output().expect("wait hoarder")
+    child.wait_with_output().expect("wait pluck")
 }
 
 /// One raw JSON request line over the socket; the response line.
 fn raw_request(home: &Path, line: &str) -> String {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
-    let mut s = UnixStream::connect(home.join("hoarder.sock")).expect("connect");
+    let mut s = UnixStream::connect(home.join("pluck.sock")).expect("connect");
     s.write_all(format!("{line}\n").as_bytes()).unwrap();
     s.shutdown(std::net::Shutdown::Write).unwrap();
     let mut out = String::new();
@@ -102,10 +102,10 @@ fn raw_request(home: &Path, line: &str) -> String {
 
 /// Run and require success; returns stdout.
 fn ok(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Vec<u8> {
-    let out = hoarder(home, args, stdin);
+    let out = pluck(home, args, stdin);
     assert!(
         out.status.success(),
-        "hoarder {args:?} failed ({}): {}",
+        "pluck {args:?} failed ({}): {}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -165,16 +165,16 @@ fn copy_paste_list_survive_a_kill_9() {
     let home = scratch_home();
     let real_home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
     assert!(
-        !home.starts_with(real_home.join(".hoarder")),
+        !home.starts_with(real_home.join(".pluck")),
         "scratch dir must not be the real data dir"
     );
 
     let daemon = Daemon::start(&home);
-    assert!(home.join("hoarder.sock").exists(), "socket in HOARDER_HOME");
+    assert!(home.join("pluck.sock").exists(), "socket in PLUCK_HOME");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(home.join("hoarder.sock"))
+        let mode = std::fs::metadata(home.join("pluck.sock"))
             .unwrap()
             .permissions()
             .mode();
@@ -211,8 +211,8 @@ fn copy_paste_list_survive_a_kill_9() {
     let out = Command::new(BIN)
         .args(["copy", "a", b.to_str().unwrap()])
         .current_dir(&home)
-        .env("HOARDER_HOME", &home)
-        .env("HOARDER_ISOLATED", "1")
+        .env("PLUCK_HOME", &home)
+        .env("PLUCK_ISOLATED", "1")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -228,11 +228,11 @@ fn copy_paste_list_survive_a_kill_9() {
 
     // A usage error exits 2; a missing item exits 1.
     assert_eq!(
-        hoarder(&home, &["paste", "--bogus"], None).status.code(),
+        pluck(&home, &["paste", "--bogus"], None).status.code(),
         Some(2)
     );
     assert_eq!(
-        hoarder(&home, &["paste", "-n", "99"], None).status.code(),
+        pluck(&home, &["paste", "-n", "99"], None).status.code(),
         Some(1)
     );
 
@@ -259,7 +259,7 @@ fn copy_paste_list_survive_a_kill_9() {
     // A scratch home has its own LaunchAgent label, never installed here;
     // the log has two daemon starts (before and after the kill -9).
     assert!(
-        status.contains("agent: not installed, not loaded (Hoarder.scratch-"),
+        status.contains("agent: not installed, not loaded (com.dhishumb.pluck.scratch-"),
         "{status}"
     );
     assert!(status.contains("restarts since "), "{status}");
@@ -279,7 +279,7 @@ fn copy_paste_list_survive_a_kill_9() {
     // The log is written by a pump thread; give it a moment.
     let deadline = Instant::now() + Duration::from_secs(3);
     let log = loop {
-        let log = std::fs::read_to_string(home.join("hoarder.log")).unwrap_or_default();
+        let log = std::fs::read_to_string(home.join("pluck.log")).unwrap_or_default();
         if log.contains("config reloaded (panel_rows)") || Instant::now() > deadline {
             break log;
         }
@@ -304,7 +304,7 @@ fn copy_paste_list_survive_a_kill_9() {
     assert_eq!(ok_text(&home, &["ls"]), "");
 
     drop(daemon);
-    let gone = hoarder(&home, &["status"], None);
+    let gone = pluck(&home, &["status"], None);
     assert_eq!(gone.status.code(), Some(1));
     let gone_out = String::from_utf8_lossy(&gone.stdout);
     assert!(gone_out.starts_with("not running\nagent: "), "{gone_out}");

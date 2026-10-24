@@ -1,4 +1,4 @@
-//! stderr → `~/.hoarder/hoarder.log`, appended, rotated, timestamped.
+//! stderr → `~/.pluck/pluck.log`, appended, rotated, timestamped.
 //!
 //! `eprintln!` stays the logging API everywhere. When stderr is not a
 //! terminal (Finder, Spotlight, launchd), `install` points fd 2 at a pipe
@@ -6,7 +6,7 @@
 //! every line with a local `YYYY-MM-DD HH:MM:SS.mmm` timestamp (the
 //! millisecond part is what show-latency measurements read). The file is
 //! opened in append mode, so a second launch never wipes the first one's
-//! evidence, and is rotated to `hoarder.log.1` once it passes 1 MiB —
+//! evidence, and is rotated to `pluck.log.1` once it passes 1 MiB —
 //! checked when it is opened and before each new line, so a line is never
 //! split across the two files.
 //!
@@ -23,7 +23,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-pub const FILE_NAME: &str = "hoarder.log";
+pub const FILE_NAME: &str = crate::brand::LOG_FILE;
 /// Rotate once the log is larger than this.
 pub const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -197,8 +197,8 @@ mod imp {
         let sink = match Sink::open(&path, MAX_BYTES) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "hoarder: could not open {}: {e}; logging stays on stderr",
+                say!(
+                    "could not open {}: {e}; logging stays on stderr",
                     path.display()
                 );
                 return;
@@ -209,10 +209,7 @@ mod imp {
         // atomically by dup2, so no write to stderr is ever lost.
         unsafe {
             if libc::pipe(fds.as_mut_ptr()) != 0 {
-                eprintln!(
-                    "hoarder: log pipe failed: {}",
-                    std::io::Error::last_os_error()
-                );
+                say!("log pipe failed: {}", std::io::Error::last_os_error());
                 return;
             }
             let (r, w) = (fds[0], fds[1]);
@@ -221,10 +218,7 @@ mod imp {
             let flags = libc::fcntl(r, libc::F_GETFL);
             libc::fcntl(r, libc::F_SETFL, flags | libc::O_NONBLOCK);
             if libc::dup2(w, 2) == -1 {
-                eprintln!(
-                    "hoarder: log dup2 failed: {}",
-                    std::io::Error::last_os_error()
-                );
+                say!("log dup2 failed: {}", std::io::Error::last_os_error());
                 libc::close(r);
                 libc::close(w);
                 return;
@@ -309,9 +303,9 @@ mod imp {
     }
 }
 
-/// Daemon starts recorded in the current log file, for `hoarder status`
+/// Daemon starts recorded in the current log file, for `pluck status`
 /// and the Settings window: when the file begins, how many
-/// `hoarder: starting` lines it holds, and the last one's time.
+/// `pluck: starting` lines it holds, and the last one's time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Starts {
     /// Timestamp of the file's first line.
@@ -321,7 +315,8 @@ pub struct Starts {
 }
 
 /// The line marker `main::run_daemon` logs on every start.
-pub const START_MARKER: &str = "hoarder: starting (";
+/// (`brand::LOG_PREFIX` is `cli_name!()` too.)
+pub const START_MARKER: &str = concat!(cli_name!(), ": starting (");
 
 /// The `YYYY-MM-DD HH:MM:SS.mmm` prefix of a log line, if it has one.
 fn line_timestamp(line: &str) -> Option<&str> {
@@ -345,7 +340,7 @@ pub fn starts_in(text: &str) -> Starts {
     s
 }
 
-/// `starts_in` over `~/.hoarder/hoarder.log`; None when there is no log.
+/// `starts_in` over `~/.pluck/pluck.log`; None when there is no log.
 pub fn starts() -> Option<Starts> {
     let path = crate::paths::file(FILE_NAME)?;
     let bytes = fs::read(path).ok()?;
@@ -360,10 +355,10 @@ mod tests {
 
     #[test]
     fn starts_are_counted_from_the_log() {
-        let log = "2026-10-20 09:00:00.001 hoarder: starting (build 2.8.0, pid 1)\n\
-                   2026-10-20 09:00:00.010 hoarder: ipc: listening on /x\n\
+        let log = "2026-10-20 09:00:00.001 pluck: starting (build 2.8.0, pid 1)\n\
+                   2026-10-20 09:00:00.010 pluck: ipc: listening on /x\n\
                    a continuation line without a timestamp\n\
-                   2026-10-22 17:30:12.345 hoarder: starting (build 2.9.0, pid 2)\n";
+                   2026-10-22 17:30:12.345 pluck: starting (build 2.9.0, pid 2)\n";
         assert_eq!(
             starts_in(log),
             Starts {
@@ -399,12 +394,12 @@ mod tests {
         let p = d.join(FILE_NAME);
         let mut sink = Sink::open(&p, MAX_BYTES).unwrap();
         let mut now = fixed();
-        sink.write(b"hoarder: one\nhoarder: tw", &mut now).unwrap();
-        sink.write(b"o\n\nhoarder: three\n", &mut now).unwrap();
+        sink.write(b"pluck: one\npluck: tw", &mut now).unwrap();
+        sink.write(b"o\n\npluck: three\n", &mut now).unwrap();
         let got = fs::read_to_string(&p).unwrap();
         assert_eq!(
             got,
-            format!("{TS} hoarder: one\n{TS} hoarder: two\n{TS} \n{TS} hoarder: three\n")
+            format!("{TS} pluck: one\n{TS} pluck: two\n{TS} \n{TS} pluck: three\n")
         );
         assert!(got.lines().all(starts_with_timestamp));
         let _ = fs::remove_dir_all(&d);
@@ -451,12 +446,12 @@ mod tests {
         fs::write(&p, &old).unwrap();
 
         let mut sink = Sink::open(&p, MAX_BYTES).unwrap();
-        sink.write(b"hoarder: next\n", &mut fixed()).unwrap();
+        sink.write(b"pluck: next\n", &mut fixed()).unwrap();
 
         assert_eq!(fs::read(rotated_path(&p)).unwrap(), old);
         assert_eq!(
             fs::read_to_string(&p).unwrap(),
-            format!("{TS} hoarder: next\n")
+            format!("{TS} pluck: next\n")
         );
         let _ = fs::remove_dir_all(&d);
     }
@@ -501,15 +496,15 @@ mod tests {
     fn a_torn_last_line_does_not_swallow_the_next_one() {
         let d = crate::paths::test_dir("log-torn");
         let p = d.join(FILE_NAME);
-        fs::write(&p, "2026-10-22 23:59:59.000 hoarder: half a li").unwrap();
+        fs::write(&p, "2026-10-22 23:59:59.000 pluck: half a li").unwrap();
         Sink::open(&p, MAX_BYTES)
             .unwrap()
-            .write(b"hoarder: starting\n", &mut fixed())
+            .write(b"pluck: starting\n", &mut fixed())
             .unwrap();
         let got = fs::read_to_string(&p).unwrap();
         assert_eq!(
             got.lines().nth(1),
-            Some(format!("{TS} hoarder: starting").as_str())
+            Some(format!("{TS} pluck: starting").as_str())
         );
         let _ = fs::remove_dir_all(&d);
     }

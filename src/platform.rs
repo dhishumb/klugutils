@@ -76,9 +76,13 @@ pub fn panel_viewport_frame(
 ) -> (egui::Pos2, egui::Vec2) {
     let (x, y, w, h) = center_panel_origin(monitor, cfg.panel_width as f64, rows);
     let (vx, vy) = native_to_viewport(x, y, pixels_per_point);
-    eprintln!(
-        "hoarder: position panel at ({x:.0}, {y:.0}) size {w:.0}x{h:.0} ({rows} rows) on monitor origin ({:.0}, {:.0}) {:.0}x{:.0} scale {}",
-        monitor.x, monitor.y, monitor.w, monitor.h, monitor.scale
+    say!(
+        "position panel at ({x:.0}, {y:.0}) size {w:.0}x{h:.0} ({rows} rows) on monitor origin ({:.0}, {:.0}) {:.0}x{:.0} scale {}",
+        monitor.x,
+        monitor.y,
+        monitor.w,
+        monitor.h,
+        monitor.scale
     );
     (
         egui::pos2(vx as f32, vy as f32),
@@ -135,7 +139,7 @@ mod imp {
     /// `present_window` can reach it from the hotkey and socket threads.
     static WINDOW: AtomicUsize = AtomicUsize::new(0);
 
-    /// No Dock icon, no app menu: Hoarder is a background daemon. The
+    /// No Dock icon, no app menu: Pluck is a background daemon. The
     /// `.app` bundle also sets `LSUIElement`, which covers the first frame
     /// before this runs; this handles the bare binary.
     pub fn init_app() {
@@ -146,7 +150,7 @@ mod imp {
     /// creator closure is); elsewhere it does nothing.
     pub fn set_activation_policy(policy: super::ActivationPolicy) {
         let Some(mtm) = MainThreadMarker::new() else {
-            eprintln!("hoarder: set_activation_policy({policy:?}) off the main thread; ignored");
+            say!("set_activation_policy({policy:?}) off the main thread; ignored");
             return;
         };
         let ns = match policy {
@@ -155,12 +159,12 @@ mod imp {
         };
         let app = NSApplication::sharedApplication(mtm);
         if app.activationPolicy() == ns {
-            eprintln!("hoarder: activation policy {policy:?} (already)");
+            say!("activation policy {policy:?} (already)");
             return;
         }
         let ok = app.setActivationPolicy(ns);
-        eprintln!(
-            "hoarder: activation policy {policy:?}{}",
+        say!(
+            "activation policy {policy:?}{}",
             if ok && app.activationPolicy() == ns {
                 ""
             } else {
@@ -192,7 +196,7 @@ mod imp {
 
     /// The panel is summoned by a global hotkey from whatever Space the user
     /// is on. Without `CanJoinAllSpaces` it lives on the Space that was
-    /// active when Hoarder launched; `FullScreenAuxiliary` lets it appear
+    /// active when Pluck launched; `FullScreenAuxiliary` lets it appear
     /// over a full-screen app.
     ///
     /// Tiling window managers (tatami, yabai, AeroSpace) manage a window
@@ -228,12 +232,12 @@ mod imp {
         window.setAccessibilitySubrole(Some(floating));
         window.setLevel(NSFloatingWindowLevel);
         window.setMovable(false);
-        eprintln!(
-            "hoarder: window collection behavior {:?}",
+        say!(
+            "window collection behavior {:?}",
             window.collectionBehavior()
         );
-        eprintln!(
-            "hoarder: window subrole {} level {} movable {}",
+        say!(
+            "window subrole {} level {} movable {}",
             window
                 .accessibilitySubrole()
                 .map_or_else(|| "(none)".to_string(), |s| s.to_string()),
@@ -281,8 +285,8 @@ mod imp {
                     NSSize::new(w, h),
                 );
                 window.setFrame_display(frame, true);
-                eprintln!(
-                    "hoarder: present panel at ({x:.0}, {y_top:.0}) size {w:.0}x{h:.0} on monitor origin ({:.0}, {:.0}) {:.0}x{:.0}",
+                say!(
+                    "present panel at ({x:.0}, {y_top:.0}) size {w:.0}x{h:.0} on monitor origin ({:.0}, {:.0}) {:.0}x{:.0}",
                     m.x, m.y, m.w, m.h
                 );
             }
@@ -293,7 +297,7 @@ mod imp {
         });
     }
 
-    /// Make Hoarder the active app and the panel its key window, and keep
+    /// Make Pluck the active app and the panel its key window, and keep
     /// checking for a short while: on macOS 14+ activation is cooperative
     /// and a request can be refused, which leaves the panel visible but
     /// typing into the previous app. Retries are scheduled on the main
@@ -308,7 +312,7 @@ mod imp {
         window.makeKeyAndOrderFront(None);
         let active = app.isActive();
         let key = window.isKeyWindow();
-        eprintln!("hoarder: activate attempt {attempt}: active={active} key={key}");
+        say!("activate attempt {attempt}: active={active} key={key}");
         if (!active || !key) && attempt < 4 {
             let ptr = window as *const NSWindow as usize;
             std::thread::spawn(move || {
@@ -590,7 +594,7 @@ pub fn symbol_font() -> Option<Vec<u8>> {
     match std::fs::read(path) {
         Ok(b) => Some(b),
         Err(e) => {
-            eprintln!("hoarder: no symbol font ({path}: {e}); key glyphs may show as boxes");
+            say!("no symbol font ({path}: {e}); key glyphs may show as boxes");
             None
         }
     }

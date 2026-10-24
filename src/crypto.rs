@@ -1,7 +1,7 @@
-//! At-rest encryption for the persisted clipboard files (`history.json`,
-//! `permanent.json`, `secrets.json`).
+//! At-rest encryption for the persisted files (`items.json`, the image
+//! blobs, `secrets.json`).
 //!
-//! - Key: 32 random bytes generated once and stored in `~/.hoarder/.key`
+//! - Key: 32 random bytes generated once and stored in `~/.pluck/.key`
 //!   with mode `0600` (owner-only). On Unix the file permissions are the
 //!   primary access control. We avoid the OS keychain for the *encryption
 //!   key itself* because `cargo run` rebuilds change the binary identity
@@ -24,31 +24,44 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 const MAGIC: &[u8; 6] = b"HRDR1\0";
 const NONCE_LEN: usize = 24;
-const KEY_FILE: &str = ".key";
+pub(crate) const KEY_FILE: &str = ".key";
 
 static KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+
+/// A `.key` file's contents (64 hex digits, surrounding whitespace
+/// ignored) as a key.
+pub(crate) fn parse_key(text: &str) -> Option<[u8; 32]> {
+    let bytes = from_hex(text.trim())?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+}
+
+/// What a `.key` file holds for `key`.
+pub(crate) fn key_file_text(key: &[u8; 32]) -> String {
+    to_hex(key)
+}
+
+pub(crate) fn random_key() -> [u8; 32] {
+    let mut k = [0u8; 32];
+    OsRng.fill_bytes(&mut k);
+    k
+}
 
 fn load_or_create_key() -> Option<[u8; 32]> {
     let path = crate::paths::file(KEY_FILE)?;
     if let Ok(s) = std::fs::read_to_string(&path) {
-        if let Some(bytes) = from_hex(s.trim())
-            && bytes.len() == 32
-        {
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&bytes);
+        if let Some(k) = parse_key(&s) {
             return Some(k);
         }
-        eprintln!("hoarder: encryption key file is malformed; regenerating");
+        say!("encryption key file is malformed; regenerating");
     }
-    let mut k = [0u8; 32];
-    OsRng.fill_bytes(&mut k);
+    let k = random_key();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     // Created 0600 from the first byte (atomic_write), never readable by
     // others even briefly.
-    if let Err(e) = crate::paths::atomic_write(&path, to_hex(&k).as_bytes()) {
-        eprintln!("hoarder: failed to write key file: {e}");
+    if let Err(e) = crate::paths::atomic_write(&path, key_file_text(&k).as_bytes()) {
+        say!("failed to write key file: {e}");
         return None;
     }
     Some(k)

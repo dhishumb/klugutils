@@ -1,98 +1,122 @@
-# Hoarder — Developer Guide
+# Pluck — Developer Guide
 
 Architecture, module map, build instructions, and the platform gotchas that
-bit us on the way here.
+bit us on the way here. (Pluck was called Hoarder until 3.0.0; the old
+names survive only in `brand::legacy` and `migrate.rs`.)
 
 ## Architecture at a glance
 
+One binary, three roles, picked by subcommand (`cli::parse`):
+
 ```
-  launchd ── ~/Library/LaunchAgents/Hoarder.plist (KeepAlive) ── runs `hoarder daemon`
-     ▲          (launchagent.rs: install / bootstrap / bootout / kickstart / print)
-     │
-  hoarder copy|paste|ls|rm|pin|clear|show|status|daemon …   (cli.rs, client role)
-  hoarder settings  (settings_app.rs: own eframe process, Regular policy, Dock icon)
-                       │  newline-delimited JSON, one request per
-                       │  connection (ipc.rs: Request / Response)
-                       ▼
-             ~/.hoarder/hoarder.sock (0600)
-                       │
-┌──────────────────────┴─────────────────────────────────┐
-│ hoarder daemon                (no tray, no Dock icon)  │
-│  ipc server thread ── store::* directly; Show via      │
-│                       main::dispatch_external;         │
-│                       ShowSettings spawns `hoarder     │
-│                       settings`; Reload →              │
-│                       main::reload_config              │
-│ winit event loop (via eframe), main thread             │
-│  ├─ one egui viewport "Hoarder panel": frameless,      │
-│  │   transparent, AXFloatingWindow subrole, floating   │
-│  │   level, not movable, starts hidden, lives forever  │
-│  ├─ global hotkeys: toggle, copy, slots 1..9           │
-│  │   (global-hotkey; re-registered on Reload)          │
-│  └─ app::HoarderApp — draws the centred panel, owns    │
-│      UI state, sizes the viewport to its rows,         │
-│      thumbnail textures (decoded on a worker thread)   │
-└──────────────────────┬─────────────────────────────────┘
-                       │ mpsc<Event> + Context::request_repaint
-                       │ from the hotkey listener thread and
-                       │ the ipc server (main::dispatch)
-                       │
-    clipboard-rs change watcher (background thread):
-    files → text → image (PNG)
-                       │
-                       ▼
-            ┌──────────────────────────┐
-            │  store::State            │
-            │  (Arc<Mutex<...>>)       │
-            │  ├─ items: Vec<Item>     │
-            │  │   newest first, Kind: │
-            │  │   Text|Image|Files,   │
-            │  │   pinned flag         │
-            │  └─ secrets: Vec<Ref>    │
-            └──────────┬───────────────┘
-                       │
-                       ▼
-                ~/.hoarder/
-                ├─ config.json     (plaintext UI prefs)
-                ├─ items.json      (XChaCha20-Poly1305)
-                ├─ blobs/<id>.png  (XChaCha20-Poly1305, image bytes)
-                ├─ secrets.json    (XChaCha20-Poly1305, metadata only)
-                ├─ .key            (32-byte AEAD key, mode 0600)
-                ├─ hoarder.sock    (CLI socket, mode 0600)
-                ├─ hoarder.log(.1) (stderr, appended, rotated at 1 MiB)
-                ├─ launchd.log     (launchd's stderr: pre-log-install output only)
-                └─ *.json.migrated (pre-2.7 history/permanent, converted once)
-                + ~/Library/LaunchAgents/Hoarder.plist (KeepAlive, runs
-                  `hoarder daemon`; when "Launch at login" is on)
-                + OS keychain (macOS Keychain / Windows Credential Manager;
-                  service "Hoarder", one entry per secret value)
+                 launchd  (gui/<uid>, label com.dhishumb.pluck, KeepAlive,
+                    │      ~/Library/LaunchAgents/com.dhishumb.pluck.plist)
+                    │ runs, and restarts within 5 s of any exit
+                    ▼
+┌───────────────────────────────────────────────────────────┐
+│ pluck daemon                     (no tray, no Dock icon)  │
+│  log::install → migrate::run → config → store → ipc       │
+│  ├─ clipboard watcher thread: files → text → image        │
+│  │    → store::push (dedupe, evict, atomic save)          │
+│  ├─ ipc server thread ── store::* directly; Show via       │
+│  │    main::dispatch_external; Reload → reload_config      │
+│  ├─ hotkey listener thread → main::dispatch               │
+│  └─ main thread: winit/eframe, one hidden viewport        │
+│       "Pluck panel" (AXFloatingWindow, floating level),   │
+│       app::PluckApp draws it when shown                   │
+└───────────────────────────▲───────────────────────────────┘
+                            │ ~/.pluck/pluck.sock (0600)
+                            │ newline-delimited JSON, one
+                            │ Request → one Response per connection
+              ┌─────────────┴──────────────┐
+              ▼                            ▼
+   pluck copy|paste|ls|rm|pin|     pluck settings  (settings_app.rs:
+   clear|show|status|daemon …      own eframe process, Regular policy,
+   (cli.rs, exits after one        Dock icon; edits config.json, then
+   request; daemon … also          sends Reload; Daemon section polls
+   drives launchctl)               Status and drives launchctl)
+```
+
+Data, all under `~/.pluck/` (`$PLUCK_HOME`):
+
+```
+~/.pluck/
+├─ config.json     plaintext settings
+├─ items.json      XChaCha20-Poly1305: every item, newest first, pinned flagged
+├─ blobs/<id>.png  XChaCha20-Poly1305: image bytes
+├─ secrets.json    XChaCha20-Poly1305: secret labels / slots (values in the
+│                  Keychain, service "Pluck"; a migrated ref names its old service)
+├─ .key            32-byte AEAD key, mode 0600
+├─ pluck.sock      the CLI socket, mode 0600
+├─ pluck.lock      single-instance lock;  settings.lock: one Settings window
+├─ pluck.log(.1)   the daemon's stderr: appended, timestamped, rotated at 1 MiB
+└─ launchd.log     launchd's stderr for the job (output before log::install)
 ```
 
 The window is hidden almost all the time, and eframe only runs a frame
 when something asks for one. The hotkey listener thread (blocking on the
 `global-hotkey` receiver) and the socket server go through
 `main::dispatch`, which pushes an `Event` on an mpsc channel and calls
-`Context::request_repaint()`; `HoarderApp::ui` drains the channel at the
+`Context::request_repaint()`; `PluckApp::ui` drains the channel at the
 top of the frame and shows/hides the viewport with `ViewportCommand`s.
 While visible it asks for a repaint every 250 ms to pick up clipboard
-and config changes. There is no tray icon (2.8.0): the panel opens with
-the hotkey or `hoarder show`. Settings (2.9.0) is a separate process,
-`hoarder settings`: opening Hoarder.app, `Ctrl+,` in the panel and the
+and config changes. There is no tray icon: the panel opens with the
+hotkey or `pluck show`. Settings is a separate process, `pluck
+settings`: opening Pluck.app, `Ctrl+,` in the panel and the
 `ShowSettings` request all start it.
 
-### Role selection (a bare `hoarder`)
+### The name lives in `brand.rs`
+
+`src/brand.rs` holds every form of the product name: `APP_NAME`
+(`Pluck`), `CLI` (`pluck`), `BUNDLE_ID` and `AGENT_LABEL`
+(`com.dhishumb.pluck`), `KEYCHAIN_SERVICE`, `DATA_DIR` (`.pluck`),
+`HOME_ENV` / `ISOLATED_ENV` (`PLUCK_HOME` / `PLUCK_ISOLATED`),
+`PANEL_TITLE` / `SETTINGS_TITLE`, the app ids, the socket / lock / log
+file names and `LOG_PREFIX`. Log lines go through the `say!` macro
+(`eprintln!` with the `pluck: ` prefix), declared there with
+`#[macro_use]` so every module has it. `cli_name!()` expands to the
+literal for the few `concat!` constants. `brand::legacy` has the
+pre-3.0 names (`Hoarder`, `.hoarder`, `com.dhishumb.hoarder`); only
+`migrate.rs`, the lazy keychain move and the "old agent still loaded"
+warning read them. The scripts repeat the names in variables at their
+top. `grep -rni hoarder src/ build.rs tests/` should hit only
+`brand::legacy` and `migrate.rs`.
+
+### Migration from Hoarder (`migrate.rs`)
+
+`migrate::run` runs in the daemon right after `log::install` and before
+`config::init`, the key and the store. It acts only when
+`~/.pluck/items.json` is missing, `~/.hoarder` exists and has no
+`MIGRATED-TO-PLUCK` marker, and never with `$PLUCK_HOME` set. It copies
+`.key` (or, if `~/.pluck` already has a different key, re-encrypts every
+file with it), converts `permanent.json` + `history.json` (or takes a
+2.7+ `items.json`) into `items.json`, copies `blobs/`, copies
+`secrets.json` with each ref's `service` set to `Hoarder`, and passes
+`config.json` through `config::parse` (dropped keys removed). The old
+`autostart_path` names the old binary and would make `sync_on_startup`
+point the new agent at it, so `autostart` / `autostart_path` come from
+a `~/.pluck/config.json` that already exists (`pluck daemon install`
+writes one before the agent's first start) or the path is cleared. The
+marker is written last; a failure before it retries on the next start.
+The keychain is never touched at startup: `store::fetch_secret` reads a
+ref from its `service`, and on the first success saves the value under
+`Pluck`, deletes the old entry and clears the field (pure core:
+`settle_secret_move`, unit-tested). A failed save keeps reading the old
+entry.
+
+### Role selection (a bare `pluck`)
 
 `cli::role` (pure; `cli::Launch::detect` gathers its inputs, and only
-for a bare invocation) decides what `hoarder` with no command does:
+for a bare invocation) decides what `pluck` with no command does:
 
-1. `__CFBundleIdentifier == cli::BUNDLE_ID` (`com.dhishumb.hoarder`;
+1. `__CFBundleIdentifier == cli::BUNDLE_ID` (`com.dhishumb.pluck`;
    LaunchServices sets it to the launched app's id, while a shell
    inherits its *terminal's* id) or a `-psn_…` argument → **Settings**
    (Finder, Spotlight, Dock);
-2. stdin is a FIFO or a regular file → **copy** it (`echo hi | hoarder`);
+2. stdin is a FIFO or a regular file → **copy** it (`echo hi | pluck`);
 3. the daemon socket exists → **show** the panel; if `show` then finds
    nobody (a stale socket after `kill -9`), `main` runs the daemon;
-4. otherwise → run the **daemon**, so a bare `hoarder` works on a fresh
+4. otherwise → run the **daemon**, so a bare `pluck` works on a fresh
    machine.
 
 The LaunchAgent always passes `daemon` explicitly. Processes we spawn
@@ -102,44 +126,53 @@ their own process group, so they pick their role from their arguments,
 never believe they are the agent's job, and survive launchd stopping
 the job (which signals its process group).
 
-### LaunchAgent label and scratch homes
+### `PLUCK_HOME`: scratch daemons
 
-The real agent is label `Hoarder`, plist
-`~/Library/LaunchAgents/Hoarder.plist`. With `$HOARDER_HOME` set the
-label is `Hoarder.scratch-<8 hex of FNV-1a(HOARDER_HOME)>`
-(`launchagent::label_for`, stable across builds), the plist sits next
-to the real one under that name, and it carries `EnvironmentVariables`
-`HOARDER_HOME` (and `HOARDER_ISOLATED` when the installer had it), so
-the scratch job runs against the scratch data dir. `hoarder daemon
-install|start|stop|restart|uninstall` and Settings → Launch at login act
-on that label, so they can be tested without touching the user's agent;
-a scratch daemon never installs or loads an agent on its own
-(`sync_on_startup` is skipped). Always `hoarder daemon uninstall` a
-scratch agent when done. An isolated daemon also never shows the
-Accessibility prompt (it only checks), since a launchd-run scratch
-binary is not trusted and the prompt would land in front of the user.
+Anything that is not the user's real install runs with `PLUCK_HOME`
+pointing at a scratch directory (keep it short: a Unix socket path is
+at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
+
+- data, socket, lock and log all follow `PLUCK_HOME`; nothing reads or
+  writes `~/.pluck`;
+- `migrate` never runs, so a scratch daemon is never seeded from
+  `~/.hoarder`, and the old-agent warning is skipped;
+- the LaunchAgent label becomes `com.dhishumb.pluck.scratch-<8 hex of
+  FNV-1a(PLUCK_HOME)>` (`launchagent::label_for`, stable across builds),
+  its plist sits next to the real one under that name and carries
+  `EnvironmentVariables` `PLUCK_HOME` (and `PLUCK_ISOLATED` when set),
+  so `pluck daemon install|start|stop|restart|uninstall` and Settings →
+  Launch at login can be tested without touching the real agent; a
+  scratch daemon never installs or loads an agent on its own
+  (`sync_on_startup` is skipped). Always `pluck daemon uninstall` a
+  scratch agent when done;
+- `PLUCK_ISOLATED=1` adds: no clipboard watcher, no system-clipboard
+  writes, no global hotkeys, and the Accessibility state is only
+  checked, never prompted (a launchd-run scratch binary is not trusted
+  and the system dialog would land in front of the user).
 
 ## Module map (`src/`)
 
 | File             | Responsibility                                                                                |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, eframe launch, `Event`), the Settings window, or a client command; `Hotkeys` (one manager for the run, `apply` unregisters everything and registers a config's shortcuts, id → event table read by the listener thread), `reload_hotkeys`; `reload_config` (IPC `Reload`: re-read config.json, log the changed fields, re-register hotkeys if they changed, apply a lower history size, honour persist-off); `open_settings`; `dispatch_external` for the socket server |
-| `cli.rs`         | Hand-rolled argument parsing (`parse`, pure), role selection for a bare `hoarder` (`role`, `Launch`, `BUNDLE_ID`), and the client side of `copy/paste/ls/rm/pin/clear/show/status/daemon …`; `agent_summary` / `restarts_summary` for `status` and Settings |
+| `brand.rs`       | Every form of the name (see above), `brand::legacy`, the `say!` log macro                     |
+| `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, log, `migrate::run`, eframe launch, `Event`), the Settings window, or a client command; `Hotkeys` (one manager for the run, `apply` unregisters everything and registers a config's shortcuts, id → event table read by the listener thread), `reload_hotkeys`; `reload_config` (IPC `Reload`: re-read config.json, log the changed fields, re-register hotkeys if they changed, apply a lower history size, honour persist-off); `open_settings`; `dispatch_external` for the socket server |
+| `migrate.rs`     | One-shot `~/.hoarder` → `~/.pluck` (see above): `migrate_dir` (testable on any two dirs), `legacy_items` (`permanent`+`history` or a 2.7+ `items.json`), the marker |
+| `cli.rs`         | Hand-rolled argument parsing (`parse`, pure), role selection for a bare `pluck` (`role`, `Launch`, `BUNDLE_ID`), the usage table (`usage()`, built from `brand`), and the client side of `copy/paste/ls/rm/pin/clear/show/status/daemon …`; `agent_summary` / `restarts_summary` for `status` and Settings |
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` for clients; Windows stubs return "unsupported" |
-| `app.rs`         | `HoarderApp`: the centred panel (44 pt header, 36 pt rows, 24 pt footer), show/hide, resize-to-content, keyboard handling, the all/pinned/secrets list, paste flow; `rows_on_show` for the native show path |
+| `app.rs`         | `PluckApp`: the centred panel (44 pt header, 36 pt rows, 24 pt footer), show/hide, resize-to-content, keyboard handling, the all/pinned/secrets list, paste flow; `rows_on_show` for the native show path |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
-| `settings_app.rs`| `hoarder settings`: the `Hoarder Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
+| `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
 | `color.rs`       | CSS-ish color string parser for the custom theme                                              |
-| `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`), JSON I/O    |
-| `store.rs`       | `Item`, `Kind` (text / image / files), `State`, `Snapshot`, `SlotItem`; capture watcher (files → text → image, `pick_payload`); dedupe + eviction; pin/unpin; save-as-secret; `items.json` + encrypted `blobs/`; one-shot `permanent`+`history` → `items` conversion |
-| `secrets.rs`     | `SecretRef`, keyring-core store init, per-id keychain CRUD, encrypted metadata I/O            |
+| `config.rs`      | `Config` struct + `OnceLock<RwLock<Config>>` accessors (`init`, `get`, `update`, `reload`), JSON I/O; `parse` (sanitize, drop legacy keys) and `save_to` are shared with `migrate` |
+| `store.rs`       | `Item`, `Kind` (text / image / files), `State`, `Snapshot`, `SlotItem`; capture watcher (files → text → image, `pick_payload`); dedupe + eviction; pin/unpin; save-as-secret; `fetch_secret` (with the lazy keychain move); `items.json` + encrypted `blobs/` |
+| `secrets.rs`     | `SecretRef` (with the optional `service` of a migrated ref), keyring-core store init, per-service keychain CRUD (`save`, `fetch_from`, `delete_from`), encrypted metadata I/O |
 | `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write (`set_text` / `set_image` / `set_files`) + synthesized `Cmd/Ctrl+v` via `enigo` when `paste_on_select` is on and Accessibility is trusted (else copy + focus hand-back); `put_on_clipboard` writes an item with capture suppressed |
 | `focus.rs`       | Remember the frontmost app before the panel takes focus; re-activate it before pasting (macOS + Windows) |
-| `launchagent.rs` | The LaunchAgent: `plist_xml` (pure), `label` (scratch label under `$HOARDER_HOME`), `install` / `uninstall` / `is_installed` / `is_loaded` / `status` (`launchctl print`, parsed by `parse_print`) / `start` (bootstrap or kickstart) / `stop` (bootout) / `restart` (kickstart -k); `sync_on_startup` (reconcile with `config.autostart`), `before_quit`; the `control_start/stop/restart` used by `hoarder daemon …` and Settings; `spawn_detached`. macOS only, "unsupported" elsewhere |
-| `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.hoarder/hoarder.log`, appended, rotated to `.1` past 1 MiB, every line timestamped to the ms; `flush()` before `_exit`/abort |
-| `crypto.rs`      | XChaCha20-Poly1305 AEAD for the JSON files; key in `~/.hoarder/.key` (0600)                   |
-| `paths.rs`       | All persistence paths under `~/.hoarder/` (`$HOARDER_HOME` overrides), `blobs/`, the socket name; `atomic_write` (tmp → fsync → rename); legacy migration from `Application Support` |
+| `launchagent.rs` | The LaunchAgent: `plist_xml` (pure), `label` (scratch label under `$PLUCK_HOME`), `install` (records `autostart` in config.json, then writes and loads the plist; the registered path is the canonical binary, never the `~/.local/bin` symlink) / `uninstall` / `is_installed` / `is_loaded` / `status` (`launchctl print`, parsed by `parse_print`) / `start` (bootstrap or kickstart) / `stop` (bootout) / `restart` (kickstart -k); `sync_on_startup` (reconcile with `config.autostart`), `before_quit`, `legacy_agent_loaded`; the `control_start/stop/restart` used by `pluck daemon …` and Settings; `spawn_detached`. macOS only, "unsupported" elsewhere |
+| `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.pluck/pluck.log`, appended, rotated to `.1` past 1 MiB, every line timestamped to the ms; `flush()` before `_exit`/abort; `starts()` counts daemon starts for `status` |
+| `crypto.rs`      | XChaCha20-Poly1305 AEAD for the data files; key in `~/.pluck/.key` (0600); `parse_key` / `key_file_text` / `random_key` for `migrate` |
+| `paths.rs`       | All persistence paths under `~/.pluck/` (`$PLUCK_HOME` overrides), `blobs/`, the socket name; `atomic_write` (tmp → fsync → rename) |
 
 ## Key dependencies
 
@@ -157,25 +190,29 @@ binary is not trusted and the prompt would land in front of the user.
 | `windows`               | Windows: monitor lookup, foreground window                     |
 | `raw-window-handle`     | Reach the NSWindow behind the eframe viewport                  |
 | `serde`/`serde_json`    | All-purpose config + persistence                               |
-| `directories`           | Locate the home dir for `~/.hoarder/`                          |
+| `directories`           | Locate the home dir for `~/.pluck/`                          |
 
 ## Build & run
 
 ```bash
-# Dev
-cargo run --release --manifest-path Cargo.toml
+# Dev: against a scratch data dir, never the real ~/.pluck (a dev build
+# is a different code identity, and it would fight the installed daemon
+# for the hotkeys and the instance lock)
+PLUCK_HOME=/tmp/pk PLUCK_ISOLATED=1 cargo run -- daemon
+PLUCK_HOME=/tmp/pk cargo run -- status
 
-# Release (still unsigned)
+# Release (unsigned; scripts/install.sh signs and installs it)
 cargo build --release
-./target/release/hoarder
 ```
 
-First launch creates `~/.hoarder/` (with `.key`) and `config.json` with defaults.
+A first start creates the data dir (with `.key`) and `config.json` with
+defaults — or, for the real `~/.pluck` with a `~/.hoarder` next to it,
+migrates that first.
 
 ```bash
 cargo test                  # unit tests: store insert/dedupe/cap, ipc, cli parsing, crypto, …
-cargo test -- --ignored     # macOS: real daemon in a scratch HOARDER_HOME, driven by the CLI
-hoarder --version           # prints the version and exits; used by the installer's smoke test
+cargo test -- --ignored     # macOS: real daemon in a scratch PLUCK_HOME, driven by the CLI
+pluck --version             # prints the version and exits; used by the installer's smoke test
 ```
 
 ### Install scripts (`scripts/`)
@@ -186,11 +223,11 @@ machine builds its own binary).
 
 | Script            | Role                                                                                 |
 | ----------------- | ------------------------------------------------------------------------------------ |
-| `install.sh`      | Build → `~/.local/bin/hoarder` → sign → smoke test → `Hoarder.app` → relaunch. `--upgrade` skips the first-run notes. |
-| `uninstall.sh`    | Unload the LaunchAgent, stop, remove binary/.app/login item; `--purge` / `--keep` for `~/.hoarder/`. |
-| `bundle-app.sh`   | `dist/Hoarder.app` with `LSUIElement=true`; `--install` copies to `/Applications`.   |
-| `make-dmg.sh`     | `dist/Hoarder-<v>.dmg` for a Mac that won't build from source.                       |
-| `codesign-lib.sh` | Sourced by the above. Creates/uses the `hoarder-codesign` self-signed cert.          |
+| `install.sh`      | Build → `/Applications/Pluck.app` (signed) → `~/.local/bin/pluck` symlink → smoke test → retire Pluck (bootout `Pluck`, `pkill -x pluck`, remove its plist and CLI; keep its app and data) → `pluck daemon install` + `start` → wait ≤ 10 s for `pluck status` = running → first-run notes. `--upgrade`: `pluck daemon restart` instead of install, no notes. |
+| `uninstall.sh`    | Bootout + stop + remove the plist, the symlink, the app; `--purge` (asks unless `--yes`) also `~/.pluck`, `~/.pluck`, `/Applications/Pluck.app` and the `Pluck` / `Pluck` keychain items. |
+| `bundle-app.sh`   | `dist/Pluck.app` (executable `pluck`, bundle id `com.dhishumb.pluck`, `LSUIElement=true`); `--install` copies to `/Applications`. |
+| `make-dmg.sh`     | `dist/Pluck-<v>.dmg` for a Mac that won't build from source.                         |
+| `codesign-lib.sh` | Sourced by the above. Creates/uses the self-signed cert, still named `hoarder-codesign` (renaming it would cost a trust prompt and change nothing: the app's identity is bundle id + cert). |
 
 Signing with one stable self-signed identity is what makes the
 Accessibility (TCC) grant and Keychain ACLs survive upgrades — both key
@@ -202,12 +239,9 @@ cdhash and change every build. See gotcha #7.
 
 ### Capture path
 
-1. `run_daemon` calls `store::start_capture()` after `paths::migrate_legacy()`
+1. `run_daemon` calls `store::start_capture()` after `migrate::run()`
    and `config::init()`, then `ipc::serve()`.
-2. `start_capture` converts a pre-2.7 `permanent.json` + `history.json`
-   into `items.json` if that file does not exist yet
-   (`migrate_layout_in`: permanent → `pinned: true` first, then history
-   newest first; the old files become `*.migrated`). It loads
+2. `start_capture` loads
    `items.json` (an unreadable one is moved to `items.json.corrupt`, never
    overwritten) and `secrets.json` metadata, applies the caps, advances
    `NEXT_ID` past every persisted id, deletes blobs no item refers to, and
@@ -233,12 +267,12 @@ cdhash and change every build. See gotcha #7.
 
 ### Command line path
 
-1. `main` parses the arguments (`cli::parse`, pure; a bare `hoarder`
+1. `main` parses the arguments (`cli::parse`, pure; a bare `pluck`
    goes through `cli::role`, see above). `daemon` runs the daemon,
    `settings` the Settings window; everything else is a client and
    exits with its status (usage error 2, failure 1; a client that
    writes into a closed pipe dies of SIGPIPE quietly, like `cat`).
-2. The client connects to `hoarder.sock`, writes one JSON `Request` line,
+2. The client connects to `pluck.sock`, writes one JSON `Request` line,
    half-closes, and reads one `Response` line. A missing socket or a
    refused connection is "daemon not running".
 3. The daemon's `ipc` thread accepts, spawns a thread per connection
@@ -247,24 +281,24 @@ cdhash and change every build. See gotcha #7.
    (recorded even while paused) and then `paste::put_on_clipboard`
    writes it with capture suppressed. `Show` goes through
    `main::dispatch_external` → `dispatch`, the same path as the hotkeys;
-   `ShowSettings` spawns `hoarder settings` (and hides a visible panel).
+   `ShowSettings` spawns `pluck settings` (and hides a visible panel).
    `Reload` calls `main::reload_config`. `Quit` answers, then calls
    `quit_now`.
 4. The socket is bound as `.sock.tmp`, chmodded 0600 and renamed to
-   `hoarder.sock`, so it is never reachable with wider permissions; a
+   `pluck.sock`, so it is never reachable with wider permissions; a
    stale socket from a killed daemon is removed first (the daemon holds
    the instance lock, so nothing else owns it).
 
 ### Show path
 
-1. The hotkey thread (or `hoarder show` via the socket) calls
+1. The hotkey thread (or `pluck show` via the socket) calls
    `main::dispatch(Event::Toggle | Show)`. While hidden, `dispatch`
    first calls `platform::present_window(cfg, app::rows_on_show(..))`:
    on the main queue it captures the frontmost app, sets the NSWindow
    frame to `center_panel_origin(cursor monitor, panel_width, rows)`,
    orders it front and runs the activation retries. Then it sends the
    `Event` and calls `request_repaint()`.
-2. `HoarderApp::ui` drains the channel. `show()` captures the frontmost
+2. `PluckApp::ui` drains the channel. `show()` captures the frontmost
    app again, resets the search state and the view (List), remembers the
    cursor's monitor, and sends `InnerSize` + `OuterPosition` for the
    rows the list will show (`platform::panel_viewport_frame`), then
@@ -287,7 +321,8 @@ cdhash and change every build. See gotcha #7.
    the footer has told the user to press ⌘v. Secrets then linger 30 s.
 2. `paste_item` hides the viewport and calls `focus::restore_prev_app()`
    on the UI thread, then spawns a worker thread.
-3. The worker fetches the keychain value for secrets, sleeps 100 ms (the
+3. The worker fetches the keychain value for secrets (`store::fetch_secret`,
+   which also finishes a migrated secret's move to the `Pluck` service), sleeps 100 ms (the
    hide and the focus hand-back need a moment in the window server),
    writes the value to the OS clipboard via `clipboard-rs`, waits 20 ms,
    and synthesizes `Cmd+v` (`Ctrl+v` off-mac) via `enigo`. Images are
@@ -314,13 +349,13 @@ cdhash and change every build. See gotcha #7.
   equality for unchanged items. `serde`'s `rc` feature makes it
   serialize as a plain string. Image items hold only metadata (`w`, `h`,
   the blob path relative to the data dir, `len`, `hash`); the bytes are
-  read from the blob on paste, `hoarder paste`, and for thumbnails
+  read from the blob on paste, `pluck paste`, and for thumbnails
   (decoded on a worker thread, uploaded as a texture, cached per id and
   dropped when the item goes).
 - `save_items` and `save_secrets_metadata` serialize to JSON bytes →
   `crypto::encrypt(&bytes)` → `paths::atomic_write`. They fire on every
   mutation that touches the corresponding `State` slice. With
-  `persist_history` off, `save_items` writes the pinned items only. Every file Hoarder writes (`config.json`
+  `persist_history` off, `save_items` writes the pinned items only. Every file Pluck writes (`config.json`
   and `.key` too) goes through `atomic_write`: `<file>.tmp` (0600),
   fsync, rename over the old file, fsync the directory. A crash mid-save
   leaves the previous file, which still decrypts, never a truncated one.
@@ -329,20 +364,20 @@ cdhash and change every build. See gotcha #7.
 
 - `main` takes the instance lock, *then* calls `log::install()`, so a
   second launch never touches the running copy's log. A copy started by
-  the LaunchAgent (`XPC_SERVICE_NAME == "Hoarder"`) that finds the lock
+  the LaunchAgent (`XPC_SERVICE_NAME == "com.dhishumb.pluck"`) that finds the lock
   taken waits for it instead of exiting (see gotcha 12).
-- The panic hook logs `hoarder: panic: <msg> at <location>` and a forced
+- The panic hook logs `pluck: panic: <msg> at <location>` and a forced
   backtrace, flushes the log and aborts; release builds use
-  `panic = "abort"`. With "Launch at login" on, launchd restarts Hoarder
+  `panic = "abort"`. With "Launch at login" on, launchd restarts Pluck
   within 5 s.
 - The capture thread rebuilds the clipboard watcher a second after
   `start_watch` returns. Store locks recover from poison
   (`clipboard::lock`), and a `heartbeat items=N captures=M` line every
   10 minutes shows whether capture is still moving.
-- `HOARDER_ISOLATED=1` runs a daemon with no clipboard watcher, no
+- `PLUCK_ISOLATED=1` runs a daemon with no clipboard watcher, no
   system-clipboard writes and no global hotkeys. The integration test
-  sets it (with `HOARDER_HOME`) so a scratch daemon never feeds test data
-  to, or steals hotkeys from, a Hoarder you are actually using.
+  sets it (with `PLUCK_HOME`) so a scratch daemon never feeds test data
+  to, or steals hotkeys from, a Pluck you are actually using.
 - `crypto::decrypt` recognizes the `b"HRDR1\0"` magic header. Files that
   don't have it are treated as legacy plaintext-JSON and silently migrated
   on first load (the next `save_*` call rewrites them encrypted).
@@ -365,7 +400,7 @@ second view inside this viewport).
 
 `settings_app::run` takes `settings.lock` (a second copy reads the pid
 in it, activates that app and exits), loads the config, and opens a
-normal eframe window: decorated, resizable, `Hoarder Settings`, 520×620,
+normal eframe window: decorated, resizable, `Pluck Settings`, 520×620,
 and switches the process to the Regular activation policy so it gets a
 Dock icon (the bundle's `LSUIElement` starts it as Accessory). It never
 calls `platform::configure_window`, so it reports `AXStandardWindow` and
@@ -388,7 +423,7 @@ log's start count) so the UI thread never blocks on either; buttons run
    --release` produces a fresh binary on every code change; macOS
    Keychain Services refuses to hand previously-stored entries back to
    the new binary. So we keep the **AEAD key for files** in a 0600 file at
-   `~/.hoarder/.key`, not in the keychain — that survives rebuilds. The
+   `~/.pluck/.key`, not in the keychain — that survives rebuilds. The
    individual user-defined Secrets *do* live in the keychain. For
    installed builds, `scripts/install.sh` signs with a stable local cert
    so the identity (and therefore the ACL match) is the same across
@@ -405,18 +440,22 @@ log's start count) so the UI thread never blocks on either; buttons run
    `SetForegroundWindow`.
 
 4. **Two instances**. Autostart plus a Finder double-click used to give
-   you two Hoarders: two clipboard watchers, two histories in RAM, and a
+   you two Plucks: two clipboard watchers, two histories in RAM, and a
    second set of hotkey registrations that silently failed. `main` now
-   takes a `File::try_lock` on `~/.hoarder/hoarder.lock` and exits if it
+   takes a `File::try_lock` on `~/.pluck/pluck.lock` and exits if it
    can't. The lock is released by the kernel on any exit path, including
    `libc::_exit`.
 
 5. **Autostart path drift**. The LaunchAgent records an absolute path. When
-   the binary moves (1.0.x `~/.cargo/bin` → `/Applications/Hoarder.app`)
-   the agent points at nothing while the plist still exists.
+   the binary moves (the 1.0.x `~/.cargo/bin` → `.app` move, a renamed
+   bundle) the agent points at nothing while the plist still exists.
    `config.autostart_path` remembers what was registered; `sync_on_startup`
-   re-registers when it differs. Register the executable, never the
-   `.app` directory: launchd execs the path directly.
+   re-registers when it differs and the old target is gone. Register the
+   executable, never the `.app` directory (launchd execs the path
+   directly), and resolve symlinks (`~/.local/bin/pluck` links to the
+   bundle's binary). The 3.0 migration clears the old app's path: it
+   still exists, so `sync_on_startup` would otherwise "follow" it and
+   point the Pluck agent at the old binary.
 
 6. **The panel lived on one Space**. A window is bound to the Space that
    was active when it was created (at login: usually Desktop 1), so the
@@ -472,18 +511,16 @@ log's start count) so the UI thread never blocks on either; buttons run
     `ThrottleInterval` (5 s). Hence: a LaunchAgent copy that loses the
     instance lock waits on it instead of exiting; `quit_now` calls
     `launchagent::before_quit`, which boots the agent out first;
-    `hoarder daemon stop` and Settings → Quit daemon boot it out before
+    `pluck daemon stop` and Settings → Quit daemon boot it out before
     asking the daemon to quit; a copy that *is* the job never boots
     itself out on install / uninstall (`launchctl bootout` would kill
     it) — the plist change applies at the next login; and Settings →
     Launch at login off only removes the plist, leaving a running job
-    alone until logout. Before 2.6.0 the `auto-launch` crate wrote the
-    same `Hoarder.plist` without `KeepAlive`; `sync_on_startup` rewrites
-    it. With `HOARDER_HOME` set, only the scratch label is ever touched
-    (see "LaunchAgent label and scratch homes").
+    alone until logout. With `PLUCK_HOME` set, only the scratch label is
+    ever touched (see "`PLUCK_HOME`: scratch daemons").
 
 13. **A Unix socket path is at most 103 bytes** (macOS `sun_path`).
-    A deep `$HOARDER_HOME` (a sandbox's scratch dir, for instance) makes
+    A deep `$PLUCK_HOME` (a sandbox's scratch dir, for instance) makes
     `bind`/`connect` fail with "path must be shorter than SUN_LEN"; both
     errors now say how long the path is. The daemon binds a *shorter*
     temporary name (`.sock.tmp`) and renames it, so the temporary name
@@ -514,8 +551,8 @@ log's start count) so the UI thread never blocks on either; buttons run
     (first process whose unix id is <pid>) to get subrole of every
     window'` must say `AXFloatingWindow` and `tatami list-windows --json`
     must not list the panel. Address the process by pid: `process
-    "hoarder"` resolves to whichever `hoarder` System Events finds first.
-    The window title is `Hoarder panel` so a title rule can single it out.
+    "pluck"` resolves to whichever `pluck` System Events finds first.
+    The window title is `Pluck panel` so a title rule can single it out.
 
 ## Adding a feature
 
@@ -535,7 +572,7 @@ A typical mini-flow:
    more than read the new value where it uses it, add that to
    `main::reload_config`.
 4. If it has a keyboard shortcut, add a `consume_key` arm to
-   `HoarderApp::handle_keys`. Consume it there — if the `TextEdit` sees
+   `PluckApp::handle_keys`. Consume it there — if the `TextEdit` sees
    the key first it will eat it.
 5. Anything OS-specific goes in `platform.rs` or `focus.rs`, with a
    no-op fallback for the other platforms, and must pass
@@ -546,8 +583,12 @@ A typical mini-flow:
 `cargo test` covers the pure pieces: `store::insert` (ordering, cap,
 eviction skipping pinned items, move-to-front dedupe for text / images /
 files, pinned no-op), `Snapshot::nth`, store-lock poison recovery, the
-`permanent`+`history` → `items` conversion (fixture written with
-`crypto::encrypt_with`, idempotent, unreadable files left in place),
+Hoarder → Pluck migration (`migrate`: a 2.5-era fixture written with
+`crypto::encrypt_with` — 3 history items, 1 pinned, 1 secret ref, a
+config with `popup_width` — into 4 items, a ref marked with the old
+service and a clean config; idempotent; the marker stops a re-import; a
+2.7+ `items.json` + blob into a dir with its own key; unreadable files
+skipped and left in place), the lazy keychain move's order,
 every IPC `Request`/`Response` through serde_json and a 1 MiB image
 through base64, CLI parsing and `ls` formatting, the stability of
 clipboard-rs's PNG re-encode that image suppression relies on, the `crypto` AEAD round-trip / tamper / legacy-plaintext
@@ -555,14 +596,14 @@ detection, `paths::atomic_write` (no `.tmp` left; a simulated kill
 between tmp write and rename leaves the old file decryptable), the log
 sink (append, rotation at 1 MiB + 1 byte, timestamp on every line), the
 LaunchAgent plist (keys, escaping, `plutil -lint`, the real agent's
-plist byte-identical to 2.7–2.8, the scratch label and its
+plist byte for byte, the scratch label and its
 `EnvironmentVariables`), the `launchctl print` parser on captured
-samples, role selection for a bare `hoarder` (our bundle id, another
+samples, role selection for a bare `pluck` (our bundle id, another
 app's bundle id, `-psn_`, piped stdin, with and without a daemon
-socket), `daemon start|stop|…` parsing, the log's start counter, the
+socket), `daemon start|stop|…` parsing, the usage table, the log's start counter, the
 config's changed-field list, the color parser and the hotkey spelling
 normalizer. Tests write only to
-`$TMPDIR/hoarder-test-*`. The panel placement (`center_panel_origin`
+`$TMPDIR/pluck-test-*`. The panel placement (`center_panel_origin`
 for a 2560×1440 monitor at (3432, −163)), the row clamp, the config
 defaults / clamps / legacy-key cleanup and the capture priority are unit
 tests too. Everything touching the window, the pasteboard, or the
@@ -586,20 +627,26 @@ keychain is manual:
 - Change the toggle hotkey in Settings, leave the field — the daemon log
   shows `config reloaded (toggle_hotkey)` and every shortcut unregistered
   and registered again; the new chord works
-- `hoarder settings` (scratch `HOARDER_HOME`): `osascript -e 'tell
+- `pluck settings` (scratch `PLUCK_HOME`): `osascript -e 'tell
   application "System Events" to tell (first process whose unix id is
-  <pid>) to get {name, subrole} of every window'` says `Hoarder
+  <pid>) to get {name, subrole} of every window'` says `Pluck
   Settings, AXStandardWindow`; `tatami list-windows --json` lists it as
   `tiled`; the Dock shows it while open
-- Scratch agent: `HOARDER_HOME=<scratch> hoarder daemon install`, then
+- Scratch agent: `PLUCK_HOME=<scratch> pluck daemon install`, then
   `restart`, `kill -9` (back within 5 s), `stop` (stays down), `start`,
   `uninstall`; `launchctl list | grep scratch` is empty afterwards
-- Verify `~/.hoarder/history.json` is binary (`xxd` shows `HRDR1\0`)
-- `grep -c <known-text>` in `~/.hoarder/*.json` returns 0
+- Verify `~/.pluck/items.json` is binary (`xxd` shows `HRDR1\0`)
+- Migration on a machine with Hoarder: `scripts/install.sh`, then
+  `pluck status` (running, the old item and secret counts), `pluck ls |
+  wc -l`, `launchctl list | grep -i hoarder` and `pgrep -x hoarder`
+  empty, `~/.hoarder/MIGRATED-TO-PLUCK` present, the log's `migrate:`
+  line; paste a migrated secret and look for `secret #N: moved from
+  keychain service "Hoarder" to "Pluck"`
+- `grep -c <known-text>` in `~/.pluck/*.json` returns 0
 
 `cargo test -- --ignored` (macOS, needs the GUI session) runs
-`tests/cli_roundtrip.rs`: it starts `hoarder daemon` with a scratch
-`HOARDER_HOME` and `HOARDER_ISOLATED=1`, then `copy` (stdin text, an
+`tests/cli_roundtrip.rs`: it starts `pluck daemon` with a scratch
+`PLUCK_HOME` and `PLUCK_ISOLATED=1`, then `copy` (stdin text, an
 image file, two files), `paste` (byte-identical PNG), `ls`, `kill -9`,
 restart, checks all three items and that `items.json` decrypts, then
 `status` (including the scratch agent line and `restarts since …: 2`),

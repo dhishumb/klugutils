@@ -1,10 +1,14 @@
-# Hoarder — User Guide
+# Pluck — User Guide
 
-A quick tour of every keybind, setting, and flow.
+Every key, setting and flow. Pluck has two faces on one history: the
+**panel** (`⌃⇧v`) for picking an item and pasting it where you were,
+and the **command line** (`pluck copy`, `pluck paste`, …) for scripts
+and terminals. Both talk to the same background daemon, which launchd
+keeps running.
 
 ## The panel
 
-`Ctrl+Shift+v` (or `hoarder show`) opens the panel **centred on the
+`Ctrl+Shift+v` (or `pluck show`) opens the panel **centred on the
 screen your mouse cursor is on**, its top edge a third of the way down.
 It has three parts:
 
@@ -39,10 +43,10 @@ anywhere outside the panel hides it.
 
 The panel never gets tiled by tatami, yabai or AeroSpace: it declares
 itself a floating window and stays above the tiles. Its window title is
-`Hoarder panel` if you want a window rule for it anyway (see the
+`Pluck panel` if you want a window rule for it anyway (see the
 README).
 
-Hoarder uses Control as its leader on every platform, so nothing here
+Pluck uses Control as its leader on every platform, so nothing here
 changes on Windows; macOS just draws it as `⌃`.
 
 ## Selecting and pasting
@@ -116,55 +120,55 @@ unbind. On an unpinned item (All tab) `Ctrl+N` pins it first.
 
 ### No tray icon
 
-Since 2.8.0 Hoarder has no menu-bar or tray icon. Open the panel with
-`Ctrl+Shift+v`, `hoarder show` or a bare `hoarder` in a terminal. Open
-Settings from Spotlight (Hoarder), with `hoarder settings`, or with
+Pluck has no menu-bar or tray icon and no Dock icon. Open the panel with
+`Ctrl+Shift+v`, `pluck show` or a bare `pluck` in a terminal. Open
+Settings from Spotlight (Pluck), with `pluck settings`, or with
 `Ctrl+,` in the panel. Stop the daemon with Settings → Daemon → Quit
-daemon or `hoarder daemon stop`.
+daemon or `pluck daemon stop`.
 
 ## Command line
 
-The `hoarder` binary is also a client for the running Hoarder. It talks
-to it over `~/.hoarder/hoarder.sock` (owner-only); it never reads the
+The `pluck` binary is also a client for the running Pluck. It talks
+to it over `~/.pluck/pluck.sock` (owner-only); it never reads the
 store files itself. If the daemon is not running every command says
-`daemon not running; start it with hoarder daemon` and exits 1
-(`hoarder daemon start` starts it in the background).
+`daemon not running; start it with pluck daemon` and exits 1
+(`pluck daemon start` starts it in the background).
 
 | Command | What it does |
 | --- | --- |
-| `hoarder copy` | Store stdin as text and put it on the clipboard (like `pbcopy`). |
-| `hoarder copy --image` | Store stdin (PNG bytes) as an image. |
-| `hoarder copy FILE...` | Store the files (as absolute paths) — pasting into Finder copies them. |
-| `hoarder copy --image FILE.png` | Store the image in `FILE.png`. |
-| `echo hi \| hoarder` | No subcommand with something piped in: same as `hoarder copy`. |
-| `hoarder paste [-n N]` | Print item N (0 = newest): text as-is, an image as PNG bytes, files one path per line. |
-| `hoarder paste --image > out.png` | The newest image (with `-n N`: fail unless item N is an image). |
-| `hoarder paste -n N --clipboard` | Put item N on the clipboard instead of printing it (it moves to the top). |
-| `hoarder ls [-n N]` | One line per item: `index  kind  age  preview`, newest first. |
-| `hoarder rm N` | Remove item N (and its image file). |
-| `hoarder pin N` | Pin or unpin item N. |
-| `hoarder clear` | Remove every unpinned item. Pinned items and secrets stay. |
-| `hoarder show` | Open the panel. |
-| `hoarder status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <first log line>: N` (daemon starts in the current `hoarder.log`). Without a daemon it prints `not running` and the agent lines, and exits 1. |
-| `hoarder settings` | Open the Settings window (what opening Hoarder.app does). |
-| `hoarder daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
-| `hoarder daemon install` | Write `~/Library/LaunchAgents/Hoarder.plist` and load it: the daemon starts now, at every login, and within 5 s of any exit. Same as Settings → Launch at login. |
-| `hoarder daemon uninstall` | Unload the agent (stopping the daemon it runs) and remove the plist. |
-| `hoarder daemon start` | Start the daemon: through the agent when it is installed, otherwise in the background without supervision. |
-| `hoarder daemon stop` | Unload the agent (so launchd does not restart it), then ask a daemon that still answers to quit. The agent loads again at the next login. |
-| `hoarder daemon restart` | `launchctl kickstart -k` the agent; without one, quit and start again. |
-| `hoarder daemon status` | The agent's state (installed, loaded, pid, runs, last exit), its plist path, and whether a daemon answers. |
+| `pluck copy` | Store stdin as text and put it on the clipboard (like `pbcopy`). |
+| `pluck copy --image` | Store stdin (PNG bytes) as an image. |
+| `pluck copy FILE...` | Store the files (as absolute paths) — pasting into Finder copies them. |
+| `pluck copy --image FILE.png` | Store the image in `FILE.png`. |
+| `echo hi \| pluck` | No subcommand with something piped in: same as `pluck copy`. |
+| `pluck paste [-n N]` | Print item N (0 = newest): text as-is, an image as PNG bytes, files one path per line. |
+| `pluck paste --image > out.png` | The newest image (with `-n N`: fail unless item N is an image). |
+| `pluck paste -n N --clipboard` | Put item N on the clipboard instead of printing it (it moves to the top). |
+| `pluck ls [-n N]` | One line per item: `index  kind  age  preview`, newest first. |
+| `pluck rm N` | Remove item N (and its image file). |
+| `pluck pin N` | Pin or unpin item N. |
+| `pluck clear` | Remove every unpinned item. Pinned items and secrets stay. |
+| `pluck show` | Open the panel. |
+| `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <first log line>: N` (daemon starts in the current `pluck.log`). Without a daemon it prints `not running` and the agent lines, and exits 1. |
+| `pluck settings` | Open the Settings window (what opening Pluck.app does). |
+| `pluck daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
+| `pluck daemon install` | Write `~/Library/LaunchAgents/com.dhishumb.pluck.plist` and load it: the daemon starts now, at every login, and within 5 s of any exit. Same as Settings → Launch at login. |
+| `pluck daemon uninstall` | Unload the agent (stopping the daemon it runs) and remove the plist. |
+| `pluck daemon start` | Start the daemon: through the agent when it is installed, otherwise in the background without supervision. |
+| `pluck daemon stop` | Unload the agent (so launchd does not restart it), then ask a daemon that still answers to quit. The agent loads again at the next login. |
+| `pluck daemon restart` | `launchctl kickstart -k` the agent; without one, quit and start again. |
+| `pluck daemon status` | The agent's state (installed, loaded, pid, runs, last exit), its plist path, and whether a daemon answers. |
 
-Item numbers are positions in the list `hoarder ls` prints, which holds
+Item numbers are positions in the list `pluck ls` prints, which holds
 pinned and unpinned items newest first. Secrets are never reachable from
 the command line. Kinds: `¶` text, `▣` image, `▤` files. A wrong option
 prints the usage and exits 2; any other failure exits 1.
 
-`hoarder` with no arguments picks what to do: launched by Finder,
+`pluck` with no arguments picks what to do: launched by Finder,
 Spotlight or the Dock it opens Settings; with something piped in it
 copies it; in a terminal it opens the panel, or, when no daemon is
-running yet, runs the daemon (so a bare `hoarder` works on a fresh
-machine). A `hoarder copy` is recorded even while capture is paused (you
+running yet, runs the daemon (so a bare `pluck` works on a fresh
+machine). A `pluck copy` is recorded even while capture is paused (you
 asked for it explicitly), and is not recorded a second time when it
 lands on the clipboard. The command line is macOS-only for now.
 
@@ -195,14 +199,14 @@ Selecting an image pastes the image; selecting files pastes file
 references (into Finder: a copy of the files). Only text can become a
 Secret.
 
-Items are persisted to `~/.hoarder/items.json`, image bytes to
-`~/.hoarder/blobs/<id>.png` (all encrypted with XChaCha20-Poly1305).
+Items are persisted to `~/.pluck/items.json`, image bytes to
+`~/.pluck/blobs/<id>.png` (all encrypted with XChaCha20-Poly1305).
 With **Persist history across restarts** off, only pinned items are
 written to `items.json`.
 
 ### Pinned
 
-Highlight any item and press `Ctrl+p` (or run `hoarder pin N`) to pin
+Highlight any item and press `Ctrl+p` (or run `pluck pin N`) to pin
 it: it gets a dot on the All tab and appears on the Pinned tab. Pinned
 items are flagged in `items.json` and never get evicted by FIFO.
 `Ctrl+p` on a pinned row un-pins it; it stays at its place in the
@@ -213,7 +217,7 @@ newest-first order.
 Highlight a clip and press `Ctrl+e` to convert it into a Secret. The search
 field becomes a name field (`Name this secret, then ⏎`); type a label and
 press `Enter`. The secret then shows up on the Secrets tab. The value is removed from the encrypted JSON files and stored in
-the **macOS Keychain** under service `Hoarder`, keyed by the entry id.
+the **macOS Keychain** under service `Pluck`, keyed by the entry id.
 Only metadata (id + label + timestamp) lives in `secrets.json`.
 
 Pasting a Secret (press `Enter` or use the slot hotkey) fetches the value
@@ -225,13 +229,13 @@ both the keychain entry and the metadata.
 
 ## Settings
 
-Settings is its own window, **Hoarder Settings**: open Hoarder from
-Spotlight or Finder, run `hoarder settings`, or press `Ctrl+,` in the
-panel. While it is open Hoarder has a Dock icon (the daemon itself never
+Settings is its own window, **Pluck Settings**: open Pluck from
+Spotlight or Finder, run `pluck settings`, or press `Ctrl+,` in the
+panel. While it is open Pluck has a Dock icon (the daemon itself never
 does), and a tiling window manager tiles the window like any other.
 Only one opens at a time; opening it again brings the open one forward.
 
-Every change is saved to `~/.hoarder/config.json` at once and the
+Every change is saved to `~/.pluck/config.json` at once and the
 running daemon re-reads it (a `Reload` request on its socket; the log
 says `config reloaded (<fields>)`). Theme, panel size, capture settings
 and hotkeys all apply without a restart. With no daemon running the
@@ -239,8 +243,8 @@ window still edits `config.json`; the daemon reads it when it starts.
 
 ### General
 
-- **Launch at login** — installs `~/Library/LaunchAgents/Hoarder.plist`
-  (label `Hoarder`) and loads it with `launchctl`, like `hoarder daemon
+- **Launch at login** — installs `~/Library/LaunchAgents/com.dhishumb.pluck.plist`
+  (label `com.dhishumb.pluck`) and loads it with `launchctl`, like `pluck daemon
   install`: the daemon starts now, at every login, and launchd restarts
   it within 5 s if it ever exits. Turning it off removes the plist; a
   daemon launchd is running keeps running until you quit it or log out.
@@ -248,7 +252,7 @@ window still edits `config.json`; the daemon reads it when it starts.
   first time.
 - **Paste on select** — on by default. Selecting an item also sends the
   paste keystroke to the app you came from. Needs Accessibility on macOS;
-  without it Hoarder copies only and the footer says so. Off: the item
+  without it Pluck copies only and the footer says so. Off: the item
   goes to the clipboard and you press `⌘v` yourself.
 - **Trim surrounding line breaks** — on by default. Newlines at the very
   start or end of a copied item are dropped (a whole-line selection in a
@@ -262,12 +266,12 @@ window still edits `config.json`; the daemon reads it when it starts.
   oldest unpinned items at once.
 - **Text cap (KB)** — 1 KB to 64 MB, default 1024 KB. Larger text copies
   are not recorded (the clipboard itself is untouched). Together with
-  History size this bounds how much memory Hoarder can hold. Lowering it
+  History size this bounds how much memory Pluck can hold. Lowering it
   also drops oversized items from the persisted history on the next
   start.
 - **Image cap (MB)** — 1 to 256, default 20. Images whose PNG is larger
   are not recorded.
-- **Skip password-manager copies** — on by default. Hoarder reads the
+- **Skip password-manager copies** — on by default. Pluck reads the
   pasteboard's UTI list and drops any payload tagged
   `org.nspasteboard.ConcealedType`, `org.nspasteboard.TransientType`,
   `org.nspasteboard.AutoGeneratedType`,
@@ -284,7 +288,7 @@ window still edits `config.json`; the daemon reads it when it starts.
   `global-hotkey`'s accelerator syntax: modifiers joined by `+`, ending
   with the key — e.g. `CmdOrCtrl+Shift+v`, `Ctrl+Space`, `Super+P`.
   `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
-- **Copy chord** — default `Ctrl+Shift+c`. Hoarder sends the OS copy
+- **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
 - **Slot modifier** — the modifier(s) in front of `1`–`9` for the slot
@@ -309,8 +313,7 @@ quit hotkey (2.8.0).
   scrolls, 3 to 20, default 8. With fewer matches the panel is shorter.
 
 (`popup_width`, `popup_height`, `margin_top`, `margin_right` and
-`quit_hotkey` from earlier versions are dropped from `config.json` on the
-first start of 2.8.0.)
+`quit_hotkey` from Hoarder's config are dropped when it is migrated.)
 
 ### Daemon
 
@@ -318,10 +321,10 @@ Whether the daemon answers (pid, uptime, version, item counts, whether
 its hotkeys registered), the LaunchAgent's state (`agent: installed,
 loaded, pid …`) and `restarts since <first log line>: N`, refreshed every
 2 s. **Restart daemon** (`launchctl kickstart -k` when the agent is
-loaded), **Quit daemon** (unloads the agent first, like `hoarder daemon
-stop`), **Open log** (`~/.hoarder/hoarder.log`). When it is not running:
+loaded), **Quit daemon** (unloads the agent first, like `pluck daemon
+stop`), **Open log** (`~/.pluck/pluck.log`). When it is not running:
 **Start daemon** (through the agent if installed, else a background
-`hoarder daemon`).
+`pluck daemon`).
 
 ### About
 
@@ -332,70 +335,93 @@ LaunchAgent's label and plist path.
 
 - **History on disk is encrypted.** XChaCha20-Poly1305 with a fresh
   24-byte random nonce per file write. Key is 32 random bytes in
-  `~/.hoarder/.key` (mode `0600`).
+  `~/.pluck/.key` (mode `0600`).
 - **Secret values never touch disk in plaintext.** They live in the OS
   keychain, fetched on demand.
 - **Secrets don't stay on the system clipboard.** Saving one clears the
   clipboard if it still holds the value. Selecting one puts it on the
   clipboard for your `⌘v`, then restores whatever was there before (or
   clears it) after 30 s or as soon as you copy something else; with
-  "Paste on select" that happens half a second after the paste. Hoarder
+  "Paste on select" that happens half a second after the paste. Pluck
   does not record the secret while it passes through.
 - **Sensitive clipboard payloads are skipped at the source.** Password
-  managers tag their clipboard items with community UTIs; Hoarder
+  managers tag their clipboard items with community UTIs; Pluck
   respects them before the text ever enters memory.
 - **Manually-typed passwords**, however, look like regular text to the
   clipboard. Either pause capture before copying them, or use `Ctrl+e` to
   immediately move the item from history into the keychain.
 
-If you delete `~/.hoarder/.key`, the encrypted files become unreadable.
+If you delete `~/.pluck/.key`, the encrypted files become unreadable.
 The app handles this gracefully by treating them as empty and starting
 fresh.
 
 ## Troubleshooting
 
-**Pasting goes into the terminal that launched Hoarder, not where my cursor
-is.** Hoarder snapshots the frontmost app before stealing focus and
+**Pasting goes into the terminal that launched Pluck, not where my cursor
+is.** Pluck snapshots the frontmost app before stealing focus and
 re-activates it before synthesizing `Cmd+v`. If you still see this, it's
-usually that the source app is no longer the frontmost — Hoarder uses
+usually that the source app is no longer the frontmost — Pluck uses
 macOS's `NSWorkspace.frontmostApplication` at the moment you press the
 hotkey.
 
 **The panel opens but arrow keys / Enter do nothing.** The search input
-needs to be focused. Hoarder puts the focus there on every show and
+needs to be focused. Pluck puts the focus there on every show and
 whenever nothing else in the panel has it — click once on the field if
 it ever gets lost.
 
 **My toggle hotkey doesn't work after changing it.** Check the log
-(`~/.hoarder/hoarder.log`): each change logs `registered global shortcut
+(`~/.pluck/pluck.log`): each change logs `registered global shortcut
 …` or `FAILED to parse hotkey …` / `FAILED to register …` (another app
 already owns that chord). An unparseable toggle falls back to
 `Ctrl+Shift+v`.
 
 **The synthesized `Cmd+v` doesn't paste** (the item lands on the clipboard,
-but you have to press `Cmd+v` yourself). Hoarder lacks Accessibility
+but you have to press `Cmd+v` yourself). Pluck lacks Accessibility
 permission. The panel's footer says `⌘v to paste · click to enable
 Accessibility` while that is the case; click it (or go to System Settings
-→ Privacy & Security → Accessibility) and enable Hoarder. The footer
-goes back to the key hints the next time the panel opens. If Hoarder is
+→ Privacy & Security → Accessibility) and enable Pluck. The footer
+goes back to the key hints the next time the panel opens. If Pluck is
 already toggled on there and pastes still don't land, the entry is stale
-(an earlier build signed differently, e.g. `HOARDER_SKIP_CODESIGN=1`):
+(an earlier build signed differently, e.g. `PLUCK_SKIP_CODESIGN=1`):
 
 ```bash
-tccutil reset Accessibility com.dhishumb.hoarder
+tccutil reset Accessibility com.dhishumb.pluck
 ```
 
-then enable it again when the dialog appears. `~/.hoarder/hoarder.log`
+then enable it again when the dialog appears. `~/.pluck/pluck.log`
 (written by the daemon whenever its stderr is not a terminal; each
-line timestamped, kept across launches, rotated to `hoarder.log.1` past
+line timestamped, kept across launches, rotated to `pluck.log.1` past
 1 MiB) says `accessibility: trusted` or `NOT trusted` at startup, and
 records each paste attempt.
 
-**`hoarder` exits immediately with "another instance is already running".**
-That's the single-instance lock (`~/.hoarder/hoarder.lock`). Use the one
-that's running (⌃⇧v), or stop it first (`hoarder daemon stop`).
+**`pluck` exits immediately with "another instance is already running".**
+That's the single-instance lock (`~/.pluck/pluck.lock`). Use the one
+that's running (⌃⇧v), or stop it first (`pluck daemon stop`).
 
-**A Keychain prompt appears when pasting a Secret after upgrading.** The
-secret was saved by an earlier build with a different code identity. Click
-*Always Allow* once; builds installed via `scripts/install.sh` share one
-identity from then on.
+**A Keychain prompt appears when pasting a Secret.** Either the secret
+came from Hoarder and is being moved to the `Pluck` keychain service (once
+per secret; the log says `secret #N: moved from keychain service
+"Hoarder" to "Pluck"`), or it was saved by a build with a different code
+identity. Click *Always Allow*; builds installed via
+`scripts/install.sh` share one identity from then on. If you deny it,
+the secret keeps being read from the old entry and Pluck asks again next
+time.
+
+## Coming from Hoarder
+
+Pluck is Hoarder renamed (3.0.0). `scripts/install.sh` stops Hoarder and
+removes its LaunchAgent and `~/.local/bin/hoarder`; the first start of
+the Pluck daemon copies `~/.hoarder` into `~/.pluck` — the encryption
+key, history and pins, image blobs, secret labels and settings — and
+writes `~/.hoarder/MIGRATED-TO-PLUCK`. What changes for you:
+
+- the command is `pluck`, the data directory `~/.pluck`, the log
+  `~/.pluck/pluck.log`, the app `Pluck.app`;
+- macOS asks for Accessibility again (new bundle id,
+  `com.dhishumb.pluck`); until you allow it, picks go to the clipboard;
+- each Secret's value moves from the `Hoarder` to the `Pluck` keychain
+  service the first time you paste it (there may be one Keychain prompt
+  per secret);
+- `~/.hoarder` and `/Applications/Hoarder.app` are left in place and no
+  longer used; delete them yourself or with `scripts/uninstall.sh
+  --purge`. The migration does not run again once the marker exists.

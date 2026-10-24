@@ -1,22 +1,23 @@
 //! The launchd LaunchAgent that supervises the daemon, and the
-//! `hoarder daemon start|stop|restart|install|uninstall|status` controls.
+//! `pluck daemon start|stop|restart|install|uninstall|status` controls.
 //!
-//! `~/Library/LaunchAgents/Hoarder.plist`, label `Hoarder` — the same file
-//! and label the `auto-launch` crate used before 2.6.0, so an upgrade
-//! replaces the old plist in place. Beyond `RunAtLoad` it sets `KeepAlive`
+//! `~/Library/LaunchAgents/com.dhishumb.pluck.plist`, label
+//! `brand::AGENT_LABEL` (`com.dhishumb.pluck`; the pre-3.0 agent,
+//! `brand::legacy::AGENT_LABEL`, is booted out and removed by
+//! `scripts/install.sh`). Beyond `RunAtLoad` it sets `KeepAlive`
 //! (launchd restarts the daemon whenever it exits, after a crash too),
-//! `ThrottleInterval` 5 s and `StandardErrorPath` `~/.hoarder/launchd.log`
+//! `ThrottleInterval` 5 s and `StandardErrorPath` `~/.pluck/launchd.log`
 //! (only what is printed before `log::install` lands there). It runs
-//! `hoarder daemon` explicitly; a bare `hoarder` picks a role (see
+//! `pluck daemon` explicitly; a bare `pluck` picks a role (see
 //! `cli::role`).
 //!
-//! **Scratch label.** With `$HOARDER_HOME` set, the label is
-//! `Hoarder.scratch-<8 hex digits of an FNV-1a hash of the path>` (plist
+//! **Scratch label.** With `$PLUCK_HOME` set, the label is
+//! `com.dhishumb.pluck.scratch-<8 hex digits of an FNV-1a hash of the path>` (plist
 //! `~/Library/LaunchAgents/<label>.plist`), and the plist passes
-//! `HOARDER_HOME` (and `HOARDER_ISOLATED`, when set) to the job. A scratch
+//! `PLUCK_HOME` (and `PLUCK_ISOLATED`, when set) to the job. A scratch
 //! instance can therefore exercise install / start / stop / uninstall
-//! without ever touching the real `Hoarder` agent, and its job runs
-//! against the scratch data dir, never `~/.hoarder`. A scratch daemon
+//! without ever touching the real agent, and its job runs
+//! against the scratch data dir, never `~/.pluck`. A scratch daemon
 //! still never installs or loads an agent by itself (`sync_on_startup`
 //! is skipped); only the explicit commands do.
 //!
@@ -40,12 +41,15 @@ use std::time::{Duration, Instant};
 use crate::ipc::{self, Request, Response};
 
 /// The real agent's launchd label, plist file name and the value launchd
-/// puts in `XPC_SERVICE_NAME` for the job's process. Milestone 5 changes
-/// it (with the bundle id) to `com.dhishumb.pluck`.
-pub const LABEL: &str = "Hoarder";
+/// puts in `XPC_SERVICE_NAME` for the job's process.
+pub const LABEL: &str = crate::brand::AGENT_LABEL;
 
 /// `install`/`start` on a machine without the agent.
-pub const NOT_INSTALLED: &str = "the LaunchAgent is not installed (hoarder daemon install)";
+pub const NOT_INSTALLED: &str = concat!(
+    "the LaunchAgent is not installed (",
+    cli_name!(),
+    " daemon install)"
+);
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const UNSUPPORTED: &str = "unsupported on this platform";
@@ -61,8 +65,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// The label for a data dir override (`$HOARDER_HOME`): `LABEL` without
-/// one, `Hoarder.scratch-<hash>` with one. Pure.
+/// The label for a data dir override (`$PLUCK_HOME`): `LABEL` without
+/// one, `<LABEL>.scratch-<hash>` with one. Pure.
 pub fn label_for(home_override: Option<&OsStr>) -> String {
     match home_override {
         Some(h) if !h.is_empty() => {
@@ -97,9 +101,16 @@ fn job_env() -> Vec<(String, String)> {
 /// directly, so it must be the binary, not the `.app` directory. Running
 /// the binary inside a bundle still honours the bundle's `Info.plist`
 /// (`LSUIElement`), because NSBundle.mainBundle resolves from the
-/// executable path.
+/// executable path. Symlinks are resolved: `~/.local/bin/pluck` links to
+/// the bundle's binary, and the agent must run the bundle's.
 fn launch_path() -> Option<String> {
-    Some(std::env::current_exe().ok()?.to_string_lossy().to_string())
+    Some(own_exe().ok()?.to_string_lossy().to_string())
+}
+
+/// This executable with symlinks resolved (falls back to `current_exe`).
+fn own_exe() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -208,6 +219,24 @@ pub fn launched_by_agent() -> bool {
     std::env::var("XPC_SERVICE_NAME").is_ok_and(|v| v == label())
 }
 
+/// The pre-3.0 agent (`brand::legacy::AGENT_LABEL`) is still loaded. Its
+/// daemon would record every copy a second time and fight Pluck for the
+/// hotkey; `scripts/install.sh` boots it out.
+pub fn legacy_agent_loaded() -> bool {
+    imp::print_label(crate::brand::legacy::AGENT_LABEL).is_ok()
+}
+
+/// One line for the log and `pluck status` when `legacy_agent_loaded`.
+pub fn legacy_agent_warning() -> String {
+    use crate::brand::legacy;
+    format!(
+        "WARNING: the pre-3.0 {} LaunchAgent is still loaded (two clipboard managers fight \
+         over the hotkey); run scripts/install.sh, or: launchctl bootout gui/$UID/{}",
+        legacy::APP_NAME,
+        legacy::AGENT_LABEL
+    )
+}
+
 /// Is the plist file there?
 pub fn is_installed() -> bool {
     imp::plist_path().is_some_and(|p| p.is_file())
@@ -224,7 +253,7 @@ pub fn status() -> Option<AgentStatus> {
 }
 
 /// Write the plist for the running executable and load it (launchd then
-/// starts `hoarder daemon`, which waits on the instance lock if a daemon
+/// starts `pluck daemon`, which waits on the instance lock if a daemon
 /// is already running).
 pub fn install() -> Result<(), String> {
     let exe = launch_path().ok_or("current_exe failed")?;
@@ -232,13 +261,22 @@ pub fn install() -> Result<(), String> {
 }
 
 fn install_path(exe: &str) -> Result<(), String> {
+    // config.json first: loading the agent starts a daemon right away, and
+    // it must find `autostart` already on (its startup check would remove
+    // an agent the config says is off). The daemon's first start also
+    // migrates the pre-3.0 config and keeps this launch-at-login state
+    // (`migrate`); a config written after the bootstrap would race it.
+    let was_installed = is_installed();
+    record(true, exe);
     let r = imp::install(exe);
     match &r {
-        Ok(()) => {
-            eprintln!("hoarder: launchagent: {} installed ({exe})", label());
-            record(true, exe);
+        Ok(()) => say!("launchagent: {} installed ({exe})", label()),
+        Err(e) => {
+            say!("launchagent: install failed: {e}");
+            if !was_installed && !is_installed() {
+                record(false, "");
+            }
         }
-        Err(e) => eprintln!("hoarder: launchagent: install failed: {e}"),
     }
     r
 }
@@ -251,14 +289,14 @@ pub fn uninstall(unload: bool) -> Result<(), String> {
     let r = imp::uninstall(unload);
     match &r {
         Ok(()) => {
-            eprintln!(
-                "hoarder: launchagent: {} uninstalled{}",
+            say!(
+                "launchagent: {} uninstalled{}",
                 label(),
                 if unload { " and unloaded" } else { "" }
             );
             record(false, "");
         }
-        Err(e) => eprintln!("hoarder: launchagent: uninstall failed: {e}"),
+        Err(e) => say!("launchagent: uninstall failed: {e}"),
     }
     r
 }
@@ -310,16 +348,16 @@ pub fn restart() -> Result<(), String> {
 /// Reconcile the LaunchAgent with `config.autostart` on every daemon start.
 ///
 /// Also re-registers when the binary has moved since the agent was
-/// written (e.g. the 1.0.x `~/.cargo/bin/hoarder` → `/Applications/Hoarder.app`
-/// after `scripts/install.sh`), rewrites a plist that predates the
+/// written (a rebuilt or moved `.app`, `autostart_path` cleared by
+/// `migrate`), rewrites a plist that predates the
 /// current one, and loads the agent when it is enabled but not loaded
 /// (after Quit, until the next login) so this copy is supervised too.
-/// Skipped entirely with `$HOARDER_HOME` set.
+/// Skipped entirely with `$PLUCK_HOME` set.
 #[cfg(target_os = "macos")]
 pub fn sync_on_startup() {
     if crate::paths::home_overridden() {
-        eprintln!(
-            "hoarder: launchagent: {} is set; not installing or loading {} by itself",
+        say!(
+            "launchagent: {} is set; not installing or loading {} by itself",
             crate::paths::HOME_ENV,
             label()
         );
@@ -346,8 +384,8 @@ pub fn sync_on_startup() {
         exe
     } else {
         // The agent points somewhere else. Only follow the move when the
-        // old target is gone (1.0.x ~/.cargo/bin/hoarder removed by the
-        // installer, a renamed .app, …). If the old path still exists,
+        // old target is gone (a renamed .app, a removed binary, an empty
+        // path, …). If the old path still exists,
         // this is just a second copy being run — a `cargo run` dev build,
         // the loose ~/.local/bin binary — and it must not hijack the agent.
         // `is_file`, not `exists`: a recorded directory (1.2.0 briefly
@@ -356,8 +394,8 @@ pub fn sync_on_startup() {
         let old_exists =
             !cfg.autostart_path.is_empty() && std::path::Path::new(&cfg.autostart_path).is_file();
         if !old_exists {
-            eprintln!(
-                "hoarder: launchagent: target {:?} is gone; re-registering as {exe:?}",
+            say!(
+                "launchagent: target {:?} is gone; re-registering as {exe:?}",
                 cfg.autostart_path
             );
             let _ = install_path(&exe);
@@ -366,10 +404,10 @@ pub fn sync_on_startup() {
         cfg.autostart_path.clone()
     };
     if !imp::plist_is_current(&target) {
-        eprintln!("hoarder: launchagent: plist is out of date; rewriting it");
+        say!("launchagent: plist is out of date; rewriting it");
         let _ = install_path(&target);
     } else if !launched_by_agent() && !is_loaded() {
-        eprintln!("hoarder: launchagent: not loaded; loading it");
+        say!("launchagent: not loaded; loading it");
         let _ = install_path(&target);
     }
 }
@@ -377,7 +415,7 @@ pub fn sync_on_startup() {
 #[cfg(not(target_os = "macos"))]
 pub fn sync_on_startup() {
     if crate::config::get().autostart {
-        eprintln!("hoarder: launchagent: launch at login is {UNSUPPORTED}");
+        say!("launchagent: launch at login is {UNSUPPORTED}");
     }
 }
 
@@ -390,24 +428,24 @@ pub fn before_quit() {
     if !is_loaded() {
         return;
     }
-    eprintln!(
-        "hoarder: quit: unloading LaunchAgent {} so launchd does not restart the daemon \
+    say!(
+        "quit: unloading LaunchAgent {} so launchd does not restart the daemon \
          (it loads again at the next login)",
         label()
     );
     // If we are the job, bootout ends this process: get the line out first.
     crate::log::flush();
     match imp::bootout() {
-        Ok(()) => eprintln!("hoarder: quit: LaunchAgent unloaded"),
-        Err(e) => eprintln!("hoarder: quit: {e}"),
+        Ok(()) => say!("quit: LaunchAgent unloaded"),
+        Err(e) => say!("quit: {e}"),
     }
 }
 
 // ───────────────────────── daemon controls ─────────────────────────
 //
-// What `hoarder daemon start|stop|restart` and the Settings window's
+// What `pluck daemon start|stop|restart` and the Settings window's
 // Daemon section do: the agent when there is one, the socket and a
-// detached `hoarder daemon` when there is not.
+// detached `pluck daemon` when there is not.
 
 /// The daemon's `Status` answer, or None when nothing answers the socket.
 pub fn daemon_status() -> Option<Response> {
@@ -429,7 +467,7 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Start the daemon: through the agent when it is installed, otherwise a
-/// detached, unsupervised `hoarder daemon`. Returns what happened.
+/// detached, unsupervised `pluck daemon`. Returns what happened.
 pub fn control_start() -> Result<String, String> {
     if daemon_status().is_some() {
         return Ok("already running".into());
@@ -504,7 +542,7 @@ pub fn control_restart() -> Result<String, String> {
 /// thread. Returns the child's pid.
 pub fn spawn_detached(args: &[&str]) -> Result<u32, String> {
     use std::process::{Command, Stdio};
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe = own_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(&exe);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -546,7 +584,7 @@ mod imp {
     }
 
     fn stderr_path() -> String {
-        crate::paths::file("launchd.log")
+        crate::paths::file(crate::brand::LAUNCHD_LOG_FILE)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/dev/null".into())
     }
@@ -587,6 +625,10 @@ mod imp {
         launchctl(&["print", &service()])
     }
 
+    pub fn print_label(label: &str) -> Result<String, String> {
+        launchctl(&["print", &format!("{}/{label}", domain())])
+    }
+
     pub fn plist_is_current(exe: &str) -> bool {
         plist_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -603,7 +645,7 @@ mod imp {
             }
             last = launchctl(&["bootstrap", &domain(), &path]);
             if last.is_ok() {
-                eprintln!("hoarder: launchagent: loaded {} into {}", label(), domain());
+                say!("launchagent: loaded {} into {}", label(), domain());
                 break;
             }
         }
@@ -612,7 +654,7 @@ mod imp {
 
     pub fn bootout() -> Result<(), String> {
         launchctl(&["bootout", &service()]).map(|_| ())?;
-        eprintln!("hoarder: launchagent: unloaded {}", label());
+        say!("launchagent: unloaded {}", label());
         Ok(())
     }
 
@@ -624,8 +666,8 @@ mod imp {
             vec!["kickstart", &svc]
         };
         launchctl(&args).map(|_| ())?;
-        eprintln!(
-            "hoarder: launchagent: kickstart{} {}",
+        say!(
+            "launchagent: kickstart{} {}",
             if kill { " -k" } else { "" },
             label()
         );
@@ -642,11 +684,11 @@ mod imp {
             plist_xml(&label(), exe, &stderr_path(), &job_env()).as_bytes(),
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
-        eprintln!("hoarder: launchagent: wrote {}", path.display());
+        say!("launchagent: wrote {}", path.display());
         if launched_by_agent() {
             // Reloading would stop this very process.
-            eprintln!(
-                "hoarder: launchagent: running as the {} job; the new plist applies at the next login",
+            say!(
+                "launchagent: running as the {} job; the new plist applies at the next login",
                 label()
             );
             return Ok(());
@@ -661,7 +703,7 @@ mod imp {
     pub fn uninstall(unload: bool) -> Result<(), String> {
         if let Some(path) = plist_path() {
             match std::fs::remove_file(&path) {
-                Ok(()) => eprintln!("hoarder: launchagent: removed {}", path.display()),
+                Ok(()) => say!("launchagent: removed {}", path.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("{}: {e}", path.display())),
             }
@@ -670,8 +712,8 @@ mod imp {
             return Ok(());
         }
         if launched_by_agent() {
-            eprintln!(
-                "hoarder: launchagent: running as the {} job; it stays loaded until Quit or logout",
+            say!(
+                "launchagent: running as the {} job; it stays loaded until Quit or logout",
                 label()
             );
         } else if print().is_ok() {
@@ -692,6 +734,9 @@ mod imp {
     pub fn print() -> Result<String, String> {
         Err(UNSUPPORTED.into())
     }
+    pub fn print_label(_label: &str) -> Result<String, String> {
+        Err(UNSUPPORTED.into())
+    }
     pub fn bootstrap() -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
@@ -709,7 +754,7 @@ mod imp {
     }
 }
 
-/// Where the plist lives (for `hoarder daemon status` and Settings).
+/// Where the plist lives (for `pluck daemon status` and Settings).
 pub fn plist_path() -> Option<std::path::PathBuf> {
     imp::plist_path()
 }
@@ -725,17 +770,17 @@ mod tests {
     #[test]
     fn plist_has_the_supervision_keys() {
         let xml = real(
-            "/Applications/Hoarder.app/Contents/MacOS/hoarder",
-            "/Users/x/.hoarder/launchd.log",
+            "/Applications/Pluck.app/Contents/MacOS/pluck",
+            "/Users/x/.pluck/launchd.log",
         );
         for want in [
-            "<key>Label</key>\n\t<string>Hoarder</string>",
-            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Applications/Hoarder.app/Contents/MacOS/hoarder</string>\n\t\t<string>daemon</string>\n\t</array>",
+            "<key>Label</key>\n\t<string>com.dhishumb.pluck</string>",
+            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Applications/Pluck.app/Contents/MacOS/pluck</string>\n\t\t<string>daemon</string>\n\t</array>",
             "<key>RunAtLoad</key>\n\t<true/>",
             "<key>KeepAlive</key>\n\t<true/>",
             "<key>ThrottleInterval</key>\n\t<integer>5</integer>",
             "<key>ProcessType</key>\n\t<string>Interactive</string>",
-            "<key>StandardErrorPath</key>\n\t<string>/Users/x/.hoarder/launchd.log</string>",
+            "<key>StandardErrorPath</key>\n\t<string>/Users/x/.pluck/launchd.log</string>",
         ] {
             assert!(xml.contains(want), "missing {want:?} in\n{xml}");
         }
@@ -745,57 +790,63 @@ mod tests {
         );
     }
 
-    /// The real agent's plist is byte-for-byte what 2.7.0–2.8.0 wrote, so
-    /// an upgrade does not rewrite (and reload) it.
+    /// The real agent's plist, byte for byte: `plist_is_current` compares
+    /// against exactly this, so any change rewrites (and reloads) it once.
     #[test]
-    fn real_plist_is_unchanged_since_2_7() {
-        let want = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>Hoarder</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/x/hoarder</string>\n\t\t<string>daemon</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ThrottleInterval</key>\n\t<integer>5</integer>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>StandardErrorPath</key>\n\t<string>/l</string>\n</dict>\n</plist>\n";
-        assert_eq!(real("/x/hoarder", "/l"), want);
+    fn real_plist_is_exactly_this() {
+        let want = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.dhishumb.pluck</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/x/pluck</string>\n\t\t<string>daemon</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ThrottleInterval</key>\n\t<integer>5</integer>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>StandardErrorPath</key>\n\t<string>/l</string>\n</dict>\n</plist>\n";
+        assert_eq!(real("/x/pluck", "/l"), want);
     }
 
     #[test]
     fn plist_escapes_paths() {
-        let xml = real("/tmp/a&b<c>/hoarder", "/tmp/log");
-        assert!(xml.contains("<string>/tmp/a&amp;b&lt;c&gt;/hoarder</string>"));
+        let xml = real("/tmp/a&b<c>/pluck", "/tmp/log");
+        assert!(xml.contains("<string>/tmp/a&amp;b&lt;c&gt;/pluck</string>"));
     }
 
     #[test]
     fn scratch_label_depends_on_the_home_override() {
-        assert_eq!(label_for(None), "Hoarder");
-        assert_eq!(label_for(Some(OsStr::new(""))), "Hoarder");
+        assert_eq!(label_for(None), "com.dhishumb.pluck");
+        assert_eq!(label_for(Some(OsStr::new(""))), "com.dhishumb.pluck");
         let a = label_for(Some(OsStr::new("/tmp/h1")));
         let b = label_for(Some(OsStr::new("/tmp/h2")));
-        assert!(a.starts_with("Hoarder.scratch-") && a.len() == "Hoarder.scratch-".len() + 8);
+        let prefix = "com.dhishumb.pluck.scratch-";
+        assert!(a.starts_with(prefix) && a.len() == prefix.len() + 8, "{a}");
         assert_ne!(a, b);
         assert_eq!(a, label_for(Some(OsStr::new("/tmp/h1"))), "stable");
     }
 
     #[test]
     fn scratch_plist_passes_its_home_to_the_job() {
-        let env = vec![("HOARDER_HOME".to_string(), "/tmp/s&h".to_string())];
-        let xml = plist_xml("Hoarder.scratch-0badf00d", "/x/hoarder", "/l", &env);
-        assert!(xml.contains("<string>Hoarder.scratch-0badf00d</string>"));
+        let env = vec![("PLUCK_HOME".to_string(), "/tmp/s&h".to_string())];
+        let xml = plist_xml(
+            "com.dhishumb.pluck.scratch-0badf00d",
+            "/x/pluck",
+            "/l",
+            &env,
+        );
+        assert!(xml.contains("<string>com.dhishumb.pluck.scratch-0badf00d</string>"));
         assert!(xml.contains(
-            "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>HOARDER_HOME</key>\n\t\t<string>/tmp/s&amp;h</string>\n\t</dict>\n</dict>"
+            "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>PLUCK_HOME</key>\n\t\t<string>/tmp/s&amp;h</string>\n\t</dict>\n</dict>"
         ));
     }
 
-    /// Captured from `launchctl print gui/501/Hoarder` on 2026-10-24 (the
-    /// 2.5.1 agent after `install.sh --upgrade` SIGTERM'd it), trimmed.
-    const PRINT_EXITED: &str = "gui/501/Hoarder = {
+    /// Captured from `launchctl print` on 2026-10-24 (the pre-3.0 agent
+    /// after `install.sh --upgrade` SIGTERM'd it), trimmed, names changed.
+    const PRINT_EXITED: &str = "gui/501/Pluck = {
 \tactive count = 0
-\tpath = /Users/vgupta/Library/LaunchAgents/Hoarder.plist
+\tpath = /Users/vgupta/Library/LaunchAgents/Pluck.plist
 \ttype = LaunchAgent
 \tstate = not running
 
-\tprogram = /Applications/Hoarder.app/Contents/MacOS/hoarder
+\tprogram = /Applications/Pluck.app/Contents/MacOS/pluck
 \targuments = {
-\t\t/Applications/Hoarder.app/Contents/MacOS/hoarder
+\t\t/Applications/Pluck.app/Contents/MacOS/pluck
 \t}
 
 \tenvironment = {
 \t\tOSLogRateLimit => 64
-\t\tXPC_SERVICE_NAME => Hoarder
+\t\tXPC_SERVICE_NAME => Pluck
 \t}
 
 \tdomain = gui/501 [100015]
@@ -809,7 +860,7 @@ mod tests {
 \t\ttype = resource
 \t\tstate = active
 \t\tactive count = 1
-\t\tname = Hoarder
+\t\tname = Pluck
 \t}
 
 \tspawn type = daemon (3)
@@ -874,16 +925,16 @@ mod tests {
         let d = crate::paths::test_dir("plist-lint");
         for (name, xml) in [
             (
-                "Hoarder.plist",
-                real("/Applications/Hoarder.app/Contents/MacOS/hoarder", "/tmp/l"),
+                "com.dhishumb.pluck.plist",
+                real("/Applications/Pluck.app/Contents/MacOS/pluck", "/tmp/l"),
             ),
             (
                 "scratch.plist",
                 plist_xml(
-                    "Hoarder.scratch-1",
+                    "com.dhishumb.pluck.scratch-1",
                     "/x",
                     "/tmp/l",
-                    &[("HOARDER_HOME".into(), "/tmp/h".into())],
+                    &[("PLUCK_HOME".into(), "/tmp/h".into())],
                 ),
             ),
         ] {

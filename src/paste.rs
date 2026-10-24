@@ -25,28 +25,26 @@ pub fn paste_item(item: Item, restore_focus: bool) {
     let synth = should_synthesize();
     hand_back_focus(restore_focus);
     if let Err(e) = put_on_clipboard(&item) {
-        eprintln!("hoarder: clipboard write failed: {e}");
+        say!("clipboard write failed: {e}");
         return;
     }
     store::touch(item.id);
     if !synth {
-        eprintln!("hoarder: item on the clipboard; paste with Cmd/Ctrl+v");
+        say!("item on the clipboard; paste with Cmd/Ctrl+v");
         return;
     }
     thread::sleep(Duration::from_millis(20));
     if let Err(e) = synthesize_paste() {
-        eprintln!(
-            "hoarder: paste synth failed ({e}); the item is on the clipboard, use Cmd/Ctrl+v"
-        );
+        say!("paste synth failed ({e}); the item is on the clipboard, use Cmd/Ctrl+v");
     }
 }
 
 /// Write `item` to the system clipboard with capture suppressed, so the
 /// watcher does not record it a second time. Used by `paste_item` and by
-/// the daemon for `hoarder copy`. A no-op (Ok) in an isolated daemon.
+/// the daemon for `pluck copy`. A no-op (Ok) in an isolated daemon.
 pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
     if store::isolated() {
-        eprintln!("hoarder: isolated; not writing the system clipboard");
+        say!("isolated; not writing the system clipboard");
         return Ok(());
     }
     let ctx = ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?;
@@ -85,7 +83,7 @@ const SECRET_LINGER: Duration = Duration::from_secs(30);
 /// current frame) and calls this on a worker thread. With `restore_focus`
 /// the app that was frontmost before the panel opened is re-activated
 /// first — that has to happen *after* the hide has been processed, or
-/// Hoarder is still the active app when the keystroke fires and the paste
+/// Pluck is still the active app when the keystroke fires and the paste
 /// goes nowhere.
 pub fn paste_text(text: String, restore_focus: bool) {
     let text = store::tidy(text);
@@ -95,27 +93,28 @@ pub fn paste_text(text: String, restore_focus: bool) {
     match ClipboardContext::new() {
         Ok(ctx) => {
             if let Err(e) = ctx.set_text(text) {
-                eprintln!("hoarder: clipboard set_text failed: {e:?}");
+                say!("clipboard set_text failed: {e:?}");
                 return;
             }
         }
         Err(e) => {
-            eprintln!("hoarder: clipboard ctx init failed: {e:?}");
+            say!("clipboard ctx init failed: {e:?}");
             return;
         }
     }
 
     if !synth {
-        eprintln!("hoarder: item on the clipboard; paste with Cmd/Ctrl+v");
+        say!("item on the clipboard; paste with Cmd/Ctrl+v");
         return;
     }
     thread::sleep(Duration::from_millis(20));
 
     if let Err(e) = synthesize_paste() {
-        eprintln!(
-            "hoarder: paste synth failed ({e}); text is on the clipboard, \
-             use Cmd/Ctrl+v manually. On macOS enable Hoarder under System \
-             Settings → Privacy & Security → Accessibility"
+        say!(
+            "paste synth failed ({e}); text is on the clipboard, \
+             use Cmd/Ctrl+v manually. On macOS enable {} under System \
+             Settings → Privacy & Security → Accessibility",
+            crate::brand::APP_NAME
         );
     }
 }
@@ -132,7 +131,7 @@ pub fn paste_secret(value: String, restore_focus: bool) {
     let ctx = match ClipboardContext::new() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("hoarder: clipboard ctx init failed: {e:?}");
+            say!("clipboard ctx init failed: {e:?}");
             return;
         }
     };
@@ -140,21 +139,21 @@ pub fn paste_secret(value: String, restore_focus: bool) {
 
     store::suppress_capture_of(Fingerprint::Text(value.clone()));
     if let Err(e) = ctx.set_text(value.clone()) {
-        eprintln!("hoarder: clipboard set_text failed: {e:?}");
+        say!("clipboard set_text failed: {e:?}");
         return;
     }
     if synth {
         thread::sleep(Duration::from_millis(20));
         if let Err(e) = synthesize_paste() {
-            eprintln!("hoarder: paste synth failed ({e}); secret is on the clipboard for 5 s");
+            say!("paste synth failed ({e}); secret is on the clipboard for 5 s");
             thread::sleep(Duration::from_millis(5000));
         } else {
             // Give the target app time to read the pasteboard.
             thread::sleep(Duration::from_millis(500));
         }
     } else {
-        eprintln!(
-            "hoarder: secret on the clipboard; paste with Cmd/Ctrl+v (cleared after {} s)",
+        say!(
+            "secret on the clipboard; paste with Cmd/Ctrl+v (cleared after {} s)",
             SECRET_LINGER.as_secs()
         );
         let deadline = std::time::Instant::now() + SECRET_LINGER;
@@ -176,7 +175,7 @@ pub fn paste_secret(value: String, restore_focus: bool) {
             let _ = ctx.clear();
         }
     }
-    eprintln!("hoarder: secret removed from the system clipboard");
+    say!("secret removed from the system clipboard");
 }
 
 /// Whether to send the paste keystroke: `paste_on_select` is on and, on
@@ -191,7 +190,7 @@ fn should_synthesize() -> bool {
     if crate::platform::accessibility_trusted(false) {
         return true;
     }
-    eprintln!("hoarder: accessibility not trusted; copying only (paste with Cmd+v)");
+    say!("accessibility not trusted; copying only (paste with Cmd+v)");
     false
 }
 
@@ -223,7 +222,7 @@ fn synthesize_paste() -> Result<(), String> {
 /// clipboard watcher then records the result like any other copy.
 pub fn synthesize_copy() {
     if let Err(e) = synthesize_chord('c') {
-        eprintln!("hoarder: copy synth failed ({e}); check Accessibility permission");
+        say!("copy synth failed ({e}); check Accessibility permission");
     }
 }
 

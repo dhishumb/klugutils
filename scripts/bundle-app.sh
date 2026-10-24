@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Build Hoarder.app — the macOS bundle around the release binary.
+# Build Pluck.app — the macOS bundle around the release binary.
 #
 # Why a bundle: `LSUIElement=true` in Info.plist is the only way to have no
 # Dock icon from the very first frame (the bare binary flips the activation
 # policy from Rust, after AppKit has already shown the icon), and a bundle
 # is what Spotlight, Launchpad and Login Items understand.
 #
-# Output: dist/Hoarder.app  (gitignored)
+# Output: dist/Pluck.app  (gitignored)
 #
 # Usage:
 #   ./scripts/bundle-app.sh              # build release binary + bundle
 #   ./scripts/bundle-app.sh --install    # …and copy into /Applications
 #
 # Knobs:
-#   SKIP_BUILD=1          reuse target/release/hoarder instead of building
-#   HOARDER_BIN=<path>    bundle this prebuilt binary instead
-#   HOARDER_SKIP_CODESIGN=1 / HOARDER_CODESIGN_CERT=<name>
+#   SKIP_BUILD=1          reuse target/release/pluck instead of building
+#   PLUCK_BIN=<path>      bundle this prebuilt binary instead
+#   PLUCK_SKIP_CODESIGN=1 / PLUCK_CODESIGN_CERT=<name>
 #                         see scripts/codesign-lib.sh
 #
 # Normally you don't run this directly — scripts/install.sh calls it.
@@ -51,24 +51,27 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
+# The names (src/brand.rs has the same ones).
+APP_NAME="Pluck"
+CLI="pluck"
+BUNDLE_ID="com.dhishumb.pluck"
+
 VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
-BUNDLE_ID="com.dhishumb.hoarder"
-APP_NAME="Hoarder"
 DIST="$REPO_ROOT/dist"
 APP_DIR="$DIST/${APP_NAME}.app"
 ICONS_DIR="$REPO_ROOT/target/icons"   # written by build.rs
 
 # 1. The binary.
-if [[ -n "${HOARDER_BIN:-}" ]]; then
-    BINARY="$HOARDER_BIN"
+if [[ -n "${PLUCK_BIN:-}" ]]; then
+    BINARY="$PLUCK_BIN"
     info "using prebuilt binary $BINARY"
 elif [[ "${SKIP_BUILD:-0}" == "1" ]]; then
-    BINARY="$REPO_ROOT/target/release/hoarder"
+    BINARY="$REPO_ROOT/target/release/$CLI"
     info "SKIP_BUILD=1 — reusing $BINARY"
 else
-    info "building Hoarder v$VERSION (release)…"
+    info "building ${APP_NAME} v${VERSION} (release)…"
     cargo build --release --locked
-    BINARY="$REPO_ROOT/target/release/hoarder"
+    BINARY="$REPO_ROOT/target/release/$CLI"
 fi
 if [[ ! -x "$BINARY" ]]; then
     warn "binary not found at $BINARY"
@@ -81,7 +84,7 @@ fi
 
 # 2. .iconset → .icns
 info "building icon.icns…"
-ICONSET="$(mktemp -d)/Hoarder.iconset"
+ICONSET="$(mktemp -d)/${APP_NAME}.iconset"
 mkdir -p "$ICONSET"
 cp "$ICONS_DIR/icon-16.png"   "$ICONSET/icon_16x16.png"
 cp "$ICONS_DIR/icon-32.png"   "$ICONSET/icon_16x16@2x.png"
@@ -100,7 +103,7 @@ iconutil -c icns -o "$ICNS" "$ICONSET"
 info "assembling ${APP_DIR}…"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-install -m 755 "$BINARY" "$APP_DIR/Contents/MacOS/hoarder"
+install -m 755 "$BINARY" "$APP_DIR/Contents/MacOS/$CLI"
 cp "$ICNS" "$APP_DIR/Contents/Resources/icon.icns"
 rm -rf "$(dirname "$ICONSET")"
 
@@ -114,7 +117,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key>
     <string>${APP_NAME}</string>
     <key>CFBundleExecutable</key>
-    <string>hoarder</string>
+    <string>${CLI}</string>
     <key>CFBundleIconFile</key>
     <string>icon</string>
     <key>CFBundleIdentifier</key>
@@ -140,7 +143,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Hoarder uses accessibility APIs to synthesize ⌘V into your previously-focused app.</string>
+    <string>${APP_NAME} pastes the item you pick into the app you were using, by sending it ⌘V.</string>
 </dict>
 </plist>
 EOF

@@ -6,8 +6,8 @@
 //!   files. Pinned items are exempt from eviction; `history_size` counts
 //!   the unpinned ones.
 //! - Persisted as `items.json` (encrypted, `atomic_write`). The pre-2.7
-//!   `permanent.json` + `history.json` pair is converted once
-//!   (`migrate_layout_in`).
+//!   `permanent.json` + `history.json` pair is converted by `migrate`
+//!   (`migrate::legacy_items`), which runs before the store loads.
 //! - Capture: the clipboard watcher thread reads files, then text, then
 //!   an image (the first one present wins), and `push`es it. The CLI's
 //!   `copy` goes through the same `push`.
@@ -34,15 +34,13 @@ use crate::paths;
 use crate::secrets::{self, SecretRef};
 
 pub const ITEMS_FILE: &str = "items.json";
-const LEGACY_PERMANENT: &str = "permanent.json";
-const LEGACY_HISTORY: &str = "history.json";
 
 /// Set (to anything non-empty) for a daemon that must not touch the
 /// system clipboard or register global hotkeys: no watcher, no clipboard
 /// writes. The integration test uses it so a scratch daemon neither
 /// records the user's copies nor feeds test data to another running
 /// clipboard manager.
-pub const ISOLATED_ENV: &str = "HOARDER_ISOLATED";
+pub const ISOLATED_ENV: &str = crate::brand::ISOLATED_ENV;
 
 pub fn isolated() -> bool {
     static ISO: OnceLock<bool> = OnceLock::new();
@@ -71,7 +69,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Kind marker used by the panel rows and `hoarder ls`.
+    /// Kind marker used by the panel rows and `pluck ls`.
     pub fn glyph(&self) -> &'static str {
         match self {
             Kind::Text(_) => "¶",
@@ -134,7 +132,7 @@ pub struct Item {
     pub pinned: bool,
 }
 
-/// What arrives from the clipboard or `hoarder copy`, before it is an item.
+/// What arrives from the clipboard or `pluck copy`, before it is an item.
 #[derive(Clone, Debug)]
 pub enum Payload {
     Text(String),
@@ -239,7 +237,7 @@ impl Snapshot {
 static STATE: OnceLock<Arc<Mutex<State>>> = OnceLock::new();
 /// A clipboard payload the watcher must *not* record the next time it
 /// sees it. Set right before we write to the system clipboard ourselves
-/// (a secret, the pre-paste text put back afterwards, a `hoarder copy`,
+/// (a secret, the pre-paste text put back afterwards, a `pluck copy`,
 /// a pasted image or file list).
 static SUPPRESS: Mutex<Option<Fingerprint>> = Mutex::new(None);
 
@@ -265,7 +263,7 @@ fn take_suppressed_if(fp: &Fingerprint) -> bool {
 /// for good while the popup kept showing stale history.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| {
-        eprintln!("hoarder: recovered a poisoned lock; continuing with the last good state");
+        say!("recovered a poisoned lock; continuing with the last good state");
         m.clear_poison();
         poisoned.into_inner()
     })
@@ -301,12 +299,12 @@ pub fn snapshot() -> Snapshot {
 }
 
 /// The item at position `index` of the list (newest first, as
-/// `hoarder ls` numbers it).
+/// `pluck ls` numbers it).
 pub fn by_index(index: usize) -> Option<Item> {
     lock(state()).items.get(index).cloned()
 }
 
-/// `(items, pinned, secrets)` counts for `hoarder status`.
+/// `(items, pinned, secrets)` counts for `pluck status`.
 pub fn counts() -> (usize, usize, usize) {
     let s = lock(state());
     let pinned = s.items.iter().filter(|i| i.pinned).count();
@@ -321,14 +319,8 @@ fn advance_next_id(max_id: u64) {
     NEXT_ID.fetch_max(max_id + 1, Ordering::Relaxed);
 }
 
-/// Load the store (converting the pre-2.7 layout first) and start the
-/// clipboard watcher and heartbeat threads.
+/// Load the store and start the clipboard watcher and heartbeat threads.
 pub fn start_capture() {
-    if let Some(dir) = paths::dir()
-        && let Some(n) = migrate_layout_in(&dir, crypto::decrypt, crypto::encrypt)
-    {
-        eprintln!("hoarder: converted permanent.json + history.json into {ITEMS_FILE} ({n} items)");
-    }
     let cfg = config::get();
     let mut items = load_items().unwrap_or_default();
     if !cfg.persist_history {
@@ -359,7 +351,7 @@ pub fn start_capture() {
     bump_generation();
 
     if isolated() {
-        eprintln!("hoarder: {ISOLATED_ENV} is set; not watching the system clipboard");
+        say!("{ISOLATED_ENV} is set; not watching the system clipboard");
     } else {
         std::thread::Builder::new()
             .name("clipboard-watch".into())
@@ -381,12 +373,12 @@ fn supervise_watcher() {
         match ClipboardWatcherContext::<Handler>::new() {
             Ok(mut watcher) => {
                 watcher.add_handler(Handler);
-                eprintln!("hoarder: clipboard watcher started");
+                say!("clipboard watcher started");
                 watcher.start_watch();
-                eprintln!("hoarder: clipboard watcher stopped; restarting");
+                say!("clipboard watcher stopped; restarting");
             }
             Err(e) => {
-                eprintln!("hoarder: clipboard watcher init failed: {e:?}; retrying");
+                say!("clipboard watcher init failed: {e:?}; retrying");
             }
         }
         std::thread::sleep(WATCHER_RESTART_DELAY);
@@ -398,7 +390,7 @@ fn heartbeat() {
         std::thread::sleep(HEARTBEAT);
         let items = lock(state()).items.len();
         let captures = CAPTURES.load(Ordering::Relaxed);
-        eprintln!("hoarder: heartbeat items={items} captures={captures}");
+        say!("heartbeat items={items} captures={captures}");
     }
 }
 
@@ -416,7 +408,7 @@ fn capture_current() {
         return;
     };
     if is_sensitive_payload(&ctx) {
-        eprintln!("hoarder: skipped sensitive clipboard payload");
+        say!("skipped sensitive clipboard payload");
         return;
     }
     if config::get().capture_paused {
@@ -427,11 +419,11 @@ fn capture_current() {
     };
     CAPTURES.fetch_add(1, Ordering::Relaxed);
     if take_suppressed_if(&Fingerprint::of_payload(&payload)) {
-        eprintln!("hoarder: skipped our own clipboard write");
+        say!("skipped our own clipboard write");
         return;
     }
     if let Err(e) = push(payload, false) {
-        eprintln!("hoarder: not captured: {e}");
+        say!("not captured: {e}");
     }
 }
 
@@ -454,7 +446,7 @@ fn read_clipboard(ctx: &ClipboardContext) -> Option<Payload> {
             match ctx.get_image().and_then(|img| img.to_png()) {
                 Ok(png) => Some(png.get_bytes().to_vec()),
                 Err(e) => {
-                    eprintln!("hoarder: clipboard image unreadable ({e})");
+                    say!("clipboard image unreadable ({e})");
                     None
                 }
             }
@@ -520,7 +512,7 @@ pub fn tidy(text: String) -> String {
 
 /// Add `payload` to the store (or move its duplicate to the front) and
 /// return the id of the item that now holds it. `explicit` is a
-/// `hoarder copy`: it is stored even while capture is paused.
+/// `pluck copy`: it is stored even while capture is paused.
 pub fn push(payload: Payload, explicit: bool) -> Result<u64, String> {
     let cfg = config::get();
     if !explicit && cfg.capture_paused {
@@ -739,10 +731,7 @@ pub fn apply_history_cap() {
     remove_blobs(&evicted);
     bump_generation();
     save_items();
-    eprintln!(
-        "hoarder: history size {cap}: evicted {} item(s)",
-        evicted.len()
-    );
+    say!("history size {cap}: evicted {} item(s)", evicted.len());
 }
 
 /// Flip `id`'s pinned flag in place. Unpinning can push the unpinned count
@@ -759,10 +748,7 @@ pub fn toggle_pin(id: u64) -> Option<bool> {
     remove_blobs(&evicted);
     bump_generation();
     save_items();
-    eprintln!(
-        "hoarder: {} #{id}",
-        if pinned { "pinned" } else { "unpinned" }
-    );
+    say!("{} #{id}", if pinned { "pinned" } else { "unpinned" });
     Some(pinned)
 }
 
@@ -774,7 +760,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
         match s.items.iter().find(|i| i.id == id).map(|i| &i.kind) {
             Some(Kind::Text(t)) => t.clone(),
             Some(_) => {
-                eprintln!("hoarder: only text items can become secrets");
+                say!("only text items can become secrets");
                 return false;
             }
             None => return false,
@@ -784,7 +770,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
     // The keychain write happens before the item leaves the list, so a
     // failure loses nothing.
     if let Err(e) = secrets::save(id, &value) {
-        eprintln!("hoarder: secret save failed: {e}");
+        say!("secret save failed: {e}");
         return false;
     }
 
@@ -795,6 +781,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
         label: label.clone(),
         created_at: SystemTime::now(),
         slot: None,
+        service: None,
     });
     let refs = s.secrets.clone();
     drop(s);
@@ -808,11 +795,11 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
         && ctx.get_text().ok().as_deref() == Some(&*value)
     {
         match ctx.clear() {
-            Ok(()) => eprintln!("hoarder: cleared secret from the system clipboard"),
-            Err(e) => eprintln!("hoarder: could not clear clipboard: {e:?}"),
+            Ok(()) => say!("cleared secret from the system clipboard"),
+            Err(e) => say!("could not clear clipboard: {e:?}"),
         }
     }
-    eprintln!("hoarder: saved secret #{id} {label:?}");
+    say!("saved secret #{id} {label:?}");
     true
 }
 
@@ -828,7 +815,7 @@ pub fn set_label(id: u64, label: Option<String>) -> bool {
     drop(s);
     bump_generation();
     save_items();
-    eprintln!("hoarder: labelled #{id}");
+    say!("labelled #{id}");
     true
 }
 
@@ -846,7 +833,7 @@ pub fn rename_secret(id: u64, label: String) -> bool {
     drop(s);
     bump_generation();
     secrets::save_metadata(&refs);
-    eprintln!("hoarder: renamed secret #{id}");
+    say!("renamed secret #{id}");
     true
 }
 
@@ -865,7 +852,7 @@ pub fn assign_slot(id: u64, slot: u8) -> Option<Option<u8>> {
     bump_generation();
     save_items();
     secrets::save_metadata(&refs);
-    eprintln!("hoarder: slot {slot} → #{id} ({result:?})");
+    say!("slot {slot} → #{id} ({result:?})");
     Some(result)
 }
 
@@ -911,11 +898,11 @@ pub fn delete_entry(id: u64) -> bool {
     remove_blobs(std::slice::from_ref(&gone));
     bump_generation();
     save_items();
-    eprintln!("hoarder: deleted #{id}");
+    say!("deleted #{id}");
     true
 }
 
-/// Remove every unpinned item (`hoarder clear`). Returns how many went.
+/// Remove every unpinned item (`pluck clear`). Returns how many went.
 pub fn clear_unpinned() -> usize {
     let mut s = lock(state());
     let (gone, kept): (Vec<Item>, Vec<Item>) = std::mem::take(&mut s.items)
@@ -926,19 +913,115 @@ pub fn clear_unpinned() -> usize {
     remove_blobs(&gone);
     bump_generation();
     save_items();
-    eprintln!("hoarder: cleared {} unpinned items", gone.len());
+    say!("cleared {} unpinned items", gone.len());
     gone.len()
 }
 
 pub fn delete_secret(id: u64) {
     let mut s = lock(state());
+    let gone: Vec<SecretRef> = s.secrets.iter().filter(|r| r.id == id).cloned().collect();
     s.secrets.retain(|r| r.id != id);
     let refs = s.secrets.clone();
     drop(s);
     bump_generation();
     secrets::save_metadata(&refs);
-    let _ = secrets::delete(id);
-    eprintln!("hoarder: deleted secret #{id}");
+    for r in &gone {
+        let _ = secrets::delete_from(secrets::service_of(r), id);
+    }
+    // A ref that was mid-move may have a copy under the current service too.
+    let _ = secrets::delete_from(crate::brand::KEYCHAIN_SERVICE, id);
+    say!("deleted secret #{id}");
+}
+
+/// The value of secret `r` from the keychain. A ref carried over from the
+/// pre-3.0 app (`service` set) is read from its old service, and the first
+/// successful read moves the value: saved under the current service, the
+/// old entry deleted, `service` cleared and `secrets.json` saved. This
+/// runs when the user picks the secret, so a keychain prompt the move
+/// causes is in front of someone who can answer it; nothing touches the
+/// keychain at daemon startup. If the move fails the value keeps being
+/// read from the old service.
+pub fn fetch_secret(r: &SecretRef) -> Result<String, String> {
+    // The caller's copy may predate a move (a panel snapshot); the store's
+    // ref is current.
+    let current = lock(state())
+        .secrets
+        .iter()
+        .find(|x| x.id == r.id)
+        .cloned()
+        .unwrap_or_else(|| r.clone());
+    let id = current.id;
+    let Some(from) = current.service.clone() else {
+        return secrets::fetch_from(crate::brand::KEYCHAIN_SERVICE, id);
+    };
+    let value = match secrets::fetch_from(&from, id) {
+        Ok(v) => v,
+        // Another paste may have finished the move a moment ago.
+        Err(e) => return secrets::fetch_from(crate::brand::KEYCHAIN_SERVICE, id).map_err(|_| e),
+    };
+    // The keychain calls run without the store lock: they can wait on a
+    // Keychain prompt.
+    match settle_secret_move(
+        || secrets::save(id, &value),
+        || secrets::delete_from(&from, id),
+    ) {
+        Move::Moved { old_entry_kept } => {
+            let mut s = lock(state());
+            clear_service(&mut s.secrets, id);
+            let refs = s.secrets.clone();
+            drop(s);
+            bump_generation();
+            secrets::save_metadata(&refs);
+            say!(
+                "secret #{id}: moved from keychain service {from:?} to {:?}{}",
+                crate::brand::KEYCHAIN_SERVICE,
+                old_entry_kept
+                    .map(|e| format!(" (the old entry could not be deleted: {e})"))
+                    .unwrap_or_default()
+            );
+        }
+        Move::Kept(e) => say!(
+            "secret #{id}: still read from keychain service {from:?} \
+             (saving it under {:?} failed: {e})",
+            crate::brand::KEYCHAIN_SERVICE
+        ),
+    }
+    Ok(value)
+}
+
+/// Result of `settle_secret_move`.
+#[derive(Debug, PartialEq, Eq)]
+enum Move {
+    /// The value is under the current service; the ref's `service` must
+    /// be cleared. The old entry is gone unless deleting it failed (the
+    /// error).
+    Moved { old_entry_kept: Option<String> },
+    /// Saving under the current service failed; the ref keeps naming the
+    /// old one.
+    Kept(String),
+}
+
+/// The order of the lazy keychain move, for tests: `save` the value under
+/// the current service; only if that worked, `delete` the old entry. A
+/// failed delete leaves a stray old entry, but the value is safe under the
+/// new service, so the move still counts.
+fn settle_secret_move(
+    save: impl FnOnce() -> Result<(), String>,
+    delete: impl FnOnce() -> Result<(), String>,
+) -> Move {
+    if let Err(e) = save() {
+        return Move::Kept(e);
+    }
+    Move::Moved {
+        old_entry_kept: delete().err(),
+    }
+}
+
+/// Mark secret `id` as stored under the current service.
+fn clear_service(refs: &mut [SecretRef], id: u64) {
+    for r in refs.iter_mut().filter(|r| r.id == id) {
+        r.service = None;
+    }
 }
 
 // ───────────────────────── persistence ─────────────────────────
@@ -958,8 +1041,8 @@ fn load_items() -> Option<Vec<Item>> {
     // Never overwrite a file we could not read: it may be recoverable
     // (a different .key, a bug in this build). Start empty beside it.
     let aside = p.with_extension("json.corrupt");
-    eprintln!(
-        "hoarder: {ITEMS_FILE} could not be decrypted or parsed; moved it to {} and starting empty",
+    say!(
+        "{ITEMS_FILE} could not be decrypted or parsed; moved it to {} and starting empty",
         aside.display()
     );
     let _ = std::fs::rename(&p, &aside);
@@ -980,15 +1063,15 @@ fn save_items() {
         .cloned()
         .collect();
     let Ok(json) = serde_json::to_vec(&items) else {
-        eprintln!("hoarder: failed to serialize items");
+        say!("failed to serialize items");
         return;
     };
     let Some(blob) = crypto::encrypt(&json) else {
-        eprintln!("hoarder: encrypt failed; refusing to write plaintext items");
+        say!("encrypt failed; refusing to write plaintext items");
         return;
     };
     if let Err(e) = paths::atomic_write(&p, &blob) {
-        eprintln!("hoarder: failed to write {ITEMS_FILE}: {e}");
+        say!("failed to write {ITEMS_FILE}: {e}");
     }
 }
 
@@ -1029,7 +1112,7 @@ fn remove_blob(rel: &Path) {
         && let Err(e) = std::fs::remove_file(&p)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("hoarder: could not remove {}: {e}", p.display());
+        say!("could not remove {}: {e}", p.display());
     }
 }
 
@@ -1062,7 +1145,7 @@ fn sweep_orphan_blobs(items: &[Item]) {
         let name = PathBuf::from(e.file_name());
         if !keep.contains(&name) {
             let _ = std::fs::remove_file(e.path());
-            eprintln!("hoarder: removed orphan blob {}", name.display());
+            say!("removed orphan blob {}", name.display());
         }
     }
 }
@@ -1072,94 +1155,6 @@ pub fn png_dimensions(png: &[u8]) -> Result<(u32, u32), String> {
     image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
         .into_dimensions()
         .map_err(|e| format!("not a PNG image ({e})"))
-}
-
-/// A pre-2.7 `history.json` / `permanent.json` entry.
-#[derive(Deserialize)]
-struct LegacyEntry {
-    id: u64,
-    text: String,
-    captured_at: SystemTime,
-    #[serde(default)]
-    label: Option<String>,
-    #[serde(default)]
-    slot: Option<u8>,
-}
-
-/// One-time conversion of the pre-2.7 layout in `dir`: when `items.json`
-/// is missing and `permanent.json` / `history.json` exist, write
-/// `items.json` with the permanent entries (pinned) first, then history
-/// newest first, and rename each converted file to `<name>.migrated`.
-/// A file that cannot be read is left where it is (and logged). Returns
-/// the number of items written, or None when there was nothing to do.
-fn migrate_layout_in(
-    dir: &Path,
-    decrypt: impl Fn(&[u8]) -> Option<Vec<u8>>,
-    encrypt: impl Fn(&[u8]) -> Option<Vec<u8>>,
-) -> Option<usize> {
-    let items_p = dir.join(ITEMS_FILE);
-    if items_p.exists() {
-        return None;
-    }
-    let perm_p = dir.join(LEGACY_PERMANENT);
-    let hist_p = dir.join(LEGACY_HISTORY);
-    if !perm_p.exists() && !hist_p.exists() {
-        return None;
-    }
-    let read = |p: &Path| -> Option<Vec<LegacyEntry>> {
-        let bytes = std::fs::read(p).ok()?;
-        let parsed = match decrypt(&bytes) {
-            Some(plain) => serde_json::from_slice(&plain).ok(),
-            // Pre-encryption builds wrote plaintext JSON.
-            None if !crypto::has_magic(&bytes) => serde_json::from_slice(&bytes).ok(),
-            None => None,
-        };
-        if parsed.is_none() {
-            eprintln!(
-                "hoarder: could not read {}; left in place, not converted",
-                p.display()
-            );
-        }
-        parsed
-    };
-    let perm = if perm_p.exists() { read(&perm_p) } else { None };
-    let hist = if hist_p.exists() { read(&hist_p) } else { None };
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
-    for (entries, pinned) in [(&perm, true), (&hist, false)] {
-        for e in entries.iter().flatten() {
-            if !seen.insert(e.id) {
-                continue;
-            }
-            items.push(Item {
-                id: e.id,
-                kind: Kind::Text(Arc::from(e.text.as_str())),
-                captured_at: e.captured_at,
-                label: e.label.clone(),
-                slot: e.slot,
-                pinned,
-            });
-        }
-    }
-    let json = serde_json::to_vec(&items).ok()?;
-    let Some(blob) = encrypt(&json) else {
-        eprintln!("hoarder: encrypt failed; not converting the old history files");
-        return None;
-    };
-    if let Err(e) = paths::atomic_write(&items_p, &blob) {
-        eprintln!("hoarder: failed to write {ITEMS_FILE}: {e}");
-        return None;
-    }
-    for (p, ok) in [(&perm_p, perm.is_some()), (&hist_p, hist.is_some())] {
-        if ok {
-            let mut to = p.clone().into_os_string();
-            to.push(".migrated");
-            if let Err(e) = std::fs::rename(p, &to) {
-                eprintln!("hoarder: could not rename {}: {e}", p.display());
-            }
-        }
-    }
-    Some(items.len())
 }
 
 #[cfg(test)]
@@ -1202,6 +1197,7 @@ mod tests {
             label: label.into(),
             created_at: SystemTime::UNIX_EPOCH,
             slot: None,
+            service: None,
         }
     }
 
@@ -1383,6 +1379,69 @@ mod tests {
     }
 
     #[test]
+    fn secret_move_deletes_the_old_entry_only_after_a_save() {
+        // Save fails: nothing deleted, the ref keeps its old service.
+        let mut deleted = false;
+        let out = settle_secret_move(
+            || Err("denied".into()),
+            || {
+                deleted = true;
+                Ok(())
+            },
+        );
+        assert_eq!(out, Move::Kept("denied".into()));
+        assert!(!deleted, "the old entry must not be deleted before a save");
+
+        // Save works: old entry deleted.
+        let order = std::cell::RefCell::new(Vec::new());
+        let out = settle_secret_move(
+            || {
+                order.borrow_mut().push("save");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("delete");
+                Ok(())
+            },
+        );
+        assert_eq!(
+            out,
+            Move::Moved {
+                old_entry_kept: None
+            }
+        );
+        assert_eq!(*order.borrow(), ["save", "delete"]);
+
+        // Save works, delete fails: still moved.
+        let out = settle_secret_move(|| Ok(()), || Err("busy".into()));
+        assert_eq!(
+            out,
+            Move::Moved {
+                old_entry_kept: Some("busy".into())
+            }
+        );
+
+        // Clearing touches only that ref.
+        let mut refs = vec![
+            SecretRef {
+                service: Some("Old".into()),
+                ..secret(4, "token")
+            },
+            SecretRef {
+                service: Some("Old".into()),
+                ..secret(5, "other")
+            },
+        ];
+        clear_service(&mut refs, 4);
+        assert_eq!(refs[0].service, None);
+        assert_eq!(
+            secrets::service_of(&refs[0]),
+            crate::brand::KEYCHAIN_SERVICE
+        );
+        assert_eq!(refs[1].service.as_deref(), Some("Old"));
+    }
+
+    #[test]
     fn poisoned_store_lock_keeps_last_good_state() {
         {
             let mut s = lock(state());
@@ -1456,76 +1515,5 @@ mod tests {
         let json = serde_json::to_vec(&items).unwrap();
         let back: Vec<Item> = serde_json::from_slice(&json).unwrap();
         assert_eq!(back, items);
-    }
-
-    #[test]
-    fn migrates_permanent_and_history_into_items() {
-        let d = paths::test_dir("migrate-layout");
-        let key = [9u8; 32];
-        let enc = |b: &[u8]| crypto::encrypt_with(&key, b);
-        let dec = |b: &[u8]| crypto::decrypt_with(&key, b);
-        let entry = |id: u64, text: &str| {
-            serde_json::json!({
-                "id": id,
-                "text": text,
-                "captured_at": {"secs_since_epoch": 1_700_000_000 + id, "nanos_since_epoch": 0},
-                "label": if id == 9 { serde_json::json!("named") } else { serde_json::Value::Null },
-                "slot": if id == 9 { serde_json::json!(2) } else { serde_json::Value::Null },
-            })
-        };
-        let permanent = serde_json::to_vec(&vec![entry(9, "pinned one")]).unwrap();
-        let history = serde_json::to_vec(&vec![
-            entry(3, "newest"),
-            entry(2, "middle"),
-            entry(1, "oldest"),
-        ])
-        .unwrap();
-        std::fs::write(d.join(LEGACY_PERMANENT), enc(&permanent).unwrap()).unwrap();
-        std::fs::write(d.join(LEGACY_HISTORY), enc(&history).unwrap()).unwrap();
-
-        assert_eq!(migrate_layout_in(&d, dec, enc), Some(4));
-
-        let blob = std::fs::read(d.join(ITEMS_FILE)).unwrap();
-        assert!(crypto::has_magic(&blob), "items.json must be encrypted");
-        let items: Vec<Item> = serde_json::from_slice(&dec(&blob).unwrap()).unwrap();
-        assert_eq!(texts(&items), ["pinned one", "newest", "middle", "oldest"]);
-        assert_eq!(
-            items.iter().map(|i| i.pinned).collect::<Vec<_>>(),
-            [true, false, false, false]
-        );
-        assert_eq!(items[0].label.as_deref(), Some("named"));
-        assert_eq!(items[0].slot, Some(2));
-        assert_eq!(items[1].id, 3);
-        assert!(!d.join(LEGACY_PERMANENT).exists());
-        assert!(!d.join(LEGACY_HISTORY).exists());
-        assert!(d.join("permanent.json.migrated").exists());
-        assert!(d.join("history.json.migrated").exists());
-
-        // Second run: items.json exists, nothing to do.
-        assert_eq!(migrate_layout_in(&d, dec, enc), None);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn migration_leaves_an_unreadable_file_in_place() {
-        let d = paths::test_dir("migrate-corrupt");
-        let key = [9u8; 32];
-        let enc = |b: &[u8]| crypto::encrypt_with(&key, b);
-        // Encrypted with another key: has the magic, does not decrypt.
-        let wrong = crypto::encrypt_with(&[1u8; 32], b"[]").unwrap();
-        std::fs::write(d.join(LEGACY_HISTORY), wrong).unwrap();
-        // Legacy plaintext permanent.json still converts.
-        std::fs::write(
-            d.join(LEGACY_PERMANENT),
-            br#"[{"id":4,"text":"plain","captured_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}]"#,
-        )
-        .unwrap();
-        assert_eq!(
-            migrate_layout_in(&d, |b| crypto::decrypt_with(&key, b), enc),
-            Some(1)
-        );
-        assert!(d.join(LEGACY_HISTORY).exists(), "unreadable file kept");
-        assert!(d.join("permanent.json.migrated").exists());
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

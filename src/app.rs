@@ -1,7 +1,7 @@
 //! The panel: a centred, Spotlight-like palette — a 44 pt header with the
 //! search field and the `ALL · PINNED · SECRETS` tabs, 36 pt rows, and a
 //! 24 pt key-hint footer. It resizes to the rows it shows. One
-//! `eframe::App`; the window stays hidden until a hotkey or `hoarder show`
+//! `eframe::App`; the window stays hidden until a hotkey or `pluck show`
 //! arrives on the event channel.
 
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use egui::{
 use crate::color;
 use crate::config::{self, Config, Theme};
 use crate::platform::{self, MOD_LABEL, MonitorRect};
-use crate::secrets::{self, SecretRef};
+use crate::secrets::SecretRef;
 use crate::store::{self, Item, Kind, SlotItem, Snapshot};
 use crate::{Event, focus, paste};
 
@@ -102,7 +102,7 @@ enum Thumb {
     Failed,
 }
 
-/// Mirrors `HoarderApp::visible` for the hotkey and socket threads in
+/// Mirrors `PluckApp::visible` for the hotkey and socket threads in
 /// `main.rs`, which must know whether a frame will run (visible) or
 /// whether they have to act without one (hidden).
 pub static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -161,7 +161,7 @@ struct Palette {
     accent: Color32,
 }
 
-pub struct HoarderApp {
+pub struct PluckApp {
     rx: Receiver<Event>,
 
     visible: bool,
@@ -199,7 +199,7 @@ pub struct HoarderApp {
     thumb_rx: Receiver<(u64, Option<egui::ColorImage>)>,
 }
 
-impl HoarderApp {
+impl PluckApp {
     pub fn new(ctx: &egui::Context, rx: Receiver<Event>) -> Self {
         ctx.all_styles_mut(|s| {
             s.text_styles
@@ -222,7 +222,7 @@ impl HoarderApp {
                 for (id, kind) in thumb_work {
                     let img = decode_thumb(&kind);
                     if img.is_none() {
-                        eprintln!("hoarder: thumbnail for #{id} unavailable");
+                        say!("thumbnail for #{id} unavailable");
                     }
                     if thumb_tx.send((id, img)).is_err() {
                         break;
@@ -413,7 +413,7 @@ impl HoarderApp {
         self.monitor = platform::cursor_monitor();
         let rows = self.wanted_rows(self.items().len());
         self.reposition(ctx, rows);
-        eprintln!("hoarder: panel shown ({rows} rows)");
+        say!("panel shown ({rows} rows)");
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.visible = true;
@@ -423,7 +423,7 @@ impl HoarderApp {
 
     fn hide(&mut self, ctx: &egui::Context) {
         if self.visible {
-            eprintln!("hoarder: panel hidden");
+            say!("panel hidden");
         }
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.visible = false;
@@ -462,9 +462,9 @@ impl HoarderApp {
         self.hide(ctx);
         std::thread::spawn(move || match row {
             Row::Item(item) => paste::paste_item(item, true),
-            Row::Secret(s) => match secrets::fetch(s.id) {
+            Row::Secret(s) => match store::fetch_secret(&s) {
                 Ok(v) => paste::paste_secret(v, true),
-                Err(e) => eprintln!("hoarder: secret fetch failed: {e}"),
+                Err(e) => say!("secret fetch failed: {e}"),
             },
         });
     }
@@ -573,7 +573,7 @@ impl HoarderApp {
                         self.query.clear();
                         self.focus_search = true;
                     }
-                    _ => eprintln!("hoarder: nothing to save as secret (only text can be)"),
+                    _ => say!("nothing to save as secret (only text can be)"),
                 }
             }
             if consume(cmd, Key::Backspace) || consume(cmd, Key::Delete) {
@@ -737,10 +737,11 @@ impl HoarderApp {
                     .sense(Sense::click())
                     .selectable(false),
                 )
-                .on_hover_text(
+                .on_hover_text(format!(
                     "Selecting copies the item and returns you to your app. With Accessibility \
-                     access Hoarder pastes it for you.",
-                );
+                     access {} pastes it for you.",
+                    crate::brand::APP_NAME
+                ));
             if r.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -945,14 +946,14 @@ pub fn paste_slot_direct(slot: usize) {
 
 fn paste_slot_direct_with(slot: usize, restore_focus: bool) {
     let Some(item) = store::snapshot().nth(slot) else {
-        eprintln!("hoarder: slot {} is empty", slot + 1);
+        say!("slot {} is empty", slot + 1);
         return;
     };
     std::thread::spawn(move || match item {
         SlotItem::Item(e) => paste::paste_item(e, restore_focus),
-        SlotItem::Secret(s) => match secrets::fetch(s.id) {
+        SlotItem::Secret(s) => match store::fetch_secret(&s) {
             Ok(v) => paste::paste_secret(v, restore_focus),
-            Err(e) => eprintln!("hoarder: slot secret fetch failed: {e}"),
+            Err(e) => say!("slot secret fetch failed: {e}"),
         },
     });
 }
@@ -992,7 +993,7 @@ fn decode_thumb(kind: &Kind) -> Option<egui::ColorImage> {
     ))
 }
 
-impl eframe::App for HoarderApp {
+impl eframe::App for PluckApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Transparent: the rounded panel below is the only thing drawn.
         [0.0, 0.0, 0.0, 0.0]
@@ -1016,7 +1017,7 @@ impl eframe::App for HoarderApp {
             let focused = ctx.input(|i| i.viewport().focused);
             let past_grace = self.shown_at.is_none_or(|t| t.elapsed() > FOCUS_GRACE);
             if focused == Some(false) && past_grace {
-                eprintln!("hoarder: window lost focus");
+                say!("window lost focus");
                 self.hide(&ctx);
             }
         }

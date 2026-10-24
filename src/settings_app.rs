@@ -1,6 +1,6 @@
-//! The Settings window: `hoarder settings`, its own eframe process
+//! The Settings window: `pluck settings`, its own eframe process
 //! (decision 2). A normal decorated, resizable window titled
-//! `Hoarder Settings`, with the Regular activation policy so it has a Dock
+//! `Pluck Settings`, with the Regular activation policy so it has a Dock
 //! icon while it is open and a tiling window manager tiles it like any
 //! app window (it gets none of the panel's `configure_window` treatment).
 //!
@@ -11,7 +11,7 @@
 //! Without a daemon it still edits the config; the Daemon section then
 //! says "not running" and offers Start.
 //!
-//! One window at a time: a second `hoarder settings` brings the open one
+//! One window at a time: a second `pluck settings` brings the open one
 //! forward and exits (`settings.lock`, holding the first one's pid).
 
 use std::fs::File;
@@ -28,8 +28,8 @@ use crate::launchagent::{self, AgentStatus};
 use crate::platform::{self, ActivationPolicy};
 use crate::{cli, settings};
 
-/// The window title. A tiler rule can tell it from `Hoarder panel`.
-pub const TITLE: &str = "Hoarder Settings";
+/// The window title. A tiler rule can tell it from `Pluck panel`.
+pub const TITLE: &str = crate::brand::SETTINGS_TITLE;
 const SIZE: [f32; 2] = [520.0, 620.0];
 /// How often the Daemon section is refreshed.
 const POLL: Duration = Duration::from_secs(2);
@@ -43,14 +43,14 @@ pub fn run() -> i32 {
         return 0;
     };
     let cfg = config::init();
-    eprintln!(
-        "hoarder: settings: window open (build {}, pid {})",
+    say!(
+        "settings: window open (build {}, pid {})",
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
     let viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
-        .with_app_id("hoarder-settings")
+        .with_app_id(crate::brand::SETTINGS_APP_ID)
         .with_inner_size(SIZE)
         .with_min_inner_size([420.0, 360.0])
         .with_resizable(true)
@@ -73,11 +73,11 @@ pub fn run() -> i32 {
     );
     match result {
         Ok(()) => {
-            eprintln!("hoarder: settings: window closed");
+            say!("settings: window closed");
             0
         }
         Err(e) => {
-            eprintln!("hoarder: settings: event loop failed: {e}");
+            say!("settings: event loop failed: {e}");
             1
         }
     }
@@ -100,7 +100,7 @@ fn single_instance() -> Result<Option<File>, ()> {
     {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("hoarder: settings: could not open {}: {e}", path.display());
+            say!("settings: could not open {}: {e}", path.display());
             return Ok(None);
         }
     };
@@ -117,8 +117,8 @@ fn single_instance() -> Result<Option<File>, ()> {
             let _ = file.read_to_string(&mut s);
             let pid: i32 = s.trim().parse().unwrap_or(0);
             let shown = pid > 0 && platform::activate_pid(pid);
-            eprintln!(
-                "hoarder: settings: already open (pid {pid}); {}",
+            say!(
+                "settings: already open (pid {pid}); {}",
                 if shown {
                     "brought it forward"
                 } else {
@@ -128,7 +128,7 @@ fn single_instance() -> Result<Option<File>, ()> {
             Err(())
         }
         Err(TryLockError::Error(e)) => {
-            eprintln!("hoarder: settings: lock failed ({e}); opening anyway");
+            say!("settings: lock failed ({e}); opening anyway");
             Ok(Some(file))
         }
     }
@@ -225,7 +225,7 @@ impl SettingsApp {
         let poke = self.poke.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            eprintln!("hoarder: settings: {op:?}");
+            say!("settings: {op:?}");
             let r = match op {
                 Op::Start => launchagent::control_start(),
                 Op::Restart => launchagent::control_restart(),
@@ -237,7 +237,7 @@ impl SettingsApp {
                         .to_string()
                 }),
             };
-            eprintln!("hoarder: settings: {op:?} → {r:?}");
+            say!("settings: {op:?} → {r:?}");
             let _ = tx.send(match r {
                 Ok(m) => (true, m),
                 Err(e) => (false, e),
@@ -262,7 +262,7 @@ impl SettingsApp {
                 Ok(Response::Error(e)) | Err(e) => (false, format!("saved, but reload: {e}")),
                 Ok(other) => (false, format!("saved, but reload answered {other:?}")),
             };
-            eprintln!("hoarder: settings: reload → {}", msg.1);
+            say!("settings: reload → {}", msg.1);
             let _ = tx.send(msg);
             ctx.request_repaint();
         });
@@ -330,10 +330,11 @@ impl SettingsApp {
                     }
                 } else if ui
                     .button("Start daemon")
-                    .on_hover_text(
+                    .on_hover_text(format!(
                         "Through the LaunchAgent when it is installed; otherwise a background \
-                         `hoarder daemon` that nothing restarts.",
-                    )
+                         `{} daemon` that nothing restarts.",
+                        crate::brand::CLI
+                    ))
                     .clicked()
                 {
                     op = Some(Op::Start);
@@ -360,7 +361,7 @@ fn open_log() {
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
         }
-        Err(e) => eprintln!("hoarder: settings: open {}: {e}", p.display()),
+        Err(e) => say!("settings: open {}: {e}", p.display()),
     }
 }
 
@@ -452,7 +453,7 @@ impl eframe::App for SettingsApp {
         // A change made in the last few hundred ms still reaches the daemon.
         if self.reload_due.take().is_some() {
             let r = ipc::request(&Request::Reload);
-            eprintln!("hoarder: settings: reload on close → {r:?}");
+            say!("settings: reload on close → {r:?}");
         }
     }
 }

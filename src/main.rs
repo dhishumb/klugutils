@@ -1,3 +1,6 @@
+#[macro_use]
+mod brand;
+
 mod app;
 mod cli;
 mod color;
@@ -7,6 +10,7 @@ mod focus;
 mod ipc;
 mod launchagent;
 mod log;
+mod migrate;
 mod paste;
 mod paths;
 mod platform;
@@ -26,7 +30,7 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 /// Everything that can wake the (usually hidden) panel from outside the
-/// UI thread: global hotkeys and the socket server (`hoarder show`).
+/// UI thread: global hotkeys and the socket server (`pluck show`).
 /// Delivered over an mpsc channel and followed by
 /// `Context::request_repaint`, which is what gets eframe to run a frame on
 /// a hidden window.
@@ -43,7 +47,7 @@ pub enum Event {
 fn main() {
     // Parse first: the installer smoke-tests with `--version`, and no
     // client command may spin up a window, a clipboard watcher, or touch
-    // the store files. Only a bare `hoarder` looks at its surroundings
+    // the store files. Only a bare `pluck` looks at its surroundings
     // (bundle id, stdin, the daemon socket) to pick a role (`cli::role`).
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bare = cli::is_bare(&args);
@@ -55,24 +59,24 @@ fn main() {
     let cmd = match cli::parse(&args, &launch) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("hoarder: {e}\n\n{}", cli::USAGE);
+            say!("{e}\n\n{}", cli::usage());
             std::process::exit(cli::USAGE_EXIT);
         }
     };
     match cmd {
         cli::Command::Daemon => run_daemon(),
         cli::Command::Settings => std::process::exit(settings_app::run()),
-        // A bare `hoarder` found a socket; if it is stale (the daemon was
+        // A bare `pluck` found a socket; if it is stale (the daemon was
         // killed), become the daemon instead of failing.
         cli::Command::Show if bare => match ipc::request(&ipc::Request::Show) {
             Ok(ipc::Response::Ok) => {}
             Err(e) if e == ipc::DAEMON_NOT_RUNNING => run_daemon(),
             Ok(ipc::Response::Error(e)) | Err(e) => {
-                eprintln!("hoarder: {e}");
+                say!("{e}");
                 std::process::exit(1);
             }
             Ok(other) => {
-                eprintln!("hoarder: unexpected response from the daemon: {other:?}");
+                say!("unexpected response from the daemon: {other:?}");
                 std::process::exit(1);
             }
         },
@@ -83,7 +87,7 @@ fn main() {
     }
 }
 
-/// A client writing to a closed pipe (`hoarder status | head -1`) should
+/// A client writing to a closed pipe (`pluck status | head -1`) should
 /// end quietly, as `ls` or `cat` do, instead of panicking in `println!`.
 /// Rust ignores SIGPIPE by default; clients only (the daemon writes to
 /// sockets whose peer may have gone and must survive that).
@@ -98,26 +102,32 @@ fn restore_sigpipe() {
 
 /// The long-lived process: store, clipboard watcher, socket server,
 /// hotkeys and the (usually hidden) panel. No tray icon: the panel opens
-/// with the hotkey or `hoarder show`; Settings is its own process
-/// (`hoarder settings`, `Ctrl+,` in the panel, or Hoarder.app).
+/// with the hotkey or `pluck show`; Settings is its own process
+/// (`pluck settings`, `Ctrl+,` in the panel, or Pluck.app).
 fn run_daemon() {
     install_panic_hook();
     // A copy started by our LaunchAgent must not exit when another copy
     // holds the lock: with KeepAlive, launchd would start it again every
     // 5 s. It waits and takes over if the other copy goes away.
     if !acquire_instance_lock(launchagent::launched_by_agent()) {
-        eprintln!("hoarder: another instance is already running; exiting");
+        say!("another instance is already running; exiting");
         return;
     }
     // Only now, holding the lock: a second launch must never touch the
     // running instance's log.
     log::install();
-    eprintln!(
-        "hoarder: starting (build {}, pid {})",
+    say!(
+        "starting (build {}, pid {})",
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
-    paths::migrate_legacy();
+    // Before anything reads config.json, the .key or the store: on the
+    // first start after the 3.0 rename this seeds the data dir from the
+    // old one (`migrate`).
+    migrate::run();
+    if !paths::home_overridden() && launchagent::legacy_agent_loaded() {
+        say!("{}", launchagent::legacy_agent_warning());
+    }
     let cfg = config::init();
 
     secrets::init();
@@ -128,25 +138,23 @@ fn run_daemon() {
     // that mode is on, ask now (the system dialog) rather than silently
     // dropping the first paste.
     if !cfg.paste_on_select {
-        eprintln!(
-            "hoarder: paste on select is off; items go to the clipboard, you press Cmd/Ctrl+v"
-        );
+        say!("paste on select is off; items go to the clipboard, you press Cmd/Ctrl+v");
     } else if platform::accessibility_trusted(!store::isolated()) {
         // (A scratch, isolated daemon only checks: it must not put a
         // system prompt in front of the user.)
-        eprintln!("hoarder: accessibility: trusted");
+        say!("accessibility: trusted");
     } else {
-        eprintln!(
-            "hoarder: accessibility: NOT trusted — pastes will only reach the clipboard \
-             until Hoarder is enabled in System Settings → Privacy & Security → Accessibility"
+        say!(
+            "accessibility: NOT trusted — pastes will only reach the clipboard \
+             until {} is enabled in System Settings → Privacy & Security → Accessibility",
+            brand::APP_NAME
         );
     }
 
     let viewport = egui::ViewportBuilder::default()
-        // A tiler rule can match this title (decision 16); Milestone 5
-        // renames it to "Pluck panel".
-        .with_title(PANEL_TITLE)
-        .with_app_id("hoarder")
+        // A tiler rule can match this title (decision 16).
+        .with_title(brand::PANEL_TITLE)
+        .with_app_id(brand::APP_ID)
         .with_inner_size([
             cfg.panel_width as f32,
             platform::panel_height(cfg.panel_rows) as f32,
@@ -166,24 +174,20 @@ fn run_daemon() {
     };
 
     let result = eframe::run_native(
-        "Hoarder",
+        brand::APP_NAME,
         options,
         Box::new(move |cc| {
             platform::init_app();
             let (tx, rx) = mpsc::channel();
             let _ = UI.set((tx, cc.egui_ctx.clone()));
             init_hotkeys(&cfg);
-            Ok(Box::new(app::HoarderApp::new(&cc.egui_ctx, rx)))
+            Ok(Box::new(app::PluckApp::new(&cc.egui_ctx, rx)))
         }),
     );
     if let Err(e) = result {
-        eprintln!("hoarder: event loop failed: {e}");
+        say!("event loop failed: {e}");
     }
 }
-
-/// The panel window's title. Tiler rules and the `System Events` check
-/// tell the panel apart by it.
-pub const PANEL_TITLE: &str = "Hoarder panel";
 
 /// Deliver an external event to the app. Called on the hotkey and socket
 /// threads, so it must not touch UI state directly.
@@ -231,7 +235,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
 /// them (the socket server). Set once the event loop is up.
 static UI: OnceLock<(mpsc::Sender<Event>, egui::Context)> = OnceLock::new();
 
-/// `dispatch` from the socket server (`hoarder show`). Settings needs no
+/// `dispatch` from the socket server (`pluck show`). Settings needs no
 /// panel, so it works before the event loop is up too.
 pub fn dispatch_external(event: Event) -> ipc::Response {
     match UI.get() {
@@ -247,13 +251,13 @@ pub fn dispatch_external(event: Event) -> ipc::Response {
     }
 }
 
-/// Open the Settings window: `hoarder settings` as its own detached
+/// Open the Settings window: `pluck settings` as its own detached
 /// process (a Regular app with a Dock icon, decision 2). A second one
 /// brings the open window forward instead (`settings_app::run`).
 pub fn open_settings() {
     match launchagent::spawn_detached(&["settings"]) {
-        Ok(pid) => eprintln!("hoarder: settings: opened (pid {pid})"),
-        Err(e) => eprintln!("hoarder: settings: could not open: {e}"),
+        Ok(pid) => say!("settings: opened (pid {pid})"),
+        Err(e) => say!("settings: could not open: {e}"),
     }
 }
 
@@ -267,8 +271,8 @@ pub fn reload_config() {
     let old = config::get();
     let new = config::reload();
     let changed = config::changed_fields(&old, &new);
-    eprintln!(
-        "hoarder: config reloaded ({})",
+    say!(
+        "config reloaded ({})",
         if changed.is_empty() {
             "no changes".to_string()
         } else {
@@ -295,7 +299,7 @@ pub fn reload_config() {
     }
 }
 
-/// Whether the show hotkey is registered, for `hoarder status`.
+/// Whether the show hotkey is registered, for `pluck status`.
 static HOTKEYS_OK: AtomicBool = AtomicBool::new(false);
 
 pub fn hotkeys_ok() -> bool {
@@ -305,7 +309,7 @@ pub fn hotkeys_ok() -> bool {
 /// Log any panic with its location and a backtrace, then abort. A
 /// half-dead process (a panicked capture thread, a poisoned lock) would
 /// keep showing stale history; a clean abort lets launchd's KeepAlive
-/// restart Hoarder with its data intact. Release builds also set
+/// restart Pluck with its data intact. Release builds also set
 /// `panic = "abort"`, so nothing unwinds past this hook.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -320,8 +324,8 @@ fn install_panic_hook() {
             .map(|l| l.to_string())
             .unwrap_or_else(|| "unknown location".into());
         let thread = std::thread::current();
-        eprintln!(
-            "hoarder: panic: {msg} at {at} (thread {})",
+        say!(
+            "panic: {msg} at {at} (thread {})",
             thread.name().unwrap_or("unnamed")
         );
         eprintln!("{}", std::backtrace::Backtrace::force_capture());
@@ -330,10 +334,10 @@ fn install_panic_hook() {
     }));
 }
 
-/// Single-instance guard. Two copies of Hoarder would both watch the
+/// Single-instance guard. Two copies of Pluck would both watch the
 /// clipboard, both hold a history in memory, and fight over the global
 /// hotkeys (the second one's registrations silently fail). Lock a file
-/// under ~/.hoarder/ for the lifetime of the process; the OS releases it
+/// under ~/.pluck/ for the lifetime of the process; the OS releases it
 /// when we exit, however we exit (`_exit` included).
 ///
 /// With `wait`, block until the other instance releases the lock instead
@@ -343,13 +347,13 @@ fn acquire_instance_lock(wait: bool) -> bool {
     use std::sync::OnceLock;
     static LOCK: OnceLock<File> = OnceLock::new();
 
-    let Some(path) = paths::file("hoarder.lock") else {
+    let Some(path) = paths::file(brand::LOCK_FILE) else {
         return true; // no home dir — nothing to lock against, let it run
     };
     let file = match File::create(&path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("hoarder: could not open {}: {e}", path.display());
+            say!("could not open {}: {e}", path.display());
             return true;
         }
     };
@@ -359,22 +363,22 @@ fn acquire_instance_lock(wait: bool) -> bool {
             true
         }
         Err(TryLockError::WouldBlock) if wait => {
-            eprintln!("hoarder: another instance is running; standing by until it exits");
+            say!("another instance is running; standing by until it exits");
             match file.lock() {
                 Ok(()) => {
-                    eprintln!("hoarder: the other instance exited; taking over");
+                    say!("the other instance exited; taking over");
                     let _ = LOCK.set(file);
                     true
                 }
                 Err(e) => {
-                    eprintln!("hoarder: waiting for the instance lock failed ({e})");
+                    say!("waiting for the instance lock failed ({e})");
                     false
                 }
             }
         }
         Err(TryLockError::WouldBlock) => false,
         Err(TryLockError::Error(e)) => {
-            eprintln!("hoarder: instance lock failed ({e}); continuing");
+            say!("instance lock failed ({e}); continuing");
             true
         }
     }
@@ -438,7 +442,7 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
 impl Hotkeys {
     fn new() -> Self {
         if store::isolated() {
-            eprintln!("hoarder: {} is set; no global hotkeys", store::ISOLATED_ENV);
+            say!("{} is set; no global hotkeys", brand::ISOLATED_ENV);
             return Hotkeys {
                 manager: None,
                 registered: Vec::new(),
@@ -447,8 +451,8 @@ impl Hotkeys {
         let manager = match GlobalHotKeyManager::new() {
             Ok(m) => Some(m),
             Err(e) => {
-                // Keep running: `hoarder show` still opens the panel.
-                eprintln!("hoarder: FAILED to create global hotkey manager: {e}");
+                // Keep running: `pluck show` still opens the panel.
+                say!("FAILED to create global hotkey manager: {e}");
                 None
             }
         };
@@ -467,8 +471,8 @@ impl Hotkeys {
         };
         for (hotkey, accel) in self.registered.drain(..) {
             match manager.unregister(hotkey) {
-                Ok(()) => eprintln!("hoarder: unregistered global shortcut {accel}"),
-                Err(e) => eprintln!("hoarder: FAILED to unregister global shortcut {accel}: {e}"),
+                Ok(()) => say!("unregistered global shortcut {accel}"),
+                Err(e) => say!("FAILED to unregister global shortcut {accel}: {e}"),
             }
         }
         let mut table: Vec<(u32, Event)> = Vec::new();
@@ -476,12 +480,12 @@ impl Hotkeys {
             let (hotkey, accel) = match HotKey::from_str(&accel) {
                 Ok(h) => (h, accel),
                 Err(e) => {
-                    eprintln!("hoarder: FAILED to parse hotkey {accel:?}: {e}");
+                    say!("FAILED to parse hotkey {accel:?}: {e}");
                     if event != Event::Toggle {
                         continue;
                     }
                     let fallback = normalize_accel(&config::Config::default().toggle_hotkey);
-                    eprintln!("hoarder: falling back to {fallback}");
+                    say!("falling back to {fallback}");
                     match HotKey::from_str(&fallback) {
                         Ok(h) => (h, fallback),
                         Err(_) => continue,
@@ -490,11 +494,11 @@ impl Hotkeys {
             };
             match manager.register(hotkey) {
                 Ok(()) => {
-                    eprintln!("hoarder: registered global shortcut {accel}");
+                    say!("registered global shortcut {accel}");
                     table.push((hotkey.id(), event));
                     self.registered.push((hotkey, accel));
                 }
-                Err(e) => eprintln!("hoarder: FAILED to register global shortcut {accel}: {e}"),
+                Err(e) => say!("FAILED to register global shortcut {accel}: {e}"),
             }
         }
         HOTKEYS_OK.store(
@@ -531,7 +535,7 @@ fn init_hotkeys(cfg: &config::Config) {
                 let (Some(event), Some((tx, ctx))) = (event, UI.get()) else {
                     continue;
                 };
-                eprintln!("hoarder: hotkey {event:?}");
+                say!("hotkey {event:?}");
                 dispatch(tx, ctx, event);
             }
         })
@@ -542,18 +546,18 @@ fn init_hotkeys(cfg: &config::Config) {
 /// and a hotkey edit in Settings. Safe from any thread.
 pub fn reload_hotkeys() {
     let cfg = config::get();
-    eprintln!("hoarder: re-registering global hotkeys");
+    say!("re-registering global hotkeys");
     platform::on_main_thread(move || {
         HOTKEYS.with(|h| match h.borrow_mut().as_mut() {
             Some(hotkeys) => hotkeys.apply(&cfg),
-            None => eprintln!("hoarder: hotkeys are not set up yet; nothing to re-register"),
+            None => say!("hotkeys are not set up yet; nothing to re-register"),
         });
     });
 }
 
 /// Terminate the process unconditionally.
 pub fn quit_now() -> ! {
-    eprintln!("hoarder: quit_now");
+    say!("quit_now");
     launchagent::before_quit();
     log::flush();
     platform::exit_now()
