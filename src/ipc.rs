@@ -44,12 +44,20 @@ pub enum Request {
     /// Re-read config.json and apply it (theme, panel size, capture
     /// settings; hotkeys are re-registered when they changed).
     Reload,
+    /// Move every Secret value still under the pre-3.0 keychain service
+    /// (`store::migrate_secrets`); may raise a Keychain prompt per value.
+    MigrateSecrets,
     Quit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Ok,
+    /// `MigrateSecrets`: values moved now, values still under an old service.
+    Secrets {
+        moved: usize,
+        remaining: usize,
+    },
     Item(WireItem),
     Items(Vec<WireItem>),
     Status {
@@ -276,6 +284,10 @@ fn handle(req: Request) -> Response {
             crate::reload_config();
             Response::Ok
         }
+        Request::MigrateSecrets => {
+            let (moved, remaining) = store::migrate_secrets();
+            Response::Secrets { moved, remaining }
+        }
         // Answered (and flushed) by the connection handler before exiting.
         Request::Quit => Response::Ok,
     }
@@ -429,6 +441,13 @@ mod imp {
 
     /// Client side: send `req` to the running daemon and wait for its answer.
     pub fn request(req: &Request) -> Result<Response, String> {
+        request_timeout(req, IO_TIMEOUT)
+    }
+
+    /// `request` with its own wait for the answer, for a request the
+    /// daemon may answer only after a person acts (`MigrateSecrets` waits
+    /// on Keychain prompts).
+    pub fn request_timeout(req: &Request, timeout: Duration) -> Result<Response, String> {
         let path = socket_path().ok_or("no data directory")?;
         let stream = match UnixStream::connect(&path) {
             Ok(s) => s,
@@ -449,7 +468,7 @@ mod imp {
             }
         };
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(timeout));
         let mut body = serde_json::to_vec(req).map_err(|e| format!("encode request: {e}"))?;
         body.push(b'\n');
         let mut w = &stream;
@@ -480,7 +499,11 @@ mod imp {
         say!("ipc: the command line is unsupported on this platform");
     }
 
-    pub fn request(_req: &Request) -> Result<Response, String> {
+    pub fn request(req: &Request) -> Result<Response, String> {
+        request_timeout(req, IO_TIMEOUT)
+    }
+
+    pub fn request_timeout(_req: &Request, _timeout: Duration) -> Result<Response, String> {
         Err(format!(
             "the {} command line is unsupported on this platform",
             crate::brand::CLI
@@ -488,7 +511,7 @@ mod imp {
     }
 }
 
-pub use imp::{request, serve};
+pub use imp::{request, request_timeout, serve};
 
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const DAEMON_NOT_RUNNING: &str = concat!(
@@ -510,6 +533,7 @@ fn request_name(req: &Request) -> &'static str {
         Request::Clear => "clear",
         Request::Status => "status",
         Request::Reload => "reload",
+        Request::MigrateSecrets => "migrate secrets",
         Request::Quit => "quit",
     }
 }
@@ -568,6 +592,7 @@ mod tests {
             Request::Clear,
             Request::Status,
             Request::Reload,
+            Request::MigrateSecrets,
             Request::Quit,
         ] {
             round_trip(&req);

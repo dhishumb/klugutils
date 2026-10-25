@@ -414,18 +414,25 @@ time.
 ## Coming from Hoarder
 
 Pluck is Hoarder renamed (3.0.0). `scripts/install.sh` stops Hoarder and
-removes its LaunchAgent and `~/.local/bin/hoarder`; the first start of
-the Pluck daemon copies `~/.hoarder` into `~/.pluck` — the encryption
-key, history and pins, image blobs, secret labels and settings — and
-writes `~/.hoarder/MIGRATED-TO-PLUCK`. What changes for you:
+removes its LaunchAgent, login item and `hoarder` command; the first
+start of the Pluck daemon copies `~/.hoarder` into `~/.pluck` — the
+encryption key, history and pins, image blobs, secret labels and
+settings — and writes `~/.hoarder/MIGRATED-TO-PLUCK`. The installer
+then removes what is left of Hoarder (3.2.0+): the app, `~/.hoarder`,
+the Keychain entries, the `hoarder-codesign` certificate. What changes
+for you:
 
 - the command is `pluck`, the data directory `~/.pluck`, the log
   `~/.pluck/pluck.log`, the app `Pluck.app`;
 - macOS asks for Accessibility again (new bundle id,
   `com.dhishumb.pluck`); until you allow it, picks go to the clipboard;
 - each Secret's value moves from the `Hoarder` to the `Pluck` keychain
-  service the first time you paste it (there may be one Keychain prompt
-  per secret);
-- `~/.hoarder` and `/Applications/Hoarder.app` are left in place and no
-  longer used; delete them yourself or with `scripts/uninstall.sh
-  --purge`. The migration does not run again once the marker exists.
+  service when the installer runs `pluck migrate` (there may be one
+  Keychain prompt per secret; click *Always Allow*). A secret whose
+  prompt you dismiss stays under the old service, is still readable, and
+  moves the first time you paste it or run `pluck migrate` again;
+- nothing of Hoarder is deleted until its data has been carried over:
+  `~/.hoarder` stays while the marker is missing or names a skipped
+  file, the old Keychain entries while a secret still points at them.
+  The installer says what it kept; `./scripts/install.sh --upgrade`
+  later finishes the removal. `PLUCK_KEEP_HOARDER=1` keeps all of it.

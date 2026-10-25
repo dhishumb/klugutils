@@ -93,14 +93,24 @@ first; `--yes` skips the question). `./scripts/make-dmg.sh` packs
 
 ### Migrating from Hoarder
 
-`install.sh` stops Hoarder (its `Hoarder` LaunchAgent and `hoarder`
-process), removes its plist and `~/.local/bin/hoarder`, and leaves
-`/Applications/Hoarder.app` and `~/.hoarder` alone. The first time the
-Pluck daemon starts it copies `~/.hoarder` into `~/.pluck`: the key,
-history and pins, image blobs, secret labels and settings. Secret
-values move from the `Hoarder` to the `Pluck` keychain service one by
-one, the first time you paste each. `~/.hoarder/MIGRATED-TO-PLUCK`
-records what moved; `~/.hoarder` is never read again. Details in the
+`install.sh` (either mode) removes a Hoarder install completely, in two
+steps. Before the daemon starts it stops Hoarder, unloads its
+LaunchAgents (`Hoarder`, `com.dhishumb.hoarder`), removes the 1.x login
+item and every copy of `hoarder` (`~/.local/bin`, `/usr/local/bin`,
+`~/.cargo/bin`). The first time the Pluck daemon starts it copies
+`~/.hoarder` into `~/.pluck`: the key, history and pins, image blobs,
+secret labels and settings (a 1.0-era `~/Library/Application
+Support/Hoarder` is copied to `~/.hoarder` first). Then the installer
+runs `pluck migrate`, which moves the Secret values from the `Hoarder`
+to the `Pluck` keychain service (macOS may ask once per secret), and
+deletes `Hoarder.app`, `~/.hoarder`, the Application Support folder,
+the old keychain entries, the `hoarder-codesign` certificate, the old
+Accessibility grant and macOS's caches for the old bundle id. The data
+goes only when `~/.hoarder/MIGRATED-TO-PLUCK` says nothing was skipped,
+the keychain entries only when no secret still points at them;
+otherwise the installer says what it kept and a later `install.sh
+--upgrade` finishes the job. `PLUCK_KEEP_HOARDER=1` stops Hoarder but
+deletes nothing. Details in the
 [changelog](CHANGELOG.md#migrating-from-hoarder).
 
 ## Command line

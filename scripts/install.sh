@@ -8,15 +8,23 @@
 #
 #   default   Full install — build (or reuse) the release binary, build
 #             and sign /Applications/Pluck.app, link ~/.local/bin/pluck to
-#             the binary inside it, retire a pre-3.0 Hoarder install,
-#             install and start the LaunchAgent (pluck daemon install),
-#             check that the daemon answers, print the first-run notes.
-#             Safe to re-run.
+#             the binary inside it, install and start the LaunchAgent
+#             (pluck daemon install), check that the daemon answers, print
+#             the first-run notes. Safe to re-run.
 #
 #   --upgrade The same without the first-run notes; a daemon already
 #             supervised by launchd is restarted on the new build
 #             (pluck daemon restart; PLUCK_NO_RELAUNCH=1 leaves it on the
 #             old build until you restart it). Use this after a `git pull`.
+#
+# Both modes remove a pre-3.0 Hoarder install completely (scripts/
+# hoarder-lib.sh lists what 1.0 … 2.9 left behind): it is stopped and its
+# LaunchAgent, login item and CLI go before the daemon starts; once the
+# Pluck daemon has copied ~/.hoarder into ~/.pluck and `pluck migrate` has
+# moved the Secret values to the "Pluck" keychain service, Hoarder.app,
+# ~/.hoarder, the old Keychain entries, the "hoarder-codesign" certificate
+# and macOS's caches for the old bundle id are deleted. Nothing of the
+# data goes until the migration marker says it all moved.
 #
 # Sources for the binary (checked in order):
 #
@@ -32,6 +40,8 @@
 #   PLUCK_SKIP_CODESIGN=1   ./scripts/install.sh   # don't create/use the local
 #                                                  # signing cert (see codesign-lib.sh)
 #   PLUCK_NO_RELAUNCH=1     ./scripts/install.sh --upgrade   # keep the old one running
+#   PLUCK_KEEP_HOARDER=1    ./scripts/install.sh   # stop Hoarder but delete none of
+#                                                  # its files, data, keychain items
 #
 # On macOS the .app is signed with a local self-signed certificate
 # ("pluck-codesign"; created on first run with one password prompt) so
@@ -47,7 +57,7 @@ for arg in "$@"; do
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
         -h|--help)
-            sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -62,12 +72,6 @@ APP_NAME="Pluck"
 CLI="pluck"
 AGENT_LABEL="com.dhishumb.pluck"
 DATA_DIR="$HOME/.pluck"
-# The pre-3.0 install, retired below (its data dir is left for the daemon
-# to migrate from, and kept).
-OLD_NAME="Hoarder"
-OLD_CLI="hoarder"
-OLD_LABEL="Hoarder"
-OLD_DATA_DIR="$HOME/.hoarder"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -86,6 +90,10 @@ bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
+
+# The pre-3.0 install (OLD_* names, hoarder_* functions).
+# shellcheck source=scripts/hoarder-lib.sh
+source "$REPO_ROOT/scripts/hoarder-lib.sh"
 
 # 1. Locate or build the binary.
 SOURCE_BIN=""
@@ -165,38 +173,18 @@ if resolved="$(command -v "$CLI" 2>/dev/null)" && [[ -n "$resolved" ]] \
     warn "Put $BIN_DIR earlier in PATH, or remove the other copy."
 fi
 
-# 4. Retire a pre-3.0 Hoarder: its LaunchAgent (KeepAlive would restart
-#    it), its process, its plist and its CLI. /Applications/Hoarder.app and
-#    ~/.hoarder stay: the data is migrated by the Pluck daemon on its first
-#    start, and the old bundle is a fallback (scripts/uninstall.sh --purge
-#    removes both).
-retire_old_app() {
-    if [[ "$IS_MAC" != "1" ]]; then return; fi
-    local did=0
-    if launchctl bootout "gui/$UID_NUM/$OLD_LABEL" >/dev/null 2>&1; then
-        info "unloaded the $OLD_NAME LaunchAgent"; did=1
-    fi
-    if pgrep -x "$OLD_CLI" >/dev/null 2>&1; then
-        info "stopping the running ${OLD_NAME}…"
-        pkill -TERM -x "$OLD_CLI" 2>/dev/null || true
-        for _ in $(seq 1 20); do
-            pgrep -x "$OLD_CLI" >/dev/null 2>&1 || break
-            sleep 0.25
-        done
-        pkill -KILL -x "$OLD_CLI" 2>/dev/null || true
-        did=1
-    fi
-    local f
-    for f in "$HOME/Library/LaunchAgents/${OLD_LABEL}.plist" "$BIN_DIR/$OLD_CLI"; do
-        if [[ -e "$f" || -L "$f" ]]; then
-            rm -f "$f" && info "removed $f"; did=1
-        fi
-    done
-    if [[ "$did" == "1" ]]; then
-        ok "retired $OLD_NAME (kept /Applications/${OLD_NAME}.app and $OLD_DATA_DIR)"
-    fi
-}
-retire_old_app
+# 4. Retire a pre-3.0 Hoarder before the daemon starts: unload its
+#    LaunchAgents (KeepAlive would restart it), stop it, remove the plists,
+#    the 1.x login item and every copy of its CLI. A 1.0-era data folder
+#    is copied to ~/.hoarder so the daemon's migration sees it. The rest
+#    (app, data, keychain, certificate) goes in step 7, after the
+#    migration has run.
+if hoarder_present; then
+    info "retiring the ${OLD_NAME} install…"
+    hoarder_stop
+    hoarder_remove_cli
+    hoarder_seed_data_dir
+fi
 
 # 5. The daemon: install the LaunchAgent (writes
 #    ~/Library/LaunchAgents/com.dhishumb.pluck.plist and loads it; KeepAlive
@@ -241,6 +229,53 @@ check_daemon() {
 DAEMON_OK=0
 if start_daemon && check_daemon; then DAEMON_OK=1; fi
 
+# 7. Delete what is left of Hoarder, now that the daemon has had its first
+#    start (the ~/.hoarder → ~/.pluck copy runs then). Secret values are
+#    moved to the "Pluck" keychain service first (`pluck migrate`; macOS
+#    may ask once per Secret whether Pluck may read the old entry). The
+#    data dir goes only when the marker says nothing was skipped, the old
+#    keychain entries only when no Secret still points at them.
+HOARDER_LEFT=""
+retire_old_leftovers() {
+    if [[ "$IS_MAC" != "1" ]] || ! hoarder_present; then return 0; fi
+    if [[ -n "${PLUCK_KEEP_HOARDER:-}" ]]; then
+        info "PLUCK_KEEP_HOARDER=1 — ${OLD_NAME}'s files, data and keychain entries kept"
+        return 0
+    fi
+    if [[ "$DAEMON_OK" != "1" ]]; then
+        HOARDER_LEFT="the daemon did not start, so nothing of ${OLD_NAME} was deleted yet"
+        return 0
+    fi
+    local remaining=0 out
+    if out="$("$CLI_BIN" migrate 2>&1)"; then
+        remaining="$(printf '%s\n' "$out" | awk '/^remaining/ {print $2}')"
+        local moved; moved="$(printf '%s\n' "$out" | awk '/^moved/ {print $2}')"
+        if [[ "${moved:-0}" -gt 0 ]]; then ok "moved $moved Secret value(s) to the \"${APP_NAME}\" keychain service"; fi
+    else
+        warn "$CLI migrate failed: $out"
+        remaining=unknown
+    fi
+    hoarder_remove_app
+    if hoarder_migration_complete; then
+        hoarder_remove_data
+    else
+        HOARDER_LEFT="$OLD_DATA_DIR kept: the migration has not run or skipped a file (see $OLD_MARKER)"
+    fi
+    if [[ "$remaining" == "0" ]]; then
+        hoarder_purge_keychain
+    else
+        HOARDER_LEFT="${HOARDER_LEFT:+$HOARDER_LEFT; }$remaining Secret value(s) still under the \"$OLD_KEYCHAIN_SERVICE\" keychain service (run: $CLI migrate)"
+    fi
+    hoarder_remove_cert
+    if [[ -z "$HOARDER_LEFT" ]] && ! hoarder_present; then
+        ok "${OLD_NAME} is gone"
+    elif [[ -n "$HOARDER_LEFT" ]]; then
+        warn "${OLD_NAME}: $HOARDER_LEFT"
+        warn "re-run ./scripts/install.sh --upgrade afterwards to finish removing it"
+    fi
+}
+retire_old_leftovers
+
 path_hint() {
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -265,12 +300,14 @@ bold "${APP_NAME} installed."
 path_hint
 
 MIGRATED=""
-if [[ -f "$OLD_DATA_DIR/MIGRATED-TO-PLUCK" ]]; then
+if [[ -n "$HOARDER_LEFT" ]]; then
     MIGRATED="
-From ${OLD_NAME}: history, pins, secrets and settings were copied from
-$OLD_DATA_DIR into $DATA_DIR (see $OLD_DATA_DIR/MIGRATED-TO-PLUCK). Each
-secret's value moves to the \"${APP_NAME}\" keychain service the first time
-you paste it; macOS may ask once whether ${APP_NAME} may read the old entry.
+From ${OLD_NAME}: $HOARDER_LEFT.
+"
+elif grep -q "^migrate:" "$DATA_DIR/pluck.log" 2>/dev/null; then
+    MIGRATED="
+From ${OLD_NAME}: history, pins, secrets and settings were carried over
+into $DATA_DIR and the ${OLD_NAME} install was removed.
 "
 fi
 

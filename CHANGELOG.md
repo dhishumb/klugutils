@@ -1,5 +1,33 @@
 # Changelog
 
+## v3.2.0 — 2026-10-25
+
+The installer now removes a Hoarder install completely, so a machine
+that still runs Hoarder ends up with only Pluck.
+
+- **`install.sh` deletes Hoarder once its data is over.** Before the
+  daemon starts it stops Hoarder, unloads both LaunchAgent labels it
+  ever used (`Hoarder`, `com.dhishumb.hoarder`), removes the 1.x login
+  item and every copy of `hoarder` (`~/.local/bin`, `/usr/local/bin`,
+  `~/.cargo/bin`), and copies a 1.0-era `~/Library/Application
+  Support/Hoarder` to `~/.hoarder` so the migration sees it. After the
+  daemon's first start (which copies `~/.hoarder` into `~/.pluck`) it
+  runs `pluck migrate` and deletes `Hoarder.app`, `~/.hoarder`, the
+  Application Support folder, the `Hoarder` keychain entries, the
+  `hoarder-codesign` certificate, the old Accessibility grant and the
+  caches macOS kept for the old bundle id. `~/.hoarder` goes only when
+  `MIGRATED-TO-PLUCK` says nothing was skipped, the keychain entries
+  only when no secret still points at them; what it kept is printed,
+  and a later `install.sh --upgrade` finishes. `PLUCK_KEEP_HOARDER=1`
+  deletes nothing. The same list is in `scripts/hoarder-lib.sh`, which
+  `uninstall.sh` uses too (`--purge` now also removes the Application
+  Support folder and the old certificate).
+- **`pluck migrate`.** Moves every Secret value still under the
+  `Hoarder` keychain service to `Pluck`'s now, instead of one by one as
+  they are pasted; prints `moved N` and `remaining N`. macOS may ask once
+  per secret; a dismissed prompt leaves that secret under the old
+  service, still readable.
+
 ## v3.1.2 — 2026-10-24
 
 - **No kind mark on panel rows.** Rows no longer start with `¶`, `▣` or

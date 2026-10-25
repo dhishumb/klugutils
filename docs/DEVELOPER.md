@@ -223,8 +223,9 @@ machine builds its own binary).
 
 | Script            | Role                                                                                 |
 | ----------------- | ------------------------------------------------------------------------------------ |
-| `install.sh`      | Build → `/Applications/Pluck.app` (signed) → `~/.local/bin/pluck` symlink → smoke test → retire Pluck (bootout `Pluck`, `pkill -x pluck`, remove its plist and CLI; keep its app and data) → `pluck daemon install` + `start` → wait ≤ 10 s for `pluck status` = running → first-run notes. `--upgrade`: `pluck daemon restart` instead of install, no notes. |
-| `uninstall.sh`    | Bootout + stop + remove the plist, the symlink, the app; `--purge` (asks unless `--yes`) also `~/.pluck`, `~/.pluck`, `/Applications/Pluck.app` and the `Pluck` / `Pluck` keychain items. |
+| `install.sh`      | Build → `/Applications/Pluck.app` (signed) → `~/.local/bin/pluck` symlink → smoke test → retire Hoarder (`hoarder_stop`, `hoarder_remove_cli`, `hoarder_seed_data_dir`) → `pluck daemon install` + `start` → wait ≤ 10 s for `pluck status` = running → `pluck migrate` and the rest of the Hoarder removal (app, data if the marker is clean, keychain entries if nothing remains, certificate) → first-run notes. `--upgrade`: `pluck daemon restart` instead of install, no notes. |
+| `uninstall.sh`    | Bootout + stop + remove the plist, the symlink, the app (Pluck and any Hoarder); `--purge` (asks unless `--yes`) also `~/.pluck`, `~/.hoarder`, the Application Support folder, the `Pluck` / `Hoarder` keychain items and the `hoarder-codesign` certificate. |
+| `hoarder-lib.sh`  | Sourced by both: every path, label, service and certificate a 1.0 … 2.9 Hoarder left behind, and the `hoarder_*` functions that remove them (`hoarder_migration_complete` guards the data). |
 | `bundle-app.sh`   | `dist/Pluck.app` (executable `pluck`, bundle id `com.dhishumb.pluck`, `LSUIElement=true`); `--install` copies to `/Applications`. |
 | `make-dmg.sh`     | `dist/Pluck-<v>.dmg` for a Mac that won't build from source.                         |
 | `codesign-lib.sh` | Sourced by the above. Creates/uses the self-signed cert `pluck-codesign` (3.1.0+; builds up to 3.0.0 used `hoarder-codesign`). The app's identity is bundle id + cert, so changing the cert re-prompts for Accessibility and Keychain once. |
@@ -638,10 +639,14 @@ keychain is manual:
 - Verify `~/.pluck/items.json` is binary (`xxd` shows `HRDR1\0`)
 - Migration on a machine with Hoarder: `scripts/install.sh`, then
   `pluck status` (running, the old item and secret counts), `pluck ls |
-  wc -l`, `launchctl list | grep -i hoarder` and `pgrep -x hoarder`
-  empty, `~/.hoarder/MIGRATED-TO-PLUCK` present, the log's `migrate:`
-  line; paste a migrated secret and look for `secret #N: moved from
-  keychain service "Hoarder" to "Pluck"`
+  wc -l`, the log's `migrate:` line and one `secret #N: moved from
+  keychain service "Hoarder" to "Pluck"` per secret; afterwards
+  `launchctl list | grep -i hoarder`, `pgrep -x hoarder`, `ls -d
+  ~/.hoarder /Applications/Hoarder.app`, `security find-generic-password
+  -s Hoarder` and `security find-certificate -c hoarder-codesign` all
+  come back empty. With a dismissed Keychain prompt the installer keeps
+  the old entries and says so; `pluck migrate` + `install.sh --upgrade`
+  finish it.
 - `grep -c <known-text>` in `~/.pluck/*.json` returns 0
 
 `cargo test -- --ignored` (macOS, needs the GUI session) runs

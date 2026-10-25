@@ -59,6 +59,11 @@ const USAGE_ROWS: &[(&str, &str)] = &[
         "status",
         "is the daemon running? pid, uptime, counts, agent",
     ),
+    (
+        "migrate",
+        "move Secret values still under the {legacy} keychain",
+    ),
+    ("", "service to {app}'s now (the installer runs this)"),
     ("--version | --help", ""),
 ];
 
@@ -89,7 +94,9 @@ pub fn usage() -> String {
         } else {
             first(args)
         };
-        let what = what.replace("{app}", APP_NAME);
+        let what = what
+            .replace("{app}", APP_NAME)
+            .replace("{legacy}", crate::brand::legacy::APP_NAME);
         let line = format!("  {col:<width$}  {what}");
         out.push_str(line.trim_end());
         out.push('\n');
@@ -208,6 +215,8 @@ pub enum Command {
     Clear,
     Show,
     Status,
+    /// `store::migrate_secrets` in the daemon.
+    Migrate,
     Version,
     Help,
 }
@@ -287,6 +296,7 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         "clear" => no_args(Command::Clear),
         "show" => no_args(Command::Show),
         "status" => no_args(Command::Status),
+        "migrate" => no_args(Command::Migrate),
         "copy" => {
             let mut image = false;
             let mut files = Vec::new();
@@ -427,6 +437,14 @@ pub fn run(cmd: Command) -> i32 {
         Command::Clear => expect_ok(Request::Clear),
         Command::Show => expect_ok(Request::Show),
         Command::Status => status(),
+        Command::Migrate => match migrate() {
+            Ok(Response::Secrets { moved, remaining }) => {
+                println!("moved {moved}");
+                println!("remaining {remaining}");
+                Ok(())
+            }
+            other => Err(failure(other)),
+        },
     };
     match result {
         Ok(()) => 0,
@@ -436,6 +454,20 @@ pub fn run(cmd: Command) -> i32 {
         }
     }
 }
+
+/// `MigrateSecrets`, waiting long enough for someone to answer the
+/// Keychain prompts each move can raise (the default wait is 30 s).
+fn migrate() -> Result<Response, String> {
+    say!(
+        "moving Secret values from the {:?} to the {:?} keychain service; \
+         answer any Keychain prompt with Always Allow",
+        crate::brand::legacy::KEYCHAIN_SERVICE,
+        crate::brand::KEYCHAIN_SERVICE
+    );
+    ipc::request_timeout(&Request::MigrateSecrets, MIGRATE_TIMEOUT)
+}
+
+const MIGRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The error text for anything but the expected response.
 fn failure(r: Result<Response, String>) -> String {
@@ -964,6 +996,7 @@ mod tests {
         assert_eq!(p(&["clear"]), Ok(Command::Clear));
         assert_eq!(p(&["show"]), Ok(Command::Show));
         assert_eq!(p(&["status"]), Ok(Command::Status));
+        assert_eq!(p(&["migrate"]), Ok(Command::Migrate));
         assert_eq!(p(&["--version"]), Ok(Command::Version));
         assert_eq!(p(&["-h"]), Ok(Command::Help));
     }

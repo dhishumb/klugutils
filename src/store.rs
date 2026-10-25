@@ -1002,6 +1002,35 @@ pub fn fetch_secret(r: &SecretRef) -> Result<String, String> {
     Ok(value)
 }
 
+/// Move every Secret value still under a pre-3.0 keychain service now,
+/// instead of waiting for each to be pasted (`fetch_secret`). For the
+/// installer, which deletes the old service's entries once nothing refers
+/// to them. Returns (moved, still under an old service). Each move can
+/// raise a Keychain prompt, so this runs only on request, never at
+/// startup.
+pub fn migrate_secrets() -> (usize, usize) {
+    let legacy: Vec<SecretRef> = snapshot()
+        .secrets
+        .into_iter()
+        .filter(|r| r.service.is_some())
+        .collect();
+    let mut moved = 0;
+    for r in &legacy {
+        if let Err(e) = fetch_secret(r) {
+            say!("secret #{}: not moved: {e}", r.id);
+        }
+    }
+    let remaining = snapshot()
+        .secrets
+        .iter()
+        .filter(|r| r.service.is_some())
+        .count();
+    if remaining < legacy.len() {
+        moved = legacy.len() - remaining;
+    }
+    (moved, remaining)
+}
+
 /// Result of `settle_secret_move`.
 #[derive(Debug, PartialEq, Eq)]
 enum Move {
