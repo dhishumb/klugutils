@@ -301,6 +301,25 @@ or with no buffer open) opens the same picker, and `kludge debug vscode
 or a session runs, `F5` says so on the status line; `S-F5` (or `<leader>
 d s`) ends it.
 
+**Run without debugging: `r` in the picker.** `Enter` (or `F5`, or the
+row's digit) debugs the entry; `r` runs it as a plain process instead -
+no adapter, no breakpoints - with the same `${..}` substitution, the
+same `pre_launch`, `cwd` and env (your profile's `[env]`, then the
+entry's `env`). What runs: Python `<interpreter> <program> args` (`-m
+module` / `-c code`; the interpreter is the entry's `python`, else the
+one debugpy would use, else `python3`; `PYTHONUNBUFFERED=1` is set
+unless you set it, so the logs arrive as they are printed), Node `node`
+(or `runtimeExecutable` with its `runtimeArgs`; a `node-terminal`
+`command` under `sh -c`), Go `go run <program>` (`mode = "test"`: `go
+test`, `"exec"`: the binary), everything else the `program` itself. The
+command line, its stdout / stderr (stderr red) and `exited N in 1.2s`
+land in the debug panel's console, which opens; the panel title reads
+`run: <name>`, then `run: <name> exited N`. Nothing is connected to its
+stdin. `S-F5` / `<leader> d s` kills it (and what it started),
+`<leader> d r` runs it again (killing it first when it still runs). A
+run and a debug session never overlap: `F5` while a run is going says
+so; an attach entry has nothing to run.
+
 The VS Code type picks the adapter: `debugpy` / `python` -> debugpy,
 `node` / `pwa-node` -> js-debug, `go` -> delve, `lldb` (CodeLLDB) ->
 codelldb, `lldb-dap` / `cppdbg` -> lldb-dap. Keys kludge does not know

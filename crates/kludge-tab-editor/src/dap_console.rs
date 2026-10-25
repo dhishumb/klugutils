@@ -561,6 +561,10 @@ impl EditorTab {
     /// keys too (dropped under `DAP_TITLE_FULL_WIDTH`).
     pub(crate) fn dap_panel_title_at(&self, focused: bool, width: u16) -> String {
         let base = match &self.dap_state {
+            // A run (picker `r`): `run: <name>`, then how it ended.
+            DapState::Idle if self.dap_run_title.is_some() => {
+                format!("debug | {}", self.dap_run_title.as_deref().unwrap_or_default())
+            }
             DapState::Idle => "debug | idle".to_string(),
             DapState::Initializing if self.dap_attaching() => "debug | attaching...".to_string(),
             DapState::Initializing => "debug | initializing".to_string(),
@@ -606,6 +610,9 @@ impl EditorTab {
     fn dap_state_short(&self) -> String {
         let at = |line: &Option<u32>| line.map(|l| format!(" :{l}")).unwrap_or_default();
         match &self.dap_state {
+            DapState::Idle if self.dap_run_title.is_some() => {
+                self.dap_run_title.clone().unwrap_or_default()
+            }
             DapState::Idle => "idle".into(),
             DapState::Initializing if self.dap_attaching() => "attaching...".into(),
             DapState::Initializing => "initializing".into(),

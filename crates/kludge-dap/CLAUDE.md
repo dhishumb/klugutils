@@ -307,6 +307,50 @@ adapter's message. `Variable::evaluate_name` is the `variables`
 answer's `evaluateName` (empty is `None`) - what the editor's `a`
 watches.
 
+## Run without the debugger (`run.rs`)
+
+The editor's picker `r` (VS Code's "Run Without Debugging").
+`run_command(&LaunchConfig) -> Result<RunSpec, String>` (pure but for
+debugpy's interpreter probe; `run_command_with` takes that lookup for
+tests) maps an entry to `RunSpec { program, args, cwd, env, pre_launch
+}`; `cwd` and `pre_launch` pass through. `env` = `extra_env` (the
+session's child env) then the entry's `env` sorted by key (later wins;
+an empty value unsets, `server::apply_env`).
+
+| adapter | command |
+| --- | --- |
+| request `attach` | `Err("an attach has nothing to run")` |
+| `debugpy` | `<python> <program> args` / `-m <module> args` / `-c <code>`; `<python>` = `[launch.extra] python` (a relative path with `/` joined onto `cwd`, `launch_python_in_cwd`, as `find_debugpy_for`), else debugpy's adapter interpreter (`debugpy_python_for`), else `python3` on the session `PATH`, else `python3`. `PYTHONUNBUFFERED=1` unless the entry or the session env names it. Nothing -> `Err("nothing to run: no program, module or code")` |
+| `js-debug` | `extra.command` (node-terminal) -> `sh -c <command>`; else `runtimeExecutable` (or `node`) with `runtimeArgs + [program] + args`; none of program / runtimeExecutable / runtimeArgs -> Err |
+| `delve` | `mode = "exec"`: `<program> args`; `"test"`: `go test <program> [-args args]`; else `go run <program> args`; no program -> Err |
+| `lldb-dap`, `lldb-vscode`, `codelldb`, anything else (an `adapter_command` too) | `<program> args`; no program -> `Err("nothing to run: no program")` |
+
+`DapManager::run(launch) -> Result<(RunHandle, Receiver<DapEvent>),
+String>` (`run_command`'s Err as is) spawns a task on the manager's
+runtime and never touches the session slot (`start` / `current` are
+unaffected). The task: `pre_launch` through `run_pre_launch` (the helper
+the actor's launch uses too: `sh -c`, in cwd, the spec's env, output as
+Output events; a failure -> `pre_launch failed (exit N); aborting run`
+on stderr, then `Terminated`); `run: $ <command>` (`RunSpec::display`:
+an argument with whitespace or a quote, or an empty one, single-quoted)
+and `run: in <cwd>` on stdout; the program spawned with stdin
+`/dev/null`, piped stdout / stderr, `kill_on_drop`, in a session of its
+own (`setsid`, as the adapters); a spawn error -> `run: spawn <program>:
+<err>` on stderr, then `Terminated`. Both pipes are read concurrently,
+line by line (`read_until`, lossy UTF-8, a last line without its newline
+too, a trailing `\r` dropped), each line `Output { category: "stdout" |
+"stderr", text: line + "\n" }` through `emit_output` (so the trace, and
+the editor's console, have it). On exit (pipes drained, at most 2 s
+after it for a grandchild that kept them): `run: exited <code> in
+<N.N>s` (`run: killed in <N.N>s` without a code) on stdout, then
+`Exited(code)` (`-1` when killed). Only `Output`, `Terminated` and
+`Exited` are sent. `RunHandle::kill()` (Send + Clone; dropping the last
+handle does the same) SIGKILLs the process group and `start_kill`s the
+child; `Exited` still arrives. Tests: `run::tests` (every arm, the
+interpreter order, `PYTHONUNBUFFERED`, the env order, a script on both
+pipes exiting 3, a failed `pre_launch`, a missing program, a killed
+`sleep 30`).
+
 ## vscode-js-debug parent / child sessions
 
 vscode-js-debug uses a multi-session model: the initial TCP

@@ -534,6 +534,11 @@ impl DapManager {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
+    /// The runtime the manager spawns its tasks on.
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.rt
+    }
+
     /// Cheap clone of the trace writer so the editor can grab
     /// recent lines for the debug-output panel.
     pub fn trace(&self) -> crate::trace::DapTrace {
@@ -600,67 +605,18 @@ impl DapManager {
             // `sh -c` so the user can pipe / chain commands. On
             // non-zero exit we surface stdout+stderr as Output
             // events and bail without spawning the adapter.
-            if let Some(cmd) = launch_for_actor.pre_launch.as_deref() {
-                let cmd = cmd.trim();
-                if !cmd.is_empty() {
-                    emit_output(
-                        &event_tx_for_actor,
-                        &trace,
-                        "stdout",
-                        format!("pre_launch: $ {cmd}"),
-                    );
-                    trace.log_debug(&format!("pre_launch: {cmd}"));
-                    let mut pl = tokio::process::Command::new("sh");
-                    server::apply_env(pl.as_std_mut(), &launch_for_actor.extra_env);
-                    pl.arg("-c").arg(cmd);
-                    if let Some(dir) = spawn_cwd {
-                        pl.current_dir(dir);
-                    }
-                    let out = pl.output().await;
-                    match out {
-                        Ok(o) => {
-                            if !o.stdout.is_empty() {
-                                emit_output(
-                                    &event_tx_for_actor,
-                                    &trace,
-                                    "stdout",
-                                    String::from_utf8_lossy(&o.stdout).into_owned(),
-                                );
-                            }
-                            if !o.stderr.is_empty() {
-                                emit_output(
-                                    &event_tx_for_actor,
-                                    &trace,
-                                    "stderr",
-                                    String::from_utf8_lossy(&o.stderr).into_owned(),
-                                );
-                            }
-                            if !o.status.success() {
-                                let code = o.status.code().unwrap_or(-1);
-                                trace.log_debug(&format!("pre_launch exit {code}"));
-                                emit_output(
-                                    &event_tx_for_actor,
-                                    &trace,
-                                    "stderr",
-                                    format!("pre_launch failed (exit {code}); aborting launch"),
-                                );
-                                let _ = event_tx_for_actor.send(DapEvent::Terminated);
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            trace.log_debug(&format!("pre_launch spawn error: {e}"));
-                            emit_output(
-                                &event_tx_for_actor,
-                                &trace,
-                                "stderr",
-                                format!("pre_launch spawn error: {e}"),
-                            );
-                            let _ = event_tx_for_actor.send(DapEvent::Terminated);
-                            return;
-                        }
-                    }
-                }
+            if let Some(cmd) = launch_for_actor.pre_launch.as_deref()
+                && !run_pre_launch(
+                    cmd,
+                    spawn_cwd,
+                    &launch_for_actor.extra_env,
+                    &event_tx_for_actor,
+                    &trace,
+                    "launch",
+                )
+                .await
+            {
+                return;
             }
             let spawned = server::spawn_adapter(
                 &adapter_program,
@@ -947,18 +903,29 @@ fn find_debugpy_for(launch: &LaunchConfig) -> Option<Debugpy> {
     let path_python = which_in(&path, "python3").map(|p| p.display().to_string());
     // A relative interpreter path is the launch's (its cwd), never the
     // server process's.
-    let launch_python = launch_python(launch).map(|p| match &launch.cwd {
-        Some(cwd) if p.contains('/') && !p.starts_with('/') => {
-            std::path::Path::new(cwd).join(p).display().to_string()
-        }
-        _ => p.to_string(),
-    });
+    let launch_python = launch_python_in_cwd(launch);
     find_debugpy(
         dirs::home_dir().as_deref(),
         session_var(env, "KLUDGE_DEBUGPY_PYTHON").as_deref(),
         launch_python.as_deref(),
         path_python.as_deref(),
     )
+}
+
+/// The launch's own interpreter, a relative path (one with a `/`)
+/// joined onto the launch's cwd - never the server process's.
+pub(crate) fn launch_python_in_cwd(launch: &LaunchConfig) -> Option<String> {
+    launch_python(launch).map(|p| match &launch.cwd {
+        Some(cwd) if p.contains('/') && !p.starts_with('/') => {
+            std::path::Path::new(cwd).join(p).display().to_string()
+        }
+        _ => p.to_string(),
+    })
+}
+
+/// The interpreter debugpy's adapter would run under for `launch`.
+pub(crate) fn debugpy_python_for(launch: &LaunchConfig) -> Option<String> {
+    find_debugpy_for(launch).map(|d| d.python)
 }
 
 /// Where debugpy is for `launch` (`kludge debug vscode` prints it):
@@ -980,7 +947,7 @@ pub fn debugpy_note(launch: &LaunchConfig) -> String {
 
 /// A session variable: the launching session's child env (an empty
 /// value unsets) over the process env.
-fn session_var(extra_env: &[(String, String)], key: &str) -> Option<String> {
+pub(crate) fn session_var(extra_env: &[(String, String)], key: &str) -> Option<String> {
     match extra_env.iter().rev().find(|(k, _)| k == key) {
         Some((_, v)) => (!v.is_empty()).then(|| v.clone()),
         None => std::env::var(key).ok().filter(|v| !v.is_empty()),
@@ -998,7 +965,7 @@ fn launch_python(launch: &LaunchConfig) -> Option<&str> {
 }
 
 /// The first executable `name` in the `:`-separated `path`.
-fn which_in(path: &str, name: &str) -> Option<PathBuf> {
+pub(crate) fn which_in(path: &str, name: &str) -> Option<PathBuf> {
     path.split(':')
         .filter(|d| !d.is_empty())
         .map(|d| std::path::Path::new(d).join(name))
@@ -2497,11 +2464,75 @@ fn parse_exception_info(body: &Value) -> Option<DapEvent> {
 
 /// Send the editor an `Output` event and log it to the trace as
 /// `.. <category>` lines (the Output pane's console reads them there).
+/// The optional pre-launch build / setup step (e.g. `cargo build`):
+/// `sh -c cmd` in `cwd` with `env` (see [`server::apply_env`]), its
+/// stdout / stderr as Output events. `false` - it failed, the failure
+/// line (`aborting <what>`) and `Terminated` are out - when the caller
+/// must stop; `true` (also for a blank command) to go on.
+pub(crate) async fn run_pre_launch(
+    cmd: &str,
+    cwd: Option<&std::path::Path>,
+    env: &[(String, String)],
+    tx: &std_mpsc::Sender<DapEvent>,
+    trace: &crate::trace::DapTrace,
+    what: &str,
+) -> bool {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return true;
+    }
+    emit_output(tx, trace, "stdout", format!("pre_launch: $ {cmd}"));
+    trace.log_debug(&format!("pre_launch: {cmd}"));
+    let mut pl = tokio::process::Command::new("sh");
+    server::apply_env(pl.as_std_mut(), env);
+    pl.arg("-c").arg(cmd);
+    if let Some(dir) = cwd {
+        pl.current_dir(dir);
+    }
+    match pl.output().await {
+        Ok(o) => {
+            if !o.stdout.is_empty() {
+                emit_output(
+                    tx,
+                    trace,
+                    "stdout",
+                    String::from_utf8_lossy(&o.stdout).into_owned(),
+                );
+            }
+            if !o.stderr.is_empty() {
+                emit_output(
+                    tx,
+                    trace,
+                    "stderr",
+                    String::from_utf8_lossy(&o.stderr).into_owned(),
+                );
+            }
+            if o.status.success() {
+                return true;
+            }
+            let code = o.status.code().unwrap_or(-1);
+            trace.log_debug(&format!("pre_launch exit {code}"));
+            emit_output(
+                tx,
+                trace,
+                "stderr",
+                format!("pre_launch failed (exit {code}); aborting {what}"),
+            );
+        }
+        Err(e) => {
+            trace.log_debug(&format!("pre_launch spawn error: {e}"));
+            emit_output(tx, trace, "stderr", format!("pre_launch spawn error: {e}"));
+        }
+    }
+    let _ = tx.send(DapEvent::Terminated);
+    false
+}
+
 /// Every `DapEvent::Output` goes through here, so none is missed.
 /// `whole`: kludge's own message (or a finished command's output), its
 /// last line complete; else the adapter's `output` event, whose last
 /// piece may wait for the rest of its line.
-fn emit_output_as(
+pub(crate) fn emit_output_as(
     tx: &std_mpsc::Sender<DapEvent>,
     trace: &crate::trace::DapTrace,
     category: &str,
@@ -2532,7 +2563,7 @@ fn start_failure_line(command: &str, message: Option<&str>) -> Option<String> {
     })
 }
 
-fn emit_output(
+pub(crate) fn emit_output(
     tx: &std_mpsc::Sender<DapEvent>,
     trace: &crate::trace::DapTrace,
     category: &str,

@@ -599,6 +599,45 @@ terminal may keep F5 (VS Code's integrated terminal: Start Debugging);
 kludge-core's `f5_empty_state_tests` (through the shell: a workspace,
 no buffer, the picker opens and stays open across idle loops).
 
+**`r` in the picker runs the entry without the debugger
+(`dap_run.rs`).** `dap_run_picked` resolves the row through
+`dap_resolve_launch` (the substitution, the session's child env and the
+unresolved-`${` check `dap_launch_picked` shares) and `dap_run_resolved`
+calls `DapManager::run` (kludge-dap's "Run without the debugger": the
+adapter -> command table, `pre_launch`, cwd / env, `PYTHONUNBUFFERED=1`
+for debugpy). Stdin is not connected (`/dev/null`). The run lives in
+`dap_run: Option<DapRun { name, handle, events }>`, never in
+`dap_session`; `drain_run_events` (in `poll`, never `render`) puts each
+`Output` on the status line through `dap_output_status` (the DAP
+`Output` arm's code) - the console gets the lines from the trace, which
+the manager writes, so nothing shows twice - and `Exited(code)` /
+`Terminated` clear it: `run: <name> exited N` / `killed` (`-1`) / `did
+not start`. **Mutually exclusive with a debug session**: `F5` with a run
+in flight says `run: <name> is still running - S-F5 stops it` (no
+picker); `dap_run_resolved` refuses while `dap_state != Idle` or a run
+is live; `dap_launch_resolved` refuses while a run is live. A failed
+`run_command` is `run: <name>: <err>` (an attach row: `an attach has
+nothing to run`). `S-F5` / `<leader> d s` (`dap_terminate` ->
+`dap_stop_run`) kill it (`RunHandle::kill`, the process group) - `run:
+stopping <name>`. The last start is `dap_last_was_run` + `dap_last_run`
+(`dap_last_launch` stays the last debug launch, so the install-and-retry
+path and `dap_attaching` are untouched); `<leader> d r` after a run
+(`dap_restart_run`) runs it again, killing it first with
+`dap_rerun_pending` set when it still runs (the `Exited` arm reruns). A
+run opens the panel (`run: <name> | <DAP_PANEL_ANNOUNCE>` when it was
+closed, else `run: <name>`) and logs `--- run <name> ---`; the Output
+pane's title reads `debug | run: <name>` while it runs and `debug | run:
+<name> exited N` after (`dap_run_title`, while `dap_state` is Idle;
+cleared by the next debug launch). The picker's title is ` debug | pick
+a launch config | Enter debug  r run `, `EDITOR_PICKER_HERE` has `r`,
+the debug help section `F5 then r`. Tests: `dap_run_tests`
+(`r_runs_the_entry_and_its_output_reaches_the_console`,
+`r_on_an_attach_row_runs_nothing`,
+`a_second_run_and_f5_are_refused_and_s_f5_kills_it`,
+`leader_d_r_runs_the_last_run_again`,
+`leader_d_r_kills_a_running_run_and_starts_it_again`,
+`the_picker_says_r_runs`).
+
 **A stop brings the Editor forward.** DAP events drain in `Tab::poll`
 (`drain_dap_events`), which the shell runs for every built tab, in
 front or not. `apply_dap_event`'s `Stopped` arm opens the debug panel,

@@ -503,6 +503,17 @@ the index: `+` added, `~` changed, `_` lines deleted below.
 
 Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 
+### Debugger: the `F5` picker
+
+| Key                          | Action                                       |
+| ---------------------------- | -------------------------------------------- |
+| `F5` / `<leader> d c`        | The launch picker (the `debug` document, then `.vscode/launch.json`); continue when stopped |
+| `j` / `k`, `g` / `G`         | Move in the picker                           |
+| `Enter` / `F5` / `1`..`9`    | Debug the entry                              |
+| `r`                          | Run the entry without the debugger: output in the debug panel; `S-F5` / `<leader> d s` stops it, `<leader> d r` runs it again |
+| `?`                          | The `.vscode/launch.json` configurations left out, and why |
+| `Esc`                        | Close the picker                             |
+
 ## Git tab (tab 2)
 
 | Key                      | Action                                  |

@@ -41,6 +41,7 @@ use kludge_buffer::{
 mod daily;
 mod dap_actions;
 mod dap_console;
+mod dap_run;
 use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
 mod gutter_git;
@@ -195,6 +196,17 @@ pub struct EditorTab {
     /// suspend kludge to run the installer, `after_resume` can
     /// retry the same launch without the user touching F5 again.
     dap_last_launch: Option<LaunchConfig>,
+    /// The run in flight (picker `r`, no debugger): `dap_run.rs`.
+    dap_run: Option<dap_run::DapRun>,
+    /// The config the last run ran (`<leader> d r` runs it again).
+    dap_last_run: Option<LaunchConfig>,
+    /// The last start was a run, not a debug launch.
+    dap_last_was_run: bool,
+    /// `<leader> d r` killed the run: its `Exited` runs it again.
+    dap_rerun_pending: bool,
+    /// The Output pane title's state while no session is up: `run:
+    /// <name>`, then `run: <name> exited N`; cleared by a debug launch.
+    dap_run_title: Option<String>,
     /// Set when an `AdapterMissing` event arrived and we've queued a
     /// `SuspendAndRun` for the installer. `after_resume` checks this
     /// and re-launches if the install (presumably) succeeded.
@@ -771,6 +783,11 @@ impl EditorTab {
             dap_state: DapState::Idle,
             dap_picker: None,
             dap_last_launch: None,
+            dap_run: None,
+            dap_last_run: None,
+            dap_last_was_run: false,
+            dap_rerun_pending: false,
+            dap_run_title: None,
             dap_retry_after_install: false,
             dap_panel_open: false,
             dap_pane_focus: DapPaneFocus::None,
@@ -2286,6 +2303,7 @@ impl Tab for EditorTab {
         let jumped = self.consume_pending_jumps();
         let lsp = self.poll_lsp_answers();
         self.drain_dap_events();
+        let run = self.drain_run_events();
         let evals = self.poll_dap_evals() | self.poll_dap_vars();
         let output = self.sync_dap_output();
         let synced = self.sync_shared_docs();
@@ -2312,6 +2330,7 @@ impl Tab for EditorTab {
         // shell skips its render, which is the whole point.
         jumped
             || lsp
+            || run
             || evals
             || output
             || synced
@@ -3599,7 +3618,14 @@ impl Tab for EditorTab {
                         "F5 | <leader> d c (or Enter)",
                         "Open launch picker (the `debug` document, then .vscode/launch.json) / continue if stopped",
                     ),
-                    ("Shift+F5 | <leader> d s", "Stop debugging"),
+                    (
+                        "F5 then r",
+                        "Run the entry without the debugger (output in the debug panel; S-F5 stops it, <leader> d r again)",
+                    ),
+                    (
+                        "Shift+F5 | <leader> d s",
+                        "Stop debugging (or stop the run started with r in the F5 picker)",
+                    ),
                     ("F10 | <leader> d n", "Step over (next)"),
                     ("F11 | F8 | <leader> d i", "Step into  (F8 = alias when macOS eats F11)"),
                     ("Shift+F11 | Shift+F8 | <leader> d o", "Step out"),
@@ -3615,7 +3641,7 @@ impl Tab for EditorTab {
                     ("<leader> d h", "Pause (halt) the running program"),
                     (
                         "<leader> d r",
-                        "Restart: end the session and launch the same config again",
+                        "Restart: end the session and launch the same config again (after a run: run it again)",
                     ),
                     (
                         "<leader> d u",
@@ -4287,7 +4313,12 @@ const EDITOR_PICKER_HERE: &[kludge_tab_api::HereKey] = &[
         "move",
         "Pick a launch configuration / exception filter",
     ),
-    ("Enter", "choose", "Use it"),
+    ("Enter", "choose", "Use it (the launch picker: debug it)"),
+    (
+        "r",
+        "run",
+        "Launch picker: run the entry without the debugger - output in the debug panel, S-F5 stops it, <leader> d r runs it again",
+    ),
     (
         "?",
         "why skipped",
@@ -6047,6 +6078,14 @@ impl EditorTab {
             );
             return;
         }
+        // A run (picker `r`) and a debug session are mutually exclusive.
+        if let Some(run) = &self.dap_run {
+            self.set_status(
+                format!("run: {} is still running - S-F5 stops it", run.name),
+                StatusKind::Info,
+            );
+            return;
+        }
         let Some(dap) = self.dap.clone() else {
             self.set_status("dap: not configured".into(), StatusKind::Error);
             return;
@@ -6131,10 +6170,20 @@ impl EditorTab {
         if self.dap.is_none() {
             return;
         }
+        if let Some(resolved) = self.dap_resolve_launch(&cfg) {
+            self.dap_launch_announced(resolved);
+        }
+    }
+
+    /// A picked config made ready to start (a debug launch or a run):
+    /// `${file}` etc. substituted against the active buffer and the
+    /// session's cwd, the session's child env set. `None`, with the
+    /// status line saying so, while `program` keeps a placeholder.
+    pub(crate) fn dap_resolve_launch(&mut self, cfg: &LaunchConfig) -> Option<LaunchConfig> {
         let file_path = self.active_buffer().map(|b| b.path.clone());
         let cwd = self.ctx.cwd_buf();
         let vars = LaunchVars::from_file_and_cwd(file_path.as_deref(), Some(cwd.as_path()));
-        let mut resolved = vars.expand(&cfg);
+        let mut resolved = vars.expand(cfg);
         // What this session spawns gets its profile's `env` part.
         resolved.extra_env = self.ctx.child_env();
         // Surface unresolved placeholders rather than letting the
@@ -6147,9 +6196,9 @@ impl EditorTab {
                 ),
                 StatusKind::Error,
             );
-            return;
+            return None;
         }
-        self.dap_launch_announced(resolved);
+        Some(resolved)
     }
 
     /// Launch `launch` and say so: how to use the panel when the launch
@@ -6169,6 +6218,16 @@ impl EditorTab {
     /// panel was closed - on success; the error on the status line.
     fn dap_launch_resolved(&mut self, launch: LaunchConfig) -> Option<bool> {
         let dap = self.dap.clone()?;
+        // A run (picker `r`) and a debug session are mutually exclusive.
+        if let Some(run) = &self.dap_run {
+            self.set_status(
+                format!("run: {} is still running - S-F5 stops it", run.name),
+                StatusKind::Info,
+            );
+            return None;
+        }
+        self.dap_last_was_run = false;
+        self.dap_run_title = None;
         // Remember the resolved config so the AdapterMissing /
         // install-and-retry flow (and a restart) can re-launch it
         // without the user touching F5 a second time.
@@ -6232,6 +6291,9 @@ impl EditorTab {
             KeyCode::Enter | KeyCode::F(5) => {
                 self.dap_launch_picked();
             }
+            // Run Without Debugging: the program alone, its output in
+            // the debug panel (`dap_run.rs`).
+            KeyCode::Char('r') => self.dap_run_picked(),
             KeyCode::Char('j') | KeyCode::Down => {
                 picker.cursor = (picker.cursor + 1) % n;
             }
@@ -6366,7 +6428,7 @@ impl EditorTab {
         kludge_tab_api::overlay::clear(frame, popup);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" debug | pick a launch config ")
+            .title(" debug | pick a launch config | Enter debug  r run ")
             .border_style(Style::default().fg(Color::LightMagenta));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
@@ -6476,7 +6538,7 @@ impl EditorTab {
         );
         frame.render_stateful_widget(list, layout[1], &mut state);
         let mut footer = vec![Line::styled(
-            " j/k move | Enter run | 1-9 quick | Esc cancel ",
+            " j/k move | Enter debug | r run | 1-9 quick | Esc cancel ",
             dim,
         )];
         footer.extend(counts.map(|c| Line::styled(c, dim)));
@@ -7258,6 +7320,10 @@ impl EditorTab {
     }
 
     fn dap_terminate(&mut self) {
+        // No session, a run (picker `r`) in flight: stop the run.
+        if self.dap_stop_run() {
+            return;
+        }
         if let Some(s) = &self.dap_session {
             s.terminate();
         }
@@ -7619,6 +7685,17 @@ impl EditorTab {
         }
     }
 
+    /// An Output event (a session's or a run's): the console has the whole
+    /// text (from the trace, in `poll`); the status line shows its last
+    /// line, escapes and colours dropped.
+    pub(crate) fn dap_output_status(&mut self, category: &str, text: &str) {
+        let clean = kludge_dap::plain_output(text);
+        let last = clean.lines().rev().find(|l| !l.trim().is_empty());
+        if let Some(last) = last {
+            self.set_status(format!("[{category}] {last}"), StatusKind::Info);
+        }
+    }
+
     fn apply_dap_event(&mut self, ev: DapEvent) {
         match ev {
             DapEvent::Initialized => {
@@ -7829,15 +7906,7 @@ impl EditorTab {
                 description,
                 stack,
             } => self.dap_exception_info(id, description, stack),
-            DapEvent::Output { category, text } => {
-                // The console has the whole text (in `poll`); the status
-                // line shows its last line, escapes and colours dropped.
-                let clean = kludge_dap::plain_output(&text);
-                let last = clean.lines().rev().find(|l| !l.trim().is_empty());
-                if let Some(last) = last {
-                    self.set_status(format!("[{category}] {last}"), StatusKind::Info);
-                }
-            }
+            DapEvent::Output { category, text } => self.dap_output_status(&category, &text),
             DapEvent::BreakpointsUpdated(_) => {
                 // v1 doesn't surface adapter-resolved breakpoint
                 // metadata (whether each one verified, etc.). Polish
@@ -8477,6 +8546,9 @@ mod dap_slice_a_tests;
 
 #[cfg(test)]
 mod dap_slice_b_tests;
+
+#[cfg(test)]
+mod dap_run_tests;
 
 #[cfg(test)]
 mod disk_tests;

@@ -432,8 +432,13 @@ impl EditorTab {
     }
 
     /// `<leader> d r`: end the session and launch `dap_last_launch` again
+    /// (the last start a run: `dap_restart_run`)
     /// once it has ended (`dap_session_ended`); with no session, at once.
     pub(crate) fn dap_restart(&mut self) {
+        // The last start was a run (picker `r`): run it again.
+        if self.dap_restart_run() {
+            return;
+        }
         let Some(launch) = self.dap_last_launch.clone() else {
             self.set_status(
                 "dap: nothing to restart - F5 picks a launch".into(),
