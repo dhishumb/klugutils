@@ -6,6 +6,48 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.10.0] — 2026-10-25
+
+**5.10.0** (minor): run without the debugger. `r` in the `F5` picker
+runs the selected `[[launch]]` entry (or `.vscode/launch.json`
+configuration) as a plain process - same `${..}` substitution, same
+`pre_launch`, cwd and env, no adapter - with its output in the debug
+panel; `S-F5` stops it and `<leader> d r` runs it again.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.10.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** No config
+change: the entries you debug with are the entries you run.
+
+### Added
+
+- **Run a launch entry without the debugger** (`kludge-dap`,
+  `kludge-tab-editor`). `F5` opens the picker as before; `r` runs the
+  entry under the cursor instead of debugging it. The command comes from
+  the adapter: `debugpy` runs the entry's interpreter (`[launch.extra]
+  python`, else the one debugpy would run under, else `python3` from the
+  session's `PATH`) with `program` / `-m module` / `-c code` and
+  `PYTHONUNBUFFERED=1` so the logs arrive as they are written; `js-debug`
+  runs `runtimeExecutable` (default `node`) + `runtimeArgs` + program;
+  `delve` runs `go run` / `go test` / the binary by `mode`; `lldb-dap`,
+  `codelldb` and any other adapter run `program args`. `pre_launch` runs
+  first and a non-zero exit aborts the run. Output lines land in the
+  debug panel's Output pane as the debugger's do (`run: $ ...` first,
+  `run: exited N in 1.2s` last); the pane title reads `run: <name>`. A
+  run and a debug session are mutually exclusive: `F5` or `r` during
+  the other says so (`S-F5 stops it`). `S-F5` / `<leader> d s` kill a
+  run, `<leader> d r` runs the last run again (killing it first when it
+  is still going). An attach row cannot run (`an attach has nothing to
+  run`). Stdin is not connected - a program that reads it sees EOF; use
+  `!` or the inline terminal for those.
+
+### Known
+
+- A run's output comes through pipes, not a tty: programs that detect a
+  terminal print no colours, and a C program's stdout arrives at exit
+  unless it flushes.
+
 ## [5.9.0] — 2026-10-23
 
 **5.9.0** (minor): the providers checkbox after its first day at work.
