@@ -107,6 +107,21 @@ fn bundle(release: bool) -> Result<()> {
         cef::build_util::linux::bundle(&app_dir, &root.join("target").join(profile), "ermine")
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("assembling bundle")?;
+    // The CEF distribution ships libcef.so with debug symbols (1.4 GB); CEF's own packaging
+    // advice is to strip it (about 250 MB). Build files that rode along are not needed either.
+    if release {
+        let libcef = app_dir.join("libcef.so");
+        let status = Command::new("strip")
+            .arg(&libcef)
+            .status()
+            .context("running strip")?;
+        if !status.success() {
+            bail!("strip {} failed", libcef.display());
+        }
+    }
+    for junk in ["CMakeLists.txt", "archive.json"] {
+        let _ = std::fs::remove_file(app_dir.join(junk));
+    }
     println!("bundle ready: {}", exe.display());
     Ok(())
 }
