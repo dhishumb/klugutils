@@ -39,6 +39,8 @@ mod error_view;
 #[cfg(test)]
 mod error_view_tests;
 mod git;
+#[cfg(test)]
+mod hermetic_tests;
 pub mod layout;
 mod ops;
 #[cfg(test)]
@@ -50,6 +52,19 @@ mod ship_tests;
 mod views;
 #[cfg(test)]
 mod views_tests;
+
+/// The default config with its echo agent also holding the `commit` and
+/// `pr_comment` roles, so a test that drafts text never reaches a real ollama.
+#[cfg(test)]
+pub(crate) fn test_config() -> Config {
+    let mut c = Config::default();
+    for role in ["commit", "pr_comment"] {
+        if c.agent_with_role(role).is_none() {
+            c.agents[0].roles.push(role.to_string());
+        }
+    }
+    c
+}
 
 use ops::pr::{Anchor, DraftComment, ReviewEvent};
 use ops::{
@@ -10300,7 +10315,7 @@ mod follow_root_tests {
     }
 
     fn tab(repos: &[&Path]) -> GitTab {
-        let mut config = Config::default();
+        let mut config = crate::test_config();
         config.git.repos = repos.iter().map(|p| p.display().to_string()).collect();
         GitTab::new(
             rt(),
@@ -10361,7 +10376,7 @@ mod follow_root_tests {
 
     /// A session launched in `cwd` with `[git] repos = repos`.
     fn tab_in(cwd: &Path, repos: &[&Path]) -> GitTab {
-        let mut config = Config::default();
+        let mut config = crate::test_config();
         config.git.repos = repos.iter().map(|p| p.display().to_string()).collect();
         GitTab::new(
             rt(),
@@ -10432,7 +10447,7 @@ mod follow_root_tests {
         let (a, b) = (d.join("a"), d.join("b"));
         fake_repo(&a);
         fake_repo(&b);
-        let mut config = Config::default();
+        let mut config = crate::test_config();
         config.git.repos = vec![a.display().to_string()];
         let config = Arc::new(config);
         let mut t = tab_in(&b, &[&a]);
@@ -10501,7 +10516,7 @@ mod poll_tests {
     fn idle_tab() -> GitTab {
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
             Arc::new(review::viewed::mem::MemKv::default()),
         );
@@ -10571,7 +10586,7 @@ mod layout_render_tests {
     fn populated() -> GitTab {
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
             Arc::new(review::viewed::mem::MemKv::default()),
         );
@@ -10864,7 +10879,7 @@ mod review_tab_tests {
     fn tab_on(dir: &Path, kv: Arc<dyn KvStore>) -> GitTab {
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
             kv,
         );
@@ -11125,7 +11140,7 @@ mod review_tab_tests {
     fn review_diff_merges_in_poll_not_render() {
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
             Arc::new(MemKv::default()),
         );
@@ -11584,7 +11599,7 @@ mod review_tab_tests {
     fn a_20k_row_review_renders_only_its_window() {
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
             Arc::new(MemKv::default()),
         );
@@ -11663,7 +11678,7 @@ mod review_probes {
     fn tab_on(dir: &Path) -> GitTab {
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
             Arc::new(MemKv::default()),
         );
@@ -11847,7 +11862,7 @@ mod review_probes {
         d = d.with_highlight(Some(oh), Some(nh));
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
             Arc::new(MemKv::default()),
         );

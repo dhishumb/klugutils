@@ -26,7 +26,7 @@ fn tab_with(d: &Path, config: Config, env: Vec<(String, String)>) -> GitTab {
 }
 
 fn tab_on(d: &Path) -> GitTab {
-    let mut t = tab_with(d, Config::default(), Vec::new());
+    let mut t = tab_with(d, crate::test_config(), Vec::new());
     assert!(settle(&mut t, 10), "first refresh");
     t
 }
@@ -519,7 +519,7 @@ fn submodule_list_update_open() {
         ),
         ("GIT_CONFIG_VALUE_0".to_string(), "always".to_string()),
     ];
-    let mut t = tab_with(&clone, Config::default(), env);
+    let mut t = tab_with(&clone, crate::test_config(), env);
     assert!(settle(&mut t, 10));
     t.set_focus(Pane::Branches);
     press(&mut t, 'M');
@@ -571,7 +571,7 @@ fn pr_checkout_and_merge_argv_through_the_fake_gh() {
     );
     let path = std::env::var("PATH").unwrap_or_default();
     let env = vec![("PATH".to_string(), format!("{}:{path}", bin.display()))];
-    let mut t = tab_with(&d, Config::default(), env);
+    let mut t = tab_with(&d, crate::test_config(), env);
     // The first `gh pr list` (from `new`) lands before the forced one.
     assert!(wait(&mut t, 10, |t| !t.pr_pane.fetching));
     t.gh_program = "gh";
@@ -704,7 +704,7 @@ fn bisect_start_good_bad_skip_reset() {
 fn custom_commands_placeholders_confirm_and_collisions() {
     let Some(d) = repo("v-custom", 2) else { return };
     std::fs::write(d.join("new.txt"), "n\n").unwrap();
-    let mut config = Config::default();
+    let mut config = crate::test_config();
     config.git.commands = vec![
         kludge_config::GitCommand {
             key: "x".into(),
@@ -870,7 +870,7 @@ fn help_lists_every_new_key() {
 #[test]
 fn pass2_screens_draw_ascii_only() {
     let Some(d) = repo("v-glyphs", 3) else { return };
-    let mut config = Config::default();
+    let mut config = crate::test_config();
     config.git.commands = vec![kludge_config::GitCommand {
         key: "x".into(),
         name: "stat".into(),

@@ -18,13 +18,7 @@ fn rt() -> tokio::runtime::Handle {
 
 /// A tab on `d` whose commit draft comes from the echo agent.
 fn tab_on(d: &Path) -> GitTab {
-    let mut config = Config::default();
-    for a in &mut config.agents {
-        if a.kind == "echo" {
-            a.roles.push("commit".into());
-        }
-    }
-    assert!(config.agent_with_role("commit").is_some(), "echo drafts");
+    let config = crate::test_config();
     let ctx = SessionCtx::new(d.to_path_buf(), "sh".into());
     let mut t = GitTab::new(rt(), Arc::new(config), ctx, Arc::new(MemKv::default()));
     t.gh_program = "kludge-test-no-such-gh";

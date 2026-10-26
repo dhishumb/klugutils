@@ -20,7 +20,7 @@ fn rt() -> tokio::runtime::Handle {
 fn tab_on(d: &Path) -> GitTab {
     let mut t = GitTab::new(
         rt(),
-        Arc::new(Config::default()),
+        Arc::new(crate::test_config()),
         SessionCtx::new(std::env::temp_dir(), "sh".into()),
         Arc::new(MemKv::default()),
     );

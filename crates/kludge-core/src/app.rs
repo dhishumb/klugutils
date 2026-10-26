@@ -3698,6 +3698,20 @@ pub(crate) mod test_support {
     /// thread-local override instead (`set_thread_background`).
     pub(crate) static OVERLAY_BG_LOCK: Mutex<()> = Mutex::new(());
 
+    /// `config` with its echo agent also holding the `commit` and
+    /// `pr_comment` roles, so a test that drafts text (the Git tab's `c`,
+    /// PR approve / comment / create) never reaches a real ollama.
+    pub(crate) fn with_draft_roles(mut config: Config) -> Config {
+        for role in ["commit", "pr_comment"] {
+            if config.agent_with_role(role).is_none() {
+                if let Some(a) = config.agents.first_mut() {
+                    a.roles.push(role.to_string());
+                }
+            }
+        }
+        config
+    }
+
     /// A fresh, isolated `Services`.
     pub(crate) fn test_services() -> Arc<Services> {
         test_services_with(Config::default())
@@ -3719,7 +3733,7 @@ pub(crate) mod test_support {
                 kv.clone(),
                 vec,
                 rt,
-                ConfigHub::with_config(kv, config),
+                ConfigHub::with_config(kv, with_draft_roles(config)),
                 embed,
             )
             .expect("services"),
@@ -3743,7 +3757,7 @@ pub(crate) mod test_support {
             kv.clone(),
             vec,
             rt,
-            ConfigHub::with_config(kv, config),
+            ConfigHub::with_config(kv, with_draft_roles(config)),
         )
         .expect("services")
     }
@@ -10973,7 +10987,7 @@ while True:
                 kv.clone(),
                 vec,
                 rt,
-                ConfigHub::with_config(kv, Config::default()),
+                ConfigHub::with_config(kv, test_support::with_draft_roles(Config::default())),
             )
             .expect("services"),
         )

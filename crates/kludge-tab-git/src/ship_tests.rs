@@ -132,7 +132,7 @@ impl Fixture {
         ]);
         let mut t = GitTab::new(
             rt(),
-            Arc::new(Config::default()),
+            Arc::new(crate::test_config()),
             ctx,
             Arc::new(MemKv::default()),
         );
@@ -703,11 +703,6 @@ fn a_pr_is_created_from_the_review_of_its_branch() {
         return;
     };
     let mut t = fx.tab();
-    // The PR draft's agent is the in-process echo (no `pr_comment` role
-    // would fall back to an ollama on localhost).
-    let mut config = (*t.config).clone();
-    config.agents[0].roles.push("pr_comment".into());
-    t.config = Arc::new(config);
     let footer = |t: &GitTab| t.last_status_msg.clone().unwrap_or_default();
 
     // `feat` is `main`: nothing to create.
