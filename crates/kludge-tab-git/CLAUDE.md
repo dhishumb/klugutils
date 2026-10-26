@@ -598,6 +598,7 @@ has the focus the tab claims digits (counts) and `?`, and
 | `zo` / `zc`             | Open / close the hunk under the cursor |
 | `zM` / `zR`             | Fold all / unfold all                 |
 | `gb`                    | Blame (the viewer's `Chord('g', 'b')`) |
+| `ge`                    | Reopen the last git error (the error view, below) |
 | `h` at column 0 / `S` / `L` / `O` / `Z` | Leave the diff pane (`B` is the WORD-back motion here now) |
 
 ## Pane keys (lazygit parity, v3.23)
@@ -711,8 +712,72 @@ ahead / behind (`^1 v2`, `gone`) and `-> <upstream>`.
 | `p` | Pull form, a choice: `ff-only` (default) / `rebase` / `merge` (`--no-rebase --no-edit`) |
 
 After any successful write op, the tab refreshes status/branches/log
-so the UI reflects the new state. Failures land in the footer
-status line.
+so the UI reflects the new state. A failure keeps git's whole output
+and, when it runs to more than one line, opens the error view (below);
+a one-line failure stays on the footer.
+
+## Error view (`src/error_view.rs`)
+
+**Failure text keeps both streams.** `cmd::failure_text(what, status,
+stdout, stderr)`: output of two or more non-empty lines (between both
+streams) -> `<what> failed (exit N)` (`signal N`), then stdout, then
+stderr, each `cmd::clean_output` (ANSI CSI / OSC and other control
+characters dropped, a `\r`-redrawn line kept as it ended, trimmed);
+one line -> `<what> failed: <line>`; none -> `<what> failed (exit
+N)`. `cmd::full_failure` is the multi-line form alone (`None` for one
+line) and `ops::failure_or(what, status, out, err, one_line)` keeps a
+caller's own one-liner (`push: ...`, `reword <sha>: ...`, `<what>:
+...`) for one line. Used by `ops::run` (so amend, reword-HEAD, every
+`run` write), `cmd::run_git` (stage / checkout ...), `commit_with_message`
+(it dropped stdout; git hands a hook's stdout to its stderr anyway), the
+`gh` `--body-file` helpers (`pr_create_with_file`, `pr_review_approve_
+with_file`, `pr_comment_with_file`, `pr_review_reply_with_file`), push,
+pull, `branch::integrate` (merge / rebase / cherry-pick), the scripted
+reword rebase, `continue_op` / `abort_op` and the discard patch.
+`ops::run_status` is `run_raw` with the `ExitStatus`. Conflict messages
+stay one line, and `done_or_conflict` reads only the first line, so a
+hook report saying `check for merge conflicts....Passed` is a failure,
+not a conflict.
+
+**When it opens.** `GitTab::note_error(msg)` - the `GitOutcome::Error`
+arm of `drain`, `Discarded(Err)`, `finalize_commit`,
+`finalize_pr_action` - keeps `last_error` always, sets the footer to the
+first line plus ` (N lines - ge)` when there is more, and opens
+`error_ui` when the text has more than one line. A preview load (`gh pr
+diff`, `stash show`) is not a write: its error is flattened to one line
+(`error_view::one_line`) so it never opens the view. The ship pipeline
+reports through `ShipDone` into its own output panes and never opens
+it. `ge` (`error_chord_key`: a `g` waits for its `e`, any other key goes
+on as usual) reopens the last error in Status, Branches, Stashes and
+PRs; the Log's `g` stays reset (and bisect's good), so not there; the
+Preview's `ge` is its viewer's `Chord('g', 'e')`. Nothing recorded:
+`no git error recorded`. `g` is in `views::TAB_WIDE`, so a custom
+command can't take it.
+
+**The view.** `ErrorUi { title, lines, keys: ViewerKeys, row, search,
+message, .. }`: a popup centred at 80% x 70% of the tab body
+(`overlay::clear`, red border), title ` git | <first line> ` (cut with
+`...`), body the remaining lines (all of them for a one-line error) in
+a read-only vim viewer over `Vec<String>` the way the ship output pane
+drives it - `j k gg G PgUp PgDn zz`, motions and counts, `/ ? n N`
+(smart case, wrapping), `v V y yy Y` (into `GitTab::clipboard`,
+`last_copied`; the footer says `yanked N line(s)`); `Esc` drops a
+selection or pending chord, else closes; `q` closes. Footer ` Esc / q
+close  y yank  / search ` (the `/` prompt or a note in its place).
+`handle_event` routes it right after the body modal (above forms,
+confirms, the ship view and the review); `render` draws it last before
+the body modal in all three branches (ship, review, panes);
+`captures_input`, not `allows_leader`; Here `Here: git error`
+(`error_view::KEYS`, also a `?` section). `show_sample_error(text)` is
+the glyph guard's way in (`git:error`). Tests:
+`git::cmd::failure_tests` (the shapes, `clean_output`, a failing hook
+through `commit_with_message`, `run_git`'s order), `ops::failure_tests`
+(`run` order, the amend hook, push with no remote),
+`error_view_tests` (a commit through `c` / `:wq` with a failing hook:
+opens, `j k`, `V j y`, `/`, `Esc`, `ge`, the footer count; an amend
+whose report names conflicts is not a conflict; a one-line failure
+stays on the footer, `ge` with nothing recorded; push with no remote
+opens it).
 
 ## Log pane
 

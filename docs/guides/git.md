@@ -235,6 +235,25 @@ ask y/N and leave the index alone. `d` on an untracked file in Status
 deletes it (it asks first). `o` in the Preview or Status opens the file
 in the Editor.
 
+### When something fails
+
+A failed commit, push, pull, merge, rebase, amend or PR write keeps
+everything git (or `gh`) printed - stdout and stderr, colours removed.
+When that is more than one line - a pre-commit hook that reformatted
+files and failed the commit, a rejected push - it opens in a popup
+over the tab, titled ` git | git commit failed (exit 1) `, with the
+hook's whole report below. It is read-only text with the usual viewer
+keys: `j` / `k`, `gg` / `G`, `PgUp` / `PgDn`, `/` / `?` and `n` / `N`
+to search, `v` / `V` then `y` to copy, `yy` the line, `Y` everything.
+`Esc` (or `q`) closes it.
+
+The status line then reads `git commit failed (exit 1) (4 lines - ge)`:
+`ge` opens the last error again from any pane but the Log (where `g`
+is reset). A one-line failure stays on the status line alone; `ge`
+still shows it. With nothing failed yet, `ge` says `no git error
+recorded`. The ship pipeline (`W`) keeps showing a failed step in its
+own output pane instead.
+
 ## Review view
 
 `Enter` replaces the tab with the change you picked:

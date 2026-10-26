@@ -58,6 +58,125 @@ pub fn spawn_std(program: &str) -> std::process::Command {
     c
 }
 
+/// A command's output made readable as plain lines: ANSI escapes (CSI,
+/// OSC) and other control characters dropped, a line a `\r` redrew
+/// (a progress meter) kept as it ended, trailing blanks trimmed.
+pub fn clean_output(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\x1b' => match it.next() {
+                Some('[') => {
+                    for c in it.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = it.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            if it.peek() == Some(&'\\') {
+                                it.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' | '\t' | '\r' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.lines()
+        .map(|l| l.rsplit('\r').next().unwrap_or(l).trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// `exit N`, or `signal N` when a signal ended the process.
+pub fn exit_label(status: &std::process::ExitStatus) -> String {
+    if let Some(c) = status.code() {
+        return format!("exit {c}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(s) = status.signal() {
+            return format!("signal {s}");
+        }
+    }
+    "signal".to_string()
+}
+
+/// The whole report of a failed `what` (`git commit`, `gh pr create`)
+/// when its output runs to more than one line: `<what> failed (exit
+/// N)`, then stdout, then stderr, each [`clean_output`]. `None` for one
+/// line or none, so a caller keeps its one-line message.
+pub fn full_failure(
+    what: &str,
+    status: &std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let (out, err) = (clean_output(stdout), clean_output(stderr));
+    let n = out
+        .lines()
+        .chain(err.lines())
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    if n < 2 {
+        return None;
+    }
+    let mut s = format!("{what} failed ({})", exit_label(status));
+    for part in [out, err] {
+        if !part.is_empty() {
+            s.push('\n');
+            s.push_str(&part);
+        }
+    }
+    Some(s)
+}
+
+/// A failed `what`'s message: [`full_failure`] when the output has
+/// several lines, else `<what> failed: <the line>`, or `<what> failed
+/// (exit N)` with no output at all.
+pub fn failure_text(
+    what: &str,
+    status: &std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    if let Some(s) = full_failure(what, status, stdout, stderr) {
+        return s;
+    }
+    let (out, err) = (clean_output(stdout), clean_output(stderr));
+    let line = if err.is_empty() { out } else { err };
+    if line.is_empty() {
+        format!("{what} failed ({})", exit_label(status))
+    } else {
+        format!("{what} failed: {line}")
+    }
+}
+
+/// [`failure_text`] over a finished [`std::process::Output`].
+pub fn output_failure(what: &str, out: &std::process::Output) -> String {
+    failure_text(
+        what,
+        &out.status,
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
 /// One file in `git status --porcelain=v2 -z` output. `kind` is the
 /// "more interesting" of the X/Y pair (used for the overall row label);
 /// `xy` keeps both raw glyphs so the UI can render staged vs unstaged
@@ -663,11 +782,8 @@ async fn run_git(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
         .await
         .map_err(|e| format!("spawn git: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.first().copied().unwrap_or(""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let what = format!("git {}", args.first().copied().unwrap_or(""));
+        return Err(output_failure(&what, &out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -1178,10 +1294,7 @@ pub fn pr_review_approve_with_file(
         .output()
         .map_err(|e| format!("spawn gh review: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "gh pr review failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(output_failure("gh pr review", &out));
     }
     Ok(format!("PR #{number}: approved"))
 }
@@ -1216,10 +1329,7 @@ pub fn pr_create_with_file(
         .output()
         .map_err(|e| format!("spawn gh create: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "gh pr create failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(output_failure("gh pr create", &out));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let url = stdout
@@ -1266,10 +1376,7 @@ pub fn pr_comment_with_file(
         .output()
         .map_err(|e| format!("spawn gh comment: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "gh pr comment failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(output_failure("gh pr comment", &out));
     }
     Ok(format!("PR #{number}: commented"))
 }
@@ -1712,10 +1819,7 @@ pub fn pr_review_reply_with_file(
         .wait_with_output()
         .map_err(|e| format!("gh api wait: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "gh api reply failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(output_failure("gh api reply", &out));
     }
     Ok(format!("PR #{number}: replied to thread"))
 }
@@ -1765,10 +1869,9 @@ pub fn commit_with_message(repo: &PathBuf, msg_path: &PathBuf) -> Result<String,
         .output()
         .map_err(|e| format!("spawn git commit: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        // Both streams: a pre-commit hook's report is what the user
+        // needs, and git hands hooks' stdout to its stderr.
+        return Err(output_failure("git commit", &out));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout
@@ -1776,6 +1879,106 @@ pub fn commit_with_message(repo: &PathBuf, msg_path: &PathBuf) -> Result<String,
         .find(|l| l.contains("master") || l.contains("main") || l.contains("] "))
         .unwrap_or_else(|| stdout.lines().next().unwrap_or("committed"));
     Ok(format!("commit: {}", line.trim()))
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use crate::ops::testutil::{failing_pre_commit, git, repo};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    fn exit(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn failure_text_is_the_line_or_the_whole_report() {
+        // Several lines: the head, stdout, then stderr, trimmed.
+        assert_eq!(
+            failure_text("git commit", &exit(1), "  o1\no2\n", "e1\n\n"),
+            "git commit failed (exit 1)\no1\no2\ne1"
+        );
+        // One line, from either stream: the old shape.
+        assert_eq!(
+            failure_text("git push", &exit(128), "", "fatal: nope\n"),
+            "git push failed: fatal: nope"
+        );
+        assert_eq!(
+            failure_text("gh pr create", &exit(1), "only out\n", ""),
+            "gh pr create failed: only out"
+        );
+        // Nothing at all: the exit status, or the signal.
+        assert_eq!(
+            failure_text("git commit", &exit(2), "", " \n"),
+            "git commit failed (exit 2)"
+        );
+        assert_eq!(
+            failure_text("git commit", &ExitStatus::from_raw(9), "", ""),
+            "git commit failed (signal 9)"
+        );
+        assert_eq!(full_failure("git x", &exit(1), "a", ""), None);
+    }
+
+    #[test]
+    fn clean_output_drops_escapes_and_keeps_a_redrawn_line_as_it_ended() {
+        let raw = "\x1b[31mblack\x1b[0m....\x1b[41mFailed\x1b[m\r\n\
+                   \x1b]0;title\x07- hook id: black\n\
+                   Counting 10%\rCounting 100%, done.\n\x07bell\n";
+        assert_eq!(
+            clean_output(raw),
+            "black....Failed\n- hook id: black\nCounting 100%, done.\nbell"
+        );
+    }
+
+    /// `commit_with_message` used to drop stdout and show only stderr;
+    /// a pre-commit hook's two stdout lines and one stderr line now all
+    /// come back, in order, under `git commit failed (exit 1)`.
+    #[test]
+    fn a_failing_hook_reaches_the_commit_error_whole() {
+        let Some(d) = repo("cmd-hook", 1) else {
+            return;
+        };
+        failing_pre_commit(
+            &d,
+            &["black....Failed", "- files were modified by this hook"],
+            &["reformatted src/a.py"],
+        );
+        std::fs::write(d.join("a.py"), "x\n").unwrap();
+        git(&d, &["add", "a.py"]).unwrap();
+        let msg = d.join("msg.txt");
+        std::fs::write(&msg, "hooked\n").unwrap();
+        let e = commit_with_message(&d, &msg).unwrap_err();
+        assert_eq!(
+            e,
+            "git commit failed (exit 1)\nblack....Failed\n- files were modified by this hook\nreformatted src/a.py"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// `run_git` (stage / checkout ...) keeps stdout before stderr.
+    #[test]
+    fn run_git_keeps_stdout_then_stderr() {
+        let Some(d) = repo("cmd-alias", 1) else {
+            return;
+        };
+        git(
+            &d,
+            &[
+                "config",
+                "alias.boom",
+                "!f() { echo o1; echo e1 >&2; echo o2; exit 1; }; f",
+            ],
+        )
+        .expect("alias");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let e = rt.block_on(run_git(&d, &["boom"])).unwrap_err();
+        assert_eq!(e, "git boom failed (exit 1)\no1\no2\ne1");
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 #[cfg(test)]

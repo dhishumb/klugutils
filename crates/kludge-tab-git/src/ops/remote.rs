@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{argv, last_line, run, run_raw, says_conflict};
+use super::{argv, failure_or, last_line, run, run_status, says_conflict};
 
 /// The push popup's choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,9 +97,10 @@ pub async fn push(
     branch: &str,
 ) -> Result<String, String> {
     let args = push_argv(mode, remote, branch);
-    let (ok, out, err) = run_raw(repo, &args, &[]).await?;
-    if !ok {
-        return Err(format!("push: {}", last_line("", &err, "failed")));
+    let (status, out, err) = run_status(repo, &args, &[]).await?;
+    if !status.success() {
+        let one = format!("push: {}", last_line("", &err, "failed"));
+        return Err(failure_or("git push", &status, &out, &err, one));
     }
     Ok(format!("push: {}", last_line(&out, &err, "pushed")))
 }
@@ -107,8 +108,8 @@ pub async fn push(
 /// Run a pull; a conflict says so (the conflict popup takes over).
 pub async fn pull(repo: &Path, mode: PullMode) -> Result<String, String> {
     let args = pull_argv(mode);
-    let (ok, out, err) = run_raw(repo, &args, &[]).await?;
-    if !ok {
+    let (status, out, err) = run_status(repo, &args, &[]).await?;
+    if !status.success() {
         let both = format!("{out}\n{err}");
         if says_conflict(&both) {
             return Err(format!(
@@ -116,7 +117,8 @@ pub async fn pull(repo: &Path, mode: PullMode) -> Result<String, String> {
                 mode.label()
             ));
         }
-        return Err(format!("pull: {}", last_line("", &err, "failed")));
+        let one = format!("pull: {}", last_line("", &err, "failed"));
+        return Err(failure_or("git pull", &status, &out, &err, one));
     }
     Ok(format!("pull: {}", last_line(&out, &err, "pulled")))
 }

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use super::{argv, last_line, run, run_raw, says_conflict};
+use super::{argv, failure_or, git_what, last_line, run, run_status, says_conflict};
 use crate::git::cmd::Branch;
 
 /// `for-each-ref` format for [`parse_branches`]: HEAD marker, full ref,
@@ -231,8 +231,8 @@ pub async fn write(repo: &Path, args: Vec<String>, ok: String) -> Result<String,
 /// resolve (the tab then opens the conflict popup).
 pub async fn integrate(repo: &Path, args: Vec<String>, what: String) -> Result<String, String> {
     let env = vec![("GIT_EDITOR".to_string(), "true".to_string())];
-    let (ok, out, err) = run_raw(repo, &args, &env).await?;
-    if ok {
+    let (status, out, err) = run_status(repo, &args, &env).await?;
+    if status.success() {
         return Ok(format!("{what}: {}", last_line(&out, &err, "done")));
     }
     if says_conflict(&format!("{out}\n{err}")) {
@@ -240,10 +240,11 @@ pub async fn integrate(repo: &Path, args: Vec<String>, what: String) -> Result<S
             "{what}: conflicts - resolve with M, Y continue, N abort"
         ));
     }
-    Err(format!(
+    let one = format!(
         "{what}: {}",
         last_line("", &err, &last_line(&out, "", "failed"))
-    ))
+    );
+    Err(failure_or(&git_what(&args), &status, &out, &err, one))
 }
 
 #[cfg(test)]

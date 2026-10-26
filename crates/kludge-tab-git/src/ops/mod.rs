@@ -17,34 +17,32 @@ pub mod worktree;
 
 use std::{path::Path, process::Stdio};
 
-use crate::git::cmd::spawn_cmd;
+use crate::git::cmd::{failure_text, full_failure, spawn_cmd};
 
 /// Owned argv from string literals / formatted pieces.
 pub fn argv<S: AsRef<str>>(parts: &[S]) -> Vec<String> {
     parts.iter().map(|s| s.as_ref().to_string()).collect()
 }
 
-/// Run `git <args>` in `repo` with `envs` added; stdout on success, a
-/// one-line `git <verb> failed: <stderr>` otherwise.
+/// Run `git <args>` in `repo` with `envs` added; stdout on success,
+/// otherwise `git <verb> failed: <the line>` - or, when the output runs
+/// to several lines (a hook's report), `git <verb> failed (exit N)`
+/// then stdout then stderr (`cmd::failure_text`).
 pub async fn run(
     repo: &Path,
     args: &[String],
     envs: &[(String, String)],
 ) -> Result<String, String> {
-    let (ok, stdout, stderr) = run_raw(repo, args, envs).await?;
-    if !ok {
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim().to_string()
-        } else {
-            stderr.trim().to_string()
-        };
-        return Err(format!(
-            "git {} failed: {}",
-            args.first().map(String::as_str).unwrap_or(""),
-            detail
-        ));
+    let (status, stdout, stderr) = run_status(repo, args, envs).await?;
+    if !status.success() {
+        return Err(failure_text(&git_what(args), &status, &stdout, &stderr));
     }
     Ok(stdout)
+}
+
+/// `git <verb>` of `args`, for a failure's first line.
+pub fn git_what(args: &[String]) -> String {
+    format!("git {}", args.first().map(String::as_str).unwrap_or(""))
 }
 
 /// `git <args>` with both streams kept: `(success, stdout, stderr)`.
@@ -53,6 +51,16 @@ pub async fn run_raw(
     args: &[String],
     envs: &[(String, String)],
 ) -> Result<(bool, String, String), String> {
+    let (status, out, err) = run_status(repo, args, envs).await?;
+    Ok((status.success(), out, err))
+}
+
+/// `git <args>` with the exit status and both streams kept.
+pub async fn run_status(
+    repo: &Path,
+    args: &[String],
+    envs: &[(String, String)],
+) -> Result<(std::process::ExitStatus, String, String), String> {
     let mut cmd = spawn_cmd("git");
     cmd.args(args)
         .current_dir(repo)
@@ -64,10 +72,22 @@ pub async fn run_raw(
     }
     let out = cmd.output().await.map_err(|e| format!("spawn git: {e}"))?;
     Ok((
-        out.status.success(),
+        out.status,
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     ))
+}
+
+/// A failure's message: the whole report (`cmd::full_failure`) when the
+/// output has several lines, else the caller's `one_line`.
+pub fn failure_or(
+    what: &str,
+    status: &std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+    one_line: String,
+) -> String {
+    full_failure(what, status, stdout, stderr).unwrap_or(one_line)
 }
 
 /// The last non-empty line of `stdout`, else of `stderr`, else
@@ -187,6 +207,27 @@ pub(crate) mod testutil {
         Some(())
     }
 
+    /// A `pre-commit` hook in `d` that prints `out` to stdout, then
+    /// `err` to stderr, and fails (exit 1) - a formatter hook's report.
+    /// `core.hooksPath` points at it, so a global setting can't hide it.
+    pub fn failing_pre_commit(d: &Path, out: &[&str], err: &[&str]) {
+        use std::os::unix::fs::PermissionsExt;
+        let hooks = d.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let mut s = String::from("#!/bin/sh\n");
+        for l in out {
+            s.push_str(&format!("echo '{l}'\n"));
+        }
+        for l in err {
+            s.push_str(&format!("echo '{l}' >&2\n"));
+        }
+        s.push_str("exit 1\n");
+        let p = hooks.join("pre-commit");
+        std::fs::write(&p, s).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(d, &["config", "core.hooksPath", hooks.to_str().unwrap()]).expect("hooksPath");
+    }
+
     /// `git log -1 --format=%B <rev>`, trimmed.
     pub fn message(d: &Path, rev: &str) -> String {
         git(d, &["log", "-1", "--format=%B", rev])
@@ -205,5 +246,76 @@ pub(crate) mod testutil {
         .lines()
         .map(str::to_string)
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::testutil::{failing_pre_commit, git, repo, rt};
+    use super::*;
+
+    /// A failing `git` keeps stdout then stderr under `git <verb> failed
+    /// (exit N)`; one line of output keeps the one-line shape.
+    #[test]
+    fn run_keeps_both_streams_in_order() {
+        let Some(d) = repo("ops-fail", 1) else {
+            return;
+        };
+        git(
+            &d,
+            &[
+                "config",
+                "alias.boom",
+                "!f() { echo o1; echo o2; echo e1 >&2; exit 3; }; f",
+            ],
+        )
+        .expect("alias");
+        let rt = rt();
+        let e = rt.block_on(run(&d, &argv(&["boom"]), &[])).unwrap_err();
+        assert_eq!(e, "git boom failed (exit 3)\no1\no2\ne1");
+        let e = rt
+            .block_on(run(&d, &argv(&["checkout", "nope"]), &[]))
+            .unwrap_err();
+        assert!(e.starts_with("git checkout failed: error: pathspec"), "{e}");
+        assert_eq!(e.lines().count(), 1, "{e}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The amend path (`ops::run`) with a pre-commit hook that prints two
+    /// stdout lines and one stderr line: all three, in order, under the
+    /// first line - git hands a hook's stdout to its own stderr.
+    #[test]
+    fn a_failing_hook_reaches_the_amend_error_whole() {
+        let Some(d) = repo("ops-hook", 1) else {
+            return;
+        };
+        failing_pre_commit(
+            &d,
+            &["black....Failed", "- hook id: black"],
+            &["reformatted a.py"],
+        );
+        std::fs::write(d.join("a.py"), "x\n").unwrap();
+        git(&d, &["add", "a.py"]).unwrap();
+        let e = rt().block_on(commit::amend(&d, None)).unwrap_err();
+        assert_eq!(
+            e,
+            "git commit failed (exit 1)\nblack....Failed\n- hook id: black\nreformatted a.py"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Push with no remote: git's report runs to several lines, so the
+    /// whole of it comes back (the one-line `push: ...` form is for one).
+    #[test]
+    fn a_push_with_no_remote_keeps_the_whole_report() {
+        let Some(d) = repo("ops-push", 1) else {
+            return;
+        };
+        let push = remote::push(&d, remote::PushMode::SetUpstream, "origin", "main");
+        let e = rt().block_on(push).unwrap_err();
+        assert!(e.starts_with("git push failed (exit 128)\n"), "{e}");
+        assert!(e.contains("does not appear to be a git repository"), "{e}");
+        assert!(e.lines().count() > 2, "{e}");
+        let _ = std::fs::remove_dir_all(d);
     }
 }

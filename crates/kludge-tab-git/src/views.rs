@@ -164,12 +164,14 @@ pub(crate) const PR_PANE_KEYS: &[(&str, &str)] = &[
     ("R", "refresh (gh pr list)"),
     ("P/p", "push / pull popup"),
     ("h/l Left/Right", "move between columns / Preview"),
+    ("ge", "reopen the last git error (its whole output)"),
 ];
 
 /// Keys the shell takes from any pane that types nothing.
 const GLOBAL_RESERVED: &str = "qi?!~\\`0123456789";
-/// The tab-wide keys (`handle_event`'s fallthrough).
-const TAB_WIDE: &str = "rRhlBSLDOZjksu+UdcWPpHTMIYN";
+/// The tab-wide keys (`handle_event`'s fallthrough; `g` is the `ge`
+/// prefix in every list pane, reset in the Log).
+const TAB_WIDE: &str = "rRhlBSLDOZjksu+UdcWPpHTMIYNg";
 /// Each list pane's own keys.
 const STATUS_OWN: &str = "aAyo";
 const BRANCHES_OWN: &str = "ndDRmbfuywM";

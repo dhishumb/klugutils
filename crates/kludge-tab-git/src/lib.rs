@@ -32,6 +32,9 @@ use kludge_tab_api::{
     WhichKeySheet, which_key_rows,
 };
 
+mod error_view;
+#[cfg(test)]
+mod error_view_tests;
 mod git;
 pub mod layout;
 mod ops;
@@ -125,6 +128,11 @@ pub struct GitTab {
     rx: mpsc::Receiver<GitOutcome>,
     in_flight: usize,
     last_status_msg: Option<String>,
+    /// The last failure's whole text (`ge` reopens it) and the popup
+    /// showing it (`error_view.rs`); a `g` waiting for its `e`.
+    last_error: Option<String>,
+    error_ui: Option<error_view::ErrorUi>,
+    pending_g: bool,
 
     /// Pending y/N confirmation (e.g. discard, checkout-with-dirty-tree).
     pending_confirm: Option<PendingConfirm>,
@@ -770,6 +778,9 @@ impl GitTab {
             rx,
             in_flight: 0,
             last_status_msg: None,
+            last_error: None,
+            error_ui: None,
+            pending_g: false,
             pending_confirm: None,
             body_modal: None,
             body_draft_rx: None,
@@ -955,7 +966,7 @@ impl GitTab {
                                     self.last_status_msg = Some(m);
                                     self.dispatch(GitOp::Refresh);
                                 }
-                                Err(e) => self.last_status_msg = Some(e),
+                                Err(e) => self.note_error(e),
                             }
                             self.load_preview();
                         }
@@ -998,7 +1009,7 @@ impl GitTab {
                             self.diff.set(label, &body);
                         }
                         GitOutcome::Error(msg) => {
-                            self.last_status_msg = Some(msg);
+                            self.note_error(msg);
                             if std::mem::take(&mut self.preview_awaits_refresh) {
                                 self.diff.set("(preview)", NOTHING_TO_PREVIEW);
                             }
@@ -1366,7 +1377,8 @@ impl GitTab {
                         }
                         Ok(s) => s,
                         Err(e) => {
-                            let _ = tx.send(GitOutcome::Error(e));
+                            // A load, not a write: one footer line.
+                            let _ = tx.send(GitOutcome::Error(error_view::one_line(&e)));
                             return;
                         }
                     };
@@ -1390,7 +1402,7 @@ impl GitTab {
                         }
                         Ok(s) => s,
                         Err(e) => {
-                            let _ = tx.send(GitOutcome::Error(e));
+                            let _ = tx.send(GitOutcome::Error(error_view::one_line(&e)));
                             return;
                         }
                     };
@@ -2298,8 +2310,12 @@ impl GitTab {
                     PrActionKind::Reply => unreachable!("Reply returns early"),
                 }
             }
-            // Over the review a PR is created from, when it is open.
-            Err(e) => self.review_note(e),
+            // Recorded (and, with more than one line, the error view);
+            // the first line also over the review a PR is created from.
+            Err(e) => {
+                self.review_note(error_view::one_line(&e));
+                self.note_error(e);
+            }
         }
         let _ = std::fs::remove_file(&action.body_file);
     }
@@ -2951,7 +2967,7 @@ impl GitTab {
                 self.last_status_msg = Some(msg);
                 self.dispatch(GitOp::Refresh);
             }
-            Err(e) => self.last_status_msg = Some(e),
+            Err(e) => self.note_error(e),
         }
     }
 
@@ -4449,7 +4465,12 @@ const STATUS_KEYS: &[(&str, &str)] = &[
     ("H/T", "PRs / stash popup"),
     ("Y/N", "continue / abort a rebase or merge"),
     ("r/R", "repo / refresh"),
+    ("ge", GE_HELP),
 ];
+
+/// `ge`'s line in the panes' tables (every pane but the Log, where `g`
+/// is reset).
+const GE_HELP: &str = "reopen the last git error (its whole output)";
 
 /// The Branches pane's keys.
 const BRANCH_KEYS: &[(&str, &str)] = &[
@@ -4481,6 +4502,7 @@ const BRANCH_KEYS: &[(&str, &str)] = &[
     ),
     ("P/p", "push / pull popup"),
     ("H", "PRs (list / create)"),
+    ("ge", GE_HELP),
 ];
 
 /// The Log pane's keys.
@@ -4567,6 +4589,7 @@ const STASH_PANE_KEYS: &[(&str, &str)] = &[
     ("r", "rename (git: drop + store; it becomes stash@{0})"),
     ("T", "stash popup"),
     ("h/l Left/Right", "move between columns / Preview"),
+    ("ge", GE_HELP),
 ];
 
 /// The stash popup's keys (`T`).
@@ -4608,6 +4631,7 @@ const PREVIEW_KEYS: &[(&str, &str)] = &[
     ("o", "open the file in the Editor at this line"),
     ("za zM zR", "fold one / all / none"),
     ("gb", "blame"),
+    ("ge", GE_HELP),
     ("h Left (column 0)", "-> left column"),
     ("r/R", "repo / refresh"),
 ];
@@ -4651,11 +4675,15 @@ const REVIEW_CHORDS: &[(&str, &str)] = &[
 ];
 
 /// A write's result as an outcome: an error that says it stopped on
-/// conflicts becomes `Conflict` (the resolve popup opens).
+/// conflicts becomes `Conflict` (the resolve popup opens). Only the
+/// first line decides: a hook report below it (pre-commit's `check for
+/// merge conflicts....Passed`) is not a conflict.
 fn done_or_conflict(r: Result<String, String>) -> GitOutcome {
     match r {
         Ok(m) => GitOutcome::Done(m),
-        Err(e) if e.contains("conflicts") => GitOutcome::Conflict(e),
+        Err(e) if e.lines().next().is_some_and(|l| l.contains("conflicts")) => {
+            GitOutcome::Conflict(e)
+        }
         Err(e) => GitOutcome::Error(e),
     }
 }
@@ -4864,6 +4892,7 @@ impl Tab for GitTab {
                 .map(|r| r.name.clone())
                 .unwrap_or_default();
             ship::render(p, &name, frame, area);
+            self.render_error_view(frame, area);
             if self.body_modal.is_some() {
                 self.render_body_modal(frame, area);
             }
@@ -4874,6 +4903,7 @@ impl Tab for GitTab {
             if let Some((form, _)) = &self.form {
                 form.render(frame, area);
             }
+            self.render_error_view(frame, area);
             if self.body_modal.is_some() {
                 self.render_body_modal(frame, area);
             }
@@ -4922,13 +4952,15 @@ impl Tab for GitTab {
         if let Some((form, _)) = &self.form {
             form.render(frame, area);
         }
+        self.render_error_view(frame, area);
         if self.body_modal.is_some() {
             self.render_body_modal(frame, area);
         }
     }
 
     fn captures_input(&self) -> bool {
-        self.form.is_some()
+        self.error_ui.is_some()
+            || self.form.is_some()
             || self.ship_open
             || self.review.is_some()
             || self.dropdown_open
@@ -4949,6 +4981,9 @@ impl Tab for GitTab {
     /// stays the tab's). Not while its `/` search, a chord prefix or any
     /// popup over it has the keys.
     fn allows_leader(&self) -> bool {
+        if self.error_ui.is_some() {
+            return false;
+        }
         if self.ship_open {
             // The pipeline types nothing; not while a stop, a count / chord
             // in its output viewer or an editor over it has the keys.
@@ -5003,6 +5038,13 @@ impl Tab for GitTab {
         // to its inner kludge editor. Quit outcomes drive finalize.
         if self.body_modal.is_some() {
             self.handle_body_modal(event);
+            return;
+        }
+
+        // A failure's whole output (`error_view.rs`): above everything
+        // but the body modal.
+        if self.error_ui.is_some() {
+            self.handle_error_key(key);
             return;
         }
 
@@ -5228,9 +5270,15 @@ impl Tab for GitTab {
                     self.last_copied = Some(text);
                 }
                 DiffKey::Chord('g', 'b') => self.open_blame_for_cursor(),
+                DiffKey::Chord('g', 'e') => self.reopen_error(),
                 DiffKey::Note(n) => self.last_status_msg = Some(n),
                 DiffKey::Pass | DiffKey::Done | DiffKey::Chord(..) => {}
             }
+            return;
+        }
+        // `ge` (the last error) in every list pane but the Log, whose
+        // `g` is reset; the Preview's is the viewer's chord above.
+        if self.error_chord_key(key) {
             return;
         }
         // Pane-specific keys first (Branches' `n d D R m b f u`, Log's
@@ -5319,6 +5367,9 @@ impl Tab for GitTab {
                 (":wq / ZZ", "save & finish"),
                 (":q! / ZQ", "abort"),
             ];
+        }
+        if self.error_ui.is_some() {
+            return error_view::KEYS.to_vec();
         }
         if self.form.is_some() {
             return FORM_KEYS.to_vec();
@@ -5441,6 +5492,8 @@ impl Tab for GitTab {
     fn help_here(&self) -> HelpSection {
         let title = if self.body_modal.is_some() {
             "Here: message editor"
+        } else if self.error_ui.is_some() {
+            "Here: git error"
         } else if self.form.is_some() {
             "Here: prompt"
         } else if self.pending_confirm.is_some() {
@@ -5619,6 +5672,10 @@ impl Tab for GitTab {
             HelpSection {
                 title: "Git tab - prompts",
                 bindings: FORM_KEYS.to_vec(),
+            },
+            HelpSection {
+                title: "Git tab - error view (opens on a failure with more than one line; ge)",
+                bindings: error_view::KEYS.to_vec(),
             },
             HelpSection {
                 title: "Git tab - pull requests (requires `gh`)",
@@ -6215,6 +6272,9 @@ impl GitTab {
     fn paste(&mut self, event: &Event, text: &str) {
         if self.body_modal.is_some() {
             return self.handle_body_modal(event);
+        }
+        if let Some(ui) = self.error_ui.as_mut() {
+            return ui.paste(text);
         }
         if let Some(ui) = self.review.as_mut() {
             return ui.paste(text);

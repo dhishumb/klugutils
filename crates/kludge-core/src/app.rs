@@ -5141,6 +5141,24 @@ mod glyph_guard_tests {
             ));
             press(&mut app, KeyCode::Esc, NONE);
 
+            // The error view: a failed commit's whole output (a hook's
+            // report), the cursor on its first line; `q` closes it.
+            app.tab_mut(git)
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<GitTab>())
+                .unwrap()
+                .show_sample_error(
+                    "git commit failed (exit 1)\nblack....................................Failed\n- hook id: black\n- files were modified by this hook\n\nreformatted src/app.py\nAll done! 1 file reformatted.",
+                );
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains(" git | git commit failed (exit 1) "),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:error".into(), buf));
+            press(&mut app, KeyCode::Char('q'), NONE);
+
             // The ship pipeline (`W`), commands resolved; left with `Esc`
             // before anything runs.
             press(&mut app, KeyCode::Char('W'), NONE);
@@ -7193,6 +7211,7 @@ mod glyph_guard_tests {
             "git:review-commit-split@160x50",
             "git:review-split-fallback@100x30",
             "git:ship-pipeline",
+            "git:error",
             "notes:graph",
             "notes:trash",
             "http:move-picker",

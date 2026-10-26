@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
-use super::{argv, last_line, run, run_raw, says_conflict, scratch_path, sh_quote};
+use super::{
+    argv, failure_or, last_line, run, run_raw, run_status, says_conflict, scratch_path, sh_quote,
+};
 
 /// `a` (edit the message) / `A` (`--no-edit`) in Status. A `--amend`
 /// takes what is staged, like `git commit --amend`.
@@ -138,20 +140,18 @@ pub async fn reword(repo: &Path, rev: &str, msg_file: &Path) -> Result<String, S
             format!("sh {}", sh_quote(&ed.display().to_string())),
         ),
     ];
-    let result = run_raw(repo, &reword_rebase_argv(&sha, n_parents == 0), &env).await;
+    let result = run_status(repo, &reword_rebase_argv(&sha, n_parents == 0), &env).await;
     let _ = std::fs::remove_file(&seq);
     let _ = std::fs::remove_file(&ed);
-    let (ok, out, err) = result?;
-    if !ok {
+    let (status, out, err) = result?;
+    if !status.success() {
         if says_conflict(&format!("{out}\n{err}")) {
             return Err(format!(
                 "reword {short}: conflicts - resolve with M, Y continue, N abort"
             ));
         }
-        return Err(format!(
-            "reword {short}: {}",
-            last_line("", &err, "rebase failed")
-        ));
+        let one = format!("reword {short}: {}", last_line("", &err, "rebase failed"));
+        return Err(failure_or("git rebase", &status, &out, &err, one));
     }
     Ok(format!("reworded {short}"))
 }
@@ -262,14 +262,13 @@ pub async fn discard_patch(repo: &Path, patch: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("git apply: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "discard failed: {}",
-            last_line(
-                &String::from_utf8_lossy(&out.stdout),
-                &String::from_utf8_lossy(&out.stderr),
-                "git apply -R"
-            )
-        ));
+        let (so, se) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let one = format!("discard failed: {}", last_line(&so, &se, "git apply -R"));
+        let what = "git apply --reverse";
+        return Err(failure_or(what, &out.status, &so, &se, one));
     }
     Ok("discarded".into())
 }
@@ -295,12 +294,14 @@ pub fn in_progress(repo: &Path) -> Option<&'static str> {
 pub async fn continue_op(repo: &Path) -> Result<String, String> {
     let what = in_progress(repo).unwrap_or("rebase");
     let env = vec![("GIT_EDITOR".to_string(), "true".to_string())];
-    let (ok, out, err) = run_raw(repo, &argv(&[what, "--continue"]), &env).await?;
-    if !ok {
-        return Err(format!(
+    let (status, out, err) = run_status(repo, &argv(&[what, "--continue"]), &env).await?;
+    if !status.success() {
+        let one = format!(
             "{what} --continue: {}",
             last_line("", &err, &last_line(&out, "", "failed"))
-        ));
+        );
+        let head = format!("git {what} --continue");
+        return Err(failure_or(&head, &status, &out, &err, one));
     }
     Ok(format!("{what} continued"))
 }
@@ -308,12 +309,14 @@ pub async fn continue_op(repo: &Path) -> Result<String, String> {
 /// `N`: abort what is in progress.
 pub async fn abort_op(repo: &Path) -> Result<String, String> {
     let what = in_progress(repo).unwrap_or("rebase");
-    let (ok, out, err) = run_raw(repo, &argv(&[what, "--abort"]), &[]).await?;
-    if !ok {
-        return Err(format!(
+    let (status, out, err) = run_status(repo, &argv(&[what, "--abort"]), &[]).await?;
+    if !status.success() {
+        let one = format!(
             "{what} --abort: {}",
             last_line("", &err, &last_line(&out, "", "failed"))
-        ));
+        );
+        let head = format!("git {what} --abort");
+        return Err(failure_or(&head, &status, &out, &err, one));
     }
     Ok(format!("{what} aborted"))
 }
