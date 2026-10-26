@@ -207,7 +207,10 @@ fn a_hook_report_naming_conflicts_is_not_a_conflict() {
         t.error_ui.as_ref().unwrap().title,
         "git commit failed (exit 1)"
     );
-    assert!(t.resolve.is_none() && !t.open_conflict_after_refresh);
+    assert!(
+        t.review.as_ref().is_none_or(|r| r.target != ReviewTarget::Conflicts)
+            && !t.open_conflict_after_refresh
+    );
     let _ = std::fs::remove_dir_all(d);
 }
 

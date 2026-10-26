@@ -188,12 +188,77 @@ pub async fn listing_args(repo: &Path, target: &ReviewTarget) -> Vec<String> {
         }
         ReviewTarget::Range { base, head, .. } => vec![base.clone(), head.clone()],
         ReviewTarget::Stash(i) => vec![format!("stash@{{{i}}}^1"), format!("stash@{{{i}}}")],
+        // Listed by `conflict_list`, not `git diff --raw`.
+        ReviewTarget::Conflicts => Vec::new(),
     }
+}
+
+/// The conflicts review's entry for `path`: status `U`, both sides the
+/// work-tree file (ours / theirs), counts from its blocks (`+theirs
+/// -ours` lines; unknown when it can't be read).
+pub async fn conflict_entry(repo: &Path, path: &str) -> FileEntry {
+    let counts = tokio::fs::read(repo.join(path)).await.ok().map(|b| {
+        let p = crate::conflict::parse(&String::from_utf8_lossy(&b));
+        p.parts
+            .iter()
+            .fold((0u32, 0u32), |(a, d), part| match part {
+                crate::conflict::Part::Block(b) => {
+                    (a + b.theirs.len() as u32, d + b.ours.len() as u32)
+                }
+                crate::conflict::Part::Text(_) => (a, d),
+            })
+    });
+    FileEntry {
+        status: 'U',
+        path: path.to_string(),
+        old_path: None,
+        added: counts.map(|c| c.0),
+        deleted: counts.map(|c| c.1),
+        binary: false,
+        old: Side::Conflict {
+            path: path.to_string(),
+            theirs: false,
+        },
+        new: Side::Conflict {
+            path: path.to_string(),
+            theirs: true,
+        },
+        old_mode: "100644".into(),
+        new_mode: "100644".into(),
+    }
+}
+
+/// The unmerged files (`git diff --name-only --diff-filter=U`), each a
+/// [`conflict_entry`].
+async fn conflict_list(repo: &Path) -> Result<Vec<FileEntry>, String> {
+    let out = crate::ops::run(
+        repo,
+        &crate::ops::argv(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+        ]),
+        &[],
+    )
+    .await?;
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for path in out.lines().filter(|l| !l.is_empty()) {
+        if seen.insert(path) {
+            files.push(conflict_entry(repo, path).await);
+        }
+    }
+    Ok(files)
 }
 
 /// List the files `target` changes. Unstaged work-tree reviews also
 /// list untracked files (counted once diffed).
 pub async fn list(repo: &Path, target: &ReviewTarget) -> Result<Vec<FileEntry>, String> {
+    if *target == ReviewTarget::Conflicts {
+        return conflict_list(repo).await;
+    }
     let args = listing_args(repo, target).await;
     let mut files = parse_listing(&gitcmd::numstat(repo, &args).await?);
     if matches!(target, ReviewTarget::Worktree { staged: false }) {
@@ -232,28 +297,55 @@ pub async fn relist(
     Ok(files.drain(..).find(|e| e.path == entry.path))
 }
 
+/// A work-tree file's `(mtime in ns, length)`; zeros when it is gone.
+async fn work_meta(repo: &Path, p: &str) -> (u128, u64) {
+    match tokio::fs::metadata(repo.join(p)).await {
+        Ok(m) => (
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos()),
+            m.len(),
+        ),
+        Err(_) => (0, 0),
+    }
+}
+
 async fn blob_key(repo: &Path, side: &Side) -> BlobKey {
     match side {
         Side::Empty => BlobKey::Empty,
         Side::Blob(o) => BlobKey::Oid(o.clone()),
         Side::Worktree(p) => {
-            let (mtime_ns, len) = match tokio::fs::metadata(repo.join(p)).await {
-                Ok(m) => (
-                    m.modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos()),
-                    m.len(),
-                ),
-                Err(_) => (0, 0),
-            };
+            let (mtime_ns, len) = work_meta(repo, p).await;
             BlobKey::Work {
                 path: p.clone(),
                 mtime_ns,
                 len,
             }
         }
+        Side::Conflict { path, theirs } => {
+            let (mtime_ns, len) = work_meta(repo, path).await;
+            BlobKey::Conflict {
+                path: path.clone(),
+                mtime_ns,
+                len,
+                theirs: *theirs,
+            }
+        }
     }
+}
+
+/// A conflicted file's diff: ours (old) vs theirs (new), built from the
+/// work-tree file's blocks. Never cached: the file is read each time,
+/// so a resolve or a hand edit shows at once.
+fn conflict_diff(bytes: &[u8]) -> FileDiff {
+    if looks_binary(bytes) {
+        return FileDiff::binary();
+    }
+    let sides = crate::conflict::parse(&String::from_utf8_lossy(bytes)).sides();
+    let mut d = FileDiff::compute(Arc::from(sides.ours), Arc::from(sides.theirs));
+    d.conflict = Some(Arc::new(sides.info));
+    d
 }
 
 fn looks_binary(b: &[u8]) -> bool {
@@ -270,9 +362,14 @@ pub async fn load_diffs(
 ) -> Vec<(usize, Result<Arc<FileDiff>, String>)> {
     let mut out = Vec::new();
     let mut misses = Vec::new();
+    let mut conflicts = Vec::new();
     for (idx, e) in jobs {
         if e.binary {
             out.push((idx, Ok(Arc::new(FileDiff::binary()))));
+            continue;
+        }
+        if let Side::Conflict { path, .. } = &e.old {
+            conflicts.push((idx, path.clone()));
             continue;
         }
         let key = (blob_key(&repo, &e.old).await, blob_key(&repo, &e.new).await);
@@ -285,6 +382,15 @@ pub async fn load_diffs(
             Some(d) => out.push((idx, Ok(d))),
             None => misses.push((idx, e, key)),
         }
+    }
+    for (idx, path) in conflicts {
+        let r = match tokio::fs::read(repo.join(&path)).await {
+            Ok(b) => tokio::task::spawn_blocking(move || Arc::new(conflict_diff(&b)))
+                .await
+                .map_err(|e| format!("diff {path}: {e}")),
+            Err(err) => Err(format!("read {path}: {err}")),
+        };
+        out.push((idx, r));
     }
     if misses.is_empty() {
         return out;
@@ -318,6 +424,8 @@ pub async fn load_diffs(
                 Side::Worktree(p) => tokio::fs::read(repo.join(p))
                     .await
                     .map_err(|err| format!("read {p}: {err}")),
+                // Diffed by `conflict_diff` before the cache.
+                Side::Conflict { path, .. } => Err(format!("{path}: a conflict side")),
             });
         }
         let new = pair.pop().expect("two sides");

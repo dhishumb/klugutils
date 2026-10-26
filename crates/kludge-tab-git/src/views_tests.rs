@@ -105,7 +105,7 @@ fn script(path: &Path, body: &str) {
 // --- Log: cherry-pick, revert, reset ------------------------------------
 
 /// `C` picks one commit, `V` + `C` a range oldest first, and a
-/// conflicting pick opens the resolve popup (`N` aborts).
+/// conflicting pick opens the conflicts review (`N` aborts).
 #[test]
 fn cherry_pick_clean_range_and_conflicting() {
     let Some(d) = repo("v-pick", 1) else { return };
@@ -143,15 +143,18 @@ fn cherry_pick_clean_range_and_conflicting() {
         == "s2\ns1\nt\n"));
     assert!(t.log_anchor.is_none(), "C clears the range");
     assert!(settle(&mut t, 10));
-    // Conflicting: the resolve popup opens on f.txt.
+    // Conflicting: the conflicts review opens on f.txt.
     log_to(&mut t, "clash");
     press(&mut t, 'C');
     assert!(
-        wait(&mut t, 10, |t| t.resolve.is_some()),
+        wait(&mut t, 10, |t| t.review.as_ref().is_some_and(|r| {
+            r.target == ReviewTarget::Conflicts && r.phase == review::Phase::Ready
+        })),
         "{:?}",
         t.last_status_msg
     );
-    assert_eq!(t.resolve.as_ref().unwrap().file, "f.txt");
+    let r = t.review.as_ref().unwrap();
+    assert_eq!(r.doc.sections[r.list_cursor].entry.path, "f.txt");
     assert!(wait(&mut t, 10, |t| t.in_progress == Some("cherry-pick")));
     press(&mut t, 'q');
     press(&mut t, 'N');

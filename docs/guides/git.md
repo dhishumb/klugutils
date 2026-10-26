@@ -75,8 +75,8 @@ cursor.
 | `c` | Commit (inline editor, LLM draft) |
 | `P` / `p` | Push / pull popup |
 | `H` / `T` | PR popup (create / approve / comment / threads) / stash popup |
-| `I`, `Y` / `N` | Interactive rebase; continue / abort a rebase or merge |
-| `M` | Resolve a conflicted file |
+| `I`, `Y` / `N` | Interactive rebase; continue / abort the rebase, merge, cherry-pick or revert in progress |
+| `M` | Resolve conflicts (the conflicts review; `Enter` on a `U/U` file too) |
 | `r` / `R` | Repo dropdown / refresh |
 
 Some keys mean something else in one pane - `?` lists the focused
@@ -101,7 +101,10 @@ pane's keys first. The sections below are per pane.
 
 The pane lists local branches with `^ahead v behind` against their
 upstream and `-> origin/x`, then a `+ remotes/ (N)` row: `Enter` opens
-the remote branches.
+the remote branches. Its title says how far your branch is from the
+base branch (what `origin/HEAD` points at, else `main`):
+`Branches | vs origin/main: ^2 v5` - two commits of yours not on main,
+five on main you don't have yet.
 
 | Key | Action |
 | --- | ------ |
@@ -120,10 +123,12 @@ the remote branches.
 `P` asks how to push: plain, `--force-with-lease` (you type the branch
 name to confirm) or `-u origin <branch>` (picked for you when the
 branch has no upstream). `p` asks how to pull: ff-only, rebase or
-merge. A merge, rebase or pull that stops on conflicts opens the
-resolve popup on the first conflicted file; `Y` continues, `N` aborts,
-and the header says `REBASE in progress` / `MERGE in progress` until
-it's done.
+merge - and, on any branch but the base, **`merge origin/main`** (bring
+main into your branch) or **`rebase onto origin/main`** (replay your
+commits on top of it). Both fetch `origin/main` first. A merge, rebase
+or pull that stops on conflicts opens the conflicts review (below) on
+the first conflicted file; `Y` continues, `N` aborts, and the header
+says `REBASE in progress` / `MERGE in progress` until it's done.
 
 ### Log
 
@@ -149,8 +154,8 @@ the last row) loads 200 more.
 | `B` | Bisect (below) |
 | `Home` / `G` | Top / bottom (`g` is reset, lazygit's key) |
 
-A cherry-pick or revert that stops on conflicts opens the resolve popup
-like a merge does; `Y` continues, `N` aborts (`CHERRY-PICK in progress`
+A cherry-pick or revert that stops on conflicts opens the conflicts
+review like a merge does; `Y` continues, `N` aborts (`CHERRY-PICK in progress`
 / `REVERT in progress` in the header).
 
 ### Reflog: undo
@@ -266,6 +271,7 @@ own output pane instead.
 | a PR | the merge base against the PR head (`git fetch origin pull/<n>/head` if the head isn't local) |
 | `n` in the PRs pane or the PR popup | the PR you are about to create: your branch against its base (see [Creating a PR](#creating-a-pr)) |
 | a stash | the stash against its base commit |
+| a `U/U` Status file (or `M`) | the conflicts review (below) |
 
 The left column lists the files by name: the status letter, the file
 name, `+added -deleted` and `[x]` viewed / `[ ]` not. When two files
@@ -354,6 +360,27 @@ file, and only the expanded files on screen (plus the one you opened
 and its neighbours) are diffed; a collapsed file is diffed when it
 opens. A diff that takes longer than 200 ms shows
 `... diffing` until it lands.
+
+### Resolving conflicts
+
+When a merge, rebase, pull, cherry-pick or revert stops on conflicts,
+the review opens on the conflicted files (`conflicts (N files)`; `M` or
+`Enter` on a `U/U` file in Status gets you back to it). Each file shows
+**your side (ours) against theirs**: the file with every conflict block
+replaced by its ours lines, diffed against the same file with the
+theirs lines, so the agreed parts fold away and every conflict is one
+hunk - and `t` puts ours and theirs side by side. The line under the
+file's header names the sides (`ours: HEAD | theirs: origin/main`).
+
+| Key | Action |
+| --- | ------ |
+| `r o` / `r t` / `r b` | Take ours / theirs / both (ours first) for the hunk under the cursor; from the file list (or on a header) for the whole file. The file is rewritten without its markers; nothing is staged yet |
+| `r u` | Undo: put the file's conflict markers back |
+| `s` | Mark the file resolved (`git add`) once no conflict is left in it - it leaves the list. With some left, it says how many |
+| `o` | Open the file in the Editor at that line, to edit by hand (`R` reloads after) |
+
+When the last file is marked resolved the review closes and the status
+line says `all conflicts resolved - Y continues the merge, N aborts`.
 
 ### Reviewing a PR
 

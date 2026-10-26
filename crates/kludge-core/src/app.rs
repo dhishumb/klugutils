@@ -5217,6 +5217,62 @@ mod glyph_guard_tests {
             });
             assert!(screen_text(&buf).contains("|/"), "{}", screen_text(&buf));
             out.push(("git:log-graph".into(), buf));
+
+            // The conflicts review: an unmerged `conflict.rs` (stages 2 /
+            // 3 in the index, the markers in the work tree), `M` from
+            // Status; unified at 120 cols, side by side at 160 (the
+            // split choice carries from the reviews above).
+            let plumb_in = |args: &[&str], input: &str| -> Option<String> {
+                use std::io::Write;
+                let mut child = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .ok()?;
+                child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+                let out = child.wait_with_output().ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            };
+            let blob = |text: &str| plumb_in(&["hash-object", "-w", "--stdin"], text);
+            let (ours, theirs) = (
+                blob("fn a() {}\nlet x = left();\n").unwrap(),
+                blob("fn a() {}\nlet x = right();\n").unwrap(),
+            );
+            let info = format!("100644 {ours} 2\tconflict.rs\n100644 {theirs} 3\tconflict.rs\n");
+            assert!(plumb_in(&["update-index", "--index-info"], &info).is_some());
+            std::fs::write(
+                dir.join("conflict.rs"),
+                "fn a() {}\n<<<<<<< HEAD\nlet x = left();\n=======\nlet x = right();\n>>>>>>> side\n",
+            )
+            .unwrap();
+            press(&mut app, KeyCode::Char('S'), NONE);
+            press(&mut app, KeyCode::Char('R'), NONE);
+            settle(&mut app, 5, |t| t.contains("conflict.rs"));
+            press(&mut app, KeyCode::Char('M'), NONE);
+            let buf = settle(&mut app, 5, |t| {
+                t.contains("review: conflicts") && t.contains("ours: HEAD | theirs: side")
+            });
+            assert!(
+                screen_text(&buf).contains("ours: HEAD | theirs: side"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:review-conflicts".into(), buf));
+            let buf = snapshot(&mut app, 160, 50);
+            assert!(
+                screen_text(&buf).contains(" split |"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:review-conflicts-split@160x50".into(), buf));
+            press(&mut app, KeyCode::Char('q'), NONE);
+            let _ = plumb(&["update-index", "--force-remove", "conflict.rs"]);
+            let _ = std::fs::remove_file(dir.join("conflict.rs"));
         }
 
         // HTTP: a collection, a request with a URL (query params) and
@@ -7210,6 +7266,8 @@ mod glyph_guard_tests {
             "git:review-worktree-split@160x50",
             "git:review-commit-split@160x50",
             "git:review-split-fallback@100x30",
+            "git:review-conflicts",
+            "git:review-conflicts-split@160x50",
             "git:ship-pipeline",
             "git:error",
             "notes:graph",

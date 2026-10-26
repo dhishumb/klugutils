@@ -31,6 +31,9 @@ pub enum Side {
     Blob(String),
     /// The work-tree file at this repo-relative path.
     Worktree(String),
+    /// A conflicted work-tree file with every block replaced by its
+    /// ours lines (`theirs: false`) or its theirs lines.
+    Conflict { path: String, theirs: bool },
 }
 
 /// Identity of one side's content: the cache key for diffs and highlights.
@@ -42,6 +45,13 @@ pub enum BlobKey {
         path: String,
         mtime_ns: u128,
         len: u64,
+    },
+    /// One side of a conflicted work-tree file ([`Side::Conflict`]).
+    Conflict {
+        path: String,
+        mtime_ns: u128,
+        len: u64,
+        theirs: bool,
     },
 }
 
@@ -199,6 +209,8 @@ pub struct FileDiff {
     /// Whether highlighting ran (or was skipped as too big): a diff with
     /// this false gets a second, colouring pass on the worker.
     pub hl_done: bool,
+    /// A conflicts-review diff (ours vs theirs): the labels and blocks.
+    pub conflict: Option<Arc<crate::conflict::Info>>,
 }
 
 impl FileDiff {
@@ -238,6 +250,7 @@ impl FileDiff {
             added,
             deleted,
             hl_done: false,
+            conflict: None,
         }
     }
 
@@ -258,6 +271,7 @@ impl FileDiff {
             added: self.added,
             deleted: self.deleted,
             hl_done: true,
+            conflict: self.conflict.clone(),
         }
     }
 
@@ -274,6 +288,7 @@ impl FileDiff {
             added: 0,
             deleted: 0,
             hl_done: true,
+            conflict: None,
         }
     }
 }
@@ -515,6 +530,8 @@ pub struct Shape {
     pub binary: bool,
     pub old_lines: u32,
     pub new_lines: u32,
+    /// A conflicted file's blocks (the conflicts review).
+    pub conflict: Option<Arc<crate::conflict::Info>>,
 }
 
 /// Loading state of a section's diff.
@@ -602,6 +619,7 @@ impl Section {
             binary: d.binary,
             old_lines: d.old.len(),
             new_lines: d.new.len(),
+            conflict: d.conflict.clone(),
         });
         self.diff = Some(d);
         self.load = Load::Idle;
@@ -646,8 +664,16 @@ impl Section {
             match &self.shape {
                 None => segs.push(Seg::Note),
                 Some(sh) if sh.binary => segs.push(Seg::Note),
+                // A conflicted file with no block left: the note says so.
+                Some(sh) if sh.conflict.as_ref().is_some_and(|c| c.spans.is_empty()) => {
+                    segs.push(Seg::Note)
+                }
                 Some(sh) if sh.runs.is_empty() => segs.push(Seg::Note),
                 Some(sh) => {
+                    // A conflicted file: the marker labels under the header.
+                    if sh.conflict.is_some() {
+                        segs.push(Seg::Note);
+                    }
                     let n = sh.runs.len();
                     for (ri, r) in sh.runs.iter().enumerate() {
                         match *r {

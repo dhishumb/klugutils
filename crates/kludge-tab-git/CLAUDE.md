@@ -127,6 +127,7 @@ the Editor tab). Opened with a `ReviewTarget`:
 | `Range { base, head, pr }` | `Enter` in PRs | merge base vs head; the worker resolves both (`cmd::resolve_pr_range`: `headRefOid` if local, else `git fetch -q origin pull/<n>/head`) |
 | `Range { base, head, pr: None }` + `ReviewUi::pr_create` | `n` in the PR popup / PRs pane | the PR-to-be: merge base with the base vs HEAD (`GitOp::PrRange`, below); titled `PR from <head> into <base> (N commits)` (`ReviewUi::label`), `p` writes the PR |
 | `Stash(n)` | `Enter` in Stashes | `stash@{n}^1` vs `stash@{n}` |
+| `Conflicts` | `Enter` / `M` on a `U/U` Status file; a merge / rebase / pull that stops on conflicts | per unmerged file, its ours text vs its theirs text (see "Conflict resolution") |
 
 Left: file list (36 cols): `M  name  +a -d  [x]` — the **file name**
 only, never a directory, unless another entry has the same name: then
@@ -309,7 +310,7 @@ Per `(repo root, target id, path)`; stored in KV table
 `git/review/viewed` as one row per `(repo root, target id)` whose value
 is the JSON list of viewed paths (one `get` per open). Target ids:
 `worktree:unstaged`, `worktree:staged`, `commit:<sha>`, `pr#<n>`,
-`range:<base>..<head>`, `stash@{n}`. Loaded on the worker; the tab
+`range:<base>..<head>`, `stash@{n}`, `conflicts`. Loaded on the worker; the tab
 mirrors them in memory (`viewed_mem`) so a reopen doesn't race the
 write it just queued.
 
@@ -636,7 +637,7 @@ reset, the work-tree discard, continue / abort), `stash.rs`,
 tested) plus an async runner through `ops::run` / `run_raw`, which use
 `cmd::spawn_cmd` (so the session's child env applies). The tab
 dispatches them as `GitOp`s (`BranchWrite { args, ok }`, `Integrate`,
-`PushWith`, `PullWith`, `Fetch`, `AmendCheck`, `Amend`, `RewordLoad`,
+`PushWith`, `PullWith`, `SyncBase`, `Continue` / `Abort`, `Fetch`, `AmendCheck`, `Amend`, `RewordLoad`,
 `Reword`, `LoadLog`, `DiscardPatch`, `StashPush`, `StashEntry`,
 `StashRename`) on the worker and merges the `GitOutcome` in `poll`;
 `done_or_conflict` turns an error that says `conflicts` into
@@ -652,13 +653,17 @@ discard (`y/N`); force push and `-D` need the branch name typed into a
 form; amending a commit already on its upstream (`ops::commit::
 head_is_pushed`: an ancestor of `@{upstream}`, or without one on any
 remote branch) asks first (`PendingConfirm::AmendPushed`). A merge /
-rebase / pull / reword that stops on conflicts comes back as
-`Conflict`: the tab refreshes and opens the resolve popup on the first
-`U/U` file (`open_conflict_after_refresh`); `Y` / `N` continue / abort
-whatever is in progress (`ops::commit::in_progress` reads
-`rebase-merge` / `rebase-apply` / `MERGE_HEAD` / `CHERRY_PICK_HEAD`
-via one `git rev-parse --git-path ...` per refresh; the header shows
-`REBASE in progress - Y continue / N abort`).
+rebase / pull / base sync / reword that stops on conflicts comes back
+as `Conflict`: the tab refreshes and opens the conflicts review on the
+first `U/U` file (`open_conflict_after_refresh`); `Y` / `N` continue /
+abort whatever is in progress, dispatched by `GitTab::in_progress`
+(`GitOp::Continue(what)` / `Abort(what)`, `ops::commit::continue_argv`
+/ `abort_argv`: `rebase` / `merge` / `cherry-pick` / `revert`
+`--continue` / `--abort`; nothing in progress: the footer says
+`nothing in progress`). `ops::commit::in_progress` stats
+`rebase-merge` / `rebase-apply` / `MERGE_HEAD` / `CHERRY_PICK_HEAD` /
+`REVERT_HEAD` in the git dir every refresh; the header shows `REBASE in
+progress - Y continue / N abort`.
 
 ## Staging & commit (Status pane)
 
@@ -689,6 +694,16 @@ the locals, then a `+ remotes/ (N)` fold header (`- ` when open,
 `remotes_open`) and, open, the remotes indented. A local row shows its
 ahead / behind (`^1 v2`, `gone`) and `-> <upstream>`.
 
+The pane's title adds HEAD against the **base branch**:
+` Branches | vs origin/main: ^2 v5 ` (a zero side left out; nothing
+when both are zero). `gitcmd::base_sync` (every refresh, beside
+`ahead_behind`, into `GitTab::base_sync`): the base branch is
+`symbolic-ref --short refs/remotes/origin/HEAD` minus `origin/`, else
+`main`; the ref is `origin/<base>` when `rev-parse --verify` accepts it,
+else the local `<base>`; `None` while HEAD is detached or on the base
+itself; `rev-list --left-right --count <base_ref>...HEAD` gives (behind,
+ahead).
+
 | Key | Action |
 | --- | ------ |
 | `Enter` | Check out (`y/N` when the tree is dirty). A remote branch checks out as a tracking branch (`checkout --track origin/x`), or its local namesake when one exists. On the fold header: open / close |
@@ -709,7 +724,18 @@ ahead / behind (`^1 v2`, `gone`) and `-> <upstream>`.
 | Key | Action |
 | --- | ------ |
 | `P` | Push form, a choice: `push` / `--force-with-lease` (then type the branch name) / `-u <remote> <branch>` - preselected when HEAD has no upstream. The remote is `origin` when it exists, else the first one |
-| `p` | Pull form, a choice: `ff-only` (default) / `rebase` / `merge` (`--no-rebase --no-edit`) |
+| `p` | Pull form, a choice: `ff-only` (default) / `rebase` / `merge` (`--no-rebase --no-edit`), then - only while `base_sync` is `Some` (HEAD on a branch other than the base) - `merge origin/main` / `rebase onto origin/main` (`PullMode::MergeBase` / `RebaseBase`, labels from `PullMode::label(base_ref)`) |
+
+The base choices run as `GitOp::SyncBase { mode, base_ref }`
+(`ops::remote::sync_base`): for an `origin/` ref `git fetch origin
+<base>` first (a failure fails the op with git's line), then `git merge
+--no-edit <base_ref>` or `git rebase <base_ref>` (`GIT_EDITOR=true`).
+Success says git's last line; a stop on conflicts (the output says
+`CONFLICT`, or a merge / rebase is left in progress) comes back as
+`GitOutcome::Conflict` and opens the conflicts review; anything else is
+an error. Tests: `ops::remote::tests::base_sync_choices_build_the_right_argv`,
+`conflict_tests::merging_the_base_from_the_pull_form_resolves_in_the_review`,
+`rebasing_onto_the_base_opens_the_review_and_n_aborts`.
 
 After any successful write op, the tab refreshes status/branches/log
 so the UI reflects the new state. A failure keeps git's whole output
@@ -799,7 +825,7 @@ query / limit are dropped.
 | Key | Action |
 | --- | ------ |
 | `Home` / `G` | Top / bottom (`G` loads 200 more); `g` is reset (below) |
-| `C` | Cherry-pick the cursor commit, or the `V` range oldest first (`views::picked_commits`), as `GitOp::Integrate` (`ops::commit::cherry_pick_argv`): conflicts come back as `Conflict` and open the resolve popup |
+| `C` | Cherry-pick the cursor commit, or the `V` range oldest first (`views::picked_commits`), as `GitOp::Integrate` (`ops::commit::cherry_pick_argv`): conflicts come back as `Conflict` and open the conflicts review |
 | `V` / `Esc` | Range anchor at the cursor (`log_anchor`; rows shaded, title `V:N picked`) / clear it |
 | `v` | Revert (`GitOp::Revert` -> `ops::commit::revert`: `revert --no-edit`, `-m 1` for a merge; y/N; conflicts as above, `REVERT_HEAD` in `in_progress`) |
 | `g` | Reset popup (`FormPurpose::Reset`): soft / mixed (preselected) / hard; hard opens a second form that needs `hard` typed (`ResetHard`) -> `ops::commit::reset_argv` as a `BranchWrite` |
@@ -940,8 +966,8 @@ so); amend (`a` / `A`) and `Y` continues.
 | `x`                    | Add an `exec <command>` line after the row (form) - was "execute" before v3.23 |
 | `Enter`                | Execute the rebase                    |
 | `q` / `Esc`            | Cancel (no rebase started)            |
-| `Y` (any focus)        | Continue the rebase / merge in progress |
-| `N` (any focus)        | Abort it                              |
+| `Y` (any focus)        | Continue what is in progress: `rebase` / `merge` / `cherry-pick` / `revert --continue` (by `in_progress`; nothing: `nothing in progress`) |
+| `N` (any focus)        | Abort it (`--abort`)                  |
 
 ## Pull requests (via `gh`)
 
@@ -1018,14 +1044,56 @@ top / bottom; `q` / `Esc` close.
 
 ## Conflict resolution
 
-`M` in the Status pane on a `U/U` row opens the resolve popup.
-Parses the file's `<<<<<<<` / `=======` / `>>>>>>>` markers into a
-linear list of hunks; each hunk gets a per-row choice
-(`o` = ours, `t` = theirs, `b` = both — ours then theirs). On `w` /
-`Enter` we rebuild the file from the choices, write it back, and
-`git add` it (clearing the merge entry). Diff3-style base blocks
-aren't yet split out — they appear inside `theirs` as raw lines.
-Pair with `Y` (rebase continue) when resolving mid-rebase.
+Conflicts are resolved in the review view: `ReviewTarget::Conflicts`
+(`id()` `conflicts`, title `conflicts (N files)` -
+`ReviewUi::title_label`). Entry points: `Enter` on a `U/U` Status row
+(that file selected), `M` in Status (the cursor's file when conflicted,
+else the first; `no conflicted (U/U) files` without one), and any merge
+/ rebase / pull / base sync / cherry-pick / revert that stops on
+conflicts (`open_conflict_after_refresh`). The old flat resolve popup
+(`ResolveUi`) is gone.
+
+**The diff.** The listing is `git diff --name-only --diff-filter=U`;
+each file is a `FileEntry` with status `U` whose sides are
+`Side::Conflict { path, theirs }` (counts `+theirs -ours` lines from
+the blocks: `review::diff::conflict_entry`). The worker reads the
+work-tree file and `conflict.rs` parses its `<<<<<<< ours` /
+`=======` / `>>>>>>> theirs` blocks (a diff3 `|||||||` base section is
+kept apart, in neither side - a resolve never leaves it behind) and
+builds two texts: **ours** (every block replaced by its ours lines) and
+**theirs** (by its theirs lines), plus each block's line range in
+both texts and in the file (`conflict::Info` / `Span`). The section's
+diff is the ordinary `similar` diff of ours (old) vs theirs (new), so
+the unchanged runs fold, each block is a change run, and `t` shows ours
+| theirs side by side. Never cached: the file is read on every diff,
+so a resolve or a hand edit shows at once. A note row under the header
+names the labels (`ours: HEAD | theirs: origin/main`); a file with no
+block left shows only `no conflicts left - s marks it resolved`.
+
+| Key (conflicts review) | Action |
+| --- | ------ |
+| `r o` / `r t` / `r b` (diff) | Resolve the block(s) of the hunk under the cursor as ours / theirs / both (ours then theirs): a changed row's run, a context row's whole hunk; a block matches when its ours range meets the run's old range (an empty ours side: its theirs range, else its position). On the header, a fold or a note: every block of the file |
+| `r o` / `r t` / `r b` (list) | The same for every block of the file |
+| `r u` | Undo: `git checkout -m -- <file>` puts the markers back |
+| `s` (list or diff) | Mark resolved: `git add -- <file>` when no block is left (checked again on the worker - disk wins), the file leaves the list; with blocks left, `N conflicts left in <file>` |
+| `o` | Open in the Editor at the work-tree line (`Info::worktree_line`), for hand edits; `R` reloads after |
+| `u` `+` `U` `d` | Refused with a message (no staging here) |
+
+A resolve rewrites the work-tree file (`conflict::resolve`: the
+rebuild from `conflict.rs`, nothing staged; a file whose block count
+changed since the review saw it is refused - `R` reloads) on the worker
+and comes back as `ReviewApplied` with a fresh entry, so that one
+section re-diffs in place (fold state kept, the cursor's row restored -
+`ReviewUi::restore_cursor`). `s` goes through `run_review_stage` and
+re-lists; when the listing comes back empty the review closes and the
+footer says `all conflicts resolved - Y continues the <merge | rebase |
+cherry-pick | revert>, N aborts`. Tests: `conflict::tests::*` (parse /
+rebuild / sides / ranges / diff3 / CRLF / malformed),
+`conflict_tests::a_hunk_resolves_only_its_block_and_r_u_restores_the_markers`,
+`merging_the_base_from_the_pull_form_resolves_in_the_review`; the glyph
+guard's `git:review-conflicts` (and `@160x50` split).
+
+## Pull request creation
 
 The **create** template starts with two editable comment lines:
 
@@ -1093,12 +1161,12 @@ interactive rebase, conflict resolution UI, blame, PR threads +
 replies) is in. Remaining v2 candidates: suggestion blocks
 inside replies (`\`\`\`suggestion`); inline per-line comments
 keyed off the Diff pane (needs position → GitHub-position
-mapping); diff3-style base section in the resolve popup.
+mapping); a diff3 base column in the conflicts review.
 
 ## The `?` Here section
 
 `hints` was already per state (each pane, the review view, the PR /
-stash / blame / resolve / rebase popups, the message editor, the repo
+stash / blame / rebase popups, the message editor, the repo
 dropdown, a confirm), so `hint_row` is `hints()` and `help_here` titles
 it `Here: <state>` (`Here: Status pane`, `Here: Preview pane`, `Here: PR
 detail`, ...); the review view's Here is the whole `review::KEYS` list.

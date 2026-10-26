@@ -182,7 +182,7 @@ pub fn revert_argv(sha: &str, merge: bool) -> Vec<String> {
 }
 
 /// Run a revert; conflicts come back as an error that says to resolve
-/// (the tab opens the resolve popup).
+/// (the tab opens the conflicts review).
 pub async fn revert(repo: &Path, sha: &str) -> Result<String, String> {
     let parents = run(repo, &argv(&["rev-list", "--parents", "-n1", sha]), &[]).await?;
     let merge = parents.split_whitespace().count() > 2;
@@ -290,11 +290,22 @@ pub fn in_progress(repo: &Path) -> Option<&'static str> {
     .map(|(_, what)| what)
 }
 
-/// `Y`: continue what is in progress (rebase, merge or cherry-pick).
-pub async fn continue_op(repo: &Path) -> Result<String, String> {
-    let what = in_progress(repo).unwrap_or("rebase");
+/// `Y`: argv continuing `what` ([`in_progress`]'s word: `rebase` /
+/// `merge` / `cherry-pick` / `revert`).
+pub fn continue_argv(what: &str) -> Vec<String> {
+    argv(&[what, "--continue"])
+}
+
+/// `N`: argv aborting `what`.
+pub fn abort_argv(what: &str) -> Vec<String> {
+    argv(&[what, "--abort"])
+}
+
+/// `Y`: continue `what` (what the tab saw in progress); the commit it
+/// makes keeps git's message (`GIT_EDITOR=true`).
+pub async fn continue_op(repo: &Path, what: &str) -> Result<String, String> {
     let env = vec![("GIT_EDITOR".to_string(), "true".to_string())];
-    let (status, out, err) = run_status(repo, &argv(&[what, "--continue"]), &env).await?;
+    let (status, out, err) = run_status(repo, &continue_argv(what), &env).await?;
     if !status.success() {
         let one = format!(
             "{what} --continue: {}",
@@ -306,10 +317,9 @@ pub async fn continue_op(repo: &Path) -> Result<String, String> {
     Ok(format!("{what} continued"))
 }
 
-/// `N`: abort what is in progress.
-pub async fn abort_op(repo: &Path) -> Result<String, String> {
-    let what = in_progress(repo).unwrap_or("rebase");
-    let (status, out, err) = run_status(repo, &argv(&[what, "--abort"]), &[]).await?;
+/// `N`: abort `what`.
+pub async fn abort_op(repo: &Path, what: &str) -> Result<String, String> {
+    let (status, out, err) = run_status(repo, &abort_argv(what), &[]).await?;
     if !status.success() {
         let one = format!(
             "{what} --abort: {}",
@@ -326,6 +336,14 @@ mod tests {
     use super::super::testutil as tu;
     use super::super::testutil::*;
     use super::*;
+
+    #[test]
+    fn continue_and_abort_argv_follow_what_is_in_progress() {
+        for what in ["rebase", "merge", "cherry-pick", "revert"] {
+            assert_eq!(continue_argv(what), [what, "--continue"]);
+            assert_eq!(abort_argv(what), [what, "--abort"]);
+        }
+    }
 
     fn write_msg(text: &str) -> std::path::PathBuf {
         let p = scratch_path("msg");
@@ -541,7 +559,7 @@ mod tests {
         let e = pick(vec![other]).unwrap_err();
         assert!(e.contains("conflicts"), "{e}");
         assert_eq!(in_progress(&d), Some("cherry-pick"));
-        rt.block_on(abort_op(&d)).unwrap();
+        rt.block_on(abort_op(&d, "cherry-pick")).unwrap();
         assert_eq!(in_progress(&d), None);
         // A conflicting revert: revert `mine`'s parent change after a
         // later edit to the same line.
@@ -550,7 +568,7 @@ mod tests {
         let e = rt.block_on(revert(&d, &sha("HEAD~1"))).unwrap_err();
         assert!(e.contains("conflicts"), "{e}");
         assert_eq!(in_progress(&d), Some("revert"));
-        rt.block_on(abort_op(&d)).unwrap();
+        rt.block_on(abort_op(&d, "revert")).unwrap();
         let _ = std::fs::remove_dir_all(d);
     }
 }

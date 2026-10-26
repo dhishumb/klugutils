@@ -70,6 +70,10 @@ pub enum ReviewTarget {
     },
     /// `stash@{n}` against its base commit.
     Stash(usize),
+    /// The unmerged files of a merge / rebase / cherry-pick / revert:
+    /// each one's ours text (every conflict block -> its ours lines)
+    /// against its theirs text, resolved with `r o` / `r t` / `r b`.
+    Conflicts,
 }
 
 impl ReviewTarget {
@@ -83,6 +87,7 @@ impl ReviewTarget {
             ReviewTarget::Range { pr: Some(p), .. } => format!("pr#{}", p.number),
             ReviewTarget::Range { base, head, .. } => format!("range:{base}..{head}"),
             ReviewTarget::Stash(i) => format!("stash@{{{i}}}"),
+            ReviewTarget::Conflicts => "conflicts".into(),
         }
     }
 
@@ -96,6 +101,7 @@ impl ReviewTarget {
             ReviewTarget::Range { pr: Some(p), .. } => format!("PR #{}", p.number),
             ReviewTarget::Range { base, head, .. } => format!("{}..{}", short(base), short(head)),
             ReviewTarget::Stash(i) => format!("stash@{{{i}}}"),
+            ReviewTarget::Conflicts => "conflicts".into(),
         }
     }
 
@@ -156,6 +162,27 @@ pub enum Cmd {
     /// `git restore --staged .`).
     StageAll {
         unstage: bool,
+    },
+    /// `r o` / `r t` / `r b` in the conflicts review: rewrite file
+    /// `file` (`path`) with these blocks (`None`: every one) resolved as
+    /// `pick`; `expect` is the block count the review shows (a file
+    /// edited since is refused).
+    Resolve {
+        file: usize,
+        path: String,
+        blocks: Option<Vec<usize>>,
+        pick: crate::conflict::Pick,
+        expect: Option<usize>,
+    },
+    /// `r u`: put file `file`'s conflict markers back (`git checkout -m`).
+    Unresolve {
+        file: usize,
+        path: String,
+    },
+    /// `s` in the conflicts review: `git add` the file once no block is
+    /// left in it.
+    MarkResolved {
+        path: String,
     },
     /// Persist `viewed`.
     SaveViewed,
@@ -239,6 +266,9 @@ pub struct ReviewUi {
     /// Set when this review previews a PR to create: the title names it
     /// and `p` writes it.
     pub pr_create: Option<PrCreate>,
+    /// The cursor's row in a section being re-diffed (a conflict
+    /// resolve): put back when its diff lands.
+    restore_cursor: Option<(usize, u32)>,
 }
 
 impl ReviewUi {
@@ -278,6 +308,19 @@ impl ReviewUi {
             drafts: Vec::new(),
             draft_rows: HashSet::new(),
             pr_create: None,
+            restore_cursor: None,
+        }
+    }
+
+    /// The title's label: a conflicts review with its file count
+    /// (`conflicts (2 files)`), else `label` (a PR to create, the target).
+    pub fn title_label(&self) -> String {
+        match self.target {
+            ReviewTarget::Conflicts => {
+                let n = self.doc.sections.len();
+                format!("conflicts ({n} file{})", if n == 1 { "" } else { "s" })
+            }
+            _ => self.label(),
         }
     }
 
@@ -644,6 +687,14 @@ impl ReviewUi {
             }
         }
         self.doc.reindex();
+        if let Some((sec, local)) = self.restore_cursor
+            && self.doc.sections.get(sec).is_some_and(|s| s.diff.is_some())
+        {
+            self.restore_cursor = None;
+            if self.cursor.0 == sec {
+                self.cursor.1 = local;
+            }
+        }
         self.clamp_anchors();
         self.evict();
         self.queue_visible();
@@ -652,6 +703,9 @@ impl ReviewUi {
 
     /// Replace one file's entry after a stage / unstage and refetch it.
     pub fn refresh_entry(&mut self, file: usize, entry: Option<FileEntry>) {
+        if self.target == ReviewTarget::Conflicts && self.cursor.0 == file {
+            self.restore_cursor = Some(self.cursor);
+        }
         let Some(s) = self.doc.sections.get_mut(file) else {
             return;
         };
@@ -1036,6 +1090,12 @@ impl ReviewUi {
                 .and_then(|sh| sh.hunks.first())
                 .map_or(0, |h| h.new_start),
         };
+        // A conflicted file: the theirs line where it sits in the
+        // work-tree file, markers and all.
+        let line0 = match s.shape.as_ref().and_then(|sh| sh.conflict.as_ref()) {
+            Some(c) => c.worktree_line(line0),
+            None => line0,
+        };
         Some(Ok((s.entry.path.clone(), line0 + 1)))
     }
 
@@ -1240,6 +1300,28 @@ impl ReviewUi {
             };
         }
         self.message = None;
+        // The conflicts review: the `r` chord and `s` from either column;
+        // the staging keys don't apply.
+        if self.target == ReviewTarget::Conflicts {
+            if self.pending == Some('r') {
+                self.pending = None;
+                return self.resolve_chord(key.code).into_iter().collect();
+            }
+            if self.pending.is_none() && !self.keys.is_pending() {
+                match key.code {
+                    KeyCode::Char('r') => {
+                        self.pending = Some('r');
+                        return Vec::new();
+                    }
+                    KeyCode::Char('s') => return self.mark_resolved().into_iter().collect(),
+                    KeyCode::Char('u' | '+' | 'U' | 'd') => {
+                        self.message = Some(CONFLICT_KEYS_ONLY.into());
+                        return Vec::new();
+                    }
+                    _ => {}
+                }
+            }
+        }
         // `+` / `U` from either column, an emptied review included; not
         // as the second key of a chord or a count.
         if self.pending.is_none() && !self.keys.is_pending() {
@@ -1253,6 +1335,121 @@ impl ReviewUi {
             Focus::List => self.list_key(key.code),
             Focus::Diff => self.diff_key(key),
         }
+    }
+
+    /// The section the resolve keys act on: the list's file, or the
+    /// cursor's.
+    fn resolve_section(&self) -> usize {
+        match self.focus {
+            Focus::List => self.list_cursor,
+            Focus::Diff => self.cursor.0,
+        }
+    }
+
+    /// The second key of `r` in the conflicts review.
+    fn resolve_chord(&mut self, code: KeyCode) -> Option<Cmd> {
+        use crate::conflict::Pick;
+        let pick = match code {
+            KeyCode::Char('o') => Pick::Ours,
+            KeyCode::Char('t') => Pick::Theirs,
+            KeyCode::Char('b') => Pick::Both,
+            KeyCode::Char('u') => {
+                let file = self.resolve_section();
+                let path = self.doc.sections.get(file)?.entry.path.clone();
+                self.message = Some(format!("{path}: restoring the conflict markers..."));
+                return Some(Cmd::Unresolve { file, path });
+            }
+            _ => return None,
+        };
+        let (file, blocks) = match self.focus {
+            Focus::List => (self.list_cursor, None),
+            Focus::Diff => self.blocks_at_cursor()?,
+        };
+        let s = self.doc.sections.get(file)?;
+        let path = s.entry.path.clone();
+        let info = s.shape.as_ref().and_then(|sh| sh.conflict.clone());
+        if info.as_ref().is_some_and(|c| c.spans.is_empty()) {
+            self.message = Some(format!("no conflicts left in {path} - s marks it resolved"));
+            return None;
+        }
+        self.visual = None;
+        self.visual_col = None;
+        self.message = Some(format!("{path}: resolving ({})...", pick.label()));
+        Some(Cmd::Resolve {
+            file,
+            path,
+            blocks,
+            pick,
+            expect: info.map(|c| c.spans.len()),
+        })
+    }
+
+    /// The conflict blocks the cursor row's hunk covers: a changed row's
+    /// run, a context row's whole hunk. A header, fold or note row (or a
+    /// diff not loaded yet) means the whole file (`None`).
+    fn blocks_at_cursor(&mut self) -> Option<(usize, Option<Vec<usize>>)> {
+        let (sec, local) = self.cursor;
+        let s = self.doc.sections.get(sec)?;
+        let row = s.row(local);
+        let (Some(sh), Some(info)) = (
+            s.shape.as_ref(),
+            s.shape.as_ref().and_then(|sh| sh.conflict.as_ref()),
+        ) else {
+            return Some((sec, None));
+        };
+        let runs: Vec<usize> = match row {
+            RowKind::Line { tag: Tag::Ctx, .. } => s
+                .hunk_of(&row)
+                .map(|h| (sh.hunks[h].first_run..=sh.hunks[h].last_run).collect())
+                .unwrap_or_default(),
+            RowKind::Line { run, .. } | RowKind::Pair { run, .. } => vec![run],
+            _ => return Some((sec, None)),
+        };
+        let mut blocks: Vec<usize> = Vec::new();
+        for r in runs {
+            if let Run::Change {
+                old,
+                old_len,
+                new,
+                new_len,
+            } = sh.runs[r]
+            {
+                for b in info.blocks_in((old, old_len), (new, new_len)) {
+                    if !blocks.contains(&b) {
+                        blocks.push(b);
+                    }
+                }
+            }
+        }
+        if blocks.is_empty() {
+            self.message = Some(
+                "no conflict here - J / K to a hunk, or r on the header for the whole file".into(),
+            );
+            return None;
+        }
+        blocks.sort_unstable();
+        Some((sec, Some(blocks)))
+    }
+
+    /// `s` in the conflicts review: mark the file resolved, once no
+    /// block is left in it.
+    fn mark_resolved(&mut self) -> Option<Cmd> {
+        let s = self.doc.sections.get(self.resolve_section())?;
+        let path = s.entry.path.clone();
+        let left = s
+            .shape
+            .as_ref()
+            .and_then(|sh| sh.conflict.as_ref())
+            .map_or(0, |c| c.spans.len());
+        if left > 0 {
+            self.message = Some(format!(
+                "{left} conflict{} left in {path}",
+                if left == 1 { "" } else { "s" }
+            ));
+            return None;
+        }
+        self.message = Some(format!("marking {path} resolved..."));
+        Some(Cmd::MarkResolved { path })
     }
 
     fn list_key(&mut self, code: KeyCode) -> Vec<Cmd> {
@@ -1606,6 +1803,9 @@ impl ViewLines for ReviewUi {
     }
 }
 
+/// What the conflicts review says to the staging / discard keys.
+const CONFLICT_KEYS_ONLY: &str = "conflicts: r o / r t / r b resolve as ours / theirs / both, r u undoes, s marks the file resolved";
+
 /// Key reference for the review view (help modal + hints). No Ctrl / Alt.
 pub const KEYS: &[(&str, &str)] = &[
     ("j / k", "Move one row (file list or diff)"),
@@ -1697,6 +1897,18 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "p (new PR)",
         "Write the PR this review previews (n in the PR popup / PRs pane): title / body editor, then gh pr create",
+    ),
+    (
+        "r o / r t / r b (conflicts)",
+        "Resolve the conflict block(s) of the hunk under the cursor as ours / theirs / both (from the list, a header or a fold: the whole file); rewrites the work-tree file, stages nothing",
+    ),
+    (
+        "r u (conflicts)",
+        "Undo: put the file's conflict markers back (git checkout -m)",
+    ),
+    (
+        "s (conflicts)",
+        "Mark the file resolved (git add) once no block is left - it leaves the list; the last one closes the review",
     ),
     ("q / Esc", "Close the review"),
 ];

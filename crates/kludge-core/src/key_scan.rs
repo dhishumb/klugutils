@@ -518,7 +518,7 @@ const CAPITAL_ALLOW: &[(&str, &str, &str)] = &[
     ),
     (
         "kludge-tab-git/src/lib.rs",
-        "KeyCode::Char('M') => self.open_resolve_for_cursor(),",
+        "KeyCode::Char('M') => self.open_conflicts_review(),",
         "pending",
     ),
     (
@@ -528,12 +528,12 @@ const CAPITAL_ALLOW: &[(&str, &str, &str)] = &[
     ),
     (
         "kludge-tab-git/src/lib.rs",
-        "KeyCode::Char('Y') => self.rebase_continue(),",
+        "KeyCode::Char('Y') => self.continue_in_progress(),",
         "pending",
     ),
     (
         "kludge-tab-git/src/lib.rs",
-        "KeyCode::Char('N') => self.rebase_abort(),",
+        "KeyCode::Char('N') => self.abort_in_progress(),",
         "pending",
     ),
     (

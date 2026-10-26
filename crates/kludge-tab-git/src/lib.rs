@@ -32,6 +32,9 @@ use kludge_tab_api::{
     WhichKeySheet, which_key_rows,
 };
 
+mod conflict;
+#[cfg(test)]
+mod conflict_tests;
 mod error_view;
 #[cfg(test)]
 mod error_view_tests;
@@ -171,9 +174,6 @@ pub struct GitTab {
     /// Diff pane (after the file is identified from the cursor's
     /// hunk header).
     blame: Option<BlameUi>,
-    /// Conflict-resolve popup state. None when closed. Opened by `M`
-    /// (mnemonic: merge-resolve) on a `U`-marked entry in Status.
-    resolve: Option<ResolveUi>,
     /// Interactive-rebase planner popup. None when closed. Opened by
     /// `I` in the Log pane (rebase = commits AFTER the selected one,
     /// i.e. `<selected>..HEAD`).
@@ -204,6 +204,8 @@ pub struct GitTab {
     stash_pane: Vec<crate::git::cmd::Stash>,
     stash_cursor: usize,
     ahead_behind: Option<(u32, u32)>,
+    /// HEAD's branch against the base branch (Branches title, pull form).
+    base_sync: Option<gitcmd::BaseSync>,
     /// The `gh` binary (tests point it at one that doesn't exist).
     gh_program: &'static str,
     /// What the Log pane lists (`/` search, `f` path, `M` merges).
@@ -219,8 +221,8 @@ pub struct GitTab {
     form: Option<(Form, FormPurpose)>,
     /// `rebase` / `merge` / `cherry-pick` in progress (every refresh).
     in_progress: Option<&'static str>,
-    /// A merge / rebase / pull stopped on conflicts: open the resolve
-    /// popup on the first conflicted file once the refresh lands.
+    /// A merge / rebase / pull stopped on conflicts: open the conflicts
+    /// review on the first conflicted file once the refresh lands.
     open_conflict_after_refresh: bool,
     /// A `Refresh`'s two halves (branches + status, the Log page) have
     /// landed; `finish_refresh` runs once both have.
@@ -305,8 +307,9 @@ enum FormPurpose {
     Push { branch: String, remote: String },
     /// `--force-with-lease` chosen: the branch name typed to confirm.
     ForcePush { branch: String },
-    /// `p`: the pull mode choice.
-    Pull,
+    /// `p`: the pull mode choice (`base_ref`: what the base choices
+    /// name, empty without them).
+    Pull { base_ref: String },
     /// `n` in Stashes: message + flags.
     StashPush,
     /// `r` in Stashes.
@@ -334,53 +337,6 @@ enum FormPurpose {
         number: u64,
         method: ops::pr::MergeMethod,
     },
-}
-
-/// State for the conflict-resolve popup (`M` in the Status pane on a
-/// `U`-marked file). Reads the file from disk, parses standard
-/// `<<<<<<<` / `=======` / `>>>>>>>` conflict blocks, and walks the
-/// user through accepting `ours` / `theirs` / `both` per hunk. On
-/// commit (`w`) we rebuild the file from the per-hunk choices, write
-/// it, and `git add`.
-struct ResolveUi {
-    /// Repo-relative path (echoed from `FileStatus.path`).
-    file: String,
-    /// Linear parse of the file: alternating `Text` runs (unchanged)
-    /// and `Hunk` runs (conflict blocks). Order matters — rebuild
-    /// walks this top-to-bottom.
-    parts: Vec<ConflictPart>,
-    /// Cursor into `parts`, scoped to hunks only. We translate this
-    /// index into "the Nth hunk" lazily so j/k feel natural.
-    hunk_cursor: usize,
-    /// Scroll offset for the rendered list.
-    scroll: usize,
-    /// `Some(message)` while we're awaiting confirmation that all
-    /// hunks have a non-`Pending` choice. Cleared when the user picks
-    /// or presses `q`.
-    pending_msg: Option<String>,
-}
-
-#[derive(Clone)]
-enum ConflictPart {
-    /// One or more "calm" lines (no conflict markers) that get copied
-    /// through verbatim on resolve.
-    Text(Vec<String>),
-    /// One <<<<<<<…>>>>>>> block.
-    Hunk {
-        ours_label: String,
-        theirs_label: String,
-        ours: Vec<String>,
-        theirs: Vec<String>,
-        choice: ResolveChoice,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResolveChoice {
-    Pending,
-    Ours,
-    Theirs,
-    Both,
 }
 
 /// State for the interactive-rebase planner popup (`I` chord in the
@@ -790,7 +746,6 @@ impl GitTab {
             prs: None,
             stashes: None,
             blame: None,
-            resolve: None,
             rebase: None,
             review: None,
             review_token: 0,
@@ -803,6 +758,7 @@ impl GitTab {
             stash_pane: Vec::new(),
             stash_cursor: 0,
             ahead_behind: None,
+            base_sync: None,
             gh_program: "gh",
             log_query: LogQuery::default(),
             log_limit: ops::log::PAGE,
@@ -914,6 +870,7 @@ impl GitTab {
                             clamp_cursor(&mut self.stash_cursor, self.stash_pane.len());
                         }
                         GitOutcome::AheadBehind(ab) => self.ahead_behind = ab,
+                        GitOutcome::BaseSync(b) => self.base_sync = b,
                         GitOutcome::InProgress(p) => self.in_progress = p,
                         GitOutcome::AmendChecked {
                             edit,
@@ -1273,6 +1230,12 @@ impl GitTab {
                     let _ = tx.send(done_or_conflict(r));
                 });
             }
+            GitOp::SyncBase { mode, base_ref } => {
+                self.spawn_git(async move {
+                    let r = ops::remote::sync_base(&repo.path, mode, &base_ref).await;
+                    let _ = tx.send(done_or_conflict(r));
+                });
+            }
             GitOp::Fetch => {
                 self.spawn_git(async move {
                     let r = ops::remote::fetch(&repo.path).await;
@@ -1446,16 +1409,6 @@ impl GitTab {
                     });
                 });
             }
-            GitOp::WriteResolved { file, content } => {
-                self.spawn_git(async move {
-                    let _ = tx.send(
-                        match gitcmd::write_resolved(repo.path.clone(), file, content).await {
-                            Ok(m) => GitOutcome::Done(m),
-                            Err(e) => GitOutcome::Error(e),
-                        },
-                    );
-                });
-            }
             GitOp::RebaseCandidates { base_sha } => {
                 let base_clone = base_sha.clone();
                 self.spawn_git(async move {
@@ -1483,21 +1436,23 @@ impl GitTab {
                     let _ = tx.send(done_or_conflict(r));
                 });
             }
-            GitOp::RebaseContinue => {
+            GitOp::Continue(what) => {
                 self.spawn_git(async move {
-                    let r = ops::commit::continue_op(&repo.path).await.map_err(|e| {
-                        if ops::says_conflict(&e) {
-                            format!("{e} - conflicts: resolve with M, Y continue, N abort")
-                        } else {
-                            e
-                        }
-                    });
+                    let r = ops::commit::continue_op(&repo.path, what)
+                        .await
+                        .map_err(|e| {
+                            if ops::says_conflict(&e) {
+                                format!("{e} - conflicts: resolve with M, Y continue, N abort")
+                            } else {
+                                e
+                            }
+                        });
                     let _ = tx.send(done_or_conflict(r));
                 });
             }
-            GitOp::RebaseAbort => {
+            GitOp::Abort(what) => {
                 self.spawn_git(async move {
-                    let r = ops::commit::abort_op(&repo.path).await;
+                    let r = ops::commit::abort_op(&repo.path, what).await;
                     let _ = tx.send(done_or_conflict(r));
                 });
             }
@@ -1691,54 +1646,22 @@ impl GitTab {
         self.blame = None;
     }
 
-    /// `M` in Status pane: parse the file's conflict markers and pop
-    /// the resolve UI. Only acts on entries with `Conflict` kind —
-    /// other rows surface a status-line message instead.
-    fn open_resolve_for_cursor(&mut self) {
-        let Some(entry) = self.status.get(self.status_cursor).cloned() else {
+    /// `M` in Status (and `Enter` on a `U/U` row, and a merge / rebase
+    /// that stopped on conflicts): the conflicts review, on the cursor's
+    /// file when it is conflicted, else on the first conflicted one.
+    fn open_conflicts_review(&mut self) {
+        let at_cursor = self
+            .status
+            .get(self.status_cursor)
+            .filter(|f| f.kind == StatusKind::Conflict);
+        let Some(f) =
+            at_cursor.or_else(|| self.status.iter().find(|f| f.kind == StatusKind::Conflict))
+        else {
+            self.last_status_msg = Some("no conflicted (U/U) files".into());
             return;
         };
-        if entry.kind != StatusKind::Conflict {
-            self.last_status_msg =
-                Some("resolve: file isn't conflicted (U/U)".into());
-            return;
-        }
-        let Some(repo) = self.current_repo() else {
-            self.last_status_msg = Some("no repo selected".into());
-            return;
-        };
-        let abs = repo.path.join(&entry.path);
-        let text = match std::fs::read_to_string(&abs) {
-            Ok(t) => t,
-            Err(e) => {
-                self.last_status_msg =
-                    Some(format!("resolve: read {}: {e}", abs.display()));
-                return;
-            }
-        };
-        let parts = parse_conflict_parts(&text);
-        let hunk_count = parts
-            .iter()
-            .filter(|p| matches!(p, ConflictPart::Hunk { .. }))
-            .count();
-        if hunk_count == 0 {
-            self.last_status_msg = Some(format!(
-                "resolve: no conflict markers in {} - was it already resolved? Run `git add` or refresh.",
-                entry.path
-            ));
-            return;
-        }
-        self.resolve = Some(ResolveUi {
-            file: entry.path,
-            parts,
-            hunk_cursor: 0,
-            scroll: 0,
-            pending_msg: None,
-        });
-    }
-
-    fn close_resolve(&mut self) {
-        self.resolve = None;
+        let path = f.path.clone();
+        self.open_review(ReviewTarget::Conflicts, Some(path));
     }
 
     /// `I` in Log: open the rebase planner using the *cursor commit*
@@ -1820,88 +1743,29 @@ impl GitTab {
         self.last_status_msg = Some("rebasing...".into());
     }
 
-    /// `Y` (continue) / `N` (abort) work globally — useful when the
-    /// rebase pauses mid-conflict and the popup has closed. They're
-    /// no-ops when no rebase is in progress (git surfaces a clear
-    /// error if so, routed to the status line).
-    fn rebase_continue(&mut self) {
-        self.dispatch(GitOp::RebaseContinue);
-        self.last_status_msg = Some("rebase --continue...".into());
+    /// `Y` (continue) / `N` (abort) work from any pane, on whatever is
+    /// in progress: a rebase, merge, cherry-pick or revert (`in_progress`,
+    /// read every refresh). Nothing in progress: the footer says so.
+    fn continue_in_progress(&mut self) {
+        self.in_progress_op(true);
     }
 
-    fn rebase_abort(&mut self) {
-        self.dispatch(GitOp::RebaseAbort);
-        self.last_status_msg = Some("rebase --abort...".into());
+    fn abort_in_progress(&mut self) {
+        self.in_progress_op(false);
     }
 
-    /// Rebuild the file from the resolve UI's per-hunk choices and
-    /// dispatch a `WriteResolved` op. Returns false (and sets a
-    /// status message) if any hunk is still `Pending`.
-    fn commit_resolve(&mut self) {
-        let Some(ui) = self.resolve.as_mut() else { return };
-        if ui.parts.iter().any(|p| {
-            matches!(
-                p,
-                ConflictPart::Hunk {
-                    choice: ResolveChoice::Pending,
-                    ..
-                }
-            )
-        }) {
-            ui.pending_msg = Some(
-                "some hunks still pending - pick o/t/b for each (or q to cancel)".into(),
-            );
+    fn in_progress_op(&mut self, go_on: bool) {
+        let Some(what) = self.in_progress else {
+            self.last_status_msg = Some("nothing in progress".into());
             return;
-        }
-        let mut out = String::new();
-        for part in &ui.parts {
-            match part {
-                ConflictPart::Text(lines) => {
-                    for l in lines {
-                        out.push_str(l);
-                        out.push('\n');
-                    }
-                }
-                ConflictPart::Hunk {
-                    ours,
-                    theirs,
-                    choice,
-                    ..
-                } => {
-                    let chosen: &[String] = match choice {
-                        ResolveChoice::Ours => ours,
-                        ResolveChoice::Theirs => theirs,
-                        ResolveChoice::Both => {
-                            // Concatenate ours then theirs. Same shape
-                            // `git checkout --conflict=diff3 + merge -X
-                            // theirs` would produce.
-                            for l in ours {
-                                out.push_str(l);
-                                out.push('\n');
-                            }
-                            theirs
-                        }
-                        ResolveChoice::Pending => unreachable!(),
-                    };
-                    for l in chosen {
-                        out.push_str(l);
-                        out.push('\n');
-                    }
-                }
-            }
-        }
-        // Preserve trailing-newline behaviour roughly. `String::push_str`
-        // with `\n` per line always ends with `\n`; that matches what
-        // most text-file conventions want. If the original file didn't
-        // end in a newline, we accept the divergence — git diff will
-        // flag it on the next commit if so.
-        let file = ui.file.clone();
-        self.close_resolve();
-        self.dispatch(GitOp::WriteResolved {
-            file,
-            content: out,
-        });
-        self.last_status_msg = Some("resolving...".into());
+        };
+        let (op, verb) = if go_on {
+            (GitOp::Continue(what), "--continue")
+        } else {
+            (GitOp::Abort(what), "--abort")
+        };
+        self.dispatch(op);
+        self.last_status_msg = Some(format!("{what} {verb}..."));
     }
 
     fn open_stashes(&mut self) {
@@ -2408,6 +2272,7 @@ impl GitTab {
         self.stash_pane.clear();
         self.stash_cursor = 0;
         self.ahead_behind = None;
+        self.base_sync = None;
         // Another repo: the Log starts unfiltered on one page.
         self.log_query = LogQuery::default();
         self.log_limit = ops::log::PAGE;
@@ -3147,14 +3012,15 @@ impl GitTab {
     fn refresh_side_panes(&mut self, repo: &Repo, force_prs: bool) {
         let tx = self.tx.clone();
         let path = repo.path.clone();
-        self.in_flight = self.in_flight.saturating_add(4);
+        self.in_flight = self.in_flight.saturating_add(5);
         self.spawn_git(async move {
             let ip = ops::commit::in_progress(&path);
             // A stat; HEAD is asked for only while a bisect runs.
             let bisecting = ops::bisect::active(&path);
-            let (st, ab) = tokio::join!(
+            let (st, ab, base) = tokio::join!(
                 gitcmd::stash_list(path.clone()),
                 gitcmd::ahead_behind(path.clone()),
+                gitcmd::base_sync(path.clone()),
             );
             let testing = if bisecting {
                 Some(
@@ -3167,6 +3033,7 @@ impl GitTab {
             };
             let _ = tx.send(GitOutcome::StashPane(st.unwrap_or_default()));
             let _ = tx.send(GitOutcome::AheadBehind(ab));
+            let _ = tx.send(GitOutcome::BaseSync(base));
             let _ = tx.send(GitOutcome::InProgress(ip));
             let _ = tx.send(GitOutcome::BisectActive(testing));
         });
@@ -3283,6 +3150,16 @@ impl GitTab {
             return;
         };
         match result {
+            Ok(l) if ui.target == ReviewTarget::Conflicts && l.files.is_empty() => {
+                // The last conflict marked resolved: back to the panes.
+                self.review = None;
+                self.last_status_msg = Some(match self.in_progress {
+                    Some(what) => {
+                        format!("all conflicts resolved - Y continues the {what}, N aborts")
+                    }
+                    None => "all conflicts resolved".into(),
+                });
+            }
             Ok(l) => {
                 if let Some(v) = &l.viewed {
                     self.viewed_mem.insert((repo, ui.target.id()), v.clone());
@@ -3444,6 +3321,23 @@ impl GitTab {
                     gitcmd::stage_all(repo).await
                 }
             }),
+            ReviewCmd::Resolve {
+                file,
+                path,
+                blocks,
+                pick,
+                expect,
+            } => self.run_conflict_write(file, path.clone(), async move {
+                conflict::resolve(&repo, &path, blocks, pick, expect).await
+            }),
+            ReviewCmd::Unresolve { file, path } => {
+                self.run_conflict_write(file, path.clone(), async move {
+                    conflict::unresolve(&repo, &path).await
+                })
+            }
+            ReviewCmd::MarkResolved { path } => {
+                self.run_review_stage(async move { conflict::mark_resolved(&repo, &path).await })
+            }
             ReviewCmd::Comment { anchor, suggestion } => {
                 self.start_inline_comment(&repo, anchor, suggestion)
             }
@@ -3488,6 +3382,36 @@ impl GitTab {
                 });
             }
         }
+    }
+
+    /// A conflicts-review write to file `file` (`path`): on the worker,
+    /// then that file is re-listed (fresh counts) and re-diffed in
+    /// place - `ReviewApplied`, the fold state and the cursor kept.
+    fn run_conflict_write(
+        &mut self,
+        file: usize,
+        path: String,
+        op: impl std::future::Future<Output = Result<String, String>> + Send + 'static,
+    ) {
+        let (Some(token), Some(repo)) = (
+            self.review.as_ref().map(|u| u.token),
+            self.current_repo().map(|r| r.path.clone()),
+        ) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.spawn_git(async move {
+            let result = match op.await {
+                Ok(msg) => Ok((msg, Some(review::diff::conflict_entry(&repo, &path).await))),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(GitOutcome::ReviewApplied {
+                token,
+                file,
+                result,
+            });
+        });
     }
 
     /// A whole-file / everything stage write from the review, on the
@@ -3575,6 +3499,9 @@ impl GitTab {
         match self.focus {
             Pane::Status => {
                 if let Some(f) = self.status.get(self.status_cursor).cloned() {
+                    if f.kind == StatusKind::Conflict {
+                        return self.open_review(ReviewTarget::Conflicts, Some(f.path));
+                    }
                     let staged = !f.is_unstaged() && f.is_staged();
                     self.open_review(ReviewTarget::Worktree { staged }, Some(f.path));
                 }
@@ -3666,8 +3593,8 @@ impl GitTab {
     }
 
     /// Both halves of a refresh are in: settle the Preview (it may fall
-    /// back to the Log's head commit) and open the resolve popup when a
-    /// merge / rebase just stopped on conflicts.
+    /// back to the Log's head commit) and open the conflicts review when
+    /// a merge / rebase just stopped on conflicts.
     fn finish_refresh(&mut self) {
         if !(self.refresh_got_panes && self.refresh_got_log) {
             return;
@@ -3683,7 +3610,7 @@ impl GitTab {
         {
             self.status_cursor = i;
             self.set_focus(Pane::Status);
-            self.open_resolve_for_cursor();
+            self.open_conflicts_review();
         }
     }
 
@@ -3857,10 +3784,16 @@ impl GitTab {
                 });
                 self.last_status_msg = Some("pushing (--force-with-lease)...".into());
             }
-            FormPurpose::Pull => {
-                let mode = PullMode::from_label(form.value(0));
-                self.dispatch(GitOp::PullWith(mode));
-                self.last_status_msg = Some(format!("pulling ({})...", mode.label()));
+            FormPurpose::Pull { base_ref } => {
+                let mode = PullMode::from_label(form.value(0), &base_ref);
+                let label = mode.label(&base_ref);
+                if mode.is_base() {
+                    self.dispatch(GitOp::SyncBase { mode, base_ref });
+                    self.last_status_msg = Some(format!("{label}..."));
+                } else {
+                    self.dispatch(GitOp::PullWith(mode));
+                    self.last_status_msg = Some(format!("pulling ({label})..."));
+                }
             }
             FormPurpose::StashPush => {
                 let opts = ops::stash::PushOpts {
@@ -4388,11 +4321,22 @@ impl GitTab {
         );
     }
 
-    /// `p`: the pull popup.
+    /// `p`: the pull popup - the pulls, then (HEAD on a branch with a
+    /// base to sync with) `merge <base>` / `rebase onto <base>`.
     fn open_pull(&mut self) {
-        let labels: Vec<&str> = PullMode::ALL.iter().map(|m| m.label()).collect();
-        let f = Form::new("pull", "pull").choice("mode", &labels, PullMode::FfOnly.label());
-        self.open_form(f, FormPurpose::Pull);
+        let base_ref = self
+            .base_sync
+            .as_ref()
+            .map(|b| b.base_ref.clone())
+            .unwrap_or_default();
+        let mut modes = PullMode::ALL.to_vec();
+        if self.base_sync.is_some() {
+            modes.extend(PullMode::BASE);
+        }
+        let labels: Vec<String> = modes.iter().map(|m| m.label(&base_ref)).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let f = Form::new("pull", "pull").choice("mode", &refs, &PullMode::FfOnly.label(""));
+        self.open_form(f, FormPurpose::Pull { base_ref });
     }
 
     /// `d` in the Preview: discard the hunk under the cursor (or the `V`
@@ -4460,10 +4404,16 @@ const STATUS_KEYS: &[(&str, &str)] = &[
     ),
     ("y", "copy the file's path"),
     ("o", "open the file in the Editor"),
-    ("M", "resolve the conflicted (U/U) file"),
+    (
+        "M",
+        "conflicts review on the conflicted (U/U) file (Enter on one too)",
+    ),
     ("P/p", "push / pull popup"),
     ("H/T", "PRs / stash popup"),
-    ("Y/N", "continue / abort a rebase or merge"),
+    (
+        "Y/N",
+        "continue / abort the rebase, merge, cherry-pick or revert in progress",
+    ),
     ("r/R", "repo / refresh"),
     ("ge", GE_HELP),
 ];
@@ -4516,7 +4466,7 @@ const LOG_KEYS: &[(&str, &str)] = &[
     ("Home/G", "top / bottom (G loads 200 more)"),
     (
         "C",
-        "cherry-pick the commit onto HEAD (the V range, oldest first); conflicts open the resolve popup",
+        "cherry-pick the commit onto HEAD (the V range, oldest first); conflicts open the conflicts review",
     ),
     (
         "V",
@@ -4551,10 +4501,13 @@ const LOG_KEYS: &[(&str, &str)] = &[
     ("y", "copy the short SHA"),
     (
         "Y",
-        "copy the full SHA (continues a rebase / merge in progress)",
+        "copy the full SHA (continues what is in progress instead)",
     ),
     ("c", "check out the commit (detached HEAD; y/N)"),
-    ("N", "abort a rebase / merge in progress"),
+    (
+        "N",
+        "abort the rebase / merge / cherry-pick / revert in progress",
+    ),
     ("P/p", "push / pull popup"),
     ("R", "refresh"),
 ];
@@ -4672,10 +4625,14 @@ const REVIEW_CHORDS: &[(&str, &str)] = &[
     ("z R", "expand all files"),
     ("] f", "next file"),
     ("[ f", "previous file"),
+    ("r o", "resolve as ours"),
+    ("r t", "resolve as theirs"),
+    ("r b", "resolve as both (ours then theirs)"),
+    ("r u", "undo: the conflict markers back"),
 ];
 
 /// A write's result as an outcome: an error that says it stopped on
-/// conflicts becomes `Conflict` (the resolve popup opens). Only the
+/// conflicts becomes `Conflict` (the conflicts review opens). Only the
 /// first line decides: a hook report below it (pre-commit's `check for
 /// merge conflicts....Passed`) is not a conflict.
 fn done_or_conflict(r: Result<String, String>) -> GitOutcome {
@@ -4937,9 +4894,6 @@ impl Tab for GitTab {
         if self.blame.is_some() {
             self.render_blame(frame, area);
         }
-        if self.resolve.is_some() {
-            self.render_resolve(frame, area);
-        }
         if self.rebase.is_some() {
             self.render_rebase(frame, area);
         }
@@ -4968,7 +4922,6 @@ impl Tab for GitTab {
             || self.prs.is_some()
             || self.stashes.is_some()
             || self.blame.is_some()
-            || self.resolve.is_some()
             || self.rebase.is_some()
             || self.body_modal.is_some()
             || self.list_popup.is_some()
@@ -5008,7 +4961,6 @@ impl Tab for GitTab {
             && self.prs.is_none()
             && self.stashes.is_none()
             && self.blame.is_none()
-            && self.resolve.is_none()
             && self.rebase.is_none()
             && self.body_modal.is_none()
     }
@@ -5105,12 +5057,6 @@ impl Tab for GitTab {
         // Blame popup — same precedence as PRs / stashes.
         if self.blame.is_some() {
             self.handle_blame_key(key.code);
-            return;
-        }
-
-        // Conflict-resolve popup.
-        if self.resolve.is_some() {
-            self.handle_resolve_key(key.code);
             return;
         }
 
@@ -5332,12 +5278,11 @@ impl Tab for GitTab {
             KeyCode::Char('p') => self.open_pull(),
             KeyCode::Char('H') => self.open_prs(),
             KeyCode::Char('T') => self.open_stashes(),
-            KeyCode::Char('M') => self.open_resolve_for_cursor(),
+            KeyCode::Char('M') => self.open_conflicts_review(),
             // Rebase planner: `I` from the Log pane. From other panes
-            // it's a no-op (no commit selected). `Y`/`N` drive
-            // continue/abort of any in-progress rebase (`.git/rebase-*`
-            // directory present) — useful after `M` resolves a paused
-            // step.
+            // it's a no-op (no commit selected). `Y`/`N` continue / abort
+            // whatever is in progress (rebase, merge, cherry-pick,
+            // revert) - after the conflicts review resolved a stop.
             KeyCode::Char('I') => {
                 if matches!(self.focus, Pane::Log) {
                     self.open_rebase_for_log_cursor();
@@ -5346,8 +5291,8 @@ impl Tab for GitTab {
                         Some("rebase: focus the Log pane (L) and select the base commit".into());
                 }
             }
-            KeyCode::Char('Y') => self.rebase_continue(),
-            KeyCode::Char('N') => self.rebase_abort(),
+            KeyCode::Char('Y') => self.continue_in_progress(),
+            KeyCode::Char('N') => self.abort_in_progress(),
             KeyCode::Enter => match self.focus {
                 Pane::Branches => self.checkout_at_cursor(),
                 Pane::Status | Pane::Log | Pane::Prs | Pane::Stashes => {
@@ -5404,15 +5349,6 @@ impl Tab for GitTab {
                 ("g/G", "top / bottom"),
                 ("PgUp/PgDn", "page"),
                 ("q/Esc", "close"),
-            ];
-        }
-        if self.resolve.is_some() {
-            return vec![
-                ("j/k ]/[", "hunk"),
-                ("o/t/b", "ours / theirs / both"),
-                ("u", "undo choice"),
-                ("w / Enter", "write & stage"),
-                ("q/Esc", "cancel"),
             ];
         }
         if self.rebase.is_some() {
@@ -5511,8 +5447,6 @@ impl Tab for GitTab {
             "Here: no repo"
         } else if self.blame.is_some() {
             "Here: blame"
-        } else if self.resolve.is_some() {
-            "Here: conflict resolution"
         } else if self.rebase.is_some() {
             "Here: interactive rebase"
         } else if self.custom_out.is_some() {
@@ -5657,7 +5591,7 @@ impl Tab for GitTab {
                     ),
                     (
                         "p",
-                        "Pull popup: ff-only / rebase / merge (`--no-rebase`); conflicts open the resolve popup",
+                        "Pull popup: ff-only / rebase / merge (`--no-rebase`), then - HEAD on a branch other than the base - merge <base> / rebase onto <base> (origin/<base> fetched first); conflicts open the conflicts review",
                     ),
                     (
                         "f (Branches)",
@@ -5720,15 +5654,25 @@ impl Tab for GitTab {
                 title: "Git tab - conflict resolution",
                 bindings: vec![
                     (
-                        "M (Status, on a U/U file)",
-                        "Open the resolve popup (opens by itself when a merge / rebase / pull stops on conflicts)",
+                        "M / Enter (Status, on a U/U file)",
+                        "Open the conflicts review (opens by itself when a merge / rebase / pull stops on conflicts): each file's ours text against its theirs text",
                     ),
-                    ("j/k or ]/[ (in popup)", "Next / previous hunk"),
-                    ("o / t / b", "Pick ours / theirs / both for the current hunk"),
-                    ("u", "Undo the choice for the current hunk"),
-                    ("w / Enter", "Write the resolved file + `git add`"),
-                    ("q / Esc", "Cancel without writing"),
-                    ("Y / N", "Continue / abort the rebase or merge"),
+                    (
+                        "r o / r t / r b (conflicts review)",
+                        "Resolve the block(s) under the cursor's hunk as ours / theirs / both; from the list, a header or a fold: the whole file",
+                    ),
+                    (
+                        "r u (conflicts review)",
+                        "Put the file's conflict markers back",
+                    ),
+                    (
+                        "s (conflicts review)",
+                        "Mark the file resolved (git add) once no block is left",
+                    ),
+                    (
+                        "Y / N",
+                        "Continue / abort the rebase, merge, cherry-pick or revert in progress",
+                    ),
                 ],
             },
         ]
@@ -6054,7 +5998,7 @@ impl GitTab {
                 }
             })
             .collect();
-        let block = pane_block(" Branches ", focused);
+        let block = pane_block(&self.branches_title(), focused);
         let list = List::new(items).block(block).highlight_style(highlight(focused));
         let mut state = ListState::default();
         if !rows.is_empty() {
@@ -6119,6 +6063,22 @@ impl GitTab {
             state.select(Some(self.status_cursor.min(self.status.len() - 1)));
         }
         frame.render_stateful_widget(table, area, &mut state);
+    }
+
+    /// ` Branches `, then HEAD against the base branch when it differs:
+    /// ` Branches | vs origin/main: ^2 v5 ` (a zero side left out).
+    fn branches_title(&self) -> String {
+        let sync = self.base_sync.as_ref().and_then(|b| {
+            let mut parts = Vec::new();
+            if b.ahead > 0 {
+                parts.push(format!("^{}", b.ahead));
+            }
+            if b.behind > 0 {
+                parts.push(format!("v{}", b.behind));
+            }
+            (!parts.is_empty()).then(|| format!(" | vs {}: {}", b.base_ref, parts.join(" ")))
+        });
+        format!(" Branches{} ", sync.unwrap_or_default())
     }
 
     /// ` Status  staged N | unstaged M | untracked K | ahead A behind B `
@@ -6745,236 +6705,6 @@ impl GitTab {
         let list = List::new(items)
             .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
         frame.render_stateful_widget(list, inner, &mut state);
-    }
-
-    fn handle_resolve_key(&mut self, code: KeyCode) {
-        // Snapshot what we need without holding a borrow across the
-        // commit / close calls below.
-        let (hunk_count, hunk_cursor) = {
-            let Some(ui) = self.resolve.as_mut() else { return };
-            ui.pending_msg = None;
-            let hunk_count = ui
-                .parts
-                .iter()
-                .filter(|p| matches!(p, ConflictPart::Hunk { .. }))
-                .count();
-            if hunk_count == 0 {
-                return;
-            }
-            (hunk_count, ui.hunk_cursor.min(hunk_count - 1))
-        };
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.close_resolve();
-            }
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Char(']') => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    ui.hunk_cursor = (hunk_cursor + 1) % hunk_count;
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('[') => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    ui.hunk_cursor = (hunk_cursor + hunk_count - 1) % hunk_count;
-                }
-            }
-            KeyCode::Char('g') | KeyCode::Home => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    ui.hunk_cursor = 0;
-                    ui.scroll = 0;
-                }
-            }
-            KeyCode::Char('G') | KeyCode::End => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    ui.hunk_cursor = hunk_count - 1;
-                }
-            }
-            KeyCode::Char('o') => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Ours);
-                    Self::advance_hunk(ui, hunk_count);
-                }
-            }
-            KeyCode::Char('t') => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Theirs);
-                    Self::advance_hunk(ui, hunk_count);
-                }
-            }
-            KeyCode::Char('b') => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Both);
-                    Self::advance_hunk(ui, hunk_count);
-                }
-            }
-            KeyCode::Char('u') => {
-                if let Some(ui) = self.resolve.as_mut() {
-                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Pending);
-                }
-            }
-            KeyCode::Char('w') | KeyCode::Enter => {
-                self.commit_resolve();
-            }
-            _ => {}
-        }
-    }
-
-    fn set_hunk_choice(ui: &mut ResolveUi, idx: usize, choice: ResolveChoice) {
-        let mut i = 0;
-        for part in ui.parts.iter_mut() {
-            if let ConflictPart::Hunk { choice: c, .. } = part {
-                if i == idx {
-                    *c = choice;
-                    return;
-                }
-                i += 1;
-            }
-        }
-    }
-
-    fn advance_hunk(ui: &mut ResolveUi, total: usize) {
-        if total == 0 {
-            return;
-        }
-        // Move to the next pending hunk, wrapping. If everything is
-        // decided, leave the cursor where it is so the user can press
-        // `w` to commit.
-        for step in 1..=total {
-            let cand = (ui.hunk_cursor + step) % total;
-            let mut i = 0;
-            for part in &ui.parts {
-                if let ConflictPart::Hunk { choice, .. } = part {
-                    if i == cand && matches!(choice, ResolveChoice::Pending) {
-                        ui.hunk_cursor = cand;
-                        return;
-                    }
-                    i += 1;
-                }
-            }
-        }
-    }
-
-    fn render_resolve(&self, frame: &mut Frame, full: Rect) {
-        let Some(ui) = self.resolve.as_ref() else { return };
-        let area = centered(full, 92, 86);
-        kludge_tab_api::overlay::clear(frame, area);
-        let hunk_count = ui
-            .parts
-            .iter()
-            .filter(|p| matches!(p, ConflictPart::Hunk { .. }))
-            .count();
-        let decided = ui
-            .parts
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p,
-                    ConflictPart::Hunk {
-                        choice: ResolveChoice::Pending,
-                        ..
-                    }
-                )
-            })
-            .count();
-        let title = format!(
-            " Resolve | {} | hunk {}/{} | {} pending | o/t/b | u undo | w write & stage | q close ",
-            ui.file,
-            (ui.hunk_cursor + 1).min(hunk_count.max(1)),
-            hunk_count,
-            decided,
-        );
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(Color::LightCyan));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        // Vertical: header strip (toast / status) + the active hunk side-by-side.
-        let v = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).split(inner);
-        let toast = match &ui.pending_msg {
-            Some(m) => Span::styled(m.clone(), Style::default().fg(Color::LightYellow).bold()),
-            None => Span::styled(
-                "j/k or ]/[ next/prev hunk | o = ours, t = theirs, b = both | u undo | w write & stage",
-                Style::default().fg(Color::DarkGray),
-            ),
-        };
-        frame.render_widget(Paragraph::new(Line::from(toast)), v[0]);
-
-        // Find the active hunk and render side-by-side ours / theirs.
-        let mut i = 0;
-        let active = ui.parts.iter().find_map(|p| match p {
-            ConflictPart::Hunk { .. } => {
-                if i == ui.hunk_cursor {
-                    Some(p)
-                } else {
-                    i += 1;
-                    None
-                }
-            }
-            _ => None,
-        });
-        let h = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(v[1]);
-        if let Some(ConflictPart::Hunk {
-            ours_label,
-            theirs_label,
-            ours,
-            theirs,
-            choice,
-        }) = active
-        {
-            let ours_title = match choice {
-                ResolveChoice::Ours => format!(" [x] ours ({ours_label}) "),
-                ResolveChoice::Both => format!(" [x] ours (kept first) ({ours_label}) "),
-                _ => format!(" ours ({ours_label}) "),
-            };
-            let theirs_title = match choice {
-                ResolveChoice::Theirs => format!(" [x] theirs ({theirs_label}) "),
-                ResolveChoice::Both => format!(" [x] theirs (kept second) ({theirs_label}) "),
-                _ => format!(" theirs ({theirs_label}) "),
-            };
-            let ours_color = match choice {
-                ResolveChoice::Ours | ResolveChoice::Both => Color::LightGreen,
-                _ => Color::DarkGray,
-            };
-            let theirs_color = match choice {
-                ResolveChoice::Theirs | ResolveChoice::Both => Color::LightGreen,
-                _ => Color::DarkGray,
-            };
-            let ours_block = Block::default()
-                .borders(Borders::ALL)
-                .title(ours_title)
-                .border_style(Style::default().fg(ours_color));
-            let theirs_block = Block::default()
-                .borders(Borders::ALL)
-                .title(theirs_title)
-                .border_style(Style::default().fg(theirs_color));
-            let ours_inner = ours_block.inner(h[0]);
-            let theirs_inner = theirs_block.inner(h[1]);
-            frame.render_widget(ours_block, h[0]);
-            frame.render_widget(theirs_block, h[1]);
-            let ours_para = Paragraph::new(
-                ours.iter()
-                    .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(Color::Gray))))
-                    .collect::<Vec<_>>(),
-            )
-            .wrap(Wrap { trim: false });
-            let theirs_para = Paragraph::new(
-                theirs
-                    .iter()
-                    .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(Color::Gray))))
-                    .collect::<Vec<_>>(),
-            )
-            .wrap(Wrap { trim: false });
-            frame.render_widget(ours_para, ours_inner);
-            frame.render_widget(theirs_para, theirs_inner);
-        } else {
-            let p = Paragraph::new(Span::styled(
-                "(no hunk selected)",
-                Style::default().fg(Color::DarkGray),
-            ));
-            frame.render_widget(p, v[1]);
-        }
     }
 
     fn handle_rebase_key(&mut self, code: KeyCode) {
@@ -8208,77 +7938,6 @@ fn group_review_threads(comments: Vec<crate::git::cmd::PrReviewComment>) -> Vec<
         aa.cmp(bb)
     });
     threads
-}
-
-/// Parse a file's contents into alternating `Text` runs and `Hunk`
-/// runs. Markers follow the standard `merge` conflict style:
-///
-/// ```text
-/// <<<<<<< HEAD
-/// ours
-/// =======
-/// theirs
-/// >>>>>>> feature/x
-/// ```
-///
-/// Malformed blocks (missing `=======` or `>>>>>>>`) are accepted by
-/// closing the open section at the next "<<<<<<<" or EOF; we err
-/// toward "show the user something rather than panic." `diff3` style
-/// (the `|||||||` base section) is not yet supported — its base block
-/// would just appear inside `theirs` as raw lines.
-fn parse_conflict_parts(text: &str) -> Vec<ConflictPart> {
-    let mut out: Vec<ConflictPart> = Vec::new();
-    let mut text_buf: Vec<String> = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let l = lines[i];
-        if let Some(label) = l.strip_prefix("<<<<<<< ") {
-            // flush the text buffer
-            if !text_buf.is_empty() {
-                out.push(ConflictPart::Text(std::mem::take(&mut text_buf)));
-            }
-            let ours_label = label.to_string();
-            let mut ours: Vec<String> = Vec::new();
-            let mut theirs: Vec<String> = Vec::new();
-            let mut theirs_label = String::new();
-            i += 1;
-            // Collect ours until =======
-            while i < lines.len() && !lines[i].starts_with("=======") {
-                ours.push(lines[i].to_string());
-                i += 1;
-            }
-            // Skip ======= if present
-            if i < lines.len() && lines[i].starts_with("=======") {
-                i += 1;
-            }
-            // Collect theirs until >>>>>>>
-            while i < lines.len() && !lines[i].starts_with(">>>>>>>") {
-                theirs.push(lines[i].to_string());
-                i += 1;
-            }
-            if i < lines.len() {
-                if let Some(rest) = lines[i].strip_prefix(">>>>>>> ") {
-                    theirs_label = rest.to_string();
-                }
-                i += 1;
-            }
-            out.push(ConflictPart::Hunk {
-                ours_label,
-                theirs_label,
-                ours,
-                theirs,
-                choice: ResolveChoice::Pending,
-            });
-        } else {
-            text_buf.push(l.to_string());
-            i += 1;
-        }
-    }
-    if !text_buf.is_empty() {
-        out.push(ConflictPart::Text(text_buf));
-    }
-    out
 }
 
 /// Colorize a single line of `git blame --date=short` output:

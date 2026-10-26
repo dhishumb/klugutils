@@ -280,6 +280,13 @@ pub enum GitOp {
     },
     /// `p`'s popup: pull in `mode`.
     PullWith(crate::ops::remote::PullMode),
+    /// `p`'s popup, a base choice: merge `base_ref` in or rebase onto it
+    /// (`ops::remote::sync_base`); conflicts come back as
+    /// `GitOutcome::Conflict`.
+    SyncBase {
+        mode: crate::ops::remote::PullMode,
+        base_ref: String,
+    },
     /// `f` in Branches: `git fetch --all --prune`.
     Fetch,
     /// A branch write (`n` / `d` / `D` / `R` / `u` / remote checkout /
@@ -352,10 +359,6 @@ pub enum GitOp {
     /// `git blame <file>` — pre-formatted output for the popup.
     /// `gb` chord in the Diff pane dispatches this.
     Blame { file: String },
-    /// Write the resolved file contents to disk and `git add <file>` so
-    /// the merge entry leaves the conflict state. Path is repo-relative
-    /// (matches `FileStatus.path`).
-    WriteResolved { file: String, content: String },
     /// `git log --reverse --pretty=%h%x00%s <base>..HEAD` — the list of
     /// commits the user is about to rebase. The popup turns each row
     /// into a planner entry (pick / squash / drop / …) before running
@@ -366,11 +369,11 @@ pub enum GitOp {
     /// `GIT_EDITOR=true` auto-accepts squash / fixup combined messages
     /// — full reword support comes later via the inline editor modal.
     RebaseExecute { base_sha: String, todo: String },
-    /// `git rebase --continue` — used after the user resolves conflicts
-    /// (via `M`) or while a stash apply leaves the tree mid-rebase.
-    RebaseContinue,
-    /// `git rebase --abort` — bail out of an in-progress rebase.
-    RebaseAbort,
+    /// `Y`: `<what> --continue` for what is in progress (`rebase` /
+    /// `merge` / `cherry-pick` / `revert`).
+    Continue(&'static str),
+    /// `N`: `<what> --abort`.
+    Abort(&'static str),
     /// `gh api repos/{owner}/{repo}/pulls/<n>/comments` — fetch the
     /// flat list of review comments for the PR. The UI groups by
     /// path + position and threads via `in_reply_to`.
@@ -493,6 +496,8 @@ pub enum GitOutcome {
     StashPane(Vec<Stash>),
     /// `(ahead, behind)` of the current branch vs its upstream.
     AheadBehind(Option<(u32, u32)>),
+    /// HEAD's branch against the base branch (`base_sync`).
+    BaseSync(Option<BaseSync>),
     /// What is in progress (`rebase` / `merge` / `cherry-pick`).
     InProgress(Option<&'static str>),
     /// `AmendCheck`'s answer, with HEAD's message for the editor.
@@ -515,7 +520,7 @@ pub enum GitOutcome {
         refresh: bool,
     },
     /// A merge / rebase / pull / reword stopped on conflicts: the tab
-    /// refreshes and opens the resolve popup on the first conflict.
+    /// refreshes and opens the conflicts review on the first conflict.
     Conflict(String),
     /// A worktree discard landed: refresh and reload the Preview.
     Discarded(Result<String, String>),
@@ -1066,6 +1071,71 @@ pub async fn ahead_behind(repo: PathBuf) -> Option<(u32, u32)> {
     Some((ahead, behind))
 }
 
+/// HEAD's branch against the repo's base branch: what the Branches
+/// title shows (`vs origin/main: ^2 v5`) and the pull form syncs with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseSync {
+    /// `origin/<base>` when it exists, else the local `<base>`.
+    pub base_ref: String,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// The base branch's name: `origin/HEAD`'s target minus `origin/`,
+/// else `main`.
+pub async fn base_branch(repo: &Path) -> String {
+    run_git(
+        &repo.to_path_buf(),
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .await
+    .ok()
+    .and_then(|s| s.trim().strip_prefix("origin/").map(str::to_string))
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "main".into())
+}
+
+/// HEAD against the base branch ([`base_branch`]): `None` when HEAD is
+/// detached, is the base branch itself, or no base ref exists.
+pub async fn base_sync(repo: PathBuf) -> Option<BaseSync> {
+    let head = run_git(&repo, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .await
+        .ok()?
+        .trim()
+        .to_string();
+    let base = base_branch(&repo).await;
+    if head.is_empty() || head == base {
+        return None;
+    }
+    let remote = format!("origin/{base}");
+    let base_ref = if rev_ok(&repo, &remote).await {
+        remote
+    } else if rev_ok(&repo, &base).await {
+        base
+    } else {
+        return None;
+    };
+    let out = run_git(
+        &repo,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base_ref}...HEAD"),
+        ],
+    )
+    .await
+    .ok()?;
+    let mut it = out.split_whitespace();
+    let behind = it.next()?.parse().ok()?;
+    let ahead = it.next()?.parse().ok()?;
+    Some(BaseSync {
+        base_ref,
+        ahead,
+        behind,
+    })
+}
+
 /// `git diff --raw --numstat` with `args` (the review listing): one call
 /// for every file's status, blob ids and counts.
 pub async fn numstat(repo: &Path, args: &[String]) -> Result<String, String> {
@@ -1527,36 +1597,6 @@ pub async fn blame(repo: PathBuf, file: String) -> Result<Vec<String>, String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.lines().map(String::from).collect())
-}
-
-/// Write a fully-resolved file back to disk and `git add` it. Used by
-/// the conflict-resolve popup once every hunk has been decided. The
-/// `git add` clears the merge entry (`U`/`U` xy) and stages the
-/// resolved version.
-pub async fn write_resolved(
-    repo: PathBuf,
-    file: String,
-    content: String,
-) -> Result<String, String> {
-    let abs = repo.join(&file);
-    tokio::fs::write(&abs, content.as_bytes())
-        .await
-        .map_err(|e| format!("write {}: {e}", abs.display()))?;
-    let out = spawn_cmd("git")
-        .args(["add", "--", &file])
-        .current_dir(&repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawn git add: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git add {file} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(format!("resolved & staged {file}"))
 }
 
 /// `git log --pretty=%h%x00%s --reverse <base>..HEAD` — the commits the

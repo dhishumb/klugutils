@@ -883,10 +883,10 @@ fn new_screens_draw_ascii_only() {
     let _ = std::fs::remove_dir_all(d);
 }
 
-// --- safety: conflicts land in the resolve popup -------------------------
+// --- safety: conflicts land in the conflicts review -------------------------
 
 #[test]
-fn a_conflicted_merge_opens_the_resolve_popup_and_n_aborts() {
+fn a_conflicted_merge_opens_the_conflicts_review_and_n_aborts() {
     let Some(d) = repo("tab-conflict", 1) else {
         return;
     };
@@ -901,13 +901,16 @@ fn a_conflicted_merge_opens_the_resolve_popup_and_n_aborts() {
     press(&mut t, 'm');
     key(&mut t, KeyCode::Enter);
     assert!(
-        wait(&mut t, 10, |t| t.resolve.is_some()),
+        wait(&mut t, 10, |t| t.review.as_ref().is_some_and(|r| {
+            r.target == ReviewTarget::Conflicts && r.phase == review::Phase::Ready
+        })),
         "{:?}",
         t.last_status_msg
     );
-    assert_eq!(t.resolve.as_ref().unwrap().file, "f.txt");
+    let r = t.review.as_ref().unwrap();
+    assert_eq!(r.doc.sections[r.list_cursor].entry.path, "f.txt");
     assert!(wait(&mut t, 10, |t| t.in_progress == Some("merge")));
-    // Close the popup; N aborts the merge.
+    // Close the review; N aborts the merge.
     press(&mut t, 'q');
     press(&mut t, 'N');
     assert!(wait(&mut t, 10, |t| t.in_progress.is_none()

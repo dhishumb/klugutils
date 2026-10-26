@@ -65,7 +65,7 @@ fn title_line(ui: &ReviewUi) -> Line<'static> {
         .count();
     Line::from(vec![
         Span::styled(
-            format!(" review: {} ", ui.label()),
+            format!(" review: {} ", ui.title_label()),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::LightMagenta)
@@ -134,11 +134,21 @@ fn status_line(ui: &ReviewUi, width: u16) -> Line<'static> {
 /// (the row drops them from the end when it is narrow).
 fn footer_hints(ui: &ReviewUi) -> &'static str {
     if ui.visual_range().is_some() {
+        if ui.target == super::ReviewTarget::Conflicts {
+            return "-- VISUAL --  y copy  V / Esc cancel";
+        }
         return "-- VISUAL --  y copy  s / u stage / unstage the lines  V / Esc cancel";
     }
     match ui.pending() {
         Some('z') => "z: c collapse  o expand  a toggle  M all collapsed  R all expanded",
         Some(']') => "]: f next file",
+        Some('r') => "r: o ours  t theirs  b both (ours then theirs)  u undo (markers back)",
+        _ if ui.focus == Focus::List && ui.target == super::ReviewTarget::Conflicts => {
+            "j/k file  Enter/l open  r o/t/b resolve the file  r u undo  s mark resolved  R reload  q close"
+        }
+        _ if ui.target == super::ReviewTarget::Conflicts => {
+            "j/k  J/K hunk  r o/t/b ours / theirs / both  r u undo  s mark resolved  o open  t split  R reload  q close"
+        }
         Some('[') => "[: f previous file",
         _ if ui.focus == Focus::List && ui.pr().is_some() => {
             "j/k file  Enter/l open  v viewed  A/R/C submit review  q close"
@@ -427,7 +437,7 @@ fn render_list(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
 
 fn render_diff(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
     let focused = ui.focus == Focus::Diff;
-    let block = pane(format!(" {} ", ui.label()), focused);
+    let block = pane(format!(" {} ", ui.title_label()), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -596,8 +606,12 @@ fn row_line(
             ])
         }
         RowKind::Note => {
+            let conflict = s.shape.as_ref().and_then(|sh| sh.conflict.as_ref());
             let text = match (&s.shape, &s.load) {
                 (_, Load::Failed(m)) => m.clone(),
+                (Some(_), _) if conflict.is_some() => {
+                    conflict.map(|c| c.note()).unwrap_or_default()
+                }
                 (Some(sh), _) if sh.binary => "binary file - not shown".into(),
                 (Some(_), _) => "no content changes (mode or rename only)".into(),
                 (None, Load::Requested(_)) if s.slow_shown => "... diffing".into(),
