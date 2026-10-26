@@ -1,0 +1,1560 @@
+//! qutebrowser's command table (generated from `doc/help/commands.asciidoc` and the
+//! `@cmdutils.register` options in the source). Specs only: the shell dispatches by name.
+
+use crate::command::{ArgSpec, CommandRegistry, CommandSpec};
+use crate::modeman::KeyMode;
+
+/// Every qutebrowser command, with its arguments, flags and parsing rules.
+pub fn builtin_commands() -> CommandRegistry {
+    let mut r = CommandRegistry::new();
+    r.register(CommandSpec::new(
+        "adblock-update",
+        "Update block lists for both the host- and the Brave ad blocker.",
+    ));
+    r.register(
+        CommandSpec::new("back", "Go back in the history of the current tab.")
+            .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))
+            .arg(ArgSpec::flag("bg", 'b', "Go back in a background tab."))
+            .arg(ArgSpec::flag("window", 'w', "Go back in a new window."))
+            .arg(ArgSpec::flag(
+                "quiet",
+                'q',
+                "Don't show an error if already at the beginning of history.",
+            ))
+            .arg(ArgSpec::optional(
+                "index",
+                "Which page to go back to, count takes precedence.",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("bind", "Bind a key to a command.")
+            .arg(ArgSpec::flag("mode", 'm', "The mode to bind the key in (default: `normal`). See `:help bindings.commands` for the available modes."))
+            .arg(ArgSpec::flag("default", 'd', "If given, restore a default binding."))
+            .arg(ArgSpec::optional("key", "The keychain to bind. Examples of valid keychains are `gC`, `<Ctrl-X>` or `<Ctrl-C>a`."))
+            .arg(ArgSpec::optional("command", "The command to execute, with optional args."))
+            .maxsplit(1)
+            .no_cmd_split()
+            .no_replace_variables(),
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-add",
+            "Save the current page as a bookmark, or a specific url.",
+        )
+        .arg(ArgSpec::flag(
+            "toggle",
+            't',
+            "remove the bookmark instead of raising an error if it already exists.",
+        ))
+        .arg(ArgSpec::optional(
+            "url",
+            "url to save as a bookmark. If not given, use url of current page.",
+        ))
+        .arg(ArgSpec::optional("title", "title of the new bookmark.")),
+    );
+    r.register(
+        CommandSpec::new("bookmark-del", "Delete a bookmark.")
+            .arg(ArgSpec::flag("all", 'a', "If given, delete all bookmarks."))
+            .arg(ArgSpec::optional(
+                "url",
+                "The url of the bookmark to delete. If not given, use the current page's url.",
+            ))
+            .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new("bookmark-list", "Show all bookmarks/quickmarks.")
+            .arg(ArgSpec::flag(
+                "jump",
+                'j',
+                "Jump to the \"bookmarks\" header.",
+            ))
+            .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+            .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
+            .arg(ArgSpec::flag("window", 'w', "Open in a new window.")),
+    );
+    r.register(
+        CommandSpec::new("bookmark-load", "Load a bookmark.")
+            .arg(ArgSpec::flag("tab", 't', "Load the bookmark in a new tab."))
+            .arg(ArgSpec::flag(
+                "bg",
+                'b',
+                "Load the bookmark in a new background tab.",
+            ))
+            .arg(ArgSpec::flag(
+                "window",
+                'w',
+                "Load the bookmark in a new window.",
+            ))
+            .arg(ArgSpec::flag(
+                "delete",
+                'd',
+                "Whether to delete the bookmark afterwards.",
+            ))
+            .arg(ArgSpec::positional(
+                "url",
+                "The url of the bookmark to load.",
+            ))
+            .maxsplit(0),
+    );
+    r.register(CommandSpec::new(
+        "bookmarks-reload",
+        "Reload bookmarks from disk.",
+    ));
+    r.register(CommandSpec::new(
+        "clear-keychain",
+        "Clear the currently entered key chain.",
+    ));
+    r.register(CommandSpec::new(
+        "clear-messages",
+        "Clear all message notifications.",
+    ));
+    r.register(
+        CommandSpec::new(
+            "click-element",
+            "Click the element matching the given filter.",
+        )
+        .arg(ArgSpec::flag(
+            "target",
+            't',
+            "How to open the clicked element (normal/tab/tab-bg/window).",
+        ))
+        .arg(ArgSpec::flag(
+            "force-event",
+            'f',
+            "Force generating a fake click event.",
+        ))
+        .arg(ArgSpec::flag(
+            "select-first",
+            's',
+            "Select first matching element if there are multiple.",
+        ))
+        .arg(ArgSpec::positional(
+            "filter",
+            "How to filter the elements. ",
+        ))
+        .arg(ArgSpec::optional(
+            "value",
+            "The value to filter for. Optional for 'focused' filter.",
+        )),
+    );
+    r.register(CommandSpec::new("close", "Close the current window."));
+    r.register(
+        CommandSpec::new("cmd-edit", "Open an editor to modify the current command.").arg(
+            ArgSpec::flag(
+                "run",
+                'r',
+                "Run the command if the editor exits successfully.",
+            ),
+        ),
+    );
+    r.register(
+        CommandSpec::new("cmd-later", "Execute a command after some time.")
+            .arg(ArgSpec::positional(
+                "duration",
+                "Duration to wait in format XhYmZs or a number for milliseconds.",
+            ))
+            .arg(ArgSpec::positional(
+                "command",
+                "The command to run, with optional args.",
+            )),
+    );
+    r.register(
+        CommandSpec::new("cmd-repeat", "Repeat a given command.")
+            .arg(ArgSpec::positional("times", "How many times to repeat."))
+            .arg(ArgSpec::positional(
+                "command",
+                "The command to run, with optional args.",
+            ))
+            .count(),
+    );
+    r.register(CommandSpec::new("cmd-repeat-last", "Repeat the last executed command.").count());
+    r.register(
+        CommandSpec::new("cmd-run-with-count", "Run a command with the given count.")
+            .arg(ArgSpec::positional(
+                "count-arg",
+                "The count to pass to the command.",
+            ))
+            .arg(ArgSpec::positional(
+                "command",
+                "The command to run, with optional args.",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("cmd-set-text", "Preset the statusbar to some text.")
+            .arg(ArgSpec::flag("space", 's', "If given, a space is added to the end."))
+            .arg(ArgSpec::flag("append", 'a', "If given, the text is appended to the current text."))
+            .arg(ArgSpec::flag("run-on-count", 'r', "If given with a count, the command is run with the given count rather than setting the command text."))
+            .arg(ArgSpec::positional("text", "The commandline to set."))
+            .maxsplit(0)
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("config-clear", "Set all settings back to their default.").arg(
+            ArgSpec::flag(
+                "save",
+                's',
+                "If given, all configuration in autoconfig.yml is also removed.",
+            ),
+        ),
+    );
+    r.register(
+        CommandSpec::new("config-cycle", "Cycle an option between multiple values.")
+            .arg(ArgSpec::flag(
+                "pattern",
+                'u',
+                "The link:configuring{outfilesuffix}#patterns[URL pattern] to use.",
+            ))
+            .arg(ArgSpec::flag(
+                "temp",
+                't',
+                "Set value temporarily until qutebrowser is closed.",
+            ))
+            .arg(ArgSpec::flag(
+                "print",
+                'p',
+                "Print the value after setting.",
+            ))
+            .arg(ArgSpec::positional("option", "The name of the option."))
+            .arg(ArgSpec::vararg(
+                "values",
+                "The values to cycle through.",
+                true,
+            )),
+    );
+    r.register(
+        CommandSpec::new(
+            "config-dict-add",
+            "Add a key/value pair to a dictionary option.",
+        )
+        .arg(ArgSpec::flag(
+            "temp",
+            't',
+            "Add value temporarily until qutebrowser is closed.",
+        ))
+        .arg(ArgSpec::flag(
+            "replace",
+            'r',
+            "Replace existing values. By default, existing values are not overwritten.",
+        ))
+        .arg(ArgSpec::positional("option", "The name of the option."))
+        .arg(ArgSpec::positional("key", "The key to use."))
+        .arg(ArgSpec::positional(
+            "value",
+            "The value to place in the dictionary.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("config-dict-remove", "Remove a key from a dict.")
+            .arg(ArgSpec::flag(
+                "temp",
+                't',
+                "Remove value temporarily until qutebrowser is closed.",
+            ))
+            .arg(ArgSpec::positional("option", "The name of the option."))
+            .arg(ArgSpec::positional(
+                "key",
+                "The key to remove from the dict.",
+            )),
+    );
+    r.register(
+        CommandSpec::new("config-diff", "Show all customized options.").arg(ArgSpec::flag(
+            "include-hidden",
+            'i',
+            "Also include internal qutebrowser settings.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("config-edit", "Open the config.py file in the editor.").arg(
+            ArgSpec::flag(
+                "no-source",
+                'n',
+                "Don't re-source the config file after editing.",
+            ),
+        ),
+    );
+    r.register(
+        CommandSpec::new(
+            "config-list-add",
+            "Append a value to a config option that is a list.",
+        )
+        .arg(ArgSpec::flag(
+            "temp",
+            't',
+            "Add value temporarily until qutebrowser is closed.",
+        ))
+        .arg(ArgSpec::positional("option", "The name of the option."))
+        .arg(ArgSpec::positional(
+            "value",
+            "The value to append to the end of the list.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("config-list-remove", "Remove a value from a list.")
+            .arg(ArgSpec::flag(
+                "temp",
+                't',
+                "Remove value temporarily until qutebrowser is closed.",
+            ))
+            .arg(ArgSpec::positional("option", "The name of the option."))
+            .arg(ArgSpec::positional(
+                "value",
+                "The value to remove from the list.",
+            )),
+    );
+    r.register(
+        CommandSpec::new("config-source", "Read a config.py file.")
+            .arg(ArgSpec::flag("clear", 'c', "Clear current settings first."))
+            .arg(ArgSpec::optional(
+                "filename",
+                "The file to load. If not given, loads the default config.py.",
+            )),
+    );
+    r.register(
+        CommandSpec::new("config-unset", "Unset an option.")
+            .arg(ArgSpec::flag(
+                "pattern",
+                'u',
+                "The link:configuring{outfilesuffix}#patterns[URL pattern] to use.",
+            ))
+            .arg(ArgSpec::flag(
+                "temp",
+                't',
+                "Set value temporarily until qutebrowser is closed.",
+            ))
+            .arg(ArgSpec::positional("option", "The name of the option.")),
+    );
+    r.register(
+        CommandSpec::new(
+            "config-write-py",
+            "Write the current configuration to a config.py file.",
+        )
+        .arg(ArgSpec::flag(
+            "force",
+            'f',
+            "Force overwriting existing files.",
+        ))
+        .arg(ArgSpec::flag(
+            "defaults",
+            'd',
+            "Write the defaults instead of values configured via :set.",
+        ))
+        .arg(ArgSpec::optional(
+            "filename",
+            "The file to write to, or not given for the default config.py.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("devtools", "Toggle the developer tools (web inspector).").arg(
+            ArgSpec::optional(
+                "position",
+                "Where to open the devtools (right/left/top/bottom/window).",
+            ),
+        ),
+    );
+    r.register(CommandSpec::new(
+        "devtools-focus",
+        "Toggle focus between the devtools/tab.",
+    ));
+    r.register(
+        CommandSpec::new(
+            "download",
+            "Download a given URL, or current page if no URL given.",
+        )
+        .arg(ArgSpec::flag(
+            "mhtml",
+            'm',
+            "Download the current page and all assets as mhtml file.",
+        ))
+        .arg(ArgSpec::flag(
+            "dest",
+            'd',
+            "The file path to write the download to, or not given to ask.",
+        ))
+        .arg(ArgSpec::optional(
+            "url",
+            "The URL to download. If not given, download the current page.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("download-cancel", "Cancel the last/[count]th download.")
+            .arg(ArgSpec::flag("all", 'a', "Cancel all running downloads"))
+            .count(),
+    );
+    r.register(CommandSpec::new(
+        "download-clear",
+        "Remove all finished downloads from the list.",
+    ));
+    r.register(
+        CommandSpec::new(
+            "download-delete",
+            "Delete the last/[count]th download from disk.",
+        )
+        .count(),
+    );
+    r.register(
+        CommandSpec::new("download-open", "Open the last/[count]th download.")
+            .arg(ArgSpec::flag("dir", 'd', "Whether to open the file's directory instead."))
+            .arg(ArgSpec::optional("cmdline", "The command which should be used to open the file. A `{}` is expanded to the temporary file name. If no `{}` is"))
+            .maxsplit(0)
+            .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "download-remove",
+            "Remove the last/[count]th download from the list.",
+        )
+        .arg(ArgSpec::flag("all", 'a', "Remove all finished downloads."))
+        .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "download-retry",
+            "Retry the first failed/[count]th download.",
+        )
+        .count(),
+    );
+    r.register(CommandSpec::new(
+        "edit-text",
+        "Open an external editor with the currently selected form field.",
+    ));
+    r.register(
+        CommandSpec::new("edit-url", "Navigate to a url formed in an external editor.")
+            .arg(ArgSpec::flag("bg", 'b', "Open in a new background tab."))
+            .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+            .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
+            .arg(ArgSpec::flag("private", 'p', "Open a new window in private browsing mode."))
+            .arg(ArgSpec::flag("related", 'r', "If opening a new tab, position the tab as related to the current one (like clicking on a link)."))
+            .arg(ArgSpec::optional("url", "URL to edit; defaults to the current page url.")),
+    );
+    r.register(
+        CommandSpec::new(
+            "fake-key",
+            "Send a fake keypress or key string to the website or qutebrowser.",
+        )
+        .arg(ArgSpec::flag(
+            "global",
+            'g',
+            "If given, the keys are sent to the qutebrowser UI.",
+        ))
+        .arg(ArgSpec::positional("keystring", "The keystring to send.")),
+    );
+    r.register(
+        CommandSpec::new("forward", "Go forward in the history of the current tab.")
+            .arg(ArgSpec::flag("tab", 't', "Go forward in a new tab."))
+            .arg(ArgSpec::flag("bg", 'b', "Go forward in a background tab."))
+            .arg(ArgSpec::flag("window", 'w', "Go forward in a new window."))
+            .arg(ArgSpec::flag(
+                "quiet",
+                'q',
+                "Don't show an error if already at the end of history.",
+            ))
+            .arg(ArgSpec::optional(
+                "index",
+                "Which page to go forward to, count takes precedence.",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("fullscreen", "Toggle fullscreen mode.")
+            .arg(ArgSpec::flag(
+                "leave",
+                'l',
+                "Only leave fullscreen if it was entered by the page.",
+            ))
+            .arg(ArgSpec::flag(
+                "enter",
+                'e',
+                "Activate fullscreen and do not toggle if it is already active.",
+            )),
+    );
+    r.register(
+        CommandSpec::new(
+            "greasemonkey-reload",
+            "Re-read Greasemonkey scripts from disk.",
+        )
+        .arg(ArgSpec::flag(
+            "force",
+            'f',
+            "For any scripts that have required dependencies, re-download them.",
+        ))
+        .arg(ArgSpec::flag(
+            "quiet",
+            'q',
+            "Suppress message after loading scripts.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("help", "Show help about a command or setting.")
+            .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+            .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
+            .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
+            .arg(ArgSpec::optional("topic", "The topic to show help for. ")),
+    );
+    r.register(
+        CommandSpec::new("hint", "Start hinting.")
+            .arg(ArgSpec::flag("mode", 'm', "The hinting mode to use. "))
+            .arg(ArgSpec::flag("add-history", 'a', "Whether to add the spawned or yanked link to the browsing history."))
+            .arg(ArgSpec::flag("rapid", 'r', "Whether to do rapid hinting. With rapid hinting, the hint mode isn't left after a hint is followed, so you can easily"))
+            .arg(ArgSpec::flag("first", 'f', "Click the first hinted element without prompting."))
+            .arg(ArgSpec::optional("group", "The element types to hint. "))
+            .arg(ArgSpec::optional("target", "What to do with the selected element. "))
+            .arg(ArgSpec::vararg("args", "Arguments for spawn/userscript/run/fill. ", true))
+            .maxsplit(2),
+    );
+    r.register(
+        CommandSpec::new("history", "Show browsing history.")
+            .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+            .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
+            .arg(ArgSpec::flag("window", 'w', "Open in a new window.")),
+    );
+    r.register(
+        CommandSpec::new("history-clear", "Clear all browsing history.").arg(ArgSpec::flag(
+            "force",
+            'f',
+            "Don't ask for confirmation.",
+        )),
+    );
+    r.register(CommandSpec::new(
+        "home",
+        "Open main startpage in current tab.",
+    ));
+    r.register(
+        CommandSpec::new("insert-text", "Insert text at cursor position.")
+            .arg(ArgSpec::positional("text", "The text to insert."))
+            .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new("jseval", "Evaluate a JavaScript string.")
+            .arg(ArgSpec::flag("file", 'f', "Interpret js-code as a path to a file. If the path is relative, the file is searched in a js/ subdir"))
+            .arg(ArgSpec::flag("url", 'u', "Interpret js-code as a `javascript:...` URL."))
+            .arg(ArgSpec::flag("quiet", 'q', "Don't show resulting JS object."))
+            .arg(ArgSpec::flag("world", 'w', "Ignored on QtWebKit. On QtWebEngine, a world ID or name to run the snippet in. Predefined world names are:"))
+            .arg(ArgSpec::positional("js-code", "The string/file to evaluate."))
+            .maxsplit(0)
+            .no_cmd_split(),
+    );
+    r.register(
+        CommandSpec::new("jump-mark", "Jump to the mark named by `key`.").arg(ArgSpec::positional(
+            "key",
+            "mark identifier; capital indicates a global mark",
+        )),
+    );
+    r.register(
+        CommandSpec::new("macro-record", "Start or stop recording a macro.").arg(
+            ArgSpec::optional("register", "Which register to store the macro in."),
+        ),
+    );
+    r.register(
+        CommandSpec::new("macro-run", "Run a recorded macro.")
+            .arg(ArgSpec::optional("register", "Which macro to run."))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("message-error", "Show an error message in the statusbar.")
+            .arg(ArgSpec::flag("rich", 'r', "Render the given text as https://doc.qt.io/qt-6/richtext-html-subset.html[Qt Rich Text]."))
+            .arg(ArgSpec::positional("text", "The text to show.")),
+    );
+    r.register(
+        CommandSpec::new("message-info", "Show an info message in the statusbar.")
+            .arg(ArgSpec::flag("rich", 'r', "Render the given text as https://doc.qt.io/qt-6/richtext-html-subset.html[Qt Rich Text]."))
+            .arg(ArgSpec::positional("text", "The text to show."))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("message-warning", "Show a warning message in the statusbar.")
+            .arg(ArgSpec::flag("rich", 'r', "Render the given text as https://doc.qt.io/qt-6/richtext-html-subset.html[Qt Rich Text]."))
+            .arg(ArgSpec::positional("text", "The text to show.")),
+    );
+    r.register(
+        CommandSpec::new("messages", "Show a log of past messages.")
+            .arg(ArgSpec::flag("plain", 'p', "Whether to show plaintext (as opposed to html)."))
+            .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+            .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
+            .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
+            .arg(ArgSpec::flag("logfilter", 'f', "A comma-separated filter string of logging categories. If the filter string starts with an exclamation mark, it"))
+            .arg(ArgSpec::optional("level", "Include messages with `level` or higher severity. Valid values: vdebug, debug, info, warning, error, critical.")),
+    );
+    r.register(
+        CommandSpec::new("mode-enter", "Enter a key mode.")
+            .arg(ArgSpec::positional("mode", "The mode to enter. See `:help bindings.commands` for the available modes, but note that hint/command/yesno/prompt mode")),
+    );
+    r.register(
+        CommandSpec::new(
+            "navigate",
+            "Open typical prev/next links or navigate using the URL path.",
+        )
+        .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+        .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
+        .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
+        .arg(ArgSpec::positional("where", "What to open. "))
+        .count(),
+    );
+    r.register(CommandSpec::new("nop", "Do nothing."));
+    r.register(
+        CommandSpec::new("open", "Open a URL in the current/[count]th tab.")
+            .arg(ArgSpec::flag("related", 'r', "If opening a new tab, position the tab as related to the current one (like clicking on a link)."))
+            .arg(ArgSpec::flag("bg", 'b', "Open in a new background tab."))
+            .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+            .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
+            .arg(ArgSpec::flag("secure", 's', "Force HTTPS."))
+            .arg(ArgSpec::flag("private", 'p', "Open a new window in private browsing mode."))
+            .arg(ArgSpec::optional("url", "The URL to open."))
+            .maxsplit(0)
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("print", "Print the current/[count]th tab.")
+            .arg(ArgSpec::flag(
+                "preview",
+                'p',
+                "Show preview instead of printing.",
+            ))
+            .arg(ArgSpec::flag(
+                "pdf",
+                'f',
+                "The file path to write the PDF to.",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("process", "Manage processes spawned by qutebrowser.")
+            .arg(ArgSpec::optional(
+                "pid",
+                "The process ID of the process to manage.",
+            ))
+            .arg(ArgSpec::optional(
+                "action",
+                "What to do with the given process: ",
+            )),
+    );
+    r.register(
+        CommandSpec::new("quickmark-add", "Add a new quickmark.")
+            .arg(ArgSpec::positional("url", "The url to add as quickmark."))
+            .arg(ArgSpec::positional(
+                "name",
+                "The name for the new quickmark.",
+            )),
+    );
+    r.register(
+        CommandSpec::new("quickmark-del", "Delete a quickmark.")
+            .arg(ArgSpec::flag("all", 'a', "Delete all quickmarks."))
+            .arg(ArgSpec::optional("name", "The name of the quickmark to delete. If not given, delete the quickmark for the current page (choosing one arbitrarily"))
+            .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new("quickmark-load", "Load a quickmark.")
+            .arg(ArgSpec::flag(
+                "tab",
+                't',
+                "Load the quickmark in a new tab.",
+            ))
+            .arg(ArgSpec::flag(
+                "bg",
+                'b',
+                "Load the quickmark in a new background tab.",
+            ))
+            .arg(ArgSpec::flag(
+                "window",
+                'w',
+                "Load the quickmark in a new window.",
+            ))
+            .arg(ArgSpec::positional(
+                "name",
+                "The name of the quickmark to load.",
+            ))
+            .maxsplit(0),
+    );
+    r.register(CommandSpec::new(
+        "quickmark-save",
+        "Save the current page as a quickmark.",
+    ));
+    r.register(CommandSpec::new(
+        "quickmarks-reload",
+        "Reload quickmarks from disk.",
+    ));
+    r.register(
+        CommandSpec::new("quit", "Quit qutebrowser.")
+            .arg(ArgSpec::flag(
+                "save",
+                's',
+                "When given, save the open windows even if auto_save.session is turned off.",
+            ))
+            .arg(ArgSpec::optional(
+                "session",
+                "The name of the session to save.",
+            )),
+    );
+    r.register(
+        CommandSpec::new("reload", "Reload the current/[count]th tab.")
+            .arg(ArgSpec::flag("force", 'f', "Bypass the page cache."))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("report", "Report a bug in qutebrowser.")
+            .arg(ArgSpec::optional(
+                "info",
+                "Information about the bug report. If given, no report dialog shows up.",
+            ))
+            .arg(ArgSpec::optional(
+                "contact",
+                "Contact information for the report.",
+            )),
+    );
+    r.register(CommandSpec::new(
+        "restart",
+        "Restart qutebrowser while keeping existing tabs open.",
+    ));
+    r.register(
+        CommandSpec::new("save", "Save configs and state.")
+            .arg(ArgSpec::vararg("what", "What to save (`config`/`key-config`/`cookies`/...). If not given, everything is saved.", true)),
+    );
+    r.register(
+        CommandSpec::new(
+            "screenshot",
+            "Take a screenshot of the currently shown part of the page.",
+        )
+        .arg(ArgSpec::flag(
+            "rect",
+            'r',
+            "The rectangle to save, as a string like WxH+X+Y.",
+        ))
+        .arg(ArgSpec::flag("force", 'f', "Overwrite existing files."))
+        .arg(ArgSpec::positional(
+            "filename",
+            "The file to save the screenshot to (~ gets expanded).",
+        )),
+    );
+    r.register(
+        CommandSpec::new("scroll", "Scroll the current tab in the given direction.")
+            .arg(ArgSpec::positional(
+                "direction",
+                "In which direction to scroll (up/down/left/right/top/bottom).",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("scroll-page", "Scroll the frame page-wise.")
+            .arg(ArgSpec::flag("top-navigate", 't', ":navigate action (prev, decrement) to run when scrolling up at the top of the page."))
+            .arg(ArgSpec::flag("bottom-navigate", 'b', ":navigate action (next, increment) to run when scrolling down at the bottom of the page."))
+            .arg(ArgSpec::positional("x", "How many pages to scroll to the right."))
+            .arg(ArgSpec::positional("y", "How many pages to scroll down."))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "scroll-px",
+            "Scroll the current tab by 'count * dx/dy' pixels.",
+        )
+        .arg(ArgSpec::positional(
+            "dx",
+            "How much to scroll in x-direction.",
+        ))
+        .arg(ArgSpec::positional(
+            "dy",
+            "How much to scroll in y-direction.",
+        ))
+        .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "scroll-to-anchor",
+            "Scroll to the given anchor in the document.",
+        )
+        .arg(ArgSpec::positional("name", "The anchor to scroll to.")),
+    );
+    r.register(
+        CommandSpec::new(
+            "scroll-to-perc",
+            "Scroll to a specific percentage of the page.",
+        )
+        .arg(ArgSpec::flag(
+            "horizontal",
+            'x',
+            "Scroll horizontally instead of vertically.",
+        ))
+        .arg(ArgSpec::optional("perc", "Percentage to scroll."))
+        .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "search",
+            "Search for a text on the current page. With no text, clear results.",
+        )
+        .arg(ArgSpec::flag("reverse", 'r', "Reverse search direction."))
+        .arg(ArgSpec::optional("text", "The text to search for."))
+        .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new(
+            "search-next",
+            "Continue the search to the ([count]th) next term.",
+        )
+        .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "search-prev",
+            "Continue the search to the ([count]th) previous term.",
+        )
+        .count(),
+    );
+    r.register(
+        CommandSpec::new("selection-follow", "Follow the selected text.").arg(ArgSpec::flag(
+            "tab",
+            't',
+            "Load the selected link in a new tab.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("session-delete", "Delete a session.")
+            .arg(ArgSpec::flag(
+                "force",
+                'f',
+                "Force deleting internal sessions (starting with an underline).",
+            ))
+            .arg(ArgSpec::positional("name", "The name of the session.")),
+    );
+    r.register(
+        CommandSpec::new("session-load", "Load a session.")
+            .arg(ArgSpec::flag("clear", 'c', "Close all existing windows."))
+            .arg(ArgSpec::flag(
+                "temp",
+                't',
+                "Don't set the current session for :session-save.",
+            ))
+            .arg(ArgSpec::flag(
+                "force",
+                'f',
+                "Force loading internal sessions (starting with an underline).",
+            ))
+            .arg(ArgSpec::flag(
+                "delete",
+                'd',
+                "Delete the saved session once it has loaded.",
+            ))
+            .arg(ArgSpec::positional("name", "The name of the session.")),
+    );
+    r.register(
+        CommandSpec::new("session-save", "Save a session.")
+            .arg(ArgSpec::flag("current", 'c', "Save the current session instead of the default."))
+            .arg(ArgSpec::flag("quiet", 'q', "Don't show confirmation message."))
+            .arg(ArgSpec::flag("force", 'f', "Force saving internal sessions (starting with an underline)."))
+            .arg(ArgSpec::flag("only-active-window", 'o', "Saves only tabs of the currently active window."))
+            .arg(ArgSpec::flag("with-private", 'p', "Include private windows."))
+            .arg(ArgSpec::flag("no-history", 'n', "Don't store tab history."))
+            .arg(ArgSpec::optional("name", "The name of the session. If not given, the session configured in session.default_name is saved.")),
+    );
+    r.register(
+        CommandSpec::new("set", "Set an option.")
+            .arg(ArgSpec::flag(
+                "temp",
+                't',
+                "Set value temporarily until qutebrowser is closed.",
+            ))
+            .arg(ArgSpec::flag(
+                "print",
+                'p',
+                "Print the value after setting.",
+            ))
+            .arg(ArgSpec::flag(
+                "pattern",
+                'u',
+                "The link:configuring{outfilesuffix}#patterns[URL pattern] to use.",
+            ))
+            .arg(ArgSpec::optional("option", "The name of the option."))
+            .arg(ArgSpec::optional("value", "The value to set.")),
+    );
+    r.register(
+        CommandSpec::new(
+            "set-mark",
+            "Set a mark at the current scroll position in the current tab.",
+        )
+        .arg(ArgSpec::positional(
+            "key",
+            "mark identifier; capital indicates a global mark",
+        )),
+    );
+    r.register(
+        CommandSpec::new("spawn", "Spawn an external command.")
+            .arg(ArgSpec::flag("userscript", 'u', "Run the command as a userscript. You can use an absolute path, or store the userscript in one of those"))
+            .arg(ArgSpec::flag("verbose", 'v', "Show notifications when the command started/exited."))
+            .arg(ArgSpec::flag("output", 'o', "Show the output in a new tab."))
+            .arg(ArgSpec::flag("output-messages", 'm', "Show the output as messages."))
+            .arg(ArgSpec::flag("detach", 'd', "Detach the command from qutebrowser so that it continues running when qutebrowser quits."))
+            .arg(ArgSpec::positional("cmdline", "The commandline to execute."))
+            .maxsplit(0)
+            .no_replace_variables()
+            .count(),
+    );
+    r.register(CommandSpec::new("stop", "Stop loading in the current/[count]th tab.").count());
+    r.register(
+        CommandSpec::new("tab-clone", "Duplicate the current tab.")
+            .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
+            .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
+            .arg(ArgSpec::flag(
+                "private",
+                'p',
+                "Open in a new private window.",
+            )),
+    );
+    r.register(
+        CommandSpec::new("tab-close", "Close the current/[count]th tab.")
+            .arg(ArgSpec::flag("prev", 'p', "Force selecting the tab before the current tab."))
+            .arg(ArgSpec::flag("next", 'n', "Force selecting the tab after the current tab."))
+            .arg(ArgSpec::flag("opposite", 'o', "Force selecting the tab in the opposite direction of what's configured in 'tabs.select_on_remove'."))
+            .arg(ArgSpec::flag("force", 'f', "Avoid confirmation for pinned tabs."))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("tab-focus", "Select the tab given as argument/[count].")
+            .arg(ArgSpec::flag("no-last", 'n', "Whether to avoid focusing last tab if already focused."))
+            .arg(ArgSpec::optional("index", "The tab index to focus, starting with 1. The special value `last` focuses the last focused tab (regardless of count),"))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "tab-give",
+            "Give the current tab to a new or existing window if win_id given.",
+        )
+        .arg(ArgSpec::flag(
+            "keep",
+            'k',
+            "If given, keep the old tab around.",
+        ))
+        .arg(ArgSpec::flag(
+            "private",
+            'p',
+            "If the tab should be detached into a private instance.",
+        ))
+        .arg(ArgSpec::optional(
+            "win-id",
+            "The window ID of the window to give the current tab to.",
+        ))
+        .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "tab-move",
+            "Move the current tab according to the argument and [count].",
+        )
+        .arg(ArgSpec::optional(
+            "index",
+            "`+` or `-` to move relative to the current tab by count, or a default of 1 space.",
+        ))
+        .count(),
+    );
+    r.register(CommandSpec::new("tab-mute", "Mute/Unmute the current/[count]th tab.").count());
+    r.register(
+        CommandSpec::new(
+            "tab-next",
+            "Switch to the next tab, or switch [count] tabs forward.",
+        )
+        .count(),
+    );
+    r.register(
+        CommandSpec::new("tab-only", "Close all tabs except for the current one.")
+            .arg(ArgSpec::flag("prev", 'p', "Keep tabs before the current."))
+            .arg(ArgSpec::flag("next", 'n', "Keep tabs after the current."))
+            .arg(ArgSpec::flag(
+                "pinned",
+                'P',
+                "What to do with pinned tabs. Valid values: prompt, close, keep.",
+            ))
+            .arg(ArgSpec::flag(
+                "force",
+                'f',
+                "Avoid confirmation for pinned tabs.",
+            )),
+    );
+    r.register(CommandSpec::new("tab-pin", "Pin/Unpin the current/[count]th tab.").count());
+    r.register(
+        CommandSpec::new(
+            "tab-prev",
+            "Switch to the previous tab, or switch [count] tabs back.",
+        )
+        .count(),
+    );
+    r.register(
+        CommandSpec::new("tab-select", "Select tab by index or url/title best match.")
+            .arg(ArgSpec::optional("index", "The [win_id/]index of the tab to focus. Or a substring in which case the closest match will be focused."))
+            .maxsplit(0)
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("tab-take", "Take a tab from another window.")
+            .arg(ArgSpec::flag("keep", 'k', "If given, keep the old tab around."))
+            .arg(ArgSpec::positional("index", "The [win_id/]index of the tab to take. Or a substring in which case the closest match will be taken."))
+            .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new("unbind", "Unbind a keychain.")
+            .arg(ArgSpec::flag("mode", 'm', "The mode to unbind the key in (default: `normal`). See `:help bindings.commands` for the available modes."))
+            .arg(ArgSpec::positional("key", "The keychain to unbind. See the help for `:bind` for the correct syntax for keychains.")),
+    );
+    r.register(
+        CommandSpec::new("undo", "Re-open the last closed tab(s) or window.")
+            .arg(ArgSpec::flag(
+                "window",
+                'w',
+                "Re-open the last closed window (and its tabs).",
+            ))
+            .arg(ArgSpec::optional(
+                "depth",
+                "Same as `count` but as argument for completion, `count` takes precedence.",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("version", "Show version information.").arg(ArgSpec::flag(
+            "paste",
+            'p',
+            "Paste to pastebin.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("view-source", "Show the source of the current page in a new tab.")
+            .arg(ArgSpec::flag("edit", 'e', "Edit the source in the editor instead of opening a tab."))
+            .arg(ArgSpec::flag("pygments", 'p', "Use pygments to generate the view. This is always the case for QtWebKit. For QtWebEngine it may display")),
+    );
+    r.register(CommandSpec::new(
+        "window-only",
+        "Close all windows except for the current one.",
+    ));
+    r.register(
+        CommandSpec::new(
+            "yank",
+            "Yank (copy) something to the clipboard or primary selection.",
+        )
+        .arg(ArgSpec::flag(
+            "sel",
+            's',
+            "Use the primary selection instead of the clipboard.",
+        ))
+        .arg(ArgSpec::flag(
+            "keep",
+            'k',
+            "Stay in visual mode after yanking the selection.",
+        ))
+        .arg(ArgSpec::flag(
+            "quiet",
+            'q',
+            "Don't show an information message.",
+        ))
+        .arg(ArgSpec::optional("what", "What to yank. "))
+        .arg(ArgSpec::optional(
+            "inline",
+            "A block of text, to be yanked if 'what' is inline and ignored otherwise.",
+        )),
+    );
+    r.register(
+        CommandSpec::new("zoom", "Set the zoom level for the current tab.")
+            .arg(ArgSpec::flag(
+                "quiet",
+                'q',
+                "Don't show a zoom level message.",
+            ))
+            .arg(ArgSpec::optional("level", "The zoom percentage to set."))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("zoom-in", "Increase the zoom level for the current tab.")
+            .arg(ArgSpec::flag(
+                "quiet",
+                'q',
+                "Don't show a zoom level message.",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("zoom-out", "Decrease the zoom level for the current tab.")
+            .arg(ArgSpec::flag(
+                "quiet",
+                'q',
+                "Don't show a zoom level message.",
+            ))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "command-accept",
+            "Execute the command currently in the commandline.",
+        )
+        .arg(ArgSpec::flag(
+            "rapid",
+            'r',
+            "Run the command without closing or clearing the command bar.",
+        ))
+        .modes(&[KeyMode::Command]),
+    );
+    r.register(
+        CommandSpec::new(
+            "command-history-next",
+            "Go forward in the commandline history.",
+        )
+        .modes(&[KeyMode::Command]),
+    );
+    r.register(
+        CommandSpec::new(
+            "command-history-prev",
+            "Go back in the commandline history.",
+        )
+        .modes(&[KeyMode::Command]),
+    );
+    r.register(
+        CommandSpec::new("completion-item-del", "Delete the current completion item.")
+            .modes(&[KeyMode::Command]),
+    );
+    r.register(
+        CommandSpec::new(
+            "completion-item-focus",
+            "Shift the focus of the completion menu to another item.",
+        )
+        .arg(ArgSpec::flag(
+            "history",
+            'H',
+            "Navigate through command history if no text was typed.",
+        ))
+        .arg(ArgSpec::positional(
+            "which",
+            "'next', 'prev', 'next-category', 'prev-category',",
+        ))
+        .modes(&[KeyMode::Command]),
+    );
+    r.register(
+        CommandSpec::new(
+            "completion-item-yank",
+            "Yank the current completion item into the clipboard.",
+        )
+        .arg(ArgSpec::flag(
+            "sel",
+            's',
+            "Use the primary selection instead of the clipboard.",
+        ))
+        .modes(&[KeyMode::Command]),
+    );
+    r.register(
+        CommandSpec::new("hint-follow", "Follow a hint.")
+            .arg(ArgSpec::flag(
+                "select",
+                's',
+                "Only select the given hint, don't necessarily follow it.",
+            ))
+            .arg(ArgSpec::optional("keystring", "The hint to follow."))
+            .modes(&[KeyMode::Hint]),
+    );
+    r.register(
+        CommandSpec::new("mode-leave", "Leave the mode we're currently in.")
+            .not_modes(&[KeyMode::Normal]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-end-of-document",
+            "Move the cursor or selection to the end of the document.",
+        )
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-end-of-line",
+            "Move the cursor or selection to the end of line.",
+        )
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-end-of-next-block",
+            "Move the cursor or selection to the end of next block.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-end-of-prev-block",
+            "Move the cursor or selection to the end of previous block.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-end-of-word",
+            "Move the cursor or selection to the end of the word.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-next-char",
+            "Move the cursor or selection to the next char.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-next-line",
+            "Move the cursor or selection to the next line.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-next-word",
+            "Move the cursor or selection to the next word.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-prev-char",
+            "Move the cursor or selection to the previous char.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-prev-line",
+            "Move the cursor or selection to the prev line.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-prev-word",
+            "Move the cursor or selection to the previous word.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-start-of-document",
+            "Move the cursor or selection to the start of the document.",
+        )
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-start-of-line",
+            "Move the cursor or selection to the start of the line.",
+        )
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-start-of-next-block",
+            "Move the cursor or selection to the start of next block.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "move-to-start-of-prev-block",
+            "Move the cursor or selection to the start of previous block.",
+        )
+        .count()
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new("prompt-accept", "Accept the current prompt.")
+            .arg(ArgSpec::flag("save", 's', "Save the value to the config."))
+            .arg(ArgSpec::optional("value", "If given, uses this value instead of the entered one. For boolean prompts, \"yes\"/\"no\" are accepted as value."))
+            .modes(&[KeyMode::Prompt]),
+    );
+    r.register(
+        CommandSpec::new(
+            "prompt-fileselect-external",
+            "Choose a location using a configured external picker.",
+        )
+        .modes(&[KeyMode::Prompt]),
+    );
+    r.register(
+        CommandSpec::new(
+            "prompt-item-focus",
+            "Shift the focus of the prompt file completion menu to another item.",
+        )
+        .arg(ArgSpec::positional("which", "'next', 'prev'"))
+        .modes(&[KeyMode::Prompt]),
+    );
+    r.register(
+        CommandSpec::new("prompt-open-download", "Immediately open a download.")
+            .arg(ArgSpec::flag("pdfjs", 'p', "Open the download via PDF.js."))
+            .arg(ArgSpec::optional("cmdline", "The command which should be used to open the file. A `{}` is expanded to the temporary file name. If no `{}` is"))
+            .maxsplit(0)
+            .modes(&[KeyMode::Prompt]),
+    );
+    r.register(
+        CommandSpec::new("prompt-yank", "Yank URL to clipboard or primary selection.")
+            .arg(ArgSpec::flag(
+                "sel",
+                's',
+                "Use the primary selection instead of the clipboard.",
+            ))
+            .modes(&[KeyMode::Prompt]),
+    );
+    r.register(CommandSpec::new(
+        "rl-backward-char",
+        "Move back a character.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-backward-delete-char",
+        "Delete the character before the cursor.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-backward-kill-word",
+        "Remove chars from the cursor to the beginning of the word.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-backward-word",
+        "Move back to the start of the current or previous word.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-beginning-of-line",
+        "Move to the start of the line.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-delete-char",
+        "Delete the character after the cursor.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-end-of-line",
+        "Move to the end of the line.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-filename-rubout",
+        "Delete backwards using the OS path separator as boundary.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-forward-char",
+        "Move forward a character.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-forward-word",
+        "Move forward to the end of the next word.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-kill-line",
+        "Remove chars from the cursor to the end of the line.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-kill-word",
+        "Remove chars from the cursor to the end of the current word.",
+    ));
+    r.register(
+        CommandSpec::new(
+            "rl-rubout",
+            "Delete backwards using the given characters as boundaries.",
+        )
+        .arg(ArgSpec::positional(
+            "delim",
+            "A string of characters (or a single character) until which text will be deleted.",
+        )),
+    );
+    r.register(CommandSpec::new(
+        "rl-unix-line-discard",
+        "Remove chars backward from the cursor to the beginning of the line.",
+    ));
+    r.register(CommandSpec::new(
+        "rl-yank",
+        "Paste the most recently deleted text.",
+    ));
+    r.register(
+        CommandSpec::new(
+            "selection-drop",
+            "Drop selection and keep selection mode enabled.",
+        )
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "selection-reverse",
+            "Swap the stationary and moving end of the current selection.",
+        )
+        .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new("selection-toggle", "Toggle caret selection mode.")
+            .arg(ArgSpec::flag("line", 'l', "Enables line-selection."))
+            .modes(&[KeyMode::Caret]),
+    );
+    r.register(
+        CommandSpec::new(
+            "debug-all-objects",
+            "Print a list of  all objects to the debug log.",
+        )
+        .debug(),
+    );
+    r.register(CommandSpec::new("debug-cache-stats", "Print LRU cache stats.").debug());
+    r.register(
+        CommandSpec::new(
+            "debug-clear-ssl-errors",
+            "Clear remembered SSL error answers.",
+        )
+        .debug(),
+    );
+    r.register(CommandSpec::new("debug-console", "Show the debugging console.").debug());
+    r.register(
+        CommandSpec::new("debug-crash", "Crash for debugging purposes.")
+            .arg(ArgSpec::optional(
+                "typ",
+                "either 'exception' or 'segfault'.",
+            ))
+            .debug(),
+    );
+    r.register(
+        CommandSpec::new(
+            "debug-dump-history",
+            "Dump the history to a file in the old pre-SQL format.",
+        )
+        .arg(ArgSpec::positional("dest", "Where to write the file to."))
+        .debug(),
+    );
+    r.register(
+        CommandSpec::new(
+            "debug-dump-page",
+            "Dump the current page's content to a file.",
+        )
+        .arg(ArgSpec::flag(
+            "plain",
+            'p',
+            "Write plain text instead of HTML.",
+        ))
+        .arg(ArgSpec::positional("dest", "Where to write the file to."))
+        .debug(),
+    );
+    r.register(CommandSpec::new("debug-keytester", "Show a keytester widget.").debug());
+    r.register(
+        CommandSpec::new(
+            "debug-log-capacity",
+            "Change the number of log lines to be stored in RAM.",
+        )
+        .arg(ArgSpec::positional(
+            "capacity",
+            "Number of lines for the log.",
+        ))
+        .debug(),
+    );
+    r.register(
+        CommandSpec::new("debug-log-filter", "Change the log filter for console logging.")
+            .arg(ArgSpec::positional("filters", "A comma separated list of logger names. Can also be \"none\" to clear any existing filters."))
+            .debug(),
+    );
+    r.register(
+        CommandSpec::new(
+            "debug-pyeval",
+            "Evaluate a python string and display the results as a web page.",
+        )
+        .arg(ArgSpec::flag(
+            "file",
+            'f',
+            "Interpret s as a path to file, also implies --quiet.",
+        ))
+        .arg(ArgSpec::flag(
+            "quiet",
+            'q',
+            "Don't show the output in a new tab.",
+        ))
+        .arg(ArgSpec::positional("s", "The string to evaluate."))
+        .maxsplit(0)
+        .no_cmd_split()
+        .debug(),
+    );
+    r.register(
+        CommandSpec::new(
+            "debug-set-fake-clipboard",
+            "Put data into the fake clipboard and enable logging, used for tests.",
+        )
+        .arg(ArgSpec::optional(
+            "s",
+            "The text to put into the fake clipboard, or unset to enable logging.",
+        ))
+        .debug(),
+    );
+    r.register(
+        CommandSpec::new("debug-trace", "Trace executed code via hunter.")
+            .arg(ArgSpec::optional(
+                "expr",
+                "What to trace, passed to hunter.",
+            ))
+            .maxsplit(0)
+            .no_cmd_split()
+            .debug(),
+    );
+    r.register(
+        CommandSpec::new("debug-webaction", "Execute a webaction.")
+            .arg(ArgSpec::positional(
+                "action",
+                "The action to execute, e.g. MoveToNextChar.",
+            ))
+            .count()
+            .debug(),
+    );
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{CommandError, CommandParser, ParserConfig};
+    use crate::defaults::DEFAULT_BINDINGS;
+    use crate::keys::KeySequence;
+
+    #[test]
+    fn registry_has_every_command_the_defaults_use() {
+        let reg = builtin_commands();
+        let parser = CommandParser::new(false, true);
+        let cfg = ParserConfig::default();
+        let mut problems = Vec::new();
+        for (mode, bindings) in DEFAULT_BINDINGS {
+            for (keys, cmdline) in *bindings {
+                if let Err(e) = KeySequence::parse(keys) {
+                    problems.push(format!("{mode} {keys:?}: {e}"));
+                }
+                match parser.parse_all(cmdline, &reg, &cfg, false, false) {
+                    Ok(results) => {
+                        for r in results {
+                            let spec = reg.get(&r.name).unwrap();
+                            if let Err(e) = spec.parse_args(&r.args) {
+                                problems.push(format!("{mode} {keys:?} -> {cmdline:?}: {e}"));
+                            }
+                        }
+                    }
+                    Err(CommandError::Empty) => {}
+                    Err(e) => problems.push(format!("{mode} {keys:?} -> {cmdline:?}: {e}")),
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn spot_checks() {
+        let reg = builtin_commands();
+        let open = reg.get("open").unwrap();
+        assert_eq!(open.maxsplit, Some(0));
+        assert!(open.takes_count);
+        assert!(reg.get("bind").unwrap().no_cmd_split);
+        assert!(reg.get("spawn").unwrap().no_replace_variables);
+        assert_eq!(reg.get("hint").unwrap().maxsplit, Some(2));
+        assert!(
+            reg.get("command-accept").unwrap().modes.as_deref() == Some(&[KeyMode::Command][..])
+        );
+        assert!(
+            reg.get("mode-leave")
+                .unwrap()
+                .validate_mode(KeyMode::Normal)
+                .is_err()
+        );
+        assert!(reg.get("debug-crash").unwrap().debug);
+        assert!(reg.len() > 150, "{}", reg.len());
+    }
+}

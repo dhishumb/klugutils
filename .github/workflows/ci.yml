@@ -1,0 +1,40 @@
+# Ermine CI: a cheap safety net on every push.
+#
+# The repository is private, so Actions minutes are paid. Only the engine-agnostic core is
+# checked here: it has no native dependencies and its tests are the ported qutebrowser suites.
+# The app crate pulls CEF (a 200 MB download plus a CMake build of its C++ wrapper) and needs a
+# display to run, so it stays out of CI; `cargo xtask bundle` on the maintainer's machines and
+# the release flow in docs/RELEASING.md cover it.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: ermine-core
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ermine-ci-v1
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy -p ermine-core --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test -p ermine-core --locked

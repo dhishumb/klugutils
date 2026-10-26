@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# Ermine install script.
+#
+# Installs the Ermine browser for the current user, no sudo:
+#
+#   macOS   /Applications/Ermine.app  (the app bundle with the Chromium framework and
+#           helpers inside) plus an `ermine` launcher in ~/.local/bin
+#   Linux   ~/.local/lib/ermine/      (the binary, libcef.so and Chromium resources) plus an
+#           `ermine` symlink in ~/.local/bin and a desktop entry
+#
+# Two install modes:
+#
+#   default   Full install: build (or reuse) the release bundle, install it, create
+#             ~/.ermine/ and print the next steps. Safe to re-run.
+#
+#   --upgrade Bundle only: install the bundle and stop. ~/.ermine/ is not touched.
+#
+# Sources for the bundle (checked in order):
+#
+#   1. $ERMINE_BUNDLE            directory holding Ermine.app (macOS) or ermine/ (Linux);
+#                                release tarballs set this to "."
+#   2. bundle/                   output of `cargo xtask bundle --release`
+#   3. cargo xtask bundle --release   fresh build (skipped if SKIP_BUILD=1)
+#
+# Overrides:
+#   PREFIX=/usr/local            ./scripts/install.sh   # launcher in /usr/local/bin
+#   ERMINE_APP_DIR=~/Applications ./scripts/install.sh  # macOS: where Ermine.app goes
+#   ERMINE_DIR=~/somewhere       ./scripts/install.sh   # config/profile dir (default ~/.ermine)
+#   ERMINE_SKIP_CODESIGN=1       ./scripts/install.sh   # macOS: leave the bundle unsigned
+#   ERMINE_CODESIGN_CERT=name    ./scripts/install.sh   # macOS: sign with this identity
+#   ERMINE_FORCE=1               ./scripts/install.sh   # replace the bundle while Ermine runs
+#   SKIP_BUILD=1                 ./scripts/install.sh   # reuse bundle/ as it is
+#
+# macOS signs the bundle with a stable self-signed identity (`ermine-codesign`, created in
+# your login keychain on first run; one password prompt) so that macOS privacy grants such as
+# Downloads, camera and microphone survive upgrades. Unsigned builds get a fresh identity on
+# every install and are asked again each time.
+#
+# Inside a release tarball:
+#   tar xzf ermine-0.1.0-aarch64-apple-darwin.tar.gz
+#   cd ermine-0.1.0-aarch64-apple-darwin
+#   ERMINE_BUNDLE=. ./scripts/install.sh            # full install for a new user
+#   ERMINE_BUNDLE=. ./scripts/install.sh --upgrade  # bundle-only for an existing user
+
+set -euo pipefail
+
+MODE="full"
+for arg in "$@"; do
+    case "$arg" in
+        --upgrade) MODE="upgrade" ;;
+        --full)    MODE="full" ;;
+        -h|--help)
+            sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            printf '\033[33m⚠\033[0m unknown arg: %s (see --help)\n' "$arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+OS="$(uname -s)"
+PREFIX="${PREFIX:-$HOME/.local}"
+BIN_DIR="$PREFIX/bin"
+LIB_DIR="$PREFIX/lib"
+ERMINE_DIR="${ERMINE_DIR:-$HOME/.ermine}"
+
+bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
+ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
+
+case "$OS" in
+    Darwin|Linux) ;;
+    *) warn "unsupported platform: $OS (macOS and Linux only)"; exit 1 ;;
+esac
+
+# 1. Locate or build the bundle. Priority: ERMINE_BUNDLE -> existing bundle/ -> fresh build.
+#    On macOS the bundle is the directory holding Ermine.app; on Linux it is the directory
+#    holding the `ermine` executable next to libcef.so (a tarball puts that in ermine/).
+SRC=""
+locate_bundle() {
+    local dir="$1"
+    if [[ "$OS" == "Darwin" ]]; then
+        [[ -d "$dir/Ermine.app" ]] && SRC="$dir"
+    else
+        if [[ -d "$dir/ermine" && -x "$dir/ermine/ermine" ]]; then
+            SRC="$dir/ermine"
+        elif [[ -x "$dir/ermine" && -f "$dir/libcef.so" ]]; then
+            SRC="$dir"
+        fi
+    fi
+}
+if [[ -n "${ERMINE_BUNDLE:-}" ]]; then
+    locate_bundle "$(cd "$ERMINE_BUNDLE" && pwd)"
+    if [[ -z "$SRC" ]]; then
+        warn "ERMINE_BUNDLE=$ERMINE_BUNDLE holds no Ermine.app (macOS) / ermine + libcef.so (Linux)"
+        exit 1
+    fi
+    info "using bundle from ERMINE_BUNDLE=$ERMINE_BUNDLE"
+else
+    if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+        if ! command -v cargo >/dev/null 2>&1; then
+            warn "cargo not found on PATH; install Rust via https://rustup.rs, or point"
+            warn "ERMINE_BUNDLE at an extracted release tarball"
+            exit 1
+        fi
+        info "building the release bundle (cargo xtask bundle --release; the first build"
+        info "downloads CEF, ~200 MB, and compiles its C++ wrapper)…"
+        cargo xtask bundle --release
+    fi
+    locate_bundle "$REPO_ROOT/bundle"
+    if [[ -z "$SRC" ]]; then
+        warn "no bundle under $REPO_ROOT/bundle; run \`cargo xtask bundle --release\`"
+        exit 1
+    fi
+fi
+
+# 2. Refuse to replace the bundle under a running Ermine: Chromium spawns helper processes
+#    from the bundle on demand (new tabs, GPU restarts) and would launch mismatched ones.
+if pgrep -x ermine >/dev/null 2>&1 && [[ "${ERMINE_FORCE:-0}" != "1" ]]; then
+    warn "Ermine is running. Quit it (:quit) and re-run, or set ERMINE_FORCE=1 to replace"
+    warn "the bundle anyway (the running instance keeps working until it opens a new process)."
+    exit 1
+fi
+
+# 3. Install the bundle.
+mkdir -p "$BIN_DIR"
+if [[ "$OS" == "Darwin" ]]; then
+    APP_DIR="${ERMINE_APP_DIR:-/Applications}"
+    if [[ ! -w "$APP_DIR" ]]; then
+        info "$APP_DIR is not writable; installing to ~/Applications instead"
+        APP_DIR="$HOME/Applications"
+    fi
+    mkdir -p "$APP_DIR"
+    APP="$APP_DIR/Ermine.app"
+    rm -rf "$APP"
+    # ditto keeps the framework's symlinks and resource layout intact; cp -R is fine too
+    # but ditto is what Apple's own tooling uses for bundles.
+    ditto "$SRC/Ermine.app" "$APP"
+    ok "installed $APP ($(du -sh "$APP" | cut -f1))"
+    # Register this copy with Launch Services so `open -a Ermine` and Spotlight resolve to it
+    # rather than to a bundle/Ermine.app left in a source tree (same bundle id).
+    LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+    [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+
+    # The launcher execs the bundled executable so `ermine URL` from a terminal and the Dock
+    # icon run the same code; ~/.local/bin stays the canonical PATH entry.
+    cat > "$BIN_DIR/ermine" <<LAUNCHER
+#!/bin/sh
+exec "$APP/Contents/MacOS/ermine" "\$@"
+LAUNCHER
+    chmod 755 "$BIN_DIR/ermine"
+    ok "installed launcher $BIN_DIR/ermine"
+else
+    mkdir -p "$LIB_DIR"
+    DEST="$LIB_DIR/ermine"
+    rm -rf "$DEST"
+    cp -a "$SRC" "$DEST"
+    ok "installed $DEST ($(du -sh "$DEST" | cut -f1))"
+    # The binary carries an $ORIGIN rpath and the loader resolves it through the symlink, so
+    # libcef.so and the resources are found next to the real file.
+    ln -sfn "$DEST/ermine" "$BIN_DIR/ermine"
+    ok "linked $BIN_DIR/ermine -> $DEST/ermine"
+
+    DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$DESKTOP_DIR"
+    cat > "$DESKTOP_DIR/ermine.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Ermine
+Comment=Keyboard-driven web browser
+Exec=$BIN_DIR/ermine %u
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=ermine
+DESKTOP
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+    ok "installed desktop entry $DESKTOP_DIR/ermine.desktop"
+fi
+
+# 4. macOS: sign the bundle with a stable self-signed identity so privacy (TCC) grants
+#    survive upgrades. The cert is created once in the login keychain.
+create_codesign_cert() {
+    local cert="$1"
+    info "creating '$cert' self-signed code-signing certificate (one-time)…"
+    info "macOS may ask for your password to mark it as trusted."
+    local ossl="openssl"
+    [[ -x /usr/bin/openssl ]] && ossl="/usr/bin/openssl"
+    local tmpdir
+    tmpdir="$(mktemp -d)"
+    cat > "$tmpdir/openssl.cnf" <<CNF
+[req]
+distinguished_name = req_dn
+prompt = no
+x509_extensions = v3_codesign
+
+[req_dn]
+CN = $cert
+
+[v3_codesign]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+CNF
+    if ! "$ossl" req -x509 -newkey rsa:2048 -nodes -days 3650 \
+            -keyout "$tmpdir/key.pem" -out "$tmpdir/cert.pem" \
+            -config "$tmpdir/openssl.cnf" >/dev/null 2>&1; then
+        warn "openssl req failed; certificate not created"; rm -rf "$tmpdir"; return 1
+    fi
+    # An empty PKCS#12 password trips `security import` ("MAC verification failed"); the
+    # bundle is deleted right after import, so this password never leaves the function.
+    local p12_pass="ermine-codesign-installer"
+    if ! "$ossl" pkcs12 -export -inkey "$tmpdir/key.pem" -in "$tmpdir/cert.pem" \
+            -out "$tmpdir/bundle.p12" -password "pass:$p12_pass" -name "$cert" >/dev/null 2>&1; then
+        warn "openssl pkcs12 failed; certificate not created"; rm -rf "$tmpdir"; return 1
+    fi
+    local login_kc="$HOME/Library/Keychains/login.keychain-db"
+    if ! security import "$tmpdir/bundle.p12" -k "$login_kc" -P "$p12_pass" -A \
+            -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+        warn "security import failed; certificate not created"; rm -rf "$tmpdir"; return 1
+    fi
+    security add-trusted-cert -r trustRoot -p codeSign -k "$login_kc" "$tmpdir/cert.pem" \
+        >/dev/null 2>&1 || warn "trust setup did not complete (re-run install.sh to retry)"
+    rm -rf "$tmpdir"
+    if security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$cert\""; then
+        ok "created '$cert' in your login keychain"
+    else
+        warn "certificate imported but not usable for code signing"; return 1
+    fi
+}
+
+sign_bundle() {
+    [[ "$OS" == "Darwin" ]] || return 0
+    if [[ "${ERMINE_SKIP_CODESIGN:-0}" == "1" ]]; then
+        info "ERMINE_SKIP_CODESIGN=1: leaving the bundle unsigned"
+        return 0
+    fi
+    local cert="${ERMINE_CODESIGN_CERT:-ermine-codesign}"
+    if ! security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$cert\""; then
+        if [[ "$cert" == "ermine-codesign" ]]; then
+            create_codesign_cert "$cert" || return 0
+        else
+            info "no '$cert' code-signing identity in your login keychain; not signing"
+            return 0
+        fi
+    fi
+    info "signing $APP with '$cert'…"
+    # --deep signs the Chromium framework, its libraries and the five helper apps too.
+    if codesign --force --deep --sign "$cert" "$APP" 2>/dev/null; then
+        ok "signed with '$cert' (privacy grants persist across upgrades)"
+    else
+        warn "codesign failed; the bundle is installed unsigned"
+    fi
+}
+sign_bundle
+
+# 5. Smoke test and PATH checks.
+if version_out="$("$BIN_DIR/ermine" --version 2>&1)"; then
+    ok "smoke test: $version_out"
+else
+    warn "smoke test failed: \`$BIN_DIR/ermine --version\` did not run cleanly"
+fi
+if resolved="$(command -v ermine 2>/dev/null)" && [[ -n "$resolved" ]] \
+    && ! [[ "$resolved" -ef "$BIN_DIR/ermine" ]]; then
+    warn "\`ermine\` on your PATH is NOT the one just installed:"
+    warn "    runs:      $resolved"
+    warn "    installed: $BIN_DIR/ermine"
+fi
+case ":${PATH}:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+        warn "$BIN_DIR is not on your PATH. Add it:"
+        echo "    export PATH=\"$BIN_DIR:\$PATH\""
+        ;;
+esac
+
+if [[ "$MODE" == "upgrade" ]]; then
+    ok "upgrade done"
+    exit 0
+fi
+
+# 6. Full install: the home directory. Config, the Chromium profile (cache/), sessions and
+#    logs all live here; nothing is seeded until config.toml lands.
+mkdir -p "$ERMINE_DIR"
+ok "home directory $ERMINE_DIR"
+
+echo
+bold "Ermine is installed."
+echo
+cat <<EOT
+  Launch:      ermine [URL]$( [[ "$OS" == "Darwin" ]] && printf '   (or: open -a Ermine)' )
+  Home dir:    $ERMINE_DIR   (ERMINE_DIR=... to relocate)
+  Keys:        qutebrowser's: o / : open the command line, j k scroll, yy yank,
+               / search, i insert mode, Esc back to normal, :quit
+  Upgrade:     ERMINE_BUNDLE=. ./scripts/install.sh --upgrade   (from a release tarball)
+EOT

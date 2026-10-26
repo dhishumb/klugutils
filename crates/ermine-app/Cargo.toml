@@ -1,0 +1,47 @@
+[package]
+name = "ermine-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "ermine"
+path = "src/main.rs"
+
+[[bin]]
+name = "ermine-helper"
+path = "src/bin/ermine_helper.rs"
+
+[package.metadata.cef.bundle]
+helper_name = "ermine-helper"
+
+[features]
+default = ["sandbox"]
+sandbox = ["cef/sandbox"]
+
+[dependencies]
+ermine-core.workspace = true
+cef.workspace = true
+url.workspace = true
+arboard.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+raw-window-handle.workspace = true
+pollster.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSGeometry"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true
+glib-sys.workspace = true
+libc.workspace = true

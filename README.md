@@ -1,2 +1,101 @@
-# ermine
-it is a crappy browser
+# Ermine
+
+A keyboard-driven, vim-like browser in the spirit of qutebrowser, written in Rust on top of
+Chromium (CEF). Two deliberate differences from qutebrowser:
+
+1. Scripting in **Python, Node and Rust** through an out-of-process RPC API and SDKs, with
+   qutebrowser's userscript protocol kept intact.
+2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
+   Entra device compliance, PAC proxies, passkeys.
+
+Status: 0.1.0, milestone 1 (core browsing). qutebrowser's key model, modes, command parser,
+all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
+tests; the shell runs them on macOS and Linux (X11) in a single tab. `CHANGELOG.md` lists what
+works and what does not; `CLAUDE.md` has the architecture and the hard-won rules.
+
+Everything in this repository is Rust. The web engine is Chromium (via CEF), loaded as a
+binary the same way qutebrowser loads QtWebEngine; on Linux the shell also calls two GLib
+functions that libcef itself depends on. The Python script under `tools/testserver` is a
+development aid only.
+
+## Install
+
+Requirements: macOS (Apple silicon) or Linux (x86_64, X11 or XWayland), and the GitHub CLI
+logged in (`brew install gh && gh auth login`); the repository is private, so release
+downloads need it. Building from source needs Rust 1.85+, CMake and Ninja (`brew install
+cmake ninja`; Arch: `pacman -S cmake ninja`).
+
+### From a release
+
+```sh
+VERSION=0.1.0
+TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
+gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
+shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
+tar xzf ermine-${VERSION}-${TRIPLE}.tar.gz
+cd ermine-${VERSION}-${TRIPLE}
+ERMINE_BUNDLE=. ./scripts/install.sh            # first-time install
+# or
+ERMINE_BUNDLE=. ./scripts/install.sh --upgrade  # bundle-only update, config untouched
+```
+
+`install.sh` installs `Ermine.app` to `/Applications` and a launcher to `~/.local/bin/ermine`
+on macOS, or the bundle to `~/.local/lib/ermine` with a symlink in `~/.local/bin` and a
+desktop entry on Linux. It warns if `~/.local/bin` is not on your `PATH`. On macOS it also
+signs the bundle with a local certificate so privacy grants (Downloads, camera, microphone)
+survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`,
+`ERMINE_DIR`, `ERMINE_SKIP_CODESIGN=1` and `ERMINE_FORCE=1` are documented in
+`scripts/install.sh --help`.
+
+```sh
+ermine --version    # -> ermine 0.1.0
+ermine              # or: open -a Ermine
+```
+
+Quit Ermine before upgrading: Chromium launches helper processes from the bundle on demand,
+and the installer refuses to swap the bundle under a running instance.
+
+### Build from source
+
+```sh
+git clone https://github.com/dhishumb/ermine.git
+cd ermine
+git checkout v0.1.0
+./scripts/install.sh                      # cargo xtask bundle --release, then installs
+SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
+```
+
+The first build downloads CEF (~200 MB) and compiles its C++ wrapper. For development:
+
+```sh
+cargo xtask bundle                                            # debug bundle
+./bundle/Ermine.app/Contents/MacOS/ermine https://example.com # macOS
+./bundle/ermine https://example.com                           # Linux
+cargo test -p ermine-core                                     # ported qutebrowser tests
+```
+
+## First five minutes
+
+The bindings are qutebrowser's. `o` opens the command line with `:open `, `O` the same in a
+new tab (not yet), `:` an empty command line; `Enter` runs it, `Esc` leaves. `j`/`k`/`d`/`u`/
+`gg`/`G` scroll, counts work (`5j`), `H`/`L` go back and forward, `r` reloads, `yy` yanks the
+URL, `+`/`-`/`=` zoom, `/` searches with `n`/`N`, `i` enters insert mode (also entered
+automatically when a text field takes focus), `Esc` returns to normal. `;;` chains commands
+and `{url}` expands in arguments. `:quit` or Cmd-Q quits.
+
+Configuration will live in `~/.ermine/config.toml` with qutebrowser's setting names;
+`~/.ermine/` already holds the Chromium profile and logs (`ERMINE_DIR` relocates it).
+
+## Layout
+
+- `crates/ermine-core`: engine-agnostic core (keys, modes, commands), no I/O.
+- `crates/ermine-app`: the browser: CEF bootstrap, winit loop, egui chrome, command execution.
+- `crates/xtask`: `cargo xtask bundle [--release]`.
+- `scripts/`: `install.sh`, `release.sh`. `docs/RELEASING.md` is the release ritual.
+- `tools/testserver`: local HTTP/TLS server for the SSO request hooks.
+
+## License
+
+GPL-3.0-or-later. `ermine-core` is a port of qutebrowser modules and their tests, and the
+command table and default bindings are generated from qutebrowser's documentation and
+configuration; qutebrowser is GPL-3.0, so this repository is too.

@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+semver = "1"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+cef = { workspace = true, features = ["build-util"] }

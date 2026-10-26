@@ -1,0 +1,229 @@
+//! Ermine: a keyboard-driven browser in the spirit of qutebrowser, on Chromium (CEF).
+//!
+//! Process entry: CLI flags, CEF bootstrap, winit event loop. The architecture:
+//! - CEF (Chromium) in a native child view, pumped from the winit event loop
+//!   (`external_message_pump`), no polling timers.
+//! - egui/wgpu chrome (tab bar + status bar + command line) drawn in the same window.
+//! - Modal keyboard input: `on_pre_key_event` intercepts keys before the page.
+
+mod keymap;
+#[cfg(target_os = "macos")]
+mod mac;
+mod shell;
+mod ui;
+
+use cef::{args::Args, *};
+use std::{path::PathBuf, sync::OnceLock};
+use winit::event_loop::EventLoopProxy;
+
+/// Events sent to the winit loop from CEF callbacks or other threads.
+#[derive(Debug)]
+pub enum UserEvent {
+    /// CEF asked for `do_message_loop_work` after `delay_ms` (0 = now).
+    CefWork { delay_ms: i64 },
+    /// CEF's browser-process context is initialized; browsers may be created.
+    CefReady,
+    /// A browser-level event forwarded to the shell.
+    Browser(shell::BrowserEvent),
+    /// Orderly quit (Cmd-Q, `:quit`).
+    Quit,
+    /// Run deferred shell work queued from a re-entrant CEF callback.
+    Wake,
+}
+
+static PROXY: OnceLock<EventLoopProxy<UserEvent>> = OnceLock::new();
+
+pub fn send(event: UserEvent) {
+    if let Some(proxy) = PROXY.get() {
+        let _ = proxy.send_event(event);
+    }
+}
+
+pub fn request_quit() {
+    send(UserEvent::Quit);
+}
+
+/// Ermine's home directory: `$ERMINE_DIR`, else `~/.ermine`. Holds `config.toml`, the Chromium
+/// profile under `cache/`, logs and sessions (one directory, like `~/.ply` and `~/.kludge`).
+pub fn ermine_dir() -> PathBuf {
+    std::env::var_os("ERMINE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(".ermine")
+        })
+}
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `--version` / `--help` answer before CEF is loaded. CEF sub-processes are launched with
+/// `--type=...` as their first argument, so they never match here.
+fn handle_cli_flags() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("ermine {VERSION}");
+            std::process::exit(0);
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "ermine {VERSION}\n\nusage: ermine [URL]\n\n  -V, --version   print the version\n  -h, --help      print this help\n\n\
+                 ERMINE_DIR overrides the home directory (default ~/.ermine).\n\
+                 RUST_LOG=ermine=debug traces keys, modes and commands."
+            );
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+}
+
+wrap_app! {
+    struct ErmineCefApp;
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(cmd) = command_line else { return };
+            // Avoid the "Chromium Safe Storage" keychain prompt during development.
+            cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            // Route HTTP/proxy auth challenges to `RequestHandler::get_auth_credentials` instead
+            // of Chromium's native "Sign in" dialog (verified: without this the callback never fires).
+            cmd.append_switch(Some(&CefString::from("disable-chrome-login-prompt")));
+            // CEF can only be parented into a native window on X11 (CEF issue #2804).
+            if cfg!(target_os = "linux") {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("ozone-platform")),
+                    Some(&CefString::from("x11")),
+                );
+            }
+            // Spike check: Kerberos/Negotiate allowlist switch is accepted by this CEF build.
+            if let Ok(hosts) = std::env::var("ERMINE_AUTH_SERVER_ALLOWLIST") {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("auth-server-allowlist")),
+                    Some(&CefString::from(hosts.as_str())),
+                );
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(ErmineBrowserProcessHandler::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct ErmineBrowserProcessHandler;
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            send(UserEvent::CefReady);
+        }
+
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            // May be called from any thread.
+            send(UserEvent::CefWork { delay_ms });
+        }
+    }
+}
+
+fn main() {
+    handle_cli_flags();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    // 1. Load the CEF framework (macOS: from the app bundle next to the executable).
+    #[cfg(target_os = "macos")]
+    let _library = {
+        let loader = library_loader::LibraryLoader::new(&std::env::current_exe().unwrap(), false);
+        assert!(
+            loader.load(),
+            "failed to load CEF framework; run via `cargo xtask bundle`"
+        );
+        loader
+    };
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+
+    // 2. Install our NSApplication subclass before winit creates NSApp.
+    #[cfg(target_os = "macos")]
+    mac::install_application();
+
+    // 3. Sub-processes (Linux single-binary mode) exit here; the browser process gets -1.
+    let args = Args::new();
+    let mut app = ErmineCefApp::new();
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if code >= 0 {
+        std::process::exit(code);
+    }
+
+    // 4. winit event loop with a user-event channel for CEF wake-ups.
+    let event_loop = {
+        let mut builder = winit::event_loop::EventLoop::<UserEvent>::with_user_event();
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(true);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }
+        builder.build().expect("event loop")
+    };
+    PROXY.set(event_loop.create_proxy()).ok();
+
+    // 5. Initialize CEF with an external message pump driven by winit.
+    let cache = ermine_dir().join("cache").join("cef");
+    std::fs::create_dir_all(&cache).ok();
+    #[allow(unused_mut)]
+    let mut settings = Settings {
+        external_message_pump: 1,
+        no_sandbox: !cfg!(feature = "sandbox") as _,
+        root_cache_path: CefString::from(cache.to_str().unwrap()),
+        cache_path: CefString::from(cache.join("default").to_str().unwrap()),
+        log_file: CefString::from(cache.join("cef.log").to_str().unwrap()),
+        log_severity: LogSeverity::WARNING,
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // Resources (icudtl.dat, *.pak, locales/) sit next to the executable after
+        // `cargo xtask bundle`; for `cargo run` fall back to the directory cef-dll-sys downloaded.
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let res_dir = if exe_dir.join("icudtl.dat").exists() {
+            exe_dir
+        } else {
+            sys::get_cef_dir().expect("CEF directory (set CEF_PATH or run `cargo xtask bundle`)")
+        };
+        settings.resources_dir_path = CefString::from(res_dir.to_str().unwrap());
+        settings.locales_dir_path = CefString::from(res_dir.join("locales").to_str().unwrap());
+    }
+    assert_eq!(
+        initialize(
+            Some(args.as_main_args()),
+            Some(&settings),
+            Some(&mut app),
+            std::ptr::null_mut()
+        ),
+        1,
+        "cef::initialize failed"
+    );
+
+    // 6. Run the shell; winit owns the main thread until quit.
+    shell::install(shell::Shell::new());
+    event_loop
+        .run_app(&mut shell::App)
+        .expect("event loop failed");
+
+    shutdown();
+}

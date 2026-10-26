@@ -1,0 +1,117 @@
+//! Developer tasks: `cargo xtask bundle [--release]` assembles `bundle/Ermine.app` (macOS) or
+//! `bundle/ermine` + CEF runtime (Linux).
+
+use anyhow::{Context, Result, bail};
+use std::{env, path::PathBuf};
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some("bundle") => bundle(args.any(|a| a == "--release")),
+        _ => {
+            eprintln!("usage: cargo xtask bundle [--release]");
+            Ok(())
+        }
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn bundle(release: bool) -> Result<()> {
+    use cef::build_util::mac::{BundleInfo, bundle};
+    use std::process::Command;
+
+    let root = workspace_root();
+    let profile = if release { "release" } else { "debug" };
+    let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cmd.current_dir(&root).args([
+        "build",
+        "-p",
+        "ermine-app",
+        "--bin",
+        "ermine",
+        "--bin",
+        "ermine-helper",
+    ]);
+    if release {
+        cmd.arg("--release");
+    }
+    if !cmd.status()?.success() {
+        bail!("cargo build failed");
+    }
+
+    let target_path = root.join("target").join(profile);
+    let app_dir = root.join("bundle");
+    std::fs::create_dir_all(&app_dir)?;
+    let info = BundleInfo::new(
+        "Ermine",
+        "com.dhishumb.ermine",
+        "Ermine",
+        "en",
+        semver::Version::parse(env!("CARGO_PKG_VERSION"))?,
+    );
+    // cef names the bundle after the executable (`ermine.app`); the helpers inside keep that
+    // name (`ermine Helper.app`, which CEF derives from the executable name), but the app itself
+    // is `Ermine.app` for the Dock and /Applications.
+    let app = bundle(
+        &app_dir,
+        &target_path,
+        "ermine",
+        "ermine-helper",
+        None,
+        info,
+    )
+    .context("assembling app bundle")?;
+    // Two-step rename: on a case-insensitive filesystem `ermine.app` and `Ermine.app` are the
+    // same entry, so "remove the old, then rename" would delete the bundle just built.
+    let final_app = app_dir.join("Ermine.app");
+    let staging = app_dir.join(".Ermine.app.staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    std::fs::rename(&app, &staging)?;
+    if final_app.exists() {
+        std::fs::remove_dir_all(&final_app)?;
+    }
+    std::fs::rename(&staging, &final_app)?;
+    println!("bundle ready: {}", final_app.display());
+    Ok(())
+}
+
+/// Linux: copy libcef.so, resources and locales next to the executable into `bundle/`.
+/// The binary carries an `$ORIGIN` rpath, so `bundle/ermine` runs without LD_LIBRARY_PATH.
+#[cfg(target_os = "linux")]
+fn bundle(release: bool) -> Result<()> {
+    use std::process::Command;
+
+    let root = workspace_root();
+    let profile = if release { "release" } else { "debug" };
+    let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cmd.current_dir(&root)
+        .args(["build", "-p", "ermine-app", "--bin", "ermine"]);
+    if release {
+        cmd.arg("--release");
+    }
+    if !cmd.status()?.success() {
+        bail!("cargo build failed");
+    }
+    let app_dir = root.join("bundle");
+    std::fs::create_dir_all(&app_dir)?;
+    let exe =
+        cef::build_util::linux::bundle(&app_dir, &root.join("target").join(profile), "ermine")
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("assembling bundle")?;
+    println!("bundle ready: {}", exe.display());
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn bundle(_release: bool) -> Result<()> {
+    bail!("bundle is not supported on this platform yet")
+}

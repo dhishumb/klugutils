@@ -1,0 +1,132 @@
+# Releasing Ermine
+
+Local-first, the same pipeline as plyterm and kludge: the maintainer builds on the platforms
+they own, uploads with `gh`, and other platforms build from source. No CI minutes are spent
+on releases; the repository is private, so downloads need a logged-in `gh` anyway.
+
+## When to bump
+
+Every change that lands on `main` ships as a version bump. Size it:
+
+- **Patch** (`0.1.x -> 0.1.y`): bug fixes, docs, refactors with no user-facing change.
+- **Minor** (`0.x.0 -> 0.y.0`): new commands, bindings, settings (with defaults), SSO
+  mechanisms, SDK methods. Backward compatible.
+- **Major** (`x.0.0 -> y.0.0`): `config.toml` schema breaks, RPC protocol breaks, removed or
+  renamed commands or settings. Rare.
+
+While Ermine is pre-1.0, breaking changes may land in minors; the CHANGELOG entry says so.
+
+## Steps (about 15 minutes plus the upload)
+
+### 1. Bump the version
+
+Single source of truth: `[workspace.package].version` in `Cargo.toml`. Every crate inherits
+it and `ermine --version` prints it.
+
+```sh
+$EDITOR Cargo.toml          # bump
+cargo update -w             # refresh Cargo.lock
+```
+
+### 2. Update CHANGELOG.md
+
+Move the `[Unreleased]` items into a new dated section at the top, with an **Upgrading**
+line that says what, if anything, the user has to do. Keep `### Added` / `### Changed` /
+`### Fixed` / `### Known limitations`. Write what changed for the user, in the existing
+voice: what was wrong, what changed, why.
+
+### 3. Update README.md
+
+The `VERSION=` line under *Install from a release*, the `git checkout v...` line under
+*Build from source*, and the `ermine --version` example.
+
+### 4. Commit and push
+
+```sh
+git add Cargo.toml Cargo.lock CHANGELOG.md README.md
+git commit -m "release: v<NEW> — <one-line summary>"
+git push origin main
+```
+
+### 5. Tag
+
+```sh
+VERSION=<NEW>
+git tag -a v${VERSION} HEAD -m "v${VERSION} — <one-line summary>"
+git push origin v${VERSION}
+```
+
+### 6. Create the GitHub release
+
+The notes are the CHANGELOG section, verbatim.
+
+```sh
+gh release create v${VERSION} \
+    --title "v${VERSION} — <one-line summary>" \
+    --notes "$(awk "/^## \\[${VERSION}\\]/,/^## \\[/" CHANGELOG.md | sed '$d')"
+```
+
+### 7. Build and upload the platform tarballs
+
+```sh
+./scripts/release.sh --upload           # macOS (this machine)
+```
+
+Then on the Arch box (`megabox`), from the same tag:
+
+```sh
+git fetch --tags && git checkout v${VERSION}
+./scripts/release.sh --upload           # x86_64-unknown-linux-gnu
+```
+
+`scripts/release.sh` runs `cargo xtask bundle --release`, checks that the bundle reports the
+version, stages `Ermine.app` (macOS) or `ermine/` (Linux) with `scripts/install.sh`, README,
+CHANGELOG, LICENSE and an `INSTALL.txt`, writes the tarball and its SHA-256 to `dist/`, and
+uploads both (`--clobber`). `--skip-build` reuses `bundle/`.
+
+| Triple                       | Where                      |
+| ---------------------------- | -------------------------- |
+| `aarch64-apple-darwin`       | M-series MacBook           |
+| `x86_64-unknown-linux-gnu`   | `megabox` (Arch)           |
+
+Other triples build from source with `./scripts/install.sh`.
+
+### 8. Verify
+
+```sh
+gh release view v${VERSION} --json assets --jq '.assets[].name'
+
+TMP=$(mktemp -d) && cd "$TMP"
+TRIPLE=$(rustc -vV | awk -F': ' '/^host:/ { print $2 }')
+gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
+shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
+tar xzf ermine-${VERSION}-${TRIPLE}.tar.gz
+cd ermine-${VERSION}-${TRIPLE}
+ERMINE_BUNDLE=. ./scripts/install.sh --upgrade
+ermine --version          # -> ermine ${VERSION}
+```
+
+## Re-tagging
+
+A tag can move before anyone has consumed it. Deleting the tag on origin turns the GitHub
+release into a draft; push the new tag, publish again, and re-run `release.sh --upload`.
+
+```sh
+git tag -d v${VERSION}
+git push origin :refs/tags/v${VERSION}
+git tag -a v${VERSION} HEAD -m "..."
+git push origin v${VERSION}
+gh release edit v${VERSION} --target main --draft=false
+```
+
+Once a tag has been downloaded, bump to the next patch instead.
+
+## Yanking
+
+```sh
+gh release edit v${VERSION} --prerelease     # demote from "latest"
+gh release delete v${VERSION}                # remove; asset URLs 404
+git push origin :refs/tags/v${VERSION}
+```
+
+Then cut the next patch with the fix.
