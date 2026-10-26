@@ -41,6 +41,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);
   CEF client/request handlers; `platform` glue (NSView on macOS, X11 via x11rb on Linux);
   `glib_pump` (Linux).
+- `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
+  the main thread owns an in-memory copy for completion and never touches the database.
+- `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
+  (`_autosave` on quit when `auto_save.session`).
 - `crates/ermine-app/src/keymap.rs` — CEF/winit key events -> core `KeyEvent`; CEF -> egui events.
 - `crates/ermine-app/src/ui.rs` — egui/wgpu chrome: tab bar, status bar (mode, message, url,
   keystring), command line.

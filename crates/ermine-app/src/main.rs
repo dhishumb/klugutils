@@ -6,9 +6,11 @@
 //! - egui/wgpu chrome (tab bar + status bar + command line) drawn in the same window.
 //! - Modal keyboard input: `on_pre_key_event` intercepts keys before the page.
 
+mod history;
 mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
+mod session;
 mod shell;
 mod ui;
 
@@ -29,6 +31,8 @@ pub enum UserEvent {
     Quit,
     /// Run deferred shell work queued from a re-entrant CEF callback.
     Wake,
+    /// The history worker finished reading the completion table.
+    HistoryLoaded(Vec<history::Entry>),
 }
 
 static PROXY: OnceLock<EventLoopProxy<UserEvent>> = OnceLock::new();

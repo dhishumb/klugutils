@@ -28,6 +28,10 @@ pub struct Sources<'a> {
     pub config: &'a Config,
     /// `(title, url)` of the open tabs, in order.
     pub tabs: &'a [(String, String)],
+    /// `(url, title)` from the browsing history, most recent first.
+    pub history: &'a [(String, String)],
+    /// Saved session names.
+    pub sessions: &'a [String],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,9 +216,9 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
             .unwrap_or_default(),
         ("bind", 1) | ("help", 0) => vec![commands(s)],
         ("tab-select" | "tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s)],
-        ("open" | "tab-clone", 0) => vec![urls(s)],
+        ("open" | "tab-clone", 0) => vec![urls(s), history(s)],
         ("mode-enter", 0) => vec![modes()],
-        ("session-load" | "session-delete" | "session-save", _) => Vec::new(),
+        ("session-load" | "session-delete" | "session-save", 0) => vec![sessions(s)],
         _ => Vec::new(),
     };
     (prefix, partial, cats)
@@ -377,6 +381,36 @@ fn urls(s: &Sources) -> Category {
     }
 }
 
+fn history(s: &Sources) -> Category {
+    Category {
+        name: "History".into(),
+        items: s
+            .history
+            .iter()
+            .map(|(url, title)| Item {
+                text: url.clone(),
+                desc: title.clone(),
+                extra: String::new(),
+            })
+            .collect(),
+    }
+}
+
+fn sessions(s: &Sources) -> Category {
+    Category {
+        name: "Sessions".into(),
+        items: s
+            .sessions
+            .iter()
+            .map(|n| Item {
+                text: n.clone(),
+                desc: String::new(),
+                extra: String::new(),
+            })
+            .collect(),
+    }
+}
+
 fn modes() -> Category {
     let items = [
         KeyMode::Normal,
@@ -413,6 +447,8 @@ mod tests {
             registry: reg,
             config: cfg,
             tabs,
+            history: &[],
+            sessions: &[],
         }
     }
 

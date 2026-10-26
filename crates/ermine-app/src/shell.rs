@@ -17,6 +17,9 @@ use ermine_core::keys::{Key, KeyEvent as CoreKeyEvent, KeySequence, Modifiers, P
 use ermine_core::modeman::{KeyMode, ModeEvent, ModeManager};
 use ermine_core::runner::{self, Invocation};
 use ermine_core::urlmatch::UrlPattern;
+
+use crate::history::History;
+use crate::session::{self, Session, SessionTab};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -386,6 +389,10 @@ pub struct Shell {
     history_pos: Option<(usize, String)>,
     /// `completion.show = auto`: the menu appears only after the first focus command.
     completion_requested: bool,
+    history: History,
+    /// Name `:session-save` without arguments writes to (`session.default_name`, or the
+    /// session last loaded without `--temp`).
+    current_session: Option<String>,
     cef_ready: bool,
     next_cef_work: Option<Instant>,
     cef_active_until: Instant,
@@ -420,6 +427,8 @@ impl Shell {
             cmd_history: Vec::new(),
             history_pos: None,
             completion_requested: false,
+            history: History::open(crate::ermine_dir().join("history.sqlite")),
+            current_session: None,
             cef_ready: false,
             next_cef_work: None,
             cef_active_until: Instant::now(),
@@ -512,13 +521,22 @@ impl Shell {
                         self.tab_closed(id);
                     }
                     BrowserEvent::Title { id, title } => {
-                        if let Some(t) = self.tab_mut(id) {
-                            t.title = title;
+                        let url = self.tab_mut(id).map(|t| {
+                            t.title = title.clone();
+                            t.url.clone()
+                        });
+                        if let Some(url) = url {
+                            self.history.set_title(&url, &title);
                         }
                     }
                     BrowserEvent::Url { id, url } => {
-                        if let Some(t) = self.tab_mut(id) {
-                            t.url = url;
+                        let changed = self.tab_mut(id).map(|t| {
+                            let changed = t.url != url;
+                            t.url = url.clone();
+                            changed
+                        });
+                        if changed == Some(true) && !self.history_excluded(&url) {
+                            self.history.visit(&url, "");
                         }
                     }
                     BrowserEvent::Loading { id, is_loading } => {
@@ -548,6 +566,10 @@ impl Shell {
             }
             UserEvent::Quit => self.quit(),
             UserEvent::Wake => {}
+            UserEvent::HistoryLoaded(entries) => {
+                tracing::debug!(entries = entries.len(), "history available for completion");
+                self.history.set_loaded(entries);
+            }
         }
         pump_now
     }
@@ -692,12 +714,21 @@ impl Shell {
         // first tab exists, in order; `:later <ms> <command>` sequences them.
         let (commands, urls): (Vec<String>, Vec<String>) =
             std::env::args().skip(1).partition(|a| a.starts_with(':'));
-        let url = urls
-            .into_iter()
-            .next()
-            .map(|u| self.fuzzy_url(&u))
-            .unwrap_or_else(|| self.start_page());
-        if self.open_tab(&url, false, 0) {
+        let explicit_url = urls.into_iter().next().map(|u| self.fuzzy_url(&u));
+        // auto_save.session: restore what was open when Ermine last quit.
+        let restored = explicit_url.is_none()
+            && self.core.config.get_bool("auto_save.session")
+            && session::exists("_autosave")
+            && match session::load("_autosave") {
+                Ok(s) if !s.tabs.is_empty() => self.load_session_tabs(&s, true),
+                Ok(_) => false,
+                Err(e) => {
+                    self.core.config_warnings.push(e);
+                    false
+                }
+            };
+        let url = explicit_url.unwrap_or_else(|| self.start_page());
+        if restored || self.open_tab(&url, false, 0) {
             for w in std::mem::take(&mut self.core.config_warnings) {
                 self.error(w);
             }
@@ -991,6 +1022,12 @@ impl Shell {
         }
         self.quitting = true;
         self.quit_deadline = Some(Instant::now() + Duration::from_secs(3));
+        if self.core.config.get_bool("auto_save.session") {
+            let s = self.snapshot_session();
+            if let Err(e) = session::save("_autosave", &s) {
+                tracing::warn!("auto_save.session: {e}");
+            }
+        }
         if self.tabs.is_empty() {
             self.should_exit = true;
             return;
@@ -1741,6 +1778,90 @@ impl Shell {
                     self.info(changed.join("; "));
                 }
             }
+            "history-clear" => {
+                if args.flag("force") {
+                    self.history.clear();
+                    self.info("History cleared".into());
+                } else {
+                    self.error(
+                        "history-clear: prompts are not implemented yet; use --force".into(),
+                    );
+                }
+            }
+            "session-save" => {
+                let name = match (args.pos(0), args.flag("current")) {
+                    (Some(n), _) => n.to_string(),
+                    (None, true) => match &self.current_session {
+                        Some(n) => n.clone(),
+                        None => return self.error("No session loaded currently!".into()),
+                    },
+                    (None, false) => self.default_session_name(),
+                };
+                if !session::valid_name(&name) {
+                    return self.error(format!("Invalid session name: {name}"));
+                }
+                if name.starts_with('_') && !args.flag("force") {
+                    return self.error(format!(
+                        "{name} is an internal session, use --force to save anyway"
+                    ));
+                }
+                let s = self.snapshot_session();
+                match session::save(&name, &s) {
+                    Ok(()) => {
+                        if !args.flag("quiet") {
+                            self.info(format!("Saved session {name}."));
+                        }
+                    }
+                    Err(e) => self.error(format!("Error while saving session: {e}")),
+                }
+            }
+            "session-load" => {
+                let Some(name) = args.pos(0).map(str::to_string) else {
+                    return self.error("session-load: name required".into());
+                };
+                if !session::valid_name(&name) {
+                    return self.error(format!("Invalid session name: {name}"));
+                }
+                if name.starts_with('_') && !args.flag("force") {
+                    return self.error(format!(
+                        "{name} is an internal session, use --force to load anyway"
+                    ));
+                }
+                match session::load(&name) {
+                    Ok(s) => {
+                        if s.tabs.is_empty() {
+                            return self.error(format!("Session {name} has no tabs"));
+                        }
+                        self.load_session_tabs(&s, args.flag("clear"));
+                        if !args.flag("temp") {
+                            self.current_session = Some(name.clone());
+                        }
+                        if args.flag("delete")
+                            && let Err(e) = session::delete(&name)
+                        {
+                            self.error(format!("Error while deleting session: {e}"));
+                        }
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
+            "session-delete" => {
+                let Some(name) = args.pos(0).map(str::to_string) else {
+                    return self.error("session-delete: name required".into());
+                };
+                if !session::valid_name(&name) || !session::exists(&name) {
+                    return self.error(format!("Session {name} not found!"));
+                }
+                if name.starts_with('_') && !args.flag("force") {
+                    return self.error(format!(
+                        "{name} is an internal session, use --force to delete anyway"
+                    ));
+                }
+                match session::delete(&name) {
+                    Ok(()) => self.info(format!("Deleted session {name}.")),
+                    Err(e) => self.error(format!("Error while deleting session: {e}")),
+                }
+            }
             "tab-give" | "tab-take" => {
                 self.error(format!("{}: windows are not implemented yet", inv.name))
             }
@@ -1871,6 +1992,77 @@ impl Shell {
         self.request_redraw();
     }
 
+    // --- history and sessions ---------------------------------------------------------------
+
+    /// `completion.web_history.exclude`: URL patterns that are never recorded.
+    fn history_excluded(&self, url: &str) -> bool {
+        self.core
+            .config
+            .get_str_list("completion.web_history.exclude")
+            .iter()
+            .filter_map(|p| UrlPattern::parse(p).ok())
+            .any(|p| p.matches_str(url))
+    }
+
+    fn default_session_name(&self) -> String {
+        match self.core.config.get("session.default_name") {
+            Value::Str(s) if !s.is_empty() => s,
+            _ => "default".into(),
+        }
+    }
+
+    fn snapshot_session(&self) -> Session {
+        Session {
+            tabs: self
+                .tabs
+                .iter()
+                .filter(|t| !t.closing)
+                .map(|t| SessionTab {
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                })
+                .collect(),
+            current: self.current,
+        }
+    }
+
+    /// Open a session's tabs; with `clear` the existing tabs are closed first. Returns
+    /// whether any tab was opened.
+    fn load_session_tabs(&mut self, s: &Session, clear: bool) -> bool {
+        let old: Vec<usize> = if clear {
+            (0..self.tabs.len()).collect()
+        } else {
+            Vec::new()
+        };
+        let first = self.tabs.len();
+        let mut opened = 0;
+        for (i, tab) in s.tabs.iter().enumerate() {
+            let background = i != s.current.min(s.tabs.len() - 1);
+            if self.open_tab(&tab.url, background, first + i) {
+                if let Some(t) = self.tabs.get_mut(first + i) {
+                    t.pinned = tab.pinned;
+                    if t.title.is_empty() {
+                        t.title = tab.title.clone();
+                    }
+                }
+                opened += 1;
+            }
+        }
+        // Close the pre-existing tabs now that the session's own are in place.
+        for idx in old.into_iter().rev() {
+            if let Some(t) = self.tabs.get_mut(idx) {
+                t.closing = true;
+                if let Some(h) = t.browser.host() {
+                    h.close_browser(1);
+                }
+            }
+        }
+        self.sync_chrome();
+        self.request_redraw();
+        opened > 0
+    }
+
     // --- completion -------------------------------------------------------------------------
 
     /// Rebuild the menu for the current command line (`completion.show` permitting).
@@ -1892,10 +2084,23 @@ impl Shell {
             .iter()
             .map(|t| (t.title.clone(), t.url.clone()))
             .collect();
+        let max_items = self.core.config.get_int("completion.web_history.max_items");
+        let history: Vec<(String, String)> = if max_items == 0 {
+            Vec::new()
+        } else {
+            self.history
+                .recent(max_items.max(0) as usize)
+                .into_iter()
+                .map(|e| (e.url, e.title))
+                .collect()
+        };
+        let sessions = session::list();
         let sources = Sources {
             registry: &self.core.registry,
             config: &self.core.config,
             tabs: &tabs,
+            history: &history,
+            sessions: &sessions,
         };
         let completion = Completion::for_text(&text, &sources);
         tracing::debug!(

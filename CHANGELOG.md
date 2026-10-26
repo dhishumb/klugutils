@@ -8,6 +8,32 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-10-26
+
+History and sessions, which closes milestone 1 except for prompts.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.5.0 &&
+./scripts/install.sh --upgrade` from source. History starts empty in
+`~/.ermine/history.sqlite`; it has qutebrowser's schema, so copying a qutebrowser
+`history.sqlite` there works. Set `[auto_save] session = true` to get your tabs back on start.
+
+### Added
+
+- **Browsing history** in SQLite with qutebrowser's `History` / `CompletionHistory` tables.
+  Every main-frame navigation is recorded with its title once known; all database work runs
+  on a worker thread, the main thread keeps an in-memory copy for completion. `:open`
+  completion gains a History category (most recent first, `completion.web_history.max_items`,
+  `completion.web_history.exclude` patterns honoured). `:history-clear --force` empties it
+  (the confirmation prompt comes with prompts).
+- **Sessions** as TOML files in `~/.ermine/sessions/`: `:session-save [name]` (`-c` current,
+  `-q`, `-f` for internal names), `:session-load name` (`-c` closes the existing tabs first,
+  `-t` keeps the current session name, `-d` deletes after loading), `:session-delete name`,
+  with session names in completion. With `auto_save.session = true` the open tabs are saved
+  as `_autosave` on quit and restored on the next start (unless a URL is given on the command
+  line). `session.default_name` names the default session.
+
 ### Fixed
 
 - `scripts/release.sh --upload` never uploaded on macOS: bash 3.2 read the `…` after
