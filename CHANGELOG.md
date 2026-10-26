@@ -6,6 +6,65 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.11.0] — 2026-10-26
+
+**5.11.0** (minor): the Git tab after a week of daily use. A failed git
+write opens an error view with the whole output (a pre-commit hook's
+report included); a PR is created from a review of the branch against
+its base; the pull form merges or rebases onto the base branch; and
+conflicts are resolved in the review view, side by side.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.11.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** No config
+change.
+
+### Changed
+
+- **Git failures open an error view** (`kludge-tab-git`). A git or gh
+  write that fails keeps both streams: `git commit failed (exit 1)` on
+  the first line, then stdout, then stderr, ANSI stripped. When that is
+  more than one line it opens a read-only viewer over the tab (`j k gg
+  G / n N v V y Y`, `Esc` / `q` close); a one-line failure stays on the
+  footer as before, now with ` (N lines - ge)` when there is more. `g e`
+  reopens the last error from any pane. The ship pipeline keeps its own
+  output panes.
+- **A PR is created from a review** (`kludge-tab-git`). `n` in the PR
+  popup or the PRs pane fetches the base (`origin/<default branch>`,
+  offline falls back to the local branch), finds the merge base and
+  opens the review view on the branch's changes, titled `PR from
+  <branch> into <base> (N commits)`. `p` there opens the title / body
+  editor with the commits listed as `#` lines; `:wq` runs `gh pr
+  create` as before, closes the review and shows the URL. A branch with
+  no commits over the base, or a detached HEAD, says so instead.
+- **Sync with the base branch** (`kludge-tab-git`). The Branches pane
+  title shows HEAD against the base (`vs origin/main: ^2 v5`); the pull
+  form (`p`) gains `merge origin/main` and `rebase onto origin/main`
+  (fetched first). `Y` / `N` continue or abort whatever is in progress:
+  a rebase, a merge, a cherry-pick or a revert.
+- **Conflicts are resolved in the review view** (`kludge-tab-git`).
+  `Enter` or `M` on a `U/U` row, and a merge / rebase that stops on
+  conflicts, open a review of the conflicted files: each conflict block
+  is a hunk with ours as the old side and theirs as the new, so `t`
+  shows them side by side and the clean lines fold. `r o` / `r t` / `r
+  b` take ours / theirs / both for the hunk under the cursor (or the
+  whole file from the list), `r u` restores the markers, `o` opens the
+  file in the Editor, `s` marks a file with no blocks left resolved
+  (`git add`). When the last file is resolved the review closes and
+  the footer says `Y continues the merge, N aborts`. The old resolve
+  popup is gone.
+### Fixed
+
+- **Tests no longer reach a local model** (`kludge-tab-git`,
+  `kludge-core`). The Git tab's commit and PR drafts fall back to an
+  ollama on `localhost:11434` when no agent carries the `commit` /
+  `pr_comment` role, and the test fixtures used the default config, so
+  every test that pressed `c` talked to a real ollama when one was
+  listening. Every fixture now gives the in-process `echo` agent both
+  roles (`test_config()`); a test proves it, and the root CLAUDE.md has
+  the rule.
+
 ## [5.10.0] — 2026-10-25
 
 **5.10.0** (minor): run without the debugger. `r` in the `F5` picker

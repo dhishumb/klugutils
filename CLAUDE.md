@@ -736,6 +736,14 @@ them, generalised. Check these before claiming daemon code works.
   `a_short_token_does_not_loop_the_login` (v3.21.0) both flaked that way.
   Inject the counter (`CredCache::with_generation`) or assert on the
   store / the deadline the test controls; never on the global.
+- **A test that drafts text names its agent.** The Git tab's commit /
+  PR drafts go to the agent with the `commit` / `pr_comment` role and,
+  with none, fall back to an ollama on `localhost:11434`. A tab test
+  built on `Config::default()` therefore reaches a real model when one
+  is listening (v5.11.0's PR-create test did, on the first run). Give
+  the fixture's in-process `echo` agent the role (`config.agents[0]
+  .roles.push("pr_comment")`), as `ship_tests` does, and treat any test
+  whose output depends on what is installed as a bug.
 - **A test waits on state it controls, never on the clock.** Three
   tests cost a dozen gate reruns in Oct 2026 by racing wall time under
   load: a fake server that slept between chunks (gate the next chunk on
