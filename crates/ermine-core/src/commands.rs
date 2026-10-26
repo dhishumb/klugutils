@@ -1276,9 +1276,10 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("prompt-accept", "Accept the current prompt.")
+            .modes(&[KeyMode::Prompt, KeyMode::Yesno])
             .arg(ArgSpec::flag("save", 's', "Save the value to the config."))
             .arg(ArgSpec::optional("value", "If given, uses this value instead of the entered one. For boolean prompts, \"yes\"/\"no\" are accepted as value."))
-            .modes(&[KeyMode::Prompt]),
+            ,
     );
     r.register(
         CommandSpec::new(

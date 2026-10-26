@@ -8,6 +8,34 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-10-26
+
+Prompts. This closes milestone 1 (core browsing); the environment-variable knobs for auth
+and certificates are no longer needed.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.6.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to configure.
+
+### Added
+
+- **Prompts in the statusbar**, with qutebrowser's modes and bindings: yes/no questions
+  (`y`/`n`, `Enter` for the default, `Esc` cancels), text input, username then password
+  (masked), a choice list shown in the panel above the statusbar (`Tab`/`Shift-Tab` to move,
+  `Enter` to pick), and alerts. Prompts queue; the next one shows when the current is answered.
+  `:prompt-accept [value]`, `:prompt-item-focus`, `:prompt-yank`.
+- **Who asks:** HTTP and proxy authentication (`get_auth_credentials`), client certificate
+  selection when more than one identity matches, certificate errors per
+  `content.tls.certificate_errors` (`ask`, `block`, `load-insecurely`), JavaScript `alert`,
+  `confirm` and `prompt` (honouring `content.javascript.alert` / `.prompt`), `beforeunload`,
+  and `:history-clear` without `--force`.
+
+### Removed
+
+- `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT` and `ERMINE_TEST_IGNORE_CERT_ERRORS` still
+  work for scripted tests but are no longer the only way to answer a challenge.
+
 ## [0.5.0] — 2026-10-26
 
 History and sessions, which closes milestone 1 except for prompts.

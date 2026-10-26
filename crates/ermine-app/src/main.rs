@@ -33,6 +33,8 @@ pub enum UserEvent {
     Wake,
     /// The history worker finished reading the completion table.
     HistoryLoaded(Vec<history::Entry>),
+    /// A prompt raised from any thread (CEF's IO thread for HTTP auth).
+    Prompt(shell::Prompt),
 }
 
 static PROXY: OnceLock<EventLoopProxy<UserEvent>> = OnceLock::new();

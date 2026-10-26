@@ -134,6 +134,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   on entering command mode and after `cmd-set-text`. `set_completion_view` mirrors it into
   `ChromeState.completion` and re-lays-out the web view when the panel height changes; the
   panel is a second bottom egui panel, added after the statusbar so it stacks above it.
+- Prompts: `Shell::ask` queues a `Prompt` (yes/no, alert, text, user+pass, choice); the active
+  one drives `KeyMode::Yesno`/`Prompt` and is drawn in the statusbar (choices reuse the
+  completion panel). CEF callbacks (`auth_credentials`, `on_select_client_certificate`,
+  `on_certificate_error`, JS dialogs) clone their callback object and hand it to a
+  `shell_call` closure; the answer closure calls `cont`/`cancel`/`select` on the main thread.
+  Leaving the prompt mode (Escape) cancels. Commands run in the prompt modes must be listed
+  in the command's `modes` (`prompt-accept` is Prompt + Yesno).
 - Tabs: one CEF browser per tab, all parented to the window; only the current one is visible
   (`platform::set_child_visible`: `setHidden:` / X11 map/unmap). Events from CEF carry
   `Browser::identifier()` and are routed by id. Browser creation is synchronous

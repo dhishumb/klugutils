@@ -20,6 +20,7 @@ use ermine_core::urlmatch::UrlPattern;
 
 use crate::history::History;
 use crate::session::{self, Session, SessionTab};
+use std::collections::VecDeque;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -365,6 +366,64 @@ pub struct Tab {
     saved_mode: Option<KeyMode>,
 }
 
+/// CEF callback objects are thread-safe by contract (`cont`/`cancel` may be called from any
+/// thread) but hold raw pointers; this lets a prompt raised on CEF's IO thread carry its
+/// callback to the main thread.
+pub struct ThreadSafe<T>(pub T);
+unsafe impl<T> Send for ThreadSafe<T> {}
+
+/// What a prompt asks for and what to do with the answer. Answer closures run on the main
+/// thread with the shell borrowed, after the prompt has been removed.
+pub enum PromptKind {
+    YesNo {
+        default_yes: bool,
+        on_answer: Box<dyn FnOnce(&mut Shell, bool) + Send>,
+    },
+    Alert {
+        on_close: Box<dyn FnOnce(&mut Shell) + Send>,
+    },
+    Text {
+        default: String,
+        on_answer: Box<dyn FnOnce(&mut Shell, Option<String>) + Send>,
+    },
+    UserPass {
+        username: Option<String>,
+        on_answer: Box<dyn FnOnce(&mut Shell, Option<(String, String)>) + Send>,
+    },
+    Choice {
+        items: Vec<String>,
+        selected: usize,
+        on_answer: Box<dyn FnOnce(&mut Shell, Option<usize>) + Send>,
+    },
+}
+
+pub struct Prompt {
+    pub title: String,
+    pub kind: PromptKind,
+}
+
+impl std::fmt::Debug for Prompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Prompt({:?})", self.title)
+    }
+}
+
+enum PromptAnswer {
+    Cancel,
+    Bool(bool),
+    Text(String),
+    Index(usize),
+}
+
+impl Prompt {
+    fn mode(&self) -> KeyMode {
+        match self.kind {
+            PromptKind::YesNo { .. } | PromptKind::Alert { .. } => KeyMode::Yesno,
+            _ => KeyMode::Prompt,
+        }
+    }
+}
+
 pub struct Shell {
     window: Option<Arc<Window>>,
     gfx: Option<ui::Gfx>,
@@ -390,6 +449,9 @@ pub struct Shell {
     /// `completion.show = auto`: the menu appears only after the first focus command.
     completion_requested: bool,
     history: History,
+    /// Prompts waiting behind the active one (qutebrowser's PromptQueue).
+    prompts: VecDeque<Prompt>,
+    active_prompt: Option<Prompt>,
     /// Name `:session-save` without arguments writes to (`session.default_name`, or the
     /// session last loaded without `--temp`).
     current_session: Option<String>,
@@ -428,6 +490,8 @@ impl Shell {
             history_pos: None,
             completion_requested: false,
             history: History::open(crate::ermine_dir().join("history.sqlite")),
+            prompts: VecDeque::new(),
+            active_prompt: None,
             current_session: None,
             cef_ready: false,
             next_cef_work: None,
@@ -521,6 +585,7 @@ impl Shell {
                         self.tab_closed(id);
                     }
                     BrowserEvent::Title { id, title } => {
+                        tracing::debug!(id, "title: {title}");
                         let url = self.tab_mut(id).map(|t| {
                             t.title = title.clone();
                             t.url.clone()
@@ -566,6 +631,7 @@ impl Shell {
             }
             UserEvent::Quit => self.quit(),
             UserEvent::Wake => {}
+            UserEvent::Prompt(prompt) => self.ask(prompt),
             UserEvent::HistoryLoaded(entries) => {
                 tracing::debug!(entries = entries.len(), "history available for completion");
                 self.history.set_loaded(entries);
@@ -610,7 +676,7 @@ impl Shell {
                 {
                     return;
                 }
-                if self.core.modeman.mode == KeyMode::Command
+                if matches!(self.core.modeman.mode, KeyMode::Command | KeyMode::Prompt)
                     && let Some(core_ev) = core_ev
                     && self.chrome_key(&core_ev)
                 {
@@ -1050,7 +1116,7 @@ impl Shell {
         if self.platform_shortcut(&core_ev) {
             return true;
         }
-        if self.core.modeman.mode == KeyMode::Command {
+        if matches!(self.core.modeman.mode, KeyMode::Command | KeyMode::Prompt) {
             // The web view still has keyboard focus (Linux/X11): route to the command line.
             let filtered = self.chrome_key(&core_ev);
             if !filtered {
@@ -1081,7 +1147,7 @@ impl Shell {
 
     /// Key release delivered to the web view: swallow unless the press was forwarded.
     pub fn page_key_release(&mut self, cef_ev: &KeyEvent) -> bool {
-        if self.core.modeman.mode == KeyMode::Command {
+        if matches!(self.core.modeman.mode, KeyMode::Command | KeyMode::Prompt) {
             self.push_egui_events(keymap::cef_to_egui(cef_ev));
             return true;
         }
@@ -1146,6 +1212,10 @@ impl Shell {
                             self.history_pos = None;
                             self.update_completion();
                         }
+                        if mode == KeyMode::Prompt {
+                            self.state.focus_cmdline = true;
+                            self.focus_chrome();
+                        }
                     }
                     ModeEvent::Left { mode, new_mode } => {
                         tracing::debug!("left {mode} -> {new_mode}");
@@ -1158,6 +1228,18 @@ impl Shell {
                         }
                         if mode == KeyMode::Insert {
                             self.editable_focused = true; // stay in normal mode until focus moves
+                        }
+                        if matches!(mode, KeyMode::Prompt | KeyMode::Yesno)
+                            && let Some(p) = self.active_prompt.take()
+                        {
+                            // Left by Escape or a mode switch: the prompt is cancelled.
+                            self.state.cmdline.clear();
+                            self.state.prompt = None;
+                            self.state.completion = None;
+                            self.relayout();
+                            self.finish_prompt(p, PromptAnswer::Cancel);
+                            self.focus_page();
+                            self.show_next_prompt();
                         }
                     }
                     ModeEvent::RegisterKey { mode, key } => {
@@ -1783,10 +1865,46 @@ impl Shell {
                     self.history.clear();
                     self.info("History cleared".into());
                 } else {
-                    self.error(
-                        "history-clear: prompts are not implemented yet; use --force".into(),
+                    self.ask_yesno(
+                        "Clear all browsing history?".into(),
+                        false,
+                        Box::new(|s, yes| {
+                            if yes {
+                                s.history.clear();
+                                s.info("History cleared".into());
+                            }
+                        }),
                     );
                 }
+            }
+            "prompt-accept" => {
+                let value = args.pos(0).map(str::to_string);
+                self.prompt_accept(value);
+            }
+            "prompt-item-focus" => {
+                let which = args.pos(0).unwrap_or("next").to_string();
+                self.prompt_item_focus(&which);
+            }
+            "prompt-yank" => {
+                let text = match &self.active_prompt {
+                    Some(p) => match &p.kind {
+                        PromptKind::Choice {
+                            items, selected, ..
+                        } => items.get(*selected).cloned(),
+                        _ => Some(p.title.clone()),
+                    },
+                    None => None,
+                };
+                match text {
+                    Some(t) => match clipboard_set(&t) {
+                        Ok(()) => self.info("Yanked prompt text".into()),
+                        Err(e) => self.error(e),
+                    },
+                    None => self.error("No prompt active".into()),
+                }
+            }
+            "prompt-open-download" | "prompt-fileselect-external" => {
+                self.error(format!("{}: downloads are not implemented yet", inv.name))
             }
             "session-save" => {
                 let name = match (args.pos(0), args.flag("current")) {
@@ -1992,6 +2110,201 @@ impl Shell {
         self.request_redraw();
     }
 
+    // --- prompts ----------------------------------------------------------------------------
+
+    /// Queue a prompt; it shows now if nothing else is being asked.
+    fn ask(&mut self, prompt: Prompt) {
+        self.prompts.push_back(prompt);
+        if self.active_prompt.is_none() {
+            self.show_next_prompt();
+        }
+    }
+
+    fn ask_yesno(
+        &mut self,
+        title: String,
+        default_yes: bool,
+        on_answer: Box<dyn FnOnce(&mut Shell, bool) + Send>,
+    ) {
+        self.ask(Prompt {
+            title,
+            kind: PromptKind::YesNo {
+                default_yes,
+                on_answer,
+            },
+        });
+    }
+
+    fn show_next_prompt(&mut self) {
+        if self.active_prompt.is_some() || self.quitting {
+            return;
+        }
+        let Some(prompt) = self.prompts.pop_front() else {
+            return;
+        };
+        let mode = prompt.mode();
+        let (input, password, yesno) = match &prompt.kind {
+            PromptKind::YesNo { .. } => (false, false, true),
+            PromptKind::Alert { .. } => (false, false, false),
+            PromptKind::Text { .. } => (true, false, false),
+            PromptKind::UserPass { username, .. } => (true, username.is_some(), false),
+            PromptKind::Choice { .. } => (false, false, false),
+        };
+        self.state.cmdline = match &prompt.kind {
+            PromptKind::Text { default, .. } => default.clone(),
+            _ => String::new(),
+        };
+        self.state.prompt = Some(ui::PromptView {
+            title: prompt.title.clone(),
+            input,
+            password,
+            yesno,
+        });
+        self.active_prompt = Some(prompt);
+        self.sync_prompt_choices();
+        // Leave whatever input mode is active first, then enter the prompt mode.
+        let cur = self.core.modeman.mode;
+        if cur != KeyMode::Normal {
+            let _ = self.core.modeman.leave(cur, "prompt", true);
+        }
+        self.core.modeman.enter(mode, "prompt", false);
+        self.process_mode_events();
+        self.request_redraw();
+    }
+
+    /// Choices are listed in the completion panel.
+    fn sync_prompt_choices(&mut self) {
+        let before = self.state.completion.as_ref().map_or(0.0, |v| v.height);
+        self.state.completion = match &self.active_prompt {
+            Some(Prompt {
+                kind: PromptKind::Choice {
+                    items, selected, ..
+                },
+                ..
+            }) => Some(ui::CompletionView {
+                categories: vec![(
+                    "Choices".into(),
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| [(i + 1).to_string(), t.clone(), String::new()])
+                        .collect(),
+                )],
+                selected: Some((0, *selected)),
+                height: ((items.len() + 1) as f32 * ui::COMPLETION_ROW_H).min(300.0),
+            }),
+            _ => None,
+        };
+        if before != self.state.completion.as_ref().map_or(0.0, |v| v.height) {
+            self.relayout();
+        }
+    }
+
+    /// `prompt-accept [value]`.
+    fn prompt_accept(&mut self, value: Option<String>) {
+        let Some(mut prompt) = self.active_prompt.take() else {
+            return self.error("No prompt active".into());
+        };
+        let typed = std::mem::take(&mut self.state.cmdline);
+        let answer = match &mut prompt.kind {
+            PromptKind::YesNo { default_yes, .. } => {
+                match value.as_deref().map(str::to_lowercase).as_deref() {
+                    Some("yes") | Some("y") | Some("true") => PromptAnswer::Bool(true),
+                    Some("no") | Some("n") | Some("false") => PromptAnswer::Bool(false),
+                    Some(other) => {
+                        self.active_prompt = Some(prompt);
+                        self.state.cmdline = typed;
+                        return self.error(format!("Invalid value {other}: use yes or no"));
+                    }
+                    None => PromptAnswer::Bool(*default_yes),
+                }
+            }
+            PromptKind::Alert { .. } => PromptAnswer::Bool(true),
+            PromptKind::Text { .. } => PromptAnswer::Text(value.unwrap_or(typed)),
+            PromptKind::UserPass { username, .. } => {
+                if username.is_none() {
+                    // First stage done: ask for the password with the same prompt.
+                    *username = Some(value.unwrap_or(typed));
+                    if let Some(v) = &mut self.state.prompt {
+                        v.password = true;
+                        v.title = format!("{} (password)", v.title.trim_end_matches(" (username)"));
+                    }
+                    self.state.cmdline.clear();
+                    self.state.focus_cmdline = true;
+                    self.active_prompt = Some(prompt);
+                    self.request_redraw();
+                    return;
+                }
+                PromptAnswer::Text(value.unwrap_or(typed))
+            }
+            PromptKind::Choice {
+                items, selected, ..
+            } => {
+                let idx = match value.as_deref().map(|v| v.parse::<usize>()) {
+                    Some(Ok(n)) if (1..=items.len()).contains(&n) => n - 1,
+                    Some(_) => {
+                        self.active_prompt = Some(prompt);
+                        return self.error("Invalid choice".into());
+                    }
+                    None => *selected,
+                };
+                PromptAnswer::Index(idx)
+            }
+        };
+        self.state.prompt = None;
+        self.state.completion = None;
+        self.relayout();
+        let mode = prompt.mode();
+        let _ = self.core.modeman.leave(mode, "prompt accepted", true);
+        self.process_mode_events();
+        self.finish_prompt(prompt, answer);
+        self.show_next_prompt();
+        self.request_redraw();
+    }
+
+    fn prompt_item_focus(&mut self, which: &str) {
+        if let Some(Prompt {
+            kind: PromptKind::Choice {
+                items, selected, ..
+            },
+            ..
+        }) = &mut self.active_prompt
+        {
+            let n = items.len();
+            if n > 0 {
+                *selected = match which {
+                    "prev" => (*selected + n - 1) % n,
+                    _ => (*selected + 1) % n,
+                };
+            }
+            self.sync_prompt_choices();
+            self.request_redraw();
+        }
+    }
+
+    /// Deliver the answer (or the cancellation) to whoever asked.
+    fn finish_prompt(&mut self, prompt: Prompt, answer: PromptAnswer) {
+        match (prompt.kind, answer) {
+            (PromptKind::YesNo { on_answer, .. }, PromptAnswer::Bool(b)) => on_answer(self, b),
+            (PromptKind::YesNo { on_answer, .. }, _) => on_answer(self, false),
+            (PromptKind::Alert { on_close }, _) => on_close(self),
+            (PromptKind::Text { on_answer, .. }, PromptAnswer::Text(t)) => on_answer(self, Some(t)),
+            (PromptKind::Text { on_answer, .. }, _) => on_answer(self, None),
+            (
+                PromptKind::UserPass {
+                    on_answer,
+                    username,
+                },
+                PromptAnswer::Text(pass),
+            ) => on_answer(self, Some((username.unwrap_or_default(), pass))),
+            (PromptKind::UserPass { on_answer, .. }, _) => on_answer(self, None),
+            (PromptKind::Choice { on_answer, .. }, PromptAnswer::Index(i)) => {
+                on_answer(self, Some(i))
+            }
+            (PromptKind::Choice { on_answer, .. }, _) => on_answer(self, None),
+        }
+    }
+
     // --- history and sessions ---------------------------------------------------------------
 
     /// `completion.web_history.exclude`: URL patterns that are never recorded.
@@ -2069,7 +2382,9 @@ impl Shell {
     fn update_completion(&mut self) {
         if self.core.modeman.mode != KeyMode::Command {
             self.completion = None;
-            self.set_completion_view();
+            if self.active_prompt.is_none() {
+                self.set_completion_view();
+            }
             return;
         }
         let show = self.core.config.get_string("completion.show");
@@ -2617,6 +2932,9 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(ErmineLoadHandler::new())
         }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(ErmineJsdialogHandler::new())
+        }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(ErmineRequestHandler::new())
         }
@@ -2679,6 +2997,95 @@ wrap_life_span_handler! {
             let id = browser_id(browser);
             tracing::debug!(id, "on_before_close");
             send(UserEvent::Browser(BrowserEvent::Closed { id }));
+        }
+    }
+}
+
+// JavaScript dialogs become prompts (qutebrowser style) instead of Chromium's native sheets.
+wrap_jsdialog_handler! {
+    struct ErmineJsdialogHandler;
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message_text: Option<&CefString>,
+            default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            suppress_message: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(cb) = callback else { return 0 };
+            let cb = ThreadSafe(cb.clone());
+            let origin = cef_str(origin_url);
+            let message = cef_str(message_text);
+            let default = cef_str(default_prompt_text);
+            if let Some(sm) = suppress_message {
+                *sm = 0;
+            }
+            let host = url::Url::parse(&origin).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or(origin);
+            shell_call(move |s| {
+                let allowed = |s: &Shell, setting: &str| s.core.config.get_bool(setting);
+                match dialog_type {
+                    JsdialogType::ALERT => {
+                        if !allowed(s, "content.javascript.alert") {
+                            cb.0.cont(0, None);
+                            return;
+                        }
+                        s.ask(Prompt {
+                            title: format!("[{host}] {message}"),
+                            kind: PromptKind::Alert {
+                                on_close: Box::new(move |_s| cb.0.cont(1, None)),
+                            },
+                        });
+                    }
+                    JsdialogType::CONFIRM => s.ask_yesno(
+                        format!("[{host}] {message}"),
+                        false,
+                        Box::new(move |_s, yes| cb.0.cont(yes as i32, None)),
+                    ),
+                    _ => {
+                        if !allowed(s, "content.javascript.prompt") {
+                            cb.0.cont(0, None);
+                            return;
+                        }
+                        s.ask(Prompt {
+                            title: format!("[{host}] {message}"),
+                            kind: PromptKind::Text {
+                                default,
+                                on_answer: Box::new(move |_s, answer| match answer {
+                                    Some(t) => cb.0.cont(1, Some(&CefString::from(t.as_str()))),
+                                    None => cb.0.cont(0, None),
+                                }),
+                            },
+                        });
+                    }
+                }
+            });
+            1
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_text: Option<&CefString>,
+            is_reload: ::std::os::raw::c_int,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(cb) = callback else { return 0 };
+            let cb = ThreadSafe(cb.clone());
+            let message = cef_str(message_text);
+            let what = if is_reload != 0 { "reload" } else { "leave" };
+            shell_call(move |s| {
+                let title = if message.is_empty() {
+                    format!("This page asks you to confirm that you want to {what}. Continue?")
+                } else {
+                    format!("{message} ({what}?)")
+                };
+                s.ask_yesno(title, true, Box::new(move |_s, yes| cb.0.cont(yes as i32, None)));
+            });
+            1
         }
     }
 }
@@ -2760,22 +3167,35 @@ wrap_request_handler! {
         ) -> ::std::os::raw::c_int {
             let (host, realm, scheme) = (cef_str(host), cef_str(realm), cef_str(scheme));
             let what = if is_proxy != 0 { "proxy" } else { "server" };
-            match (std::env::var("ERMINE_TEST_AUTH"), callback) {
-                (Ok(creds), Some(cb)) => {
-                    let (user, pass) = creds.split_once(':').unwrap_or((creds.as_str(), ""));
-                    send(UserEvent::Browser(BrowserEvent::Message(format!(
-                        "auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> answering as {user}"
-                    ))));
-                    cb.cont(Some(&CefString::from(user)), Some(&CefString::from(pass)));
-                    1
-                }
-                _ => {
-                    send(UserEvent::Browser(BrowserEvent::Message(format!(
-                        "auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> no credentials (set ERMINE_TEST_AUTH)"
-                    ))));
-                    0
-                }
+            tracing::debug!("auth challenge: {what} {host}:{port} realm={realm:?} scheme={scheme} callback={}", callback.is_some());
+            let Some(cb) = callback else { return 0 };
+            if let Ok(creds) = std::env::var("ERMINE_TEST_AUTH") {
+                let (user, pass) = creds.split_once(':').unwrap_or((creds.as_str(), ""));
+                tracing::info!("auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> ERMINE_TEST_AUTH as {user}");
+                cb.cont(Some(&CefString::from(user)), Some(&CefString::from(pass)));
+                return 1;
             }
+            // This runs on CEF's IO thread: hand the prompt to the main thread through the
+            // event loop; the callback is answered when the user does.
+            let cb = ThreadSafe(cb.clone());
+            let title = if realm.is_empty() {
+                format!("{what} {host}:{port} requires a login (username)")
+            } else {
+                format!("{what} {host}:{port} \"{realm}\" requires a login (username)")
+            };
+            send(UserEvent::Prompt(Prompt {
+                title,
+                kind: PromptKind::UserPass {
+                    username: None,
+                    on_answer: Box::new(move |_s, answer| match answer {
+                        Some((user, pass)) => {
+                            cb.0.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(pass.as_str())))
+                        }
+                        None => cb.0.cancel(),
+                    }),
+                },
+            }));
+            1
         }
 
         /// Runs on the UI thread with the identities Chromium found (Keychain / NSS) that match
@@ -2799,23 +3219,53 @@ wrap_request_handler! {
                 let issuer = cert.issuer().map(|p| userfree(&p.display_name())).unwrap_or_default();
                 lines.push(format!("[{i}] subject={subject:?} issuer={issuer:?}"));
             }
-            let pick = std::env::var("ERMINE_TEST_CLIENT_CERT")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .or_else(|| (certs.len() == 1).then_some(0));
-            send(UserEvent::Browser(BrowserEvent::Message(format!(
-                "client cert: {what} {}:{port} offered {} identit{}: {} -> selecting {:?}",
-                cef_str(host),
+            let host = cef_str(host);
+            tracing::info!(
+                "client cert: {what} {host}:{port} offered {} identit{}: {}",
                 certs.len(),
                 if certs.len() == 1 { "y" } else { "ies" },
-                lines.join(", "),
-                pick
-            ))));
+                lines.join(", ")
+            );
             let Some(cb) = callback else { return 0 };
-            match pick.and_then(|i| certs.get(i).cloned()) {
-                Some(mut cert) => cb.select(Some(&mut cert)),
-                None => cb.select(None),
+            // Test override, or no choice to make: answer at once.
+            let pick = std::env::var("ERMINE_TEST_CLIENT_CERT")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok());
+            if let Some(i) = pick {
+                match certs.get(i).cloned() {
+                    Some(mut cert) => cb.select(Some(&mut cert)),
+                    None => cb.select(None),
+                }
+                return 1;
             }
+            if certs.is_empty() {
+                cb.select(None);
+                return 1;
+            }
+            let cb = ThreadSafe(cb.clone());
+            let certs = ThreadSafe(certs);
+            let items: Vec<String> = certs
+                .0
+                .iter()
+                .map(|c| {
+                    let subject = c.subject().map(|p| userfree(&p.display_name())).unwrap_or_default();
+                    let issuer = c.issuer().map(|p| userfree(&p.display_name())).unwrap_or_default();
+                    format!("{subject} (issued by {issuer})")
+                })
+                .collect();
+            send(UserEvent::Prompt(Prompt {
+                title: format!("Select a client certificate for {what} {host}:{port}"),
+                kind: PromptKind::Choice {
+                    items,
+                    selected: 0,
+                    on_answer: Box::new(move |_s, answer| {
+                        match answer.and_then(|i| certs.0.get(i).cloned()) {
+                            Some(mut cert) => cb.0.select(Some(&mut cert)),
+                            None => cb.0.select(None),
+                        }
+                    }),
+                },
+            }));
             1
         }
 
@@ -2829,20 +3279,34 @@ wrap_request_handler! {
             _ssl_info: Option<&mut Sslinfo>,
             callback: Option<&mut Callback>,
         ) -> ::std::os::raw::c_int {
-            let ignore = std::env::var_os("ERMINE_TEST_IGNORE_CERT_ERRORS").is_some();
-            send(UserEvent::Browser(BrowserEvent::Message(format!(
-                "certificate error {:?} for {} -> {}",
-                cert_error,
-                cef_str(request_url),
-                if ignore { "ignored (ERMINE_TEST_IGNORE_CERT_ERRORS)" } else { "blocked" }
-            ))));
-            match (ignore, callback) {
-                (true, Some(cb)) => {
-                    cb.cont();
-                    1
-                }
-                _ => 0,
+            let url = cef_str(request_url);
+            let Some(cb) = callback else { return 0 };
+            if std::env::var_os("ERMINE_TEST_IGNORE_CERT_ERRORS").is_some() {
+                tracing::info!("certificate error {cert_error:?} for {url}: ignored (ERMINE_TEST_IGNORE_CERT_ERRORS)");
+                cb.cont();
+                return 1;
             }
+            let cb = ThreadSafe(cb.clone());
+            // content.tls.certificate_errors: ask | ask-block-thirdparty | block | load-insecurely
+            shell_call(move |s| {
+                let policy = s.core.config.get_string("content.tls.certificate_errors");
+                match policy.as_str() {
+                    "load-insecurely" => {
+                        s.error(format!("Certificate error {cert_error:?} for {url}: loading anyway"));
+                        cb.0.cont();
+                    }
+                    "block" => {
+                        s.error(format!("Certificate error {cert_error:?} for {url}: blocked"));
+                        cb.0.cancel();
+                    }
+                    _ => s.ask_yesno(
+                        format!("Certificate error {cert_error:?} for {url}. Load anyway?"),
+                        false,
+                        Box::new(move |_s, yes| if yes { cb.0.cont() } else { cb.0.cancel() }),
+                    ),
+                }
+            });
+            1
         }
     }
 }

@@ -24,7 +24,18 @@ pub struct CompletionView {
     pub height: f32,
 }
 
+/// An active prompt, drawn in the statusbar (choices reuse the completion panel).
+#[derive(Clone, Debug, Default)]
+pub struct PromptView {
+    pub title: String,
+    /// Text input is taken from `ChromeState::cmdline`.
+    pub input: bool,
+    pub password: bool,
+    pub yesno: bool,
+}
+
 pub struct ChromeState {
+    pub prompt: Option<PromptView>,
     /// Shown above the statusbar in command mode when it has rows.
     pub completion: Option<CompletionView>,
     /// Set by the menu when a row was clicked; the shell applies it after rendering.
@@ -49,6 +60,7 @@ pub struct ChromeState {
 impl Default for ChromeState {
     fn default() -> Self {
         Self {
+            prompt: None,
             completion: None,
             clicked_item: None,
             cmdline_edited: false,
@@ -327,11 +339,24 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
         .frame(frame)
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                if chrome.mode == KeyMode::Command {
+                let prompt = chrome
+                    .prompt
+                    .clone()
+                    .filter(|_| matches!(chrome.mode, KeyMode::Prompt | KeyMode::Yesno));
+                if let Some(p) = &prompt {
+                    ui.colored_label(egui::Color32::from_rgb(255, 200, 120), &p.title);
+                    if p.yesno {
+                        ui.colored_label(egui::Color32::from_rgb(200, 200, 200), "[y/n]");
+                    } else if !p.input {
+                        ui.colored_label(egui::Color32::from_rgb(200, 200, 200), "[Enter]");
+                    }
+                }
+                if chrome.mode == KeyMode::Command || prompt.as_ref().is_some_and(|p| p.input) {
                     let edit = egui::TextEdit::singleline(&mut chrome.cmdline)
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
                         .text_color(egui::Color32::WHITE)
+                        .password(prompt.as_ref().is_some_and(|p| p.password))
                         .font(egui::TextStyle::Monospace);
                     let resp = ui.add(edit);
                     if resp.changed() {
@@ -348,6 +373,8 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                             st.store(ui.ctx(), resp.id);
                         }
                     }
+                } else if prompt.is_some() {
+                    // Title and hint already drawn.
                 } else {
                     let mode_color = match chrome.mode {
                         KeyMode::Insert => egui::Color32::from_rgb(120, 200, 120),
@@ -382,7 +409,7 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
 
     // The completion menu sits above the statusbar (panels nest inward, so a second bottom
     // panel lands on top of the first). The web view is shrunk by the shell to make room.
-    if chrome.mode == KeyMode::Command
+    if matches!(chrome.mode, KeyMode::Command | KeyMode::Prompt)
         && let Some(view) = chrome.completion.clone()
         && view.height > 0.0
     {
