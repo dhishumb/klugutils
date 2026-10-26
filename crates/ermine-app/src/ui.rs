@@ -6,7 +6,20 @@ use ermine_core::modeman::KeyMode;
 use std::sync::Arc;
 use winit::{dpi::PhysicalSize, event::WindowEvent, window::Window};
 
+/// What the tab bar shows for one tab.
+#[derive(Clone, Debug, Default)]
+pub struct TabLabel {
+    pub title: String,
+    pub loading: bool,
+    pub pinned: bool,
+    pub muted: bool,
+}
+
 pub struct ChromeState {
+    pub tabs: Vec<TabLabel>,
+    pub current: usize,
+    /// Set by the tab bar when a tab was clicked; the shell switches to it after rendering.
+    pub clicked_tab: Option<usize>,
     pub title: String,
     pub url: String,
     pub loading: bool,
@@ -21,6 +34,9 @@ pub struct ChromeState {
 impl Default for ChromeState {
     fn default() -> Self {
         Self {
+            tabs: Vec::new(),
+            current: 0,
+            clicked_tab: None,
             title: String::new(),
             url: String::new(),
             loading: false,
@@ -235,13 +251,56 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
         .frame(frame)
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let title = if chrome.title.is_empty() {
-                    "(untitled)"
-                } else {
-                    &chrome.title
-                };
-                let label = format!("1: {}{}", title, if chrome.loading { " …" } else { "" });
-                ui.colored_label(egui::Color32::from_rgb(230, 230, 230), label);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, tab) in chrome.tabs.iter().enumerate() {
+                    let selected = i == chrome.current;
+                    let title = if tab.title.is_empty() {
+                        if tab.loading {
+                            "Loading…"
+                        } else {
+                            "(untitled)"
+                        }
+                    } else {
+                        &tab.title
+                    };
+                    let mut text = format!("{}: ", i + 1);
+                    if tab.pinned {
+                        text.push_str("[P] ");
+                    }
+                    if tab.muted {
+                        text.push_str("[M] ");
+                    }
+                    text.push_str(&truncate(title, 32));
+                    if tab.loading {
+                        text.push_str(" …");
+                    }
+                    let (fg, bg) = if selected {
+                        (
+                            egui::Color32::from_rgb(240, 240, 240),
+                            egui::Color32::from_rgb(70, 70, 76),
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(170, 170, 170),
+                            egui::Color32::TRANSPARENT,
+                        )
+                    };
+                    let resp = egui::Frame::NONE
+                        .fill(bg)
+                        .inner_margin(egui::Margin::symmetric(6, 1))
+                        .corner_radius(3.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(text).color(fg))
+                                    .selectable(false)
+                                    .sense(egui::Sense::click()),
+                            )
+                        })
+                        .inner;
+                    if resp.clicked() {
+                        chrome.clicked_tab = Some(i);
+                    }
+                }
             });
         });
 
@@ -288,11 +347,24 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                     }
                     ui.monospace(&chrome.url);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.monospace("[1/1]");
+                        ui.monospace(format!(
+                            "[{}/{}]",
+                            chrome.current + 1,
+                            chrome.tabs.len().max(1)
+                        ));
                         ui.separator();
                         ui.monospace(&chrome.keystring);
                     });
                 }
             });
         });
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }

@@ -8,6 +8,46 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-10-26
+
+Tabs. Each tab is its own Chromium browser in a native child view; switching shows one and
+hides the rest, so it is instant and keeps page state. Also deterministic test driving from
+the command line.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.2.0 &&
+./scripts/install.sh --upgrade` from source. Quit Ermine first. Nothing else to do.
+
+### Added
+
+- **Tabs**, with qutebrowser's commands and bindings: `open -t`/`-b`/`-r`, `O`, `tab-next`/
+  `tab-prev` (`J`/`K`, counts, wrapping), `tab-close` (`d`, `--prev`/`--next`/`--opposite`/
+  `--force`, pinned tabs refuse unless forced, the last tab is kept), `undo` (`u`, with depth),
+  `tab-focus` (`g0`/`g$`/`<Alt-N>`, `last` via `<Ctrl-Tab>`, negative indices), `tab-select`
+  by index or title/URL substring, `tab-move` (`gm`/`gl`/`gr`, `+`/`-`/absolute), `tab-only`
+  (`co`, `--prev`/`--next`/`--pinned close`), `tab-clone` (`gC`, `--bg`), `tab-pin`, `tab-mute`
+  (`<Alt-m>`). The tab bar lists tabs with index, pinned/muted markers and a loading indicator,
+  highlights the current one and selects on click; the statusbar shows `[n/N]`. Switching
+  tabs drops back to normal mode (`tabs.mode_on_change = normal`). Window-level commands
+  (`tab-give`, `tab-take`, `open -w`, `undo --window`) report that windows are not here yet.
+- **Commands on the command line**, as in qutebrowser: `ermine [URL] ':open -t x' ':tab-prev'`
+  runs each `:command` once the first tab exists. With the new `:later <ms> <command>` this
+  drives a whole session from a script, which is how the tab work is tested on both platforms.
+- Startup log lines (`RUST_LOG=ermine=info`): time to the first chrome frame and to each tab.
+
+### Fixed
+
+- **Cmd-Q is handled by the shell on macOS** before the mode manager sees it. Cocoa's menu key
+  equivalent was unreliable with Chromium's view as first responder: the page sometimes
+  consumed the event and nothing quit.
+- **Closing a tab no longer tries to close the window.** For a parented view CEF answers
+  `close_browser` by asking the top-level window to close, which is wrong for a tab. The macOS
+  shell now takes over the close and removes Chromium's view itself; X11 lets CEF destroy its
+  own child window. Closing tabs never touch a view that is on its way out.
+- **Clean exit.** The shell is dropped before CEF shuts down; dropping it during thread-local
+  destruction panicked inside winit's destructors after the quit fix in 0.1.0.
+
 ## [0.1.0] — 2026-10-26
 
 First tagged build: the architecture spike plus the ported qutebrowser core, under the

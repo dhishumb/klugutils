@@ -225,5 +225,8 @@ fn main() {
         .run_app(&mut shell::App)
         .expect("event loop failed");
 
+    // Drop the shell (tabs, egui, the window) before CEF goes away and before thread-local
+    // destruction: dropping it during TLS teardown panics inside winit/objc2 destructors.
+    drop(shell::uninstall());
     shutdown();
 }

@@ -7,6 +7,16 @@ use crate::modeman::KeyMode;
 /// Every qutebrowser command, with its arguments, flags and parsing rules.
 pub fn builtin_commands() -> CommandRegistry {
     let mut r = CommandRegistry::new();
+    // `later` lives in qutebrowser's misc commands, outside the generated table.
+    r.register(
+        CommandSpec::new("later", "Execute a command after some time.")
+            .arg(ArgSpec::positional("duration", "Duration in milliseconds."))
+            .arg(ArgSpec::positional(
+                "command",
+                "The command to run, with optional args.",
+            ))
+            .maxsplit(1),
+    );
     r.register(CommandSpec::new(
         "adblock-update",
         "Update block lists for both the host- and the Brave ad blocker.",

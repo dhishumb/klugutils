@@ -100,10 +100,22 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - macOS: a CEF browser parented into our NSView is always Alloy runtime style (verified).
 - Install `ErmineApplication` (mac.rs) before winit creates `NSApp`; winit 0.30 swizzles
   `sendEvent:` on whatever class is shared, so both cooperate.
-- Quitting a parented browser: `close_browser` -> `do_close` (return 0) -> CEF asks the *parent*
-  window to close (`performClose:` on macOS) -> winit only reports `CloseRequested`. The shell
-  must drop `gfx` and the `Window` itself when a close request arrives while `quitting`; only
-  then is CEF's view released and `on_before_close` fires. A 3 s `quit_deadline` exits anyway.
+- Closing a parented browser: if `do_close` returns 0, CEF asks the *parent* window to close
+  (`performClose:` on macOS; winit only reports `CloseRequested`), which is wrong for a tab. On
+  macOS `do_close` returns 1 and the shell removes CEF's NSView itself (`platform::destroy_child`,
+  deferred via `shell_call`); the release yields `on_before_close`. On X11 CEF owns a child
+  window per browser and destroys it, so `do_close` returns 0. `Tab::closing` marks a tab whose
+  view may be detached: never show, lay out or focus it again (its NSView becomes a zombie and
+  objc2 panics). A 3 s `quit_deadline` exits anyway. The CloseRequested-while-quitting fallback
+  that drops the window is kept.
+- Cmd-Q is handled in `platform_shortcut` before the mode manager: Cocoa's menu key equivalent
+  is unreliable with Chromium's view as first responder.
+- Drop the shell (`shell::uninstall()`) before `cef::shutdown()`; dropping it during
+  thread-local destruction panics in winit/objc2 destructors.
+- Tabs: one CEF browser per tab, all parented to the window; only the current one is visible
+  (`platform::set_child_visible`: `setHidden:` / X11 map/unmap). Events from CEF carry
+  `Browser::identifier()` and are routed by id. Browser creation is synchronous
+  (`browser_host_create_browser_sync`).
 - `open -a Ermine` resolves through Launch Services and may pick `bundle/Ermine.app` from the
   source tree instead of `/Applications` (same bundle id); the installer runs `lsregister -f`,
   but for tests launch the executable by path.
@@ -120,7 +132,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 
 ## Testing by driving the real app
 
-macOS: `osascript -e 'tell application "System Events" to keystroke "o"'` after making the process
-frontmost (`set frontmost of (first process whose unix id is PID) to true`). Pace keystrokes (sleep
-0.5 between a binding and the following text) and avoid long strings with shifted characters; System
-Events drops them. Linux: `xdotool key colon; xdotool type --delay 30 "open ..."; xdotool key Return`.
+Prefer scripted sessions over synthetic keys: `ermine URL ':later 2000 open -t x' ':later 4000
+tab-close' ':later 6000 quit'` runs commands at known times on both platforms (`:` arguments run
+once the first tab exists; `:later` schedules). System Events on macOS queues keystrokes and may
+deliver them seconds late in one burst, so key-driven tests are only good for the key path itself:
+`osascript -e 'tell application "System Events" to keystroke "o"'` after `set frontmost of (first
+process whose unix id is PID) to true`, paced, no long shifted strings. Linux: `xdotool key colon;
+xdotool type --delay 30 "open ..."; xdotool key Return`. Launch the executable by path, not
+`open -a` (Launch Services may pick another copy). `screencapture -x a.png b.png c.png` captures
+every display; the window position varies per launch.

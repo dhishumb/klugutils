@@ -10,7 +10,7 @@ use cef::*;
 use ermine_core::command::{CommandError, CommandRegistry, ParserConfig};
 use ermine_core::commands::builtin_commands;
 use ermine_core::keyparser::InputConfig;
-use ermine_core::keys::{KeyEvent as CoreKeyEvent, Platform};
+use ermine_core::keys::{Key, KeyEvent as CoreKeyEvent, Modifiers, Platform};
 use ermine_core::modeman::{KeyMode, ModeEvent, ModeManager};
 use ermine_core::runner::{self, Invocation};
 use std::{
@@ -75,13 +75,25 @@ impl Stats {
     }
 }
 
+/// Events from CEF handlers, keyed by `Browser::identifier` so they land on the right tab.
 #[derive(Debug)]
 pub enum BrowserEvent {
-    Created,
-    Closed,
-    Title(String),
-    Url(String),
+    Created {
+        id: i32,
+    },
+    Closed {
+        id: i32,
+    },
+    Title {
+        id: i32,
+        title: String,
+    },
+    Url {
+        id: i32,
+        url: String,
+    },
     Loading {
+        id: i32,
         is_loading: bool,
     },
     /// Something worth showing in the statusbar (auth events, diagnostics).
@@ -98,6 +110,11 @@ thread_local! {
 
 pub fn install(shell: Shell) {
     SHELL.with(|s| *s.borrow_mut() = Some(shell));
+}
+
+/// Take the shell out of its thread-local so it drops at a time of our choosing.
+pub fn uninstall() -> Option<Shell> {
+    SHELL.with(|s| s.borrow_mut().take())
 }
 
 /// Run `f` on the shell now. Must not be called while another borrow is active.
@@ -233,10 +250,37 @@ impl Core {
     }
 }
 
+/// One tab: a CEF browser in its own native child view. Only the current tab's view is
+/// visible; the others stay parented but hidden, so switching is a show/hide, not a reload.
+pub struct Tab {
+    browser: Browser,
+    id: i32,
+    title: String,
+    url: String,
+    loading: bool,
+    pinned: bool,
+    muted: bool,
+    /// `close_browser` was called: the native view may be detached or gone, so it must not be
+    /// shown, laid out or focused again; the tab leaves the list on `on_before_close`.
+    closing: bool,
+}
+
 pub struct Shell {
     window: Option<Arc<Window>>,
     gfx: Option<ui::Gfx>,
-    browser: Option<Browser>,
+    tabs: Vec<Tab>,
+    current: usize,
+    /// Browser id of the previously focused tab (`tab-focus last`).
+    last_tab: Option<i32>,
+    /// URLs of closed tabs, most recent last (`undo`).
+    closed_urls: Vec<String>,
+    /// `tab-close --prev/--opposite`: select the tab before the closed one instead of after.
+    select_prev_on_close: bool,
+    /// `:later` queue: command lines to run once their time comes.
+    delayed: Vec<(Instant, String)>,
+    /// Process start, for the startup budget log lines.
+    started: Instant,
+    first_frame_logged: bool,
     cef_ready: bool,
     next_cef_work: Option<Instant>,
     cef_active_until: Instant,
@@ -259,7 +303,14 @@ impl Shell {
         Self {
             window: None,
             gfx: None,
-            browser: None,
+            tabs: Vec::new(),
+            current: 0,
+            last_tab: None,
+            closed_urls: Vec::new(),
+            select_prev_on_close: false,
+            delayed: Vec::new(),
+            started: Instant::now(),
+            first_frame_logged: false,
             cef_ready: false,
             next_cef_work: None,
             cef_active_until: Instant::now(),
@@ -301,6 +352,7 @@ impl Shell {
             self.next_cef_work,
             self.core.modeman.next_deadline(),
             self.quit_deadline,
+            self.delayed.iter().map(|d| d.0).min(),
         ]
         .into_iter()
         .flatten()
@@ -314,6 +366,15 @@ impl Shell {
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
             self.should_exit = true;
+        }
+        if self.delayed.iter().any(|d| d.0 <= now) {
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.delayed)
+                .into_iter()
+                .partition(|d| d.0 <= now);
+            self.delayed = later;
+            for (_, cmd) in due {
+                self.run_command_line(&cmd, None);
+            }
         }
     }
 
@@ -332,23 +393,33 @@ impl Shell {
                 self.cef_ready = true;
                 #[cfg(target_os = "linux")]
                 glib_pump::init();
-                self.maybe_create_browser();
+                self.open_initial_tab();
             }
             UserEvent::Browser(ev) => {
                 let _: () = match ev {
-                    BrowserEvent::Created => {}
-                    BrowserEvent::Closed => {
-                        tracing::debug!(quitting = self.quitting, "browser closed");
-                        self.browser = None;
-                        if self.quitting {
-                            self.should_exit = true;
+                    BrowserEvent::Created { .. } => {}
+                    BrowserEvent::Closed { id } => {
+                        tracing::debug!(id, quitting = self.quitting, "browser closed");
+                        self.tab_closed(id);
+                    }
+                    BrowserEvent::Title { id, title } => {
+                        if let Some(t) = self.tab_mut(id) {
+                            t.title = title;
                         }
                     }
-                    BrowserEvent::Title(t) => self.state.title = t,
-                    BrowserEvent::Url(u) => self.state.url = u,
-                    BrowserEvent::Loading { is_loading } => {
-                        self.state.loading = is_loading;
-                        if is_loading && self.core.modeman.mode == KeyMode::Insert {
+                    BrowserEvent::Url { id, url } => {
+                        if let Some(t) = self.tab_mut(id) {
+                            t.url = url;
+                        }
+                    }
+                    BrowserEvent::Loading { id, is_loading } => {
+                        if let Some(t) = self.tab_mut(id) {
+                            t.loading = is_loading;
+                        }
+                        if is_loading
+                            && self.current_id() == Some(id)
+                            && self.core.modeman.mode == KeyMode::Insert
+                        {
                             // input.insert_mode.leave_on_load
                             let _ = self
                                 .core
@@ -362,7 +433,8 @@ impl Shell {
                         self.state.message = Some(m);
                     }
                 };
-                ().pipe(|_| self.request_redraw())
+                self.sync_chrome();
+                self.request_redraw();
             }
             UserEvent::Quit => self.quit(),
             UserEvent::Wake => {}
@@ -386,7 +458,7 @@ impl Shell {
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.gfx = Some(ui::Gfx::new(window.clone()));
         self.window = Some(window);
-        self.maybe_create_browser();
+        self.open_initial_tab();
     }
 
     fn window_event(&mut self, event: WindowEvent) {
@@ -400,8 +472,14 @@ impl Shell {
             } if key_event.state == ElementState::Pressed => {
                 // Chrome keyboard path (macOS: the winit view is first responder in command
                 // mode). Bound keys run commands; the rest reach egui's text edit.
+                let core_ev = keymap::from_winit(key_event, self.winit_modifiers);
+                if let Some(ev) = &core_ev
+                    && self.platform_shortcut(ev)
+                {
+                    return;
+                }
                 if self.core.modeman.mode == KeyMode::Command
-                    && let Some(core_ev) = keymap::from_winit(key_event, self.winit_modifiers)
+                    && let Some(core_ev) = core_ev
                     && self.chrome_key(&core_ev)
                 {
                     return;
@@ -451,6 +529,16 @@ impl Shell {
                 if let Some(g) = &mut self.gfx {
                     g.render(&window, &mut self.state);
                 }
+                if !self.first_frame_logged {
+                    self.first_frame_logged = true;
+                    tracing::info!(
+                        "first chrome frame {:?} after start",
+                        self.started.elapsed()
+                    );
+                }
+                if let Some(idx) = self.state.clicked_tab.take() {
+                    self.switch_to(idx);
+                }
             }
             _ => {}
         }
@@ -470,12 +558,34 @@ impl Shell {
         }
     }
 
-    fn maybe_create_browser(&mut self) {
-        if self.browser.is_some() || !self.cef_ready {
+    /// The first tab: the URL from the command line, else the start page.
+    fn open_initial_tab(&mut self) {
+        if !self.tabs.is_empty() || self.quitting {
             return;
         }
+        // qutebrowser's command line: `ermine [URL] [:command ...]`. Commands run once the
+        // first tab exists, in order; `:later <ms> <command>` sequences them.
+        let (commands, urls): (Vec<String>, Vec<String>) =
+            std::env::args().skip(1).partition(|a| a.starts_with(':'));
+        let url = urls
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| START_PAGE.to_string());
+        if self.open_tab(&fuzzy_url(&url), false, 0) {
+            for cmd in commands {
+                self.run_command_line(&cmd[1..], None);
+            }
+        }
+    }
+
+    /// Create a browser for `url` and insert it at `position`. Foreground tabs are switched to;
+    /// background tabs are created hidden. Returns false if CEF is not ready yet.
+    fn open_tab(&mut self, url: &str, background: bool, position: usize) -> bool {
+        if !self.cef_ready {
+            return false;
+        }
         let Some(window) = self.window.clone() else {
-            return;
+            return false;
         };
         let rect = self.content_rect();
         let parent = platform::parent_handle(&window);
@@ -485,40 +595,200 @@ impl Shell {
         window_info.runtime_style = RuntimeStyle::ALLOY;
         let mut client = ErmineClient::new();
         let settings = BrowserSettings::default();
-        let url = CefString::from(std::env::args().nth(1).as_deref().unwrap_or(START_PAGE));
-        let browser = browser_host_create_browser_sync(
+        let cef_url = CefString::from(url);
+        let Some(browser) = browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
-            Some(&url),
+            Some(&cef_url),
             Some(&settings),
             None,
             None,
-        );
-        assert!(browser.is_some(), "failed to create CEF browser");
-        tracing::info!(
-            "browser created, runtime style = {:?}",
-            browser.as_ref().unwrap().host().unwrap().runtime_style()
-        );
-        self.browser = browser;
-        self.focus_page();
+        ) else {
+            self.error("failed to create a browser view".into());
+            return false;
+        };
+        let id = browser.identifier();
+        let host = browser.host();
+        tracing::info!(id, url, background, elapsed = ?self.started.elapsed(), "tab opened");
+        let tab = Tab {
+            browser,
+            id,
+            title: String::new(),
+            url: url.to_string(),
+            loading: true,
+            pinned: false,
+            muted: false,
+            closing: false,
+        };
+        let idx = position.min(self.tabs.len());
+        self.tabs.insert(idx, tab);
+        if self.tabs.len() > 1 && idx <= self.current {
+            self.current += 1;
+        }
+        if background {
+            if let Some(h) = &host {
+                platform::set_child_visible(h.window_handle(), false);
+            }
+            self.sync_chrome();
+            self.request_redraw();
+        } else {
+            self.switch_to(idx);
+        }
+        true
+    }
+
+    /// Make tab `idx` current: hide the old view, show and lay out the new one, drop back to
+    /// normal mode (`tabs.mode_on_change = normal`) and hand it keyboard focus.
+    fn switch_to(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || self.tabs[idx].closing {
+            return;
+        }
+        if idx != self.current
+            && let Some(old) = self.tabs.get(self.current)
+        {
+            self.last_tab = Some(old.id);
+            if let Some(h) = old.browser.host() {
+                platform::set_child_visible(h.window_handle(), false);
+            }
+        }
+        self.current = idx;
+        if let Some(h) = self.host() {
+            platform::set_child_visible(h.window_handle(), true);
+        }
+        self.relayout();
+        let mode = self.core.modeman.mode;
+        if mode.is_input_mode() {
+            let _ = self.core.modeman.leave(mode, "tab changed", true);
+            self.process_mode_events();
+        }
+        self.editable_focused = false;
+        if self.core.modeman.mode != KeyMode::Command {
+            self.focus_page();
+        }
+        self.sync_chrome();
+        self.request_redraw();
+    }
+
+    /// Ask CEF to close tab `idx`; the tab leaves the list when `on_before_close` reports it.
+    fn close_tab(&mut self, idx: usize, force: bool) -> bool {
+        let Some(tab) = self.tabs.get(idx) else {
+            return false;
+        };
+        if tab.pinned && !force {
+            self.error("Tab is pinned! Use :tab-close --force to close it.".into());
+            return false;
+        }
+        if self.tabs.len() == 1 && !self.quitting {
+            // tabs.last_close = ignore
+            self.info("Not closing the last tab (tabs.last_close = ignore)".into());
+            return false;
+        }
+        if let Some(h) = tab.browser.host() {
+            h.close_browser(1);
+        }
+        self.tabs[idx].closing = true;
+        true
+    }
+
+    /// CEF reported a browser destroyed: drop the tab and pick the neighbour
+    /// (`tabs.select_on_remove = next`, or prev for `tab-close --prev`).
+    fn tab_closed(&mut self, id: i32) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let tab = self.tabs.remove(idx);
+        if !self.quitting && !tab.url.is_empty() {
+            self.closed_urls.push(tab.url);
+        }
+        if self.tabs.is_empty() {
+            self.current = 0;
+            if self.quitting {
+                self.should_exit = true;
+            }
+            self.sync_chrome();
+            return;
+        }
+        if self.quitting {
+            return;
+        }
+        if idx < self.current {
+            self.current -= 1;
+        } else if idx == self.current {
+            let prefer_prev = std::mem::take(&mut self.select_prev_on_close);
+            self.current = usize::MAX; // nothing to hide: the old view is gone
+            if let Some(new) = self.pick_neighbour(idx, prefer_prev) {
+                self.switch_to(new);
+            }
+        }
+        self.sync_chrome();
+        self.request_redraw();
+    }
+
+    /// The tab to select after removing the one at `idx`: the next (or previous) tab that is
+    /// not itself closing, else any open tab.
+    fn pick_neighbour(&self, idx: usize, prefer_prev: bool) -> Option<usize> {
+        let open = |i: &usize| !self.tabs[*i].closing;
+        let forward = (idx..self.tabs.len()).find(open);
+        let backward = (0..idx.min(self.tabs.len())).rev().find(open);
+        if prefer_prev {
+            backward.or(forward)
+        } else {
+            forward.or(backward)
+        }
+    }
+
+    fn tab_mut(&mut self, id: i32) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn current_id(&self) -> Option<i32> {
+        self.tabs.get(self.current).map(|t| t.id)
+    }
+
+    fn current_browser(&self) -> Option<&Browser> {
+        self.tabs.get(self.current).map(|t| &t.browser)
+    }
+
+    /// Mirror the tab list and the current tab into the chrome state.
+    fn sync_chrome(&mut self) {
+        let cur = self.tabs.get(self.current);
+        self.state.title = cur.map(|t| t.title.clone()).unwrap_or_default();
+        self.state.url = cur.map(|t| t.url.clone()).unwrap_or_default();
+        self.state.loading = cur.is_some_and(|t| t.loading);
+        self.state.current = self.current;
+        self.state.tabs = self
+            .tabs
+            .iter()
+            .map(|t| ui::TabLabel {
+                title: t.title.clone(),
+                loading: t.loading,
+                pinned: t.pinned,
+                muted: t.muted,
+            })
+            .collect();
     }
 
     fn relayout(&mut self) {
-        let Some(browser) = &self.browser else { return };
+        if self.tabs.get(self.current).is_none_or(|t| t.closing) {
+            return;
+        }
+        let Some(host) = self.host() else { return };
         let rect = self.content_rect();
-        let Some(host) = browser.host() else { return };
         platform::set_child_bounds(host.window_handle(), &rect);
     }
 
     fn host(&self) -> Option<BrowserHost> {
-        self.browser.as_ref().and_then(|b| b.host())
+        self.current_browser().and_then(|b| b.host())
     }
 
     fn frame(&self) -> Option<Frame> {
-        self.browser.as_ref().and_then(|b| b.main_frame())
+        self.current_browser().and_then(|b| b.main_frame())
     }
 
     pub fn focus_page(&mut self) {
+        if self.tabs.get(self.current).is_none_or(|t| t.closing) {
+            return;
+        }
         if let Some(host) = self.host() {
             host.set_focus(1);
             platform::focus_child(host.window_handle());
@@ -547,16 +817,21 @@ impl Shell {
     }
 
     fn quit(&mut self) {
-        tracing::debug!(has_browser = self.browser.is_some(), "quit requested");
+        tracing::debug!(tabs = self.tabs.len(), "quit requested");
         if self.quitting {
             return;
         }
         self.quitting = true;
         self.quit_deadline = Some(Instant::now() + Duration::from_secs(3));
-        if let Some(host) = self.host() {
-            host.close_browser(1);
-        } else {
+        if self.tabs.is_empty() {
             self.should_exit = true;
+            return;
+        }
+        for tab in &mut self.tabs {
+            tab.closing = true;
+            if let Some(host) = tab.browser.host() {
+                host.close_browser(1);
+            }
         }
     }
 
@@ -567,6 +842,9 @@ impl Shell {
         let Some(core_ev) = keymap::from_cef(cef_ev) else {
             return false;
         };
+        if self.platform_shortcut(&core_ev) {
+            return true;
+        }
         if self.core.modeman.mode == KeyMode::Command {
             // The web view still has keyboard focus (Linux/X11): route to the command line.
             let filtered = self.chrome_key(&core_ev);
@@ -602,6 +880,20 @@ impl Shell {
             Some(core_ev) => self.core.modeman.handle_keyrelease(&core_ev),
             None => false,
         }
+    }
+
+    /// Keys the platform owns regardless of mode. Cmd-Q on macOS: Cocoa's menu key equivalent
+    /// is unreliable with Chromium's view as first responder (it sometimes consumes the event),
+    /// so quit is handled here before the mode manager sees the key.
+    fn platform_shortcut(&mut self, ev: &CoreKeyEvent) -> bool {
+        if cfg!(target_os = "macos")
+            && ev.modifiers == Modifiers::META
+            && ev.key == Key(b'Q' as u32)
+        {
+            self.quit();
+            return true;
+        }
+        false
     }
 
     /// A key press meant for the chrome (command line). Returns whether a binding consumed it.
@@ -766,20 +1058,20 @@ impl Shell {
                 if args.flag("secure") {
                     url = url.replacen("http://", "https://", 1);
                 }
-                if args.flag("tab")
-                    || args.flag("bg")
-                    || args.flag("window")
-                    || args.flag("private")
-                {
-                    self.info("tabs and windows are not implemented yet; opening here".into());
+                if args.flag("window") || args.flag("private") {
+                    self.error("open: windows and private windows are not implemented yet".into());
+                } else if args.flag("tab") || args.flag("bg") || args.flag("related") {
+                    // tabs.new_position.related = next
+                    self.open_tab(&url, args.flag("bg"), self.current + 1);
+                } else {
+                    self.navigate(&url);
                 }
-                self.navigate(&url);
             }
             "home" => self.navigate(START_PAGE),
             "back" => self.eval_js(&format!("history.go(-{n})")),
             "forward" => self.eval_js(&format!("history.go({n})")),
             "reload" => {
-                if let Some(b) = &self.browser {
+                if let Some(b) = self.current_browser() {
                     if args.flag("force") {
                         b.reload_ignore_cache()
                     } else {
@@ -788,7 +1080,7 @@ impl Shell {
                 }
             }
             "stop" => {
-                if let Some(b) = &self.browser {
+                if let Some(b) = self.current_browser() {
                     b.stop_load();
                 }
             }
@@ -934,6 +1226,18 @@ impl Shell {
                     self.run_command_line(&text, count.or(c));
                 }
             }
+            "later" => {
+                let ms: u64 = match args.pos(0).and_then(|v| v.parse().ok()) {
+                    Some(ms) => ms,
+                    None => return self.error("later: duration must be an integer (ms)".into()),
+                };
+                let cmd = args.rest(1).join(" ");
+                if cmd.is_empty() {
+                    return self.error("later: command required".into());
+                }
+                self.delayed
+                    .push((Instant::now() + Duration::from_millis(ms), cmd));
+            }
             "repeat" => {
                 let times: usize = args.pos(0).and_then(|v| v.parse().ok()).unwrap_or(1);
                 if let Some(cmd) = args.pos(1).map(str::to_string) {
@@ -965,14 +1269,212 @@ impl Shell {
                 }
             }
             "navigate" => self.navigate_cmd(args.pos(0).unwrap_or(""), n),
-            "quit" | "close" | "window-only" => self.quit(),
-            "tab-close" => self.info("Not closing the last tab (tabs.last_close = ignore)".into()),
-            "undo" | "tab-next" | "tab-prev" | "tab-focus" | "tab-move" | "tab-only"
-            | "tab-pin" | "tab-mute" | "tab-clone" | "tab-give" | "tab-take" | "tab-select" => {
-                self.info(format!("{}: tabs are not implemented yet", inv.name))
+            "quit" | "close" => self.quit(),
+            "window-only" => {}
+            "tab-next" => self.tab_step(n),
+            "tab-prev" => self.tab_step(-n),
+            "tab-close" => {
+                let idx = match count {
+                    Some(c) => c.saturating_sub(1),
+                    None => self.current,
+                };
+                // tabs.select_on_remove = next; --prev or --opposite flip it.
+                self.select_prev_on_close =
+                    idx == self.current && (args.flag("prev") || args.flag("opposite"));
+                if !self.close_tab(idx, args.flag("force")) {
+                    self.select_prev_on_close = false;
+                }
+            }
+            "tab-focus" => {
+                let index = args.pos(0).map(str::to_string);
+                self.tab_focus(index.as_deref(), count, args.flag("no-last"));
+            }
+            "tab-select" => {
+                let index = args.pos(0).map(str::to_string);
+                self.tab_select(index.as_deref(), count);
+            }
+            "tab-move" => {
+                let index = args.pos(0).map(str::to_string);
+                self.tab_move(index.as_deref(), count);
+            }
+            "tab-only" => {
+                let close_pinned = args.value("pinned") == Some("close");
+                let keep_prev = args.flag("prev");
+                let keep_next = args.flag("next");
+                let cur = self.current;
+                let force = args.flag("force") || close_pinned;
+                let victims: Vec<usize> = (0..self.tabs.len())
+                    .filter(|&i| i != cur)
+                    .filter(|&i| !(keep_prev && i < cur) && !(keep_next && i > cur))
+                    .filter(|&i| close_pinned || !self.tabs[i].pinned)
+                    .collect();
+                for i in victims {
+                    self.close_tab(i, force);
+                }
+            }
+            "tab-clone" => {
+                if args.flag("window") {
+                    self.error("tab-clone --window: windows are not implemented yet".into());
+                } else {
+                    let url = self.state.url.clone();
+                    self.open_tab(&url, args.flag("bg"), self.current + 1);
+                }
+            }
+            "tab-pin" => {
+                let idx = count.map_or(self.current, |c| c.saturating_sub(1));
+                if let Some(t) = self.tabs.get_mut(idx) {
+                    t.pinned = !t.pinned;
+                    self.sync_chrome();
+                    self.request_redraw();
+                } else {
+                    self.error(format!("There's no tab with index {}!", idx + 1));
+                }
+            }
+            "tab-mute" => {
+                let idx = count.map_or(self.current, |c| c.saturating_sub(1));
+                if let Some(t) = self.tabs.get_mut(idx) {
+                    t.muted = !t.muted;
+                    if let Some(h) = t.browser.host() {
+                        h.set_audio_muted(t.muted as i32);
+                    }
+                    self.sync_chrome();
+                    self.request_redraw();
+                } else {
+                    self.error(format!("There's no tab with index {}!", idx + 1));
+                }
+            }
+            "undo" => {
+                if args.flag("window") {
+                    self.error("undo --window: windows are not implemented yet".into());
+                } else {
+                    let depth = count
+                        .or_else(|| args.pos(0).and_then(|d| d.parse().ok()))
+                        .unwrap_or(1)
+                        .max(1);
+                    if depth > self.closed_urls.len() {
+                        self.error("Nothing to undo!".into());
+                    } else {
+                        let url = self.closed_urls.remove(self.closed_urls.len() - depth);
+                        self.open_tab(&url, false, self.current + 1);
+                    }
+                }
+            }
+            "tab-give" | "tab-take" => {
+                self.error(format!("{}: windows are not implemented yet", inv.name))
             }
             other => self.error(format!("{other}: not implemented yet")),
         }
+    }
+
+    // --- tabs ------------------------------------------------------------------------------
+
+    /// `tab-next`/`tab-prev` by `delta`, wrapping (`tabs.wrap = true`).
+    fn tab_step(&mut self, delta: i64) {
+        let len = self.tabs.len() as i64;
+        if len == 0 {
+            return;
+        }
+        let new = (self.current as i64 + delta).rem_euclid(len) as usize;
+        self.switch_to(new);
+    }
+
+    /// `tab-focus`: 1-based index (negative from the end), `last`, or `tab-next` when absent.
+    fn tab_focus(&mut self, index: Option<&str>, count: Option<usize>, no_last: bool) {
+        let index = match count {
+            Some(c) => c.to_string(),
+            None => match index {
+                Some(i) => i.to_string(),
+                None => return self.tab_step(1),
+            },
+        };
+        match index.as_str() {
+            "last" => {
+                let Some(id) = self.last_tab else {
+                    return self.error("No last tab to focus!".into());
+                };
+                match self.tabs.iter().position(|t| t.id == id) {
+                    Some(idx) if idx == self.current && no_last => {}
+                    Some(idx) => self.switch_to(idx),
+                    None => self.error("The last tab was closed!".into()),
+                }
+            }
+            "stack-next" | "stack-prev" => self.error(format!(
+                "tab-focus {index}: the tab stack is not implemented yet"
+            )),
+            _ => match index.parse::<i64>() {
+                Ok(i) => self.tab_focus_index(i),
+                Err(_) => self.error(format!("Invalid tab index: {index}")),
+            },
+        }
+    }
+
+    fn tab_focus_index(&mut self, index: i64) {
+        let len = self.tabs.len() as i64;
+        let i = if index < 0 { len + index + 1 } else { index };
+        if (1..=len).contains(&i) {
+            self.switch_to((i - 1) as usize);
+        } else {
+            self.error(format!("There's no tab with index {index}!"));
+        }
+    }
+
+    /// `tab-select`: an index, or a substring of a tab's title or URL (first match wins).
+    fn tab_select(&mut self, index: Option<&str>, count: Option<usize>) {
+        if let Some(c) = count {
+            return self.tab_focus_index(c as i64);
+        }
+        let Some(needle) = index else {
+            return self.error("tab-select: index or substring required".into());
+        };
+        if let Ok(i) = needle.parse::<i64>() {
+            return self.tab_focus_index(i);
+        }
+        let needle = needle.to_lowercase();
+        let found = self.tabs.iter().position(|t| {
+            t.title.to_lowercase().contains(&needle) || t.url.to_lowercase().contains(&needle)
+        });
+        match found {
+            Some(idx) => self.switch_to(idx),
+            None => self.error(format!("No matching tab for '{needle}'!")),
+        }
+    }
+
+    /// `tab-move`: `+`/`-` by [count] (wrapping), an absolute 1-based index (negative from the
+    /// end, [count] overrides), or the first position when nothing is given.
+    fn tab_move(&mut self, index: Option<&str>, count: Option<usize>) {
+        let len = self.tabs.len();
+        if len == 0 {
+            return;
+        }
+        let new = match index {
+            Some("+") | Some("-") => {
+                let delta = count.unwrap_or(1) as i64 * if index == Some("+") { 1 } else { -1 };
+                (self.current as i64 + delta).rem_euclid(len as i64) as usize
+            }
+            _ => {
+                let abs = match (count, index) {
+                    (Some(c), _) => c as i64,
+                    (None, Some(i)) => match i.parse::<i64>() {
+                        Ok(v) => v,
+                        Err(_) => return self.error(format!("Invalid tab index: {i}")),
+                    },
+                    (None, None) => 1,
+                };
+                let i = if abs < 0 { len as i64 + abs + 1 } else { abs };
+                if !(1..=len as i64).contains(&i) {
+                    return self.error(format!("Can't move tab to position {abs}!"));
+                }
+                (i - 1) as usize
+            }
+        };
+        if new == self.current {
+            return;
+        }
+        let tab = self.tabs.remove(self.current);
+        self.tabs.insert(new, tab);
+        self.current = new;
+        self.sync_chrome();
+        self.request_redraw();
     }
 
     fn zoom(&mut self, name: &str, level_arg: Option<&str>, count: Option<usize>) {
@@ -1086,13 +1588,6 @@ impl Shell {
         }
     }
 }
-
-trait Pipe: Sized {
-    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
-        f(self)
-    }
-}
-impl<T> Pipe for T {}
 
 fn js_string(s: &str) -> String {
     format!("{:?}", s)
@@ -1220,16 +1715,27 @@ wrap_life_span_handler! {
     struct ErmineLifeSpanHandler;
 
     impl LifeSpanHandler {
-        fn on_after_created(&self, _browser: Option<&mut Browser>) {
-            send(UserEvent::Browser(BrowserEvent::Created));
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            send(UserEvent::Browser(BrowserEvent::Created { id: browser_id(browser) }));
         }
-        fn do_close(&self, _browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
-            // Allow the close; the native view will be destroyed and on_before_close follows.
-            0
+        fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            if cfg!(target_os = "macos") {
+                // Returning 0 would make CEF `performClose:` our top-level window (it only
+                // knows the NSWindow). Take the close over: remove CEF's view from the window
+                // on the next loop turn, which releases it and yields `on_before_close`.
+                if let Some(handle) = browser.and_then(|b| b.host()).map(|h| h.window_handle()) {
+                    shell_call(move |_| platform::destroy_child(handle));
+                }
+                1
+            } else {
+                // X11: CEF owns a child window per browser and destroys it itself.
+                0
+            }
         }
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            tracing::debug!("on_before_close");
-            send(UserEvent::Browser(BrowserEvent::Closed));
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            let id = browser_id(browser);
+            tracing::debug!(id, "on_before_close");
+            send(UserEvent::Browser(BrowserEvent::Closed { id }));
         }
     }
 }
@@ -1238,14 +1744,14 @@ wrap_display_handler! {
     struct ErmineDisplayHandler;
 
     impl DisplayHandler {
-        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title.map(CefString::to_string).unwrap_or_default();
-            send(UserEvent::Browser(BrowserEvent::Title(title)));
+            send(UserEvent::Browser(BrowserEvent::Title { id: browser_id(browser), title }));
         }
-        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+        fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
             if frame.map(|f| f.is_main() != 0).unwrap_or(false) {
                 let url = url.map(CefString::to_string).unwrap_or_default();
-                send(UserEvent::Browser(BrowserEvent::Url(url)));
+                send(UserEvent::Browser(BrowserEvent::Url { id: browser_id(browser), url }));
             }
         }
     }
@@ -1255,10 +1761,14 @@ wrap_load_handler! {
     struct ErmineLoadHandler;
 
     impl LoadHandler {
-        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: ::std::os::raw::c_int, _can_go_back: ::std::os::raw::c_int, _can_go_forward: ::std::os::raw::c_int) {
-            send(UserEvent::Browser(BrowserEvent::Loading { is_loading: is_loading != 0 }));
+        fn on_loading_state_change(&self, browser: Option<&mut Browser>, is_loading: ::std::os::raw::c_int, _can_go_back: ::std::os::raw::c_int, _can_go_forward: ::std::os::raw::c_int) {
+            send(UserEvent::Browser(BrowserEvent::Loading { id: browser_id(browser), is_loading: is_loading != 0 }));
         }
     }
+}
+
+fn browser_id(browser: Option<&mut Browser>) -> i32 {
+    browser.map(|b| b.identifier()).unwrap_or(0)
 }
 
 fn cef_str(s: Option<&CefString>) -> String {
@@ -1465,6 +1975,21 @@ mod platform {
 
     /// `BrowserHost::set_focus(1)` already makes the CEF view first responder.
     pub fn focus_child(_handle: cef_window_handle_t) {}
+
+    pub fn set_child_visible(handle: cef_window_handle_t, visible: bool) {
+        let view: *mut NSView = handle.cast();
+        if let Some(view) = unsafe { view.as_ref() } {
+            view.setHidden(!visible);
+        }
+    }
+
+    /// Remove CEF's view from the window; CEF notices the release and finishes the close.
+    pub fn destroy_child(handle: cef_window_handle_t) {
+        let view: *mut NSView = handle.cast();
+        if let Some(view) = unsafe { view.as_ref() } {
+            view.removeFromSuperview();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1523,6 +2048,23 @@ mod platform {
     /// descendant under the pointer anyway, so chrome input is forwarded from the CEF key hook
     /// instead of moving focus around.
     pub fn focus_window_view(_window: &Window) {}
+
+    pub fn set_child_visible(handle: cef_window_handle_t, visible: bool) {
+        with_x11(|conn| {
+            let r = if visible {
+                conn.map_window(handle as u32).map(|c| c.check())
+            } else {
+                conn.unmap_window(handle as u32).map(|c| c.check())
+            };
+            if let Err(e) = r {
+                tracing::warn!("set_child_visible({visible}): {e}");
+            }
+            let _ = conn.flush();
+        });
+    }
+
+    /// CEF destroys its own X window when a browser closes; nothing to do here.
+    pub fn destroy_child(_handle: cef_window_handle_t) {}
 
     /// CEF's `set_focus(1)` is a no-op when it believes it already has focus, which is wrong
     /// after the window manager re-focused our top-level on a click. Do what CefWindowX11
