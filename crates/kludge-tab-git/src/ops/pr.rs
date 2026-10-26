@@ -4,7 +4,8 @@
 //! pipeline's `gh pr create`. Pure argv builders (unit-tested) plus
 //! [`run_gh`], which goes through `cmd::spawn_cmd` so the session's
 //! child env applies. Endpoints use gh's `{owner}` / `{repo}`
-//! placeholders, so no `gh repo view` round trip is needed.
+//! placeholders, so no `gh repo view` round trip is needed. Also the
+//! PR-to-be's range ([`pr_range`]), which a new PR is reviewed from.
 
 use std::{collections::HashMap, path::Path, process::Stdio};
 
@@ -326,6 +327,151 @@ pub fn merge_argv(number: u64, method: MergeMethod) -> Vec<String> {
     ]
 }
 
+/// What a new PR would carry: the current branch against its base,
+/// resolved on the worker for `n` (the review opens on it, `p` writes it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrRange {
+    /// The branch the PR merges into (`main`).
+    pub base_branch: String,
+    /// What the range is measured from: `origin/<base>` when it exists.
+    pub base_ref: String,
+    pub merge_base: String,
+    pub head_sha: String,
+    pub head_branch: String,
+    /// `abc1234 subject`, oldest first.
+    pub commits: Vec<String>,
+    /// The last line of `git diff --stat` (`2 files changed, ...`).
+    pub stat: String,
+}
+
+/// `git symbolic-ref --short refs/remotes/origin/HEAD` (the default base).
+pub fn default_base_argv() -> Vec<String> {
+    argv(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+}
+
+/// `git fetch -q origin <base>` (best effort, before measuring).
+pub fn fetch_base_argv(base: &str) -> Vec<String> {
+    argv(&["fetch", "-q", "origin", base])
+}
+
+/// `git rev-parse --verify --quiet <rev>`: whether `rev` exists.
+pub fn verify_ref_argv(rev: &str) -> Vec<String> {
+    argv(&["rev-parse", "--verify", "--quiet", rev])
+}
+
+/// `git merge-base <base_ref> HEAD`.
+pub fn merge_base_argv(base_ref: &str) -> Vec<String> {
+    argv(&["merge-base", base_ref, "HEAD"])
+}
+
+/// `git rev-parse HEAD`.
+pub fn head_sha_argv() -> Vec<String> {
+    argv(&["rev-parse", "HEAD"])
+}
+
+/// `git rev-parse --abbrev-ref HEAD` (`HEAD` when detached).
+pub fn head_branch_argv() -> Vec<String> {
+    argv(&["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+/// `git log --reverse --format=%h %s <merge_base>..HEAD`: the PR's
+/// commits, oldest first.
+pub fn range_log_argv(merge_base: &str) -> Vec<String> {
+    argv(&[
+        "log",
+        "--reverse",
+        "--format=%h %s",
+        &format!("{merge_base}..HEAD"),
+    ])
+}
+
+/// `git diff --stat <merge_base>..HEAD`.
+pub fn range_stat_argv(merge_base: &str) -> Vec<String> {
+    argv(&["diff", "--stat", &format!("{merge_base}..HEAD")])
+}
+
+/// The PR's base branch from [`default_base_argv`]'s answer, else `main`.
+pub fn base_branch_of(symbolic_ref: Option<&str>) -> String {
+    symbolic_ref
+        .map(str::trim)
+        .and_then(|s| s.strip_prefix("origin/"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string()
+}
+
+/// How long the best-effort base fetch may take before the range is
+/// measured against what is already local.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Resolve the PR-to-be of `repo`'s current branch: base, merge base,
+/// head, the commits over the base and the diff stat. The base fetch is
+/// best effort (offline works, it never prompts); a detached HEAD or a
+/// branch with nothing over its base is an error.
+pub async fn pr_range(repo: &Path) -> Result<PrRange, String> {
+    let head_branch = super::run(repo, &head_branch_argv(), &[])
+        .await
+        .map_err(|e| format!("PR: {e}"))?
+        .trim()
+        .to_string();
+    if head_branch == "HEAD" {
+        return Err("PR: HEAD is detached - check out a branch first".into());
+    }
+    let symbolic = super::run(repo, &default_base_argv(), &[]).await.ok();
+    let base_branch = base_branch_of(symbolic.as_deref());
+    let no_prompt = [("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
+    let _ = tokio::time::timeout(
+        FETCH_TIMEOUT,
+        super::run_raw(repo, &fetch_base_argv(&base_branch), &no_prompt),
+    )
+    .await;
+    let remote = format!("origin/{base_branch}");
+    let base_ref = if super::run(repo, &verify_ref_argv(&remote), &[])
+        .await
+        .is_ok()
+    {
+        remote
+    } else {
+        base_branch.clone()
+    };
+    let merge_base = super::run(repo, &merge_base_argv(&base_ref), &[])
+        .await
+        .map_err(|_| format!("PR: no merge base between {base_ref} and {head_branch}"))?
+        .trim()
+        .to_string();
+    let head_sha = super::run(repo, &head_sha_argv(), &[])
+        .await
+        .map_err(|e| format!("PR: {e}"))?
+        .trim()
+        .to_string();
+    let commits: Vec<String> = super::run(repo, &range_log_argv(&merge_base), &[])
+        .await
+        .map_err(|e| format!("PR: {e}"))?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.is_empty() {
+        return Err(format!(
+            "PR: nothing to create - {head_branch} has no commits over {base_ref}"
+        ));
+    }
+    let stat = super::run(repo, &range_stat_argv(&merge_base), &[])
+        .await
+        .map(|s| super::last_line(&s, "", ""))
+        .unwrap_or_default();
+    Ok(PrRange {
+        base_branch,
+        base_ref,
+        merge_base,
+        head_sha,
+        head_branch,
+        commits,
+        stat,
+    })
+}
+
 /// Run `<program> <args>` in `repo` (the session's child env applied):
 /// stdout on success, `gh <verb>: <stderr>` verbatim otherwise.
 pub async fn run_gh(program: &str, repo: &Path, args: &[String]) -> Result<String, String> {
@@ -512,5 +658,37 @@ mod tests {
             assert_eq!(merge_argv(7, m), ["pr", "merge", "7", f]);
             assert_eq!(MergeMethod::from_label(m.label()), m);
         }
+    }
+
+    #[test]
+    fn pr_range_argv() {
+        assert_eq!(
+            default_base_argv(),
+            ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
+        );
+        assert_eq!(fetch_base_argv("main"), ["fetch", "-q", "origin", "main"]);
+        assert_eq!(
+            verify_ref_argv("origin/main"),
+            ["rev-parse", "--verify", "--quiet", "origin/main"]
+        );
+        assert_eq!(
+            merge_base_argv("origin/main"),
+            ["merge-base", "origin/main", "HEAD"]
+        );
+        assert_eq!(head_sha_argv(), ["rev-parse", "HEAD"]);
+        assert_eq!(head_branch_argv(), ["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(
+            range_log_argv("abc"),
+            ["log", "--reverse", "--format=%h %s", "abc..HEAD"]
+        );
+        assert_eq!(range_stat_argv("abc"), ["diff", "--stat", "abc..HEAD"]);
+    }
+
+    #[test]
+    fn the_base_branch_falls_back_to_main() {
+        assert_eq!(base_branch_of(Some("origin/develop\n")), "develop");
+        assert_eq!(base_branch_of(Some("upstream/x")), "main");
+        assert_eq!(base_branch_of(Some("origin/")), "main");
+        assert_eq!(base_branch_of(None), "main");
     }
 }

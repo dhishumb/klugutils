@@ -125,6 +125,7 @@ the Editor tab). Opened with a `ReviewTarget`:
 | `Worktree { staged: true }` | `Enter` on a staged-only Status file | HEAD vs index |
 | `Commit(sha)` | `Enter` in Log | first parent (empty tree for a root) vs commit |
 | `Range { base, head, pr }` | `Enter` in PRs | merge base vs head; the worker resolves both (`cmd::resolve_pr_range`: `headRefOid` if local, else `git fetch -q origin pull/<n>/head`) |
+| `Range { base, head, pr: None }` + `ReviewUi::pr_create` | `n` in the PR popup / PRs pane | the PR-to-be: merge base with the base vs HEAD (`GitOp::PrRange`, below); titled `PR from <head> into <base> (N commits)` (`ReviewUi::label`), `p` writes the PR |
 | `Stash(n)` | `Enter` in Stashes | `stash@{n}^1` vs `stash@{n}` |
 
 Left: file list (36 cols): `M  name  +a -d  [x]` — the **file name**
@@ -340,6 +341,7 @@ write it just queued.
 | `c` / `s` (PR review) | New inline comment / suggestion on the cursor row or the `V` selection |
 | `d` (PR review) | Drop the draft comment on this row |
 | `A` / `R` / `C` (PR review, list or diff) | Submit the review: approve / request changes / comment |
+| `p` (review of a PR-to-be, list or diff) | Write the PR (`Cmd::CreatePr`; inert in any other review) |
 | `q` / `Esc` | Close (`Esc` first clears a `V` selection) |
 
 No Ctrl / Alt (the handler ignores both); `z`, `]`, `[` report their
@@ -890,7 +892,7 @@ live in `lib.rs::handle_pr_key`, the data fetches in
 | --------------------- | ------------------------------------------------- |
 | `j` / `k` (list)      | Select PR                                         |
 | `R` (list)            | Re-run `gh pr list`                               |
-| `n` (list)            | Create a PR — inline editor for Base/Head/title/body, then `gh pr create` |
+| `n` (list)            | Create a PR — the review of the branch against its base opens first (popup closed); `p` there writes it (below) |
 | `Enter` / `l` (list)  | Detail (`gh pr view`)                             |
 | `a` (detail)          | Approve — body via the inline kludge-editor modal, then `gh pr review --approve --body-file` |
 | `c` (detail)          | Comment — body via the inline kludge-editor modal, then `gh pr comment --body-file` |
@@ -902,6 +904,44 @@ live in `lib.rs::handle_pr_key`, the data fetches in
 | `o` (detail)          | `gh pr view --web`                                |
 | `h` / `Backspace`     | Back (detail → list, threads → detail)            |
 | `q` / `Esc`           | Close                                             |
+
+**Creating a PR: the review first, `p` writes it.** `n` in the popup's
+list or in the PRs pane (`pr_start_range`) dispatches `GitOp::PrRange`
+(footer `PR: preparing <branch>...`); the worker runs
+`ops::pr::pr_range` (argv builders beside it, every `git` through
+`ops::run`): the head branch (`rev-parse --abbrev-ref HEAD`; `HEAD` ->
+`PR: HEAD is detached - check out a branch first`), the base
+(`symbolic-ref --short refs/remotes/origin/HEAD` minus `origin/`, else
+`main`), a best-effort `fetch -q origin <base>` (`GIT_TERMINAL_PROMPT=0`,
+15 s cap, its failure ignored - offline works), `base_ref` =
+`origin/<base>` when `rev-parse --verify --quiet` finds it else
+`<base>`, `merge-base <base_ref> HEAD`, `rev-parse HEAD`, the commits
+(`log --reverse --format=%h %s <mb>..HEAD`, oldest first; none ->
+`PR: nothing to create - <head> has no commits over <base_ref>`) and the
+`diff --stat` summary line. `GitOutcome::PrRange(Ok)` closes the popup
+and opens `ReviewTarget::Range { base: merge_base, head: head_sha, pr:
+None }` with `ReviewUi::pr_create` set (`PrCreate { base_branch,
+base_ref, head_branch, commits }`; `R` keeps it - `open_review` carries
+it with the folds when the target id is the same); the stat line is the
+review's first message. `p` (`Cmd::CreatePr`) -> `pr_start_create_from`:
+`.git/KLUDGE_PR_CREATE.md` from `pr_create_review_template` (`# Merging
+into:`, `# From branch:`, `# Commits:` and one `#   <sha> <subject>` per
+commit - `parse_pr_create_meta` ignores those, the `#` strip drops them),
+the body modal (drawn and keyed above the review) and the LLM draft
+(`spawn_pr_create_draft`, as before). `:q!` returns to the review
+(`PR create aborted` in its footer). `:wq` -> `finalize_pr_action` ->
+`gh pr create --title --body-file --head --base`; success closes the
+review, the URL goes on the footer and the PR pane (and an open popup's
+list) refreshes; a failure stays on the review with gh's error in its
+footer. There is no other way to the create editor (the ship pipeline's
+PR step is its own). Tests: `ops::pr::tests::pr_range_argv` /
+`the_base_branch_falls_back_to_main`,
+`review::tests::p_writes_the_pr_from_the_review_of_one`,
+`pr_meta_tests::the_commit_lines_are_not_meta`,
+`ship_tests::a_pr_is_created_from_the_review_of_its_branch` (fake `gh`:
+nothing over `main`, the review title and files, `:q!`, the template,
+`:wq` -> `pr create ... --head feature --base main`, detached HEAD), and
+the glyph guard's `git:review-pr-create`.
 
 ## Blame view
 

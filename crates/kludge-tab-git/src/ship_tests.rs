@@ -691,6 +691,131 @@ fn review_writes_go_through_gh() {
     let _ = std::fs::remove_dir_all(&fx.root);
 }
 
+/// `n` (PRs pane or the `H` popup) opens the review of the branch
+/// against its base, titled with both branches and the commit count;
+/// `p` there writes the PR: the template lists the commits, `:wq` runs
+/// `gh pr create --head --base`, closes the review and puts the URL on
+/// the footer. A branch with nothing over its base and a detached HEAD
+/// say so and open no review.
+#[test]
+fn a_pr_is_created_from_the_review_of_its_branch() {
+    let Some(fx) = Fixture::new("prcreate") else {
+        return;
+    };
+    let mut t = fx.tab();
+    // The PR draft's agent is the in-process echo (no `pr_comment` role
+    // would fall back to an ollama on localhost).
+    let mut config = (*t.config).clone();
+    config.agents[0].roles.push("pr_comment".into());
+    t.config = Arc::new(config);
+    let footer = |t: &GitTab| t.last_status_msg.clone().unwrap_or_default();
+
+    // `feat` is `main`: nothing to create.
+    t.set_focus(Pane::Prs);
+    press(&mut t, 'n');
+    assert!(settle(&mut t));
+    assert!(t.review.is_none());
+    assert!(footer(&t).contains("nothing to create"), "{}", footer(&t));
+
+    // `feature`: two commits over `main`.
+    git(&fx.repo, &["checkout", "-q", "-b", "feature"]).expect("branch");
+    git(&fx.repo, &["commit", "-qam", "first subject"]).expect("commit");
+    std::fs::write(fx.repo.join("b.txt"), "b\n").unwrap();
+    git(&fx.repo, &["add", "b.txt"]).expect("add");
+    git(&fx.repo, &["commit", "-qm", "second subject"]).expect("commit");
+    t.dispatch(GitOp::Refresh);
+    assert!(settle(&mut t));
+
+    press(&mut t, 'H');
+    assert!(wait(&mut t, |t| t
+        .prs
+        .as_ref()
+        .is_some_and(|p| matches!(p.mode, PrMode::List))));
+    press(&mut t, 'n');
+    assert!(wait(&mut t, |t| t
+        .review
+        .as_ref()
+        .is_some_and(|u| u.phase == review::Phase::Ready)));
+    assert!(t.prs.is_none(), "the popup closed");
+    let ui = t.review.as_ref().unwrap();
+    assert!(
+        matches!(&ui.target, ReviewTarget::Range { base, pr: None, .. } if !base.is_empty()),
+        "{:?}",
+        ui.target
+    );
+    let files: Vec<String> = ui
+        .doc
+        .sections
+        .iter()
+        .map(|s| s.entry.path.clone())
+        .collect();
+    assert_eq!(files, ["a.txt", "b.txt"]);
+    let s = screen(&mut t);
+    assert!(s.contains("PR from feature into main (2 commits)"), "{s}");
+    assert!(
+        s.contains("p write the PR") || s.contains("p writes the PR"),
+        "{s}"
+    );
+
+    // `p` then `:q!`: back on the review, nothing created.
+    press(&mut t, 'p');
+    assert!(t.body_modal.is_some());
+    assert!(wait(&mut t, drafted), "the first PR draft");
+    ex(&mut t, ":q!");
+    assert!(t.body_modal.is_none());
+    let ui = t.review.as_ref().expect("still on the review");
+    assert_eq!(ui.message.as_deref(), Some("PR create aborted"));
+    assert!(!fx.log("gh.log").contains("pr create"));
+
+    // `p`: the editor, the template naming base, head and both commits.
+    press(&mut t, 'p');
+    let text = t.body_modal.as_ref().expect("the editor").buffer.text();
+    assert!(
+        text.starts_with("# Merging into: main\n# From branch:  feature\n# Commits:\n#   "),
+        "{text}"
+    );
+    let first = text.find(" first subject\n").expect("first subject");
+    let second = text.find(" second subject\n").expect("second subject");
+    assert!(first < second, "oldest first: {text}");
+    assert!(wait(&mut t, drafted), "the PR draft");
+    {
+        let m = t.body_modal.as_mut().unwrap();
+        let text = m.buffer.text();
+        let end = text.find("\n\n").expect("the preamble") + 2;
+        let new = format!("{}My PR title\n\nThe body.\n", &text[..end]);
+        let path = m.buffer.path.clone();
+        m.buffer.replace(path, new, None);
+    }
+    ex(&mut t, ":wq");
+    let create = fx
+        .log("gh.log")
+        .lines()
+        .find(|l| l.starts_with("pr create"))
+        .map(str::to_string)
+        .expect("gh pr create ran");
+    assert!(
+        create.starts_with("pr create --title My PR title --body-file ")
+            && create.ends_with(" --head feature --base main"),
+        "{create}"
+    );
+    assert_eq!(fx.log("gh.body").trim(), "The body.", "no # lines");
+    assert!(t.review.is_none(), "the review closed");
+    assert!(
+        footer(&t).contains("https://github.com/o/r/pull/9"),
+        "{}",
+        footer(&t)
+    );
+    assert!(settle(&mut t));
+
+    // A detached HEAD: said, no review.
+    git(&fx.repo, &["checkout", "-q", "--detach"]).expect("detach");
+    t.set_focus(Pane::Prs);
+    press(&mut t, 'n');
+    assert!(settle(&mut t));
+    assert!(t.review.is_none());
+    assert!(footer(&t).contains("HEAD is detached"), "{}", footer(&t));
+}
+
 fn screen_buf(t: &mut GitTab) -> ratatui::buffer::Buffer {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     term.draw(|f| t.render(f, f.area())).unwrap();

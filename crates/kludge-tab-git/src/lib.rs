@@ -897,6 +897,7 @@ impl GitTab {
                                 }
                             }
                         }
+                        GitOutcome::PrRange(r) => self.merge_pr_range(r),
                         GitOutcome::StashPane(list) => {
                             self.stash_pane = list;
                             clamp_cursor(&mut self.stash_cursor, self.stash_pane.len());
@@ -1348,6 +1349,12 @@ impl GitTab {
                         Ok(d) => GitOutcome::PrDetail(d),
                         Err(e) => GitOutcome::Error(e),
                     });
+                });
+            }
+            GitOp::PrRange => {
+                self.spawn_git(async move {
+                    let r = ops::pr::pr_range(&repo.path).await;
+                    let _ = tx.send(GitOutcome::PrRange(r));
                 });
             }
             GitOp::LoadPrDiff(number) => {
@@ -2046,30 +2053,69 @@ impl GitTab {
         );
     }
 
-    /// Open the inline body modal for `gh pr create`. Convention: first
-    /// non-blank line is the title, the rest is the body.
-    fn pr_start_create(&mut self) {
-        let Some(repo) = self.current_repo().cloned() else { return };
+    /// `n` in the PR popup / PRs pane: resolve the branch against its
+    /// base on the worker; the review of that range opens on the answer
+    /// (`merge_pr_range`) and `p` there writes the PR.
+    fn pr_start_range(&mut self) {
+        let head = self
+            .head_branch()
+            .map(|b| b.name)
+            .unwrap_or_else(|| "HEAD".into());
+        self.last_status_msg = Some(format!("PR: preparing {head}..."));
+        self.dispatch(GitOp::PrRange);
+    }
+
+    /// `GitOutcome::PrRange`: open the review of the PR-to-be (closing
+    /// the PR popup), or say why there is none.
+    fn merge_pr_range(&mut self, r: Result<ops::pr::PrRange, String>) {
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                self.last_status_msg = Some(e);
+                return;
+            }
+        };
+        self.close_prs();
+        self.open_review(
+            ReviewTarget::Range {
+                base: r.merge_base,
+                head: r.head_sha,
+                pr: None,
+            },
+            None,
+        );
+        if let Some(ui) = self.review.as_mut() {
+            ui.pr_create = Some(review::PrCreate {
+                base_branch: r.base_branch,
+                base_ref: r.base_ref,
+                head_branch: r.head_branch,
+                commits: r.commits,
+            });
+            if !r.stat.is_empty() {
+                ui.message = Some(format!("{} - p writes the PR", r.stat));
+            }
+            self.last_status_msg = None;
+        }
+    }
+
+    /// `p` in the review of a PR-to-be: the title / body editor for
+    /// `gh pr create`, its template naming the base, the head and the
+    /// commits. Convention: first non-blank line is the title, the rest
+    /// is the body.
+    fn pr_start_create_from(&mut self, base: String, head: String, commits: &[String]) {
+        let Some(repo) = self.current_repo().cloned() else {
+            return;
+        };
         let dotgit = repo.path.join(".git");
         if !dotgit.exists() {
-            self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
+            self.review_note(format!(".git not found under {}", repo.path.display()));
             return;
         }
-        let head: String = self
-            .branches
-            .iter()
-            .find(|b| b.current)
-            .map(|b| b.name.clone())
-            .unwrap_or_else(|| "(detached)".to_string());
-        let base = gitcmd::with_sync_child_env(self.ctx.child_env(), || {
-            gitcmd::detect_default_base(&repo.path)
-        })
-        .unwrap_or_else(|| "main".to_string());
-        let template = pr_create_template(&head, &base);
+        let template = pr_create_review_template(&head, &base, commits);
         let preamble = template.clone();
         let body_file = dotgit.join("KLUDGE_PR_CREATE.md");
         if let Err(e) = std::fs::write(&body_file, template) {
-            self.last_status_msg = Some(format!("write {}: {e}", body_file.display()));
+            self.review_note(format!("write {}: {e}", body_file.display()));
             return;
         }
         let action = PendingPrAction {
@@ -2080,7 +2126,7 @@ impl GitTab {
         };
         self.open_body_modal(
             body_file,
-            "PR | create".to_string(),
+            format!("PR | create | {head} into {base}"),
             BodyKind::Pr(action),
         );
         // LLM draft: title + body, with the Base/Head preamble preserved.
@@ -2180,7 +2226,7 @@ impl GitTab {
                 // it (skipping the immediate blank separator) is the body.
                 let title_idx = kept.iter().position(|l| !l.trim().is_empty());
                 let Some(title_idx) = title_idx else {
-                    self.last_status_msg = Some("PR create aborted (empty)".into());
+                    self.review_note("PR create aborted (empty)".into());
                     let _ = std::fs::remove_file(&action.body_file);
                     return;
                 };
@@ -2238,16 +2284,22 @@ impl GitTab {
                         }
                     }
                     PrActionKind::Create => {
-                        // Refresh the PR list so the new PR shows up.
+                        // The review it was written from is done; the
+                        // PR pane (and the popup, when open) shows it.
+                        if self.review.as_ref().is_some_and(|u| u.pr_create.is_some()) {
+                            self.review = None;
+                        }
+                        self.refresh_pr_pane(&repo, true);
                         if let Some(ui) = self.prs.as_mut() {
                             ui.mode = PrMode::Loading;
+                            self.dispatch(GitOp::PrList);
                         }
-                        self.dispatch(GitOp::PrList);
                     }
                     PrActionKind::Reply => unreachable!("Reply returns early"),
                 }
             }
-            Err(e) => self.last_status_msg = Some(e),
+            // Over the review a PR is created from, when it is open.
+            Err(e) => self.review_note(e),
         }
         let _ = std::fs::remove_file(&action.body_file);
     }
@@ -3147,6 +3199,8 @@ impl GitTab {
             ui.diff_width = old.diff_width;
             if old.target.id() == target.id() {
                 ui.keep_folds = Some(old.fold_state());
+                // `R` on the review of a PR-to-be keeps it one.
+                ui.pr_create = old.pr_create.clone();
             }
         }
         let cached = self
@@ -3378,6 +3432,11 @@ impl GitTab {
                 self.start_inline_comment(&repo, anchor, suggestion)
             }
             ReviewCmd::Submit(event) => self.start_review_submit(&repo, event),
+            ReviewCmd::CreatePr => {
+                if let Some(p) = self.review.as_ref().and_then(|u| u.pr_create.clone()) {
+                    self.pr_start_create_from(p.base_branch, p.head_branch, &p.commits);
+                }
+            }
             ReviewCmd::Discard { file, patch, what } => {
                 let prompt = PendingConfirm::ReviewDiscard { file, patch, what };
                 if let Some(ui) = self.review.as_mut() {
@@ -3978,6 +4037,10 @@ impl GitTab {
                 }
                 KeyCode::Char('m') => {
                     self.open_pr_merge();
+                    true
+                }
+                KeyCode::Char('n') => {
+                    self.pr_start_range();
                     true
                 }
                 _ => false,
@@ -4642,6 +4705,17 @@ fn pr_body_template(kind: PrActionKind, detail: &PrDetail) -> String {
 /// kept for back-compat with anyone who memorised the old form.)
 fn pr_create_template(head: &str, base: &str) -> String {
     format!("# Merging into: {base}\n# From branch:  {head}\n\n")
+}
+
+/// [`pr_create_template`] for `p` in the review of a PR-to-be: the
+/// commits it carries follow as `#` lines (stripped from the body).
+fn pr_create_review_template(head: &str, base: &str, commits: &[String]) -> String {
+    let mut t = format!("# Merging into: {base}\n# From branch:  {head}\n# Commits:\n");
+    for c in commits {
+        t.push_str(&format!("#   {c}\n"));
+    }
+    t.push('\n');
+    t
 }
 
 /// Read the original PR-create file *before* `#`-stripping and pull
@@ -5314,7 +5388,7 @@ impl Tab for GitTab {
                 PrMode::List => vec![
                     ("j/k", "select"),
                     ("Enter", "view"),
-                    ("n", "new (gh pr create)"),
+                    ("n", "new PR: review the branch, p writes it"),
                     ("o", "open in browser"),
                     ("R", "refresh"),
                     ("q/Esc", "close"),
@@ -5550,7 +5624,7 @@ impl Tab for GitTab {
                 title: "Git tab - pull requests (requires `gh`)",
                 bindings: vec![
                     ("H", "Open the PR popup (`gh pr list`)"),
-                    ("n (in list)", "Create a PR - inline editor for Base / Head / title / body, then `gh pr create`. Edit `# Base:` / `# Head:` lines to retarget."),
+                    ("n (in list)", "Create a PR - the review of the branch against its base opens first; `p` there opens the title / body editor (base, head and the commits as `#` lines), then `gh pr create`. Edit `# Merging into:` / `# From branch:` to retarget."),
                     ("Enter (in list)", "View detail (`gh pr view`)"),
                     ("a (in detail)", "Approve - inline kludge editor for the body"),
                     ("c (in detail)", "Comment - inline kludge editor for the body"),
@@ -6247,7 +6321,8 @@ impl GitTab {
                     PrActionKind::Create => "PR create".to_string(),
                     PrActionKind::Reply => format!("PR #{} reply", action.number),
                 };
-                self.last_status_msg = Some(format!("{label} aborted"));
+                // A create returns to its review, which says so.
+                self.review_note(format!("{label} aborted"));
             }
             BodyKind::ShipCommit { msg_path, .. } => {
                 let _ = std::fs::remove_file(&msg_path);
@@ -6376,7 +6451,7 @@ impl GitTab {
                     ui.mode = PrMode::Loading;
                     self.dispatch(GitOp::PrList);
                 }
-                KeyCode::Char('n') => self.pr_start_create(),
+                KeyCode::Char('n') => self.pr_start_range(),
                 KeyCode::Enter | KeyCode::Char('l') => self.pr_open_selected(),
                 KeyCode::Char('o') => {
                     if let Some(n) = ui.list.get(ui.cursor).map(|p| p.number) {
@@ -10224,6 +10299,27 @@ mod pr_meta_tests {
         assert_eq!(
             parse_pr_create_meta(raw),
             (Some("develop".into()), Some("feature/x".into()))
+        );
+    }
+
+    #[test]
+    fn the_commit_lines_are_not_meta() {
+        let raw = super::pr_create_review_template(
+            "feature/x",
+            "main",
+            &[
+                "abc1234 Base: nope".into(),
+                "def5678 From branch: nope".into(),
+            ],
+        );
+        assert_eq!(
+            raw,
+            "# Merging into: main\n# From branch:  feature/x\n# Commits:\n\
+             #   abc1234 Base: nope\n#   def5678 From branch: nope\n\n"
+        );
+        assert_eq!(
+            parse_pr_create_meta(&format!("{raw}title\n")),
+            (Some("main".into()), Some("feature/x".into()))
         );
     }
 }

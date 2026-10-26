@@ -203,6 +203,9 @@ pub enum GitOp {
     },
     PrList,
     PrView(u64),
+    /// `n` (PR popup / PRs pane): resolve the current branch against its
+    /// base (`ops::pr::pr_range`) -> `GitOutcome::PrRange`.
+    PrRange,
     /// Fetch a PR's cumulative diff via `gh pr diff <n>` and route it
     /// through `GitOutcome::Diff` so the Diff pane renders it (folding
     /// + scrolling for free). Used by `D` in the PR detail view.
@@ -365,6 +368,8 @@ pub enum GitOutcome {
     },
     /// Open PRs for the default view's PR pane (`gh pr list --json`).
     PrPane(Result<Vec<Pr>, String>),
+    /// `PrRange`'s answer: the review a new PR is written from opens on it.
+    PrRange(Result<crate::ops::pr::PrRange, String>),
     /// `git stash list` for the always-visible Stashes pane.
     StashPane(Vec<Stash>),
     /// `(ahead, behind)` of the current branch vs its upstream.

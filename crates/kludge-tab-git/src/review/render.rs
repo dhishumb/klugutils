@@ -65,7 +65,7 @@ fn title_line(ui: &ReviewUi) -> Line<'static> {
         .count();
     Line::from(vec![
         Span::styled(
-            format!(" review: {} ", ui.target.label()),
+            format!(" review: {} ", ui.label()),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::LightMagenta)
@@ -142,6 +142,15 @@ fn footer_hints(ui: &ReviewUi) -> &'static str {
         Some('[') => "[: f previous file",
         _ if ui.focus == Focus::List && ui.pr().is_some() => {
             "j/k file  Enter/l open  v viewed  A/R/C submit review  q close"
+        }
+        _ if ui.focus == Focus::List && ui.pr_create.is_some() => {
+            "j/k file  Enter/l open  p write the PR  v viewed  c collapse  q close"
+        }
+        _ if ui.pr_create.is_some() && ui.doc.split() => {
+            "j/k  J/K hunk  ]f/[f file  p write the PR  zc/zo fold  x context  m viewed  o open  v/V y copy  / search  h/l scroll  t unified  q close"
+        }
+        _ if ui.pr_create.is_some() => {
+            "j/k w/b/e  J/K hunk  ]f/[f file  p write the PR  zc/zo fold  x more context  m viewed  o open  v/V y copy  / search  t split  h list  q close"
         }
         _ if ui.focus == Focus::List && ui.target.worktree_staged().is_some() => {
             "j/k file  Enter/l open  s/u stage file  +/U stage all  v viewed  c collapse  q close"
@@ -418,7 +427,7 @@ fn render_list(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
 
 fn render_diff(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
     let focused = ui.focus == Focus::Diff;
-    let block = pane(format!(" {} ", ui.target.label()), focused);
+    let block = pane(format!(" {} ", ui.label()), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

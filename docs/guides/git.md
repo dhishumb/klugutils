@@ -190,7 +190,8 @@ it as the tab's repo. `R` reloads either list, `q` / `Esc` closes.
 Besides `Enter` (review) and `o` (browser): `c` checks the PR's branch
 out (`gh pr checkout <n>`); `m` merges it - pick merge / squash /
 rebase, then type the PR number to confirm (`gh pr merge <n>
---merge|--squash|--rebase`).
+--merge|--squash|--rebase`); `n` creates a PR from the current branch
+(see [Creating a PR](#creating-a-pr)).
 
 ### Custom commands
 
@@ -244,6 +245,7 @@ in the Editor.
 | a staged-only Status file | HEAD vs index |
 | a Log commit | the commit against its first parent |
 | a PR | the merge base against the PR head (`git fetch origin pull/<n>/head` if the head isn't local) |
+| `n` in the PRs pane or the PR popup | the PR you are about to create: your branch against its base (see [Creating a PR](#creating-a-pr)) |
 | a stash | the stash against its base commit |
 
 The left column lists the files by name: the status letter, the file
@@ -321,6 +323,7 @@ viewed marks, search — works the same either way.
 | `h` / `l` | File list / diff; in split, scroll both halves sideways (`h` at the left edge goes to the list) |
 | `j` / `k`, `Enter`, `m`, `c` (file list) | Move, jump to the file (expanding it), toggle viewed, collapse |
 | `R` | Re-list and re-diff (each file keeps its collapsed / expanded state) |
+| `p` | In the review of a PR you are creating (`n`): write it |
 | `q` / `Esc` | Close |
 
 Viewed marks are saved per repo and review (the PR number, the commit,
@@ -362,6 +365,33 @@ In the PR popup (`H`), the threads view (`t` in a PR's detail) gains
 `resolveReviewThread` / `unresolveReviewThread`); resolved threads are
 dimmed and tagged `[resolved]`. `o` opens the PR in the browser (`gh pr
 view --web`) from the list, the detail, the threads and the PRs pane.
+
+### Creating a PR
+
+`n` in the PRs pane (or in the PR popup's list, `H`) shows you what
+the PR will contain before you write it: kludge finds the base branch
+(the remote's default, else `main`), fetches it if it can (offline is
+fine), and opens the review of your branch against it, titled `PR from
+feature/x into main (3 commits)`, with the `git diff --stat` summary on
+the footer. Read it like any review - `]f`, `J`, `o`, `t`.
+
+`p` in that review writes the PR: the title / body editor opens with
+
+```
+# Merging into: main
+# From branch:  feature/x
+# Commits:
+#   abc1234 first subject
+#   def5678 second subject
+```
+
+and the drafting agent fills in a title and body below. The first line
+under the `#` lines is the title, the rest the body; the `#` lines are
+not sent (edit `# Merging into:` / `# From branch:` to retarget). `:wq`
+runs `gh pr create`: the review closes, the PR's URL is on the status
+line and the PRs pane lists it. `:q!` goes back to the review, nothing
+created. A branch with no commits over its base, or a detached HEAD,
+says so instead of opening a review.
 
 ## Ship pipeline
 

@@ -5098,6 +5098,41 @@ mod glyph_guard_tests {
             ));
             press(&mut app, KeyCode::Char('q'), NONE);
 
+            // The review of a PR-to-be (`n` in the PRs pane): HEAD on
+            // `feature`, one commit over `main`, set up by moving refs
+            // only (index and work tree untouched) and put back after.
+            let refs = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            };
+            assert!(
+                refs(&["branch", "feature"])
+                    && refs(&["symbolic-ref", "HEAD", "refs/heads/feature"])
+                    && refs(&["update-ref", "refs/heads/main", "HEAD~1"])
+            );
+            press(&mut app, KeyCode::Char('O'), NONE);
+            press(&mut app, KeyCode::Char('n'), NONE);
+            let buf = settle(&mut app, 5, |t| {
+                t.contains("PR from feature into main (1 commit)") && t.contains("notes.txt")
+            });
+            assert!(
+                screen_text(&buf).contains("PR from feature into main (1 commit)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:review-pr-create".into(), buf));
+            press(&mut app, KeyCode::Char('q'), NONE);
+            assert!(
+                refs(&["update-ref", "refs/heads/main", "refs/heads/feature"])
+                    && refs(&["symbolic-ref", "HEAD", "refs/heads/main"])
+                    && refs(&["branch", "-D", "feature"])
+            );
+            press(&mut app, KeyCode::Char('L'), NONE);
+
             // The push popup (no upstream yet: `-u` preselected).
             press(&mut app, KeyCode::Char('P'), NONE);
             out.push((
@@ -7153,6 +7188,7 @@ mod glyph_guard_tests {
             "git:review-visual",
             "git:review-commit",
             "git:review-collapsed",
+            "git:review-pr-create",
             "git:review-worktree-split@160x50",
             "git:review-commit-split@160x50",
             "git:review-split-fallback@100x30",

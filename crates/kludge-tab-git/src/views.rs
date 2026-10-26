@@ -156,6 +156,10 @@ pub(crate) const PR_PANE_KEYS: &[(&str, &str)] = &[
         "merge the PR: merge / squash / rebase popup, then type its number (gh pr merge)",
     ),
     ("o", "open the PR in the browser (gh pr view --web)"),
+    (
+        "n",
+        "create a PR: the review of this branch against its base opens; p there writes it (gh pr create)",
+    ),
     ("H", "PR popup (create / approve / comment)"),
     ("R", "refresh (gh pr list)"),
     ("P/p", "push / pull popup"),
@@ -171,7 +175,7 @@ const STATUS_OWN: &str = "aAyo";
 const BRANCHES_OWN: &str = "ndDRmbfuywM";
 const LOG_OWN: &str = "gGrcyY/fMCVvtTZBbs";
 const STASHES_OWN: &str = "napdr";
-const PRS_OWN: &str = "ocm";
+const PRS_OWN: &str = "ocmn";
 
 /// The panes a command with `needs` is live in.
 pub(crate) fn live_panes(needs: Needs) -> Vec<Pane> {

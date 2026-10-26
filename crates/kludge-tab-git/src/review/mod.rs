@@ -43,6 +43,17 @@ pub struct PrRef {
     pub head_oid: String,
 }
 
+/// The PR a `Range` review is the preview of (`n` in the PR popup /
+/// PRs pane): `p` writes it from these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrCreate {
+    pub base_branch: String,
+    pub base_ref: String,
+    pub head_branch: String,
+    /// `abc1234 subject`, oldest first.
+    pub commits: Vec<String>,
+}
+
 /// What a review shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewTarget {
@@ -150,6 +161,9 @@ pub enum Cmd {
     SaveViewed,
     /// Re-list and re-diff everything.
     Reload,
+    /// `p` in a review with `pr_create`: write the PR (title / body
+    /// editor, then `gh pr create`).
+    CreatePr,
     /// `c` / `s` in a PR review: write a new inline comment on `anchor`
     /// (`suggestion`: the new-side lines to prefill a suggestion fence).
     Comment {
@@ -222,6 +236,9 @@ pub struct ReviewUi {
     /// `(section, side, 1-based line)` of every draft's last line, so a
     /// row looks its marker up without walking the drafts.
     draft_rows: HashSet<(usize, CSide, u32)>,
+    /// Set when this review previews a PR to create: the title names it
+    /// and `p` writes it.
+    pub pr_create: Option<PrCreate>,
 }
 
 impl ReviewUi {
@@ -260,7 +277,30 @@ impl ReviewUi {
             split_room: 0,
             drafts: Vec::new(),
             draft_rows: HashSet::new(),
+            pr_create: None,
         }
+    }
+
+    /// The title label: `PR from <head> into <base> (N commits)` for a
+    /// PR to create, else the target's.
+    pub fn label(&self) -> String {
+        match &self.pr_create {
+            Some(p) => {
+                let n = p.commits.len();
+                format!(
+                    "PR from {} into {} ({n} commit{})",
+                    p.head_branch,
+                    p.base_branch,
+                    if n == 1 { "" } else { "s" }
+                )
+            }
+            None => self.target.label(),
+        }
+    }
+
+    /// `p` in a review that previews a PR to create.
+    fn create_pr_key(&self, code: KeyCode) -> Option<Cmd> {
+        (self.pr_create.is_some() && code == KeyCode::Char('p')).then_some(Cmd::CreatePr)
     }
 
     /// The PR a review of one was opened on.
@@ -1217,7 +1257,7 @@ impl ReviewUi {
 
     fn list_key(&mut self, code: KeyCode) -> Vec<Cmd> {
         let n = self.doc.sections.len();
-        if let Some(cmd) = self.submit_key(code) {
+        if let Some(cmd) = self.submit_key(code).or_else(|| self.create_pr_key(code)) {
             return vec![cmd];
         }
         match code {
@@ -1344,7 +1384,7 @@ impl ReviewUi {
             return match code {
                 KeyCode::Char('q') | KeyCode::Esc => vec![Cmd::Close],
                 KeyCode::Char('R') => vec![Cmd::Reload],
-                _ => Vec::new(),
+                _ => self.create_pr_key(code).into_iter().collect(),
             };
         }
         if let Some(p) = self.pending.take() {
@@ -1356,7 +1396,7 @@ impl ReviewUi {
             return Vec::new();
         }
         if !self.keys.is_pending() {
-            if let Some(cmd) = self.submit_key(code) {
+            if let Some(cmd) = self.submit_key(code).or_else(|| self.create_pr_key(code)) {
                 return vec![cmd];
             }
             if self.pr().is_some() {
@@ -1653,6 +1693,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "A / R / C (PR)",
         "Submit the review: approve / request changes / comment (the drafts go with it)",
+    ),
+    (
+        "p (new PR)",
+        "Write the PR this review previews (n in the PR popup / PRs pane): title / body editor, then gh pr create",
     ),
     ("q / Esc", "Close the review"),
 ];
@@ -2160,6 +2204,27 @@ mod tests {
     }
 
     /// `ready()`, but a review of PR #7 (head `h`).
+    /// `p` writes the PR only in the review of a PR-to-be, from either
+    /// column; the title names the branches and the commit count.
+    #[test]
+    fn p_writes_the_pr_from_the_review_of_one() {
+        let mut ui = ready();
+        assert!(keys(&mut ui, "p").is_empty(), "inert in another review");
+        assert_eq!(ui.label(), "unstaged changes");
+        ui.pr_create = Some(PrCreate {
+            base_branch: "main".into(),
+            base_ref: "origin/main".into(),
+            head_branch: "feature".into(),
+            commits: vec!["abc1234 one".into(), "def5678 two".into()],
+        });
+        assert_eq!(ui.label(), "PR from feature into main (2 commits)");
+        assert_eq!(keys(&mut ui, "p"), vec![Cmd::CreatePr]);
+        ui.focus = Focus::List;
+        assert_eq!(keys(&mut ui, "p"), vec![Cmd::CreatePr]);
+        ui.pr_create.as_mut().unwrap().commits.truncate(1);
+        assert_eq!(ui.label(), "PR from feature into main (1 commit)");
+    }
+
     fn ready_pr() -> ReviewUi {
         let mut ui = ready();
         ui.target = ReviewTarget::Range {
