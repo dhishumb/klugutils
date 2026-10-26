@@ -41,6 +41,8 @@ for arg in "$@"; do
 done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# gh cannot infer the repository from a tar-synced tree (no git remote), so name it.
+GH_REPO="dhishumb/ermine"
 cd "$REPO_ROOT"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -162,14 +164,14 @@ if [[ "$UPLOAD" == "1" ]]; then
         exit 3
     fi
     TAG="v$VERSION"
-    if ! gh release view "$TAG" >/dev/null 2>&1; then
+    if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
         warn "no GitHub release for $TAG; create one first (docs/RELEASING.md step 6)"
         exit 3
     fi
     info "uploading to ${TAG}..."
     UPLOAD_ARGS=( "$TARBALL" )
     [[ -f "$SHA_FILE" ]] && UPLOAD_ARGS+=( "$SHA_FILE" )
-    if gh release upload "$TAG" "${UPLOAD_ARGS[@]}" --clobber; then
+    if gh release upload "$TAG" --repo "$GH_REPO" "${UPLOAD_ARGS[@]}" --clobber; then
         ok "uploaded to https://github.com/dhishumb/ermine/releases/tag/$TAG"
     else
         exit 3

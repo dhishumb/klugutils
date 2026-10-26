@@ -8,6 +8,12 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/release.sh --upload` reported "no GitHub release" on the Linux box, where the
+  tree is synced with tar and has no git remote for `gh` to infer the repository from; the
+  script now names `dhishumb/ermine` explicitly. The 0.7.0 Linux tarball was uploaded by hand.
+
 ## [0.7.0] — 2026-10-26
 
 Hints. First item of milestone 2 (qutebrowser parity).
