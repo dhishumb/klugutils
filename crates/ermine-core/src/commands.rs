@@ -39,7 +39,7 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("bind", "Bind a key to a command.")
-            .arg(ArgSpec::flag("mode", 'm', "The mode to bind the key in (default: `normal`). See `:help bindings.commands` for the available modes."))
+            .arg(ArgSpec::option("mode", Some('m'), "The mode to bind the key in (default: `normal`). See `:help bindings.commands` for the available modes."))
             .arg(ArgSpec::flag("default", 'd', "If given, restore a default binding."))
             .arg(ArgSpec::optional("key", "The keychain to bind. Examples of valid keychains are `gC`, `<Ctrl-X>` or `<Ctrl-C>a`."))
             .arg(ArgSpec::optional("command", "The command to execute, with optional args."))
@@ -211,9 +211,9 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("config-cycle", "Cycle an option between multiple values.")
-            .arg(ArgSpec::flag(
+            .arg(ArgSpec::option(
                 "pattern",
-                'u',
+                Some('u'),
                 "The link:configuring{outfilesuffix}#patterns[URL pattern] to use.",
             ))
             .arg(ArgSpec::flag(
@@ -323,9 +323,9 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("config-unset", "Unset an option.")
-            .arg(ArgSpec::flag(
+            .arg(ArgSpec::option(
                 "pattern",
-                'u',
+                Some('u'),
                 "The link:configuring{outfilesuffix}#patterns[URL pattern] to use.",
             ))
             .arg(ArgSpec::flag(
@@ -504,7 +504,7 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("hint", "Start hinting.")
-            .arg(ArgSpec::flag("mode", 'm', "The hinting mode to use. "))
+            .arg(ArgSpec::option("mode", Some('m'), "The hinting mode to use. "))
             .arg(ArgSpec::flag("add-history", 'a', "Whether to add the spawned or yanked link to the browsing history."))
             .arg(ArgSpec::flag("rapid", 'r', "Whether to do rapid hinting. With rapid hinting, the hint mode isn't left after a hint is followed, so you can easily"))
             .arg(ArgSpec::flag("first", 'f', "Click the first hinted element without prompting."))
@@ -868,9 +868,9 @@ pub fn builtin_commands() -> CommandRegistry {
                 'p',
                 "Print the value after setting.",
             ))
-            .arg(ArgSpec::flag(
+            .arg(ArgSpec::option(
                 "pattern",
-                'u',
+                Some('u'),
                 "The link:configuring{outfilesuffix}#patterns[URL pattern] to use.",
             ))
             .arg(ArgSpec::optional("option", "The name of the option."))
@@ -1000,7 +1000,7 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("unbind", "Unbind a keychain.")
-            .arg(ArgSpec::flag("mode", 'm', "The mode to unbind the key in (default: `normal`). See `:help bindings.commands` for the available modes."))
+            .arg(ArgSpec::option("mode", Some('m'), "The mode to unbind the key in (default: `normal`). See `:help bindings.commands` for the available modes."))
             .arg(ArgSpec::positional("key", "The keychain to unbind. See the help for `:bind` for the correct syntax for keychains.")),
     );
     r.register(

@@ -5,9 +5,12 @@
 
 pub mod command;
 pub mod commands;
+pub mod config;
 pub mod defaults;
 pub mod keyparser;
 pub mod keys;
 pub mod modeman;
 pub mod runner;
+pub mod settings;
 pub mod split;
+pub mod urlmatch;

@@ -6,7 +6,7 @@ members = ["crates/*"]
 # Single source of truth for the release version: every crate inherits it
 # (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
 # see docs/RELEASING.md.
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["vikram <vikramgupta2@gmail.com>"]
@@ -27,6 +27,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 url = "2"
+toml = "0.9"
 arboard = "3"
 ermine-core = { path = "crates/ermine-core" }
 objc2 = "0.6"

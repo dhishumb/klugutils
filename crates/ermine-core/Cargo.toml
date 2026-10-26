@@ -7,3 +7,6 @@ description = "Engine-agnostic core of Ermine: key sequences, modal input, comma
 
 [dependencies]
 tracing.workspace = true
+toml.workspace = true
+serde_json.workspace = true
+url.workspace = true

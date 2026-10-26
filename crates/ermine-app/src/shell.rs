@@ -9,10 +9,13 @@ use crate::{UserEvent, keymap, send, ui};
 use cef::*;
 use ermine_core::command::{CommandError, CommandRegistry, ParserConfig};
 use ermine_core::commands::builtin_commands;
+use ermine_core::config::{Config, Scope, Value};
+use ermine_core::keyparser::ForwardUnboundKeys;
 use ermine_core::keyparser::InputConfig;
-use ermine_core::keys::{Key, KeyEvent as CoreKeyEvent, Modifiers, Platform};
+use ermine_core::keys::{Key, KeyEvent as CoreKeyEvent, KeySequence, Modifiers, Platform};
 use ermine_core::modeman::{KeyMode, ModeEvent, ModeManager};
 use ermine_core::runner::{self, Invocation};
+use ermine_core::urlmatch::UrlPattern;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -36,12 +39,8 @@ const CEF_ACTIVE_WINDOW: Duration = Duration::from_secs(1);
 pub const TABBAR_H: f32 = 26.0;
 pub const STATUSBAR_H: f32 = 22.0;
 
-/// `zoom.levels` default.
-const ZOOM_LEVELS: &[u32] = &[
-    25, 33, 50, 67, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
-];
-const START_PAGE: &str = "https://start.duckduckgo.com/";
-const SEARCH_ENGINE: &str = "https://duckduckgo.com/?q={}";
+/// Used when `url.start_pages` is empty or invalid.
+const FALLBACK_PAGE: &str = "https://start.duckduckgo.com/";
 
 /// Debug counters, reported every 5 s at debug level (`RUST_LOG=debug`).
 struct Stats {
@@ -235,19 +234,114 @@ pub struct Core {
     pub modeman: ModeManager,
     pub registry: CommandRegistry,
     pub parser_config: ParserConfig,
+    pub config: Config,
+    /// Problems found while loading config files, shown once the window exists.
+    pub config_warnings: Vec<String>,
 }
 
 impl Core {
     fn new() -> Self {
+        let mut core = Self {
+            modeman: ModeManager::new(InputConfig::with_defaults()),
+            registry: builtin_commands(),
+            parser_config: ParserConfig::default(),
+            config: Config::new(),
+            config_warnings: Vec::new(),
+        };
+        core.load_config_files(None);
+        core
+    }
+
+    /// Read `config.toml` then `autoconfig.toml` from the home directory (or one explicit
+    /// file) into a fresh `Config`, keeping warnings for the statusbar.
+    fn load_config_files(&mut self, only: Option<&std::path::Path>) {
+        let dir = crate::ermine_dir();
+        let files: Vec<std::path::PathBuf> = match only {
+            Some(p) => vec![p.to_path_buf()],
+            None => vec![dir.join("config.toml"), dir.join("autoconfig.toml")],
+        };
+        let mut config = Config::new();
+        let mut warnings = Vec::new();
+        for path in files {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            let scope = if file_name(&path) == "autoconfig.toml" || only.is_some() {
+                Scope::Auto
+            } else {
+                Scope::File
+            };
+            match config.load_toml(&text, scope) {
+                Ok(w) => {
+                    warnings.extend(w.into_iter().map(|w| format!("{}: {w}", file_name(&path))))
+                }
+                Err(e) => warnings.push(format!("{}: {e}", file_name(&path))),
+            }
+            tracing::info!("loaded {}", path.display());
+        }
+        self.config = config;
+        self.config_warnings = warnings;
+        self.apply_config();
+    }
+
+    /// Push the input-related settings into the key parser and the command parser.
+    fn apply_config(&mut self) {
+        let cfg = &self.config;
         let mut input = InputConfig::with_defaults();
         // CEF reports Cmd and Ctrl distinctly; the Qt-era macOS swap must not be applied.
         input.platform = Platform::Other;
-        Self {
-            modeman: ModeManager::new(input),
-            registry: builtin_commands(),
-            parser_config: ParserConfig::default(),
+        input.match_counts = cfg.get_bool("input.match_counts");
+        input.partial_timeout = cfg.get_int("input.partial_timeout").max(0) as u64;
+        input.forward_unbound_keys = match cfg.get_string("input.forward_unbound_keys").as_str() {
+            "all" => ForwardUnboundKeys::All,
+            "none" => ForwardUnboundKeys::None,
+            _ => ForwardUnboundKeys::Auto,
+        };
+        if let Value::Dict(mappings) = cfg.get("bindings.key_mappings") {
+            input.key_mappings.clear();
+            for (from, to) in mappings {
+                match (
+                    KeySequence::parse(&from),
+                    KeySequence::parse(to.as_str().unwrap_or("")),
+                ) {
+                    (Ok(a), Ok(b)) => {
+                        input.key_mappings.insert(a, b);
+                    }
+                    _ => tracing::warn!("bindings.key_mappings: invalid mapping {from} -> {to}"),
+                }
+            }
         }
+        for (mode, key, command) in cfg.user_bindings() {
+            match KeySequence::parse(&key) {
+                Ok(seq) => input.bind(&mode, seq, &command),
+                Err(e) => tracing::warn!("bindings.commands.{mode}: {key}: {e}"),
+            }
+        }
+        self.modeman.set_config(input);
+        self.parser_config.aliases = match cfg.get("aliases") {
+            Value::Dict(d) => d
+                .into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k, v.to_string())))
+                .collect(),
+            _ => Default::default(),
+        };
+        self.parser_config.use_best_match = cfg.get_bool("completion.use_best_match");
     }
+}
+
+fn scope_of(temp: bool) -> Scope {
+    if temp { Scope::Temp } else { Scope::Auto }
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// One tab: a CEF browser in its own native child view. Only the current tab's view is
@@ -263,6 +357,8 @@ pub struct Tab {
     /// `close_browser` was called: the native view may be detached or gone, so it must not be
     /// shown, laid out or focused again; the tab leaves the list on `on_before_close`.
     closing: bool,
+    /// Input mode the tab was in when it was switched away from (`tabs.mode_on_change`).
+    saved_mode: Option<KeyMode>,
 }
 
 pub struct Shell {
@@ -419,6 +515,7 @@ impl Shell {
                         if is_loading
                             && self.current_id() == Some(id)
                             && self.core.modeman.mode == KeyMode::Insert
+                            && self.core.config.get_bool("input.insert_mode.leave_on_load")
                         {
                             // input.insert_mode.leave_on_load
                             let _ = self
@@ -570,8 +667,12 @@ impl Shell {
         let url = urls
             .into_iter()
             .next()
-            .unwrap_or_else(|| START_PAGE.to_string());
-        if self.open_tab(&fuzzy_url(&url), false, 0) {
+            .map(|u| self.fuzzy_url(&u))
+            .unwrap_or_else(|| self.start_page());
+        if self.open_tab(&url, false, 0) {
+            for w in std::mem::take(&mut self.core.config_warnings) {
+                self.error(w);
+            }
             for cmd in commands {
                 self.run_command_line(&cmd[1..], None);
             }
@@ -594,7 +695,7 @@ impl Shell {
         // uses it too (Chrome style would add Chrome's own dialogs and focus handling).
         window_info.runtime_style = RuntimeStyle::ALLOY;
         let mut client = ErmineClient::new();
-        let settings = BrowserSettings::default();
+        let settings = self.browser_settings_for(url);
         let cef_url = CefString::from(url);
         let Some(browser) = browser_host_create_browser_sync(
             Some(&window_info),
@@ -610,6 +711,12 @@ impl Shell {
         let id = browser.identifier();
         let host = browser.host();
         tracing::info!(id, url, background, elapsed = ?self.started.elapsed(), "tab opened");
+        if let Some(h) = &host {
+            let zoom = self.zoom_default();
+            if zoom != 100 {
+                h.set_zoom_level((zoom as f64 / 100.0).ln() / 1.2f64.ln());
+            }
+        }
         let tab = Tab {
             browser,
             id,
@@ -619,6 +726,7 @@ impl Shell {
             pinned: false,
             muted: false,
             closing: false,
+            saved_mode: None,
         };
         let idx = position.min(self.tabs.len());
         self.tabs.insert(idx, tab);
@@ -651,14 +759,26 @@ impl Shell {
                 platform::set_child_visible(h.window_handle(), false);
             }
         }
+        let old = self.current;
         self.current = idx;
         if let Some(h) = self.host() {
             platform::set_child_visible(h.window_handle(), true);
         }
         self.relayout();
         let mode = self.core.modeman.mode;
-        if mode.is_input_mode() {
+        let policy = self.core.config.get_string("tabs.mode_on_change");
+        if policy != "persist" && mode.is_input_mode() {
+            if let Some(t) = self.tabs.get_mut(old) {
+                t.saved_mode = Some(mode);
+            }
             let _ = self.core.modeman.leave(mode, "tab changed", true);
+            self.process_mode_events();
+        }
+        if policy == "restore"
+            && let Some(saved) = self.tabs.get_mut(idx).and_then(|t| t.saved_mode.take())
+            && saved.is_input_mode()
+        {
+            self.core.modeman.enter(saved, "tab changed", true);
             self.process_mode_events();
         }
         self.editable_focused = false;
@@ -679,8 +799,22 @@ impl Shell {
             return false;
         }
         if self.tabs.len() == 1 && !self.quitting {
-            // tabs.last_close = ignore
-            self.info("Not closing the last tab (tabs.last_close = ignore)".into());
+            match self.core.config.get_string("tabs.last_close").as_str() {
+                "close" => {
+                    self.quit();
+                    return true;
+                }
+                "blank" => self.navigate("about:blank"),
+                "startpage" => {
+                    let url = self.start_page();
+                    self.navigate(&url);
+                }
+                "default-page" => {
+                    let url = self.default_page();
+                    self.navigate(&url);
+                }
+                _ => self.info("Not closing the last tab (tabs.last_close = ignore)".into()),
+            }
             return false;
         }
         if let Some(h) = tab.browser.host() {
@@ -714,9 +848,15 @@ impl Shell {
         if idx < self.current {
             self.current -= 1;
         } else if idx == self.current {
-            let prefer_prev = std::mem::take(&mut self.select_prev_on_close);
+            let policy = self.core.config.get_string("tabs.select_on_remove");
+            let flip = std::mem::take(&mut self.select_prev_on_close);
+            let prefer_prev = (policy == "prev") != flip;
             self.current = usize::MAX; // nothing to hide: the old view is gone
-            if let Some(new) = self.pick_neighbour(idx, prefer_prev) {
+            let last_used = (policy == "last-used" && !flip)
+                .then_some(self.last_tab)
+                .flatten()
+                .and_then(|id| self.tabs.iter().position(|t| t.id == id && !t.closing));
+            if let Some(new) = last_used.or_else(|| self.pick_neighbour(idx, prefer_prev)) {
                 self.switch_to(new);
             }
         }
@@ -855,7 +995,11 @@ impl Shell {
         }
         // input.insert_mode.auto_enter: entering an editable element switches to insert mode.
         let editable = cef_ev.focus_on_editable_field != 0;
-        if editable && !self.editable_focused && self.core.modeman.mode == KeyMode::Normal {
+        if editable
+            && !self.editable_focused
+            && self.core.modeman.mode == KeyMode::Normal
+            && self.core.config.get_bool("input.insert_mode.auto_enter")
+        {
             self.core
                 .modeman
                 .enter(KeyMode::Insert, "editable element focused", true);
@@ -996,6 +1140,7 @@ impl Shell {
     }
 
     pub fn run_command_line(&mut self, text: &str, count: Option<usize>) {
+        tracing::debug!(count, "command line: {text}");
         let mode = self.core.modeman.mode;
         let (url, title) = (self.state.url.clone(), self.state.title.clone());
         let parsed = runner::run(
@@ -1050,24 +1195,26 @@ impl Shell {
         match inv.name.as_str() {
             "nop" => {}
             "open" => {
-                let target = match args.pos(0) {
-                    Some(u) => u.to_string(),
-                    None => START_PAGE.to_string(),
+                let mut url = match args.pos(0) {
+                    Some(u) => self.fuzzy_url(u),
+                    None => self.default_page(),
                 };
-                let mut url = fuzzy_url(&target);
                 if args.flag("secure") {
                     url = url.replacen("http://", "https://", 1);
                 }
                 if args.flag("window") || args.flag("private") {
                     self.error("open: windows and private windows are not implemented yet".into());
                 } else if args.flag("tab") || args.flag("bg") || args.flag("related") {
-                    // tabs.new_position.related = next
-                    self.open_tab(&url, args.flag("bg"), self.current + 1);
+                    let pos = self.new_tab_index(args.flag("related"));
+                    self.open_tab(&url, args.flag("bg"), pos);
                 } else {
                     self.navigate(&url);
                 }
             }
-            "home" => self.navigate(START_PAGE),
+            "home" => {
+                let url = self.start_page();
+                self.navigate(&url);
+            }
             "back" => self.eval_js(&format!("history.go(-{n})")),
             "forward" => self.eval_js(&format!("history.go({n})")),
             "reload" => {
@@ -1317,7 +1464,8 @@ impl Shell {
                     self.error("tab-clone --window: windows are not implemented yet".into());
                 } else {
                     let url = self.state.url.clone();
-                    self.open_tab(&url, args.flag("bg"), self.current + 1);
+                    let pos = self.new_tab_index(true);
+                    self.open_tab(&url, args.flag("bg"), pos);
                 }
             }
             "tab-pin" => {
@@ -1355,8 +1503,158 @@ impl Shell {
                         self.error("Nothing to undo!".into());
                     } else {
                         let url = self.closed_urls.remove(self.closed_urls.len() - depth);
-                        self.open_tab(&url, false, self.current + 1);
+                        let pos = self.new_tab_index(true);
+                        self.open_tab(&url, false, pos);
                     }
+                }
+            }
+            "set" => self.cmd_set(
+                args.pos(0),
+                args.pos(1),
+                args.flag("temp"),
+                args.flag("print"),
+                args.value("pattern"),
+            ),
+            "bind" => {
+                let mode = args.value("mode").unwrap_or("normal").to_string();
+                match (args.pos(0), args.pos(1)) {
+                    (None, _) => {
+                        self.error("bind: key required (:bind [-m mode] key [command])".into())
+                    }
+                    (Some(key), None) if args.flag("default") => {
+                        if self.core.config.restore_binding(&mode, key) {
+                            self.core.apply_config();
+                            self.persist_config();
+                        }
+                        self.info(format!(
+                            "{key} restored to its default binding in {mode} mode"
+                        ));
+                    }
+                    (Some(key), None) => {
+                        let msg = match KeySequence::parse(key) {
+                            Ok(seq) => match self
+                                .core
+                                .modeman
+                                .config()
+                                .bindings_for(&mode)
+                                .find(|(k, _)| **k == seq)
+                            {
+                                Some((_, cmd)) => {
+                                    format!("{key} is bound to '{cmd}' in {mode} mode")
+                                }
+                                None => format!("{key} is unbound in {mode} mode"),
+                            },
+                            Err(e) => format!("Invalid key: {e}"),
+                        };
+                        self.info(msg);
+                    }
+                    (Some(key), Some(command)) => {
+                        if let Err(e) = KeySequence::parse(key) {
+                            return self.error(format!("bind: invalid key {key}: {e}"));
+                        }
+                        if !self
+                            .core
+                            .registry
+                            .names()
+                            .any(|n| n == command.split_whitespace().next().unwrap_or(""))
+                            && !self
+                                .core
+                                .parser_config
+                                .aliases
+                                .contains_key(command.split_whitespace().next().unwrap_or(""))
+                        {
+                            return self.error(format!("bind: no such command: {command}"));
+                        }
+                        self.core
+                            .config
+                            .bind(&mode, key, Some(command), Scope::Auto);
+                        self.core.apply_config();
+                        self.persist_config();
+                    }
+                }
+            }
+            "unbind" => {
+                let mode = args.value("mode").unwrap_or("normal").to_string();
+                let key = args.pos(0).unwrap_or("").to_string();
+                if let Err(e) = KeySequence::parse(&key) {
+                    return self.error(format!("unbind: invalid key {key}: {e}"));
+                }
+                self.core.config.bind(&mode, &key, None, Scope::Auto);
+                self.core.apply_config();
+                self.persist_config();
+            }
+            "config-cycle" => {
+                let Some(option) = args.pos(0).map(str::to_string) else {
+                    return self.error("config-cycle: option required".into());
+                };
+                let mut values: Vec<String> = args.rest(1).to_vec();
+                if values.is_empty() {
+                    values = vec!["true".into(), "false".into()];
+                }
+                let pattern = match self.parse_pattern(args.value("pattern")) {
+                    Ok(p) => p,
+                    Err(e) => return self.error(e),
+                };
+                let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+                match self.core.config.cycle(
+                    &option,
+                    &refs,
+                    pattern.as_ref(),
+                    scope_of(args.flag("temp")),
+                ) {
+                    Ok(v) => {
+                        self.after_config_change(args.flag("temp"));
+                        if args.flag("print") {
+                            self.info(format!("{option} = {v}"));
+                        }
+                    }
+                    Err(e) => self.error(e.to_string()),
+                }
+            }
+            "config-unset" => {
+                let Some(option) = args.pos(0).map(str::to_string) else {
+                    return self.error("config-unset: option required".into());
+                };
+                let pattern = match self.parse_pattern(args.value("pattern")) {
+                    Ok(p) => p,
+                    Err(e) => return self.error(e),
+                };
+                if ermine_core::config::spec(&option).is_none() {
+                    return self.error(format!("No option '{option}'"));
+                }
+                self.core
+                    .config
+                    .unset(&option, pattern.as_ref(), scope_of(args.flag("temp")));
+                self.after_config_change(args.flag("temp"));
+            }
+            "config-source" => {
+                let file = args.pos(0).map(|f| {
+                    std::path::PathBuf::from(f.replacen(
+                        "~/",
+                        &format!("{}/", std::env::var("HOME").unwrap_or_default()),
+                        1,
+                    ))
+                });
+                self.core.load_config_files(file.as_deref());
+                let warnings = std::mem::take(&mut self.core.config_warnings);
+                if warnings.is_empty() {
+                    self.info("Config loaded".into());
+                } else {
+                    for w in warnings {
+                        self.error(w);
+                    }
+                }
+            }
+            "config-diff" => {
+                let changed: Vec<String> = ermine_core::settings::SETTINGS
+                    .iter()
+                    .filter(|s| self.core.config.is_customized(s.name))
+                    .map(|s| format!("{} = {}", s.name, self.core.config.get(s.name)))
+                    .collect();
+                if changed.is_empty() {
+                    self.info("No customized options".into());
+                } else {
+                    self.info(changed.join("; "));
                 }
             }
             "tab-give" | "tab-take" => {
@@ -1374,8 +1672,15 @@ impl Shell {
         if len == 0 {
             return;
         }
-        let new = (self.current as i64 + delta).rem_euclid(len) as usize;
-        self.switch_to(new);
+        let raw = self.current as i64 + delta;
+        let new = if self.core.config.get_bool("tabs.wrap") {
+            raw.rem_euclid(len)
+        } else if !(0..len).contains(&raw) {
+            return self.error(if delta > 0 { "Last tab" } else { "First tab" }.into());
+        } else {
+            raw
+        };
+        self.switch_to(new as usize);
     }
 
     /// `tab-focus`: 1-based index (negative from the end), `last`, or `tab-next` when absent.
@@ -1449,7 +1754,12 @@ impl Shell {
         let new = match index {
             Some("+") | Some("-") => {
                 let delta = count.unwrap_or(1) as i64 * if index == Some("+") { 1 } else { -1 };
-                (self.current as i64 + delta).rem_euclid(len as i64) as usize
+                let raw = self.current as i64 + delta;
+                if self.core.config.get_bool("tabs.wrap") {
+                    raw.rem_euclid(len as i64) as usize
+                } else {
+                    raw.clamp(0, len as i64 - 1) as usize
+                }
             }
             _ => {
                 let abs = match (count, index) {
@@ -1477,21 +1787,240 @@ impl Shell {
         self.request_redraw();
     }
 
+    // --- settings ---------------------------------------------------------------------------
+
+    /// `:set`: show, toggle or set an option, optionally per URL pattern or temporarily.
+    fn cmd_set(
+        &mut self,
+        option: Option<&str>,
+        value: Option<&str>,
+        temp: bool,
+        print: bool,
+        pattern: Option<&str>,
+    ) {
+        let Some(option) = option else {
+            return self.error("set: usage :set [-t] [-u pattern] option [value]".into());
+        };
+        let pattern = match self.parse_pattern(pattern) {
+            Ok(p) => p,
+            Err(e) => return self.error(e),
+        };
+        let show = |s: &Self, name: &str| -> String {
+            let v = match &pattern {
+                Some(p) => s.core.config.get_pattern(name, p),
+                None => s.core.config.get(name),
+            };
+            format!("{name} = {v}")
+        };
+        if let Some(name) = option.strip_suffix('?') {
+            if ermine_core::config::spec(name).is_none() {
+                return self.error(format!("No option '{name}'"));
+            }
+            let msg = show(self, name);
+            return self.info(msg);
+        }
+        if let Some(name) = option.strip_suffix('!') {
+            let current = self.core.config.get(name);
+            let Some(b) = current.as_bool() else {
+                return self.error(format!("set: {name} is not a boolean (or no such option)"));
+            };
+            match self
+                .core
+                .config
+                .set(name, Value::Bool(!b), pattern.as_ref(), scope_of(temp))
+            {
+                Ok(()) => self.after_config_change(temp),
+                Err(e) => return self.error(e.to_string()),
+            }
+            let msg = show(self, name);
+            return self.info(msg);
+        }
+        let Some(value) = value else {
+            if ermine_core::config::spec(option).is_none() {
+                return self.error(format!("No option '{option}'"));
+            }
+            let msg = show(self, option);
+            return self.info(msg);
+        };
+        match self
+            .core
+            .config
+            .set_str(option, value, pattern.as_ref(), scope_of(temp))
+        {
+            Ok(_) => {
+                self.after_config_change(temp);
+                if print {
+                    let msg = show(self, option);
+                    self.info(msg);
+                }
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn parse_pattern(&self, text: Option<&str>) -> Result<Option<UrlPattern>, String> {
+        match text {
+            None => Ok(None),
+            Some(t) => UrlPattern::parse(t).map(Some),
+        }
+    }
+
+    /// Re-apply the parts of the config the shell caches, and persist unless temporary.
+    fn after_config_change(&mut self, temp: bool) {
+        self.core.apply_config();
+        if !temp {
+            self.persist_config();
+        }
+        self.request_redraw();
+    }
+
+    /// Write `autoconfig.toml` (the persistent `:set`/`:bind` overrides).
+    fn persist_config(&mut self) {
+        let dir = crate::ermine_dir();
+        let path = dir.join("autoconfig.toml");
+        let text = self.core.config.persistent_toml();
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
+            self.error(format!("Could not write {}: {e}", path.display()));
+        }
+    }
+
+    fn start_page(&self) -> String {
+        self.core
+            .config
+            .get_str_list("url.start_pages")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| FALLBACK_PAGE.to_string())
+    }
+
+    fn default_page(&self) -> String {
+        let p = self.core.config.get_string("url.default_page");
+        if p.is_empty() {
+            "about:blank".into()
+        } else {
+            p
+        }
+    }
+
+    fn zoom_default(&self) -> u32 {
+        match self.core.config.get("zoom.default") {
+            Value::Str(s) => s.trim_end_matches('%').parse().unwrap_or(100),
+            Value::Int(i) => i.max(1) as u32,
+            _ => 100,
+        }
+    }
+
+    fn zoom_levels(&self) -> Vec<u32> {
+        let mut levels: Vec<u32> = match self.core.config.get("zoom.levels") {
+            Value::List(l) => l
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => s.trim_end_matches('%').parse().ok(),
+                    Value::Int(i) => Some(*i as u32),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if levels.is_empty() {
+            levels = vec![
+                25, 33, 50, 67, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
+            ];
+        }
+        levels.sort_unstable();
+        levels
+    }
+
+    /// Where a new tab goes (`tabs.new_position.related` / `.unrelated`).
+    fn new_tab_index(&self, related: bool) -> usize {
+        let key = if related {
+            "tabs.new_position.related"
+        } else {
+            "tabs.new_position.unrelated"
+        };
+        match self.core.config.get_string(key).as_str() {
+            "prev" => self.current,
+            "first" => 0,
+            "last" => self.tabs.len(),
+            _ => (self.current + 1).min(self.tabs.len()),
+        }
+    }
+
+    /// Per-site content settings applied when a tab's browser is created.
+    fn browser_settings_for(&self, url: &str) -> BrowserSettings {
+        let state = |name: &str| -> State {
+            match self.core.config.get_for(name, Some(url)).as_bool() {
+                Some(true) => State::ENABLED,
+                Some(false) => State::DISABLED,
+                None => State::DEFAULT,
+            }
+        };
+        BrowserSettings {
+            javascript: state("content.javascript.enabled"),
+            image_loading: state("content.images"),
+            local_storage: state("content.local_storage"),
+            ..Default::default()
+        }
+    }
+
+    /// qutebrowser's URL fuzzing: `engine term` and bare terms go to `url.searchengines`
+    /// (per `url.auto_search`), paths become file URLs, host-looking input gets `http://`.
+    fn fuzzy_url(&self, input: &str) -> String {
+        let input = input.trim();
+        if input.contains("://")
+            || input.starts_with("about:")
+            || input.starts_with("data:")
+            || input.starts_with("view-source:")
+            || input.starts_with("chrome:")
+            || input.starts_with("ermine:")
+        {
+            return input.to_string();
+        }
+        if input.starts_with('/') || input.starts_with("~/") {
+            return format!(
+                "file://{}",
+                input.replacen(
+                    "~/",
+                    &format!("{}/", std::env::var("HOME").unwrap_or_default()),
+                    1
+                )
+            );
+        }
+        let engines = self.core.config.get("url.searchengines");
+        let auto_search = self.core.config.get_string("url.auto_search");
+        let (engine, term) = match input.split_once(char::is_whitespace) {
+            Some((e, rest)) if engines.get(e).is_some() => (e.to_string(), rest.trim().to_string()),
+            _ => ("DEFAULT".to_string(), input.to_string()),
+        };
+        let is_url_like = input == "localhost"
+            || input.starts_with("localhost:")
+            || (input.contains('.') && !input.contains(' '));
+        if engine == "DEFAULT" && (is_url_like || auto_search == "never") {
+            return format!("http://{input}");
+        }
+        let template = engines
+            .get(&engine)
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://duckduckgo.com/?q={}");
+        template.replace("{}", &urlencode(&term))
+    }
+
     fn zoom(&mut self, name: &str, level_arg: Option<&str>, count: Option<usize>) {
         let Some(host) = self.host() else { return };
+        let levels = self.zoom_levels();
         let current = (1.2f64.powf(host.zoom_level()) * 100.0).round() as u32;
         let target = match name {
-            "zoom-in" => ZOOM_LEVELS
+            "zoom-in" => levels
                 .iter()
                 .copied()
                 .find(|l| *l > current)
-                .unwrap_or(*ZOOM_LEVELS.last().unwrap()),
-            "zoom-out" => ZOOM_LEVELS
+                .unwrap_or(*levels.last().unwrap()),
+            "zoom-out" => levels
                 .iter()
                 .rev()
                 .copied()
                 .find(|l| *l < current)
-                .unwrap_or(ZOOM_LEVELS[0]),
+                .unwrap_or(levels[0]),
             _ => match (
                 count,
                 level_arg.map(|s| s.trim_end_matches('%').parse::<u32>()),
@@ -1591,36 +2120,6 @@ impl Shell {
 
 fn js_string(s: &str) -> String {
     format!("{:?}", s)
-}
-
-/// qutebrowser's `url.auto_search = naive` behaviour, with DuckDuckGo as the engine.
-pub fn fuzzy_url(input: &str) -> String {
-    let input = input.trim();
-    if input.contains("://")
-        || input.starts_with("about:")
-        || input.starts_with("data:")
-        || input.starts_with("view-source:")
-        || input.starts_with("chrome:")
-        || input.starts_with("ermine:")
-    {
-        input.to_string()
-    } else if input.starts_with('/') || input.starts_with("~/") {
-        format!(
-            "file://{}",
-            input.replacen(
-                "~/",
-                &format!("{}/", std::env::var("HOME").unwrap_or_default()),
-                1
-            )
-        )
-    } else if input == "localhost"
-        || input.starts_with("localhost:")
-        || (input.contains('.') && !input.contains(' '))
-    {
-        format!("http://{input}")
-    } else {
-        SEARCH_ENGINE.replace("{}", &urlencode(input))
-    }
 }
 
 fn urlencode(s: &str) -> String {

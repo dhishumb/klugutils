@@ -8,6 +8,49 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-10-26
+
+Configuration. `~/.ermine/config.toml` with qutebrowser's setting names, `:set`, `:bind` and
+friends, per-site overrides, and the settings that already exist in the shell honoured.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.3.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to configure: with no `config.toml`
+everything behaves as before.
+
+### Added
+
+- **All 354 qutebrowser settings**, generated from its `configdata.yml` (names, types, allowed
+  values, bounds, defaults) into `ermine-core`, with typed validation: `:set tabs.position
+  sideways` is refused with the allowed values, `:set zoom.default abc%` likewise.
+- **`~/.ermine/config.toml`.** Dotted keys (`"content.javascript.enabled" = false`) or nested
+  tables (`[tabs.new_position] related = "last"`); dict settings as tables
+  (`[url.searchengines] gh = "https://github.com/search?q={}"`); bindings as
+  `[bindings.normal] ",t" = "tab-next"`; per-site overrides as `[[pattern]]` tables with a
+  `match` (Chromium match patterns: `*://*.corp.example.com/*`); `startup = [...]` reserved
+  for the scripting milestone. Unknown keys and bad values are reported in the statusbar at
+  start, the rest of the file still applies.
+- **Commands:** `:set [-t] [-u pattern] [-p] option [value]`, `:set option?`, `:set option!`,
+  `:bind [-m mode] [-d] key [command]`, `:unbind [-m mode] key`, `:config-cycle`,
+  `:config-unset`, `:config-source [file]`, `:config-diff`. Non-temporary changes go to
+  `~/.ermine/autoconfig.toml`, which is loaded after `config.toml` on the next start, exactly
+  like qutebrowser's `autoconfig.yml`; values from `config.toml` are never written back.
+- **Settings now honoured:** `bindings.commands`, `bindings.key_mappings`, `aliases`,
+  `input.partial_timeout`, `input.forward_unbound_keys`, `input.match_counts`,
+  `input.insert_mode.auto_enter`, `input.insert_mode.leave_on_load`, `tabs.wrap`,
+  `tabs.select_on_remove`, `tabs.new_position.related` / `.unrelated`, `tabs.last_close`,
+  `tabs.mode_on_change`, `url.start_pages`, `url.default_page`, `url.searchengines` (with
+  `engine term` on the command line), `url.auto_search`, `zoom.default`, `zoom.levels`,
+  `completion.use_best_match`, and per site at tab creation `content.javascript.enabled`,
+  `content.images`, `content.local_storage`.
+
+### Changed
+
+- `:open -t` places the tab per `tabs.new_position.unrelated` (last, as in qutebrowser); `-r`
+  makes it related (next to the current tab). Clones and `undo` are related.
+
+
 ## [0.2.0] — 2026-10-26
 
 Tabs. Each tab is its own Chromium browser in a native child view; switching shows one and

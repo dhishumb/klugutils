@@ -1,0 +1,1192 @@
+//! Configuration values and the setting store (defaults, user overrides, per-pattern
+//! overrides). Setting names and types are qutebrowser's (`settings.rs`).
+
+use std::fmt;
+
+/// A configuration value. Mirrors TOML/YAML scalars and containers; `Null` is qutebrowser's
+/// `None` for settings with `none_ok`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<Value>),
+    Dict(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            Value::Float(f) if f.fract() == 0.0 => Some(*f as i64),
+            _ => None,
+        }
+    }
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Int(i) => Some(*i as f64),
+            Value::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(l) => Some(l),
+            _ => None,
+        }
+    }
+    pub fn as_dict(&self) -> Option<&[(String, Value)]> {
+        match self {
+            Value::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+    /// Dict lookup by key.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.as_dict()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+}
+
+impl fmt::Display for Value {
+    /// qutebrowser-style rendering, as `:set` shows it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => write!(f, "null"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int(i) => write!(f, "{i}"),
+            Value::Float(x) => write!(f, "{x}"),
+            Value::Str(s) => write!(f, "{s}"),
+            Value::List(l) => {
+                write!(f, "[")?;
+                for (i, v) in l.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    match v {
+                        Value::Str(s) => write!(f, "{s:?}")?,
+                        other => write!(f, "{other}")?,
+                    }
+                }
+                write!(f, "]")
+            }
+            Value::Dict(d) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in d.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    match v {
+                        Value::Str(s) => write!(f, "{k:?}: {s:?}")?,
+                        other => write!(f, "{k:?}: {other}")?,
+                    }
+                }
+                write!(f, "}}")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The setting store.
+
+use crate::settings::{SETTINGS, SettingSpec, default_value};
+use crate::urlmatch::UrlPattern;
+use std::collections::BTreeMap;
+
+pub fn spec(name: &str) -> Option<&'static SettingSpec> {
+    SETTINGS.iter().find(|s| s.name == name)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigError {
+    NoSuchSetting(String),
+    Invalid { name: String, msg: String },
+    NoPatternSupport(String),
+    Parse(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::NoSuchSetting(n) => write!(f, "No option '{n}'"),
+            ConfigError::Invalid { name, msg } => write!(f, "Invalid value for {name}: {msg}"),
+            ConfigError::NoPatternSupport(n) => {
+                write!(f, "{n} does not support URL patterns")
+            }
+            ConfigError::Parse(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Where a value came from, which decides what `persistent_toml` writes back: only `Auto`
+/// (`:set`, `:bind`) is written to `autoconfig.toml`; `File` is what the user keeps in
+/// `config.toml`; `Temp` lives until quit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    File,
+    Auto,
+    Temp,
+}
+
+/// Layered settings: defaults, `config.toml` values, `autoconfig.toml` values (`:set`),
+/// temporary overrides (`:set -t`), and per-URL-pattern overrides in the same layers.
+/// Lookup order is temp, auto, file, default. `generation` bumps on every change so the
+/// shell can re-apply what it caches.
+#[derive(Debug, Default, Clone)]
+pub struct Config {
+    file: BTreeMap<String, Value>,
+    auto: BTreeMap<String, Value>,
+    temp: BTreeMap<String, Value>,
+    patterns: Vec<(UrlPattern, Scope, BTreeMap<String, Value>)>,
+    /// `startup = [...]` from config.toml: commands to run once the first window exists.
+    pub startup: Vec<String>,
+    pub generation: u64,
+}
+
+impl Config {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The effective global value (temp, then `:set`, then config.toml, then default).
+    pub fn get(&self, name: &str) -> Value {
+        self.temp
+            .get(name)
+            .or_else(|| self.auto.get(name))
+            .or_else(|| self.file.get(name))
+            .cloned()
+            .or_else(|| default_value(name))
+            .unwrap_or(Value::Null)
+    }
+
+    /// The value in effect for `url`: the last matching pattern override wins, else `get`.
+    pub fn get_for(&self, name: &str, url: Option<&str>) -> Value {
+        if let Some(url) = url.and_then(|u| url::Url::parse(u).ok()) {
+            // Later patterns win within a layer; temp beats auto beats file.
+            for scope in [Scope::Temp, Scope::Auto, Scope::File] {
+                for (pat, sc, values) in self.patterns.iter().rev() {
+                    if *sc == scope
+                        && let Some(v) = values.get(name)
+                        && pat.matches(&url)
+                    {
+                        return v.clone();
+                    }
+                }
+            }
+        }
+        self.get(name)
+    }
+
+    /// The value explicitly set for exactly this pattern (any layer), else the global value.
+    pub fn get_pattern(&self, name: &str, pattern: &UrlPattern) -> Value {
+        for scope in [Scope::Temp, Scope::Auto, Scope::File] {
+            for (pat, sc, values) in self.patterns.iter().rev() {
+                if *sc == scope
+                    && pat == pattern
+                    && let Some(v) = values.get(name)
+                {
+                    return v.clone();
+                }
+            }
+        }
+        self.get(name)
+    }
+
+    pub fn get_bool(&self, name: &str) -> bool {
+        self.get(name).as_bool().unwrap_or(false)
+    }
+    pub fn get_int(&self, name: &str) -> i64 {
+        self.get(name).as_int().unwrap_or(0)
+    }
+    pub fn get_string(&self, name: &str) -> String {
+        self.get(name).as_str().unwrap_or("").to_string()
+    }
+    pub fn get_str_list(&self, name: &str) -> Vec<String> {
+        match self.get(name) {
+            Value::List(l) => l
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            Value::Str(s) => vec![s],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether a non-default value is set anywhere (global or pattern).
+    pub fn is_customized(&self, name: &str) -> bool {
+        self.file.contains_key(name)
+            || self.auto.contains_key(name)
+            || self.temp.contains_key(name)
+            || self.patterns.iter().any(|(_, _, v)| v.contains_key(name))
+    }
+
+    /// Set a validated value. `pattern` scopes it to matching URLs; `scope` says which layer
+    /// it lands in (only `Auto` is written back to `autoconfig.toml`).
+    pub fn set(
+        &mut self,
+        name: &str,
+        value: Value,
+        pattern: Option<&UrlPattern>,
+        scope: Scope,
+    ) -> Result<(), ConfigError> {
+        let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
+        // TOML has no null; `persistent_toml` writes qutebrowser's None as the string "null".
+        let value = match value {
+            Value::Str(s) if s == "null" && spec.none_ok => Value::Null,
+            other => other,
+        };
+        validate(spec, &value).map_err(|msg| ConfigError::Invalid {
+            name: name.into(),
+            msg,
+        })?;
+        match pattern {
+            Some(pat) => {
+                if !spec.supports_pattern {
+                    return Err(ConfigError::NoPatternSupport(name.into()));
+                }
+                match self
+                    .patterns
+                    .iter_mut()
+                    .find(|(p, sc, _)| p == pat && *sc == scope)
+                {
+                    Some((_, _, values)) => {
+                        values.insert(name.into(), value);
+                    }
+                    None => {
+                        let mut values = BTreeMap::new();
+                        values.insert(name.to_string(), value);
+                        self.patterns.push((pat.clone(), scope, values));
+                    }
+                }
+            }
+            None => {
+                let layer = match scope {
+                    Scope::File => &mut self.file,
+                    Scope::Auto => &mut self.auto,
+                    Scope::Temp => &mut self.temp,
+                };
+                layer.insert(name.into(), value);
+                if scope == Scope::Auto {
+                    // A persistent `:set` supersedes a lingering `:set -t`.
+                    self.temp.remove(name);
+                }
+            }
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Parse `text` the way `:set` does and set it. Returns the stored value.
+    pub fn set_str(
+        &mut self,
+        name: &str,
+        text: &str,
+        pattern: Option<&UrlPattern>,
+        scope: Scope,
+    ) -> Result<Value, ConfigError> {
+        let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
+        let value = parse_value(spec, text).map_err(|msg| ConfigError::Invalid {
+            name: name.into(),
+            msg,
+        })?;
+        self.set(name, value.clone(), pattern, scope)?;
+        Ok(value)
+    }
+
+    /// Remove runtime overrides (`:set`, `:set -t`) so the config.toml value or the default
+    /// applies again; config.toml values themselves are never touched (edit the file).
+    /// With `Scope::Temp` only the temporary override goes.
+    pub fn unset(&mut self, name: &str, pattern: Option<&UrlPattern>, scope: Scope) -> bool {
+        let mut removed = false;
+        let scopes: &[Scope] = if scope == Scope::Temp {
+            &[Scope::Temp]
+        } else {
+            &[Scope::Temp, Scope::Auto]
+        };
+        for sc in scopes {
+            removed |= match pattern {
+                Some(pat) => self
+                    .patterns
+                    .iter_mut()
+                    .find(|(p, s, _)| p == pat && s == sc)
+                    .is_some_and(|(_, _, v)| v.remove(name).is_some()),
+                None => match sc {
+                    Scope::Temp => self.temp.remove(name).is_some(),
+                    _ => self.auto.remove(name).is_some(),
+                },
+            };
+        }
+        self.patterns.retain(|(_, _, v)| !v.is_empty());
+        if removed {
+            self.generation += 1;
+        }
+        removed
+    }
+
+    /// `:config-cycle`: step to the next of `values` after the current one (wrapping).
+    pub fn cycle(
+        &mut self,
+        name: &str,
+        values: &[&str],
+        pattern: Option<&UrlPattern>,
+        scope: Scope,
+    ) -> Result<Value, ConfigError> {
+        let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
+        let parsed: Vec<Value> = values
+            .iter()
+            .map(|t| {
+                parse_value(spec, t).map_err(|msg| ConfigError::Invalid {
+                    name: name.into(),
+                    msg,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let current = self.get(name);
+        let idx = parsed.iter().position(|v| *v == current);
+        let next = match idx {
+            Some(i) => parsed[(i + 1) % parsed.len()].clone(),
+            None => parsed[0].clone(),
+        };
+        self.set(name, next.clone(), pattern, scope)?;
+        Ok(next)
+    }
+
+    /// Load a TOML document into `scope` (`File` for config.toml, `Auto` for
+    /// autoconfig.toml). Returns warnings for unknown keys and bad values; the rest of the
+    /// file is still applied.
+    pub fn load_toml(&mut self, text: &str, scope: Scope) -> Result<Vec<String>, ConfigError> {
+        let doc: toml::Table =
+            toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let mut warnings = Vec::new();
+        for (key, value) in doc {
+            match (key.as_str(), value) {
+                ("startup", toml::Value::Array(items)) => {
+                    self.startup = items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                }
+                ("startup", other) => {
+                    warnings.push(format!(
+                        "startup: expected a list, got {}",
+                        other.type_str()
+                    ));
+                }
+                ("pattern", toml::Value::Array(items)) => {
+                    for item in items {
+                        let Some(table) = item.as_table() else {
+                            warnings.push("pattern: expected a table".into());
+                            continue;
+                        };
+                        let Some(m) = table.get("match").and_then(|m| m.as_str()) else {
+                            warnings.push("pattern: missing `match`".into());
+                            continue;
+                        };
+                        let pat = match UrlPattern::parse(m) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warnings.push(format!("pattern {m:?}: {e}"));
+                                continue;
+                            }
+                        };
+                        let mut flat = Vec::new();
+                        for (k, v) in table {
+                            if k != "match" {
+                                flatten(k, v.clone(), &mut flat, &mut warnings);
+                            }
+                        }
+                        for (name, v) in flat {
+                            if let Err(e) = self.set(&name, v, Some(&pat), scope) {
+                                warnings.push(e.to_string());
+                            }
+                        }
+                    }
+                }
+                ("bindings", toml::Value::Table(modes)) => {
+                    // `[bindings.normal] "gg" = "scroll top"` is sugar for
+                    // bindings.commands; the real settings under `bindings.*` pass through.
+                    let layer = match scope {
+                        Scope::File => &self.file,
+                        Scope::Auto => &self.auto,
+                        Scope::Temp => &self.temp,
+                    };
+                    let mut commands = match layer.get("bindings.commands") {
+                        Some(Value::Dict(d)) => d.clone(),
+                        _ => Vec::new(),
+                    };
+                    for (mode, table) in modes {
+                        let full = format!("bindings.{mode}");
+                        if spec(&full).is_some() {
+                            let mut flat = Vec::new();
+                            flatten(&full, table, &mut flat, &mut warnings);
+                            for (name, v) in flat {
+                                if let Err(e) = self.set(&name, v, None, scope) {
+                                    warnings.push(e.to_string());
+                                }
+                            }
+                            continue;
+                        }
+                        let Some(keys) = table.as_table() else {
+                            warnings.push(format!("bindings.{mode}: expected a table"));
+                            continue;
+                        };
+                        let mut entries = match commands.iter().find(|(m, _)| m == &mode) {
+                            Some((_, Value::Dict(d))) => d.clone(),
+                            _ => Vec::new(),
+                        };
+                        for (key, cmd) in keys {
+                            let v = from_toml(cmd);
+                            match entries.iter_mut().find(|(k, _)| k == key) {
+                                Some(e) => e.1 = v,
+                                None => entries.push((key.clone(), v)),
+                            }
+                        }
+                        commands.retain(|(m, _)| m != &mode);
+                        commands.push((mode, Value::Dict(entries)));
+                    }
+                    if let Err(e) =
+                        self.set("bindings.commands", Value::Dict(commands), None, scope)
+                    {
+                        warnings.push(e.to_string());
+                    }
+                }
+                (key, value) => {
+                    let mut flat = Vec::new();
+                    flatten(key, value, &mut flat, &mut warnings);
+                    for (name, v) in flat {
+                        if let Err(e) = self.set(&name, v, None, scope) {
+                            warnings.push(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
+    /// The `:set`/`:bind` overrides as a TOML document (`autoconfig.toml`). config.toml
+    /// values and temporary ones are not included.
+    pub fn persistent_toml(&self) -> String {
+        let mut doc = toml::Table::new();
+        for (name, value) in &self.auto {
+            doc.insert(name.clone(), to_toml(value));
+        }
+        let auto_patterns: Vec<_> = self
+            .patterns
+            .iter()
+            .filter(|(_, sc, _)| *sc == Scope::Auto)
+            .collect();
+        if !auto_patterns.is_empty() {
+            let mut arr = Vec::new();
+            for (pat, _, values) in auto_patterns {
+                let mut t = toml::Table::new();
+                t.insert("match".into(), toml::Value::String(pat.to_string()));
+                for (name, value) in values {
+                    t.insert(name.clone(), to_toml(value));
+                }
+                arr.push(toml::Value::Table(t));
+            }
+            doc.insert("pattern".into(), toml::Value::Array(arr));
+        }
+        let mut out = String::from(
+            "# Written by Ermine for :set / :bind. Edit config.toml for settings you keep by hand.\n",
+        );
+        out.push_str(&toml::to_string(&doc).unwrap_or_default());
+        out
+    }
+
+    /// `bindings.commands` from every layer flattened to (mode, key, command) for the key
+    /// parser; `:bind` entries override config.toml ones for the same key.
+    pub fn user_bindings(&self) -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        for layer in [&self.file, &self.auto, &self.temp] {
+            if let Some(Value::Dict(modes)) = layer.get("bindings.commands") {
+                for (mode, keys) in modes {
+                    if let Value::Dict(keys) = keys {
+                        for (key, cmd) in keys {
+                            out.retain(|(m, k, _)| !(m == mode && k == key));
+                            // Null (or its TOML spelling "null") disables a default binding.
+                            let cmd = match cmd.as_str() {
+                                Some("null") | None => String::new(),
+                                Some(c) => c.to_string(),
+                            };
+                            out.push((mode.clone(), key.clone(), cmd));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `:bind --default`: drop the `:bind` entry so the default (or config.toml) binding
+    /// applies again.
+    pub fn restore_binding(&mut self, mode: &str, key: &str) -> bool {
+        let mut removed = false;
+        for layer in [&mut self.auto, &mut self.temp] {
+            if let Some(Value::Dict(modes)) = layer.get_mut("bindings.commands") {
+                for (m, keys) in modes.iter_mut() {
+                    if m == mode
+                        && let Value::Dict(entries) = keys
+                    {
+                        let before = entries.len();
+                        entries.retain(|(k, _)| k != key);
+                        removed |= entries.len() != before;
+                    }
+                }
+            }
+        }
+        if removed {
+            self.generation += 1;
+        }
+        removed
+    }
+
+    /// `:bind`: record a binding in `bindings.commands` (`:unbind` with `None`).
+    pub fn bind(&mut self, mode: &str, key: &str, command: Option<&str>, scope: Scope) {
+        let layer = match scope {
+            Scope::File => &self.file,
+            Scope::Auto => &self.auto,
+            Scope::Temp => &self.temp,
+        };
+        let mut modes = match layer.get("bindings.commands") {
+            Some(Value::Dict(d)) => d.clone(),
+            _ => Vec::new(),
+        };
+        let mut entries = match modes.iter().find(|(m, _)| m == mode) {
+            Some((_, Value::Dict(d))) => d.clone(),
+            _ => Vec::new(),
+        };
+        entries.retain(|(k, _)| k != key);
+        match command {
+            Some(cmd) => entries.push((key.to_string(), Value::Str(cmd.to_string()))),
+            // qutebrowser stores `None` to disable a default binding.
+            None => entries.push((key.to_string(), Value::Null)),
+        }
+        modes.retain(|(m, _)| m != mode);
+        modes.push((mode.to_string(), Value::Dict(entries)));
+        let _ = self.set("bindings.commands", Value::Dict(modes), None, scope);
+    }
+}
+
+/// Walk nested tables until a key path names a setting; that setting takes the remaining
+/// table as its (dict) value.
+fn flatten(
+    prefix: &str,
+    value: toml::Value,
+    out: &mut Vec<(String, Value)>,
+    warnings: &mut Vec<String>,
+) {
+    if spec(prefix).is_some() {
+        out.push((prefix.to_string(), from_toml(&value)));
+        return;
+    }
+    match value {
+        toml::Value::Table(t) => {
+            for (k, v) in t {
+                flatten(&format!("{prefix}.{k}"), v, out, warnings);
+            }
+        }
+        _ => warnings.push(format!("No option '{prefix}'")),
+    }
+}
+
+pub fn from_toml(v: &toml::Value) -> Value {
+    match v {
+        toml::Value::String(s) => Value::Str(s.clone()),
+        toml::Value::Integer(i) => Value::Int(*i),
+        toml::Value::Float(f) => Value::Float(*f),
+        toml::Value::Boolean(b) => Value::Bool(*b),
+        toml::Value::Datetime(d) => Value::Str(d.to_string()),
+        toml::Value::Array(a) => Value::List(a.iter().map(from_toml).collect()),
+        toml::Value::Table(t) => {
+            Value::Dict(t.iter().map(|(k, v)| (k.clone(), from_toml(v))).collect())
+        }
+    }
+}
+
+pub fn to_toml(v: &Value) -> toml::Value {
+    match v {
+        // TOML has no null; qutebrowser's None is written as the string "null" and read back.
+        Value::Null => toml::Value::String("null".into()),
+        Value::Bool(b) => toml::Value::Boolean(*b),
+        Value::Int(i) => toml::Value::Integer(*i),
+        Value::Float(f) => toml::Value::Float(*f),
+        Value::Str(s) => toml::Value::String(s.clone()),
+        Value::List(l) => toml::Value::Array(l.iter().map(to_toml).collect()),
+        Value::Dict(d) => {
+            toml::Value::Table(d.iter().map(|(k, v)| (k.clone(), to_toml(v))).collect())
+        }
+    }
+}
+
+fn from_json(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(Value::Int)
+            .unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(0.0))),
+        serde_json::Value::String(s) => Value::Str(s.clone()),
+        serde_json::Value::Array(a) => Value::List(a.iter().map(from_json).collect()),
+        serde_json::Value::Object(o) => {
+            Value::Dict(o.iter().map(|(k, v)| (k.clone(), from_json(v))).collect())
+        }
+    }
+}
+
+/// Which family a qutebrowser type name belongs to, for parsing and validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Bool,
+    BoolAsk,
+    Int,
+    Float,
+    Perc,
+    PercOrInt,
+    Str,
+    List,
+    ListOrValue,
+    FlagList,
+    Dict,
+    Padding,
+}
+
+fn family(spec: &SettingSpec) -> Family {
+    match spec.ty {
+        "Bool" => Family::Bool,
+        "BoolAsk" => Family::BoolAsk,
+        "Int" => Family::Int,
+        "Float" => Family::Float,
+        "Perc" => Family::Perc,
+        "PercOrInt" => Family::PercOrInt,
+        "List" | "ShellCommand" => Family::List,
+        "ListOrValue" => Family::ListOrValue,
+        "FlagList" => Family::FlagList,
+        "Dict" => Family::Dict,
+        "Padding" => Family::Padding,
+        // ConfirmQuit and friends are FlagList/Dict subclasses in qutebrowser; the default's
+        // shape says which.
+        _ => match default_value(spec.name) {
+            Some(Value::List(_)) => Family::FlagList,
+            Some(Value::Dict(_)) => Family::Dict,
+            _ => Family::Str,
+        },
+    }
+}
+
+/// Parse `:set`-style text for a setting: scalars as typed, lists/dicts as TOML or JSON.
+pub fn parse_value(spec: &SettingSpec, text: &str) -> Result<Value, String> {
+    let t = text.trim();
+    if spec.none_ok && (t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("null")) {
+        return Ok(Value::Null);
+    }
+    let value = match family(spec) {
+        Family::Bool => Value::Bool(parse_bool(t)?),
+        Family::BoolAsk => {
+            if t.eq_ignore_ascii_case("ask") {
+                Value::Str("ask".into())
+            } else {
+                Value::Bool(parse_bool(t)?)
+            }
+        }
+        Family::Int => Value::Int(t.parse().map_err(|_| format!("{t:?} is not an integer"))?),
+        Family::Float => Value::Float(t.parse().map_err(|_| format!("{t:?} is not a number"))?),
+        Family::Perc => {
+            if t.ends_with('%') {
+                Value::Str(t.to_string())
+            } else {
+                Value::Int(
+                    t.parse()
+                        .map_err(|_| format!("{t:?} is not a percentage"))?,
+                )
+            }
+        }
+        Family::PercOrInt => {
+            if t.ends_with('%') {
+                Value::Str(t.to_string())
+            } else {
+                Value::Int(
+                    t.parse()
+                        .map_err(|_| format!("{t:?} is not an integer or percentage"))?,
+                )
+            }
+        }
+        Family::Str => Value::Str(t.to_string()),
+        Family::List | Family::FlagList | Family::ListOrValue | Family::Dict | Family::Padding => {
+            if t.starts_with('[') || t.starts_with('{') {
+                parse_container(t)?
+            } else if family(spec) == Family::ListOrValue {
+                Value::Str(t.to_string())
+            } else if family(spec) == Family::Dict || family(spec) == Family::Padding {
+                return Err(format!("{t:?} is not a dict (use {{key = value}} or JSON)"));
+            } else {
+                // Bare comma-separated list of strings.
+                Value::List(
+                    t.split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::Str(s.to_string()))
+                        .collect(),
+                )
+            }
+        }
+    };
+    validate(spec, &value)?;
+    Ok(value)
+}
+
+fn parse_bool(t: &str) -> Result<bool, String> {
+    match t.to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" => Ok(false),
+        _ => Err(format!("{t:?} is not a boolean (true/false)")),
+    }
+}
+
+fn parse_container(t: &str) -> Result<Value, String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        return Ok(from_json(&v));
+    }
+    let doc = format!("v = {t}");
+    match toml::from_str::<toml::Table>(&doc) {
+        Ok(table) => Ok(from_toml(&table["v"])),
+        Err(e) => Err(format!("{t:?} is not valid JSON or TOML: {}", e.message())),
+    }
+}
+
+/// Type-check a value against its spec (type family, allowed values, bounds).
+pub fn validate(spec: &SettingSpec, value: &Value) -> Result<(), String> {
+    if value.is_null() {
+        return if spec.none_ok {
+            Ok(())
+        } else {
+            Err("null is not allowed here".into())
+        };
+    }
+    let check_num = |n: f64| -> Result<(), String> {
+        if let Some(min) = spec.min
+            && n < min
+        {
+            return Err(format!("{n} is below the minimum {min}"));
+        }
+        if let Some(max) = spec.max
+            && n > max
+        {
+            return Err(format!("{n} is above the maximum {max}"));
+        }
+        Ok(())
+    };
+    let check_valid = |s: &str| -> Result<(), String> {
+        if !spec.valid.is_empty() && !spec.valid.contains(&s) {
+            return Err(format!("{s:?} is not one of {}", spec.valid.join(", ")));
+        }
+        Ok(())
+    };
+    let check_elem = |v: &Value| -> Result<(), String> {
+        match (spec.elem, v) {
+            ("Int", Value::Int(i)) => check_num(*i as f64),
+            ("Int", other) => Err(format!("{other} is not an integer")),
+            ("Bool", Value::Bool(_)) => Ok(()),
+            ("Bool", other) => Err(format!("{other} is not a boolean")),
+            ("Float", v) => v
+                .as_float()
+                .map(|_| ())
+                .ok_or_else(|| format!("{v} is not a number")),
+            ("Perc", Value::Str(s)) if s.ends_with('%') => Ok(()),
+            ("Perc", Value::Int(i)) => check_num(*i as f64),
+            ("Perc", other) => Err(format!("{other} is not a percentage")),
+            (_, Value::Str(s)) => check_valid(s),
+            (_, Value::Dict(_)) | (_, Value::List(_)) => Ok(()),
+            (_, Value::Null) => Ok(()),
+            (_, other) => Err(format!("{other} is not a string")),
+        }
+    };
+    match family(spec) {
+        Family::Bool => value
+            .as_bool()
+            .map(|_| ())
+            .ok_or("expected true or false".into()),
+        Family::BoolAsk => match value {
+            Value::Bool(_) => Ok(()),
+            Value::Str(s) if s == "ask" => Ok(()),
+            _ => Err("expected true, false or ask".into()),
+        },
+        Family::Int => value
+            .as_int()
+            .ok_or("expected an integer".to_string())
+            .and_then(|i| check_num(i as f64)),
+        Family::Float => value
+            .as_float()
+            .ok_or("expected a number".to_string())
+            .and_then(check_num),
+        Family::Perc | Family::PercOrInt => match value {
+            Value::Str(s) if s.ends_with('%') => s[..s.len() - 1]
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("{s:?} is not a percentage"))
+                .and_then(check_num),
+            Value::Int(i) => check_num(*i as f64),
+            other => Err(format!("{other} is not a percentage")),
+        },
+        Family::Str => match value {
+            Value::Str(s) => check_valid(s),
+            other => Err(format!("expected a string, got {other}")),
+        },
+        Family::List | Family::FlagList => match value {
+            Value::List(items) => items.iter().try_for_each(check_elem),
+            other => Err(format!("expected a list, got {other}")),
+        },
+        Family::ListOrValue => match value {
+            Value::List(items) => items.iter().try_for_each(check_elem),
+            other => check_elem(other),
+        },
+        Family::Dict => match value {
+            Value::Dict(items) => items.iter().try_for_each(|(_, v)| check_elem(v)),
+            other => Err(format!("expected a dict, got {other}")),
+        },
+        Family::Padding => match value {
+            Value::Dict(items) => {
+                for side in ["top", "bottom", "left", "right"] {
+                    match items.iter().find(|(k, _)| k == side) {
+                        Some((_, Value::Int(i))) if *i >= 0 => {}
+                        _ => return Err(format!("padding needs a non-negative integer {side}")),
+                    }
+                }
+                Ok(())
+            }
+            other => Err(format!("expected a padding dict, got {other}")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_get() {
+        let c = Config::new();
+        assert_eq!(c.get("content.javascript.enabled"), Value::Bool(true));
+        assert_eq!(
+            c.get("tabs.new_position.related"),
+            Value::Str("next".into())
+        );
+        assert_eq!(c.get("no.such"), Value::Null);
+        assert!(c.get("url.searchengines").get("DEFAULT").is_some());
+    }
+
+    #[test]
+    fn every_default_validates() {
+        for spec in SETTINGS {
+            let v = default_value(spec.name).unwrap();
+            if let Err(e) = validate(spec, &v) {
+                panic!("{}: default {v} rejected: {e}", spec.name);
+            }
+        }
+    }
+
+    #[test]
+    fn set_str_types() {
+        let mut c = Config::new();
+        assert_eq!(
+            c.set_str("content.javascript.enabled", "off", None, Scope::Auto)
+                .unwrap(),
+            Value::Bool(false)
+        );
+        assert!(
+            c.set_str("content.javascript.enabled", "maybe", None, Scope::Auto)
+                .is_err()
+        );
+        assert_eq!(
+            c.set_str("zoom.default", "150%", None, Scope::Auto)
+                .unwrap(),
+            Value::Str("150%".into())
+        );
+        assert!(
+            c.set_str("zoom.default", "abc%", None, Scope::Auto)
+                .is_err()
+        );
+        assert!(
+            c.set_str("tabs.position", "sideways", None, Scope::Auto)
+                .is_err()
+        );
+        assert_eq!(
+            c.set_str("tabs.position", "left", None, Scope::Auto)
+                .unwrap(),
+            Value::Str("left".into())
+        );
+        assert_eq!(
+            c.set_str(
+                "url.start_pages",
+                "[\"https://a\", \"https://b\"]",
+                None,
+                Scope::Auto
+            )
+            .unwrap(),
+            Value::List(vec![
+                Value::Str("https://a".into()),
+                Value::Str("https://b".into())
+            ])
+        );
+        assert_eq!(
+            c.get_str_list("url.start_pages"),
+            vec!["https://a", "https://b"]
+        );
+        assert!(
+            c.set_str("zoom.levels", "[\"10%\", 5]", None, Scope::Auto)
+                .is_ok()
+        );
+        assert!(
+            c.set_str("zoom.levels", "[\"x\"]", None, Scope::Auto)
+                .is_err()
+        );
+        assert!(
+            c.set_str("input.partial_timeout", "abc", None, Scope::Auto)
+                .is_err()
+        );
+        assert_eq!(
+            c.set_str("input.partial_timeout", "0", None, Scope::Auto)
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert!(c.set_str("nope.nope", "1", None, Scope::Auto).is_err());
+        assert!(
+            c.set_str("editor.command", "{vim = 1}", None, Scope::Auto)
+                .is_err()
+        );
+        assert_eq!(
+            c.set_str("aliases", "{q = \"quit\"}", None, Scope::Auto)
+                .unwrap(),
+            Value::Dict(vec![("q".into(), Value::Str("quit".into()))])
+        );
+    }
+
+    #[test]
+    fn temp_and_unset() {
+        let mut c = Config::new();
+        c.set_str("tabs.wrap", "false", None, Scope::Temp).unwrap();
+        assert_eq!(c.get("tabs.wrap"), Value::Bool(false));
+        assert!(!c.persistent_toml().contains("tabs.wrap"));
+        c.set_str("tabs.wrap", "false", None, Scope::Auto).unwrap();
+        assert!(c.persistent_toml().contains("\"tabs.wrap\" = false"));
+        assert!(c.unset("tabs.wrap", None, Scope::Auto));
+        assert_eq!(c.get("tabs.wrap"), Value::Bool(true));
+    }
+
+    #[test]
+    fn patterns() {
+        let mut c = Config::new();
+        let pat = UrlPattern::parse("*://*.corp.example.com/*").unwrap();
+        c.set_str(
+            "content.javascript.enabled",
+            "false",
+            Some(&pat),
+            Scope::Auto,
+        )
+        .unwrap();
+        assert_eq!(c.get("content.javascript.enabled"), Value::Bool(true));
+        assert_eq!(
+            c.get_for(
+                "content.javascript.enabled",
+                Some("https://sso.corp.example.com/login")
+            ),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            c.get_for("content.javascript.enabled", Some("https://example.com/")),
+            Value::Bool(true)
+        );
+        assert!(matches!(
+            c.set_str("tabs.wrap", "false", Some(&pat), Scope::Auto),
+            Err(ConfigError::NoPatternSupport(_))
+        ));
+        let toml = c.persistent_toml();
+        let mut d = Config::new();
+        assert!(d.load_toml(&toml, Scope::Auto).unwrap().is_empty());
+        assert_eq!(
+            d.get_for(
+                "content.javascript.enabled",
+                Some("https://a.corp.example.com/")
+            ),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn load_toml_shapes() {
+        let mut c = Config::new();
+        let warnings = c
+            .load_toml(
+                r#"
+"content.javascript.enabled" = false
+startup = ["python3 ~/.ermine/config.py"]
+nope = 1
+[tabs]
+wrap = false
+position = "left"
+[tabs.new_position]
+related = "last"
+[url.searchengines]
+DEFAULT = "https://duckduckgo.com/?q={}"
+gh = "https://github.com/search?q={}"
+[bindings.normal]
+"gg" = "scroll top"
+",q" = "quit"
+[bindings.insert]
+"<Ctrl-e>" = "edit-text"
+[bindings.key_mappings]
+"<Ctrl-6>" = "<Ctrl-^>"
+[[pattern]]
+match = "*://*.corp.example.com/*"
+"content.javascript.enabled" = true
+[pattern.content]
+images = false
+[[pattern]]
+match = "bad pattern with spaces"
+"content.images" = false
+"#,
+                Scope::File,
+            )
+            .unwrap();
+        assert_eq!(c.get("content.javascript.enabled"), Value::Bool(false));
+        assert_eq!(c.get("tabs.wrap"), Value::Bool(false));
+        assert_eq!(c.get("tabs.position"), Value::Str("left".into()));
+        assert_eq!(
+            c.get("tabs.new_position.related"),
+            Value::Str("last".into())
+        );
+        assert_eq!(
+            c.get("url.searchengines").get("gh").unwrap().as_str(),
+            Some("https://github.com/search?q={}")
+        );
+        let b = c.user_bindings();
+        assert!(b.contains(&("normal".into(), "gg".into(), "scroll top".into())));
+        assert!(b.contains(&("insert".into(), "<Ctrl-e>".into(), "edit-text".into())));
+        assert_eq!(
+            c.get("bindings.key_mappings")
+                .get("<Ctrl-6>")
+                .unwrap()
+                .as_str(),
+            Some("<Ctrl-^>")
+        );
+        assert_eq!(
+            c.get_for(
+                "content.javascript.enabled",
+                Some("https://x.corp.example.com/")
+            ),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            c.get_for("content.images", Some("https://x.corp.example.com/")),
+            Value::Bool(false)
+        );
+        assert_eq!(c.startup, vec!["python3 ~/.ermine/config.py"]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("bad pattern")));
+        assert!(warnings.iter().any(|w| w.contains("No option 'nope'")));
+    }
+
+    #[test]
+    fn layers() {
+        let mut c = Config::new();
+        c.load_toml(
+            "\"tabs.wrap\" = false\n[bindings.normal]\n\",t\" = \"tab-next\"",
+            Scope::File,
+        )
+        .unwrap();
+        c.set_str("tabs.position", "left", None, Scope::Auto)
+            .unwrap();
+        c.set_str("tabs.wrap", "true", None, Scope::Temp).unwrap();
+        assert_eq!(c.get("tabs.wrap"), Value::Bool(true));
+        let toml = c.persistent_toml();
+        assert!(toml.contains("tabs.position"), "{toml}");
+        assert!(
+            !toml.contains("tabs.wrap"),
+            "config.toml and temp values must not persist: {toml}"
+        );
+        assert!(!toml.contains("bindings"), "{toml}");
+        // unset drops :set and :set -t, never the config.toml value
+        assert!(c.unset("tabs.wrap", None, Scope::Auto));
+        assert_eq!(c.get("tabs.wrap"), Value::Bool(false));
+        c.bind("normal", ",t", Some("tab-prev"), Scope::Auto);
+        let b = c.user_bindings();
+        assert!(b.contains(&("normal".into(), ",t".into(), "tab-prev".into())));
+        assert!(!b.contains(&("normal".into(), ",t".into(), "tab-next".into())));
+        assert!(c.restore_binding("normal", ",t"));
+        assert!(
+            c.user_bindings()
+                .contains(&("normal".into(), ",t".into(), "tab-next".into()))
+        );
+        // An unbind survives the autoconfig round trip as an unbind, not as a command "null".
+        c.bind("normal", "d", None, Scope::Auto);
+        let mut d = Config::new();
+        d.load_toml(&c.persistent_toml(), Scope::Auto).unwrap();
+        assert!(
+            d.user_bindings()
+                .contains(&("normal".into(), "d".into(), "".into()))
+        );
+        // Pattern-scoped lookup by the pattern itself.
+        let pat = UrlPattern::parse("*://example.org/*").unwrap();
+        d.set_str(
+            "content.javascript.enabled",
+            "false",
+            Some(&pat),
+            Scope::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            d.get_pattern("content.javascript.enabled", &pat),
+            Value::Bool(false)
+        );
+        assert_eq!(d.get("content.javascript.enabled"), Value::Bool(true));
+    }
+
+    #[test]
+    fn bind_and_cycle() {
+        let mut c = Config::new();
+        c.bind("normal", ",x", Some("open example.com"), Scope::Auto);
+        c.bind("normal", "d", None, Scope::Auto);
+        let b = c.user_bindings();
+        assert!(b.contains(&("normal".into(), ",x".into(), "open example.com".into())));
+        assert!(b.contains(&("normal".into(), "d".into(), "".into())));
+        assert_eq!(
+            c.cycle("tabs.position", &["left", "right"], None, Scope::Auto)
+                .unwrap(),
+            Value::Str("left".into())
+        );
+        assert_eq!(
+            c.cycle("tabs.position", &["left", "right"], None, Scope::Auto)
+                .unwrap(),
+            Value::Str("right".into())
+        );
+        assert_eq!(
+            c.cycle("tabs.position", &["left", "right"], None, Scope::Auto)
+                .unwrap(),
+            Value::Str("left".into())
+        );
+    }
+}
