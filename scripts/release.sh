@@ -68,12 +68,12 @@ if [[ ! -f "Cargo.toml" || ! -f "scripts/install.sh" ]]; then
     exit 1
 fi
 
-# 2. Resolve VERSION + TRIPLE. Version comes from the workspace
+# 2. Resolve VERSION + TRIPLE. Version comes from the package
 # Cargo.toml so a single source of truth drives the tarball name +
 # the binary's --version output. Triple comes from rustc.
 VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
 if [[ -z "$VERSION" ]]; then
-    warn "couldn't parse [workspace.package].version from Cargo.toml"
+    warn "couldn't parse [package].version from Cargo.toml"
     exit 1
 fi
 TRIPLE="$(rustc -vV | awk -F': ' '/^host:/ { print $2 }')"

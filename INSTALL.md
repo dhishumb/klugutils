@@ -6,14 +6,21 @@ Needs a Rust toolchain (<https://rustup.rs>, stable ≥ 1.91).
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
+git checkout v1.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
-After a `git pull`:
+To upgrade to a newer release:
 
 ```sh
+git fetch --tags && git checkout v1.0.0
 ./scripts/install.sh --upgrade  # replaces only the binary
+issei --version                 # → issei 1.0.0
 ```
+
+Each release's CHANGELOG entry has an *Upgrading* line saying whether
+anything has to be run afterwards; the store upgrades itself when it is
+opened.
 
 `PREFIX=/usr/local ./scripts/install.sh` installs elsewhere;
 `SKIP_BUILD=1` reuses an existing `target/release/issei`.

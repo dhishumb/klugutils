@@ -85,11 +85,15 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
+git checkout v1.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
-./scripts/install.sh --upgrade  # after git pull
 ```
 
-See [INSTALL.md](INSTALL.md) for the tarball path and troubleshooting.
+To upgrade: `git fetch --tags && git checkout v1.0.0 && ./scripts/install.sh
+--upgrade` (the binary only). `issei --version` says what is installed;
+[CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
+anything has to be run after it (so far, nothing). See
+[INSTALL.md](INSTALL.md) for the tarball path and troubleshooting.
 
 ## Quick start
 
@@ -319,6 +323,12 @@ prompt standing between it and an edit.
 ./scripts/check.sh                          # fmt, clippy, tests, then a fresh clone of HEAD is built and tested
 git config core.hooksPath scripts/hooks     # once per clone: run it before every push
 ```
+
+Every change ships as a version bump, the way kludge does it: patch
+for a fix, minor for a feature, major for a change that moves what you
+have. The release commit is `release: vX.Y.Z — …`, tagged `vX.Y.Z`,
+and the gate checks that `Cargo.toml`, the CHANGELOG's latest entry and
+the pins in this file and INSTALL.md agree.
 
 See [CLAUDE.md](CLAUDE.md) for the architecture and conventions, and
 [CHANGELOG.md](CHANGELOG.md) for what changed.

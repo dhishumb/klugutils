@@ -37,6 +37,29 @@ if [[ -n "$untracked" ]]; then
   exit 1
 fi
 
+# One version everywhere: Cargo.toml, the CHANGELOG's latest dated entry
+# and the `git checkout vX.Y.Z` / `--version` pins in README and
+# INSTALL. Work between releases leaves all of them at the last release.
+step "version"
+version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -1)
+latest=$(sed -nE 's/^## \[([0-9]+\.[0-9]+\.[0-9]+)\] — .*/\1/p' CHANGELOG.md | head -1)
+if [[ "$version" != "$latest" ]]; then
+  echo "Cargo.toml says $version but the CHANGELOG's latest entry is $latest" >&2
+  exit 1
+fi
+for f in README.md INSTALL.md; do
+  pins=$(grep -oE 'checkout v[0-9]+\.[0-9]+\.[0-9]+|issei [0-9]+\.[0-9]+\.[0-9]+' "$f" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u)
+  if [[ -z "$pins" ]]; then
+    echo "$f pins no version (expected v$version)" >&2
+    exit 1
+  fi
+  if [[ "$pins" != "$version" ]]; then
+    echo "$f pins $(echo $pins | tr '\n' ' ')but Cargo.toml says $version" >&2
+    exit 1
+  fi
+done
+echo "version $version: Cargo.toml, CHANGELOG, README and INSTALL agree"
+
 if [[ $quick -eq 1 ]]; then
   echo; echo "quick check passed (fresh-clone build skipped)"
   exit 0

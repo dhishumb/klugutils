@@ -133,6 +133,20 @@ never add a bare name that could match a module or a fixture.
 ## Conventions
 
 - Edition 2024, `rustfmt.toml` style edition 2024, MSRV 1.91.
+- **Every change ships as a version bump** (kludge's rule). Size it:
+  fix → patch (`1.0.0 → 1.0.1`), feature → minor (`1.0 → 1.1`), a
+  change that moves what the user has (keys, layout, settings, the
+  store) → major. Work lands as `wip:` commits; the release is one
+  commit: bump `[package] version` in `Cargo.toml` (+ `cargo update
+  -w`), turn the CHANGELOG's `[Unreleased]` into `## [X.Y.Z] — date`
+  with a one-line summary and an *Upgrading* line (what to run after
+  it; "Nothing to run" when the store migrates itself), update the
+  `git checkout vX.Y.Z` / `--version` pins in README and INSTALL,
+  commit `release: vX.Y.Z — …` (body: the size, what to run, the
+  gate's result), annotated-tag `vX.Y.Z`, push `main` and the tag.
+  `scripts/check.sh` fails when `Cargo.toml`, the CHANGELOG's latest
+  dated entry and the pins disagree. No tarball upload: teammates
+  clone and build.
 - `main.rs` stays thin; modules by concern (see `src/lib.rs`).
 - Add dependencies only when needed; prefer what is already in the tree.
 - Schema changes: append a migration to `db::MIGRATIONS`, bump
