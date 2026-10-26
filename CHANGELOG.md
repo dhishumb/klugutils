@@ -8,6 +8,12 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/release.sh --upload` never uploaded on macOS: bash 3.2 read the `…` after
+  `$TAG` as part of the variable name and aborted on an unbound variable. The 0.3.0 and 0.4.0
+  macOS tarballs were uploaded by hand; the script now brace-quotes its variables.
+
 ## [0.4.0] — 2026-10-26
 
 Completion. The command line now has qutebrowser's completion menu above the statusbar.

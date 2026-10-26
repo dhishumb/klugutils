@@ -166,7 +166,7 @@ if [[ "$UPLOAD" == "1" ]]; then
         warn "no GitHub release for $TAG; create one first (docs/RELEASING.md step 6)"
         exit 3
     fi
-    info "uploading to $TAG…"
+    info "uploading to ${TAG}..."
     UPLOAD_ARGS=( "$TARBALL" )
     [[ -f "$SHA_FILE" ]] && UPLOAD_ARGS+=( "$SHA_FILE" )
     if gh release upload "$TAG" "${UPLOAD_ARGS[@]}" --clobber; then
