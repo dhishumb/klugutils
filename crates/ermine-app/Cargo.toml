@@ -25,6 +25,7 @@ sandbox = ["cef/sandbox"]
 ermine-core.workspace = true
 cef.workspace = true
 url.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 arboard.workspace = true
 winit.workspace = true

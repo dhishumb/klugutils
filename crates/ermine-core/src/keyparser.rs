@@ -198,6 +198,8 @@ pub enum ParserEvent {
     },
     /// A register-type mode captured a key (marks, macros).
     RegisterKey { mode: String, key: String },
+    /// Hint mode: the element-text filter changed (number mode letters, Backspace).
+    HintFilter(String),
     /// Something to show the user as an error.
     Error(String),
 }
@@ -211,6 +213,28 @@ pub enum ParserKind {
     Normal,
     /// Marks/macros: the first unbound non-special key is the register name.
     Register { register_mode: String },
+    /// Hint mode: hint strings are bindings, config bindings win, other printable keys
+    /// filter by element text in number mode (qutebrowser's `HintKeyParser`).
+    Hint,
+}
+
+/// What the last key press in hint mode did (`modeparsers.LastPress`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastPress {
+    None,
+    Filtertext,
+    Keystring,
+}
+
+/// Extra state of the hint parser.
+#[derive(Clone, Debug)]
+pub struct HintState {
+    /// The `hint` mode bindings from the config, checked before the hint strings.
+    command_parser: KeyParser,
+    filtertext: String,
+    last_press: LastPress,
+    /// `hints.mode = number`: letters filter instead of being ignored.
+    number_mode: bool,
 }
 
 /// The key parser for one mode.
@@ -225,6 +249,7 @@ pub struct KeyParser {
     count: String,
     partial_deadline: Option<Instant>,
     inhibited_until: Option<Instant>,
+    hint: Option<Box<HintState>>,
     events: Vec<ParserEvent>,
 }
 
@@ -235,8 +260,17 @@ impl KeyParser {
         passthrough: bool,
         supports_count: bool,
     ) -> Self {
+        let mode = mode.into();
+        let hint = (kind == ParserKind::Hint).then(|| {
+            Box::new(HintState {
+                command_parser: KeyParser::new(mode.clone(), ParserKind::Command, false, false),
+                filtertext: String::new(),
+                last_press: LastPress::None,
+                number_mode: false,
+            })
+        });
         Self {
-            mode: mode.into(),
+            mode,
             kind,
             passthrough,
             supports_count,
@@ -245,6 +279,7 @@ impl KeyParser {
             count: String::new(),
             partial_deadline: None,
             inhibited_until: None,
+            hint,
             events: Vec::new(),
         }
     }
@@ -265,6 +300,40 @@ impl KeyParser {
                 self.bindings.insert(seq, cmd);
             }
         }
+        if let Some(h) = &mut self.hint {
+            h.command_parser.read_config(config);
+        }
+    }
+
+    /// Hint mode: bind the hint strings (`HintKeyParser.update_bindings`). The config
+    /// bindings are re-read first; `preserve_filter` keeps the element-text filter.
+    pub fn set_hint_strings(
+        &mut self,
+        strings: &[String],
+        preserve_filter: bool,
+        number_mode: bool,
+        config: &InputConfig,
+    ) {
+        self.read_config(config);
+        for s in strings {
+            match KeySequence::parse(s) {
+                Ok(seq) => self.bindings.insert(&seq, format!("hint-follow -s {s}")),
+                Err(e) => self
+                    .events
+                    .push(ParserEvent::Error(format!("hint string {s}: {e}"))),
+            }
+        }
+        if let Some(h) = &mut self.hint {
+            h.number_mode = number_mode;
+            if !preserve_filter {
+                h.filtertext.clear();
+            }
+        }
+    }
+
+    /// Hint mode: the current element-text filter.
+    pub fn hint_filtertext(&self) -> &str {
+        self.hint.as_ref().map_or("", |h| h.filtertext.as_str())
     }
 
     pub fn sequence(&self) -> &KeySequence {
@@ -365,6 +434,9 @@ impl KeyParser {
             tracing::debug!("ignoring key {:?}, normal mode inhibited", ev.text);
             return SequenceMatch::NoMatch;
         }
+        if self.kind == ParserKind::Hint {
+            return self.handle_hint(ev, dry_run, now, config);
+        }
         let m = self.handle_base(ev, dry_run, config);
         match &self.kind {
             ParserKind::Normal => {
@@ -395,7 +467,87 @@ impl KeyParser {
                 });
                 SequenceMatch::ExactMatch
             }
-            ParserKind::Command => m,
+            ParserKind::Command | ParserKind::Hint => m,
+        }
+    }
+
+    /// `HintKeyParser.handle`: config bindings first, then hint strings, then filter keys.
+    fn handle_hint(
+        &mut self,
+        ev: &KeyEvent,
+        dry_run: bool,
+        now: Instant,
+        config: &InputConfig,
+    ) -> SequenceMatch {
+        if dry_run {
+            return self.handle_base(ev, true, config);
+        }
+        let mut state = self.hint.take().expect("hint parser state");
+        let m = self.handle_hint_inner(&mut state, ev, now, config);
+        self.hint = Some(state);
+        m
+    }
+
+    fn handle_hint_inner(
+        &mut self,
+        state: &mut HintState,
+        ev: &KeyEvent,
+        now: Instant,
+        config: &InputConfig,
+    ) -> SequenceMatch {
+        if state.command_parser.handle(ev, true, now, config) != SequenceMatch::NoMatch {
+            tracing::debug!("handling key via command parser");
+            self.clear_keystring();
+            let m = state.command_parser.handle(ev, false, now, config);
+            self.events.extend(state.command_parser.take_events());
+            return m;
+        }
+        let m = self.handle_base(ev, false, config);
+        match m {
+            SequenceMatch::PartialMatch => state.last_press = LastPress::Keystring,
+            SequenceMatch::ExactMatch => state.last_press = LastPress::None,
+            SequenceMatch::NoMatch => return self.handle_filter_key(state, ev),
+        }
+        m
+    }
+
+    /// `HintKeyParser._handle_filter_key`: Backspace edits the filter or the keystring;
+    /// in number mode other printable keys extend the element-text filter.
+    fn handle_filter_key(&mut self, state: &mut HintState, ev: &KeyEvent) -> SequenceMatch {
+        if ev.key == Key::BACKSPACE {
+            tracing::debug!(
+                "got backspace, mode {:?}, filtertext '{}', sequence '{}'",
+                state.last_press,
+                state.filtertext,
+                self.sequence
+            );
+            if state.last_press != LastPress::Keystring && !state.filtertext.is_empty() {
+                state.filtertext.pop();
+                self.events
+                    .push(ParserEvent::HintFilter(state.filtertext.clone()));
+                SequenceMatch::ExactMatch
+            } else if state.last_press == LastPress::Keystring && !self.sequence.is_empty() {
+                self.sequence = self.sequence.without_last();
+                self.events
+                    .push(ParserEvent::KeystringUpdated(self.sequence.to_string()));
+                if self.sequence.is_empty() && !state.filtertext.is_empty() {
+                    // Back to filtering (number mode after the number was deleted).
+                    self.events
+                        .push(ParserEvent::HintFilter(state.filtertext.clone()));
+                    state.last_press = LastPress::Filtertext;
+                }
+                SequenceMatch::ExactMatch
+            } else {
+                SequenceMatch::NoMatch
+            }
+        } else if !state.number_mode || ev.text.is_empty() {
+            SequenceMatch::NoMatch
+        } else {
+            state.filtertext.push_str(&ev.text);
+            self.events
+                .push(ParserEvent::HintFilter(state.filtertext.clone()));
+            state.last_press = LastPress::Filtertext;
+            SequenceMatch::ExactMatch
         }
     }
 

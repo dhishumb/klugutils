@@ -8,6 +8,54 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-10-26
+
+Hints. First item of milestone 2 (qutebrowser parity).
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.7.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to configure; `hints.*`, `colors.hints.*`
+and `fonts.hints` work with their qutebrowser defaults.
+
+### Added
+
+- **Hints** (`f`, `F`, `;b`, `;f`, `;h`, `;i`, `;o`, `;O`, `;y`, `;Y`, `;r`, `;R`, `;t`, `gi`,
+  `wf` and `:hint [--rapid] [--first] [--mode letter|number|word] [--add-history] [group]
+  [target] [args...]`). Groups come from `hints.selectors` (`all`, `links`, `images`,
+  `media`, `url`, `inputs`, or your own, per-URL patterns included). Targets: `normal`,
+  `current`, `tab`, `tab-fg`, `tab-bg`, `window` (a tab for now), `hover`, `right-click`,
+  `yank`, `yank-primary`, `run`, `fill` with `{hint-url}`, `delete`. `download`, `spawn` and
+  `userscript` report that they are not implemented yet (downloads and `:spawn` come later in
+  milestone 2).
+- **Label logic ported from qutebrowser:** scattered or linear letter hints over
+  `hints.chars` with `hints.min_chars`, number hints that are filtered by typing the
+  element's text, word hints from `hints.dictionary` (element words first, dictionary words
+  as fallback, letters as the final fallback), `hints.auto_follow` (`always`,
+  `unique-match`, `full-match`, `never` + `Enter`), `hints.auto_follow_timeout`,
+  `hints.hide_unmatched_rapid_hints`, `hints.uppercase`, `hints.leave_on_load`,
+  `Backspace` to retype, `:hint-follow [--select] [keystring]`, rapid mode with clipboard
+  appending for `yank`. Styling from `colors.hints.fg/bg/match.fg` (the Qt gradient default is
+  translated to CSS), `hints.border`, `hints.padding`, `hints.radius`, `fonts.hints`.
+- **Element discovery in the page** (`crates/ermine-app/src/js/hints.js`, a port of the
+  relevant parts of qutebrowser's `webelem.js`): visibility test, same-origin frames with
+  offset correction, editable detection; labels are drawn in the page as a pointer-events-free
+  overlay, since the web view covers the chrome. Following focuses editable elements (and
+  enters insert mode with `input.insert_mode.auto_enter`), otherwise sends a real mouse click
+  at the element, so `target=_blank` links and `window.open` handlers get user activation.
+- **Pages that ask for a new window now get a tab**: `target=_blank`, `window.open`,
+  Ctrl/Cmd-click. Background when the page asked for one; blocked without a user gesture
+  unless `content.javascript.can_open_windows_automatically` is set. Before this, CEF
+  created a detached popup window.
+- **JavaScript with results** inside the shell, through CEF's DevTools protocol
+  (`Runtime.evaluate`, observer attached lazily per tab). Hints use it; `js.eval` in the
+  milestone-3 RPC will too.
+
+### Fixed
+
+- A JavaScript-triggered click on a `target=_blank` link did nothing (popup-blocked without
+  user activation); hints click with a synthesized mouse event instead.
+
 ## [0.6.0] — 2026-10-26
 
 Prompts. This closes milestone 1 (core browsing); the environment-variable knobs for auth

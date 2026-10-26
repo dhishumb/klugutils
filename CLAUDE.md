@@ -35,12 +35,17 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `uv run --no-project --with pyyaml python -I tools/gen-settings.py configdata.yml`),
   `config` (layered store: config.toml / autoconfig.toml / `:set -t`, typed parsing and
   validation, `[[pattern]]` overrides), `urlmatch` (Chromium match patterns), `completion`
-  (menu model: categories/items per command line, focus movement with wrap-to-typed).
+  (menu model: categories/items per command line, focus movement with wrap-to-typed),
+  `hints` (label generation letter/number/word, filtering, auto-follow, the session state
+  machine as `HintEffect`s; the hint key parser is `ParserKind::Hint` in `keyparser`).
 - `crates/ermine-app/src/main.rs` — CEF bootstrap, winit loop, `UserEvent` channel.
 - `crates/ermine-app/src/shell.rs` — the shell: thread-local `Shell` driven by a thin winit `App`
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);
   CEF client/request handlers; `platform` glue (NSView on macOS, X11 via x11rb on Linux);
   `glib_pump` (Linux).
+- `crates/ermine-app/src/shell/hints.rs` — `:hint`/`:hint-follow`, label drawing and the fired
+  actions; `src/js/hints.js` is the page-side script (element discovery, label overlay),
+  prepended to every call so a fresh page installs it.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -145,6 +150,20 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   (`platform::set_child_visible`: `setHidden:` / X11 map/unmap). Events from CEF carry
   `Browser::identifier()` and are routed by id. Browser creation is synchronous
   (`browser_host_create_browser_sync`).
+- JavaScript with a result: CEF's browser process has no evaluate-with-value, so
+  `Shell::eval_js_result` sends DevTools `Runtime.evaluate` (`returnByValue`) through
+  `send_dev_tools_message`; a `DevToolsMessageObserver` is attached lazily per tab (its
+  `Registration` lives in `Tab::devtools`) and answers arrive as `BrowserEvent::JsResult`,
+  matched to the callback by message id. Fire-and-forget calls use `execute_java_script`.
+- Hints: the session (`ermine_core::hints::HintSession`) lives in `Shell::hinting`; the hint
+  parser's `KeystringUpdated` drives `handle_partial_key`, `ModeEvent::HintFilter` drives
+  number-mode text filtering, leaving hint mode removes the labels. Following clicks with a
+  synthesized CEF mouse event (view DIPs = CSS px * 1.2^zoom_level): a JS `click()` has no
+  user activation, so `target=_blank` links are silently popup-blocked. Element rects are
+  cached at discovery time (as in qutebrowser).
+- `on_before_popup` cancels every popup and opens a tab instead (`Shell::popup_requested`);
+  a popup without user gesture is dropped unless
+  `content.javascript.can_open_windows_automatically`.
 - `open -a Ermine` resolves through Launch Services and may pick `bundle/Ermine.app` from the
   source tree instead of `/Applications` (same bundle id); the installer runs `lsregister -f`,
   but for tests launch the executable by path.

@@ -105,6 +105,8 @@ pub enum ModeEvent {
         mode: KeyMode,
         key: String,
     },
+    /// Hint mode: filter the hints by element text (number mode).
+    HintFilter(String),
     Error(String),
 }
 
@@ -152,7 +154,7 @@ impl ModeManager {
             parsers.insert(mode, p);
         };
         add(KeyMode::Normal, ParserKind::Normal, false, true);
-        add(KeyMode::Hint, ParserKind::Command, false, false); // real hint parser arrives with hints
+        add(KeyMode::Hint, ParserKind::Hint, false, false);
         add(KeyMode::Insert, ParserKind::Command, true, false);
         add(KeyMode::Passthrough, ParserKind::Command, true, false);
         add(KeyMode::Command, ParserKind::Command, true, false);
@@ -234,6 +236,7 @@ impl ModeManager {
                         self.events.push(ModeEvent::RegisterKey { mode: m, key });
                     }
                 }
+                ParserEvent::HintFilter(f) => self.events.push(ModeEvent::HintFilter(f)),
                 ParserEvent::Error(e) => self.events.push(ModeEvent::Error(e)),
             }
         }
@@ -381,6 +384,23 @@ impl ModeManager {
         let mode = self.mode;
         self.parser_mut(mode).clear_keystring();
         self.collect_parser_events(mode);
+    }
+
+    /// Hint mode: bind the current hint strings (`HintKeyParser.update_bindings`).
+    pub fn set_hint_strings(
+        &mut self,
+        strings: &[String],
+        preserve_filter: bool,
+        number_mode: bool,
+    ) {
+        let config = self.config.clone();
+        self.parser_mut(KeyMode::Hint).set_hint_strings(
+            strings,
+            preserve_filter,
+            number_mode,
+            &config,
+        );
+        self.collect_parser_events(KeyMode::Hint);
     }
 
     /// Inhibit normal mode for `timeout` (used after leaving insert mode, `input.insert_mode.auto_leave`).

@@ -20,6 +20,10 @@ use ermine_core::urlmatch::UrlPattern;
 
 use crate::history::History;
 use crate::session::{self, Session, SessionTab};
+use ermine_core::hints::WordHinter;
+use hints::Hinting;
+
+mod hints;
 use std::collections::VecDeque;
 use std::{
     cell::RefCell,
@@ -102,6 +106,13 @@ pub enum BrowserEvent {
     },
     /// Something worth showing in the statusbar (auth events, diagnostics).
     Message(String),
+    /// Answer to a DevTools `Runtime.evaluate` sent by `eval_js_result`.
+    JsResult {
+        id: i32,
+        message_id: i32,
+        success: bool,
+        result: String,
+    },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -364,7 +375,12 @@ pub struct Tab {
     closing: bool,
     /// Input mode the tab was in when it was switched away from (`tabs.mode_on_change`).
     saved_mode: Option<KeyMode>,
+    /// Keeps the DevTools observer alive once JavaScript results were needed in this tab.
+    devtools: Option<Registration>,
 }
+
+/// What `eval_js_result` calls with the value of the expression.
+type JsCallback = Box<dyn FnOnce(&mut Shell, Result<serde_json::Value, String>)>;
 
 /// CEF callback objects are thread-safe by contract (`cont`/`cancel` may be called from any
 /// thread) but hold raw pointers; this lets a prompt raised on CEF's IO thread carry its
@@ -470,6 +486,13 @@ pub struct Shell {
     editable_focused: bool,
     last_command: HashMap<KeyMode, (String, Option<usize>)>,
     last_search: Option<(String, bool)>,
+    /// The running hint session, if any.
+    hinting: Option<Hinting>,
+    /// `hints.dictionary` contents, keyed by path.
+    word_hinter: Option<(String, WordHinter)>,
+    /// `Runtime.evaluate` calls waiting for their result, by message id.
+    pending_js: HashMap<i32, JsCallback>,
+    next_js_id: i32,
 }
 
 impl Shell {
@@ -506,6 +529,10 @@ impl Shell {
             editable_focused: false,
             last_command: HashMap::new(),
             last_search: None,
+            hinting: None,
+            word_hinter: None,
+            pending_js: HashMap::new(),
+            next_js_id: 0,
         }
     }
 
@@ -620,11 +647,24 @@ impl Shell {
                                 .leave(KeyMode::Insert, "load started", true);
                             self.process_mode_events();
                         }
+                        if is_loading
+                            && self.hinting.as_ref().is_some_and(|h| h.tab == id)
+                            && self.core.config.get_bool("hints.leave_on_load")
+                        {
+                            let _ = self.core.modeman.leave(KeyMode::Hint, "load started", true);
+                            self.process_mode_events();
+                        }
                     }
                     BrowserEvent::Message(m) => {
                         tracing::info!("{m}");
                         self.state.message = Some(m);
                     }
+                    BrowserEvent::JsResult {
+                        id,
+                        message_id,
+                        success,
+                        result,
+                    } => self.js_result(id, message_id, success, &result),
                 };
                 self.sync_chrome();
                 self.request_redraw();
@@ -852,6 +892,7 @@ impl Shell {
             muted: false,
             closing: false,
             saved_mode: None,
+            devtools: None,
         };
         let idx = position.min(self.tabs.len());
         self.tabs.insert(idx, tab);
@@ -1081,6 +1122,101 @@ impl Shell {
         }
     }
 
+    /// Run JavaScript in the tab with browser id `id` (fire and forget).
+    fn eval_js_in(&self, id: i32, code: &str) {
+        if let Some(frame) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id && !t.closing)
+            .and_then(|t| t.browser.main_frame())
+        {
+            frame.execute_java_script(Some(&CefString::from(code)), None, 0);
+        }
+    }
+
+    /// Evaluate JavaScript in the current tab and get its value back. CEF has no direct
+    /// "evaluate with result" for the browser process, so this goes through the DevTools
+    /// protocol (`Runtime.evaluate`, `returnByValue`); the observer attaches lazily per tab
+    /// and the answer arrives as `BrowserEvent::JsResult` on the main thread.
+    fn eval_js_result(
+        &mut self,
+        code: &str,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
+        let Some(tab) = self.tabs.get_mut(self.current).filter(|t| !t.closing) else {
+            return callback(self, Err("no tab".into()));
+        };
+        let Some(host) = tab.browser.host() else {
+            return callback(self, Err("no browser host".into()));
+        };
+        if tab.devtools.is_none() {
+            let mut observer = ErmineDevToolsObserver::new();
+            tab.devtools = host.add_dev_tools_message_observer(Some(&mut observer));
+        }
+        self.next_js_id += 1;
+        let id = self.next_js_id;
+        let message = serde_json::json!({
+            "id": id,
+            "method": "Runtime.evaluate",
+            "params": {"expression": code, "returnByValue": true},
+        });
+        let bytes = serde_json::to_vec(&message).expect("json");
+        if host.send_dev_tools_message(Some(&bytes)) == 0 {
+            return callback(self, Err("DevTools rejected the message".into()));
+        }
+        self.pending_js.insert(id, Box::new(callback));
+    }
+
+    fn js_result(&mut self, _browser: i32, message_id: i32, success: bool, result: &str) {
+        let Some(callback) = self.pending_js.remove(&message_id) else {
+            return;
+        };
+        let parsed: Result<serde_json::Value, String> =
+            match serde_json::from_str::<serde_json::Value>(result) {
+                Err(e) => Err(format!("DevTools answered with invalid JSON: {e}")),
+                Ok(v) if !success => Err(v
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("DevTools error")
+                    .to_string()),
+                Ok(v) => {
+                    if let Some(ex) = v.get("exceptionDetails") {
+                        let text = ex
+                            .get("exception")
+                            .and_then(|e| e.get("description"))
+                            .or_else(|| ex.get("text"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("JavaScript exception");
+                        Err(text.lines().next().unwrap_or(text).to_string())
+                    } else {
+                        Ok(v.get("result")
+                            .and_then(|r| r.get("value"))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null))
+                    }
+                }
+            };
+        callback(self, parsed);
+    }
+
+    /// A page asked for a new window (`target=_blank`, `window.open`, modified clicks):
+    /// open a tab instead.
+    fn popup_requested(&mut self, url: String, background: bool, user_gesture: bool) {
+        if !user_gesture
+            && !self
+                .core
+                .config
+                .get_bool("content.javascript.can_open_windows_automatically")
+        {
+            tracing::debug!("popup without user gesture blocked: {url}");
+            return;
+        }
+        let background =
+            background || (!user_gesture && self.core.config.get_bool("tabs.background"));
+        let pos = self.new_tab_index(true);
+        self.open_tab(&url, background, pos);
+    }
+
     fn quit(&mut self) {
         tracing::debug!(tabs = self.tabs.len(), "quit requested");
         if self.quitting {
@@ -1200,9 +1336,13 @@ impl Shell {
             for ev in events {
                 match ev {
                     ModeEvent::Execute { command, count } => self.run_command_line(&command, count),
-                    ModeEvent::KeystringUpdated { keystring, .. } => {
-                        self.state.keystring = keystring
+                    ModeEvent::KeystringUpdated { mode, keystring } => {
+                        self.state.keystring = keystring.clone();
+                        if mode == KeyMode::Hint {
+                            self.hint_partial_key(&keystring);
+                        }
                     }
+                    ModeEvent::HintFilter(filter) => self.hint_filter(&filter),
                     ModeEvent::Entered(mode) => {
                         tracing::debug!("entered {mode}");
                         if mode == KeyMode::Command {
@@ -1228,6 +1368,9 @@ impl Shell {
                         }
                         if mode == KeyMode::Insert {
                             self.editable_focused = true; // stay in normal mode until focus moves
+                        }
+                        if mode == KeyMode::Hint {
+                            self.hint_stop();
                         }
                         if matches!(mode, KeyMode::Prompt | KeyMode::Yesno)
                             && let Some(p) = self.active_prompt.take()
@@ -1481,6 +1624,8 @@ impl Shell {
                 let code = args.pos(0).unwrap_or("").to_string();
                 self.eval_js(&code);
             }
+            "hint" => self.cmd_hint(args),
+            "hint-follow" => self.cmd_hint_follow(args.flag("select"), args.pos(0)),
             "mode-enter" => {
                 if let Err(e) = self.core.modeman.mode_enter(args.pos(0).unwrap_or("")) {
                     self.error(e.to_string());
@@ -2997,6 +3142,54 @@ wrap_life_span_handler! {
             let id = browser_id(browser);
             tracing::debug!(id, "on_before_close");
             send(UserEvent::Browser(BrowserEvent::Closed { id }));
+        }
+        // New windows (target=_blank, window.open, Ctrl/Cmd-click) become tabs: the popup is
+        // cancelled and the shell opens the URL itself.
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let url = cef_str(target_url);
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            let gesture = user_gesture != 0;
+            tracing::debug!(url, background, gesture, "popup requested");
+            shell_call(move |s| s.popup_requested(url, background, gesture));
+            1
+        }
+    }
+}
+
+// DevTools protocol answers for `Shell::eval_js_result` (UI thread).
+wrap_dev_tools_message_observer! {
+    struct ErmineDevToolsObserver;
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            browser: Option<&mut Browser>,
+            message_id: ::std::os::raw::c_int,
+            success: ::std::os::raw::c_int,
+            result: Option<&[u8]>,
+        ) {
+            let result = String::from_utf8_lossy(result.unwrap_or(&[])).into_owned();
+            send(UserEvent::Browser(BrowserEvent::JsResult {
+                id: browser_id(browser),
+                message_id,
+                success: success != 0,
+                result,
+            }));
         }
     }
 }
