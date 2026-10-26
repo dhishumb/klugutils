@@ -1,0 +1,514 @@
+//! Command-line completion: what the completion menu shows for a given command line, and
+//! how `completion-item-focus` moves through it. The shell feeds it the live data
+//! (registry, config, open tabs) and renders `Completion`; this module has no I/O.
+
+use crate::command::CommandRegistry;
+use crate::config::{Config, Value};
+use crate::modeman::KeyMode;
+use crate::settings::SETTINGS;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// What gets inserted into the command line when the item is chosen.
+    pub text: String,
+    pub desc: String,
+    /// Third column: current value, URL, ...
+    pub extra: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Category {
+    pub name: String,
+    pub items: Vec<Item>,
+}
+
+/// Live data the completion draws from.
+pub struct Sources<'a> {
+    pub registry: &'a CommandRegistry,
+    pub config: &'a Config,
+    /// `(title, url)` of the open tabs, in order.
+    pub tabs: &'a [(String, String)],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Completion {
+    pub categories: Vec<Category>,
+    /// `(category, item)` of the focused row; `None` shows the text as typed.
+    pub selected: Option<(usize, usize)>,
+    /// The command line as typed before any item was chosen.
+    pub typed: String,
+    /// Everything before the word being completed (`:open -t ` for `:open -t exa`).
+    prefix: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Next,
+    Prev,
+    NextCategory,
+    PrevCategory,
+    NextPage,
+    PrevPage,
+}
+
+impl Focus {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "next" => Focus::Next,
+            "prev" => Focus::Prev,
+            "next-category" => Focus::NextCategory,
+            "prev-category" => Focus::PrevCategory,
+            "next-page" => Focus::NextPage,
+            "prev-page" => Focus::PrevPage,
+            _ => return None,
+        })
+    }
+}
+
+const PAGE: usize = 10;
+
+impl Completion {
+    /// Build the menu for `text`, the command line without its leading `:`.
+    pub fn for_text(text: &str, sources: &Sources) -> Self {
+        let (prefix, partial, categories) = build(text, sources);
+        let filtered = categories
+            .into_iter()
+            .map(|c| Category {
+                name: c.name,
+                items: filter(c.items, &partial),
+            })
+            .filter(|c| !c.items.is_empty())
+            .collect();
+        Self {
+            categories: filtered,
+            selected: None,
+            typed: text.to_string(),
+            prefix,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.categories.iter().all(|c| c.items.is_empty())
+    }
+
+    pub fn len(&self) -> usize {
+        self.categories.iter().map(|c| c.items.len()).sum()
+    }
+
+    pub fn selected_item(&self) -> Option<&Item> {
+        let (c, i) = self.selected?;
+        self.categories.get(c)?.items.get(i)
+    }
+
+    /// The command line to show for the current selection (the typed text when nothing is
+    /// selected). Arguments with spaces are quoted.
+    pub fn text(&self) -> String {
+        match self.selected_item() {
+            Some(item) => {
+                let arg = if item.text.contains(char::is_whitespace) {
+                    format!("\"{}\"", item.text.replace('"', "\\\""))
+                } else {
+                    item.text.clone()
+                };
+                format!("{}{}", self.prefix, arg)
+            }
+            None => self.typed.clone(),
+        }
+    }
+
+    /// Move the focus; returns false when there is nothing to move through.
+    pub fn focus(&mut self, which: Focus) -> bool {
+        let n = self.len();
+        if n == 0 {
+            return false;
+        }
+        let flat: Vec<(usize, usize)> = self
+            .categories
+            .iter()
+            .enumerate()
+            .flat_map(|(c, cat)| (0..cat.items.len()).map(move |i| (c, i)))
+            .collect();
+        let pos = self
+            .selected
+            .and_then(|s| flat.iter().position(|f| *f == s));
+        // qutebrowser wraps through "nothing selected": next past the end shows the typed
+        // text again, and prev from the top goes to the last item.
+        let new = match which {
+            Focus::Next => match pos {
+                None => Some(0),
+                Some(p) if p + 1 < n => Some(p + 1),
+                Some(_) => None,
+            },
+            Focus::Prev => match pos {
+                None => Some(n - 1),
+                Some(0) => None,
+                Some(p) => Some(p - 1),
+            },
+            Focus::NextPage => match pos {
+                None => Some((PAGE - 1).min(n - 1)),
+                Some(p) => Some((p + PAGE).min(n - 1)),
+            },
+            Focus::PrevPage => match pos {
+                None => Some(n.saturating_sub(PAGE)),
+                Some(p) => Some(p.saturating_sub(PAGE)),
+            },
+            Focus::NextCategory | Focus::PrevCategory => {
+                let cats = self.categories.len();
+                let cur = self.selected.map(|(c, _)| c);
+                let target = match (which, cur) {
+                    (Focus::NextCategory, None) => 0,
+                    (Focus::NextCategory, Some(c)) => (c + 1) % cats,
+                    (Focus::PrevCategory, None) => cats - 1,
+                    (Focus::PrevCategory, Some(c)) => (c + cats - 1) % cats,
+                    _ => unreachable!(),
+                };
+                flat.iter().position(|(c, i)| *c == target && *i == 0)
+            }
+        };
+        self.selected = new.map(|p| flat[p]);
+        true
+    }
+}
+
+/// Split the command line into (prefix, partial word, categories to offer).
+fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let ends_with_space = text.ends_with(char::is_whitespace);
+    // The word under completion and everything before it.
+    let (prefix, partial) = if words.is_empty() || (words.len() == 1 && !ends_with_space) {
+        (
+            String::new(),
+            words.first().copied().unwrap_or("").to_string(),
+        )
+    } else if ends_with_space {
+        (text.to_string(), String::new())
+    } else {
+        let last = words[words.len() - 1];
+        (
+            text[..text.len() - last.len()].to_string(),
+            last.to_string(),
+        )
+    };
+    if prefix.is_empty() {
+        return (prefix, partial, vec![commands(s)]);
+    }
+    let command = words[0];
+    // Positional index of the word being completed (flags like -t do not count).
+    let args: Vec<&str> = words[1..]
+        .iter()
+        .copied()
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    let arg_index = if ends_with_space {
+        args.len()
+    } else {
+        args.len().saturating_sub(1)
+    };
+    let cats = match (command, arg_index) {
+        ("set" | "config-cycle" | "config-unset", 0) => vec![settings(s)],
+        ("set" | "config-cycle", i) if i >= 1 => args
+            .first()
+            .map(|name| setting_values(s, name))
+            .unwrap_or_default(),
+        ("bind", 1) | ("help", 0) => vec![commands(s)],
+        ("tab-select" | "tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s)],
+        ("open" | "tab-clone", 0) => vec![urls(s)],
+        ("mode-enter", 0) => vec![modes()],
+        ("session-load" | "session-delete" | "session-save", _) => Vec::new(),
+        _ => Vec::new(),
+    };
+    (prefix, partial, cats)
+}
+
+fn filter(items: Vec<Item>, partial: &str) -> Vec<Item> {
+    if partial.is_empty() {
+        return items;
+    }
+    let needle = partial.to_lowercase();
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for item in items {
+        let text = item.text.to_lowercase();
+        if text.starts_with(&needle) {
+            starts.push(item);
+        } else if text.contains(&needle)
+            || item.desc.to_lowercase().contains(&needle)
+            || item.extra.to_lowercase().contains(&needle)
+        {
+            contains.push(item);
+        }
+    }
+    starts.extend(contains);
+    starts
+}
+
+fn commands(s: &Sources) -> Category {
+    let mut items: Vec<Item> = s
+        .registry
+        .specs()
+        .filter(|spec| spec.deprecated.is_none() && !spec.debug)
+        .map(|spec| Item {
+            text: spec.name.clone(),
+            desc: spec.desc.clone(),
+            extra: String::new(),
+        })
+        .collect();
+    for (alias, target) in &s.config.get_aliases() {
+        items.push(Item {
+            text: alias.clone(),
+            desc: format!("alias for {target}"),
+            extra: String::new(),
+        });
+    }
+    items.sort_by(|a, b| a.text.cmp(&b.text));
+    Category {
+        name: "Commands".into(),
+        items,
+    }
+}
+
+fn settings(s: &Sources) -> Category {
+    let items = SETTINGS
+        .iter()
+        .map(|spec| Item {
+            text: spec.name.to_string(),
+            desc: spec.desc.to_string(),
+            extra: s.config.get(spec.name).to_string(),
+        })
+        .collect();
+    Category {
+        name: "Settings".into(),
+        items,
+    }
+}
+
+fn setting_values(s: &Sources, name: &str) -> Vec<Category> {
+    let Some(spec) = crate::config::spec(name) else {
+        return Vec::new();
+    };
+    let current = s.config.get(name);
+    let default = crate::settings::default_value(name).unwrap_or(Value::Null);
+    let mut items = Vec::new();
+    let mut push = |text: String, desc: &str| {
+        if !items.iter().any(|i: &Item| i.text == text) {
+            items.push(Item {
+                text,
+                desc: desc.to_string(),
+                extra: String::new(),
+            });
+        }
+    };
+    push(current.to_string(), "current value");
+    push(default.to_string(), "default value");
+    match spec.ty {
+        "Bool" => {
+            push("true".into(), "");
+            push("false".into(), "");
+        }
+        "BoolAsk" => {
+            push("true".into(), "");
+            push("false".into(), "");
+            push("ask".into(), "");
+        }
+        _ => {
+            for v in spec.valid {
+                push((*v).to_string(), "");
+            }
+        }
+    }
+    if spec.none_ok {
+        push("null".into(), "unset");
+    }
+    vec![Category {
+        name: format!("{name} ({})", spec.ty),
+        items,
+    }]
+}
+
+fn tabs(s: &Sources) -> Category {
+    let items = s
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, (title, url))| Item {
+            text: (i + 1).to_string(),
+            desc: title.clone(),
+            extra: url.clone(),
+        })
+        .collect();
+    Category {
+        name: "Tabs".into(),
+        items,
+    }
+}
+
+fn urls(s: &Sources) -> Category {
+    let mut items = Vec::new();
+    if let Value::Dict(engines) = s.config.get("url.searchengines") {
+        for (name, url) in engines {
+            if name != "DEFAULT" {
+                items.push(Item {
+                    text: name.clone(),
+                    desc: "search engine".into(),
+                    extra: url.as_str().unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+    for url in s.config.get_str_list("url.start_pages") {
+        items.push(Item {
+            text: url,
+            desc: "start page".into(),
+            extra: String::new(),
+        });
+    }
+    for (title, url) in s.tabs {
+        if !url.is_empty() && !items.iter().any(|i| &i.text == url) {
+            items.push(Item {
+                text: url.clone(),
+                desc: title.clone(),
+                extra: "open tab".into(),
+            });
+        }
+    }
+    Category {
+        name: "URLs".into(),
+        items,
+    }
+}
+
+fn modes() -> Category {
+    let items = [
+        KeyMode::Normal,
+        KeyMode::Insert,
+        KeyMode::Passthrough,
+        KeyMode::Caret,
+        KeyMode::Hint,
+    ]
+    .iter()
+    .filter(|m| m.can_enter_manually())
+    .map(|m| Item {
+        text: m.name().to_string(),
+        desc: String::new(),
+        extra: String::new(),
+    })
+    .collect();
+    Category {
+        name: "Modes".into(),
+        items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::builtin_commands;
+
+    fn sources<'a>(
+        reg: &'a CommandRegistry,
+        cfg: &'a Config,
+        tabs: &'a [(String, String)],
+    ) -> Sources<'a> {
+        Sources {
+            registry: reg,
+            config: cfg,
+            tabs,
+        }
+    }
+
+    #[test]
+    fn command_names() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let c = Completion::for_text("tab-cl", &sources(&reg, &cfg, &[]));
+        assert_eq!(c.categories.len(), 1);
+        assert_eq!(c.categories[0].items[0].text, "tab-clone");
+        assert!(c.categories[0].items.iter().any(|i| i.text == "tab-close"));
+        // Prefix matches come before substring matches.
+        let c = Completion::for_text("close", &sources(&reg, &cfg, &[]));
+        assert_eq!(c.categories[0].items[0].text, "close");
+        assert!(c.categories[0].items.iter().any(|i| i.text == "tab-close"));
+    }
+
+    #[test]
+    fn settings_and_values() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let c = Completion::for_text("set tabs.wr", &sources(&reg, &cfg, &[]));
+        assert_eq!(c.categories[0].items[0].text, "tabs.wrap");
+        assert_eq!(c.categories[0].items[0].extra, "true");
+        let c = Completion::for_text("set tabs.wrap ", &sources(&reg, &cfg, &[]));
+        let texts: Vec<&str> = c.categories[0]
+            .items
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["true", "false"]);
+        let c = Completion::for_text("set -t tabs.position ", &sources(&reg, &cfg, &[]));
+        let texts: Vec<&str> = c.categories[0]
+            .items
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["top", "bottom", "left", "right"]);
+    }
+
+    #[test]
+    fn focus_wraps_through_typed_text() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let mut c = Completion::for_text("set tabs.wrap ", &sources(&reg, &cfg, &[]));
+        assert_eq!(c.text(), "set tabs.wrap ");
+        assert!(c.focus(Focus::Next));
+        assert_eq!(c.text(), "set tabs.wrap true");
+        c.focus(Focus::Next);
+        assert_eq!(c.text(), "set tabs.wrap false");
+        c.focus(Focus::Next);
+        assert_eq!(c.selected, None);
+        assert_eq!(c.text(), "set tabs.wrap ");
+        c.focus(Focus::Prev);
+        assert_eq!(c.text(), "set tabs.wrap false");
+        let mut empty = Completion::for_text("nop ", &sources(&reg, &cfg, &[]));
+        assert!(!empty.focus(Focus::Next));
+    }
+
+    #[test]
+    fn tabs_and_quoting() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let tabs = vec![
+            (
+                "Example Domain".to_string(),
+                "https://example.com/".to_string(),
+            ),
+            ("Rust".to_string(), "https://rust-lang.org/".to_string()),
+        ];
+        let mut c = Completion::for_text("tab-select ru", &sources(&reg, &cfg, &tabs));
+        assert_eq!(c.categories[0].items.len(), 1);
+        c.focus(Focus::Next);
+        assert_eq!(c.text(), "tab-select 2");
+        let mut c = Completion::for_text("open ", &sources(&reg, &cfg, &tabs));
+        assert!(
+            c.categories[0]
+                .items
+                .iter()
+                .any(|i| i.text == "https://example.com/")
+        );
+        c.focus(Focus::Prev);
+        assert_eq!(c.text(), "open https://rust-lang.org/");
+    }
+
+    #[test]
+    fn categories_navigation() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let mut c = Completion::for_text("", &sources(&reg, &cfg, &[]));
+        assert_eq!(c.categories.len(), 1);
+        c.focus(Focus::NextPage);
+        assert_eq!(c.selected, Some((0, PAGE - 1)));
+        c.focus(Focus::PrevPage);
+        assert_eq!(c.selected, Some((0, 0)));
+        c.focus(Focus::NextCategory);
+        assert_eq!(c.selected, Some((0, 0)));
+    }
+}

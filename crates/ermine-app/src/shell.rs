@@ -9,6 +9,7 @@ use crate::{UserEvent, keymap, send, ui};
 use cef::*;
 use ermine_core::command::{CommandError, CommandRegistry, ParserConfig};
 use ermine_core::commands::builtin_commands;
+use ermine_core::completion::{Completion, Focus, Sources};
 use ermine_core::config::{Config, Scope, Value};
 use ermine_core::keyparser::ForwardUnboundKeys;
 use ermine_core::keyparser::InputConfig;
@@ -377,6 +378,14 @@ pub struct Shell {
     /// Process start, for the startup budget log lines.
     started: Instant,
     first_frame_logged: bool,
+    /// The completion menu for the current command line, in command mode.
+    completion: Option<Completion>,
+    /// Commands accepted this session, oldest first (`completion-item-focus --history`).
+    cmd_history: Vec<String>,
+    /// Position while browsing `cmd_history` with Up/Down, and the text typed before.
+    history_pos: Option<(usize, String)>,
+    /// `completion.show = auto`: the menu appears only after the first focus command.
+    completion_requested: bool,
     cef_ready: bool,
     next_cef_work: Option<Instant>,
     cef_active_until: Instant,
@@ -407,6 +416,10 @@ impl Shell {
             delayed: Vec::new(),
             started: Instant::now(),
             first_frame_logged: false,
+            completion: None,
+            cmd_history: Vec::new(),
+            history_pos: None,
+            completion_requested: false,
             cef_ready: false,
             next_cef_work: None,
             cef_active_until: Instant::now(),
@@ -636,6 +649,16 @@ impl Shell {
                 if let Some(idx) = self.state.clicked_tab.take() {
                     self.switch_to(idx);
                 }
+                if std::mem::take(&mut self.state.cmdline_edited) {
+                    self.history_pos = None;
+                    self.update_completion();
+                }
+                if let Some(sel) = self.state.clicked_item.take()
+                    && let Some(c) = &mut self.completion
+                {
+                    c.selected = Some(sel);
+                    self.apply_completion_text();
+                }
             }
             _ => {}
         }
@@ -647,11 +670,16 @@ impl Shell {
         let window = self.window.as_ref().unwrap();
         let scale = window.scale_factor();
         let size = window.inner_size().to_logical::<f64>(scale);
+        let completion = match (&self.state.completion, self.core.modeman.mode) {
+            (Some(v), KeyMode::Command) => v.height as f64,
+            _ => 0.0,
+        };
         Rect {
             x: 0,
             y: TABBAR_H as i32,
             width: size.width as i32,
-            height: (size.height - TABBAR_H as f64 - STATUSBAR_H as f64).max(1.0) as i32,
+            height: (size.height - TABBAR_H as f64 - STATUSBAR_H as f64 - completion).max(1.0)
+                as i32,
         }
     }
 
@@ -1077,12 +1105,18 @@ impl Shell {
                         if mode == KeyMode::Command {
                             self.state.focus_cmdline = true;
                             self.focus_chrome();
+                            self.completion_requested = false;
+                            self.history_pos = None;
+                            self.update_completion();
                         }
                     }
                     ModeEvent::Left { mode, new_mode } => {
                         tracing::debug!("left {mode} -> {new_mode}");
                         if mode == KeyMode::Command {
                             self.state.cmdline.clear();
+                            self.completion = None;
+                            self.history_pos = None;
+                            self.set_completion_view();
                             self.focus_page();
                         }
                         if mode == KeyMode::Insert {
@@ -1356,10 +1390,24 @@ impl Shell {
                 self.core
                     .modeman
                     .enter(KeyMode::Command, "cmd-set-text", false);
+                self.history_pos = None;
+                self.update_completion();
             }
             "command-accept" => {
                 let text = self.state.cmdline.clone();
                 let rapid = args.flag("rapid");
+                let entry = text.trim_start_matches(':').trim().to_string();
+                if !entry.is_empty() && self.cmd_history.last() != Some(&entry) {
+                    self.cmd_history.push(entry);
+                    let max = self
+                        .core
+                        .config
+                        .get_int("completion.cmd_history_max")
+                        .max(0) as usize;
+                    if max > 0 && self.cmd_history.len() > max {
+                        self.cmd_history.remove(0);
+                    }
+                }
                 if !rapid {
                     let _ = self
                         .core
@@ -1367,6 +1415,42 @@ impl Shell {
                         .leave(KeyMode::Command, "command accepted", true);
                 }
                 self.run_command_line(&text, None);
+            }
+            "completion-item-focus" => {
+                let which = args.pos(0).unwrap_or("next").to_string();
+                if args.flag("history") && self.history_step(&which) {
+                    return;
+                }
+                let Some(focus) = Focus::parse(&which) else {
+                    return self.error(format!("completion-item-focus: invalid direction {which}"));
+                };
+                self.completion_requested = true;
+                if self.completion.is_none() {
+                    self.update_completion();
+                }
+                let moved = self.completion.as_mut().is_some_and(|c| c.focus(focus));
+                if moved {
+                    self.apply_completion_text();
+                } else {
+                    self.set_completion_view();
+                }
+            }
+            "completion-item-yank" => {
+                let text = self
+                    .completion
+                    .as_ref()
+                    .and_then(|c| c.selected_item())
+                    .map(|i| i.text.clone());
+                match text {
+                    Some(t) => match clipboard_set(&t) {
+                        Ok(()) => self.info(format!("Yanked {t}")),
+                        Err(e) => self.error(e),
+                    },
+                    None => self.error("No completion item selected".into()),
+                }
+            }
+            "completion-item-del" => {
+                self.info("completion-item-del: nothing to delete here yet (no history)".into())
             }
             "cmd-repeat-last" => {
                 if let Some((text, c)) = self.last_command.get(&self.core.modeman.mode).cloned() {
@@ -1785,6 +1869,161 @@ impl Shell {
         self.current = new;
         self.sync_chrome();
         self.request_redraw();
+    }
+
+    // --- completion -------------------------------------------------------------------------
+
+    /// Rebuild the menu for the current command line (`completion.show` permitting).
+    fn update_completion(&mut self) {
+        if self.core.modeman.mode != KeyMode::Command {
+            self.completion = None;
+            self.set_completion_view();
+            return;
+        }
+        let show = self.core.config.get_string("completion.show");
+        if show == "never" {
+            self.completion = None;
+            self.set_completion_view();
+            return;
+        }
+        let text = self.state.cmdline.trim_start_matches(':').to_string();
+        let tabs: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.title.clone(), t.url.clone()))
+            .collect();
+        let sources = Sources {
+            registry: &self.core.registry,
+            config: &self.core.config,
+            tabs: &tabs,
+        };
+        let completion = Completion::for_text(&text, &sources);
+        tracing::debug!(
+            items = completion.len(),
+            categories = completion.categories.len(),
+            "completion for {text:?}"
+        );
+        self.completion = Some(completion);
+        self.set_completion_view();
+    }
+
+    /// Put the focused item's text into the command line and refresh the view.
+    fn apply_completion_text(&mut self) {
+        if let Some(c) = &self.completion {
+            self.state.cmdline = format!(":{}", c.text());
+            self.state.focus_cmdline = true;
+            tracing::debug!(selected = ?c.selected, "completion text: {}", self.state.cmdline);
+        }
+        self.set_completion_view();
+    }
+
+    /// Mirror `self.completion` into the chrome state, sized per `completion.height` /
+    /// `completion.shrink`, and re-lay-out the web view if the panel height changed.
+    fn set_completion_view(&mut self) {
+        let show = self.core.config.get_string("completion.show");
+        let visible = match (&self.completion, show.as_str()) {
+            (Some(c), "always") => !c.is_empty(),
+            (Some(c), "auto") => !c.is_empty() && self.completion_requested,
+            _ => false,
+        };
+        let before = self.state.completion.as_ref().map_or(0.0, |v| v.height);
+        self.state.completion = if visible {
+            let c = self.completion.as_ref().unwrap();
+            let rows = c.len() + c.categories.len();
+            let window_h = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size().to_logical::<f64>(w.scale_factor()).height as f32)
+                .unwrap_or(800.0);
+            let max_h = match self.core.config.get("completion.height") {
+                Value::Str(s) => {
+                    s.trim_end_matches('%').parse::<f32>().unwrap_or(50.0) / 100.0 * window_h
+                }
+                Value::Int(i) => i as f32,
+                _ => window_h / 2.0,
+            };
+            let natural = rows as f32 * ui::COMPLETION_ROW_H;
+            let height = if self.core.config.get_bool("completion.shrink") {
+                natural.min(max_h)
+            } else {
+                max_h
+            };
+            Some(ui::CompletionView {
+                categories: c
+                    .categories
+                    .iter()
+                    .map(|cat| {
+                        (
+                            cat.name.clone(),
+                            cat.items
+                                .iter()
+                                .map(|i| [i.text.clone(), i.desc.clone(), i.extra.clone()])
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                selected: c.selected,
+                height,
+            })
+        } else {
+            None
+        };
+        let after = self.state.completion.as_ref().map_or(0.0, |v| v.height);
+        if before != after {
+            self.relayout();
+        }
+        self.request_redraw();
+    }
+
+    /// Up/Down with `--history`: walk the command history (filtered by what was typed) when
+    /// nothing is selected in the menu. Returns false to fall back to item focus.
+    fn history_step(&mut self, which: &str) -> bool {
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|c| c.selected.is_some())
+        {
+            return false;
+        }
+        let typed = match &self.history_pos {
+            Some((_, t)) => t.clone(),
+            None => self.state.cmdline.trim_start_matches(':').to_string(),
+        };
+        let matches: Vec<usize> = self
+            .cmd_history
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.starts_with(&typed))
+            .map(|(i, _)| i)
+            .collect();
+        if matches.is_empty() {
+            return false;
+        }
+        let cur = self.history_pos.as_ref().map(|(i, _)| *i);
+        let next = match (which, cur) {
+            ("prev", None) => Some(*matches.last().unwrap()),
+            ("prev", Some(i)) => matches.iter().rev().find(|&&m| m < i).copied(),
+            ("next", Some(i)) => matches.iter().find(|&&m| m > i).copied(),
+            ("next", None) => return false,
+            _ => return false,
+        };
+        match next {
+            Some(i) => {
+                self.history_pos = Some((i, typed));
+                self.state.cmdline = format!(":{}", self.cmd_history[i]);
+                tracing::debug!("history {which}: {}", self.state.cmdline);
+            }
+            None if which == "next" => {
+                // Past the newest entry: back to what was typed.
+                self.state.cmdline = format!(":{typed}");
+                self.history_pos = None;
+            }
+            None => return true,
+        }
+        self.state.focus_cmdline = true;
+        self.completion = None;
+        self.set_completion_view();
+        true
     }
 
     // --- settings ---------------------------------------------------------------------------

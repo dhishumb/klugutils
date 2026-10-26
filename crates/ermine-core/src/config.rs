@@ -214,6 +214,17 @@ impl Config {
         self.get(name)
     }
 
+    /// `aliases` as (alias, command) pairs.
+    pub fn get_aliases(&self) -> Vec<(String, String)> {
+        match self.get("aliases") {
+            Value::Dict(d) => d
+                .into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k, v.to_string())))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn get_bool(&self, name: &str) -> bool {
         self.get(name).as_bool().unwrap_or(false)
     }
@@ -556,6 +567,11 @@ impl Config {
                         removed |= entries.len() != before;
                     }
                 }
+                // Keep autoconfig.toml tidy: no empty mode tables.
+                modes.retain(|(_, keys)| !matches!(keys, Value::Dict(d) if d.is_empty()));
+            }
+            if matches!(layer.get("bindings.commands"), Some(Value::Dict(d)) if d.is_empty()) {
+                layer.remove("bindings.commands");
             }
         }
         if removed {
@@ -1137,6 +1153,11 @@ match = "bad pattern with spaces"
         assert!(b.contains(&("normal".into(), ",t".into(), "tab-prev".into())));
         assert!(!b.contains(&("normal".into(), ",t".into(), "tab-next".into())));
         assert!(c.restore_binding("normal", ",t"));
+        assert!(
+            !c.persistent_toml().contains("bindings"),
+            "{}",
+            c.persistent_toml()
+        );
         assert!(
             c.user_bindings()
                 .contains(&("normal".into(), ",t".into(), "tab-next".into()))

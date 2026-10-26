@@ -15,7 +15,22 @@ pub struct TabLabel {
     pub muted: bool,
 }
 
+/// The completion menu as drawn: categories of rows (text, description, extra).
+#[derive(Clone, Debug, Default)]
+pub struct CompletionView {
+    pub categories: Vec<(String, Vec<[String; 3]>)>,
+    pub selected: Option<(usize, usize)>,
+    /// Logical pixels the panel takes above the statusbar.
+    pub height: f32,
+}
+
 pub struct ChromeState {
+    /// Shown above the statusbar in command mode when it has rows.
+    pub completion: Option<CompletionView>,
+    /// Set by the menu when a row was clicked; the shell applies it after rendering.
+    pub clicked_item: Option<(usize, usize)>,
+    /// Set by the command line when the user edited its text (not when the shell set it).
+    pub cmdline_edited: bool,
     pub tabs: Vec<TabLabel>,
     pub current: usize,
     /// Set by the tab bar when a tab was clicked; the shell switches to it after rendering.
@@ -34,6 +49,9 @@ pub struct ChromeState {
 impl Default for ChromeState {
     fn default() -> Self {
         Self {
+            completion: None,
+            clicked_item: None,
+            cmdline_edited: false,
             tabs: Vec::new(),
             current: 0,
             clicked_tab: None,
@@ -316,6 +334,9 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                         .text_color(egui::Color32::WHITE)
                         .font(egui::TextStyle::Monospace);
                     let resp = ui.add(edit);
+                    if resp.changed() {
+                        chrome.cmdline_edited = true;
+                    }
                     if chrome.focus_cmdline {
                         resp.request_focus();
                         chrome.focus_cmdline = false;
@@ -358,7 +379,92 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                 }
             });
         });
+
+    // The completion menu sits above the statusbar (panels nest inward, so a second bottom
+    // panel lands on top of the first). The web view is shrunk by the shell to make room.
+    if chrome.mode == KeyMode::Command
+        && let Some(view) = chrome.completion.clone()
+        && view.height > 0.0
+    {
+        egui::Panel::bottom("completion")
+            .exact_size(view.height)
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(24, 24, 27)))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let width = ui.available_width();
+                let cols = [width * 0.42, width * 0.38, width * 0.20];
+                let mut shown_rows = 0.0;
+                for (ci, (name, rows)) in view.categories.iter().enumerate() {
+                    if shown_rows + COMPLETION_ROW_H > view.height {
+                        break;
+                    }
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(width, COMPLETION_ROW_H),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(45, 45, 52));
+                    ui.painter().text(
+                        rect.left_center() + egui::vec2(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::from_rgb(200, 200, 120),
+                    );
+                    shown_rows += COMPLETION_ROW_H;
+                    for (ri, row) in rows.iter().enumerate() {
+                        if shown_rows + COMPLETION_ROW_H > view.height {
+                            break;
+                        }
+                        let selected = view.selected == Some((ci, ri));
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(width, COMPLETION_ROW_H),
+                            egui::Sense::click(),
+                        );
+                        if selected {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                egui::Color32::from_rgb(70, 90, 130),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                egui::Color32::from_rgb(36, 36, 42),
+                            );
+                        }
+                        let colors = [
+                            egui::Color32::from_rgb(235, 235, 235),
+                            egui::Color32::from_rgb(170, 170, 170),
+                            egui::Color32::from_rgb(140, 170, 200),
+                        ];
+                        let mut x = rect.left() + 6.0;
+                        for (col, text) in row.iter().enumerate() {
+                            let clip = egui::Rect::from_min_max(
+                                egui::pos2(x, rect.top()),
+                                egui::pos2(x + cols[col] - 8.0, rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip).text(
+                                egui::pos2(x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                text,
+                                egui::FontId::monospace(12.0),
+                                colors[col],
+                            );
+                            x += cols[col];
+                        }
+                        if resp.clicked() {
+                            chrome.clicked_item = Some((ci, ri));
+                        }
+                        shown_rows += COMPLETION_ROW_H;
+                    }
+                }
+            });
+    }
 }
+
+pub const COMPLETION_ROW_H: f32 = 18.0;
 
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {

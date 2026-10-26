@@ -523,6 +523,9 @@ impl CommandRegistry {
     pub fn get(&self, name: &str) -> Option<&CommandSpec> {
         self.commands.get(name)
     }
+    pub fn specs(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.commands.values()
+    }
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.commands.keys().map(String::as_str)
     }

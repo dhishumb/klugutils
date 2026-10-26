@@ -5,6 +5,7 @@
 
 pub mod command;
 pub mod commands;
+pub mod completion;
 pub mod config;
 pub mod defaults;
 pub mod keyparser;

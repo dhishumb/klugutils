@@ -34,7 +34,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   qutebrowser's `configdata.yml`; regenerate with
   `uv run --no-project --with pyyaml python -I tools/gen-settings.py configdata.yml`),
   `config` (layered store: config.toml / autoconfig.toml / `:set -t`, typed parsing and
-  validation, `[[pattern]]` overrides), `urlmatch` (Chromium match patterns).
+  validation, `[[pattern]]` overrides), `urlmatch` (Chromium match patterns), `completion`
+  (menu model: categories/items per command line, focus movement with wrap-to-typed).
 - `crates/ermine-app/src/main.rs` — CEF bootstrap, winit loop, `UserEvent` channel.
 - `crates/ermine-app/src/shell.rs` — the shell: thread-local `Shell` driven by a thin winit `App`
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);
@@ -124,6 +125,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   reads settings through `self.core.config.get*` at use time; nothing is cached except what
   `apply_config` pushes into the parsers. Enum-like types (Position, NewTabPosition, ...) get
   their allowed values from a table in the generator, since qutebrowser defines them in Python.
+- Completion: the shell rebuilds `Completion` whenever the command line is edited (the egui
+  `TextEdit` reports `changed()` only for user edits, so text set by the shell does not loop),
+  on entering command mode and after `cmd-set-text`. `set_completion_view` mirrors it into
+  `ChromeState.completion` and re-lays-out the web view when the panel height changes; the
+  panel is a second bottom egui panel, added after the statusbar so it stacks above it.
 - Tabs: one CEF browser per tab, all parented to the window; only the current one is visible
   (`platform::set_child_visible`: `setHidden:` / X11 map/unmap). Events from CEF carry
   `Browser::identifier()` and are routed by id. Browser creation is synchronous

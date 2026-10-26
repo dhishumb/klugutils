@@ -8,6 +8,34 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-10-26
+
+Completion. The command line now has qutebrowser's completion menu above the statusbar.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.4.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to configure.
+
+### Added
+
+- **Completion menu** in command mode: commands (with aliases), settings with their current
+  value, setting values (booleans, allowed values, current and default), tabs for
+  `tab-select`/`tab-focus`, URLs for `open` (search engine keywords, start pages, open tabs),
+  modes for `mode-enter`. Rows filter as you type (prefix matches first, then matches in any
+  column). `<Tab>`/`<Shift-Tab>` walk the rows and put the row's text into the command line,
+  wrapping back to what was typed, as in qutebrowser; `<Ctrl-Tab>` jumps categories,
+  `<PgUp>`/`<PgDown>` page; clicking a row selects it. `<Up>`/`<Down>` walk the command
+  history when nothing is selected. `completion.show` (`always`/`auto`/`never`),
+  `completion.height`, `completion.shrink` and `completion.cmd_history_max` are honoured;
+  the web view shrinks to make room for the menu.
+- `:completion-item-yank` copies the selected row's text.
+
+### Fixed
+
+- `:bind --default` no longer leaves an empty `["bindings.commands".normal]` table behind in
+  `autoconfig.toml`.
+
 ## [0.3.0] — 2026-10-26
 
 Configuration. `~/.ermine/config.toml` with qutebrowser's setting names, `:set`, `:bind` and
