@@ -1,0 +1,343 @@
+//! Windows. The shell's own fields (`window`, `gfx`, `tabs`, `current`, `state`, ...) always
+//! describe the *active* window; every other window lives in a `WindowSlot` in `others`.
+//! Events for another window are handled by swapping its slot in, running the handler, and
+//! swapping back (`with_window`), so the rest of the shell keeps its single-window shape.
+//! Focus and key events activate a window for good. Private windows own an in-memory CEF
+//! request context and never touch history or sessions.
+
+use super::*;
+
+pub struct WindowSlot {
+    pub win_id: u32,
+    pub window: Option<Arc<Window>>,
+    pub gfx: Option<ui::Gfx>,
+    pub tabs: Vec<Tab>,
+    pub current: usize,
+    pub last_tab: Option<i32>,
+    pub closed_urls: Vec<String>,
+    pub state: ui::ChromeState,
+    pub private: bool,
+    pub context: Option<RequestContext>,
+    /// All tabs were asked to close; the slot goes away once they are gone.
+    pub closing: bool,
+}
+
+/// A window the event loop still has to create (`open -w`, session restore).
+pub struct PendingWindow {
+    pub urls: Vec<String>,
+    pub current: usize,
+    pub private: bool,
+}
+
+/// Chrome state that belongs to the shell, not to a window: it follows the active window.
+fn carry_chrome(from: &mut ui::ChromeState, to: &mut ui::ChromeState) {
+    to.prompt = from.prompt.take();
+    to.completion = from.completion.take();
+    to.cmdline = std::mem::take(&mut from.cmdline);
+    to.focus_cmdline = std::mem::take(&mut from.focus_cmdline);
+    to.message = from.message.take();
+    to.keystring = std::mem::take(&mut from.keystring);
+    to.downloads = std::mem::take(&mut from.downloads);
+    to.downloads_height = std::mem::take(&mut from.downloads_height);
+    to.downloads_top = from.downloads_top;
+    to.download_colors = from.download_colors.clone();
+    to.mode = from.mode;
+}
+
+impl Shell {
+    /// Exchange the active window with `others[i]`.
+    fn swap_slot(&mut self, i: usize) {
+        let o = &mut self.others[i];
+        std::mem::swap(&mut self.win_id, &mut o.win_id);
+        std::mem::swap(&mut self.window, &mut o.window);
+        std::mem::swap(&mut self.gfx, &mut o.gfx);
+        std::mem::swap(&mut self.tabs, &mut o.tabs);
+        std::mem::swap(&mut self.current, &mut o.current);
+        std::mem::swap(&mut self.last_tab, &mut o.last_tab);
+        std::mem::swap(&mut self.closed_urls, &mut o.closed_urls);
+        std::mem::swap(&mut self.state, &mut o.state);
+        std::mem::swap(&mut self.private, &mut o.private);
+        std::mem::swap(&mut self.context, &mut o.context);
+        std::mem::swap(&mut self.window_closing, &mut o.closing);
+    }
+
+    /// `Some(None)` = the active window, `Some(Some(i))` = `others[i]`, `None` = unknown.
+    fn window_pos(&self, id: WindowId) -> Option<Option<usize>> {
+        if self.window.as_ref().is_some_and(|w| w.id() == id) {
+            return Some(None);
+        }
+        self.others
+            .iter()
+            .position(|o| o.window.as_ref().is_some_and(|w| w.id() == id))
+            .map(Some)
+    }
+
+    fn browser_pos(&self, browser: i32) -> Option<Option<usize>> {
+        if self.tabs.iter().any(|t| t.id == browser) {
+            return Some(None);
+        }
+        self.others
+            .iter()
+            .position(|o| o.tabs.iter().any(|t| t.id == browser))
+            .map(Some)
+    }
+
+    /// Run `f` with window `id` swapped in (temporarily, unless it is active already).
+    pub(super) fn with_window<R>(
+        &mut self,
+        id: WindowId,
+        f: impl FnOnce(&mut Shell) -> R,
+    ) -> Option<R> {
+        match self.window_pos(id)? {
+            None => Some(f(self)),
+            Some(i) => {
+                self.swap_slot(i);
+                let r = f(self);
+                self.swap_slot(i);
+                Some(r)
+            }
+        }
+    }
+
+    /// Run `f` with the window owning `browser` swapped in; the active window for events
+    /// that carry no browser.
+    pub(super) fn with_browser_window<R>(
+        &mut self,
+        browser: Option<i32>,
+        f: impl FnOnce(&mut Shell) -> R,
+    ) -> R {
+        match browser.and_then(|b| self.browser_pos(b)).flatten() {
+            None => f(self),
+            Some(i) => {
+                self.swap_slot(i);
+                let r = f(self);
+                self.swap_slot(i);
+                r
+            }
+        }
+    }
+
+    /// Make window `id` the active one. Returns false if it is unknown.
+    pub(super) fn activate_window(&mut self, id: WindowId) -> bool {
+        match self.window_pos(id) {
+            None => false,
+            Some(None) => true,
+            Some(Some(i)) => {
+                self.activate_slot(i);
+                true
+            }
+        }
+    }
+
+    pub(super) fn activate_browser_window(&mut self, browser: i32) {
+        if let Some(Some(i)) = self.browser_pos(browser) {
+            self.activate_slot(i);
+        }
+    }
+
+    fn activate_slot(&mut self, i: usize) {
+        let mut chrome = std::mem::take(&mut self.state);
+        self.swap_slot(i);
+        carry_chrome(&mut chrome, &mut self.state);
+        self.others[i].state = chrome;
+        // A hint session belongs to a tab of the window it started in.
+        if self.core.modeman.mode == KeyMode::Hint
+            && self
+                .hinting
+                .as_ref()
+                .is_some_and(|h| !self.tabs.iter().any(|t| t.id == h.tab))
+        {
+            let _ = self.core.modeman.leave(KeyMode::Hint, "window changed", true);
+            self.process_mode_events();
+        }
+        tracing::debug!(win = self.win_id, "window activated");
+        self.sync_chrome();
+        self.relayout();
+        self.request_redraw();
+    }
+
+    // --- creation ----------------------------------------------------------------------------
+
+    /// Ask the event loop for a new window showing `urls` (`open -w`, `tab-give`, restore).
+    pub(super) fn open_window(&mut self, urls: Vec<String>, current: usize, private: bool) {
+        if urls.is_empty() {
+            return;
+        }
+        self.pending_windows.push(PendingWindow {
+            urls,
+            current,
+            private,
+        });
+    }
+
+    pub(super) fn take_pending_windows(&mut self) -> Vec<PendingWindow> {
+        std::mem::take(&mut self.pending_windows)
+    }
+
+    /// The event loop created the window: park the active one and open the tabs in it.
+    pub(super) fn add_window(&mut self, window: Arc<Window>, gfx: ui::Gfx, p: PendingWindow) {
+        self.next_win_id += 1;
+        let context = if p.private {
+            let settings = RequestContextSettings {
+                size: std::mem::size_of::<RequestContextSettings>(),
+                persist_session_cookies: 0,
+                ..Default::default()
+            };
+            request_context_create_context(Some(&settings), None)
+        } else {
+            None
+        };
+        let mut chrome = std::mem::take(&mut self.state);
+        let slot = WindowSlot {
+            win_id: self.next_win_id,
+            window: Some(window),
+            gfx: Some(gfx),
+            tabs: Vec::new(),
+            current: 0,
+            last_tab: None,
+            closed_urls: Vec::new(),
+            state: ui::ChromeState::default(),
+            private: p.private,
+            context,
+            closing: false,
+        };
+        self.others.push(slot);
+        let i = self.others.len() - 1;
+        self.swap_slot(i);
+        carry_chrome(&mut chrome, &mut self.state);
+        self.others[i].state = chrome;
+        if let Some(w) = &self.window {
+            w.set_title(if self.private {
+                "Ermine (private)"
+            } else {
+                "Ermine"
+            });
+        }
+        tracing::info!(win = self.win_id, private = self.private, "window opened");
+        for (n, url) in p.urls.iter().enumerate() {
+            let background = n != p.current;
+            let pos = self.tabs.len();
+            self.open_tab(url, background, pos);
+        }
+        self.sync_chrome();
+        self.request_redraw();
+    }
+
+    // --- closing -----------------------------------------------------------------------------
+
+    pub(super) fn total_tabs(&self) -> usize {
+        self.tabs.len() + self.others.iter().map(|o| o.tabs.len()).sum::<usize>()
+    }
+
+    /// Close every tab of the window; the slot is dropped once CEF reports them gone.
+    pub(super) fn close_window(&mut self, id: WindowId) {
+        self.with_window(id, |s| {
+            s.window_closing = true;
+            for tab in &mut s.tabs {
+                if !tab.closing {
+                    tab.closing = true;
+                    if let Some(h) = tab.browser.host() {
+                        h.close_browser(1);
+                    }
+                }
+            }
+            if s.tabs.is_empty() {
+                s.window_closing = true;
+            }
+        });
+        self.drop_closed_windows();
+    }
+
+    /// Remove slots whose tabs are gone; if the active window is among them, move to another.
+    pub(super) fn drop_closed_windows(&mut self) {
+        if self.quitting {
+            return;
+        }
+        if self.window_closing && self.tabs.is_empty() {
+            if let Some(i) = self.others.iter().position(|o| !o.closing) {
+                self.activate_slot(i);
+                self.focus_page();
+            } else {
+                self.quit();
+                return;
+            }
+        }
+        let before = self.others.len();
+        self.others.retain(|o| !(o.closing && o.tabs.is_empty()));
+        if self.others.len() != before {
+            tracing::info!("window closed");
+        }
+    }
+
+    /// `window-only`: close every other window.
+    pub(super) fn cmd_window_only(&mut self) {
+        let ids: Vec<WindowId> = self
+            .others
+            .iter()
+            .filter_map(|o| o.window.as_ref().map(|w| w.id()))
+            .collect();
+        for id in ids {
+            self.close_window(id);
+        }
+    }
+
+    /// `tab-give [win_id] [--private]`: move the current tab to another window (a new one
+    /// without `win_id`). The page is reopened there; CEF views cannot change parent.
+    pub(super) fn cmd_tab_give(&mut self, win_id: Option<&str>, private: bool) {
+        let Some(tab) = self.tabs.get(self.current) else {
+            return self.error("No tab to give".into());
+        };
+        let url = tab.url.clone();
+        match win_id {
+            None => {
+                self.open_window(vec![url], 0, private);
+                self.close_tab(self.current, true);
+            }
+            Some(w) => {
+                let Ok(w) = w.parse::<u32>() else {
+                    return self.error(format!("tab-give: invalid window id {w}"));
+                };
+                if w == self.win_id {
+                    return self.error("Can't give a tab to the same window".into());
+                }
+                let Some(i) = self.others.iter().position(|o| o.win_id == w) else {
+                    return self.error(format!("There's no window with id {w}!"));
+                };
+                self.close_tab(self.current, true);
+                self.swap_slot(i);
+                let pos = self.tabs.len();
+                self.open_tab(&url, true, pos);
+                self.swap_slot(i);
+            }
+        }
+    }
+
+    /// `tab-take <win_id>/<index>`: move a tab from another window into this one.
+    pub(super) fn cmd_tab_take(&mut self, spec: &str) {
+        let Some((w, idx)) = spec.split_once('/') else {
+            return self.error("tab-take: expected win_id/index".into());
+        };
+        let (Ok(w), Ok(idx)) = (w.parse::<u32>(), idx.parse::<usize>()) else {
+            return self.error(format!("tab-take: invalid value {spec}"));
+        };
+        let Some(i) = self.others.iter().position(|o| o.win_id == w) else {
+            return self.error(format!("There's no window with id {w}!"));
+        };
+        let url = {
+            self.swap_slot(i);
+            let url = self.tabs.get(idx.wrapping_sub(1)).map(|t| t.url.clone());
+            if url.is_some() {
+                self.close_tab(idx - 1, true);
+            }
+            self.swap_slot(i);
+            url
+        };
+        match url {
+            Some(url) => {
+                let pos = self.new_tab_index(false);
+                self.open_tab(&url, false, pos);
+            }
+            None => self.error(format!("There's no tab with index {idx} in window {w}!")),
+        }
+    }
+}

@@ -25,6 +25,7 @@ use downloads::{DlUpdate, Download};
 use hints::Hinting;
 use urlmarks::Urlmarks;
 
+mod caret;
 mod downloads;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
@@ -32,6 +33,8 @@ pub mod pages;
 mod scripts;
 mod spawn;
 mod urlmarks;
+mod windows;
+use windows::{PendingWindow, WindowSlot};
 use std::collections::VecDeque;
 use std::{
     cell::RefCell,
@@ -123,6 +126,21 @@ pub enum BrowserEvent {
     },
 }
 
+impl BrowserEvent {
+    /// The browser the event is about (`Message` has none).
+    fn browser_id(&self) -> Option<i32> {
+        match self {
+            BrowserEvent::Created { id, .. }
+            | BrowserEvent::Closed { id, .. }
+            | BrowserEvent::Title { id, .. }
+            | BrowserEvent::Url { id, .. }
+            | BrowserEvent::Loading { id, .. }
+            | BrowserEvent::JsResult { id, .. } => Some(*id),
+            BrowserEvent::Message(_) => None,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Thread-local shell instance and the winit handler that drives it.
 
@@ -196,6 +214,22 @@ fn pump() {
 }
 
 fn after(event_loop: &ActiveEventLoop) {
+    // Windows asked for by commands are created here, where the event loop is at hand.
+    let pending = with_shell(|s| s.take_pending_windows()).unwrap_or_default();
+    for p in pending {
+        let attrs = Window::default_attributes()
+            .with_title(if p.private { "Ermine (private)" } else { "Ermine" })
+            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
+        match event_loop.create_window(attrs) {
+            Ok(window) => {
+                let window = Arc::new(window);
+                let gfx = ui::Gfx::new(window.clone());
+                with_shell(|s| s.add_window(window, gfx, p));
+                drain_deferred();
+            }
+            Err(e) => tracing::error!("creating a window failed: {e}"),
+        }
+    }
     let (exit, pump_now, next) = with_shell(|s| {
         let pump_now = s.next_cef_work.is_some_and(|t| t <= Instant::now());
         (s.should_exit, pump_now, s.next_cef_work)
@@ -240,8 +274,8 @@ impl ApplicationHandler<UserEvent> for App {
         after(event_loop);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        with_shell(|s| s.window_event(event));
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        with_shell(|s| s.window_event(id, event));
         drain_deferred();
         after(event_loop);
     }
@@ -524,6 +558,16 @@ pub struct Shell {
     downloads_cleanup: Option<Instant>,
     /// The last `:spawn --output` (command line, stdout, stderr) for `ermine://spawn-output`.
     spawn_output: Option<(String, String, String)>,
+    /// Id of the active window (`tab-give`, `:tabs` page); `others` holds the rest.
+    win_id: u32,
+    next_win_id: u32,
+    others: Vec<WindowSlot>,
+    pending_windows: Vec<PendingWindow>,
+    /// The active window is a private window (in-memory request context, no history).
+    private: bool,
+    context: Option<RequestContext>,
+    /// The active window's tabs are closing; drop it once they are gone.
+    window_closing: bool,
     /// The greasemonkey bundle (None when no scripts) and the user stylesheet CSS.
     greasemonkey: Option<String>,
     user_css: Option<String>,
@@ -578,6 +622,13 @@ impl Shell {
             spawn_output: None,
             greasemonkey: None,
             user_css: None,
+            win_id: 1,
+            next_win_id: 1,
+            others: Vec::new(),
+            pending_windows: Vec::new(),
+            private: false,
+            context: None,
+            window_closing: false,
             pending_js: HashMap::new(),
             next_js_id: 0,
         }
@@ -660,6 +711,26 @@ impl Shell {
                 self.open_initial_tab();
             }
             UserEvent::Browser(ev) => {
+                let bid = ev.browser_id();
+                self.with_browser_window(bid, |s| s.browser_event(ev));
+                self.drop_closed_windows();
+            }
+            UserEvent::Quit => self.quit(),
+            UserEvent::Wake => {}
+            UserEvent::Prompt(prompt) => self.ask(prompt),
+            UserEvent::Call(call) => (call.0)(self),
+            UserEvent::HistoryLoaded(entries) => {
+                tracing::debug!(entries = entries.len(), "history available for completion");
+                self.history.set_loaded(entries);
+            }
+        }
+        pump_now
+    }
+
+    /// A CEF browser event, with the owning window swapped in.
+    fn browser_event(&mut self, ev: BrowserEvent) {
+        {
+            {
                 let _: () = match ev {
                     BrowserEvent::Created { .. } => {}
                     BrowserEvent::Closed { id } => {
@@ -672,7 +743,9 @@ impl Shell {
                             t.title = title.clone();
                             t.url.clone()
                         });
-                        if let Some(url) = url {
+                        if let Some(url) = url
+                            && !self.private
+                        {
                             self.history.set_title(&url, &title);
                         }
                     }
@@ -682,7 +755,7 @@ impl Shell {
                             t.url = url.clone();
                             changed
                         });
-                        if changed == Some(true) && !self.history_excluded(&url) {
+                        if changed == Some(true) && !self.private && !self.history_excluded(&url) {
                             self.history.visit(&url, "");
                         }
                     }
@@ -724,16 +797,7 @@ impl Shell {
                 self.sync_chrome();
                 self.request_redraw();
             }
-            UserEvent::Quit => self.quit(),
-            UserEvent::Wake => {}
-            UserEvent::Prompt(prompt) => self.ask(prompt),
-            UserEvent::Call(call) => (call.0)(self),
-            UserEvent::HistoryLoaded(entries) => {
-                tracing::debug!(entries = entries.len(), "history available for completion");
-                self.history.set_loaded(entries);
-            }
         }
-        pump_now
     }
 
     fn request_redraw(&self) {
@@ -755,7 +819,28 @@ impl Shell {
         self.open_initial_tab();
     }
 
-    fn window_event(&mut self, event: WindowEvent) {
+    fn window_event(&mut self, id: WindowId, event: WindowEvent) {
+        match &event {
+            // Input lands in the window the user is using: make it the active one.
+            WindowEvent::Focused(true)
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. } => {
+                if !self.activate_window(id) {
+                    return;
+                }
+                self.window_event_active(event);
+            }
+            WindowEvent::CloseRequested if !self.others.is_empty() && !self.quitting => {
+                self.close_window(id);
+            }
+            _ => {
+                self.with_window(id, |s| s.window_event_active(event));
+            }
+        }
+    }
+
+    fn window_event_active(&mut self, event: WindowEvent) {
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -927,7 +1012,7 @@ impl Shell {
             Some(&cef_url),
             Some(&settings),
             None,
-            None,
+            self.context.as_mut(),
         ) else {
             self.error("failed to create a browser view".into());
             return false;
@@ -1028,7 +1113,13 @@ impl Shell {
         if self.tabs.len() == 1 && !self.quitting {
             match self.core.config.get_string("tabs.last_close").as_str() {
                 "close" => {
-                    self.quit();
+                    if self.others.iter().any(|o| !o.closing) {
+                        if let Some(id) = self.window.as_ref().map(|w| w.id()) {
+                            self.close_window(id);
+                        }
+                    } else {
+                        self.quit();
+                    }
                     return true;
                 }
                 "blank" => self.navigate("about:blank"),
@@ -1063,7 +1154,7 @@ impl Shell {
         }
         if self.tabs.is_empty() {
             self.current = 0;
-            if self.quitting {
+            if self.quitting && self.total_tabs() == 0 {
                 self.should_exit = true;
             }
             self.sync_chrome();
@@ -1118,6 +1209,8 @@ impl Shell {
 
     /// Mirror the tab list and the current tab into the chrome state.
     fn sync_chrome(&mut self) {
+        self.state.private = self.private;
+        self.state.win_id = self.win_id;
         let cur = self.tabs.get(self.current);
         self.state.title = cur.map(|t| t.title.clone()).unwrap_or_default();
         self.state.url = cur.map(|t| t.url.clone()).unwrap_or_default();
@@ -1327,11 +1420,15 @@ impl Shell {
                 tracing::warn!("auto_save.session: {e}");
             }
         }
-        if self.tabs.is_empty() {
+        if self.total_tabs() == 0 {
             self.should_exit = true;
             return;
         }
-        for tab in &mut self.tabs {
+        for tab in self
+            .tabs
+            .iter_mut()
+            .chain(self.others.iter_mut().flat_map(|o| o.tabs.iter_mut()))
+        {
             tab.closing = true;
             if let Some(host) = tab.browser.host() {
                 host.close_browser(1);
@@ -1453,6 +1550,9 @@ impl Shell {
                             self.state.focus_cmdline = true;
                             self.focus_chrome();
                         }
+                        if mode == KeyMode::Caret {
+                            self.caret_enter();
+                        }
                     }
                     ModeEvent::Left { mode, new_mode } => {
                         tracing::debug!("left {mode} -> {new_mode}");
@@ -1468,6 +1568,9 @@ impl Shell {
                         }
                         if mode == KeyMode::Hint {
                             self.hint_stop();
+                        }
+                        if mode == KeyMode::Caret {
+                            self.caret_leave();
                         }
                         if matches!(mode, KeyMode::Prompt | KeyMode::Yesno)
                             && let Some(p) = self.active_prompt.take()
@@ -1596,7 +1699,7 @@ impl Shell {
                     url = url.replacen("http://", "https://", 1);
                 }
                 if args.flag("window") || args.flag("private") {
-                    self.error("open: windows and private windows are not implemented yet".into());
+                    self.open_window(vec![url], 0, args.flag("private"));
                 } else if args.flag("tab") || args.flag("bg") || args.flag("related") {
                     let pos = self.new_tab_index(args.flag("related"));
                     self.open_tab(&url, args.flag("bg"), pos);
@@ -1691,7 +1794,22 @@ impl Shell {
                 }
             }
             "zoom-in" | "zoom-out" | "zoom" => self.zoom(&inv.name, args.pos(0), count),
+            "yank" if args.pos(0) == Some("selection") => {
+                self.yank_selection(args.flag("sel"), args.flag("quiet"))
+            }
             "yank" => self.yank(args.pos(0).unwrap_or("url"), args.flag("quiet")),
+            "move-to-next-char" | "move-to-prev-char" | "move-to-next-word"
+            | "move-to-end-of-word" | "move-to-prev-word" | "move-to-next-line"
+            | "move-to-prev-line" | "move-to-start-of-line" | "move-to-end-of-line"
+            | "move-to-start-of-next-block" | "move-to-start-of-prev-block"
+            | "move-to-end-of-next-block" | "move-to-end-of-prev-block"
+            | "move-to-start-of-document" | "move-to-end-of-document" => {
+                self.cmd_move_to(&inv.name, n.max(1) as usize)
+            }
+            "selection-toggle" | "selection-drop" | "selection-reverse" => {
+                self.cmd_selection(&inv.name, args.flag("line"))
+            }
+            "selection-follow" => self.cmd_selection_follow(args.flag("tab")),
             "search" => {
                 let text = args.pos(0).unwrap_or("").to_string();
                 let forward = !args.flag("reverse");
@@ -1862,7 +1980,6 @@ impl Shell {
             }
             "navigate" => self.navigate_cmd(args.pos(0).unwrap_or(""), n),
             "quit" | "close" => self.quit(),
-            "window-only" => {}
             "tab-next" => self.tab_step(n),
             "tab-prev" => self.tab_step(-n),
             "tab-close" => {
@@ -1906,7 +2023,8 @@ impl Shell {
             }
             "tab-clone" => {
                 if args.flag("window") {
-                    self.error("tab-clone --window: windows are not implemented yet".into());
+                    let url = self.state.url.clone();
+                    self.open_window(vec![url], 0, self.private);
                 } else {
                     let url = self.state.url.clone();
                     let pos = self.new_tab_index(true);
@@ -1938,7 +2056,10 @@ impl Shell {
             }
             "undo" => {
                 if args.flag("window") {
-                    self.error("undo --window: windows are not implemented yet".into());
+                    match self.closed_urls.pop() {
+                        Some(url) => self.open_window(vec![url], 0, self.private),
+                        None => self.error("Nothing to undo!".into()),
+                    }
                 } else {
                     let depth = count
                         .or_else(|| args.pos(0).and_then(|d| d.parse().ok()))
@@ -2228,9 +2349,12 @@ impl Shell {
                     Err(e) => self.error(format!("Error while deleting session: {e}")),
                 }
             }
-            "tab-give" | "tab-take" => {
-                self.error(format!("{}: windows are not implemented yet", inv.name))
-            }
+            "tab-give" => self.cmd_tab_give(args.pos(0), args.flag("private")),
+            "tab-take" => match args.pos(0) {
+                Some(spec) => self.cmd_tab_take(spec),
+                None => self.error("tab-take: index is required".into()),
+            },
+            "window-only" => self.cmd_window_only(),
             "help" | "history" | "version" | "messages" => {
                 let url = match inv.name.as_str() {
                     "help" => match args.pos(0) {
@@ -2245,7 +2369,7 @@ impl Shell {
                     },
                 };
                 if args.flag("window") {
-                    self.error(format!("{}: windows are not implemented yet", inv.name));
+                    self.open_window(vec![url], 0, self.private);
                 } else if args.flag("tab") || args.flag("bg") {
                     let pos = self.new_tab_index(false);
                     self.open_tab(&url, args.flag("bg"), pos);
@@ -2603,19 +2727,42 @@ impl Shell {
         }
     }
 
+    /// Every non-private window: the active one first, the rest as `windows`.
     fn snapshot_session(&self) -> Session {
-        Session {
-            tabs: self
-                .tabs
-                .iter()
+        fn tabs_of(tabs: &[Tab]) -> Vec<SessionTab> {
+            tabs.iter()
                 .filter(|t| !t.closing)
                 .map(|t| SessionTab {
                     url: t.url.clone(),
                     title: t.title.clone(),
                     pinned: t.pinned,
                 })
-                .collect(),
-            current: self.current,
+                .collect()
+        }
+        let mut windows: Vec<session::SessionWindow> = Vec::new();
+        let mut first: Option<session::SessionWindow> = None;
+        if !self.private {
+            first = Some(session::SessionWindow {
+                tabs: tabs_of(&self.tabs),
+                current: self.current,
+            });
+        }
+        for o in self.others.iter().filter(|o| !o.private && !o.closing) {
+            let w = session::SessionWindow {
+                tabs: tabs_of(&o.tabs),
+                current: o.current,
+            };
+            if first.is_none() {
+                first = Some(w);
+            } else {
+                windows.push(w);
+            }
+        }
+        let first = first.unwrap_or_default();
+        Session {
+            tabs: first.tabs,
+            current: first.current,
+            windows,
         }
     }
 
@@ -2640,6 +2787,13 @@ impl Shell {
                 }
                 opened += 1;
             }
+        }
+        for w in &s.windows {
+            self.open_window(
+                w.tabs.iter().map(|t| t.url.clone()).collect(),
+                w.current,
+                false,
+            );
         }
         // Close the pre-existing tabs now that the session's own are in place.
         for idx in old.into_iter().rev() {
@@ -3318,7 +3472,12 @@ wrap_keyboard_handler! {
             let ev = event.clone();
             match event.type_ {
                 KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN => {
-                    let consumed = with_shell(|s| s.page_key_press(&ev)).unwrap_or(false);
+                    let bid = browser_id(_browser);
+                    let consumed = with_shell(|s| {
+                        s.activate_browser_window(bid);
+                        s.page_key_press(&ev)
+                    })
+                    .unwrap_or(false);
                     SWALLOW_CHAR.with(|c| c.set(consumed));
                     consumed as i32
                 }

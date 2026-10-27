@@ -69,6 +69,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `content.user_stylesheets`; `:adblock-update` and the blocking config push.
 - `crates/ermine-app/src/blocking.rs` — host + Brave adblock engine state behind a global lock,
   queried from CEF's IO thread; `src/fetch.rs` downloads through CEF `URLRequest`.
+- `crates/ermine-app/src/shell/windows.rs` — windows: the shell's fields describe the *active*
+  window, other windows are `WindowSlot`s swapped in to handle their events (`with_window`,
+  `with_browser_window`); focus/key/mouse events activate a window; windows are created in
+  `after()` from `pending_windows`; private windows own a CEF `RequestContext`.
+- `crates/ermine-app/src/shell/caret.rs` + `src/js/caret.js` — caret mode on the DOM
+  Selection API (`Selection.modify`), drawn caret, `yank selection`, `selection-follow`.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -169,6 +175,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `shell_call` closure; the answer closure calls `cont`/`cancel`/`select` on the main thread.
   Leaving the prompt mode (Escape) cancels. Commands run in the prompt modes must be listed
   in the command's `modes` (`prompt-accept` is Prompt + Yesno).
+- Windows: never read `self.tabs`/`self.state` for a browser without going through
+  `with_browser_window(id, ..)`; a browser may belong to a window that is not active. The
+  swap is symmetric, so handlers must not keep indexes across it. Chrome state that belongs
+  to the shell (prompt, cmdline, downloads, message) is carried over on activation.
 - Tabs: one CEF browser per tab, all parented to the window; only the current one is visible
   (`platform::set_child_visible`: `setHidden:` / X11 map/unmap). Events from CEF carry
   `Browser::identifier()` and are routed by id. Browser creation is synchronous

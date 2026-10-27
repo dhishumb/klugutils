@@ -8,6 +8,48 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-10-26
+
+Windows, private windows and caret mode. Milestone 2 phase F; milestone 2 (qutebrowser
+parity) is complete.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.13.0 &&
+./scripts/install.sh --upgrade` from source. Sessions gain an optional `[[windows]]` list;
+old session files load unchanged.
+
+### Added
+
+- **Multiple windows**: `open -w`, `tab-clone -w`, `undo -w`, `bookmark-load -w`,
+  `quickmark-load -w`, `help -w` and friends open a new window; `tab-give [win_id]` moves the
+  current tab to another (or a new) window, `tab-take win_id/index` pulls one in,
+  `window-only` closes the others, closing the last tab of a window closes that window
+  (`tabs.last_close = close`) and `:quit` closes everything. Windows are numbered from 1 in
+  creation order. Input goes to the window you type or click in; the command line, prompts
+  and the downloads bar follow the active window. Sessions save and restore every window.
+- **Private windows** (`open --private`, `tab-give --private`): their tabs share an
+  in-memory Chromium request context (cookies, cache and storage vanish with the window),
+  nothing they visit is written to history, and they are left out of sessions. The window
+  title says "(private)" and the statusbar shows `[private]`.
+- **Caret mode** (`v`, `V` for line selection, `Esc`/`c` to leave): `h`/`j`/`k`/`l`,
+  `w`/`b`/`e`, `0`/`$`, `[`/`]`/`{`/`}`, `gg`/`G` move the caret (with counts), `v`/`Space`
+  toggle selecting, `Ctrl-Space` drops the selection, `o` swaps its ends, `y`/`Y`/`Return`
+  yank it, `:selection-follow [--tab]` opens the link under it. Built on the DOM Selection
+  API with a drawn caret that scrolls into view. `yank selection` now works in every mode.
+
+### Changed
+
+- Moving a tab between windows reopens the page there (CEF views cannot change parent
+  window), so its back/forward history does not travel with it.
+
+### Known limitations
+
+- One mode manager serves all windows: the input mode (insert, caret, hints) does not
+  switch per window, though a hint session is abandoned when another window is activated.
+- Line selection extends by visual line; `move-to-end-of-word` behaves like
+  `move-to-next-word` (both stop at word ends in Chromium's model).
+
 ## [0.12.0] — 2026-10-26
 
 Greasemonkey scripts, user stylesheets and request blocking. Milestone 2 phase E.

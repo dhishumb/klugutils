@@ -76,7 +76,8 @@ impl Shell {
     /// `open` semantics shared by `bookmark-load` / `quickmark-load`.
     fn open_mark(&mut self, url: &str, tab: bool, bg: bool, window: bool, name: &str) {
         if window {
-            return self.error(format!("{name} --window: windows are not implemented yet"));
+            let _ = name;
+            return self.open_window(vec![url.to_string()], 0, self.private);
         }
         if tab || bg {
             let pos = self.new_tab_index(false);

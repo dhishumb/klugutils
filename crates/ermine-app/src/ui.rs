@@ -85,6 +85,9 @@ pub struct ChromeState {
     pub mode: KeyMode,
     /// Partially entered key chain (and count), shown at the right of the statusbar.
     pub keystring: String,
+    /// The window is a private window; shown in the statusbar.
+    pub private: bool,
+    pub win_id: u32,
     pub downloads: Vec<DownloadRow>,
     /// Logical pixels the downloads bar takes (0 when empty).
     pub downloads_height: f32,
@@ -111,6 +114,8 @@ impl Default for ChromeState {
             message: None,
             mode: KeyMode::Normal,
             keystring: String::new(),
+            private: false,
+            win_id: 1,
             downloads: Vec::new(),
             downloads_height: 0.0,
             downloads_top: true,
@@ -426,6 +431,10 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                         KeyMode::Caret => egui::Color32::from_rgb(230, 160, 120),
                         _ => egui::Color32::from_rgb(200, 200, 120),
                     };
+                    if chrome.private {
+                        ui.colored_label(egui::Color32::from_rgb(200, 140, 230), "[private]");
+                        ui.separator();
+                    }
                     if chrome.mode != KeyMode::Normal {
                         ui.colored_label(
                             mode_color,
