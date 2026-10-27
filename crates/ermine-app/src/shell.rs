@@ -22,8 +22,10 @@ use crate::history::History;
 use crate::session::{self, Session, SessionTab};
 use ermine_core::hints::WordHinter;
 use hints::Hinting;
+use urlmarks::Urlmarks;
 
 mod hints;
+mod urlmarks;
 use std::collections::VecDeque;
 use std::{
     cell::RefCell,
@@ -488,6 +490,8 @@ pub struct Shell {
     last_search: Option<(String, bool)>,
     /// The running hint session, if any.
     hinting: Option<Hinting>,
+    /// Quickmarks and bookmarks (`~/.ermine/quickmarks`, `~/.ermine/bookmarks/urls`).
+    urlmarks: Urlmarks,
     /// `hints.dictionary` contents, keyed by path.
     word_hinter: Option<(String, WordHinter)>,
     /// `Runtime.evaluate` calls waiting for their result, by message id.
@@ -531,6 +535,7 @@ impl Shell {
             last_search: None,
             hinting: None,
             word_hinter: None,
+            urlmarks: Urlmarks::load(),
             pending_js: HashMap::new(),
             next_js_id: 0,
         }
@@ -2128,6 +2133,9 @@ impl Shell {
             "tab-give" | "tab-take" => {
                 self.error(format!("{}: windows are not implemented yet", inv.name))
             }
+            "bookmark-add" | "bookmark-del" | "bookmark-list" | "bookmark-load"
+            | "bookmarks-reload" | "quickmark-add" | "quickmark-del" | "quickmark-load"
+            | "quickmark-save" | "quickmarks-reload" => self.cmd_urlmark(&inv),
             other => self.error(format!("{other}: not implemented yet")),
         }
     }
@@ -2555,12 +2563,26 @@ impl Shell {
                 .collect()
         };
         let sessions = session::list();
+        let quickmarks: Vec<(String, String)> = self
+            .urlmarks
+            .quickmarks
+            .iter()
+            .map(|(n, u)| (n.to_string(), u.to_string()))
+            .collect();
+        let bookmarks: Vec<(String, String)> = self
+            .urlmarks
+            .bookmarks
+            .iter()
+            .map(|(u, t)| (u.to_string(), t.to_string()))
+            .collect();
         let sources = Sources {
             registry: &self.core.registry,
             config: &self.core.config,
             tabs: &tabs,
             history: &history,
             sessions: &sessions,
+            quickmarks: &quickmarks,
+            bookmarks: &bookmarks,
         };
         let completion = Completion::for_text(&text, &sources);
         tracing::debug!(

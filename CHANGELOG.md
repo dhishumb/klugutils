@@ -8,11 +8,45 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-10-26
+
+Bookmarks and quickmarks. Milestone 2 phase A.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.8.0 &&
+./scripts/install.sh --upgrade` from source. Existing qutebrowser `quickmarks` and
+`bookmarks/urls` files can be copied into `~/.ermine/` as they are.
+
+### Added
+
+- **Quickmarks** (`m` saves the current page under a name you are prompted for, `b` / `B` /
+  `wb` put `:quickmark-load` on the command line with completion, `:quickmark-add url name`,
+  `:quickmark-del [--all] [name]`, `:quickmark-load [-t|-b|-w] name`, `:quickmarks-reload`).
+  Saving under an existing name asks before overwriting, as in qutebrowser.
+- **Bookmarks** (`M` bookmarks the current page, `gb` / `gB` / `wB` put `:bookmark-load` on
+  the command line, `:bookmark-add [--toggle] [url title]`, `:bookmark-del [--all] [url]`,
+  `:bookmark-load [-t|-b|-w] [--delete] url`, `:bookmarks-reload`). Bookmarking an already
+  bookmarked page is an error unless `--toggle`, which removes it instead.
+- **`:bookmark-list` (`Sq`, `Sb` jumps to the bookmarks)** opens a page listing both. Until
+  the `ermine://` pages exist (phase D) it is served as a `data:` URL, so the URL in the
+  statusbar is long and the page is not recorded in history.
+- **Completion:** `:open` and `:tab-clone` now list Quickmarks and Bookmarks categories
+  between the URLs and History categories; `:quickmark-load` / `:quickmark-del` complete
+  names, `:bookmark-load` / `:bookmark-del` complete bookmarked URLs. Typing filters on the
+  name or title as well as the URL.
+- Files live at `~/.ermine/quickmarks` (`name url` per line) and `~/.ermine/bookmarks/urls`
+  (`url title` per line), qutebrowser's formats, written atomically off the main thread.
+
 ### Fixed
 
 - `scripts/release.sh --upload` reported "no GitHub release" on the Linux box, where the
   tree is synced with tar and has no git remote for `gh` to infer the repository from; the
   script now names `dhishumb/ermine` explicitly. The 0.7.0 Linux tarball was uploaded by hand.
+
+### Known limitations
+
+- `--window` variants report that windows are not implemented yet (phase F).
 
 ## [0.7.0] — 2026-10-26
 

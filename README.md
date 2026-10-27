@@ -8,10 +8,11 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.7.0, milestone 1 (core browsing) complete, milestone 2 (qutebrowser parity) started with hints. qutebrowser's key model, modes, command parser,
+Status: 0.8.0, milestone 1 (core browsing) complete, milestone 2 (qutebrowser parity) in progress: hints, bookmarks and quickmarks. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
-history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs) and hints.
+history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
+quickmarks.
 `CHANGELOG.md` lists what works and what does not; `CLAUDE.md` has the architecture and the
 hard-won rules.
 
@@ -30,7 +31,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.7.0
+VERSION=0.8.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -50,7 +51,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.7.0
+ermine --version    # -> ermine 0.8.0
 ermine              # or: open -a Ermine
 ```
 
@@ -62,7 +63,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.7.0
+git checkout v0.8.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
@@ -88,8 +89,11 @@ a tab to select it. `f` shows hint labels on everything clickable; type one to f
 (`F` in a new tab, `;y` yanks the link, `;o` puts it on the command line, `;i` hints images,
 `gi` focuses the first input, `;r` opens links in background tabs until `Esc`).
 `:hint --mode number links` numbers them and lets you type the link text to narrow down.
+`m` saves the page as a quickmark (you name it), `b` loads one, `M` bookmarks the page, `gb`
+loads a bookmark, `Sq` lists both; qutebrowser's `quickmarks` and `bookmarks/urls` files drop
+into `~/.ermine/` unchanged.
 In the command line, `Tab` and `Shift-Tab` walk the completion menu
-(commands, settings and their values, tabs, URLs, browsing history), `Up`/`Down` walk the
+(commands, settings and their values, tabs, URLs, quickmarks, bookmarks, browsing history), `Up`/`Down` walk the
 command history. `:session-save` and `:session-load` keep sets of tabs; with `[auto_save]
 session = true` in the config the open tabs come back on the next start.
 `;;` chains commands and `{url}` expands in arguments. `:quit` or Cmd-Q quits.

@@ -15,4 +15,5 @@ pub mod modeman;
 pub mod runner;
 pub mod settings;
 pub mod split;
+pub mod urlmarks;
 pub mod urlmatch;

@@ -32,6 +32,10 @@ pub struct Sources<'a> {
     pub history: &'a [(String, String)],
     /// Saved session names.
     pub sessions: &'a [String],
+    /// `(name, url)` quickmarks in file order.
+    pub quickmarks: &'a [(String, String)],
+    /// `(url, title)` bookmarks in file order.
+    pub bookmarks: &'a [(String, String)],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -216,7 +220,9 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
             .unwrap_or_default(),
         ("bind", 1) | ("help", 0) => vec![commands(s)],
         ("tab-select" | "tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s)],
-        ("open" | "tab-clone", 0) => vec![urls(s), history(s)],
+        ("open" | "tab-clone", 0) => vec![urls(s), quickmarks(s), bookmarks(s), history(s)],
+        ("quickmark-load" | "quickmark-del", 0) => vec![quickmark_names(s)],
+        ("bookmark-load" | "bookmark-del", 0) => vec![bookmarks(s)],
         ("mode-enter", 0) => vec![modes()],
         ("session-load" | "session-delete" | "session-save", 0) => vec![sessions(s)],
         _ => Vec::new(),
@@ -381,6 +387,53 @@ fn urls(s: &Sources) -> Category {
     }
 }
 
+/// Quickmarks as URLs (`open` completion): the URL is inserted, the name shown.
+fn quickmarks(s: &Sources) -> Category {
+    Category {
+        name: "Quickmarks".into(),
+        items: s
+            .quickmarks
+            .iter()
+            .map(|(name, url)| Item {
+                text: url.clone(),
+                desc: name.clone(),
+                extra: String::new(),
+            })
+            .collect(),
+    }
+}
+
+/// Quickmarks by name (`quickmark-load` completion).
+fn quickmark_names(s: &Sources) -> Category {
+    Category {
+        name: "Quickmarks".into(),
+        items: s
+            .quickmarks
+            .iter()
+            .map(|(name, url)| Item {
+                text: name.clone(),
+                desc: url.clone(),
+                extra: String::new(),
+            })
+            .collect(),
+    }
+}
+
+fn bookmarks(s: &Sources) -> Category {
+    Category {
+        name: "Bookmarks".into(),
+        items: s
+            .bookmarks
+            .iter()
+            .map(|(url, title)| Item {
+                text: url.clone(),
+                desc: title.clone(),
+                extra: String::new(),
+            })
+            .collect(),
+    }
+}
+
 fn history(s: &Sources) -> Category {
     Category {
         name: "History".into(),
@@ -449,6 +502,8 @@ mod tests {
             tabs,
             history: &[],
             sessions: &[],
+            quickmarks: &[],
+            bookmarks: &[],
         }
     }
 

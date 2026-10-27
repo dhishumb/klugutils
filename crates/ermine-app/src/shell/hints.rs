@@ -538,7 +538,7 @@ fn hint_args(args: &[String], url: &str) -> Vec<String> {
 }
 
 /// qutebrowser yanks URLs with the password removed (and `mailto:` without its scheme).
-fn strip_password(url: &str) -> String {
+pub(super) fn strip_password(url: &str) -> String {
     if let Some(rest) = url.strip_prefix("mailto:") {
         return rest.to_string();
     }

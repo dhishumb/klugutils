@@ -37,7 +37,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   validation, `[[pattern]]` overrides), `urlmatch` (Chromium match patterns), `completion`
   (menu model: categories/items per command line, focus movement with wrap-to-typed),
   `hints` (label generation letter/number/word, filtering, auto-follow, the session state
-  machine as `HintEffect`s; the hint key parser is `ParserKind::Hint` in `keyparser`).
+  machine as `HintEffect`s; the hint key parser is `ParserKind::Hint` in `keyparser`),
+  `urlmarks` (quickmarks `name url` / bookmarks `url title`, insertion-ordered, qutebrowser
+  error texts).
 - `crates/ermine-app/src/main.rs` — CEF bootstrap, winit loop, `UserEvent` channel.
 - `crates/ermine-app/src/shell.rs` — the shell: thread-local `Shell` driven by a thin winit `App`
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);
@@ -46,6 +48,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/shell/hints.rs` — `:hint`/`:hint-follow`, label drawing and the fired
   actions; `src/js/hints.js` is the page-side script (element discovery, label overlay),
   prepended to every call so a fresh page installs it.
+- `crates/ermine-app/src/shell/urlmarks.rs` — quickmarks/bookmarks files under `~/.ermine`
+  (qutebrowser formats), the `bookmark-*`/`quickmark-*` commands, the `bookmark-list` page
+  (a `data:` URL until `ermine://bookmarks` exists); data structures in `ermine-core::urlmarks`.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
