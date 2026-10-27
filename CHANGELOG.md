@@ -8,6 +8,50 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-10-26
+
+Downloads. Milestone 2 phase C.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.10.0 &&
+./scripts/install.sh --upgrade` from source. Downloads go to `~/Downloads` unless
+`downloads.location.directory` is set; `downloads.location.prompt` (default true) asks for
+the destination each time.
+
+### Added
+
+- **Downloads** through CEF's download handler: links Chromium decides to download, the
+  `download` attribute, `:download [--dest path] [url]` (`gd` downloads the current page)
+  and the hint target `download` (`;d`).
+- **Destination prompt** ("Save file to:") following `downloads.location.prompt`,
+  `downloads.location.suggestion` (`path`, `filename`, `both`) and
+  `downloads.location.remember`; the answer may be a file, a directory (trailing slash or an
+  existing directory) or a relative path under the download directory; `~` expands.
+  `prompt-open-download [cmdline]` saves to `~/.ermine/cache/downloads/` and opens the file
+  when done. Dismissing the prompt cancels the download.
+- **Downloads bar** at `downloads.position` (top by default) with qutebrowser's row format
+  (`1: name [speed|eta|percent|done/total]`), the progress drawn as the row background
+  using `colors.downloads.start/stop/system/error/bar.*`; finished rows disappear after
+  `downloads.remove_finished` ms (-1 keeps them).
+- **Commands** `download-cancel [--all] [count]`, `download-clear`, `download-delete
+  [count]`, `download-open [--dir] [cmdline] [count]` (`{}` is the file; without a command
+  line `downloads.open_dispatcher`, else the platform opener), `download-remove [--all]
+  [count]`, `download-retry [count]` (re-fetches a failed or canceled download to the same
+  destination). Counts are the 1-based row numbers; without one the last download is meant.
+- `ad` (`download-cancel`) and `cd` (`download-clear`) default bindings now do something.
+
+### Fixed
+
+- `:download --dest` was generated as a boolean flag from qutebrowser's docs; it takes a
+  path.
+
+### Known limitations
+
+- `download --mhtml` is not supported (CEF has no MHTML export). `prompt-fileselect-external`
+  waits for file-chooser support. No overwrite confirmation yet: an existing file at the
+  destination is replaced.
+
 ## [0.9.0] — 2026-10-26
 
 External processes: `:spawn`, userscripts, the editor. Milestone 2 phase B.

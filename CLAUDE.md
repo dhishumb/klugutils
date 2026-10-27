@@ -56,6 +56,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `src/js/editor.js` reads/writes the focused field. `src/process.rs` is the thread side:
   process start/wait/output capture, FIFO reader, editor file watcher; results come back as
   `UserEvent::Call` closures (`shell::call_on_main`).
+- `crates/ermine-app/src/shell/downloads.rs` — the download list (CEF `DownloadHandler` ->
+  `download_requested`/`download_updated`), the location prompt, `download-*` commands, the
+  bar rows for `ui.rs` (`draw_downloads`, `parse_color`).
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -176,6 +179,14 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   watcher writes a sentinel line to stop it. The editor is polled for mtime changes every
   250 ms while it runs (saves apply live) and read once more on a clean exit. `:hint` has
   `maxsplit=2`, so hint arguments arrive as one string: `spawn` joins and re-splits them.
+  `commands.rs` is generated but hand-fixed where the docs mislabel an option as a flag
+  (`download --dest`).
+- Downloads: `on_before_download` cannot refuse; a dismissed prompt continues into
+  `cache/downloads/` and cancels at the first progress report. `on_download_updated` may
+  precede `on_before_download` (no suggested name yet). The handler returns 1 and parks the
+  callback on the entry so `prompt-open-download` can take it. Test servers must be
+  threaded: Chromium's preconnect holds a single-threaded `http.server` and the download
+  never starts.
 - `on_before_popup` cancels every popup and opens a tab instead (`Shell::popup_requested`);
   a popup without user gesture is dropped unless
   `content.javascript.can_open_windows_automatically`.

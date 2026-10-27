@@ -377,9 +377,9 @@ pub fn builtin_commands() -> CommandRegistry {
             'm',
             "Download the current page and all assets as mhtml file.",
         ))
-        .arg(ArgSpec::flag(
+        .arg(ArgSpec::option(
             "dest",
-            'd',
+            Some('d'),
             "The file path to write the download to, or not given to ask.",
         ))
         .arg(ArgSpec::optional(

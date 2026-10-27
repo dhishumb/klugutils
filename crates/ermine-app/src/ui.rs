@@ -24,6 +24,36 @@ pub struct CompletionView {
     pub height: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadKind {
+    Running,
+    Done,
+    Error,
+}
+
+/// One row of the downloads bar.
+#[derive(Clone, Debug)]
+pub struct DownloadRow {
+    pub text: String,
+    pub kind: DownloadKind,
+    /// 0..=1 for the progress background.
+    pub progress: f32,
+}
+
+/// `colors.downloads.*` as configured (CSS-ish color strings).
+#[derive(Clone, Debug, Default)]
+pub struct DownloadColors {
+    pub bar_bg: String,
+    pub start_fg: String,
+    pub start_bg: String,
+    pub stop_fg: String,
+    pub stop_bg: String,
+    pub system_fg: String,
+    pub system_bg: String,
+    pub error_fg: String,
+    pub error_bg: String,
+}
+
 /// An active prompt, drawn in the statusbar (choices reuse the completion panel).
 #[derive(Clone, Debug, Default)]
 pub struct PromptView {
@@ -55,6 +85,12 @@ pub struct ChromeState {
     pub mode: KeyMode,
     /// Partially entered key chain (and count), shown at the right of the statusbar.
     pub keystring: String,
+    pub downloads: Vec<DownloadRow>,
+    /// Logical pixels the downloads bar takes (0 when empty).
+    pub downloads_height: f32,
+    /// `downloads.position`: above the web view (else above the statusbar).
+    pub downloads_top: bool,
+    pub download_colors: DownloadColors,
 }
 
 impl Default for ChromeState {
@@ -75,6 +111,10 @@ impl Default for ChromeState {
             message: None,
             mode: KeyMode::Normal,
             keystring: String::new(),
+            downloads: Vec::new(),
+            downloads_height: 0.0,
+            downloads_top: true,
+            download_colors: DownloadColors::default(),
         }
     }
 }
@@ -334,6 +374,10 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
             });
         });
 
+    if chrome.downloads_top {
+        draw_downloads(ui, chrome);
+    }
+
     egui::Panel::bottom("statusbar")
         .exact_size(STATUSBAR_H)
         .frame(frame)
@@ -406,6 +450,10 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                 }
             });
         });
+
+    if !chrome.downloads_top {
+        draw_downloads(ui, chrome);
+    }
 
     // The completion menu sits above the statusbar (panels nest inward, so a second bottom
     // panel lands on top of the first). The web view is shrunk by the shell to make room.
@@ -500,4 +548,112 @@ fn truncate(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+/// The downloads bar: one row per download, progress as the row background.
+fn draw_downloads(ui: &mut egui::Ui, chrome: &ChromeState) {
+    if chrome.downloads.is_empty() || chrome.downloads_height <= 0.0 {
+        return;
+    }
+    let c = &chrome.download_colors;
+    let bar_bg = parse_color(&c.bar_bg, egui::Color32::BLACK);
+    let panel = if chrome.downloads_top {
+        egui::Panel::top("downloads")
+    } else {
+        egui::Panel::bottom("downloads")
+    };
+    panel
+        .exact_size(chrome.downloads_height)
+        .frame(egui::Frame::NONE.fill(bar_bg).inner_margin(egui::Margin::symmetric(4, 2)))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in &chrome.downloads {
+                let (fg, bg) = match row.kind {
+                    DownloadKind::Running => (
+                        lerp_color(
+                            parse_color(&c.start_fg, egui::Color32::WHITE),
+                            parse_color(&c.stop_fg, egui::Color32::WHITE),
+                            row.progress,
+                        ),
+                        lerp_color(
+                            parse_color(&c.start_bg, egui::Color32::from_rgb(0, 0, 170)),
+                            parse_color(&c.stop_bg, egui::Color32::from_rgb(0, 170, 0)),
+                            row.progress,
+                        ),
+                    ),
+                    DownloadKind::Done => (
+                        parse_color(&c.system_fg, egui::Color32::WHITE),
+                        parse_color(&c.system_bg, egui::Color32::from_rgb(0, 170, 0)),
+                    ),
+                    DownloadKind::Error => (
+                        parse_color(&c.error_fg, egui::Color32::WHITE),
+                        parse_color(&c.error_bg, egui::Color32::from_rgb(170, 0, 0)),
+                    ),
+                };
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), crate::shell::DOWNLOAD_ROW_H),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter();
+                painter.rect_filled(rect, 0.0, bar_bg);
+                let mut fill = rect;
+                if row.kind == DownloadKind::Running {
+                    fill.set_width(rect.width() * row.progress.clamp(0.0, 1.0));
+                }
+                painter.rect_filled(fill, 0.0, bg);
+                painter.text(
+                    rect.left_center() + egui::vec2(4.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    &row.text,
+                    egui::TextStyle::Monospace.resolve(ui.style()),
+                    fg,
+                );
+            }
+        });
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    egui::Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// `#rgb`, `#rrggbb`, `rgb(r, g, b)` or a handful of CSS names; `fallback` otherwise
+/// (qutebrowser's gradients are not drawn here).
+pub fn parse_color(s: &str, fallback: egui::Color32) -> egui::Color32 {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        let v = |i: usize, n: usize| u8::from_str_radix(&hex[i..i + n], 16).ok();
+        return match hex.len() {
+            3 => match (v(0, 1), v(1, 1), v(2, 1)) {
+                (Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r * 17, g * 17, b * 17),
+                _ => fallback,
+            },
+            6 | 8 => match (v(0, 2), v(2, 2), v(4, 2)) {
+                (Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r, g, b),
+                _ => fallback,
+            },
+            _ => fallback,
+        };
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|r| r.strip_suffix(')')) {
+        let parts: Vec<u8> = inner
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u8>().ok())
+            .collect();
+        if parts.len() == 3 {
+            return egui::Color32::from_rgb(parts[0], parts[1], parts[2]);
+        }
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "white" => egui::Color32::WHITE,
+        "black" => egui::Color32::BLACK,
+        "red" => egui::Color32::from_rgb(255, 0, 0),
+        "green" => egui::Color32::from_rgb(0, 128, 0),
+        "blue" => egui::Color32::from_rgb(0, 0, 255),
+        "yellow" => egui::Color32::from_rgb(255, 255, 0),
+        "gray" | "grey" => egui::Color32::GRAY,
+        "orange" => egui::Color32::from_rgb(255, 165, 0),
+        _ => fallback,
+    }
 }

@@ -488,9 +488,10 @@ impl Shell {
                 Err(e) => self.error(e),
             },
             HintTarget::Delete => self.hint_js(tab, &format!("remove({})", elem.id)),
-            HintTarget::Download => {
-                self.error("hint download: downloads are not implemented yet".into())
-            }
+            HintTarget::Download => match url_for(&elem) {
+                Ok(url) => self.start_download(&url),
+                Err(e) => self.error(e),
+            },
             HintTarget::Spawn => {
                 let url = elem.url.clone().unwrap_or_default();
                 let args = hint_args(&args, &url);

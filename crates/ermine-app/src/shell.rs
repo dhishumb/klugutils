@@ -21,9 +21,12 @@ use ermine_core::urlmatch::UrlPattern;
 use crate::history::History;
 use crate::session::{self, Session, SessionTab};
 use ermine_core::hints::WordHinter;
+use downloads::{DlUpdate, Download};
 use hints::Hinting;
 use urlmarks::Urlmarks;
 
+mod downloads;
+pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod spawn;
 mod urlmarks;
@@ -507,6 +510,14 @@ pub struct Shell {
     hinting: Option<Hinting>,
     /// Quickmarks and bookmarks (`~/.ermine/quickmarks`, `~/.ermine/bookmarks/urls`).
     urlmarks: Urlmarks,
+    /// Downloads in list order (`download-*` counts are 1-based indexes into it).
+    downloads: Vec<Download>,
+    /// `downloads.location.remember`: the directory of the last chosen destination.
+    download_dir_remembered: Option<std::path::PathBuf>,
+    /// `:download --dest` destinations by URL, consumed by `on_before_download`.
+    pending_dests: HashMap<String, std::path::PathBuf>,
+    /// Next `downloads.remove_finished` sweep.
+    downloads_cleanup: Option<Instant>,
     /// `hints.dictionary` contents, keyed by path.
     word_hinter: Option<(String, WordHinter)>,
     /// `Runtime.evaluate` calls waiting for their result, by message id.
@@ -551,6 +562,10 @@ impl Shell {
             hinting: None,
             word_hinter: None,
             urlmarks: Urlmarks::load(),
+            downloads: Vec::new(),
+            download_dir_remembered: None,
+            pending_dests: HashMap::new(),
+            downloads_cleanup: None,
             pending_js: HashMap::new(),
             next_js_id: 0,
         }
@@ -582,6 +597,7 @@ impl Shell {
             self.core.modeman.next_deadline(),
             self.quit_deadline,
             self.delayed.iter().map(|d| d.0).min(),
+            self.downloads_cleanup_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -591,6 +607,7 @@ impl Shell {
     fn tick(&mut self) {
         let now = Instant::now();
         self.core.modeman.tick(now);
+        self.download_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -823,12 +840,15 @@ impl Shell {
             (Some(v), KeyMode::Command) => v.height as f64,
             _ => 0.0,
         };
+        let downloads = self.state.downloads_height as f64;
+        let top = TABBAR_H as f64 + if self.state.downloads_top { downloads } else { 0.0 };
         Rect {
             x: 0,
-            y: TABBAR_H as i32,
+            y: top as i32,
             width: size.width as i32,
-            height: (size.height - TABBAR_H as f64 - STATUSBAR_H as f64 - completion).max(1.0)
-                as i32,
+            height: (size.height - top - STATUSBAR_H as f64 - completion - downloads
+                + if self.state.downloads_top { downloads } else { 0.0 })
+                .max(1.0) as i32,
         }
     }
 
@@ -2085,9 +2105,12 @@ impl Shell {
                     None => self.error("No prompt active".into()),
                 }
             }
-            "prompt-open-download" | "prompt-fileselect-external" => {
-                self.error(format!("{}: downloads are not implemented yet", inv.name))
+            "prompt-fileselect-external" => {
+                self.error(format!("{}: not implemented yet", inv.name))
             }
+            "download" | "download-cancel" | "download-clear" | "download-delete"
+            | "download-open" | "download-remove" | "download-retry"
+            | "prompt-open-download" => self.cmd_download(&inv),
             "session-save" => {
                 let name = match (args.pos(0), args.flag("current")) {
                     (Some(n), _) => n.to_string(),
@@ -3140,6 +3163,70 @@ wrap_client! {
         }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(ErmineRequestHandler::new())
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(ErmineDownloadHandler::new())
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct ErmineDownloadHandler;
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(item), Some(cb)) = (download_item, callback) else { return 0 };
+            let cb = cb.clone();
+            let id = item.id();
+            let url = userfree(&item.url());
+            let suggested = cef_str(suggested_name);
+            shell_call(move |s| s.download_requested(id, url, suggested, cb));
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let (Some(item), Some(cb)) = (download_item, callback) else { return };
+            let interrupted = if item.is_interrupted() != 0 {
+                Some(format!("{:?}", item.interrupt_reason()))
+            } else {
+                None
+            };
+            let update = DlUpdate {
+                id: item.id(),
+                url: userfree(&item.url()),
+                name: userfree(&item.suggested_file_name()),
+                path: userfree(&item.full_path()),
+                in_progress: item.is_in_progress() != 0,
+                complete: item.is_complete() != 0,
+                canceled: item.is_canceled() != 0,
+                interrupted,
+                total: item.total_bytes(),
+                received: item.received_bytes(),
+                speed: item.current_speed(),
+                percent: item.percent_complete(),
+            };
+            let cb = cb.clone();
+            shell_call(move |s| s.download_updated(update, cb));
         }
     }
 }
