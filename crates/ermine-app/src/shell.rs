@@ -29,6 +29,7 @@ mod downloads;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 pub mod pages;
+mod scripts;
 mod spawn;
 mod urlmarks;
 use std::collections::VecDeque;
@@ -384,6 +385,8 @@ pub struct Tab {
     saved_mode: Option<KeyMode>,
     /// Keeps the DevTools observer alive once JavaScript results were needed in this tab.
     devtools: Option<Registration>,
+    /// DevTools identifiers of the page scripts (greasemonkey, user stylesheets) installed.
+    page_scripts: Vec<String>,
 }
 
 /// What `eval_js_result` calls with the value of the expression.
@@ -521,6 +524,9 @@ pub struct Shell {
     downloads_cleanup: Option<Instant>,
     /// The last `:spawn --output` (command line, stdout, stderr) for `ermine://spawn-output`.
     spawn_output: Option<(String, String, String)>,
+    /// The greasemonkey bundle (None when no scripts) and the user stylesheet CSS.
+    greasemonkey: Option<String>,
+    user_css: Option<String>,
     /// `hints.dictionary` contents, keyed by path.
     word_hinter: Option<(String, WordHinter)>,
     /// `Runtime.evaluate` calls waiting for their result, by message id.
@@ -570,6 +576,8 @@ impl Shell {
             pending_dests: HashMap::new(),
             downloads_cleanup: None,
             spawn_output: None,
+            greasemonkey: None,
+            user_css: None,
             pending_js: HashMap::new(),
             next_js_id: 0,
         }
@@ -642,6 +650,11 @@ impl Shell {
             UserEvent::CefReady => {
                 self.cef_ready = true;
                 crate::scheme::register();
+                self.load_greasemonkey(true);
+                self.sync_blocking_config();
+                crate::blocking::load_caches(|result| {
+                    call_on_main(move |s| s.blocking_loaded(result));
+                });
                 #[cfg(target_os = "linux")]
                 glib_pump::init();
                 self.open_initial_tab();
@@ -939,9 +952,11 @@ impl Shell {
             closing: false,
             saved_mode: None,
             devtools: None,
+            page_scripts: Vec::new(),
         };
         let idx = position.min(self.tabs.len());
         self.tabs.insert(idx, tab);
+        self.install_page_scripts(id);
         if self.tabs.len() > 1 && idx <= self.current {
             self.current += 1;
         }
@@ -1205,6 +1220,23 @@ impl Shell {
         code: &str,
         callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
     ) {
+        self.devtools_call_in(
+            tab_id,
+            "Runtime.evaluate",
+            serde_json::json!({"expression": code, "returnByValue": true}),
+            callback,
+        );
+    }
+
+    /// Send a DevTools protocol method to the tab's browser; `callback` gets the result
+    /// object (for `Runtime.evaluate`, the value) or the error.
+    fn devtools_call_in(
+        &mut self,
+        tab_id: i32,
+        method: &str,
+        params: serde_json::Value,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id && !t.closing) else {
             return callback(self, Err("no tab".into()));
         };
@@ -1219,8 +1251,8 @@ impl Shell {
         let id = self.next_js_id;
         let message = serde_json::json!({
             "id": id,
-            "method": "Runtime.evaluate",
-            "params": {"expression": code, "returnByValue": true},
+            "method": method,
+            "params": params,
         });
         let bytes = serde_json::to_vec(&message).expect("json");
         if host.send_dev_tools_message(Some(&bytes)) == 0 {
@@ -1251,10 +1283,13 @@ impl Shell {
                             .unwrap_or("JavaScript exception");
                         Err(text.lines().next().unwrap_or(text).to_string())
                     } else {
-                        Ok(v.get("result")
-                            .and_then(|r| r.get("value"))
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null))
+                        Ok(match v.get("result") {
+                            Some(r) if r.get("type").is_some() => {
+                                r.get("value").cloned().unwrap_or(serde_json::Value::Null)
+                            }
+                            Some(r) => r.clone(),
+                            None => serde_json::Value::Null,
+                        })
                     }
                 }
             };
@@ -1934,6 +1969,7 @@ impl Shell {
                     (Some(key), None) if args.flag("default") => {
                         if self.core.config.restore_binding(&mode, key) {
                             self.core.apply_config();
+                            self.sync_blocking_config();
                             self.persist_config();
                         }
                         self.info(format!(
@@ -1979,6 +2015,7 @@ impl Shell {
                             .config
                             .bind(&mode, key, Some(command), Scope::Auto);
                         self.core.apply_config();
+                        self.sync_blocking_config();
                         self.persist_config();
                     }
                 }
@@ -1991,6 +2028,7 @@ impl Shell {
                 }
                 self.core.config.bind(&mode, &key, None, Scope::Auto);
                 self.core.apply_config();
+                self.sync_blocking_config();
                 self.persist_config();
             }
             "config-cycle" => {
@@ -2215,6 +2253,8 @@ impl Shell {
                     self.navigate(&url);
                 }
             }
+            "greasemonkey-reload" => self.cmd_greasemonkey_reload(args.flag("quiet")),
+            "adblock-update" => self.cmd_adblock_update(),
             "spawn" => self.cmd_spawn(&inv),
             "edit-text" => self.cmd_edit_text(),
             "edit-url" => self.cmd_edit_url(args),
@@ -2880,6 +2920,7 @@ impl Shell {
     /// Re-apply the parts of the config the shell caches, and persist unless temporary.
     fn after_config_change(&mut self, temp: bool) {
         self.core.apply_config();
+        self.sync_blocking_config();
         if !temp {
             self.persist_config();
         }
@@ -3513,9 +3554,9 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            // Only navigations (document loads) get a per-request handler; subresources are
-            // left on Chromium's fast path.
-            (is_navigation != 0).then(ErmineResourceRequestHandler::new)
+            // Navigations (document loads) always get a per-request handler; subresources
+            // only when request blocking is on, so they otherwise stay on Chromium's fast path.
+            (is_navigation != 0 || crate::blocking::enabled()).then(ErmineResourceRequestHandler::new)
         }
 
         /// Runs on the UI thread. For now credentials come from `ERMINE_TEST_AUTH=user:pass`;
@@ -3691,13 +3732,19 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            if let Some(req) = request {
-                req.set_header_by_name(
-                    Some(&CefString::from("X-Ermine-Spike")),
-                    Some(&CefString::from("1")),
-                    1,
-                );
-                tracing::debug!("navigation {} {} (header injected)", userfree(&req.method()), userfree(&req.url()));
+            let Some(req) = request else { return ReturnValue::CONTINUE };
+            let url = userfree(&req.url());
+            let kind = req.resource_type();
+            if crate::blocking::enabled() {
+                let first_party = userfree(&req.first_party_for_cookies());
+                let rt = crate::blocking::request_type(kind);
+                if crate::blocking::should_block(&url, &first_party, rt) {
+                    tracing::debug!("blocked {rt} {url} (page {first_party})");
+                    return ReturnValue::CANCEL;
+                }
+            }
+            if kind == ResourceType::MAIN_FRAME {
+                tracing::debug!("navigation {} {url}", userfree(&req.method()));
             }
             ReturnValue::CONTINUE
         }

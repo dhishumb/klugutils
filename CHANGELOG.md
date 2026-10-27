@@ -8,6 +8,52 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-10-26
+
+Greasemonkey scripts, user stylesheets and request blocking. Milestone 2 phase E.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.12.0 &&
+./scripts/install.sh --upgrade` from source. Blocking is on by default
+(`content.blocking.enabled`) but has no lists until you run `:adblock-update` once; Ermine says
+so at startup. Greasemonkey scripts go in `~/.ermine/greasemonkey/`
+(`~/.local/share/qutebrowser/greasemonkey/` is read too).
+
+### Added
+
+- **Greasemonkey scripts**: `*.js` files with the `==UserScript==` header (`@name`,
+  `@namespace`, `@include`/`@exclude` globs or `/regex/`, `@match`/`@exclude-match`,
+  `@run-at document-start|end|idle`, `@noframes`, `@require` from a `requires/` directory).
+  The GM API covers `GM_info`, `GM_getValue`/`GM_setValue`/`GM_deleteValue`/`GM_listValues`
+  (stored in the page's localStorage), `GM_addStyle`, `GM_xmlhttpRequest`, `GM_openInTab`,
+  `GM_log`, `unsafeWindow` and the promise-based `GM.*` forms. Scripts are installed per tab
+  through DevTools (`Page.addScriptToEvaluateOnNewDocument`) and run in every matching
+  document, frames included. `:greasemonkey-reload [--quiet]` re-reads the directory and
+  re-installs in open tabs.
+- **`content.user_stylesheets`**: one CSS file or a list, injected into every document.
+- **Request blocking** with qutebrowser's settings: `content.blocking.enabled`,
+  `content.blocking.method` (`hosts`, `adblock`, `both`; `auto` means both since Brave's
+  engine is built in), `content.blocking.hosts.lists` and `block_subdomains`,
+  `content.blocking.adblock.lists` (EasyList syntax through the `adblock` crate),
+  `content.blocking.whitelist`. `:adblock-update` downloads the lists through Chromium's
+  own network stack (so proxies and, later, SSO apply), builds the engine on a worker and
+  caches the result in `~/.ermine/blocked-hosts` and `~/.ermine/adblock-cache.dat`; the
+  caches load at startup. Decisions run on CEF's IO thread in `on_before_resource_load`;
+  blocked requests are canceled. Subresources only get a request handler while blocking is
+  enabled, so an unblocked profile keeps Chromium's fast path.
+
+### Fixed
+
+- Removed the milestone 0 spike header (`X-Ermine-Spike: 1`) that was still added to every
+  navigation request.
+
+### Known limitations
+
+- Cosmetic (element-hiding) filters are not applied; only network rules. `content.blocking`
+  settings are global, not per URL pattern. Greasemonkey scripts run in the page's world (no
+  isolated world), as in qutebrowser's QtWebEngine backend.
+
 ## [0.11.0] — 2026-10-26
 
 `ermine://` pages. Milestone 2 phase D.

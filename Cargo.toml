@@ -6,13 +6,14 @@ members = ["crates/*"]
 # Single source of truth for the release version: every crate inherits it
 # (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
 # see docs/RELEASING.md.
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["vikram <vikramgupta2@gmail.com>"]
 repository = "https://github.com/dhishumb/ermine"
 
 [workspace.dependencies]
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 cef = { version = "156.2.0", default-features = false, features = ["sandbox", "build-util", "resources"] }
 winit = { version = "0.30", features = ["rwh_06"] }
 egui = { version = "0.37", features = ["default_fonts"] }

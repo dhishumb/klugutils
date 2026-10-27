@@ -6,7 +6,10 @@
 //! - egui/wgpu chrome (tab bar + status bar + command line) drawn in the same window.
 //! - Modal keyboard input: `on_pre_key_event` intercepts keys before the page.
 
+mod blocking;
 mod custom_schemes;
+mod fetch;
+mod greasemonkey;
 mod history;
 mod keymap;
 mod logbuf;

@@ -63,6 +63,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   resource handler (renders on the main thread via `call_on_main`, serves from the IO thread);
   `src/custom_schemes.rs` is the scheme list shared with the macOS helper; `src/shell/pages.rs`
   renders each page; `src/logbuf.rs` keeps the log tail for `ermine://log`.
+- `crates/ermine-app/src/shell/scripts.rs` — page scripts per tab via DevTools (`Page.enable` +
+  `Page.addScriptToEvaluateOnNewDocument`): the greasemonkey bundle (`src/greasemonkey.rs`
+  parses headers and converts patterns, `src/js/greasemonkey.js` is the runtime/GM API) and
+  `content.user_stylesheets`; `:adblock-update` and the blocking config push.
+- `crates/ermine-app/src/blocking.rs` — host + Brave adblock engine state behind a global lock,
+  queried from CEF's IO thread; `src/fetch.rs` downloads through CEF `URLRequest`.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -205,7 +211,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `get_auth_credentials` never fires unless `--disable-chrome-login-prompt` is passed; CEF 156
   otherwise shows Chromium's own "Sign in" dialog, even in Alloy style.
 - `on_before_resource_load` only runs for requests that got a `ResourceRequestHandler`; we hand
-  one out for navigations only (`is_navigation != 0`), so subresources stay on the fast path.
+  one out for navigations (`is_navigation != 0`) and, while `content.blocking.enabled`, for
+  every request (blocking decisions, `ReturnValue::CANCEL`); otherwise subresources stay on
+  the fast path. The `adblock` crate's default `single-thread` feature makes `Engine` !Send;
+  it is built without it.
+- DevTools `Page.addScriptToEvaluateOnNewDocument` injects into future documents only after
+  `Page.enable` on that session (`runImmediately` works regardless).
 - `on_select_client_certificate` fires with an empty list when no Keychain identity matches the
   server's issuers; Chromium does not require the identity's CA to be trusted.
 - Request hooks verified with `tools/testserver` (header injection, Basic auth round trip,

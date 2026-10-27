@@ -39,6 +39,7 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 libc.workspace = true
+adblock.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
