@@ -64,7 +64,19 @@ pub struct PromptView {
     pub yesno: bool,
 }
 
+/// A tiled pane's frame (logical pixels) for the focus border.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneFrame {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub focused: bool,
+}
+
 pub struct ChromeState {
+    /// Tiled panes to frame (empty unless `tabs.layout = tile`).
+    pub panes: Vec<PaneFrame>,
     pub prompt: Option<PromptView>,
     /// Shown above the statusbar in command mode when it has rows.
     pub completion: Option<CompletionView>,
@@ -102,6 +114,7 @@ impl Default for ChromeState {
     fn default() -> Self {
         Self {
             prompt: None,
+            panes: Vec::new(),
             completion: None,
             completion_scroll: 0,
             clicked_item: None,
@@ -319,6 +332,19 @@ impl Gfx {
 }
 
 fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
+    // Pane borders show in the gaps between the native web views (which cover the rest).
+    if !chrome.panes.is_empty() {
+        let painter = ui.ctx().layer_painter(egui::LayerId::background());
+        for p in &chrome.panes {
+            let rect = egui::Rect::from_min_size(egui::pos2(p.x, p.y), egui::vec2(p.w, p.h));
+            let color = if p.focused {
+                egui::Color32::from_rgb(90, 140, 220)
+            } else {
+                egui::Color32::from_rgb(70, 70, 78)
+            };
+            painter.rect_stroke(rect, 0.0, egui::Stroke::new(3.0, color), egui::StrokeKind::Outside);
+        }
+    }
     let bg = egui::Color32::from_rgb(30, 30, 33);
     let frame = egui::Frame::NONE
         .fill(bg)

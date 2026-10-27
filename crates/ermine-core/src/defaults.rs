@@ -141,6 +141,16 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             // Ermine: the searchable bindings list, kludge-style (`<leader> ?`, F1).
             ("<Space>?", "keys"),
             ("<F1>", "keys"),
+            // Ermine: tiled tabs, dwm chords behind the leader.
+            ("<Space>t", "tile-toggle"),
+            ("<Space>j", "tile-focus next"),
+            ("<Space>k", "tile-focus prev"),
+            ("<Space>m", "tile-focus master"),
+            ("<Space><Return>", "tile-zoom"),
+            ("<Space>h", "tile-ratio -"),
+            ("<Space>l", "tile-ratio +"),
+            ("<Space>i", "tile-count +"),
+            ("<Space>d", "tile-count -"),
             ("ZQ", "quit"),
             ("ZZ", "quit --save"),
             ("<Ctrl-F>", "scroll-page 0 1"),

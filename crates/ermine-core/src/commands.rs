@@ -21,6 +21,23 @@ pub fn builtin_commands() -> CommandRegistry {
         "adblock-update",
         "Update block lists for both the host- and the Brave ad blocker.",
     ));
+    // Ermine-only: tiled tabs (dwm style).
+    r.register(CommandSpec::new("tile-toggle", "Show the first tabs side by side (master + stack) or one at a time; flips `tabs.layout`."));
+    r.register(
+        CommandSpec::new("tile-focus", "Focus another pane: next (default), prev or master.")
+            .arg(ArgSpec::optional("which", "next, prev or master.")),
+    );
+    r.register(CommandSpec::new("tile-zoom", "Swap the current tab with the master pane."));
+    r.register(
+        CommandSpec::new("tile-count", "Set how many tabs are tiled (`tabs.tile.panes`): a number, + or -.")
+            .arg(ArgSpec::optional("count", "A number, + or - (with a count prefix: the step)."))
+            .count(),
+    );
+    r.register(
+        CommandSpec::new("tile-ratio", "Set the master pane's share of the width (`tabs.tile.ratio`): a number, + or -.")
+            .arg(ArgSpec::optional("ratio", "0.1 to 0.9, + or - (steps of 0.05)."))
+            .count(),
+    );
     // Ermine-only: the searchable bindings list (`<Space>?`, `F1`).
     r.register(
         CommandSpec::new(

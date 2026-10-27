@@ -30,6 +30,7 @@ mod downloads;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod marks;
+mod tiles;
 pub mod pages;
 mod scripts;
 mod spawn;
@@ -1129,6 +1130,9 @@ impl Shell {
             if let Some(h) = &host {
                 platform::set_child_visible(h.window_handle(), false);
             }
+            if self.tiled() {
+                self.relayout();
+            }
             self.sync_chrome();
             self.request_redraw();
         } else {
@@ -1143,11 +1147,13 @@ impl Shell {
         if idx >= self.tabs.len() || self.tabs[idx].closing {
             return;
         }
+        let idx = self.tile_bring_in(idx);
+        let tiled = self.tiled();
         if idx != self.current
             && let Some(old) = self.tabs.get(self.current)
         {
             self.last_tab = Some(old.id);
-            if let Some(h) = old.browser.host() {
+            if !tiled && let Some(h) = old.browser.host() {
                 platform::set_child_visible(h.window_handle(), false);
             }
         }
@@ -1247,6 +1253,9 @@ impl Shell {
         }
         if idx < self.current {
             self.current -= 1;
+            if self.tiled() {
+                self.relayout();
+            }
         } else if idx == self.current {
             let policy = self.core.config.get_string("tabs.select_on_remove");
             let flip = std::mem::take(&mut self.select_prev_on_close);
@@ -1291,6 +1300,7 @@ impl Shell {
 
     /// Mirror the tab list and the current tab into the chrome state.
     fn sync_chrome(&mut self) {
+        self.state.panes = self.pane_frames();
         self.state.private = self.private;
         self.state.win_id = self.win_id;
         let cur = self.tabs.get(self.current);
@@ -1314,9 +1324,48 @@ impl Shell {
         if self.tabs.get(self.current).is_none_or(|t| t.closing) {
             return;
         }
-        let Some(host) = self.host() else { return };
-        let rect = self.content_rect();
-        platform::set_child_bounds(host.window_handle(), &rect);
+        if self.window.is_none() {
+            return;
+        }
+        let area = self.content_rect();
+        if !self.tiled() {
+            // Single view: the current one laid out, every other one hidden (tiling may
+            // just have been turned off).
+            let cur = self.current;
+            for (i, t) in self.tabs.iter().enumerate() {
+                if t.closing {
+                    continue;
+                }
+                let Some(h) = t.browser.host() else { continue };
+                if i == cur {
+                    platform::set_child_bounds(h.window_handle(), &area);
+                    platform::set_child_visible(h.window_handle(), true);
+                } else {
+                    platform::set_child_visible(h.window_handle(), false);
+                }
+            }
+            return;
+        }
+        // Tiling just turned on with a tab beyond the panes current: pull it in.
+        if !self.visible_tabs().contains(&self.current) {
+            let cur = self.current;
+            self.tile_bring_in(cur);
+        }
+        let vis = self.visible_tabs();
+        let rects = self.pane_rects(&area, vis.len());
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.closing {
+                continue;
+            }
+            let Some(h) = t.browser.host() else { continue };
+            match vis.iter().position(|&v| v == i) {
+                Some(p) => {
+                    platform::set_child_bounds(h.window_handle(), &rects[p]);
+                    platform::set_child_visible(h.window_handle(), true);
+                }
+                None => platform::set_child_visible(h.window_handle(), false),
+            }
+        }
     }
 
     fn host(&self) -> Option<BrowserHost> {
@@ -2483,6 +2532,11 @@ impl Shell {
                 let key = args.pos(0).map(str::to_string);
                 self.cmd_keys(key.as_deref());
             }
+            "tile-toggle" | "tile-focus" | "tile-zoom" | "tile-count" | "tile-ratio" => {
+                let name = inv.name.clone();
+                let arg = args.pos(0).map(str::to_string);
+                self.cmd_tile(&name, arg.as_deref(), count);
+            }
             "insert-text" => {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
@@ -3317,6 +3371,8 @@ impl Shell {
     fn after_config_change(&mut self, temp: bool) {
         self.core.apply_config();
         self.sync_blocking_config();
+        self.relayout();
+        self.sync_chrome();
         if !temp {
             self.persist_config();
         }
@@ -3614,6 +3670,9 @@ wrap_client! {
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(ErmineKeyboardHandler::new())
         }
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(ErmineFocusHandler::new())
+        }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(ErmineLifeSpanHandler::new())
         }
@@ -3717,6 +3776,7 @@ wrap_keyboard_handler! {
                     let bid = browser_id(_browser);
                     let consumed = with_shell(|s| {
                         s.activate_browser_window(bid);
+                        s.tile_focus_browser(bid);
                         s.page_key_press(&ev)
                     })
                     .unwrap_or(false);
@@ -3728,6 +3788,21 @@ wrap_keyboard_handler! {
                 KeyEventType::KEYUP => with_shell(|s| s.page_key_release(&ev)).unwrap_or(false) as i32,
                 _ => 0,
             }
+        }
+    }
+}
+
+wrap_focus_handler! {
+    struct ErmineFocusHandler;
+
+    impl FocusHandler {
+        /// A click into another pane: make it the current tab (UI thread, re-entrant).
+        fn on_got_focus(&self, browser: Option<&mut Browser>) {
+            let id = browser_id(browser);
+            shell_call(move |s| {
+                s.activate_browser_window(id);
+                s.tile_focus_browser(id);
+            });
         }
     }
 }

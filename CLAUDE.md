@@ -75,6 +75,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   window, other windows are `WindowSlot`s swapped in to handle their events (`with_window`,
   `with_browser_window`); focus/key/mouse events activate a window; windows are created in
   `after()` from `pending_windows`; private windows own a CEF `RequestContext`.
+- `crates/ermine-app/src/shell/tiles.rs` — tiled tabs (`tabs.layout = tile`): the first
+  `tabs.tile.panes` tabs are laid out master + stack (`pane_rects`), `relayout` positions
+  and shows every visible pane and hides the rest (single mode hides all but the current),
+  `tile_bring_in` moves a tab into the last pane when it becomes current, key events and
+  `FocusHandler::on_got_focus` make the pane under them current (`tile_focus_browser`);
+  the chrome paints the pane borders in the 3 px gaps (`ChromeState::panes`). The tile
+  commands change the settings (`Scope::Temp`) and `after_config_change` relayouts.
 - `crates/ermine-app/src/shell/caret.rs` + `src/js/caret.js` — caret mode on the DOM
   Selection API (`Selection.modify`), drawn caret, `yank selection`, `selection-follow`.
 - `crates/ermine-rpc` — the RPC protocol (JSON-RPC 2.0 lines over a Unix socket): types,

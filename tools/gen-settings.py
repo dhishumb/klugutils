@@ -26,6 +26,18 @@ EXTRA = {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
         "desc": "Servers Kerberos may delegate (forward) the user's credentials to (Chromium's --auth-negotiate-delegate-allowlist). Same syntax as `auth.kerberos.server_allowlist`. Needs a restart.",
     },
+    "tabs.layout": {
+        "type": {"name": "String", "valid_values": ["single", "tile"]}, "default": "single",
+        "desc": 'How the tabs of a window are shown: `single` (one at a time) or `tile` (the first `tabs.tile.panes` tabs side by side, dwm style: a master pane and a stack; the others stay in the tab bar). `tile-toggle` flips it.',
+    },
+    "tabs.tile.panes": {
+        "type": {"name": "Int", "minval": 1, "maxval": 8}, "default": 3,
+        "desc": 'How many tabs are shown at once when `tabs.layout` is `tile` (master plus stack).',
+    },
+    "tabs.tile.ratio": {
+        "type": {"name": "Float", "minval": 0.1, "maxval": 0.9}, "default": 0.55,
+        "desc": "The master pane's share of the width when tabs are tiled.",
+    },
     "content.cookies.persist_session": {
         "type": {"name": "List", "valtype": "UrlPattern"}, "default": [],
         "desc": 'URL patterns whose session cookies (those without an expiry, which carry most sign-ins) are kept across restarts, e.g. `["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://jira.example.com/*"]`. Session cookies of every other site are deleted at quit and at startup, as Chrome does. Empty: none are kept.',

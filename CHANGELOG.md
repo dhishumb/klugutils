@@ -8,6 +8,31 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-10-27
+
+Tiled tabs, dwm style. Milestone 5 phase B.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.20.0 &&
+./scripts/install.sh --upgrade` from source. Nothing changes until you press `<Space>t`.
+
+### Added
+
+- **Tiled tabs**: `tabs.layout = "tile"` (or `<Space>t`, `:tile-toggle`) shows the first
+  `tabs.tile.panes` tabs of a window at once, dwm style: the first tab is the master pane
+  on the left, the next ones stack on the right, the rest stay in the tab bar. The current
+  tab is the focused pane, outlined in blue; a key pressed or a click made in another pane
+  focuses it; `tab-focus`, `J`/`K` and the tab bar still work, and a tab beyond the panes
+  is pulled into the last pane when it becomes current. Hints, scrolling, caret and every
+  other command act on the focused pane.
+- The chords behind the `<Space>` leader follow dwm: `<Space>j`/`<Space>k` focus the next
+  and previous pane, `<Space>m` the master, `<Space><Return>` swaps the current tab with the
+  master (`:tile-zoom`), `<Space>h`/`<Space>l` shrink and grow the master
+  (`:tile-ratio -`/`+`, `tabs.tile.ratio`), `<Space>i`/`<Space>d` add and remove a pane
+  (`:tile-count +`/`-`, `tabs.tile.panes`). Every command sets the corresponding setting
+  for the session, so `:set tabs.tile.panes 4` works too.
+
 ## [0.19.0] — 2026-10-27
 
 Daily-driver polish from the first day at work: background launch, an icon, dark mode, a
