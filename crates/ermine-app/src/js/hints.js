@@ -356,6 +356,12 @@
         return true;
     }
 
+    // Serialized element, for userscripts (QUTE_SELECTED_HTML).
+    function html(id) {
+        const elem = get(id);
+        return elem ? (elem.outerHTML || "") : "";
+    }
+
     // Current viewport position of an element (re-measured; the page may have scrolled).
     function center(id) {
         const elem = get(id);
@@ -375,6 +381,7 @@
         focus: focus,
         removeBlankTarget: removeBlankTarget,
         remove: remove,
+        html: html,
         center: center,
     };
 })();

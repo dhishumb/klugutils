@@ -51,6 +51,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/shell/urlmarks.rs` — quickmarks/bookmarks files under `~/.ermine`
   (qutebrowser formats), the `bookmark-*`/`quickmark-*` commands, the `bookmark-list` page
   (a `data:` URL until `ermine://bookmarks` exists); data structures in `ermine-core::urlmarks`.
+- `crates/ermine-app/src/shell/spawn.rs` — `:spawn`, userscripts (`QUTE_*` env, page dumps via
+  DevTools), `edit-text`/`edit-url`/`config-edit`, hint targets `spawn`/`userscript`;
+  `src/js/editor.js` reads/writes the focused field. `src/process.rs` is the thread side:
+  process start/wait/output capture, FIFO reader, editor file watcher; results come back as
+  `UserEvent::Call` closures (`shell::call_on_main`).
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -166,6 +171,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   synthesized CEF mouse event (view DIPs = CSS px * 1.2^zoom_level): a JS `click()` has no
   user activation, so `target=_blank` links are silently popup-blocked. Element rects are
   cached at discovery time (as in qutebrowser).
+- Processes: `process::start` pipes stdout/stderr and waits on a thread; the userscript FIFO
+  is opened read+write (as qutebrowser does) so the reader never sees EOF, and the exit
+  watcher writes a sentinel line to stop it. The editor is polled for mtime changes every
+  250 ms while it runs (saves apply live) and read once more on a clean exit. `:hint` has
+  `maxsplit=2`, so hint arguments arrive as one string: `spawn` joins and re-splits them.
 - `on_before_popup` cancels every popup and opens a tab instead (`Shell::popup_requested`);
   a popup without user gesture is dropped unless
   `content.javascript.can_open_windows_automatically`.

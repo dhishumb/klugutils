@@ -8,6 +8,55 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-10-26
+
+External processes: `:spawn`, userscripts, the editor. Milestone 2 phase B.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.9.0 &&
+./scripts/install.sh --upgrade` from source. Userscripts go in `~/.ermine/userscripts/`;
+qutebrowser's `~/.local/share/qutebrowser/userscripts` and `/usr/share/qutebrowser/userscripts`
+are searched too, so an existing collection works as is. `editor.command` defaults to
+qutebrowser's `gvim -f {file} -c "normal {line}G{column0}l"`; set it to your editor.
+
+### Added
+
+- **`:spawn [-u|-d] [-v] [-o] [-m] cmdline`** runs an external command with `{url}`,
+  `{url:host}`, `{title}`, `{clipboard}` and the other variables expanded in its arguments.
+  `--verbose` reports start and exit, `--output-messages` shows each stdout line as a message
+  and each stderr line as an error, `--output` opens the output in a new tab, `--detach`
+  starts the command in its own session so it outlives Ermine. A non-zero exit is reported
+  as an error with the status.
+- **Userscripts** (`:spawn --userscript name [args]`, hint target `userscript`,
+  `QUTE_MODE=hints` with the element's text, HTML and URL) with qutebrowser's protocol
+  verbatim: the script gets `QUTE_FIFO` (a named pipe; every line written to it runs as a
+  command), `QUTE_URL`, `QUTE_HTML` and `QUTE_TEXT` (page source and text in files),
+  `QUTE_SELECTED_TEXT` when something is selected, `QUTE_COUNT`, `QUTE_COMMANDLINE_TEXT`,
+  `QUTE_USER_AGENT`, `QUTE_CONFIG_DIR`, `QUTE_DATA_DIR`, `QUTE_DOWNLOAD_DIR` and
+  `QUTE_VERSION`, plus `ERMINE_VERSION`. Pipes live under `~/.ermine/runtime/` (0700) and
+  are removed when the script exits.
+- **Hint target `spawn`** (`:hint links spawn mpv {hint-url}`), argument handling as in
+  qutebrowser: the hint arguments are one string that `:spawn` splits again.
+- **External editor:** `edit-text` sends the focused form field (inputs, textareas,
+  contenteditable, inside same-origin frames too) to `editor.command`, writing every save
+  back into the field while the editor runs and once more on exit; `edit-url [-t|-b|-w]
+  [url]` opens the edited URL if it changed; `config-edit [--no-source]` edits
+  `~/.ermine/config.toml` (created if missing) and re-sources it on every save. `{file}`,
+  `{line}`, `{column}`, `{line0}`, `{column0}` are filled from the caret position;
+  `editor.remove_file` controls whether the temporary file is deleted.
+
+### Fixed
+
+- The main thread never waits on a process or a file: process exits, FIFO lines and editor
+  saves arrive as events from watcher threads, so a slow userscript cannot freeze input.
+
+### Known limitations
+
+- `:spawn --output` and the `bookmark-list` page are `data:` URLs until the `ermine://`
+  pages land (phase D). `:process` and the hint target `download` wait for later phases.
+- Only the `--userscript` lookup directories are searched; `$PATH` is not (as in qutebrowser).
+
 ## [0.8.0] — 2026-10-26
 
 Bookmarks and quickmarks. Milestone 2 phase A.

@@ -343,7 +343,7 @@ impl Shell {
 }
 
 /// Minimal percent-encoding for a data URL body: everything outside the unreserved set.
-fn percent_encode(s: &str) -> String {
+pub(super) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         match b {

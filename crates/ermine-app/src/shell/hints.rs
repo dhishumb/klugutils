@@ -11,7 +11,7 @@ use ermine_core::hints::{
 
 /// The page-side script (`__ermine_hints`), prepended to every call so a fresh page gets
 /// it installed; its own guard makes that idempotent.
-const HINTS_JS: &str = include_str!("../js/hints.js");
+pub(super) const HINTS_JS: &str = include_str!("../js/hints.js");
 
 /// Chromium `cef_event_flags_t` bits for synthesized mouse events.
 const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
@@ -491,10 +491,12 @@ impl Shell {
             HintTarget::Download => {
                 self.error("hint download: downloads are not implemented yet".into())
             }
-            HintTarget::Spawn => self.error("hint spawn: :spawn is not implemented yet".into()),
-            HintTarget::Userscript => {
-                self.error("hint userscript: userscripts are not implemented yet".into())
+            HintTarget::Spawn => {
+                let url = elem.url.clone().unwrap_or_default();
+                let args = hint_args(&args, &url);
+                self.hint_spawn(&args);
             }
+            HintTarget::Userscript => self.hint_userscript(tab, &elem, &args),
         }
     }
 

@@ -38,6 +38,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
 rusqlite = { version = "0.41.0", features = ["bundled"] }
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
@@ -47,4 +48,3 @@ objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSR
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb.workspace = true
 glib-sys.workspace = true
-libc.workspace = true

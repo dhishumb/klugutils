@@ -10,6 +10,7 @@ mod history;
 mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
+mod process;
 mod session;
 mod shell;
 mod ui;
@@ -35,6 +36,8 @@ pub enum UserEvent {
     HistoryLoaded(Vec<history::Entry>),
     /// A prompt raised from any thread (CEF's IO thread for HTTP auth).
     Prompt(shell::Prompt),
+    /// Shell work from another thread (process exit, userscript commands, editor saves).
+    Call(shell::ShellCall),
 }
 
 static PROXY: OnceLock<EventLoopProxy<UserEvent>> = OnceLock::new();

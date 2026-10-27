@@ -25,6 +25,7 @@ use hints::Hinting;
 use urlmarks::Urlmarks;
 
 mod hints;
+mod spawn;
 mod urlmarks;
 use std::collections::VecDeque;
 use std::{
@@ -390,6 +391,20 @@ type JsCallback = Box<dyn FnOnce(&mut Shell, Result<serde_json::Value, String>)>
 pub struct ThreadSafe<T>(pub T);
 unsafe impl<T> Send for ThreadSafe<T> {}
 
+/// Work for the shell sent from another thread (`UserEvent::Call`).
+pub struct ShellCall(pub Box<dyn FnOnce(&mut Shell) + Send>);
+
+impl std::fmt::Debug for ShellCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShellCall")
+    }
+}
+
+/// Run `f` on the main thread with the shell, from any thread.
+pub fn call_on_main(f: impl FnOnce(&mut Shell) + Send + 'static) {
+    send(UserEvent::Call(ShellCall(Box::new(f))));
+}
+
 /// What a prompt asks for and what to do with the answer. Answer closures run on the main
 /// thread with the shell borrowed, after the prompt has been removed.
 pub enum PromptKind {
@@ -677,6 +692,7 @@ impl Shell {
             UserEvent::Quit => self.quit(),
             UserEvent::Wake => {}
             UserEvent::Prompt(prompt) => self.ask(prompt),
+            UserEvent::Call(call) => (call.0)(self),
             UserEvent::HistoryLoaded(entries) => {
                 tracing::debug!(entries = entries.len(), "history available for completion");
                 self.history.set_loaded(entries);
@@ -1148,7 +1164,23 @@ impl Shell {
         code: &str,
         callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
     ) {
-        let Some(tab) = self.tabs.get_mut(self.current).filter(|t| !t.closing) else {
+        match self.tabs.get(self.current) {
+            Some(t) => {
+                let id = t.id;
+                self.eval_js_result_in(id, code, callback)
+            }
+            None => callback(self, Err("no tab".into())),
+        }
+    }
+
+    /// `eval_js_result` in the tab with browser id `tab_id`.
+    fn eval_js_result_in(
+        &mut self,
+        tab_id: i32,
+        code: &str,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id && !t.closing) else {
             return callback(self, Err("no tab".into()));
         };
         let Some(host) = tab.browser.host() else {
@@ -2133,6 +2165,10 @@ impl Shell {
             "tab-give" | "tab-take" => {
                 self.error(format!("{}: windows are not implemented yet", inv.name))
             }
+            "spawn" => self.cmd_spawn(&inv),
+            "edit-text" => self.cmd_edit_text(),
+            "edit-url" => self.cmd_edit_url(args),
+            "config-edit" => self.cmd_config_edit(args.flag("no-source")),
             "bookmark-add" | "bookmark-del" | "bookmark-list" | "bookmark-load"
             | "bookmarks-reload" | "quickmark-add" | "quickmark-del" | "quickmark-load"
             | "quickmark-save" | "quickmarks-reload" => self.cmd_urlmark(&inv),
