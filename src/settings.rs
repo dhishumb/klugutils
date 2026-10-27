@@ -224,7 +224,7 @@ impl Form {
         note(
             ui,
             format!(
-                "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}e save as secret · {MOD_LABEL}l name · \
+                "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
                  {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete · {MOD_LABEL}, settings · Tab switch tabs"
             ),
         );

@@ -615,7 +615,7 @@ keychain is manual:
 - Filter, ↓/↑, Enter — pastes the right item into a target app
 - Click a row — same as Enter
 - Pin (`Ctrl+p`) — the row gets a dot on All and shows on Pinned; evict via FIFO — survives
-- Save secret (`Ctrl+e` → label → Enter) — moves out of All, into
+- Save secret (`⌘s` → label → Enter) — moves out of All, into
   Secrets; restart app, secret still there
 - Enter on a secret — value pastes (after Accessibility grant)
 - `Ctrl+Backspace` on a secret — disappears from both `secrets.json` and

@@ -114,7 +114,7 @@ if [[ "$PURGE" != "1" ]]; then
     if [[ -d "$DATA_DIR" ]]; then info "kept $DATA_DIR (--purge deletes it)"; fi
     cat <<EOF
 
-Secret values saved with ⌃e are still in the macOS Keychain under service
+Secret values saved with ⌘s are still in the macOS Keychain under service
 "$KEYCHAIN_SERVICE" (and "$OLD_KEYCHAIN_SERVICE" for ones not used since the
 3.0 migration). --purge deletes them, or remove them in Keychain Access.
 

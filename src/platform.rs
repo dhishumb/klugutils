@@ -639,10 +639,10 @@ pub fn accel_label(accel: &str) -> String {
     }
 }
 
-/// The in-panel leader for on-screen hints: Control everywhere (⌃ glyph
-/// on macOS).
+/// The in-panel leader for on-screen hints: ⌘ on macOS (where it is the
+/// key under the thumb; Control still works, unlabelled), Ctrl elsewhere.
 pub const MOD_LABEL: &str = if cfg!(target_os = "macos") {
-    "⌃"
+    "⌘"
 } else {
     "Ctrl+"
 };

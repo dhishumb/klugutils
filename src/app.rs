@@ -545,9 +545,14 @@ impl PluckApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        // Control, not ⌘: plyterm and friends use ⌘-hold chords, and the
-        // panel's keys should never collide with those habits.
-        let cmd = Modifiers::CTRL;
+        // The panel's leader (3.3.0): ⌘ on macOS, the key under the thumb;
+        // Control is still accepted everywhere (it was the leader from
+        // 2.3.0, kept clear of ⌘ for apps that use ⌘-hold chords). The
+        // letters are mnemonic: p pin, s secret, n name.
+        let chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
+                || consume(Modifiers::CTRL, k)
+        };
 
         let in_save = !matches!(self.mode, Mode::Search);
         if consume(Modifiers::NONE, Key::Escape) {
@@ -573,12 +578,12 @@ impl PluckApp {
             if consume(Modifiers::SHIFT, Key::Tab) {
                 self.switch_tab(self.tab.prev());
             }
-            if consume(cmd, Key::P)
+            if chord(Key::P)
                 && let Some(Row::Item(e)) = items.get(self.selected)
             {
                 store::toggle_pin(e.id);
             }
-            if consume(cmd, Key::E) {
+            if chord(Key::S) {
                 match items.get(self.selected) {
                     Some(Row::Item(e)) if matches!(e.kind, Kind::Text(_)) => {
                         self.mode = Mode::SaveSecret { entry_id: e.id };
@@ -588,7 +593,7 @@ impl PluckApp {
                     _ => say!("nothing to save as secret (only text can be)"),
                 }
             }
-            if consume(cmd, Key::Backspace) || consume(cmd, Key::Delete) {
+            if chord(Key::Backspace) || chord(Key::Delete) {
                 match items.get(self.selected) {
                     Some(Row::Item(e)) => {
                         store::delete_entry(e.id);
@@ -597,12 +602,12 @@ impl PluckApp {
                     None => {}
                 }
             }
-            if consume(cmd, Key::Comma) {
+            if chord(Key::Comma) {
                 self.hide(ctx);
                 crate::open_settings();
             }
-            // ⌘L: name the highlighted item (secrets: rename).
-            if consume(cmd, Key::L) {
+            // ⌘n: name the highlighted item (secrets: rename).
+            if chord(Key::N) {
                 match items.get(self.selected) {
                     Some(Row::Item(e)) => {
                         self.mode = Mode::Rename {
@@ -627,7 +632,7 @@ impl PluckApp {
             // unpinned item is pinned first, so the slot survives history
             // eviction.
             for (key, slot) in DIGIT_KEYS {
-                if consume(cmd, key) {
+                if chord(key) {
                     match items.get(self.selected) {
                         Some(Row::Item(e)) => {
                             if !e.pinned {
@@ -771,7 +776,7 @@ impl PluckApp {
                 } else {
                     "copy"
                 };
-                format!("↵ {enter}   {m}p pin   {m}e secret   {m}, settings   esc")
+                format!("↵ {enter}   {m}p pin   {m}s secret   {m}n name   {m}, settings   esc")
             }
             Mode::SaveSecret { .. } | Mode::Rename { .. } => "↵ save   esc cancel".to_string(),
         };
@@ -793,7 +798,7 @@ impl PluckApp {
                     format!("No pinned items. Select one and press {MOD_LABEL}p.")
                 }
                 (Tab::Secrets, 0) => {
-                    format!("No secrets. Select a text item and press {MOD_LABEL}e.")
+                    format!("No secrets. Select a text item and press {MOD_LABEL}s.")
                 }
                 _ => "No matches.".to_string(),
             };

@@ -17,8 +17,8 @@ It has three parts:
 - the **list**, one row per item: the item's name if it has one, a
   one-line preview, a small thumbnail for images, and the slot hotkey if
   one is bound;
-- a **footer** with the keys: `↵ paste  ⌃p pin  ⌃e secret  ⌃, settings
-  esc`.
+- a **footer** with the keys: `↵ paste  ⌘p pin  ⌘s secret  ⌘n name
+  ⌘, settings  esc`.
 
 The panel is as tall as the rows it shows: it shrinks while you type and
 fewer items match, and grows up to **Panel rows** (Settings →
@@ -31,7 +31,7 @@ Appearance → **Panel width** (default 640).
 - **Media** tab — images and files (documents, folders), newest first,
   with a thumbnail for images and the file names for files. Pinned ones
   are marked the same way.
-- **Pinned** tab — items you pinned with `Ctrl+p`. They never get
+- **Pinned** tab — items you pinned with `⌘p`. They never get
   evicted and survive restarts.
 - **Secrets** tab — one line per saved secret showing its label. The
   value stays in the keychain until you paste it.
@@ -49,8 +49,9 @@ itself a floating window and stays above the tiles. Its window title is
 `Pluck panel` if you want a window rule for it anyway (see the
 README).
 
-Pluck uses Control as its leader on every platform, so nothing here
-changes on Windows; macOS just draws it as `⌃`.
+Inside the panel the leader is `⌘` on macOS (Control works too, as it
+did before 3.3.0) and `Ctrl` on Windows. The global keys use Control
+everywhere, so they stay off `⌘` for apps that use it as a leader.
 
 ## Selecting and pasting
 
@@ -87,14 +88,16 @@ If you'd rather always paste yourself, turn off **Settings → General →
 | `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; ⌘v pastes) |
 | `Esc`           | Hide the panel                                                          |
 | `Tab` / `⇧Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
-| `Ctrl+p`         | Pin / unpin the highlighted clip                                        |
-| `Ctrl+l`         | Name the highlighted clip / pinned item (rename a secret)               |
-| `Ctrl+1`..`Ctrl+9`| Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)    |
-| `Ctrl+e`         | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
-| `Ctrl+Backspace` | Delete the highlighted clip, pinned item or secret (also `Ctrl+Forward-Delete`) |
-| `Ctrl+,`         | Close the panel and open the Settings window                            |
+| `⌘p`            | Pin / unpin the highlighted clip                                        |
+| `⌘n`            | Name the highlighted clip / pinned item (rename a secret)               |
+| `⌘1`..`⌘9`      | Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)   |
+| `⌘s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
+| `⌘⌫`            | Delete the highlighted clip, pinned item or secret (also `⌘` + forward delete) |
+| `⌘,`            | Close the panel and open the Settings window                            |
 
-### Naming (after `Ctrl+l`)
+`⌘` here means `Ctrl` on Windows; on macOS `Ctrl` is accepted as well.
+
+### Naming (after `⌘n`)
 
 | Key       | Action                                                   |
 | --------- | -------------------------------------------------------- |
@@ -113,7 +116,7 @@ Secrets tab and press `Ctrl+N`: the row gets a `⌃⇧N` badge and that key is
 taken away from whatever had it. Press `Ctrl+N` again on the same item to
 unbind. On an unpinned item (Text or Media tab) `Ctrl+N` pins it first.
 
-### Save-Secret mode (after `Ctrl+e`)
+### Save-Secret mode (after `⌘s`)
 
 | Key       | Action                                |
 | --------- | ------------------------------------- |
@@ -126,7 +129,7 @@ unbind. On an unpinned item (Text or Media tab) `Ctrl+N` pins it first.
 Pluck has no menu-bar or tray icon and no Dock icon. Open the panel with
 `Ctrl+Shift+v`, `pluck show` or a bare `pluck` in a terminal. Open
 Settings from Spotlight (Pluck), with `pluck settings`, or with
-`Ctrl+,` in the panel. Stop the daemon with Settings → Daemon → Quit
+`⌘,` in the panel. Stop the daemon with Settings → Daemon → Quit
 daemon or `pluck daemon stop`.
 
 ## Command line
@@ -209,15 +212,15 @@ written to `items.json`.
 
 ### Pinned
 
-Highlight any item and press `Ctrl+p` (or run `pluck pin N`) to pin
+Highlight any item and press `⌘p` (or run `pluck pin N`) to pin
 it: it gets a dot on its Text or Media tab and appears on the Pinned tab. Pinned
 items are flagged in `items.json` and never get evicted by FIFO.
-`Ctrl+p` on a pinned row un-pins it; it stays at its place in the
+`⌘p` on a pinned row un-pins it; it stays at its place in the
 newest-first order.
 
 ### Secrets
 
-Highlight a clip and press `Ctrl+e` to convert it into a Secret. The search
+Highlight a clip and press `⌘s` to convert it into a Secret. The search
 field becomes a name field (`Name this secret, then ⏎`); type a label and
 press `Enter`. The secret then shows up on the Secrets tab. The value is removed from the encrypted JSON files and stored in
 the **macOS Keychain** under service `Pluck`, keyed by the entry id.
@@ -227,13 +230,13 @@ Pasting a Secret (press `Enter` or use the slot hotkey) fetches the value
 from the keychain on demand and synthesizes `Cmd+v` into the previously
 focused app.
 
-`Ctrl+Backspace` (or `Ctrl+Forward-Delete`) on a highlighted Secret removes
+`⌘⌫` (or `⌘` + forward delete) on a highlighted Secret removes
 both the keychain entry and the metadata.
 
 ## Settings
 
 Settings is its own window, **Pluck Settings**: open Pluck from
-Spotlight or Finder, run `pluck settings`, or press `Ctrl+,` in the
+Spotlight or Finder, run `pluck settings`, or press `⌘,` in the
 panel. While it is open Pluck has a Dock icon (the daemon itself never
 does), and a tiling window manager tiles the window like any other.
 Only one opens at a time; opening it again brings the open one forward.
@@ -352,7 +355,7 @@ LaunchAgent's label and plist path.
   managers tag their clipboard items with community UTIs; Pluck
   respects them before the text ever enters memory.
 - **Manually-typed passwords**, however, look like regular text to the
-  clipboard. Either pause capture before copying them, or use `Ctrl+e` to
+  clipboard. Either pause capture before copying them, or use `⌘s` to
   immediately move the item from history into the keychain.
 
 If you delete `~/.pluck/.key`, the encrypted files become unreadable.

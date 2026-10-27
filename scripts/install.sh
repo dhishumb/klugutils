@@ -322,15 +322,15 @@ First run:
                             first paste (System Settings → Privacy & Security →
                             Accessibility → ${APP_NAME}). Until then a picked item
                             goes to the clipboard and you press ⌘v.
-  - Settings:               Spotlight → ${APP_NAME}, or: $CLI settings  (⌃, in the panel)
+  - Settings:               Spotlight → ${APP_NAME}, or: $CLI settings  (⌘, in the panel)
   - Daemon:                 $CLI status · $CLI daemon restart · $CLI daemon stop
                             (launchd starts it at login and after a crash)
 
 Keybinds (full reference: docs/USER_GUIDE.md):
   ⌃⇧v        toggle panel          ⌃⇧1..9   paste slot N directly
   ↑↓ / ⏎     select / paste        Tab      all → pinned → secrets
-  ⌃p         pin / unpin           ⌃e       save selected as a Secret
-  ⌃l         name an item          ⌃⌫       delete selected
+  ⌘p         pin / unpin           ⌘s       save selected as a Secret
+  ⌘n         name an item          ⌘⌫       delete selected
 
 Data under $DATA_DIR:
   config.json      settings (plaintext)

@@ -38,14 +38,15 @@ short-lived clients that talk to it over a private Unix socket
   encrypted PNGs with thumbnails; Finder files as their paths.
 - **Command line** — `pluck copy` / `paste` / `ls` / `rm` / `pin` /
   `clear` / `show` / `status` / `settings` / `daemon …`, table below.
-- **Pins, names, slots** — `⌃p` pins an item (never evicted), `⌃l` names
-  it, `⌃1`–`⌃9` binds it to a slot pasted by `⌃⇧1`–`⌃⇧9` without
+- **Pins, names, slots** — `⌘p` pins an item (never evicted), `⌘n` names
+  it, `⌘1`–`⌘9` binds it to a slot pasted by `⌃⇧1`–`⌃⇧9` without
   opening the panel.
-- **Secrets** — `⌃e` moves a text item into the macOS Keychain; only its
+- **Secrets** — `⌘s` moves a text item into the macOS Keychain; only its
   label stays on disk (encrypted). Password-manager copies are never
   recorded.
-- **Control all the way** — `⌃⇧c` copies in the current app, so ⌘ stays
-  free for apps that use it as a leader.
+- **Control for the global keys** — `⌃⇧v`, `⌃⇧c` and the slots work from
+  any app and stay off ⌘. Inside the panel ⌘ is the leader (Control
+  still works there too).
 - **Supervised** — the LaunchAgent restarts the daemon within 5 s of any
   exit; files are written atomically, the log survives restarts, and
   `pluck status` shows how often it restarted.
@@ -142,10 +143,10 @@ command line.
 | `⌃⇧1`–`⌃⇧9` | anywhere | Paste slot N without opening the panel |
 | type / `↑↓` / `⏎` | panel | Filter / move / paste the item |
 | `Tab` | panel | Text → Media → Pinned → Secrets |
-| `⌃p` · `⌃l` · `⌃e` | panel | Pin · name · save as a Secret |
-| `⌃1`–`⌃9` | panel | Bind the item to slot N |
-| `⌃⌫` | panel | Delete the item |
-| `⌃,` | panel | Open Settings |
+| `⌘p` · `⌘n` · `⌘s` | panel | Pin · name · save as a Secret |
+| `⌘1`–`⌘9` | panel | Bind the item to slot N |
+| `⌘⌫` | panel | Delete the item |
+| `⌘,` | panel | Open Settings |
 | `Esc` | panel | Close |
 
 Everything is on Control, also on Windows. Full reference:
@@ -154,7 +155,7 @@ Everything is on Control, also on Windows. Full reference:
 ## Settings
 
 Open **Pluck** from Spotlight or Finder, run `pluck settings`, or press
-`⌃,` in the panel: a normal window with a Dock icon while it is open.
+`⌘,` in the panel: a normal window with a Dock icon while it is open.
 General (launch at login, paste on select, trim line breaks), Capture
 (history size, text and image caps, skip password-manager copies,
 pause), Hotkeys, Appearance (theme, colours, panel width and rows),
@@ -201,7 +202,7 @@ The LaunchAgent is `~/Library/LaunchAgents/com.dhishumb.pluck.plist`.
 
 The crate compiles for Windows (`cargo check --target
 x86_64-pc-windows-gnu`) and `pluck.exe daemon` runs the daemon: hotkeys,
-the panel, capture, Settings via `⌃,`. There is no installer, no launch
+the panel, capture, Settings via `⌘,`. There is no installer, no launch
 at login, and no command line yet — the CLI's transport is a Unix
 socket, so the client commands answer "unsupported" on Windows; a
 named-pipe transport is a follow-up.

@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.3.0 — 2026-10-27
+
+- **⌘ is the panel's leader, with letters that mean something.** `⌘p`
+  pin, `⌘s` save as a Secret (was `⌃e`), `⌘n` name (was `⌃l`), `⌘1`–`⌘9`
+  bind a slot, `⌘⌫` delete, `⌘,` Settings. Control still works for all
+  of them, unlabelled, so `⌃p` and friends keep doing what they did; the
+  old `e` and `l` letters are gone. The global keys (`⌃⇧v`, `⌃⇧c`,
+  `⌃⇧1`–`9`) are unchanged. Windows keeps `Ctrl` with the new letters.
+
 ## v3.2.0 — 2026-10-25
 
 The installer now removes a Hoarder install completely, so a machine
