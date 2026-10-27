@@ -10,6 +10,7 @@
 //! required.
 
 pub mod acp;
+pub mod doctor;
 pub mod git;
 pub mod intake;
 pub mod jira;

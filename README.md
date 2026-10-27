@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.2.0             # optional: pin to the latest tagged release
+git checkout v1.3.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.2.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v1.3.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -163,6 +163,7 @@ The same things exist as subcommands for scripts and CI-less automation:
 issei add ~/src/payments        # scan + store without the TUI
 issei import payments api --env qa secrets.env   # merge a file (or `-` for stdin) into one env
 issei lint                      # env hygiene across every project; exit 1 on errors
+issei doctor                    # what the machine has for the agent; --apply pins work: agent
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything
 issei launch payments billing web --mode debug   # several projects as one set
 issei profile save checkout payments billing web --env qa --mode debug
@@ -303,7 +304,11 @@ the first that answers wins), else the **ACP command** (*work: agent
 command*, `copilot --acp` by default; `gemini --acp` and `codex-acp`
 speak the same protocol). So at home the story runs on aalpaca or
 Ollama and at work on Copilot, with no setting to flip. `local` and
-`acp` force one kind. Claude is not offered.
+`acp` force one kind, and the install script's `issei doctor --apply`
+sets one when only one kind is there (at work: no aalpaca, no Ollama,
+`copilot` on `PATH` → `acp`, so a start never waits on servers that are
+not there). `issei doctor` any time says what the machine has and
+whether the setting matches it. Claude is not offered.
 
 On a machine with kludge, the first start copies its agents into these
 settings once: each `ollama`-kind agent becomes a local server (aalpaca

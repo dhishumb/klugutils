@@ -8,16 +8,16 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.2.0             # optional: pin to the latest tagged release
+git checkout v1.3.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v1.2.0
+git fetch --tags && git checkout v1.3.0
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 1.2.0
+issei --version                 # → issei 1.3.0
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
@@ -26,6 +26,15 @@ opened.
 
 `PREFIX=/usr/local ./scripts/install.sh` installs elsewhere;
 `SKIP_BUILD=1` reuses an existing `target/release/issei`.
+
+The install ends with `issei doctor --apply`: it asks the local model
+servers (aalpaca on 11435, Ollama on 11434) for their models, looks the
+ACP command up on `PATH` (`copilot` of `copilot --acp`), and looks for
+kludge's store. On a work machine with no local server and Copilot
+installed it sets *work: agent* to `acp`, so starting the agent never
+waits on servers that are not there; at home with a server and no
+Copilot it sets `local`. A setting you made yourself is never changed,
+only checked (`issei doctor` any time; the TUI's Settings tab too).
 
 ## From a release tarball (no Rust toolchain)
 

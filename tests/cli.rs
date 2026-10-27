@@ -373,3 +373,28 @@ fn profiles_save_list_and_rm() {
     assert!(s.contains("deleted dev"), "{s}");
     issei().args(["profile", "rm", "dev"]).assert().failure();
 }
+
+#[test]
+fn doctor_reports_servers_acp_and_the_agent_setting() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .arg("doctor")
+        .assert()
+        .success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    for want in [
+        "local model servers",
+        "aalpaca",
+        "ollama",
+        "acp command   copilot --acp",
+        "kludge store",
+        "work: agent   auto",
+        "→ ",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+    }
+    // Without --apply nothing is written; the store exists now.
+    assert!(home.path().join("issei.db").is_file());
+}

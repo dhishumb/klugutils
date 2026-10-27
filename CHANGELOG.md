@@ -7,6 +7,29 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-10-27
+
+**1.3.0** (minor): the install knows a machine without aalpaca or
+Ollama. `issei doctor` looks at what is there and `--apply`, which the
+install script runs, pins *work: agent* to `acp` on a work machine
+with Copilot and no local server.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.3.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the upgrade itself runs `issei doctor
+--apply`. It changes *work: agent* only when it is still `auto`.
+
+### Added
+- **`issei doctor [--apply]`**: the local model servers asked for their
+  models, the ACP command looked up on `PATH`, kludge's store looked
+  for (and how many repos it has indexed), *work: agent* as set, and a
+  verdict. With `--apply`, `auto` becomes `acp` when no server answers
+  and the ACP binary is there, or `local` when a server answers and
+  the binary is not; an explicit `acp` or `local` is only checked
+  (`set to acp but copilot is not on PATH`). The install script runs
+  it at the end of both a first install and an upgrade.
+
 ## [1.2.0] — 2026-10-27
 
 **1.2.0** (minor): issei asks the planning questions before the agent

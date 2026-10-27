@@ -117,6 +117,14 @@ else
     warn "smoke test failed — \`$BIN_DIR/issei --version\` did not run cleanly"
 fi
 
+# 3a. What the machine has for the work half: the local model servers
+# (aalpaca, Ollama) asked, the ACP command (copilot --acp) looked up.
+# On a machine with no local server the agent setting is pinned to acp
+# so a start never waits on servers that are not there; an explicit
+# setting is never changed. Creates the store on a fresh machine.
+echo
+"$BIN_DIR/issei" doctor --apply 2>&1 | sed 's/^/    /' || warn "doctor did not run (the TUI still works; try \`issei doctor\`)"
+
 # 3b. The one we installed has to be the one `issei` runs.
 if resolved="$(command -v issei 2>/dev/null)" && [[ -n "$resolved" ]] \
     && ! [[ "$resolved" -ef "$BIN_DIR/issei" ]]; then
@@ -162,6 +170,7 @@ Next steps:
   - Onboard a project:    issei add ~/src/my-repo   (or \`a\` in the TUI)
   - Launch headless:      issei launch <project> --env local --mode run
   - Check env hygiene:    issei lint
+  - The agent for stories: issei doctor   (what is here; --apply pins work: agent)
   - Settings (editor, ports, timeouts): view 7 in the TUI
 
 What it does: keeps local/dev/qa/prod env values for every app of every

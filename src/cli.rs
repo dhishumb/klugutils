@@ -41,6 +41,14 @@ pub enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// What this machine has for the work half: the local model servers
+    /// asked, the ACP command looked up, kludge's store. `--apply` pins
+    /// *work: agent* when it is `auto` and only one kind is there (`acp`
+    /// on a machine without aalpaca or Ollama). The install script runs it.
+    Doctor {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Launch the apps of one or more projects headlessly, together;
     /// Ctrl-C stops them all. `--profile` starts a saved run profile.
     Launch {
@@ -155,6 +163,7 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::List) => list(),
         Some(Command::Lint) => lint(),
         Some(Command::Kludge { apply }) => kludge(apply),
+        Some(Command::Doctor { apply }) => doctor(apply),
         Some(Command::Launch {
             slugs,
             profile,
@@ -309,6 +318,25 @@ fn lint() -> anyhow::Result<()> {
     println!("{} finding(s), {errors} error(s)", findings.len());
     if errors > 0 {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn doctor(apply: bool) -> anyhow::Result<()> {
+    use crate::work::doctor::{self, Verdict};
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let report = rt.block_on(doctor::report(&cfg.work));
+    let verdict = doctor::verdict(&report);
+    let mut applied = false;
+    if apply && let Verdict::Set(to, _) = &verdict {
+        cfg.work.agent = to.clone();
+        cfg.save(&db)?;
+        applied = true;
+    }
+    for l in doctor::lines(&report, &verdict, applied) {
+        println!("{l}");
     }
     Ok(())
 }

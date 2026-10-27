@@ -288,6 +288,16 @@ impl Config {
     }
 }
 
+impl WorkConfig {
+    /// The ACP command's binary (`copilot` of `copilot --acp`), if set.
+    pub fn acp_command_name(&self) -> Option<&str> {
+        self.agent_command
+            .first()
+            .map(String::as_str)
+            .filter(|c| !c.trim().is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
