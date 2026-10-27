@@ -8,6 +8,30 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-10-27
+
+The home screen is a shortcuts page.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.14.0 &&
+./scripts/install.sh --upgrade` from source. The defaults of `url.start_pages` and
+`url.default_page` are now `ermine://start`; set them in `config.toml` to keep DuckDuckGo
+(or anything else) as before.
+
+### Changed
+
+- **`ermine://start` is a shortcuts grid** instead of three tables: a search box for the
+  `DEFAULT` search engine, then tiles for every quickmark, every bookmark and the twelve
+  most visited sites (pages seen more than once). Each tile shows the site's favicon (or
+  the first letter of its name), the name and the host. Tiles are ordinary links, so `f`
+  hints them. A fresh profile explains how to add shortcuts (`m`, `M`).
+- **The start page is the default home page.** `url.start_pages` and `url.default_page`
+  default to `ermine://start`, so a launch without a URL and `open` without arguments show
+  your shortcuts. qutebrowser's DuckDuckGo defaults remain one `config.toml` line away.
+- History keeps a visit count per URL (loaded from the `History` table, so an imported
+  qutebrowser history counts too); `ermine://start` sorts "Most visited" by it.
+
 ## [0.13.0] — 2026-10-26
 
 Windows, private windows and caret mode. Milestone 2 phase F; milestone 2 (qutebrowser

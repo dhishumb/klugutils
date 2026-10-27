@@ -62,7 +62,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/scheme.rs` — `ermine://` / `qute://` scheme handler factory and
   resource handler (renders on the main thread via `call_on_main`, serves from the IO thread);
   `src/custom_schemes.rs` is the scheme list shared with the macOS helper; `src/shell/pages.rs`
-  renders each page; `src/logbuf.rs` keeps the log tail for `ermine://log`.
+  renders each page (`ermine://start` is the shortcuts grid and the default home page;
+  `history.rs` counts visits for its "Most visited" tiles); `src/logbuf.rs` keeps the log tail
+  for `ermine://log`.
 - `crates/ermine-app/src/shell/scripts.rs` — page scripts per tab via DevTools (`Page.enable` +
   `Page.addScriptToEvaluateOnNewDocument`): the greasemonkey bundle (`src/greasemonkey.rs`
   parses headers and converts patterns, `src/js/greasemonkey.js` is the runtime/GM API) and

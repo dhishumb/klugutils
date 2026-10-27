@@ -20,7 +20,20 @@ td.k{color:#555;font-family:monospace;width:30%}td.m{font-family:monospace}\
 a{color:#1a0dab;text-decoration:none}a:hover{text-decoration:underline}p.empty{color:#888}\
 pre{white-space:pre-wrap;background:#fff;border:1px solid #ddd;padding:1em;font-size:.9em}\
 tr.changed td{background:#fff6d6}nav a{margin-right:1em}code{background:#eee;padding:0 .2em}\
-.desc{color:#555;font-size:.9em}";
+.desc{color:#555;font-size:.9em}\
+.search input{width:100%;font-size:1.1em;padding:.5em .8em;border:1px solid #ccc;border-radius:.5em;\
+box-sizing:border-box;margin:.5em 0 1em;background:#fff}\
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(9em,1fr));gap:.8em;margin:.6em 0 1.4em}\
+.tile{display:flex;flex-direction:column;align-items:center;text-align:center;padding:1em .5em .7em;\
+background:#fff;border:1px solid #ddd;border-radius:.6em;color:#222;overflow:hidden}\
+.tile:hover{border-color:#999;text-decoration:none;box-shadow:0 1px 4px rgba(0,0,0,.12)}\
+.tile .icon{position:relative;width:2.6em;height:2.6em;margin-bottom:.5em}\
+.tile .ini{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;\
+background:#dde3ef;color:#334;border-radius:.5em;font-size:1.3em;font-weight:bold}\
+.tile img{position:absolute;inset:0;width:100%;height:100%;padding:.5em;box-sizing:border-box;\
+background:#fff;border-radius:.5em}\
+.tile .name{font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+.tile .host{color:#777;font-size:.8em;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
 
 fn page(title: &str, body: &str) -> Page {
     Page::html(format!(
@@ -94,29 +107,48 @@ impl Shell {
         }
     }
 
+    /// The home screen: a search box and shortcut tiles (quickmarks, bookmarks, most
+    /// visited sites). Tiles are plain links, so hints (`f`) work on them.
     fn page_start(&self) -> Page {
         let mut body = String::from("<h1>Ermine</h1>");
-        body.push_str("<h2>Quickmarks</h2>");
-        body.push_str(&rows(
-            self.urlmarks
-                .quickmarks
-                .iter()
-                .map(|(n, u)| (n.to_string(), link(u, u))),
-        ));
-        body.push_str("<h2>Bookmarks</h2>");
-        body.push_str(&rows(
-            self.urlmarks
-                .bookmarks
-                .iter()
-                .map(|(u, t)| (t.to_string(), link(u, u))),
-        ));
-        body.push_str("<h2>Recent history</h2>");
-        body.push_str(&rows(
-            self.history
-                .recent(20)
-                .iter()
-                .map(|e| (time_str(e.atime), link(&e.url, &e.title))),
-        ));
+        let template = self
+            .core
+            .config
+            .get("url.searchengines")
+            .get("DEFAULT")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "https://duckduckgo.com/?q={}".into());
+        if let Some(form) = search_form(&template) {
+            body.push_str(&form);
+        }
+        let quickmarks: Vec<(String, String)> = self
+            .urlmarks
+            .quickmarks
+            .iter()
+            .map(|(n, u)| (n.to_string(), u.to_string()))
+            .collect();
+        let bookmarks: Vec<(String, String)> = self
+            .urlmarks
+            .bookmarks
+            .iter()
+            .map(|(u, t)| (t.to_string(), u.to_string()))
+            .collect();
+        let top: Vec<(String, String)> = self
+            .history
+            .top(12)
+            .into_iter()
+            .map(|e| (e.title, e.url))
+            .collect();
+        if quickmarks.is_empty() && bookmarks.is_empty() && top.is_empty() {
+            body.push_str(
+                "<p class=\"empty\">No shortcuts yet. Press <code>m</code> on a page to add a \
+                 quickmark or <code>M</code> for a bookmark; sites you visit often appear here \
+                 too.</p>",
+            );
+        }
+        body.push_str(&tiles("Quickmarks", &quickmarks));
+        body.push_str(&tiles("Bookmarks", &bookmarks));
+        body.push_str(&tiles("Most visited", &top));
         page("Ermine", &body)
     }
 
@@ -371,9 +403,131 @@ fn rows(items: impl Iterator<Item = (String, String)>) -> String {
     out
 }
 
+/// The host of an http(s) URL, without a `www.` prefix; None for other schemes.
+fn site_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Shortcut tiles under a heading; nothing when `items` is empty. Each item is
+/// `(label, url)`: the label is the quickmark name, bookmark title or page title.
+fn tiles(heading: &str, items: &[(String, String)]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("<h2>{}</h2><div class=\"tiles\">", esc(heading));
+    for (label, url) in items {
+        let host = site_host(url);
+        let shown = if label.trim().is_empty() {
+            host.unwrap_or(url).to_string()
+        } else {
+            label.clone()
+        };
+        let initial = shown
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "·".into());
+        let icon = match host {
+            // The favicon covers the initial once it loads; a missing one is removed.
+            Some(h) => {
+                let scheme = if url.starts_with("https://") { "https" } else { "http" };
+                format!(
+                    "<img src=\"{scheme}://{}/favicon.ico\" alt=\"\" \
+                     onerror=\"this.remove()\">",
+                    esc(h)
+                )
+            }
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "<a class=\"tile\" href=\"{}\" title=\"{}\"><span class=\"icon\">\
+             <span class=\"ini\">{}</span>{icon}</span><span class=\"name\">{}</span>\
+             <span class=\"host\">{}</span></a>",
+            esc(url),
+            esc(url),
+            esc(&initial),
+            esc(&shown),
+            esc(host.unwrap_or(""))
+        ));
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// A GET form for a searchengine template of the form `base?...&name={}` (the query must be
+/// the last parameter, as it is for the common engines); None for other shapes.
+fn search_form(template: &str) -> Option<String> {
+    let (head, tail) = template.split_once("{}")?;
+    if !tail.is_empty() || template.matches("{}").count() != 1 {
+        return None;
+    }
+    let (base, params) = head.split_once('?')?;
+    let (fixed, name) = params.rsplit_once('&').unwrap_or(("", params));
+    let name = name.strip_suffix('=')?;
+    if name.is_empty() || !base.starts_with("http") {
+        return None;
+    }
+    let mut hidden = String::new();
+    for kv in fixed.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        hidden.push_str(&format!(
+            "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+            esc(k),
+            esc(v)
+        ));
+    }
+    Some(format!(
+        "<form class=\"search\" action=\"{}\" method=\"get\">{hidden}\
+         <input type=\"search\" name=\"{}\" placeholder=\"Search\" autocomplete=\"off\">\
+         </form>",
+        esc(base),
+        esc(name)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts() {
+        assert_eq!(site_host("https://www.example.com/a?b"), Some("example.com"));
+        assert_eq!(site_host("http://user@host:8080/"), Some("host:8080"));
+        assert_eq!(site_host("ermine://start"), None);
+        assert_eq!(site_host("https://"), None);
+    }
+
+    #[test]
+    fn search_forms() {
+        let f = search_form("https://duckduckgo.com/?q={}").unwrap();
+        assert!(f.contains("action=\"https://duckduckgo.com/\""));
+        assert!(f.contains("name=\"q\""));
+        let f = search_form("https://www.google.com/search?hl=en&q={}").unwrap();
+        assert!(f.contains("name=\"hl\" value=\"en\""));
+        assert!(search_form("https://x.com/{}/y").is_none());
+        assert!(search_form("https://x.com/{}").is_none());
+        assert!(search_form("https://x.com/?q={}&a={}").is_none());
+    }
+
+    #[test]
+    fn tile_markup() {
+        let t = tiles("Quickmarks", &[("gh".into(), "https://github.com/".into())]);
+        assert!(t.contains("<h2>Quickmarks</h2>"));
+        assert!(t.contains("href=\"https://github.com/\""));
+        assert!(t.contains("src=\"https://github.com/favicon.ico\""));
+        assert!(t.contains("<span class=\"ini\">G</span>"));
+        assert!(t.contains("<span class=\"host\">github.com</span>"));
+        assert_eq!(tiles("Bookmarks", &[]), "");
+        let t = tiles("x", &[("".into(), "ermine://help".into())]);
+        assert!(t.contains("<span class=\"name\">ermine://help</span>"));
+        assert!(!t.contains("<img"));
+    }
 
     #[test]
     fn times() {

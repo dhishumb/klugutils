@@ -14,6 +14,8 @@ pub struct Entry {
     pub title: String,
     /// Unix seconds of the last visit.
     pub atime: i64,
+    /// Number of recorded visits (rows in `History`).
+    pub visits: u32,
 }
 
 enum Op {
@@ -71,12 +73,14 @@ impl History {
             return;
         }
         let atime = now();
+        let visits = self.entries.get(url).map_or(0, |e| e.visits) + 1;
         self.entries.insert(
             url.to_string(),
             Entry {
                 url: url.to_string(),
                 title: title.to_string(),
                 atime,
+                visits,
             },
         );
         let _ = self.tx.send(Op::Visit {
@@ -115,6 +119,20 @@ impl History {
         if limit > 0 {
             v.truncate(limit);
         }
+        v
+    }
+
+    /// Most visited entries first (ties by recency), at most `limit`. Entries never visited
+    /// more than once are skipped so a fresh profile shows nothing rather than noise.
+    pub fn top(&self, limit: usize) -> Vec<Entry> {
+        let mut v: Vec<Entry> = self
+            .entries
+            .values()
+            .filter(|e| e.visits > 1)
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| b.visits.cmp(&a.visits).then(b.atime.cmp(&a.atime)));
+        v.truncate(limit);
         v
     }
 }
@@ -204,12 +222,16 @@ fn open_db(path: &PathBuf) -> rusqlite::Result<Connection> {
 }
 
 fn load(conn: &Connection) -> rusqlite::Result<Vec<Entry>> {
-    let mut stmt = conn.prepare("SELECT url, title, last_atime FROM CompletionHistory")?;
+    let mut stmt = conn.prepare(
+        "SELECT c.url, c.title, c.last_atime, COUNT(h.url) FROM CompletionHistory c \
+         LEFT JOIN History h ON h.url = c.url GROUP BY c.url",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok(Entry {
             url: r.get(0)?,
             title: r.get(1)?,
             atime: r.get(2)?,
+            visits: r.get::<_, i64>(3)?.clamp(0, u32::MAX as i64) as u32,
         })
     })?;
     rows.collect()

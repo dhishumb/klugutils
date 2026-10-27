@@ -60,7 +60,7 @@ pub const TABBAR_H: f32 = 26.0;
 pub const STATUSBAR_H: f32 = 22.0;
 
 /// Used when `url.start_pages` is empty or invalid.
-const FALLBACK_PAGE: &str = "https://start.duckduckgo.com/";
+const FALLBACK_PAGE: &str = "ermine://start";
 
 /// Debug counters, reported every 5 s at debug level (`RUST_LOG=debug`).
 struct Stats {
