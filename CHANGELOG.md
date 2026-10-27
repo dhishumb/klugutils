@@ -8,6 +8,47 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-10-27
+
+RPC socket, `ermine-cli` and one instance per profile. Milestone 3 phase G.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.15.0 &&
+./scripts/install.sh --upgrade` from source; the installer now also puts `ermine-cli` on
+your PATH. Nothing to change in `config.toml`.
+
+### Added
+
+- **RPC server.** A running Ermine listens on a Unix socket (`$XDG_RUNTIME_DIR` or
+  `$TMPDIR`, one socket per `ERMINE_DIR`, mode 0600) speaking JSON-RPC 2.0, one line per
+  message. Methods: `command.run`, `config.get/set/unset`, `tab.list/current/open/close/
+  focus`, `js.eval`, `page.text/html/selection`, `message.show`, `prompt.ask`,
+  `events.subscribe`, `window.list/raise`, `version`, `quit`, `instance.open`. Events:
+  tab opened/closed/focused/url/title/loading, mode entered/left, every command line,
+  every statusbar message, quit. `command.run` returns the messages the command produced
+  and fails with code -32000 when the command reported an error, so scripts and the CLI
+  can tell. qutebrowser's IPC JSON is accepted on the same socket. `docs/RPC.md` is the
+  reference.
+- **`ermine-cli`**, bundled and installed next to `ermine`: `ermine-cli :open -t URL`,
+  `tabs`, `open`, `close`, `focus`, `eval`, `text`/`html`/`selection`, `get`/`set`,
+  `message`, `ask`, `events`, `call`, `version`, `socket`; `--json` for raw results.
+  Exit status 1 when the browser reported an error, 2 for connection and usage errors.
+- **`ermine-rpc` crate**: protocol types, the socket rule and a blocking client, the Rust
+  SDK. The Python and Node SDKs, remote commands and startup scripts follow in phase H.
+- **One instance per profile.** `ermine URL` while Ermine runs hands the URL (and any
+  `:commands`) to the running instance over RPC and exits, honouring
+  `new_instance_open_target` (`tab`, `tab-bg`, `tab-silent`, `tab-bg-silent`, `window`,
+  `private-window`); a relative file path is resolved against the caller's directory.
+  Before, the second process tripped over Chromium's profile lock and died with
+  "cef::initialize failed". `ERMINE_NEW_INSTANCE=1` forces a separate instance.
+
+### Changed
+
+- The socket is bound before Chromium initializes, so it is reachable about two seconds
+  before the first page; `command.run` and `tab.open` answer "the browser is still
+  starting" (-32001) until the first tab exists.
+
 ## [0.14.0] — 2026-10-27
 
 The home screen is a shortcuts page.

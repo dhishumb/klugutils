@@ -77,6 +77,14 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `after()` from `pending_windows`; private windows own a CEF `RequestContext`.
 - `crates/ermine-app/src/shell/caret.rs` + `src/js/caret.js` — caret mode on the DOM
   Selection API (`Selection.modify`), drawn caret, `yank selection`, `selection-follow`.
+- `crates/ermine-rpc` — the RPC protocol (JSON-RPC 2.0 lines over a Unix socket): types,
+  the socket path rule (`$ERMINE_RPC_SOCKET` or `<runtime>/ermine-<uid>/<fnv1a64 of
+  ERMINE_DIR>.sock`), a blocking `Client` (the Rust SDK). `crates/ermine-cli` is the CLI.
+  `docs/RPC.md` is the method and event reference.
+- `crates/ermine-app/src/rpc.rs` — socket listener and per-connection reader/writer
+  threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
+  methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
+  (`rpc_capture`) and emits events (`rpc_emit`) from the places where state changes.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -235,11 +243,21 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   client cert from a temporary keychain). Env knobs: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
   `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_AUTH_SERVER_ALLOWLIST`.
 
+- RPC: the socket is bound right after the winit proxy exists and before CEF initializes
+  (which takes seconds), so requests queue as user events and a second `ermine URL`
+  process finds it at once. `main.rs` forwards its arguments to a running instance
+  (`forward_to_running_instance`, `instance.open`) before loading CEF; without that
+  Chromium's profile lock makes the second process fail. `ERMINE_NEW_INSTANCE=1` skips
+  the hand-off. Async methods take the `Responder` out of the dispatcher and answer from
+  the callback. `ermine-cli` ships inside the bundle (xtask copies it).
+
 ## Testing by driving the real app
 
 Never `pkill` a test instance and start another on the same profile: Chromium's profile lock
 makes the next start take seconds or hang. Let scripts end with `:later N quit`, or use a fresh
-`ERMINE_DIR`. Prefer scripted sessions over synthetic keys: `ermine URL ':later 2000 open -t x' ':later 4000
+`ERMINE_DIR`. `ermine-cli` (bundled) drives a running instance for tests: `ermine-cli :cmd`,
+`ermine-cli eval JS`, `ermine-cli tabs`; a second `ermine URL` with the same `ERMINE_DIR` is
+forwarded to it. Prefer scripted sessions over synthetic keys: `ermine URL ':later 2000 open -t x' ':later 4000
 tab-close' ':later 6000 quit'` runs commands at known times on both platforms (`:` arguments run
 once the first tab exists; `:later` schedules). System Events on macOS queues keystrokes and may
 deliver them seconds late in one burst, so key-driven tests are only good for the key path itself:

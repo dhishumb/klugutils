@@ -38,6 +38,10 @@ fn bundle(release: bool) -> Result<()> {
         "ermine",
         "--bin",
         "ermine-helper",
+        "-p",
+        "ermine-cli",
+        "--bin",
+        "ermine-cli",
     ]);
     if release {
         cmd.arg("--release");
@@ -80,6 +84,12 @@ fn bundle(release: bool) -> Result<()> {
         std::fs::remove_dir_all(&final_app)?;
     }
     std::fs::rename(&staging, &final_app)?;
+    // The RPC client ships inside the bundle; install.sh puts a launcher on PATH.
+    std::fs::copy(
+        target_path.join("ermine-cli"),
+        final_app.join("Contents").join("MacOS").join("ermine-cli"),
+    )
+    .context("copying ermine-cli")?;
     println!("bundle ready: {}", final_app.display());
     Ok(())
 }
@@ -94,7 +104,7 @@ fn bundle(release: bool) -> Result<()> {
     let profile = if release { "release" } else { "debug" };
     let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.current_dir(&root)
-        .args(["build", "-p", "ermine-app", "--bin", "ermine"]);
+        .args(["build", "-p", "ermine-app", "--bin", "ermine", "-p", "ermine-cli", "--bin", "ermine-cli"]);
     if release {
         cmd.arg("--release");
     }
@@ -107,6 +117,11 @@ fn bundle(release: bool) -> Result<()> {
         cef::build_util::linux::bundle(&app_dir, &root.join("target").join(profile), "ermine")
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("assembling bundle")?;
+    std::fs::copy(
+        root.join("target").join(profile).join("ermine-cli"),
+        app_dir.join("ermine-cli"),
+    )
+    .context("copying ermine-cli")?;
     // The CEF distribution ships libcef.so with debug symbols (1.4 GB); CEF's own packaging
     // advice is to strip it (about 250 MB). Build files that rode along are not needed either.
     if release {

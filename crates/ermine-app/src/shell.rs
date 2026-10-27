@@ -33,6 +33,7 @@ pub mod pages;
 mod scripts;
 mod spawn;
 mod urlmarks;
+mod rpc;
 mod windows;
 use windows::{PendingWindow, WindowSlot};
 use std::collections::VecDeque;
@@ -558,6 +559,10 @@ pub struct Shell {
     downloads_cleanup: Option<Instant>,
     /// The last `:spawn --output` (command line, stdout, stderr) for `ermine://spawn-output`.
     spawn_output: Option<(String, String, String)>,
+    /// RPC connections by id (`crate::rpc`) and their event subscriptions.
+    rpc_conns: HashMap<u64, rpc::RpcConn>,
+    /// Message capture stack: `command.run` collects what a command says.
+    rpc_capture: Vec<Vec<(String, String)>>,
     /// Id of the active window (`tab-give`, `:tabs` page); `others` holds the rest.
     win_id: u32,
     next_win_id: u32,
@@ -620,6 +625,8 @@ impl Shell {
             pending_dests: HashMap::new(),
             downloads_cleanup: None,
             spawn_output: None,
+            rpc_conns: HashMap::new(),
+            rpc_capture: Vec::new(),
             greasemonkey: None,
             user_css: None,
             win_id: 1,
@@ -732,10 +739,16 @@ impl Shell {
         {
             {
                 let _: () = match ev {
-                    BrowserEvent::Created { .. } => {}
+                    BrowserEvent::Created { id } => {
+                        if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                            let tab = self.rpc_tab(idx);
+                            self.rpc_emit("tab.opened", tab);
+                        }
+                    }
                     BrowserEvent::Closed { id } => {
                         tracing::debug!(id, quitting = self.quitting, "browser closed");
                         self.tab_closed(id);
+                        self.rpc_emit("tab.closed", serde_json::json!({"id": id}));
                     }
                     BrowserEvent::Title { id, title } => {
                         tracing::debug!(id, "title: {title}");
@@ -748,6 +761,7 @@ impl Shell {
                         {
                             self.history.set_title(&url, &title);
                         }
+                        self.rpc_emit("tab.title", serde_json::json!({"id": id, "title": title}));
                     }
                     BrowserEvent::Url { id, url } => {
                         let changed = self.tab_mut(id).map(|t| {
@@ -758,11 +772,18 @@ impl Shell {
                         if changed == Some(true) && !self.private && !self.history_excluded(&url) {
                             self.history.visit(&url, "");
                         }
+                        if changed == Some(true) {
+                            self.rpc_emit("tab.url", serde_json::json!({"id": id, "url": url}));
+                        }
                     }
                     BrowserEvent::Loading { id, is_loading } => {
                         if let Some(t) = self.tab_mut(id) {
                             t.loading = is_loading;
                         }
+                        self.rpc_emit(
+                            "tab.loading",
+                            serde_json::json!({"id": id, "loading": is_loading}),
+                        );
                         if is_loading
                             && self.current_id() == Some(id)
                             && self.core.modeman.mode == KeyMode::Insert
@@ -1098,6 +1119,8 @@ impl Shell {
             self.focus_page();
         }
         self.sync_chrome();
+        let tab = self.rpc_tab(idx);
+        self.rpc_emit("tab.focused", tab);
         self.request_redraw();
     }
 
@@ -1414,6 +1437,8 @@ impl Shell {
         }
         self.quitting = true;
         self.quit_deadline = Some(Instant::now() + Duration::from_secs(3));
+        self.rpc_emit("quit", serde_json::json!({}));
+        crate::rpc::shutdown();
         if self.core.config.get_bool("auto_save.session") {
             let s = self.snapshot_session();
             if let Err(e) = session::save("_autosave", &s) {
@@ -1539,6 +1564,7 @@ impl Shell {
                     ModeEvent::HintFilter(filter) => self.hint_filter(&filter),
                     ModeEvent::Entered(mode) => {
                         tracing::debug!("entered {mode}");
+                        self.rpc_emit("mode.entered", serde_json::json!({"mode": mode.to_string()}));
                         if mode == KeyMode::Command {
                             self.state.focus_cmdline = true;
                             self.focus_chrome();
@@ -1556,6 +1582,10 @@ impl Shell {
                     }
                     ModeEvent::Left { mode, new_mode } => {
                         tracing::debug!("left {mode} -> {new_mode}");
+                        self.rpc_emit(
+                            "mode.left",
+                            serde_json::json!({"mode": mode.to_string(), "new_mode": new_mode.to_string()}),
+                        );
                         if mode == KeyMode::Command {
                             self.state.cmdline.clear();
                             self.completion = None;
@@ -1637,6 +1667,7 @@ impl Shell {
 
     pub fn run_command_line(&mut self, text: &str, count: Option<usize>) {
         tracing::debug!(count, "command line: {text}");
+        self.rpc_emit("command", serde_json::json!({"text": text, "count": count}));
         let mode = self.core.modeman.mode;
         let (url, title) = (self.state.url.clone(), self.state.title.clone());
         let parsed = runner::run(
@@ -1674,14 +1705,25 @@ impl Shell {
 
     fn error(&mut self, msg: String) {
         tracing::warn!("{msg}");
+        self.message_shown("error", &msg);
         self.state.message = Some(msg);
         self.request_redraw();
     }
 
     fn info(&mut self, msg: String) {
         tracing::info!("{msg}");
+        self.message_shown("info", &msg);
         self.state.message = Some(msg);
         self.request_redraw();
+    }
+
+    /// Record a statusbar message for RPC: the capture of a running `command.run` and the
+    /// `message` event.
+    fn message_shown(&mut self, level: &str, msg: &str) {
+        if let Some(c) = self.rpc_capture.last_mut() {
+            c.push((level.to_string(), msg.to_string()));
+        }
+        self.rpc_emit("message", serde_json::json!({"level": level, "text": msg}));
     }
 
     fn execute(&mut self, inv: Invocation) {

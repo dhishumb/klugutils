@@ -1,0 +1,106 @@
+# Ermine RPC
+
+Scripts talk to a running Ermine over a Unix socket speaking JSON-RPC 2.0, one JSON object
+per line. The browser is the server; `ermine-cli`, the SDKs and a second `ermine URL`
+process are clients. The `ermine-rpc` crate holds the types, the socket rule and a
+blocking Rust client; the Python and Node SDKs replicate the same rule and method names.
+
+## Socket
+
+1. `$ERMINE_RPC_SOCKET` if set, else
+2. `<runtime>/ermine-<uid>/<hash>.sock` with `<runtime>` = `$XDG_RUNTIME_DIR`, else
+   `$TMPDIR`, else `/tmp`, and `<hash>` the FNV-1a 64-bit hash (16 lowercase hex digits)
+   of the UTF-8 bytes of the Ermine home directory (`$ERMINE_DIR`, else `~/.ermine`).
+
+One socket per home directory, so a test profile under another `ERMINE_DIR` gets its own.
+The directory is mode 0700 and the socket 0600; there is no token, file permissions are
+the access control (as in qutebrowser). `ermine-cli socket` prints the path. The browser
+binds the socket before Chromium initializes and removes it on quit; a stale file (no
+listener behind it) is replaced on the next start.
+
+## Framing
+
+Requests: `{"jsonrpc":"2.0","id":1,"method":"tab.open","params":{"url":"https://x"}}\n`.
+Responses: `{"jsonrpc":"2.0","id":1,"result":{...}}` or
+`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"...","data":{...}}}`.
+Requests without `id` are notifications (no reply). The browser sends notifications too
+(events, see below) and, once a client registered a command, requests of its own; a
+client reads lines and tells them apart by the presence of `method`.
+
+qutebrowser's IPC JSON (`{"args": [...], "target_arg": ..., "protocol_version": 1}`) is
+accepted on the same socket and treated as `instance.open`.
+
+Error codes: the JSON-RPC ones (`-32700` parse, `-32600` invalid request, `-32601`
+unknown method, `-32602` invalid params, `-32603` internal) plus `-32000` a command
+reported an error (`data.messages` lists what it said), `-32001` the browser is still
+starting, `-32002` a prompt was dismissed, `-32003` no such tab or window.
+
+## Methods
+
+Tabs are identified by `id` (the Chromium browser id, stable for the tab's life, unique
+across windows) or `index` (1-based in the active window, negative counts from the end);
+a method that takes a tab and gets neither uses the current tab. Naming a tab by `id` in
+another window makes that window the active one.
+
+| Method | Params | Result |
+|---|---|---|
+| `version` | | `{ermine, chromium, cef, protocol, socket}` |
+| `command.run` | `command` (the line as typed after `:`), `count?` | `{messages: [{level, text}]}`; error `-32000` with the same `data` when the command reported an error |
+| `instance.open` | `urls: []`, `commands: []`, `cwd?`, `target?` | what a second `ermine URL...` does: opens per `new_instance_open_target` (`tab`, `tab-bg`, `tab-silent`, `tab-bg-silent`, `window`, `private-window`), relative file paths against `cwd`, raises the window unless silent, runs the `:commands`; `{messages}` |
+| `config.get` | `name`, `url?` (apply per-site overrides for this URL) | `{name, value}` |
+| `config.set` | `name`, `value` (a string is parsed like `:set` does, any other JSON is taken as the typed value), `pattern?`, `temp?` | `{name, value}` |
+| `config.unset` | `name`, `pattern?`, `temp?` | `{name, removed, value}` |
+| `tab.list` | | `[tab]` for every window, active window first |
+| `tab.current` | | `tab` |
+| `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window) |
+| `tab.close` | tab, `force?` | `{closed}` |
+| `tab.focus` | tab | `tab` (and raises its window) |
+| `js.eval` | `code`, tab | the value of the expression (DevTools `Runtime.evaluate`, by value); a thrown error is `-32603` |
+| `page.text` / `page.html` / `page.selection` | tab | string |
+| `message.show` | `text`, `level?` (`info`, `warning`, `error`) | `null` |
+| `prompt.ask` | `kind` (`yesno`, `text`, `alert`), `title`, `default?` | `{answer}` once answered; `-32002` when dismissed |
+| `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event) | `null` |
+| `events.unsubscribe` | | `null` |
+| `window.list` | | `[{id, active, private, tabs, current}]` |
+| `window.raise` | | `null` |
+| `quit` | | `null` |
+
+A `tab` is `{index, id, window, url, title, loading, pinned, current, private}`.
+
+Asynchronous methods (`js.eval`, `page.*`, `prompt.ask`) answer when the value arrives;
+other requests on the same connection are not blocked.
+
+## Events
+
+After `events.subscribe` the browser sends notifications
+`{"jsonrpc":"2.0","method":"event","params":{"type":"tab.url","data":{...}}}`:
+
+| Type | Data |
+|---|---|
+| `tab.opened`, `tab.focused` | `tab` |
+| `tab.closed` | `{id}` |
+| `tab.url` | `{id, url}` |
+| `tab.title` | `{id, title}` |
+| `tab.loading` | `{id, loading}` |
+| `mode.entered` | `{mode}` |
+| `mode.left` | `{mode, new_mode}` |
+| `command` | `{text, count}` for every command line run (keys, `:`, RPC, userscripts) |
+| `message` | `{level, text}` for every statusbar message |
+| `quit` | `{}` |
+
+## ermine-cli
+
+```
+ermine-cli :open -t https://example.com     # run a command line
+ermine-cli https://example.com              # open like a second `ermine URL` would
+ermine-cli tabs | current | open URL [-b] | close [N|id:ID] | focus N|id:ID
+ermine-cli eval 'document.title' | text | html | selection
+ermine-cli get tabs.position | set tabs.position bottom [-t]
+ermine-cli message 'hi' [-e|-w] | ask yesno|text 'Title' [default]
+ermine-cli events [tab.* command ...]       # stream events as lines until interrupted
+ermine-cli call METHOD '{"json": "params"}' # raw
+ermine-cli version | socket
+```
+
+`--json` prints raw results; `-s PATH` picks a socket. Exit status 0, 1 when the browser
+reported an error, 2 for usage or connection errors.

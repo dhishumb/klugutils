@@ -1,0 +1,519 @@
+//! RPC methods, handled on the main thread (`crate::rpc` owns the socket threads). Every
+//! method maps onto the same shell functions the commands use; events are emitted from
+//! the places where the state changes (`rpc_emit`) to the connections that subscribed.
+
+use super::*;
+use crate::rpc::Responder;
+use ermine_rpc::{
+    ERR_COMMAND, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NOT_READY,
+    ERR_CANCELLED, ERR_NO_SUCH_TAB, PROTOCOL_VERSION, Request, Response, RpcError,
+};
+use serde_json::{Map, Value as Json, json};
+
+#[derive(Default)]
+pub struct RpcConn {
+    subscribed: bool,
+    /// Event types wanted; empty = all. `tab.*` matches every `tab.` event.
+    types: Vec<String>,
+}
+
+impl RpcConn {
+    fn wants(&self, kind: &str) -> bool {
+        self.subscribed
+            && (self.types.is_empty()
+                || self.types.iter().any(|t| {
+                    t == kind
+                        || t
+                            .strip_suffix('*')
+                            .is_some_and(|prefix| kind.starts_with(prefix))
+                }))
+    }
+}
+
+/// Config value -> JSON (dicts become objects).
+pub fn to_json(v: &Value) -> Json {
+    match v {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Int(i) => json!(i),
+        Value::Float(f) => json!(f),
+        Value::Str(s) => Json::String(s.clone()),
+        Value::List(l) => Json::Array(l.iter().map(to_json).collect()),
+        Value::Dict(d) => Json::Object(d.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()),
+    }
+}
+
+/// JSON -> config value.
+pub fn from_json(v: &Json) -> Value {
+    match v {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Number(n) => match n.as_i64() {
+            Some(i) => Value::Int(i),
+            None => Value::Float(n.as_f64().unwrap_or(0.0)),
+        },
+        Json::String(s) => Value::Str(s.clone()),
+        Json::Array(l) => Value::List(l.iter().map(from_json).collect()),
+        Json::Object(o) => Value::Dict(o.iter().map(|(k, v)| (k.clone(), from_json(v))).collect()),
+    }
+}
+
+fn invalid(msg: &str) -> RpcError {
+    RpcError::new(ERR_INVALID_PARAMS, msg)
+}
+
+fn str_of(p: &Map<String, Json>, key: &str) -> Option<String> {
+    p.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn bool_of(p: &Map<String, Json>, key: &str) -> bool {
+    p.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn list_of(p: &Map<String, Json>, key: &str) -> Vec<String> {
+    p.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+impl Shell {
+    pub fn rpc_connected(&mut self, conn: u64) {
+        self.rpc_conns.insert(conn, RpcConn::default());
+    }
+
+    pub fn rpc_disconnected(&mut self, conn: u64) {
+        self.rpc_conns.remove(&conn);
+    }
+
+    /// A client answered a request of ours (remote commands, phase H).
+    pub fn rpc_response(&mut self, conn: u64, resp: Response) {
+        tracing::debug!(conn, ?resp.id, "rpc response from client ignored");
+    }
+
+    pub fn rpc_request(&mut self, conn: u64, req: Request, mut responder: Option<Responder>) {
+        tracing::debug!(conn, method = req.method, "rpc request");
+        let result = self.rpc_dispatch(conn, &req, &mut responder);
+        match (responder, result) {
+            (Some(r), Ok(v)) => r.ok(v),
+            (Some(r), Err(e)) => r.err(e),
+            (None, Err(e)) => tracing::warn!("rpc notification {}: {e}", req.method),
+            (None, Ok(_)) => {}
+        }
+    }
+
+    /// Send an event to every subscribed connection.
+    pub(super) fn rpc_emit(&mut self, kind: &str, data: Json) {
+        if self.rpc_conns.is_empty() {
+            return;
+        }
+        let line = ermine_rpc::line(&Request::notification(
+            "event",
+            json!({"type": kind, "data": data}),
+        ));
+        let targets: Vec<u64> = self
+            .rpc_conns
+            .iter()
+            .filter(|(_, c)| c.wants(kind))
+            .map(|(id, _)| *id)
+            .collect();
+        for conn in targets {
+            if !crate::rpc::send_to(conn, line.clone()) {
+                self.rpc_conns.remove(&conn);
+            }
+        }
+    }
+
+    /// Run `f` collecting the statusbar messages it produces.
+    fn rpc_captured(&mut self, f: impl FnOnce(&mut Shell)) -> Vec<(String, String)> {
+        self.rpc_capture.push(Vec::new());
+        f(self);
+        self.rpc_capture.pop().unwrap_or_default()
+    }
+
+    pub(super) fn rpc_tab(&self, idx: usize) -> Json {
+        match self.tabs.get(idx) {
+            Some(t) => json!({
+                "index": idx + 1,
+                "id": t.id,
+                "window": self.win_id,
+                "url": t.url,
+                "title": t.title,
+                "loading": t.loading,
+                "pinned": t.pinned,
+                "current": idx == self.current,
+                "private": self.private,
+            }),
+            None => Json::Null,
+        }
+    }
+
+    pub(super) fn rpc_current_tab(&self) -> Json {
+        self.rpc_tab(self.current)
+    }
+
+    fn rpc_tabs(&self) -> Vec<Json> {
+        let mut out: Vec<Json> = (0..self.tabs.len())
+            .filter(|&i| !self.tabs[i].closing)
+            .map(|i| self.rpc_tab(i))
+            .collect();
+        for o in &self.others {
+            for (i, t) in o.tabs.iter().enumerate().filter(|(_, t)| !t.closing) {
+                out.push(json!({
+                    "index": i + 1,
+                    "id": t.id,
+                    "window": o.win_id,
+                    "url": t.url,
+                    "title": t.title,
+                    "loading": t.loading,
+                    "pinned": t.pinned,
+                    "current": i == o.current,
+                    "private": o.private,
+                }));
+            }
+        }
+        out
+    }
+
+    /// The tab a request names: `id` (any window; that window becomes active), `index`
+    /// (1-based in the active window, negative from the end), else the current tab.
+    fn rpc_tab_index(&mut self, p: &Map<String, Json>) -> Result<usize, RpcError> {
+        if let Some(id) = p.get("id").and_then(|v| v.as_i64()) {
+            let id = id as i32;
+            self.activate_browser_window(id);
+            return self
+                .tabs
+                .iter()
+                .position(|t| t.id == id && !t.closing)
+                .ok_or_else(|| RpcError::new(ERR_NO_SUCH_TAB, format!("no tab with id {id}")));
+        }
+        if let Some(index) = p.get("index").and_then(|v| v.as_i64()) {
+            let len = self.tabs.len() as i64;
+            let i = if index < 0 { len + index + 1 } else { index };
+            if (1..=len).contains(&i) {
+                return Ok((i - 1) as usize);
+            }
+            return Err(RpcError::new(
+                ERR_NO_SUCH_TAB,
+                format!("There's no tab with index {index}!"),
+            ));
+        }
+        if self.tabs.is_empty() {
+            return Err(RpcError::new(ERR_NO_SUCH_TAB, "no tab"));
+        }
+        Ok(self.current)
+    }
+
+    fn rpc_windows(&self) -> Vec<Json> {
+        let mut out = vec![json!({
+            "id": self.win_id, "active": true, "private": self.private,
+            "tabs": self.tabs.len(), "current": self.current + 1,
+        })];
+        for o in &self.others {
+            out.push(json!({
+                "id": o.win_id, "active": false, "private": o.private,
+                "tabs": o.tabs.len(), "current": o.current + 1,
+            }));
+        }
+        out
+    }
+
+    fn rpc_raise_window(&mut self) {
+        if let Some(w) = &self.window {
+            w.focus_window();
+        }
+    }
+
+    /// `ermine URL...` from another process (or qutebrowser's IPC): open per
+    /// `new_instance_open_target`, then run the `:commands`.
+    fn rpc_instance_open(&mut self, p: &Map<String, Json>) -> Result<Json, RpcError> {
+        let mut urls = list_of(p, "urls");
+        let commands = list_of(p, "commands");
+        let cwd = str_of(p, "cwd");
+        let target = str_of(p, "target")
+            .unwrap_or_else(|| self.core.config.get_string("new_instance_open_target"));
+        if urls.is_empty() && commands.is_empty() {
+            urls.push(self.start_page());
+        }
+        if !target.ends_with("silent") {
+            self.rpc_raise_window();
+        }
+        let messages = self.rpc_captured(|s| {
+            for raw in &urls {
+                // A relative file path is relative to the caller's directory.
+                let url = match &cwd {
+                    Some(cwd) if !raw.contains("://") && !raw.starts_with("file:") => {
+                        let path = std::path::Path::new(cwd).join(raw);
+                        if path.exists() {
+                            format!("file://{}", path.display())
+                        } else {
+                            s.fuzzy_url(raw)
+                        }
+                    }
+                    _ => s.fuzzy_url(raw),
+                };
+                match target.as_str() {
+                    "window" => s.open_window(vec![url], 0, false),
+                    "private-window" => s.open_window(vec![url], 0, true),
+                    "tab-bg" | "tab-bg-silent" | "tab-silent" => {
+                        let pos = s.new_tab_index(false);
+                        s.open_tab(&url, true, pos);
+                    }
+                    _ => {
+                        let pos = s.new_tab_index(false);
+                        s.open_tab(&url, false, pos);
+                    }
+                }
+            }
+            for c in &commands {
+                s.run_command_line(c.trim_start_matches(':'), None);
+            }
+        });
+        Ok(json!({"messages": messages_json(&messages)}))
+    }
+
+    fn rpc_dispatch(
+        &mut self,
+        conn: u64,
+        req: &Request,
+        responder: &mut Option<Responder>,
+    ) -> Result<Json, RpcError> {
+        let p = req.params();
+        match req.method.as_str() {
+            "version" => Ok(json!({
+                "ermine": crate::VERSION,
+                "chromium": format!("{}.0.0.0", cef::sys::CHROME_VERSION_MAJOR),
+                "cef": String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
+                "protocol": PROTOCOL_VERSION,
+                "socket": crate::rpc::socket().map(|p| p.display().to_string()),
+            })),
+            "command.run" => {
+                let command = str_of(&p, "command").ok_or_else(|| invalid("command required"))?;
+                let count = p.get("count").and_then(|v| v.as_u64()).map(|c| c as usize);
+                if !self.cef_ready || self.tabs.is_empty() {
+                    return Err(RpcError::new(ERR_NOT_READY, "the browser is still starting"));
+                }
+                let messages = self.rpc_captured(|s| s.run_command_line(&command, count));
+                let result = json!({"messages": messages_json(&messages)});
+                match messages.iter().find(|(level, _)| level == "error") {
+                    Some((_, text)) => Err(RpcError::new(ERR_COMMAND, text.clone()).with_data(result)),
+                    None => Ok(result),
+                }
+            }
+            "instance.open" => {
+                if !self.cef_ready {
+                    return Err(RpcError::new(ERR_NOT_READY, "the browser is still starting"));
+                }
+                self.rpc_instance_open(&p)
+            }
+            "config.get" => {
+                let name = str_of(&p, "name").ok_or_else(|| invalid("name required"))?;
+                if ermine_core::config::spec(&name).is_none() {
+                    return Err(invalid(&format!("No option '{name}'")));
+                }
+                let value = match str_of(&p, "url") {
+                    Some(url) => self.core.config.get_for(&name, Some(&url)),
+                    None => self.core.config.get(&name),
+                };
+                Ok(json!({"name": name, "value": to_json(&value)}))
+            }
+            "config.set" => {
+                let name = str_of(&p, "name").ok_or_else(|| invalid("name required"))?;
+                let value = p.get("value").ok_or_else(|| invalid("value required"))?;
+                let temp = bool_of(&p, "temp");
+                let pattern = self
+                    .parse_pattern(str_of(&p, "pattern").as_deref())
+                    .map_err(|e| invalid(&e))?;
+                let scope = if temp { Scope::Temp } else { Scope::Auto };
+                let stored = match value {
+                    Json::String(s) => self
+                        .core
+                        .config
+                        .set_str(&name, s, pattern.as_ref(), scope)
+                        .map_err(|e| invalid(&e.to_string()))?,
+                    other => {
+                        let v = from_json(other);
+                        self.core
+                            .config
+                            .set(&name, v.clone(), pattern.as_ref(), scope)
+                            .map_err(|e| invalid(&e.to_string()))?;
+                        v
+                    }
+                };
+                self.after_config_change(temp);
+                Ok(json!({"name": name, "value": to_json(&stored)}))
+            }
+            "config.unset" => {
+                let name = str_of(&p, "name").ok_or_else(|| invalid("name required"))?;
+                let temp = bool_of(&p, "temp");
+                let pattern = self
+                    .parse_pattern(str_of(&p, "pattern").as_deref())
+                    .map_err(|e| invalid(&e))?;
+                let scope = if temp { Scope::Temp } else { Scope::Auto };
+                let removed = self.core.config.unset(&name, pattern.as_ref(), scope);
+                self.after_config_change(temp);
+                Ok(json!({"name": name, "removed": removed, "value": to_json(&self.core.config.get(&name))}))
+            }
+            "tab.list" => Ok(Json::Array(self.rpc_tabs())),
+            "tab.current" => Ok(self.rpc_current_tab()),
+            "tab.open" => {
+                if !self.cef_ready {
+                    return Err(RpcError::new(ERR_NOT_READY, "the browser is still starting"));
+                }
+                let url = str_of(&p, "url").ok_or_else(|| invalid("url required"))?;
+                let url = self.fuzzy_url(&url);
+                let background = bool_of(&p, "background");
+                let related = bool_of(&p, "related");
+                if str_of(&p, "window").as_deref() == Some("new") {
+                    self.open_window(vec![url], 0, bool_of(&p, "private"));
+                    return Ok(Json::Null);
+                }
+                let pos = self.new_tab_index(related);
+                if self.open_tab(&url, background, pos) {
+                    Ok(self.rpc_tab(pos))
+                } else {
+                    Err(RpcError::new(ERR_INTERNAL, "could not open the tab"))
+                }
+            }
+            "tab.close" => {
+                let idx = self.rpc_tab_index(&p)?;
+                let closed = self.close_tab(idx, bool_of(&p, "force"));
+                Ok(json!({"closed": closed}))
+            }
+            "tab.focus" => {
+                let idx = self.rpc_tab_index(&p)?;
+                self.switch_to(idx);
+                self.rpc_raise_window();
+                Ok(self.rpc_tab(idx))
+            }
+            "js.eval" | "page.text" | "page.html" | "page.selection" => {
+                let idx = self.rpc_tab_index(&p)?;
+                let id = self.tabs[idx].id;
+                let code = match req.method.as_str() {
+                    "js.eval" => str_of(&p, "code").ok_or_else(|| invalid("code required"))?,
+                    "page.text" => "document.body ? document.body.innerText : ''".to_string(),
+                    "page.html" => {
+                        "document.documentElement ? document.documentElement.outerHTML : ''".to_string()
+                    }
+                    _ => "window.getSelection ? String(window.getSelection()) : ''".to_string(),
+                };
+                let r = responder.take();
+                self.eval_js_result_in(id, &code, move |_, result| {
+                    if let Some(r) = r {
+                        match result {
+                            Ok(v) => r.ok(v),
+                            Err(e) => r.err(RpcError::new(ERR_INTERNAL, e)),
+                        }
+                    }
+                });
+                Ok(Json::Null)
+            }
+            "message.show" => {
+                let text = str_of(&p, "text").ok_or_else(|| invalid("text required"))?;
+                match str_of(&p, "level").as_deref() {
+                    Some("error") | Some("warning") => self.error(text),
+                    _ => self.info(text),
+                }
+                Ok(Json::Null)
+            }
+            "prompt.ask" => {
+                let title = str_of(&p, "title").ok_or_else(|| invalid("title required"))?;
+                let kind = str_of(&p, "kind").unwrap_or_else(|| "text".into());
+                let r = responder.take();
+                let kind = match kind.as_str() {
+                    "yesno" => PromptKind::YesNo {
+                        default_yes: bool_of(&p, "default"),
+                        on_answer: Box::new(move |_, yes| {
+                            if let Some(r) = r {
+                                r.ok(json!({"answer": yes}))
+                            }
+                        }),
+                    },
+                    "alert" => PromptKind::Alert {
+                        on_close: Box::new(move |_| {
+                            if let Some(r) = r {
+                                r.ok(json!({"answer": null}))
+                            }
+                        }),
+                    },
+                    "text" => PromptKind::Text {
+                        default: str_of(&p, "default").unwrap_or_default(),
+                        on_answer: Box::new(move |_, answer| {
+                            if let Some(r) = r {
+                                match answer {
+                                    Some(text) => r.ok(json!({"answer": text})),
+                                    None => r.err(RpcError::new(ERR_CANCELLED, "prompt dismissed")),
+                                }
+                            }
+                        }),
+                    },
+                    other => return Err(invalid(&format!("unknown prompt kind {other}"))),
+                };
+                self.ask(Prompt { title, kind });
+                Ok(Json::Null)
+            }
+            "events.subscribe" => {
+                let types = list_of(&p, "types");
+                let c = self.rpc_conns.entry(conn).or_default();
+                c.subscribed = true;
+                c.types = types;
+                Ok(Json::Null)
+            }
+            "events.unsubscribe" => {
+                if let Some(c) = self.rpc_conns.get_mut(&conn) {
+                    c.subscribed = false;
+                    c.types.clear();
+                }
+                Ok(Json::Null)
+            }
+            "window.list" => Ok(Json::Array(self.rpc_windows())),
+            "window.raise" => {
+                self.rpc_raise_window();
+                Ok(Json::Null)
+            }
+            "quit" => {
+                self.quit();
+                Ok(Json::Null)
+            }
+            other => Err(RpcError::new(ERR_METHOD_NOT_FOUND, format!("unknown method {other}"))),
+        }
+    }
+}
+
+fn messages_json(messages: &[(String, String)]) -> Json {
+    Json::Array(
+        messages
+            .iter()
+            .map(|(level, text)| json!({"level": level, "text": text}))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscriptions() {
+        let mut c = RpcConn::default();
+        assert!(!c.wants("tab.url"));
+        c.subscribed = true;
+        assert!(c.wants("tab.url"));
+        c.types = vec!["tab.*".into(), "quit".into()];
+        assert!(c.wants("tab.url"));
+        assert!(c.wants("quit"));
+        assert!(!c.wants("mode.entered"));
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let v = Value::Dict(vec![
+            ("a".into(), Value::List(vec![Value::Int(1), Value::Str("x".into())])),
+            ("b".into(), Value::Bool(true)),
+            ("c".into(), Value::Null),
+        ]);
+        let j = to_json(&v);
+        assert_eq!(j, json!({"a": [1, "x"], "b": true, "c": null}));
+        assert_eq!(from_json(&j), v);
+    }
+}

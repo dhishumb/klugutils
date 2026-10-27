@@ -1,0 +1,15 @@
+[package]
+name = "ermine-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line client for a running Ermine: run commands, query tabs, evaluate JavaScript, stream events"
+publish = false
+
+[[bin]]
+name = "ermine-cli"
+path = "src/main.rs"
+
+[dependencies]
+ermine-rpc = { path = "../ermine-rpc" }
+serde_json.workspace = true

@@ -23,6 +23,7 @@ sandbox = ["cef/sandbox"]
 
 [dependencies]
 ermine-core.workspace = true
+ermine-rpc = { path = "../ermine-rpc" }
 cef.workspace = true
 url.workspace = true
 serde_json.workspace = true

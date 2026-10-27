@@ -16,6 +16,7 @@ mod logbuf;
 #[cfg(target_os = "macos")]
 mod mac;
 mod process;
+mod rpc;
 mod scheme;
 mod session;
 mod shell;
@@ -149,8 +150,47 @@ wrap_browser_process_handler! {
     }
 }
 
+/// `ermine URL` while another Ermine owns this home directory: hand the arguments to it
+/// over RPC (`instance.open`, honouring `new_instance_open_target`) and exit. Without
+/// this, Chromium's profile lock makes the second process fail. `ERMINE_NEW_INSTANCE=1`
+/// skips the hand-off (a stale socket is ignored either way).
+fn forward_to_running_instance() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.starts_with("--type=")) {
+        return; // a CEF sub-process (Linux single-binary mode)
+    }
+    if std::env::var_os("ERMINE_NEW_INSTANCE").is_some() {
+        return;
+    }
+    let path = ermine_rpc::socket_path();
+    let Ok(mut client) = ermine_rpc::Client::connect_to(&path) else {
+        return;
+    };
+    let _ = client.set_timeout(Some(std::time::Duration::from_secs(10)));
+    let (commands, urls): (Vec<String>, Vec<String>) =
+        args.into_iter().partition(|a| a.starts_with(':'));
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    match client.call(
+        "instance.open",
+        serde_json::json!({"urls": urls, "commands": commands, "cwd": cwd}),
+    ) {
+        Ok(result) => {
+            for m in ermine_rpc::messages_of(&result) {
+                eprintln!("ermine: {}: {}", m.level, m.text);
+            }
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("ermine: the running instance did not take the arguments ({e}); starting anew");
+        }
+    }
+}
+
 fn main() {
     handle_cli_flags();
+    forward_to_running_instance();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(logbuf::Tee)
@@ -200,6 +240,11 @@ fn main() {
         builder.build().expect("event loop")
     };
     PROXY.set(event_loop.create_proxy()).ok();
+    // The RPC socket opens before CEF initializes (which takes seconds): requests queue as
+    // user events until the loop runs, and a second `ermine URL` finds us right away.
+    if let Err(e) = rpc::serve() {
+        tracing::warn!("rpc: {e}; scripts and `ermine URL` hand-off are unavailable");
+    }
 
     // 5. Initialize CEF with an external message pump driven by winit.
     let cache = ermine_dir().join("cache").join("cef");
@@ -251,5 +296,6 @@ fn main() {
     // Drop the shell (tabs, egui, the window) before CEF goes away and before thread-local
     // destruction: dropping it during TLS teardown panics inside winit/objc2 destructors.
     drop(shell::uninstall());
+    rpc::shutdown();
     shutdown();
 }

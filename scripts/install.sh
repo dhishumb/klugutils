@@ -157,6 +157,12 @@ exec "$APP/Contents/MacOS/ermine" "\$@"
 LAUNCHER
     chmod 755 "$BIN_DIR/ermine"
     ok "installed launcher $BIN_DIR/ermine"
+    cat > "$BIN_DIR/ermine-cli" <<LAUNCHER
+#!/bin/sh
+exec "$APP/Contents/MacOS/ermine-cli" "\$@"
+LAUNCHER
+    chmod 755 "$BIN_DIR/ermine-cli"
+    ok "installed launcher $BIN_DIR/ermine-cli"
 else
     mkdir -p "$LIB_DIR"
     DEST="$LIB_DIR/ermine"
@@ -167,6 +173,10 @@ else
     # libcef.so and the resources are found next to the real file.
     ln -sfn "$DEST/ermine" "$BIN_DIR/ermine"
     ok "linked $BIN_DIR/ermine -> $DEST/ermine"
+    if [[ -x "$DEST/ermine-cli" ]]; then
+        ln -sfn "$DEST/ermine-cli" "$BIN_DIR/ermine-cli"
+        ok "linked $BIN_DIR/ermine-cli -> $DEST/ermine-cli"
+    fi
 
     DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     mkdir -p "$DESKTOP_DIR"
