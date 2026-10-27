@@ -80,6 +80,7 @@ export class Ermine extends EventEmitter {
   unset(name: string, opts?: { temp?: boolean; pattern?: string }): Promise<any>;
   message(text: string, level?: "info" | "warning" | "error"): Promise<null>;
   ask(kind: "yesno" | "text" | "alert", title: string, def?: any): Promise<any>;
+  choose(title: string, items: string[], def?: number): Promise<number>;
   windows(): Promise<Array<{ id: number; active: boolean; private: boolean; tabs: number; current: number }>>;
   quit(): Promise<null>;
   command(name: string, spec: CommandSpec, handler: (inv: Invocation) => CommandResult | Promise<CommandResult>): Promise<void>;

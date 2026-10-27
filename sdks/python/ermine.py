@@ -295,11 +295,18 @@ class Ermine:
         self.call("message.show", text=text, level=level)
 
     def ask(self, kind: str, title: str, default: Any = None) -> Any:
-        """Ask in the browser (`yesno`, `text`, `alert`); raises RpcError(-32002) if dismissed."""
+        """Ask in the browser (`yesno`, `text`, `alert`); raises RpcError(-32002) if dismissed.
+        For a list of choices use `choose`."""
         params: dict[str, Any] = {"kind": kind, "title": title}
         if default is not None:
             params["default"] = default
         return self.call("prompt.ask", **params).get("answer")
+
+    def choose(self, title: str, items: list[str], default: int = 0) -> int:
+        """Let the user pick one of `items` in the browser; returns the index (or raises
+        RpcError(-32002) if dismissed)."""
+        return self.call("prompt.ask", kind="choice", title=title, items=list(items),
+                         default=default).get("answer")
 
     def windows(self) -> list[dict]:
         return self.call("window.list")

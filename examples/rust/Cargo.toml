@@ -1,0 +1,15 @@
+[package]
+name = "ermine-example-tabs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Ermine example (Rust): :tab-sort and :tab-count as remote commands"
+
+[[bin]]
+name = "ermine-example-tabs"
+path = "src/main.rs"
+
+[dependencies]
+ermine-rpc = { path = "../../crates/ermine-rpc" }
+serde_json.workspace = true

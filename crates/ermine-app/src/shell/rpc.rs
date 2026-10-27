@@ -708,6 +708,30 @@ impl Shell {
                             }
                         }),
                     },
+                    "choice" => {
+                        let items = list_of(&p, "items");
+                        if items.is_empty() {
+                            return Err(invalid("choice: items required"));
+                        }
+                        let selected = p
+                            .get("default")
+                            .and_then(|v| v.as_u64())
+                            .map(|i| (i as usize).min(items.len() - 1))
+                            .unwrap_or(0);
+                        let names = items.clone();
+                        PromptKind::Choice {
+                            items,
+                            selected,
+                            on_answer: Box::new(move |_, answer| {
+                                if let Some(r) = r {
+                                    match answer {
+                                        Some(i) => r.ok(json!({"answer": i, "item": names.get(i)})),
+                                        None => r.err(RpcError::new(ERR_CANCELLED, "prompt dismissed")),
+                                    }
+                                }
+                            }),
+                        }
+                    }
                     other => return Err(invalid(&format!("unknown prompt kind {other}"))),
                 };
                 self.ask(Prompt { title, kind });

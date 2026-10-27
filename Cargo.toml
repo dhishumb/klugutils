@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "examples/rust"]
 
 [workspace.package]
 # Single source of truth for the release version: every crate inherits it
 # (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
 # see docs/RELEASING.md.
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["vikram <vikramgupta2@gmail.com>"]

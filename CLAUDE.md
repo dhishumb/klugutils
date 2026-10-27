@@ -82,7 +82,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   ERMINE_DIR>.sock`), a blocking `Client` (the Rust SDK). `crates/ermine-cli` is the CLI.
   `docs/RPC.md` is the method and event reference. `sdks/python/ermine.py` and
   `sdks/node/index.js` are the dependency-free SDKs (same socket rule, `command.invoke`
-  handling, `events.subscribe` on first listener).
+  handling, `events.subscribe` on first listener). `examples/{python,node,rust}` are
+  remote-command scripts (`examples/rust` is a workspace member).
 - `crates/ermine-app/src/rpc.rs` — socket listener and per-connection reader/writer
   threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`

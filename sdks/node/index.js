@@ -258,6 +258,10 @@ class Ermine extends EventEmitter {
     if (def !== undefined) params.default = def;
     return (await this.call("prompt.ask", params)).answer;
   }
+  /** Let the user pick one of `items`; resolves with the index (rejects when dismissed). */
+  async choose(title, items, def = 0) {
+    return (await this.call("prompt.ask", { kind: "choice", title, items, default: def })).answer;
+  }
   windows() {
     return this.call("window.list");
   }

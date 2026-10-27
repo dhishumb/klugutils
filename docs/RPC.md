@@ -58,7 +58,7 @@ another window makes that window the active one.
 | `js.eval` | `code`, tab | the value of the expression (DevTools `Runtime.evaluate`, by value); a thrown error is `-32603` |
 | `page.text` / `page.html` / `page.selection` | tab | string |
 | `message.show` | `text`, `level?` (`info`, `warning`, `error`) | `null` |
-| `prompt.ask` | `kind` (`yesno`, `text`, `alert`), `title`, `default?` | `{answer}` once answered; `-32002` when dismissed |
+| `prompt.ask` | `kind` (`yesno`, `text`, `alert`, `choice`), `title`, `default?`, `items?` (for `choice`) | `{answer}` once answered (`choice`: the index, plus `item`); `-32002` when dismissed |
 | `command.register` | `name`, `desc?`, `args?: [{name, kind?, short?, desc?, choices?}]` (`kind`: `positional` default, `optional`, `vararg`, `flag`, `option`), `count?`, `modes?`, `maxsplit?` | `{name}`; the command exists until the connection closes; built-in names are refused |
 | `command.unregister` | `name` | `{name}` |
 | `keys.bind` | `key`, `command` (a command line), `mode?` (`normal`) | `{key, mode, command}`; session-only, removed when the connection closes |

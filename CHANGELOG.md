@@ -8,6 +8,28 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-10-27
+
+Example scripts and a choice prompt. Milestone 3 phase I; milestone 3 (RPC and SDKs) is
+complete.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.17.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to change.
+
+### Added
+
+- **Example scripts** under `examples/`, each a remote-command script to start from
+  `startup = [...]`: `python/tab_search.py` (`:tab-search [text]` on `,/`,
+  `:tab-dedupe`), `python/pass_fill.py` (`:pass [-u]`, the qute-pass idea over RPC: entries
+  from `pass` matching the host, a choice prompt when several, fields filled by
+  JavaScript), `node/reader.js` (`:reader` on `,r` shows the page's main text in a clean
+  tab, `:summarize` asks Claude with `ANTHROPIC_API_KEY`), `rust/` (`:tab-sort`,
+  `:tab-count`). Remote commands appear in `:help` like built-in ones.
+- **Choice prompts over RPC**: `prompt.ask` with `kind: "choice"` and `items` shows the
+  list in the completion panel and returns the index (SDKs: `e.choose(title, items)`).
+
 ## [0.16.0] — 2026-10-27
 
 Scripts can add commands and bindings; Python and Node SDKs; startup scripts. Milestone 3
