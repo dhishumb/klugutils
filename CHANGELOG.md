@@ -8,6 +8,42 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-10-26
+
+`ermine://` pages. Milestone 2 phase D.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.11.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to configure. `qute://` URLs work as an
+alias, so qutebrowser configs and scripts that mention them keep working.
+
+### Added
+
+- **`ermine://` pages**, served by a CEF scheme handler from the shell's own state:
+  `start` (quickmarks, bookmarks, recent history), `bookmarks` (with `#bookmarks` /
+  `#quickmarks` anchors), `tabs`, `history` (`?limit=N`), `version` (Ermine, Chromium and
+  CEF versions, paths, user agent), `log` (`?level=error|warn|info`, last 2000 lines kept in
+  memory) and `plainlog`, `settings` (every setting with its value, changed ones
+  highlighted), `bindings` (per mode, plus key mappings), `configdiff`, `help` (commands and
+  settings; `help/:command` and `help/setting.name` for one topic), `back`, `spawn-output`.
+- Commands that open them: `:help [topic]`, `:history`, `:version`, `:messages [level]`,
+  each with `-t` / `-b`.
+- `:bookmark-list` and `:spawn --output` now open `ermine://bookmarks` and
+  `ermine://spawn-output` instead of `data:` URLs, so the statusbar shows a readable URL and
+  the pages can be reloaded.
+
+### Fixed
+
+- Every CEF process registers the custom schemes: the macOS helper processes did not, and
+  the network service then rejected every `ermine://` request with mojo deserialization
+  errors (nothing loaded, the log filled at 800 lines per second).
+
+### Known limitations
+
+- The settings page is read-only (`:set` or `config.toml`); qutebrowser's inline editing is
+  not ported. `ermine://pdfjs`, `gpu` and `process` do not exist.
+
 ## [0.10.0] — 2026-10-26
 
 Downloads. Milestone 2 phase C.

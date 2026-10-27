@@ -158,7 +158,11 @@ impl Shell {
                 }
             }
             "bookmark-list" => {
-                let page = self.bookmark_list_page(args.flag("jump"));
+                let page = if args.flag("jump") {
+                    "ermine://bookmarks#bookmarks".to_string()
+                } else {
+                    "ermine://bookmarks".to_string()
+                };
                 self.open_mark(
                     &page,
                     args.flag("tab"),
@@ -280,78 +284,4 @@ impl Shell {
             Err(e) => self.error(e.to_string()),
         }
     }
-
-    /// `bookmark-list`: a page listing quickmarks and bookmarks. Served as a data URL until
-    /// the `ermine://` scheme handler exists (`ermine://bookmarks` then takes over).
-    fn bookmark_list_page(&self, jump_to_bookmarks: bool) -> String {
-        fn esc(s: &str) -> String {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-        }
-        let mut html = String::from(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Bookmarks</title>\
-             <style>body{font-family:sans-serif;margin:2em;color:#222;background:#fafafa}\
-             h1{font-size:1.2em;border-bottom:1px solid #ccc;padding-bottom:.2em}\
-             table{border-collapse:collapse}td{padding:.15em .8em .15em 0;vertical-align:top}\
-             td.name{white-space:nowrap;color:#555}a{color:#1a0dab;text-decoration:none}\
-             a:hover{text-decoration:underline}p.empty{color:#888}</style></head><body>",
-        );
-        let mut section = |title: &str, id: &str, rows: Vec<(String, String)>| {
-            html.push_str(&format!("<h1 id=\"{id}\">{title}</h1>"));
-            if rows.is_empty() {
-                html.push_str("<p class=\"empty\">None yet.</p>");
-                return;
-            }
-            html.push_str("<table>");
-            for (name, url) in rows {
-                html.push_str(&format!(
-                    "<tr><td class=\"name\">{}</td><td><a href=\"{}\">{}</a></td></tr>",
-                    esc(&name),
-                    esc(&url),
-                    esc(&url)
-                ));
-            }
-            html.push_str("</table>");
-        };
-        section(
-            "Quickmarks",
-            "quickmarks",
-            self.urlmarks
-                .quickmarks
-                .iter()
-                .map(|(n, u)| (n.to_string(), u.to_string()))
-                .collect(),
-        );
-        section(
-            "Bookmarks",
-            "bookmarks",
-            self.urlmarks
-                .bookmarks
-                .iter()
-                .map(|(u, t)| (t.to_string(), u.to_string()))
-                .collect(),
-        );
-        html.push_str("</body></html>");
-        let fragment = if jump_to_bookmarks { "#bookmarks" } else { "" };
-        format!(
-            "data:text/html;charset=utf-8,{}{fragment}",
-            percent_encode(&html)
-        )
-    }
-}
-
-/// Minimal percent-encoding for a data URL body: everything outside the unreserved set.
-pub(super) fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }

@@ -296,27 +296,11 @@ impl Shell {
         }
     }
 
-    /// `:spawn --output`: the process output as a page (a `data:` URL until `ermine://`).
+    /// `:spawn --output`: keep the output and show `ermine://spawn-output` in a new tab.
     pub fn show_output_page(&mut self, cmdline: &str, stdout: &str, stderr: &str) {
-        fn esc(s: &str) -> String {
-            s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-        }
-        let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Command output</title>\
-             <style>body{{font-family:sans-serif;margin:2em;color:#222;background:#fafafa}}\
-             h1{{font-size:1.1em}}pre{{white-space:pre-wrap;background:#fff;border:1px solid #ddd;\
-             padding:1em}}h2{{font-size:1em;color:#555}}</style></head><body>\
-             <h1>{}</h1><h2>stdout</h2><pre>{}</pre><h2>stderr</h2><pre>{}</pre></body></html>",
-            esc(cmdline),
-            esc(stdout),
-            esc(stderr)
-        );
-        let url = format!(
-            "data:text/html;charset=utf-8,{}",
-            super::urlmarks::percent_encode(&html)
-        );
+        self.spawn_output = Some((cmdline.to_string(), stdout.to_string(), stderr.to_string()));
         let pos = self.new_tab_index(false);
-        self.open_tab(&url, false, pos);
+        self.open_tab("ermine://spawn-output", false, pos);
     }
 
     pub fn show_info(&mut self, msg: String) {

@@ -6,6 +6,25 @@
 
 use cef::{args::Args, *};
 
+#[path = "../custom_schemes.rs"]
+mod custom_schemes;
+
+wrap_app! {
+    struct HelperApp;
+
+    impl App {
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            let Some(registrar) = registrar else { return };
+            for scheme in custom_schemes::SCHEMES {
+                registrar.add_custom_scheme(
+                    Some(&CefString::from(scheme)),
+                    custom_schemes::scheme_options(),
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let args = Args::new();
 
@@ -25,9 +44,10 @@ fn main() {
 
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 
+    let mut app = HelperApp::new();
     let code = execute_process(
         Some(args.as_main_args()),
-        None::<&mut App>,
+        Some(&mut app),
         std::ptr::null_mut(),
     );
     std::process::exit(code);

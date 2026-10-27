@@ -59,6 +59,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/shell/downloads.rs` — the download list (CEF `DownloadHandler` ->
   `download_requested`/`download_updated`), the location prompt, `download-*` commands, the
   bar rows for `ui.rs` (`draw_downloads`, `parse_color`).
+- `crates/ermine-app/src/scheme.rs` — `ermine://` / `qute://` scheme handler factory and
+  resource handler (renders on the main thread via `call_on_main`, serves from the IO thread);
+  `src/custom_schemes.rs` is the scheme list shared with the macOS helper; `src/shell/pages.rs`
+  renders each page; `src/logbuf.rs` keeps the log tail for `ermine://log`.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -181,6 +185,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `maxsplit=2`, so hint arguments arrive as one string: `spawn` joins and re-splits them.
   `commands.rs` is generated but hand-fixed where the docs mislabel an option as a flag
   (`download --dest`).
+- Custom schemes must be registered in **every** process (`on_register_custom_schemes` in
+  the main app and in `bin/ermine_helper.rs`); a helper that misses them makes the network
+  service reject every request for that scheme with mojo deserialization errors. The factory
+  is registered on `CefReady`. Chromium normalizes standard-scheme URLs (`ermine://settings/`).
 - Downloads: `on_before_download` cannot refuse; a dismissed prompt continues into
   `cache/downloads/` and cancels at the first progress report. `on_download_updated` may
   precede `on_before_download` (no suggested name yet). The handler returns 1 and parks the

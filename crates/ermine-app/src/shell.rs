@@ -28,6 +28,7 @@ use urlmarks::Urlmarks;
 mod downloads;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
+pub mod pages;
 mod spawn;
 mod urlmarks;
 use std::collections::VecDeque;
@@ -518,6 +519,8 @@ pub struct Shell {
     pending_dests: HashMap<String, std::path::PathBuf>,
     /// Next `downloads.remove_finished` sweep.
     downloads_cleanup: Option<Instant>,
+    /// The last `:spawn --output` (command line, stdout, stderr) for `ermine://spawn-output`.
+    spawn_output: Option<(String, String, String)>,
     /// `hints.dictionary` contents, keyed by path.
     word_hinter: Option<(String, WordHinter)>,
     /// `Runtime.evaluate` calls waiting for their result, by message id.
@@ -566,6 +569,7 @@ impl Shell {
             download_dir_remembered: None,
             pending_dests: HashMap::new(),
             downloads_cleanup: None,
+            spawn_output: None,
             pending_js: HashMap::new(),
             next_js_id: 0,
         }
@@ -637,6 +641,7 @@ impl Shell {
             }
             UserEvent::CefReady => {
                 self.cef_ready = true;
+                crate::scheme::register();
                 #[cfg(target_os = "linux")]
                 glib_pump::init();
                 self.open_initial_tab();
@@ -2188,6 +2193,28 @@ impl Shell {
             "tab-give" | "tab-take" => {
                 self.error(format!("{}: windows are not implemented yet", inv.name))
             }
+            "help" | "history" | "version" | "messages" => {
+                let url = match inv.name.as_str() {
+                    "help" => match args.pos(0) {
+                        Some(t) => format!("ermine://help/{}", t.trim_start_matches(':')),
+                        None => "ermine://help".to_string(),
+                    },
+                    "history" => "ermine://history".to_string(),
+                    "version" => "ermine://version".to_string(),
+                    _ => match args.pos(0) {
+                        Some(level) => format!("ermine://log?level={level}"),
+                        None => "ermine://log?level=info".to_string(),
+                    },
+                };
+                if args.flag("window") {
+                    self.error(format!("{}: windows are not implemented yet", inv.name));
+                } else if args.flag("tab") || args.flag("bg") {
+                    let pos = self.new_tab_index(false);
+                    self.open_tab(&url, args.flag("bg"), pos);
+                } else {
+                    self.navigate(&url);
+                }
+            }
             "spawn" => self.cmd_spawn(&inv),
             "edit-text" => self.cmd_edit_text(),
             "edit-url" => self.cmd_edit_url(args),
@@ -2958,6 +2985,7 @@ impl Shell {
             || input.starts_with("view-source:")
             || input.starts_with("chrome:")
             || input.starts_with("ermine:")
+            || input.starts_with("qute:")
         {
             return input.to_string();
         }

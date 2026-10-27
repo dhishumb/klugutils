@@ -8,11 +8,12 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.10.0, milestone 1 (core browsing) complete, milestone 2 (qutebrowser parity) in progress: hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads. qutebrowser's key model, modes, command parser,
+Status: 0.11.0, milestone 1 (core browsing) complete, milestone 2 (qutebrowser parity) in progress: hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
-quickmarks, `:spawn` with qutebrowser's userscript protocol, the external editor and downloads.
+quickmarks, `:spawn` with qutebrowser's userscript protocol, the external editor, downloads and
+the `ermine://` pages (help, settings, bindings, history, log, version).
 `CHANGELOG.md` lists what works and what does not; `CLAUDE.md` has the architecture and the
 hard-won rules.
 
@@ -31,7 +32,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.10.0
+VERSION=0.11.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -51,7 +52,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.10.0
+ermine --version    # -> ermine 0.11.0
 ermine              # or: open -a Ermine
 ```
 
@@ -63,7 +64,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.10.0
+git checkout v0.11.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
@@ -95,7 +96,8 @@ into `~/.ermine/` unchanged. `:spawn mpv {url}` runs a program, `:spawn --usersc
 qute-pass` runs a qutebrowser userscript from `~/.ermine/userscripts/` (the `QUTE_*` protocol
 is unchanged), `:edit-text` opens the focused field in `editor.command`, `:config-edit` the
 config file. `;d` downloads a link, `gd` the page; the downloads bar shows progress, `ad`
-cancels, `cd` clears, `:download-open` opens the last one.
+cancels, `cd` clears, `:download-open` opens the last one. `:help`, `:help :open`,
+`:help tabs.position`, `:history`, `:messages` and `:version` open `ermine://` pages.
 In the command line, `Tab` and `Shift-Tab` walk the completion menu
 (commands, settings and their values, tabs, URLs, quickmarks, bookmarks, browsing history), `Up`/`Down` walk the
 command history. `:session-save` and `:session-load` keep sets of tabs; with `[auto_save]

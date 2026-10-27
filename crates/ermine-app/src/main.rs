@@ -6,11 +6,14 @@
 //! - egui/wgpu chrome (tab bar + status bar + command line) drawn in the same window.
 //! - Modal keyboard input: `on_pre_key_event` intercepts keys before the page.
 
+mod custom_schemes;
 mod history;
 mod keymap;
+mod logbuf;
 #[cfg(target_os = "macos")]
 mod mac;
 mod process;
+mod scheme;
 mod session;
 mod shell;
 mod ui;
@@ -115,6 +118,13 @@ wrap_app! {
             }
         }
 
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            let Some(registrar) = registrar else { return };
+            for scheme in scheme::SCHEMES {
+                registrar.add_custom_scheme(Some(&CefString::from(scheme)), scheme::scheme_options());
+            }
+        }
+
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(ErmineBrowserProcessHandler::new())
         }
@@ -140,6 +150,7 @@ fn main() {
     handle_cli_flags();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(logbuf::Tee)
         .init();
 
     // 1. Load the CEF framework (macOS: from the app bundle next to the executable).
