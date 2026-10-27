@@ -40,14 +40,15 @@ never add a bare name that could match a module or a fixture.
 | Module | Role |
 |---|---|
 | `envfile` | `.env` text: line-preserving `EnvDoc`, value grammar, secret-key rule. Import/export only. |
-| `db/` | the SQLite store: `user_version` migrations, projects/apps/env_vars/runs, settings, lock; `browse` reads any table for the store tab with secrets masked |
+| `db/` | the SQLite store: `user_version` migrations, projects/apps/env_vars/runs, settings, lock, stories, `profiles` (run profiles); `browse` reads any table for the store tab with secrets masked |
 | `detect/` | repo path → `Draft` (apps, commands, port key, sample); `browse` lists directories and repos for the TUI's picker. Pure filesystem. |
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
 | `launch/` | `plan` (`build_many`: one plan may span projects, app ids then `slug/app`, each `AppLaunch` carries its project and root) → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
 | `debug/` | `launch.json` attach entries (JSONC-tolerant merge, one file per repo in the plan), editor hook |
-| `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `story_api` (a work API that answers with the issue; `source` decides API vs Jira vs paste), `oauth` (the bearer token for it: client credentials grant, in-memory cache, copied from kludge-oauth without its profile presets or password grant; never logs a secret), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `local` (the agent on a local model server: Ollama chat wire with tools, aalpaca → Ollama, five tools confined to the story's repos, the same `AgentEvent`s / `AgentHandle`), `AgentBackend` + `spawn_agent` (auto = local servers, else ACP), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the brief and the first message), `plan` (the brief as `.issei/<KEY>.md` in the story's first repo, kept out of git via `.git/info/exclude`; `w` writes and opens it, `s` sends it as it is on disk), `knowledge` (kludge's chunk index, lexical), `kludge` (its `[[agents]]`, read-only: copied into the settings once at start, `issei kludge`) |
-| `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, prepare, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the three project tabs (`project_detail`, `env_grid`, `run` = `launch` + `dashboard`) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `lint`, `settings`, `store` (the SQLite tables, read-only, secrets masked via `db::browse`) and the log view are shared by both halves |
+| `work/` | the work half, all standalone: `jira` (ref parsing, v2 REST fetch, wiki/ADF → text), `git` (branch names, prepare = fetch / ff / checkout -b, clone; the `git` binary), `story_api` (a work API that answers with the issue; `source` decides API vs Jira vs paste), `oauth` (the bearer token for it: client credentials grant, in-memory cache, copied from kludge-oauth without its profile presets or password grant; never logs a secret), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `local` (the agent on a local model server: Ollama chat wire with tools, aalpaca → Ollama, five tools confined to the story's repos, the same `AgentEvent`s / `AgentHandle`), `AgentBackend` + `spawn_agent` (auto = local servers, else ACP), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the brief and the first message), `plan` (the brief as `.issei/<KEY>.md` in the story's first repo, kept out of git via `.git/info/exclude`; `document` is sync and by terms, `document_rich` adds kludge's vectors and is what the engine builds), `intake` (what a line typed while picking a story up means: project, path, URL, note; pure), `knowledge` (kludge's chunk index: `search` by terms, `search_rich` by vectors through the vendored sqlite-vec and the embedder kludge's config names, falling back to terms), `kludge` (its `[[agents]]`, read-only: copied into the settings once at start, `issei kludge`) |
+| `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, prepare, brief, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the three project tabs (`project_detail`, `env_grid`, `run` = `launch` + `dashboard`, with run profiles) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `pickup` is the flow between them (intake in the chat → repos stored / cloned → branches → brief → agent), shared by `s`, `i` and a fetch that just landed; `lint`, `settings`, `store` (the SQLite tables, read-only, secrets masked via `db::browse`) and the log view are shared by both halves |
 | `cli`, `fake` | subcommands; stand-in apps for tests |
+| `vendor/sqlite-vec` | the `vec0` extension, copied from kludge's vendored copy (the crates.io package does not compile); built with `cc`, registered once via `sqlite3_auto_extension` in `work::knowledge` |
 | `scripts/` | `install.sh`, `release.sh`, `check.sh` (the gate), `hooks/pre-push` |
 
 ## Architecture rules
@@ -57,8 +58,8 @@ never add a bare name that could match a module or a fixture.
   sono-tui** (`~/source/rust/audio/crates/sono-tui`, MIT). Local edits are
   marked `issei addition` (`Suspend`, `Goto`, `take_overlay`,
   `quit_guard`, `push_overlay`, `try_recv`, `take_suspend`,
-  `set_tab_dividers`); keep them small so upstream fixes can be
-  re-copied.
+  `take_goto`, `set_tab_dividers`); keep them small so upstream fixes
+  can be re-copied.
 - The UI loop is sync and single-threaded. Engines (the launch
   supervisor, detection threads) reach the UI **only** through
   `UiSender<Msg>`; views share `Rc<RefCell<Workspace>>` and never hand it
@@ -75,8 +76,12 @@ never add a bare name that could match a module or a fixture.
   `Workspace` (`sel_project`, `sel_app`, `side`, `sel_story`, `wside`),
   never in a view.
 - Views never block: disk, network and child processes belong in an
-  engine that posts a `Msg` back. Dialogs opened from a message handler
-  go through `take_overlay`.
+  engine that posts a `Msg` back (the brief, which may call kludge's
+  embedder, is `Engine::brief` → `WorkEvent::Brief`; a directory typed
+  in the chat is scanned on a thread → `WorkEvent::Scanned`). Dialogs
+  opened from a message handler go through `take_overlay`, a tab
+  switch through `take_goto`. Without an engine (tests, headless) the
+  pick-up builds the brief inline, by terms.
 - Keys: plain keys and function keys only. No Alt/Ctrl chords except
   Ctrl-C (zellij and AeroSpace own them). `?` lists a view's keys. The
   active view sees a key before the shell (`q ? [ ] 1-9 Esc` take what
@@ -151,7 +156,7 @@ never add a bare name that could match a module or a fixture.
 - Add dependencies only when needed; prefer what is already in the tree.
 - Schema changes: append a migration to `db::MIGRATIONS`, bump
   `SCHEMA_VERSION`, never edit an applied script (v2 added the story
-  tables).
+  tables, v3 the story notes and the profiles).
 - Tests: fixtures under `tests/fixtures/`; views are tested headlessly
   with `TestBackend` (`tests/views.rs`); the orchestrator against
   `issei fake` (`tests/orchestrator.rs`). A test that writes into a

@@ -52,6 +52,9 @@ pub enum Msg {
         path: PathBuf,
         error: Option<String>,
     },
+    /// A story is being picked up: the Agent tab opens with the chat
+    /// ready to type (repos and instructions, then the agent).
+    PickUp(i64),
 }
 
 /// What a picked file is for.
@@ -90,6 +93,8 @@ pub enum PromptId {
     CloneUrl {
         story_id: i64,
     },
+    /// The name to save the Run tab's checked set under.
+    ProfileName,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +107,8 @@ pub enum ConfirmId {
     StopAgent,
     /// Rewrite this story's plan file from the story (its edits lost).
     OverwritePlan(i64),
+    /// Delete the run profile of this name.
+    DeleteProfile(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

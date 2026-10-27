@@ -1,9 +1,11 @@
 //! Work tab 2: the agent on the selected story. The chat on the left
-//! (you, the agent, issei's notes), the activity feed on the right (the
-//! plan, tool calls as they run, diffs, files, the agent's stderr) and
-//! an input line. `i` types, Enter sends, Esc stops typing; `c` cancels
-//! the turn, `x` stops the agent; `y` / `n` answer a permission
-//! request (`Y` = allow always).
+//! (you, the agent, issei's notes, the changes made), the activity feed
+//! on the right (the plan, tool calls as they run, diffs, files, the
+//! agent's stderr) and an input line. Before the agent runs the chat is
+//! issei's: it asks for the repos and your instructions and starts the
+//! agent on an empty line or `s` (see [`super::pickup`]). `i` types,
+//! Enter sends, Esc stops typing; `c` cancels the turn, `x` stops the
+//! agent; `y` / `n` answer a permission request (`Y` = allow always).
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -26,11 +28,11 @@ use crate::{
     },
     work::{
         WorkEvent,
-        session::{ActKind, ChatLine},
+        session::{ActKind, ChatLine, Stage},
     },
 };
 
-use super::{Nav, PAGE, empty_hint, nav, story::start_agent, with_notice, wrap_words};
+use super::{AGENT, Nav, PAGE, empty_hint, nav, pickup, with_notice, wrap_words};
 
 const GUTTER: usize = 7;
 
@@ -44,6 +46,8 @@ pub struct AgentView {
     /// Stored transcript shown when no agent runs on the story.
     history: Vec<ChatLine>,
     history_for: Option<i64>,
+    /// A tab switch asked for by a message (`PickUp`).
+    goto: Option<usize>,
 }
 
 impl AgentView {
@@ -56,7 +60,16 @@ impl AgentView {
             scroll_back: 0,
             history: Vec::new(),
             history_for: None,
+            goto: None,
         }
+    }
+
+    /// The session on the selected story is in intake.
+    fn in_intake(&self) -> bool {
+        self.ws
+            .borrow()
+            .agent_for_selected()
+            .is_some_and(|a| a.stage == Stage::Intake)
     }
 
     fn load_history(&mut self) {
@@ -82,6 +95,21 @@ impl AgentView {
 
     fn send(&mut self) {
         let text = self.input.text().trim().to_string();
+        if self.in_intake() {
+            match pickup::line(&self.ws, &self.tx, &text) {
+                Ok(pickup::Step::Intake) => {
+                    self.input.set_text("");
+                    self.scroll_back = 0;
+                }
+                Ok(_) => {
+                    self.input.set_text("");
+                    self.scroll_back = 0;
+                    self.composing = false;
+                }
+                Err(e) => self.ws.borrow_mut().error(e),
+            }
+            return;
+        }
         if text.is_empty() {
             return;
         }
@@ -90,7 +118,7 @@ impl AgentView {
         let crate::tui::workspace::Workspace { agent, db, .. } = &mut *ws;
         let r = match agent.as_mut() {
             Some(a) if Some(a.story_id) == sel => a.send(db, &text),
-            _ => Err("no agent on this story (s starts one)".into()),
+            _ => Err("no agent on this story (s picks it up)".into()),
         };
         match r {
             Ok(()) => {
@@ -130,10 +158,12 @@ impl AgentView {
             let (label, style) = match l.role {
                 TurnRole::User => ("you", Style::default().fg(theme.ok)),
                 TurnRole::Agent => ("agent", Style::default().fg(theme.accent)),
-                _ => ("issei", Style::default().fg(theme.muted)),
+                TurnRole::Tool => ("change", Style::default().fg(theme.warn)),
+                TurnRole::System => ("issei", Style::default().fg(theme.muted)),
             };
             let body_style = match l.role {
                 TurnRole::System => Style::default().fg(theme.muted),
+                TurnRole::Tool => Style::default().fg(theme.warn),
                 _ => Style::default(),
             };
             let mut text = l.text.clone();
@@ -143,7 +173,8 @@ impl AgentView {
             if i > 0 {
                 out.push(Line::from(""));
             }
-            for (j, w) in wrap_words(&text, text_w).into_iter().enumerate() {
+            let pieces: Vec<String> = text.lines().flat_map(|ln| wrap_words(ln, text_w)).collect();
+            for (j, w) in pieces.into_iter().enumerate() {
                 let g = if j == 0 {
                     format!("{label:<GUTTER$}")
                 } else {
@@ -161,7 +192,12 @@ impl AgentView {
     fn render_chat(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
         let ws = self.ws.borrow();
         let agent = ws.agent_for_selected();
+        let key = ws.story().map(|s| s.key.clone()).unwrap_or_default();
         let (chat, title): (&[ChatLine], String) = match agent {
+            Some(a) if a.stage == Stage::Intake => (
+                &a.chat,
+                format!(" picking up {key}: repos and instructions, then s "),
+            ),
             Some(a) => (
                 &a.chat,
                 format!(
@@ -188,7 +224,7 @@ impl AgentView {
             ),
             None => (
                 &self.history,
-                " transcript (no agent running; s starts one) ".into(),
+                " transcript (no agent running; s picks the story up) ".into(),
             ),
         };
         let [log_area, input_area] =
@@ -215,11 +251,12 @@ impl AgentView {
         let start = end.saturating_sub(h);
         f.render_widget(Paragraph::new(lines[start..end].to_vec()), inner);
 
+        let intake = agent.is_some_and(|a| a.stage == Stage::Intake);
         let input_block = Block::bordered()
-            .title(if self.composing {
-                " message (Enter sends, Esc stops) "
-            } else {
-                " i to type "
+            .title(match (self.composing, intake) {
+                (true, true) => " a repo or an instruction (Enter adds, an empty line starts the agent, Esc stops typing) ",
+                (true, false) => " message (Enter sends, Esc stops) ",
+                (false, _) => " i to type ",
             })
             .border_style(Style::default().fg(if self.composing {
                 theme.accent
@@ -356,7 +393,15 @@ impl View<Msg> for AgentView {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.composing {
-            return vec![("Enter", "send"), ("Esc", "stop typing")];
+            return if self.in_intake() {
+                vec![
+                    ("Enter", "add repo / note"),
+                    ("empty line", "start agent"),
+                    ("Esc", "stop typing"),
+                ]
+            } else {
+                vec![("Enter", "send"), ("Esc", "stop typing")]
+            };
         }
         let ws = self.ws.borrow();
         let a = ws.agent_for_selected();
@@ -364,15 +409,22 @@ impl View<Msg> for AgentView {
         if a.is_some_and(|a| a.pending.is_some()) {
             h.push(("y/n", "allow / reject"));
         }
-        if a.is_some_and(|a| a.alive) {
+        if a.is_some_and(|a| a.stage == Stage::Intake) {
+            h.push(("i", "repos / instructions"));
+            h.push(("s", "start agent"));
+        } else if a.is_some_and(|a| a.alive) {
             h.push(("i", "type"));
             h.push(("c", "cancel turn"));
             h.push(("x", "stop agent"));
         } else {
-            h.push(("s", "start agent"));
+            h.push(("s", "pick up the story"));
         }
         h.push(("j/k", "scroll"));
         h
+    }
+
+    fn take_goto(&mut self) -> Option<usize> {
+        self.goto.take()
     }
 
     fn captures_input(&self) -> bool {
@@ -430,20 +482,31 @@ impl View<Msg> for AgentView {
                     .ws
                     .borrow()
                     .agent_for_selected()
-                    .is_some_and(|a| a.alive);
+                    .is_some_and(|a| a.alive || a.stage == Stage::Intake);
                 if alive {
                     self.composing = true;
                 } else {
-                    self.ws
-                        .borrow_mut()
-                        .error("no agent running (s starts one)");
+                    // Nothing running: typing means picking the story
+                    // up, so the chat starts asking.
+                    let id = self.ws.borrow().story().and_then(|s| s.id);
+                    match id.map(|id| pickup::begin(&self.ws, id)) {
+                        Some(Ok(())) => {
+                            self.history_for = None;
+                            self.composing = true;
+                        }
+                        Some(Err(e)) => self.ws.borrow_mut().error(e),
+                        None => self.ws.borrow_mut().error("no story selected"),
+                    }
                 }
             }
-            KeyCode::Char('s') => {
-                if let Err(e) = start_agent(&self.ws) {
-                    self.ws.borrow_mut().error(e);
+            KeyCode::Char('s') => match pickup::pick_up(&self.ws) {
+                Ok(pickup::Step::Intake) => {
+                    self.history_for = None;
+                    self.composing = true;
                 }
-            }
+                Ok(_) => self.composing = false,
+                Err(e) => self.ws.borrow_mut().error(e),
+            },
             KeyCode::Char('c') => {
                 let mut ws = self.ws.borrow_mut();
                 if let Some(a) = ws.agent.as_mut() {
@@ -498,6 +561,18 @@ impl View<Msg> for AgentView {
                 }
                 if matches!(ev, crate::work::acp::AgentEvent::Exited) {
                     self.history_for = None;
+                }
+                true
+            }
+            Msg::PickUp(id) => {
+                let mut ws = self.ws.borrow_mut();
+                if ws.story().and_then(|s| s.id) == Some(*id) {
+                    // The keyboard goes to the chat, not the list.
+                    ws.wside.focus = false;
+                    self.history_for = None;
+                    self.composing = true;
+                    self.scroll_back = 0;
+                    self.goto = Some(AGENT);
                 }
                 true
             }

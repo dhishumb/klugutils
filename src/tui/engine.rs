@@ -13,7 +13,7 @@ use crate::{
     launch::{LaunchPlan, RunEvent, Supervisor, spawn_supervisor},
     tui::{event::UiSender, msg::Msg},
     work::{
-        AgentBackend, WorkEvent,
+        AgentBackend, BriefPurpose, WorkEvent,
         acp::{AgentEvent, AgentHandle},
     },
 };
@@ -100,6 +100,21 @@ impl Engine {
                 slug,
                 branch,
                 result,
+            }));
+        });
+    }
+
+    /// Build the brief for `story` (kludge's index asked by vectors when
+    /// its embedder answers) and post it as `Brief`.
+    pub fn brief(&self, cfg: WorkConfig, story: crate::model::Story, purpose: BriefPurpose) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let (doc, used) = crate::work::plan::document_rich(&cfg, &story).await;
+            tx.app(Msg::Work(WorkEvent::Brief {
+                story_id: story.id.unwrap_or_default(),
+                purpose,
+                doc,
+                used,
             }));
         });
     }

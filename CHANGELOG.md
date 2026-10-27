@@ -7,6 +7,68 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-10-27
+
+**1.1.0** (minor): the story is picked up in the chat. A story that
+has its text opens the Agent tab asking for repos and instructions, a
+directory you name becomes a project, the branches are cut and the
+agent starts, with its changes as lines in the chat. Run profiles start
+a working set with one pick. kludge's index is asked by vectors.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.1.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run.** The store adds the story notes column
+and the profiles table itself (schema v3). The build now compiles the
+vendored sqlite-vec extension from C, next to SQLite as before, so a C
+compiler is still all it needs.
+
+### Added
+- **Picking a story up.** Once a story has its text (fetched from the
+  story API or Jira, or saved from your editor) the Agent tab opens
+  with the chat ready to type: issei asks which repos the story touches
+  and whether you have anything to add. A line is a stored project's
+  name, a directory, a git URL, or an instruction for the agent. A
+  directory issei does not know is scanned off the UI thread and
+  added to your projects; a URL is cloned under *clone dir* and the
+  same; instructions are kept with the story (the story tab shows
+  them, the brief carries them under *Instructions from the
+  developer*). An empty line or `s` puts every repo on its feature
+  branch and starts the configured agent on the plan file; `s` on the
+  story tab and `i` on the agent tab with nothing running do the same.
+  The whole exchange is in the story's transcript. Repos kludge has
+  indexed are said so as they are added.
+- **Changes in the chat.** Every diff the agent lands and every file
+  it writes is a line in the conversation (`± src/pay.rs (+12 −3)`,
+  `wrote src/new.rs`), stored with the transcript; the activity feed
+  keeps the detail.
+- **Run profiles.** `p` on the Run tab saves the checked apps with the
+  env and mode under a name; profiles are rows at the top of the
+  picker (Space or Enter loads one, `d` deletes it). `issei launch
+  --profile <name>` (with `--env` / `--mode` to override) starts one
+  from the shell; `issei profile list | save <name> <slugs…> | rm
+  <name>` manage them.
+- **kludge's index by vectors.** When the brief is built (`s`, `w`,
+  `issei story plan`), the story, its description and your
+  instructions are embedded with the embedder kludge's config names
+  (Ollama `nomic-embed-text` by default, or its OpenAI-compatible
+  endpoint with its key) and kludge's `vec0` table answers the nearest
+  chunks of each repo, through the same sqlite-vec extension kludge
+  uses (vendored from it, `vendor/sqlite-vec`). A `bundled` or
+  `disabled` embedder, or one that does not answer within a few
+  seconds, falls back to the term ranking, and the chat says which
+  was used. The brief is built by the engine, so the UI never waits on
+  it.
+- Store schema v3: `stories.notes`, `profiles`.
+
+### Changed
+- `s` on the story tab means "whatever is next": ask for repos in the
+  chat, cut the branches, start the agent. `b` and `p` still do one
+  step on their own. The hint texts that named `r` for the repo
+  picker say `p`.
+- The agent tab's transcript shows tool turns (the change lines)
+  instead of hiding them.
+
 ## [1.0.0] — 2026-10-26
 
 **1.0.0** (major): the first versioned release. Everything since 0.1.0

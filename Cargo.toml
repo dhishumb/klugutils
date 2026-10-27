@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
@@ -38,6 +38,9 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+# kludge's vendored sqlite-vec (the crates.io package does not compile): vec0 KNN
+# over kludge's repo index, when there is one. Copied, not path-linked to kludge.
+sqlite-vec = { path = "vendor/sqlite-vec" }
 
 # CLI + logging
 clap = { version = "4", features = ["derive"] }

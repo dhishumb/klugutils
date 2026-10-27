@@ -217,7 +217,8 @@ mod tests {
                 "lock",
                 "stories",
                 "story_repos",
-                "story_turns"
+                "story_turns",
+                "profiles"
             ]
         );
         assert_eq!(t[0], ("settings".into(), 2));

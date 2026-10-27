@@ -1,11 +1,11 @@
-//! Work tab 1: the selected story — its text, the repos it is worked
-//! on in with their branches, and the keys that move it along: `p`
-//! pick repos (or clone one), `b` put every repo on its feature branch,
-//! `w` write the plan file (`.issei/<KEY>.md` in the first repo) and
-//! open it, `s` start the agent on that file, `e` edit the text, `r`
-//! fetch it again, `x` mark done.
-
-use std::path::PathBuf;
+//! Work tab 1: the selected story — its text, your instructions, the
+//! repos it is worked on in with their branches, and the keys that
+//! move it along: `s` pick it up (the chat asks for repos and
+//! instructions, cuts the branches, starts the agent: see
+//! [`super::pickup`]), `p` pick repos from a list (or clone one), `b`
+//! branches only, `w` write the plan file (`.issei/<KEY>.md` in the
+//! first repo) and open it, `e` edit the text, `r` fetch it again, `x`
+//! mark done.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -17,7 +17,7 @@ use ratatui::{
 };
 
 use crate::{
-    model::{Project, StoryRepo, StoryState},
+    model::{StoryRepo, StoryState},
     tui::{
         app::{KeyOutcome, SuspendJob, View},
         event::UiSender,
@@ -26,14 +26,12 @@ use crate::{
         widgets::{Confirm, Picker, Prompt, plain},
         workspace::Shared,
     },
-    work::{
-        AgentBackend, WorkEvent, acp::AgentSpec, git, local::LocalSpec, plan, prompt,
-        session::AgentState,
-    },
+    work::{BriefPurpose, WorkEvent, knowledge::Used, plan},
 };
 
 use super::{
     AGENT, Nav, PAGE, empty_hint, nav,
+    pickup::{self, Step},
     stories::{editor_job, fetch_selected},
     with_notice,
 };
@@ -129,7 +127,7 @@ impl StoryView {
         self.tx.app(Msg::Reload);
         if clone_wanted {
             let tx = self.tx.clone();
-            let into = self.clone_dir();
+            let into = pickup::clone_dir(&self.ws);
             self.pending = Some(Box::new(
                 Prompt::new("clone a repo: git URL", "", tx, move |v| {
                     Some(Msg::Prompt(PromptId::CloneUrl { story_id }, v))
@@ -140,157 +138,6 @@ impl StoryView {
                 )),
             ));
         }
-    }
-
-    /// Where clones go: the setting, else the browser's start dir,
-    /// else the current directory.
-    fn clone_dir(&self) -> PathBuf {
-        let ws = self.ws.borrow();
-        let s = ws.cfg.work.clone_dir.trim();
-        if !s.is_empty() {
-            return PathBuf::from(super::sidebar::shellexpand_home(s));
-        }
-        if !ws.cfg.browse_dir.trim().is_empty() {
-            return PathBuf::from(ws.cfg.browse_dir.trim());
-        }
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-    }
-
-    fn cloned(&mut self, story_id: i64, url: &str, result: &Result<PathBuf, String>) {
-        let mut ws = self.ws.borrow_mut();
-        let path = match result {
-            Ok(p) => p.clone(),
-            Err(e) => {
-                ws.error(format!("clone {url}: {e}"));
-                return;
-            }
-        };
-        // Onboard it like `a`: apps and samples when there are any, a
-        // bare project otherwise, so the story can still point at it.
-        let cfg = ws.cfg.clone();
-        let project: Result<Project, String> = match crate::detect::scan(&path, &cfg) {
-            Ok(draft) if !draft.apps.is_empty() => crate::onboard::onboard(&ws.db, draft)
-                .map(|(p, _)| p)
-                .map_err(|e| e.to_string()),
-            _ => {
-                let slug = ws.db.free_slug(&path).unwrap_or_else(|_| "repo".into());
-                let mut p = Project {
-                    id: None,
-                    slug: slug.clone(),
-                    name: slug,
-                    root: path.clone(),
-                    apps: Vec::new(),
-                    added_at: crate::db::now(),
-                };
-                ws.db
-                    .insert_project(&mut p)
-                    .map(|()| p)
-                    .map_err(|e| e.to_string())
-            }
-        };
-        let project = match project {
-            Ok(p) => p,
-            Err(e) => {
-                ws.error(format!(
-                    "cloned to {} but could not store it: {e}",
-                    path.display()
-                ));
-                return;
-            }
-        };
-        let Some(story) = ws.stories.iter().find(|s| s.id == Some(story_id)).cloned() else {
-            return;
-        };
-        let mut repos = story.repos.clone();
-        repos.push(StoryRepo {
-            project_id: project.id.unwrap_or_default(),
-            slug: project.slug.clone(),
-            root: project.root.clone(),
-            branch: None,
-        });
-        if let Err(e) = ws.db.set_story_repos(story_id, &repos) {
-            ws.error(e.to_string());
-            return;
-        }
-        ws.notice(format!(
-            "cloned {} → {} ({} app(s)); added to {}",
-            url,
-            path.display(),
-            project.apps.len(),
-            story.key
-        ));
-        let _ = ws.reload();
-        drop(ws);
-        self.tx.app(Msg::Reload);
-    }
-
-    /// `b`: every repo of the story onto its branch.
-    fn prepare(&mut self) {
-        let mut ws = self.ws.borrow_mut();
-        let Some(story) = ws.story().cloned() else {
-            return;
-        };
-        if story.repos.is_empty() {
-            ws.error("no repos chosen yet (r)");
-            return;
-        }
-        let story_id = story.id.unwrap_or_default();
-        if ws.preparing.iter().any(|(id, _)| *id == story_id) {
-            ws.notice("still preparing…");
-            return;
-        }
-        let tpl = ws.cfg.work.branch_template.clone();
-        let base = ws.cfg.work.base_branch.trim().to_string();
-        let base = (!base.is_empty()).then_some(base);
-        for r in &story.repos {
-            let branch = r.branch.clone().unwrap_or_else(|| {
-                git::branch_name(
-                    &tpl,
-                    &story.key,
-                    &story.summary,
-                    story.issue_type.as_deref(),
-                )
-            });
-            if let Some(e) = &ws.engine {
-                e.prepare_repo(story_id, r.slug.clone(), &r.root, base.clone(), branch);
-            }
-            ws.preparing.push((story_id, r.slug.clone()));
-        }
-        ws.notice(format!("preparing {} repo(s)…", story.repos.len()));
-    }
-
-    fn prepared(&mut self, story_id: i64, slug: &str, branch: &str, result: &Result<(), String>) {
-        let mut ws = self.ws.borrow_mut();
-        ws.preparing
-            .retain(|(id, s)| !(*id == story_id && s == slug));
-        let Some(story) = ws.stories.iter().find(|s| s.id == Some(story_id)).cloned() else {
-            return;
-        };
-        match result {
-            Ok(()) => {
-                if let Some(r) = story.repos.iter().find(|r| r.slug == slug) {
-                    let _ = ws.db.set_story_branch(story_id, r.project_id, Some(branch));
-                }
-                ws.notice(format!("{slug} is on {branch}"));
-            }
-            Err(e) => ws.error(format!("{slug}: {e}")),
-        }
-        let _ = ws.reload();
-        let done = !ws.preparing.iter().any(|(id, _)| *id == story_id);
-        let all_on_branch = ws
-            .stories
-            .iter()
-            .find(|s| s.id == Some(story_id))
-            .filter(|s| !s.repos.is_empty() && s.state == StoryState::New)
-            .filter(|s| s.repos.iter().all(|r| r.branch.is_some()))
-            .map(|s| s.key.clone());
-        if done && let Some(key) = all_on_branch {
-            let _ = ws.db.set_story_state(story_id, StoryState::Prepared);
-            let _ = ws.reload();
-            ws.notice(format!("{key}: every repo is on its branch"));
-        }
-        drop(ws);
-        self.tx.app(Msg::Reload);
     }
 
     fn toggle_done(&mut self) {
@@ -313,134 +160,6 @@ impl StoryView {
     }
 }
 
-/// `s`: start the agent on the selected story and hand it the story
-/// prompt. Shared with the Agent tab.
-pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
-    let mut w = ws.borrow_mut();
-    let story = w.story().cloned().ok_or("no story selected")?;
-    let story_id = story.id.ok_or("story has no id")?;
-    if story.repos.is_empty() {
-        return Err("pick the repos first (p)".into());
-    }
-    if let Some(r) = story.repos.iter().find(|r| r.branch.is_none()) {
-        return Err(format!(
-            "{} has no feature branch yet (b prepares them)",
-            r.slug
-        ));
-    }
-    if let Some(a) = &w.agent
-        && a.alive
-    {
-        if a.story_id == story_id {
-            return Err("the agent is already running on this story".into());
-        }
-        let other = w
-            .stories
-            .iter()
-            .find(|s| s.id == Some(a.story_id))
-            .map(|s| s.key.clone())
-            .unwrap_or_default();
-        return Err(format!(
-            "the agent is busy with {other}; stop it there first (x)"
-        ));
-    }
-    let cfg = w.cfg.work.clone();
-    let backend = agent_backend(&cfg, &story.repos)?;
-    let cwd = story.repos[0].root.clone();
-    if !cwd.is_dir() {
-        return Err(format!("{} is not a directory", cwd.display()));
-    }
-    // The brief: the plan file in the first repo, written now when it
-    // is not there yet (w writes and opens it beforehand).
-    let rel = plan::rel(&story.key);
-    let (path, fresh) = plan::ensure(&cwd, &story.key, || plan::document(&cfg, &story))
-        .map_err(|e| format!("{e:#}"))?;
-    let doc = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let first = prompt::handover(&story.key, &rel, &cwd, &doc);
-    let history = w.db.list_turns(story_id).unwrap_or_default();
-    let mut state = AgentState::new(story_id, history);
-    state.system(
-        &w.db,
-        format!(
-            "starting {} in {}; the brief is {rel} ({})",
-            backend.describe(),
-            cwd.display(),
-            if fresh {
-                "written now"
-            } else {
-                "as you left it"
-            }
-        ),
-    );
-    let label = format!(
-        "sent {}: {rel} ({}: the story, {} repo(s), the rules, the plan section)",
-        story.key,
-        if fresh {
-            "written now"
-        } else {
-            "as you left it"
-        },
-        story.repos.len(),
-    );
-    state.queued = Some((first, label));
-    state.root = Some(cwd.clone());
-    let handle = w.engine.as_ref().map(|e| e.start_agent(backend));
-    state.handle = handle;
-    state.alive = state.handle.is_some();
-    w.agent = Some(state);
-    let _ = w.db.set_story_state(story_id, StoryState::Working);
-    let _ = w.reload();
-    w.notice(format!("agent starting on {}…", story.key));
-    Ok(())
-}
-
-/// The agent the settings ask for; `claude` is refused.
-pub(crate) fn agent_backend(
-    cfg: &crate::config::WorkConfig,
-    repos: &[crate::model::StoryRepo],
-) -> Result<AgentBackend, String> {
-    let roots: Vec<std::path::PathBuf> = repos.iter().map(|r| r.root.clone()).collect();
-    let local = LocalSpec {
-        servers: cfg
-            .local_servers
-            .iter()
-            .filter_map(|s| crate::work::local::parse_server(s))
-            .collect(),
-        model: cfg.local_model.clone(),
-        roots: roots.clone(),
-        auto_approve: cfg.auto_approve,
-    };
-    let acp = || -> Result<AgentSpec, String> {
-        if cfg.agent_command.is_empty() {
-            return Err("no agent command (Settings → work: agent command)".into());
-        }
-        if cfg.agent_command[0]
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .starts_with("claude")
-        {
-            return Err("claude is not an option; set work: agent command to copilot --acp".into());
-        }
-        Ok(AgentSpec {
-            command: cfg.agent_command.clone(),
-            env: cfg.agent_env.clone(),
-            cwd: roots[0].clone(),
-            auto_approve: cfg.auto_approve,
-        })
-    };
-    Ok(match cfg.agent.as_str() {
-        "local" => {
-            if local.servers.is_empty() {
-                return Err("no local servers (Settings → work: local servers)".into());
-            }
-            AgentBackend::Local(local)
-        }
-        "acp" => AgentBackend::Acp(acp()?),
-        _ => AgentBackend::Auto { local, acp: acp()? },
-    })
-}
-
 impl View<Msg> for StoryView {
     fn title(&self) -> &str {
         "story"
@@ -448,10 +167,10 @@ impl View<Msg> for StoryView {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
+            ("s", "pick up: repos, branches, agent"),
             ("p", "pick repos"),
             ("b", "branches"),
             ("w", "write plan"),
-            ("s", "start agent"),
             ("e", "edit text"),
             ("r", "fetch again"),
             ("x", "done"),
@@ -534,11 +253,17 @@ impl View<Msg> for StoryView {
         ));
         f.render_widget(Paragraph::new(vec![Line::from(meta), url_line]), head);
 
-        let text = if story.description.trim().is_empty() {
-            "no description yet: e opens it in your editor, f fetches it from Jira".to_string()
+        let mut text = if story.description.trim().is_empty() {
+            "no description yet: e opens it in your editor, r fetches it again".to_string()
         } else {
             story.description.clone()
         };
+        if !story.notes.trim().is_empty() {
+            text.push_str("\n\nYour instructions:\n");
+            for l in story.notes.lines().filter(|l| !l.trim().is_empty()) {
+                text.push_str(&format!("- {}\n", l.trim()));
+            }
+        }
         let desc_block = Block::bordered().title(" description ").border_style(muted);
         let desc_inner = desc_block.inner(body);
         f.render_widget(desc_block, body);
@@ -562,7 +287,7 @@ impl View<Msg> for StoryView {
         if story.repos.is_empty() {
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "none yet: r picks stored projects or clones one",
+                    "none yet: s asks for them in the chat, p picks from a list",
                     muted,
                 ))),
                 repo_inner,
@@ -631,10 +356,21 @@ impl View<Msg> for StoryView {
         }
         match key.code {
             KeyCode::Char('p') => return self.pick_repos(),
-            KeyCode::Char('b') => self.prepare(),
+            KeyCode::Char('b') => {
+                if let Err(e) = pickup::prepare_branches(&self.ws) {
+                    self.ws.borrow_mut().error(e);
+                }
+            }
             KeyCode::Char('s') => {
-                return match start_agent(&self.ws) {
-                    Ok(()) => KeyOutcome::Goto(AGENT),
+                return match pickup::pick_up(&self.ws) {
+                    Ok(step) => {
+                        if step == Step::Intake
+                            && let Some(id) = self.ws.borrow().story().and_then(|s| s.id)
+                        {
+                            self.tx.app(Msg::PickUp(id));
+                        }
+                        KeyOutcome::Goto(AGENT)
+                    }
                     Err(e) => {
                         self.ws.borrow_mut().error(e);
                         KeyOutcome::Consumed
@@ -670,7 +406,7 @@ impl View<Msg> for StoryView {
                 true
             }
             Msg::Prompt(PromptId::CloneUrl { story_id }, Some(url)) if !url.trim().is_empty() => {
-                let into = self.clone_dir();
+                let into = pickup::clone_dir(&self.ws);
                 let mut ws = self.ws.borrow_mut();
                 if let Some(e) = &ws.engine {
                     e.clone_repo(*story_id, url.trim().to_string(), into.clone());
@@ -683,7 +419,15 @@ impl View<Msg> for StoryView {
                 url,
                 result,
             }) => {
-                self.cloned(*story_id, url, result);
+                pickup::cloned(&self.ws, &self.tx, *story_id, url, result);
+                true
+            }
+            Msg::Work(WorkEvent::Scanned {
+                story_id,
+                path,
+                result,
+            }) => {
+                pickup::scanned(&self.ws, &self.tx, *story_id, path, result);
                 true
             }
             Msg::Work(WorkEvent::PrepStep { slug, line, .. }) => {
@@ -696,25 +440,34 @@ impl View<Msg> for StoryView {
                 branch,
                 result,
             }) => {
-                self.prepared(*story_id, slug, branch, result);
+                pickup::prepared(&self.ws, &self.tx, *story_id, slug, branch, result);
                 true
             }
             Msg::Confirm(ConfirmId::OverwritePlan(story_id), yes) => {
                 // Yes: rewrite from the story, then open; no: open as is.
                 let story = self.ws.borrow().story().cloned();
                 if let Some(s) = story.filter(|s| s.id == Some(*story_id)) {
-                    let root = s.repos[0].root.clone();
-                    let written = if *yes {
-                        let cfg = self.ws.borrow().cfg.work.clone();
-                        plan::write(&root, &s.key, &plan::document(&cfg, &s))
-                            .map(|_| ())
-                            .map_err(|e| format!("{e:#}"))
+                    if *yes {
+                        if let KeyOutcome::Suspend(job) = self.build_plan(*story_id, true) {
+                            self.suspend = Some(job);
+                        }
                     } else {
-                        Ok(())
-                    };
-                    match written {
-                        Ok(()) => self.suspend = self.open_plan_job(&root, &s.key, *story_id),
-                        Err(e) => self.ws.borrow_mut().error(e),
+                        let root = s.repos[0].root.clone();
+                        self.suspend = self.open_plan_job(&root, &s.key, *story_id);
+                    }
+                }
+                true
+            }
+            Msg::Work(WorkEvent::Brief {
+                story_id,
+                purpose,
+                doc,
+                used,
+            }) => {
+                match purpose {
+                    BriefPurpose::Start => pickup::briefed(&self.ws, *story_id, doc, used),
+                    BriefPurpose::Write { force } => {
+                        self.suspend = self.plan_written(*story_id, *force, doc, used);
                     }
                 }
                 true
@@ -756,10 +509,7 @@ impl StoryView {
     /// story when it is not there (then opened in the editor), else a
     /// Confirm: rewrite it, or open it as it is.
     fn write_plan(&mut self) -> KeyOutcome<Msg> {
-        let (story, cfg) = {
-            let w = self.ws.borrow();
-            (w.story().cloned(), w.cfg.work.clone())
-        };
+        let story = self.ws.borrow().story().cloned();
         let Some(story) = story else {
             return KeyOutcome::Consumed;
         };
@@ -769,7 +519,7 @@ impl StoryView {
         let Some(first) = story.repos.first() else {
             self.ws
                 .borrow_mut()
-                .error("pick the repos first (p): the plan file lives in the first one");
+                .error("no repos yet (s asks for them): the plan file lives in the first one");
             return KeyOutcome::Consumed;
         };
         let root = first.root.clone();
@@ -793,17 +543,80 @@ impl StoryView {
                 move |yes| Some(Msg::Confirm(ConfirmId::OverwritePlan(story_id), yes)),
             )));
         }
-        if let Err(e) = plan::write(&root, &story.key, &plan::document(&cfg, &story)) {
-            self.ws.borrow_mut().error(format!("{e:#}"));
+        self.build_plan(story_id, false)
+    }
+
+    /// Build the brief and write the plan file (`force` = over an
+    /// existing one), then open it: through the engine when there is
+    /// one (kludge's index by vectors), else here and now (by terms).
+    fn build_plan(&mut self, story_id: i64, force: bool) -> KeyOutcome<Msg> {
+        let (story, cfg, has_engine) = {
+            let w = self.ws.borrow();
+            (
+                w.stories.iter().find(|s| s.id == Some(story_id)).cloned(),
+                w.cfg.work.clone(),
+                w.engine.is_some(),
+            )
+        };
+        let Some(story) = story else {
+            return KeyOutcome::Consumed;
+        };
+        if has_engine {
+            let mut w = self.ws.borrow_mut();
+            w.notice(format!("{}: building the brief…", story.key));
+            if let Some(e) = &w.engine {
+                e.brief(cfg, story, BriefPurpose::Write { force });
+            }
             return KeyOutcome::Consumed;
         }
-        self.ws
-            .borrow_mut()
-            .notice(format!("{rel} written in {}", first.slug));
-        match self.open_plan_job(&root, &story.key, story_id) {
+        let doc = plan::document(&cfg, &story);
+        match self.plan_written(story_id, force, &doc, &Used::Terms("no engine".into())) {
             Some(job) => KeyOutcome::Suspend(job),
             None => KeyOutcome::Consumed,
         }
+    }
+
+    /// The brief for `w` came back: write the file (unless it exists
+    /// and `force` is off), then the editor job.
+    fn plan_written(
+        &mut self,
+        story_id: i64,
+        force: bool,
+        doc: &str,
+        used: &Used,
+    ) -> Option<SuspendJob<Msg>> {
+        let story = self
+            .ws
+            .borrow()
+            .stories
+            .iter()
+            .find(|s| s.id == Some(story_id))
+            .cloned()?;
+        let root = story.repos.first()?.root.clone();
+        let rel = plan::rel(&story.key);
+        let written = if force {
+            plan::write(&root, &story.key, doc).map(|_| true)
+        } else {
+            plan::ensure(&root, &story.key, || doc.to_string()).map(|(_, fresh)| fresh)
+        };
+        match written {
+            Ok(fresh) => {
+                let how = match used {
+                    Used::Vectors(e) => format!(" (related code by vectors: {e})"),
+                    Used::Terms(_) => String::new(),
+                };
+                self.ws.borrow_mut().notice(if fresh {
+                    format!("{rel} written in {}{how}", story.repos[0].slug)
+                } else {
+                    format!("{rel} kept as you left it")
+                });
+            }
+            Err(e) => {
+                self.ws.borrow_mut().error(format!("{e:#}"));
+                return None;
+            }
+        }
+        self.open_plan_job(&root, &story.key, story_id)
     }
 
     /// The editor on the plan file; `None` when the editor is not set.

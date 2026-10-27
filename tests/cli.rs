@@ -320,3 +320,56 @@ fn story_add_from_file_then_prep_cuts_the_branch() {
         .assert()
         .failure();
 }
+
+#[test]
+fn profiles_save_list_and_rm() {
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei()
+        .arg("add")
+        .arg(fixture("node-single"))
+        .assert()
+        .success();
+    let out = issei()
+        .args([
+            "profile",
+            "save",
+            "dev",
+            "node-single",
+            "--env",
+            "qa",
+            "--mode",
+            "debug",
+        ])
+        .assert()
+        .success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(s.contains("dev: 1 app(s), qa debug"), "{s}");
+    let out = issei().args(["profile", "list"]).assert().success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(s.contains("dev") && s.contains("node-single/web"), "{s}");
+    // An unknown app or project is refused; an unknown profile too.
+    issei()
+        .args(["profile", "save", "x", "node-single", "--apps", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no app `nope`"));
+    issei()
+        .args(["launch", "--profile", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no profile `nope`"));
+    issei()
+        .arg("launch")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--profile"));
+    let out = issei().args(["profile", "rm", "dev"]).assert().success();
+    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(s.contains("deleted dev"), "{s}");
+    issei().args(["profile", "rm", "dev"]).assert().failure();
+}

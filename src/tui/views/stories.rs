@@ -351,6 +351,38 @@ impl StoryTab {
         let _ = ws.reload();
         drop(ws);
         self.tx.app(Msg::Reload);
+        if result.is_ok() {
+            self.pick_up(&story);
+        }
+    }
+
+    /// A story that just got its text and has no repos yet goes
+    /// straight to the chat: the Agent tab asks for repos and
+    /// instructions (see [`super::pickup`]).
+    fn pick_up(&mut self, story: &Story) {
+        let Some(id) = story.id else {
+            return;
+        };
+        let fresh = {
+            let ws = self.ws.borrow();
+            ws.stories
+                .iter()
+                .find(|s| s.id == Some(id))
+                .is_some_and(|s| s.repos.is_empty() && s.state == StoryState::New)
+        };
+        if !fresh {
+            return;
+        }
+        {
+            let mut ws = self.ws.borrow_mut();
+            if let Some(i) = ws.stories.iter().position(|s| s.id == Some(id)) {
+                ws.select_story(i);
+            }
+        }
+        match super::pickup::begin(&self.ws, id) {
+            Ok(()) => self.tx.app(Msg::PickUp(id)),
+            Err(e) => self.ws.borrow_mut().error(e),
+        }
     }
 
     fn edited(&mut self, story_id: i64, path: &PathBuf, error: &Option<String>) {
@@ -379,13 +411,17 @@ impl StoryTab {
         story.summary = summary;
         story.description = description;
         story.source = StorySource::Manual;
-        match ws.db.update_story(&story) {
+        let saved = ws.db.update_story(&story);
+        match &saved {
             Ok(()) => ws.notice(format!("{}: text saved", story.key)),
             Err(e) => ws.error(e.to_string()),
         }
         let _ = ws.reload();
         drop(ws);
         self.tx.app(Msg::Reload);
+        if saved.is_ok() {
+            self.pick_up(&story);
+        }
     }
 }
 
@@ -547,6 +583,10 @@ impl View<Msg> for StoryTab {
 
     fn take_suspend(&mut self) -> Option<SuspendJob<Msg>> {
         self.suspend.take().or_else(|| self.inner.take_suspend())
+    }
+
+    fn take_goto(&mut self) -> Option<usize> {
+        self.inner.take_goto()
     }
 
     fn quit_guard(&self) -> Option<String> {

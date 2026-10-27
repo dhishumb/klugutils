@@ -63,8 +63,17 @@ impl PendingPermission {
 /// Keep at most this many activity lines.
 const ACTIVITY_CAP: usize = 2000;
 
+/// Where a session is: issei asking for repos and instructions in the
+/// chat (no agent yet), or the agent running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Intake,
+    Agent,
+}
+
 pub struct AgentState {
     pub story_id: i64,
+    pub stage: Stage,
     pub handle: Option<AgentHandle>,
     pub agent_name: String,
     /// Handshake done.
@@ -95,6 +104,7 @@ impl AgentState {
     pub fn new(story_id: i64, history: Vec<crate::model::Turn>) -> Self {
         Self {
             story_id,
+            stage: Stage::Agent,
             handle: None,
             agent_name: String::new(),
             started: false,
@@ -102,7 +112,6 @@ impl AgentState {
             alive: false,
             chat: history
                 .into_iter()
-                .filter(|t| matches!(t.role, TurnRole::User | TurnRole::Agent | TurnRole::System))
                 .map(|t| ChatLine {
                     role: t.role,
                     text: t.body,
@@ -121,6 +130,24 @@ impl AgentState {
             tools: HashMap::new(),
             tool_titles: HashMap::new(),
         }
+    }
+
+    /// A session in the intake stage: the chat is issei's, until the
+    /// agent starts on the same transcript.
+    pub fn intake(story_id: i64, history: Vec<crate::model::Turn>) -> Self {
+        let mut s = Self::new(story_id, history);
+        s.stage = Stage::Intake;
+        s
+    }
+
+    /// The developer's line, in the chat and the store (no agent yet).
+    pub fn said(&mut self, db: &Db, text: &str) {
+        let _ = db.add_turn(self.story_id, TurnRole::User, text);
+        self.chat.push(ChatLine {
+            role: TurnRole::User,
+            text: text.to_string(),
+            streaming: false,
+        });
     }
 
     pub fn note(&mut self, kind: ActKind, text: impl Into<String>) {
@@ -146,6 +173,37 @@ impl AgentState {
             text,
             streaming: false,
         });
+    }
+
+    /// The turn is over: every agent line still streaming is final and
+    /// goes to the store (a change line may sit after the last one).
+    fn finish_streaming(&mut self, db: &Db) {
+        let story_id = self.story_id;
+        for l in self
+            .chat
+            .iter_mut()
+            .filter(|l| l.role == TurnRole::Agent && l.streaming)
+        {
+            l.streaming = false;
+            let _ = db.add_turn(story_id, TurnRole::Agent, &l.text);
+        }
+    }
+
+    /// A change the agent made, as one chat line (merged into the
+    /// previous change line while the agent's text has not moved on).
+    fn change(&mut self, db: &Db, text: String) {
+        let _ = db.add_turn(self.story_id, TurnRole::Tool, &text);
+        match self.chat.last_mut() {
+            Some(l) if l.role == TurnRole::Tool => {
+                l.text.push('\n');
+                l.text.push_str(&text);
+            }
+            _ => self.chat.push(ChatLine {
+                role: TurnRole::Tool,
+                text,
+                streaming: false,
+            }),
+        }
     }
 
     /// A path as the feed shows it: relative to the agent's cwd when
@@ -313,6 +371,9 @@ impl AgentState {
                     let shown = self.rel(&d.path);
                     self.note(ActKind::Diff, format!("  ± {shown} (+{plus} −{minus})"));
                     self.files.insert(PathBuf::from(&d.path));
+                    // The change itself in the chat too, so the
+                    // conversation reads as what happened.
+                    self.change(db, format!("± {shown} (+{plus} −{minus})"));
                 }
                 if let Some(o) = output {
                     for line in o.lines().take(12) {
@@ -322,12 +383,8 @@ impl AgentState {
                         self.note(ActKind::Output, "  │ …");
                     }
                 }
-                if status == "completed" || status == "failed" {
-                    let _ = db.add_turn(
-                        self.story_id,
-                        TurnRole::Tool,
-                        &format!("[{kind}] {title} → {status}"),
-                    );
+                if status == "failed" {
+                    self.change(db, format!("{kind} {title} failed"));
                 }
                 None
             }
@@ -354,6 +411,7 @@ impl AgentState {
                 self.files.insert(p.clone());
                 let shown = self.rel(&p.display().to_string());
                 self.note(ActKind::File, format!("wrote {shown}"));
+                self.change(db, format!("wrote {shown}"));
                 None
             }
             AgentEvent::TurnDone {
@@ -365,13 +423,7 @@ impl AgentState {
                 self.pending = None;
                 self.input_tokens += input_tokens.unwrap_or(0);
                 self.output_tokens += output_tokens.unwrap_or(0);
-                if let Some(l) = self.chat.last_mut()
-                    && l.role == TurnRole::Agent
-                    && l.streaming
-                {
-                    l.streaming = false;
-                    let _ = db.add_turn(self.story_id, TurnRole::Agent, &l.text);
-                }
+                self.finish_streaming(db);
                 if stop_reason != "end_turn" {
                     self.system(db, format!("turn ended: {stop_reason}"));
                 }
@@ -397,13 +449,7 @@ impl AgentState {
                 self.busy = false;
                 self.pending = None;
                 self.handle = None;
-                if let Some(l) = self.chat.last_mut()
-                    && l.role == TurnRole::Agent
-                    && l.streaming
-                {
-                    l.streaming = false;
-                    let _ = db.add_turn(self.story_id, TurnRole::Agent, &l.text);
-                }
+                self.finish_streaming(db);
                 self.note(ActKind::Note, "agent exited");
                 Some("the agent exited".into())
             }
@@ -505,10 +551,14 @@ mod tests {
         assert_eq!(turns[1].body, "Hello");
         assert_eq!((st.input_tokens, st.output_tokens), (3, 4));
 
-        // Reopening loads the chat history.
+        // The change is a chat line too (what happened, in the
+        // conversation), and reopening loads both.
+        assert_eq!(st.chat[1].role, TurnRole::Tool);
+        assert_eq!(st.chat[1].text, "± a.rs (+2 −1)");
         let again = AgentState::new(id, db.list_turns(id).unwrap());
-        assert_eq!(again.chat.len(), 1);
-        assert_eq!(again.chat[0].role, TurnRole::Agent);
+        assert_eq!(again.chat.len(), 2);
+        assert_eq!(again.chat[0].role, TurnRole::Tool);
+        assert_eq!(again.chat[1].role, TurnRole::Agent);
     }
 
     #[test]

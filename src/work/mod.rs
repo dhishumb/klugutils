@@ -11,6 +11,7 @@
 
 pub mod acp;
 pub mod git;
+pub mod intake;
 pub mod jira;
 pub mod kludge;
 pub mod knowledge;
@@ -111,6 +112,13 @@ pub enum WorkEvent {
         url: String,
         result: Result<PathBuf, String>,
     },
+    /// A directory given for a story was scanned for apps (to store it
+    /// as a project before the story points at it).
+    Scanned {
+        story_id: i64,
+        path: PathBuf,
+        result: Result<crate::detect::Draft, String>,
+    },
     /// One thing done while preparing a repo's branch.
     PrepStep {
         story_id: i64,
@@ -124,6 +132,25 @@ pub enum WorkEvent {
         branch: String,
         result: Result<(), String>,
     },
+    /// The brief for a story was built (the plan document, with
+    /// kludge's context when there is any); `used` says how it was
+    /// looked up.
+    Brief {
+        story_id: i64,
+        purpose: BriefPurpose,
+        doc: String,
+        used: knowledge::Used,
+    },
     /// From the running agent.
     Agent(acp::AgentEvent),
+}
+
+/// Why a brief was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BriefPurpose {
+    /// `s`: write the plan file when it is missing, then start the agent.
+    Start,
+    /// `w`: write the plan file (`force` = over an existing one), then
+    /// open it in the editor.
+    Write { force: bool },
 }

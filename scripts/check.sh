@@ -24,13 +24,13 @@ cargo test
 # clone: a pattern meant for build output matching a module (src/debug
 # once vanished this way), or a fixture file dropped by a dotfile rule.
 step "ignore audit"
-ignored=$(git ls-files -o -i --exclude-standard -- src tests scripts Cargo.toml Cargo.lock README.md INSTALL.md CHANGELOG.md CLAUDE.md LICENSE rustfmt.toml || true)
+ignored=$(git ls-files -o -i --exclude-standard -- src tests scripts vendor Cargo.toml Cargo.lock README.md INSTALL.md CHANGELOG.md CLAUDE.md LICENSE rustfmt.toml || true)
 if [[ -n "$ignored" ]]; then
   echo "ignored by .gitignore but needed by the build or tests:" >&2
   echo "$ignored" | sed 's/^/  /' >&2
   exit 1
 fi
-untracked=$(git ls-files -o --exclude-standard -- src tests scripts || true)
+untracked=$(git ls-files -o --exclude-standard -- src tests scripts vendor || true)
 if [[ -n "$untracked" ]]; then
   echo "untracked source files (commit or remove them):" >&2
   echo "$untracked" | sed 's/^/  /' >&2

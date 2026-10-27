@@ -14,8 +14,8 @@ impl Db {
         }
         self.conn.execute(
             "INSERT INTO stories (key, url, summary, description, status, issue_type, source,
-                                  state, fetched_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                  state, fetched_at, created_at, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 s.key,
                 s.url,
@@ -27,6 +27,7 @@ impl Db {
                 s.state.as_str(),
                 s.fetched_at,
                 s.created_at,
+                s.notes,
             ],
         )?;
         s.id = Some(self.conn.last_insert_rowid());
@@ -40,7 +41,7 @@ impl Db {
         let id = s.id.ok_or_else(|| anyhow::anyhow!("story has no id"))?;
         self.conn.execute(
             "UPDATE stories SET url = ?2, summary = ?3, description = ?4, status = ?5,
-                    issue_type = ?6, source = ?7, state = ?8, fetched_at = ?9
+                    issue_type = ?6, source = ?7, state = ?8, fetched_at = ?9, notes = ?10
              WHERE id = ?1",
             params![
                 id,
@@ -52,7 +53,17 @@ impl Db {
                 s.source.as_str(),
                 s.state.as_str(),
                 s.fetched_at,
+                s.notes,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Replace the developer's notes for a story.
+    pub fn set_story_notes(&self, story_id: i64, notes: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE stories SET notes = ?2 WHERE id = ?1",
+            params![story_id, notes],
         )?;
         Ok(())
     }
@@ -96,7 +107,7 @@ impl Db {
     pub fn list_stories(&self) -> anyhow::Result<Vec<Story>> {
         let mut st = self.conn.prepare(
             "SELECT id, key, url, summary, description, status, issue_type, source, state,
-                    fetched_at, created_at
+                    fetched_at, created_at, notes
              FROM stories ORDER BY created_at DESC, id DESC",
         )?;
         let rows = st.query_map([], story_row)?;
@@ -114,7 +125,7 @@ impl Db {
             .conn
             .query_row(
                 "SELECT id, key, url, summary, description, status, issue_type, source, state,
-                        fetched_at, created_at
+                        fetched_at, created_at, notes
                  FROM stories WHERE key = ?1 COLLATE NOCASE",
                 [key],
                 story_row,
@@ -199,6 +210,7 @@ fn story_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Story> {
         fetched_at: r.get(9)?,
         created_at: r.get(10)?,
         repos: Vec::new(),
+        notes: r.get(11)?,
     })
 }
 

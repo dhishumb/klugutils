@@ -42,15 +42,18 @@ pub enum Command {
         apply: bool,
     },
     /// Launch the apps of one or more projects headlessly, together;
-    /// Ctrl-C stops them all.
+    /// Ctrl-C stops them all. `--profile` starts a saved run profile.
     Launch {
         /// Project slugs; several start as one set.
-        #[arg(required = true)]
         slugs: Vec<String>,
-        #[arg(long, default_value = "local")]
-        env: crate::model::EnvName,
-        #[arg(long, default_value = "run")]
-        mode: crate::model::Mode,
+        /// A saved run profile (its apps, env and mode; `--env` /
+        /// `--mode` override).
+        #[arg(long, short = 'p')]
+        profile: Option<String>,
+        #[arg(long)]
+        env: Option<crate::model::EnvName>,
+        #[arg(long)]
+        mode: Option<crate::model::Mode>,
         /// Comma-separated app ids (default: every enabled app); one
         /// project only.
         #[arg(long, value_delimiter = ',')]
@@ -58,6 +61,12 @@ pub enum Command {
         /// Start even when pre-flight reports warnings.
         #[arg(long)]
         force: bool,
+    },
+    /// Run profiles: a named set of apps with an env and a mode, started
+    /// with one pick on the Run tab or `issei launch --profile`.
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
     },
     /// Merge a .env-style file (or stdin with `-`) into one env of an app.
     Import {
@@ -77,6 +86,29 @@ pub enum Command {
     },
     #[command(hide = true, subcommand)]
     Fake(crate::fake::Fake),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileCmd {
+    /// List the saved profiles.
+    List,
+    /// Save (or replace) a profile from project slugs; `--apps` picks
+    /// within one project.
+    Save {
+        name: String,
+        #[arg(required = true)]
+        slugs: Vec<String>,
+        #[arg(long, default_value = "local")]
+        env: crate::model::EnvName,
+        #[arg(long, default_value = "run")]
+        mode: crate::model::Mode,
+        /// Comma-separated app ids (default: every enabled app); one
+        /// project only.
+        #[arg(long, value_delimiter = ',')]
+        apps: Vec<String>,
+    },
+    /// Delete a profile (the projects stay).
+    Rm { name: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -125,11 +157,13 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::Kludge { apply }) => kludge(apply),
         Some(Command::Launch {
             slugs,
+            profile,
             env,
             mode,
             apps,
             force,
-        }) => launch(&slugs, env, mode, &apps, force),
+        }) => launch(&slugs, profile.as_deref(), env, mode, &apps, force),
+        Some(Command::Profile { cmd }) => profile(cmd),
         Some(Command::Import {
             slug,
             app,
@@ -331,28 +365,81 @@ fn restore() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The projects and app ids a launch names: a profile's apps (grouped
+/// by project, in its order), then the slugs given (every enabled app,
+/// or `--apps` within one project).
+fn launch_selection(
+    db: &Db,
+    slugs: &[String],
+    profile: Option<&crate::model::Profile>,
+    apps: &[String],
+) -> anyhow::Result<Vec<(crate::model::Project, Vec<String>)>> {
+    if slugs.len() > 1 && !apps.is_empty() {
+        anyhow::bail!("--apps picks within one project; name one slug");
+    }
+    let mut out: Vec<(crate::model::Project, Vec<String>)> = Vec::new();
+    if let Some(p) = profile {
+        for (slug, app) in &p.apps {
+            let i = match out.iter().position(|(pr, _)| &pr.slug == slug) {
+                Some(i) => i,
+                None => {
+                    let pr = db.get_project(slug)?.ok_or_else(|| {
+                        anyhow::anyhow!("profile {}: no project `{slug}`", p.name)
+                    })?;
+                    out.push((pr, Vec::new()));
+                    out.len() - 1
+                }
+            };
+            if !out[i].0.apps.iter().any(|a| &a.app_id == app) {
+                anyhow::bail!("profile {}: {slug} has no app `{app}`", p.name);
+            }
+            out[i].1.push(app.clone());
+        }
+    }
+    for slug in slugs {
+        if out.iter().any(|(pr, _)| &pr.slug == slug) {
+            continue;
+        }
+        let pr = db
+            .get_project(slug)?
+            .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+        out.push((pr, apps.to_vec()));
+    }
+    if out.is_empty() {
+        anyhow::bail!("name project slugs or --profile <name>");
+    }
+    Ok(out)
+}
+
 fn launch(
     slugs: &[String],
-    env: crate::model::EnvName,
-    mode: crate::model::Mode,
+    profile: Option<&str>,
+    env: Option<crate::model::EnvName>,
+    mode: Option<crate::model::Mode>,
     apps: &[String],
     force: bool,
 ) -> anyhow::Result<()> {
     use crate::launch::{RunEvent, Stream, plan, ports, preflight};
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
-    if slugs.len() > 1 && !apps.is_empty() {
-        anyhow::bail!("--apps picks within one project; name one slug");
-    }
-    let mut projects = Vec::new();
-    for slug in slugs {
-        projects.push(
-            db.get_project(slug)?
-                .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?,
-        );
-    }
-    let selection: Vec<(&crate::model::Project, &[String])> =
-        projects.iter().map(|p| (p, apps)).collect();
+    let profile = match profile {
+        Some(name) => Some(
+            db.get_profile(name)?
+                .ok_or_else(|| anyhow::anyhow!("no profile `{name}` (issei profile list)"))?,
+        ),
+        None => None,
+    };
+    let env = env
+        .or(profile.as_ref().map(|p| p.env))
+        .unwrap_or(crate::model::EnvName::Local);
+    let mode = mode
+        .or(profile.as_ref().map(|p| p.mode))
+        .unwrap_or(crate::model::Mode::Run);
+    let projects = launch_selection(&db, slugs, profile.as_ref(), apps)?;
+    let selection: Vec<(&crate::model::Project, &[String])> = projects
+        .iter()
+        .map(|(p, ids)| (p, ids.as_slice()))
+        .collect();
     let plan = plan::build_many(&db, &cfg, &selection, env, mode, &ports::is_free)?;
     let findings = preflight::check(&plan, &ports::is_free);
     for f in &findings {
@@ -425,6 +512,81 @@ fn launch(
 
 fn tui_main() -> anyhow::Result<()> {
     crate::tui::host::run_tui()
+}
+
+fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    match cmd {
+        ProfileCmd::List => {
+            let all = db.list_profiles()?;
+            if all.is_empty() {
+                println!("no profiles (issei profile save <name> <slugs…>, or p on the Run tab)");
+            }
+            for p in all {
+                let apps: Vec<String> = p.apps.iter().map(|(s, a)| format!("{s}/{a}")).collect();
+                println!(
+                    "{:<16} {:<6} {:<6} {}",
+                    p.name,
+                    p.env,
+                    p.mode,
+                    apps.join(" ")
+                );
+            }
+            Ok(())
+        }
+        ProfileCmd::Save {
+            name,
+            slugs,
+            env,
+            mode,
+            apps,
+        } => {
+            let projects = launch_selection(&db, &slugs, None, &apps)?;
+            let mut pairs = Vec::new();
+            for (p, ids) in &projects {
+                let ids: Vec<String> = if ids.is_empty() {
+                    p.apps
+                        .iter()
+                        .filter(|a| a.enabled)
+                        .map(|a| a.app_id.clone())
+                        .collect()
+                } else {
+                    for id in ids {
+                        if !p.apps.iter().any(|a| &a.app_id == id) {
+                            anyhow::bail!("{} has no app `{id}`", p.slug);
+                        }
+                    }
+                    ids.clone()
+                };
+                pairs.extend(ids.into_iter().map(|id| (p.slug.clone(), id)));
+            }
+            let mut profile = crate::model::Profile {
+                id: None,
+                name,
+                env,
+                mode,
+                apps: pairs,
+                created_at: String::new(),
+            };
+            db.save_profile(&mut profile)?;
+            println!(
+                "{}: {} app(s), {} {}",
+                profile.name,
+                profile.apps.len(),
+                profile.env,
+                profile.mode
+            );
+            Ok(())
+        }
+        ProfileCmd::Rm { name } => {
+            if db.delete_profile(&name)? {
+                println!("deleted {name}");
+                Ok(())
+            } else {
+                anyhow::bail!("no profile `{name}`")
+            }
+        }
+    }
 }
 
 fn story(cmd: StoryCmd) -> anyhow::Result<()> {
@@ -518,27 +680,31 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
             let Some(first) = s.repos.first() else {
                 anyhow::bail!("{key} has no repos (story add --repos, or p in the TUI)");
             };
-            let (path, fresh) = if force {
+            let (path, fresh, used) = if force || !crate::work::plan::exists(&first.root, &s.key) {
+                let rt = tokio::runtime::Runtime::new()?;
+                let (doc, used) = rt.block_on(crate::work::plan::document_rich(&cfg.work, &s));
                 (
-                    crate::work::plan::write(
-                        &first.root,
-                        &s.key,
-                        &crate::work::plan::document(&cfg.work, &s),
-                    )?,
+                    crate::work::plan::write(&first.root, &s.key, &doc)?,
                     true,
+                    Some(used),
                 )
             } else {
-                crate::work::plan::ensure(&first.root, &s.key, || {
-                    crate::work::plan::document(&cfg.work, &s)
-                })?
+                (crate::work::plan::path(&first.root, &s.key), false, None)
             };
             println!(
-                "{} ({})",
+                "{} ({}{})",
                 path.display(),
                 if fresh {
                     "written"
                 } else {
                     "kept; --force rewrites it"
+                },
+                match used {
+                    Some(crate::work::knowledge::Used::Vectors(e)) =>
+                        format!("; related code by vectors: {e}"),
+                    Some(crate::work::knowledge::Used::Terms(why)) =>
+                        format!("; related code by terms: {why}"),
+                    None => String::new(),
                 }
             );
             Ok(())

@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 
 use crate::{config::WorkConfig, model::Story};
 
-use super::{knowledge, prompt};
+use super::{
+    knowledge::{self, Used},
+    prompt,
+};
 
 /// The directory under the repo root.
 pub const DIR: &str = ".issei";
@@ -34,21 +37,44 @@ pub fn exists(root: &Path, key: &str) -> bool {
 }
 
 /// The document for `story`: the brief from the settings' standards and
-/// what kludge's index knows about the story's repos (nothing when
-/// there is no index).
+/// what kludge's index knows about the story's repos by term overlap
+/// (nothing when there is no index). Synchronous and offline; the
+/// engine builds [`document_rich`] instead when it can.
 pub fn document(cfg: &WorkConfig, story: &Story) -> String {
     let standards = prompt::standards_text(&cfg.standards);
     let kdb = knowledge::kludge_db_path(&cfg.kludge_db);
-    let per_repo = (cfg.knowledge_chunks.max(1) / story.repos.len().max(1)).max(1);
-    let query = format!("{} {}", story.summary, story.description);
+    let per_repo = per_repo(cfg, story);
     let mut chunks = Vec::new();
     for r in &story.repos {
-        match knowledge::search(&kdb, &r.root, &query, per_repo) {
+        match knowledge::search(&kdb, &r.root, &query(story), per_repo) {
             Ok(mut c) => chunks.append(&mut c),
             Err(e) => tracing::warn!("kludge index: {e}"),
         }
     }
     prompt::initial(story, &story.repos, &standards, &chunks)
+}
+
+/// [`document`] with kludge's vectors when its embedder answers (see
+/// [`knowledge::search_rich`]); says what was used.
+pub async fn document_rich(cfg: &WorkConfig, story: &Story) -> (String, Used) {
+    let standards = prompt::standards_text(&cfg.standards);
+    let kdb = knowledge::kludge_db_path(&cfg.kludge_db);
+    let roots: Vec<std::path::PathBuf> = story.repos.iter().map(|r| r.root.clone()).collect();
+    let (chunks, used) =
+        knowledge::search_rich(&kdb, &roots, &query(story), per_repo(cfg, story)).await;
+    (
+        prompt::initial(story, &story.repos, &standards, &chunks),
+        used,
+    )
+}
+
+fn per_repo(cfg: &WorkConfig, story: &Story) -> usize {
+    (cfg.knowledge_chunks.max(1) / story.repos.len().max(1)).max(1)
+}
+
+/// What to look up: the story and the developer's instructions.
+fn query(story: &Story) -> String {
+    format!("{} {} {}", story.summary, story.description, story.notes)
 }
 
 /// Write `text` as the plan file (over anything there) and keep the

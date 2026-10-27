@@ -467,6 +467,10 @@ pub struct Story {
     pub fetched_at: Option<String>,
     pub created_at: String,
     pub repos: Vec<StoryRepo>,
+    /// What the developer told the agent while picking the story up
+    /// (repos aside): one line per instruction.
+    #[serde(default)]
+    pub notes: String,
 }
 
 impl Story {
@@ -484,6 +488,7 @@ impl Story {
             fetched_at: None,
             created_at: crate::db::now(),
             repos: Vec::new(),
+            notes: String::new(),
         }
     }
 
@@ -546,5 +551,21 @@ pub struct Turn {
     pub story_id: i64,
     pub role: TurnRole,
     pub body: String,
+    pub created_at: String,
+}
+
+/// A run profile: a named set of apps (project slug, app id) with the
+/// env and the mode to start them in, so a working set comes up with
+/// one pick on the Run tab (or `issei launch --profile`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    #[serde(default)]
+    pub id: Option<i64>,
+    pub name: String,
+    pub env: EnvName,
+    pub mode: Mode,
+    /// `(project slug, app id)`, in launch order.
+    pub apps: Vec<(String, String)>,
+    #[serde(default)]
     pub created_at: String,
 }

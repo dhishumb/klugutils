@@ -1034,17 +1034,16 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
         text.contains("PAY-1") && text.contains("node-single") && text.contains("— (b)"),
         "{text}"
     );
-    // Starting the agent before the branch exists is refused.
+    // `s` with repos but no branch wants to cut them: without an
+    // engine (tests) that is refused, and the session opened for the
+    // pick-up stays in intake.
     tab.on_key(key('s'));
     assert!(
-        ws.borrow()
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("no feature branch"),
+        ws.borrow().notice.as_deref().unwrap().contains("no engine"),
         "{:?}",
         ws.borrow().notice
     );
+    ws.borrow_mut().agent = None;
 
     // The agent view folds events in and shows them.
     let mut agent = StoryTab::new(
@@ -1112,9 +1111,18 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
             output_tokens: Some(2),
         },
     )));
+    // The pick-up's opening line and the agent's turn are stored.
     let turns = ws.borrow().db.list_turns(sid).unwrap();
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].role, TurnRole::Agent);
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].role, TurnRole::System);
+    assert!(
+        turns[0]
+            .body
+            .contains("a project name, a directory or a git URL"),
+        "{}",
+        turns[0].body
+    );
+    assert_eq!(turns[1].role, TurnRole::Agent);
     // Stop confirm, then delete the story through the sidebar.
     assert!(matches!(agent.on_key(key('x')), KeyOutcome::Overlay(_)));
     agent.on_msg(&Msg::Confirm(ConfirmId::StopAgent, true));
@@ -1391,4 +1399,202 @@ fn sidebar_letters_follow_the_row_and_one_cursor_shows() {
     assert!(!ws.borrow().app().unwrap().enabled);
     tab.on_key(key(' '));
     assert!(ws.borrow().app().unwrap().enabled);
+}
+
+#[test]
+fn run_picker_saves_loads_and_deletes_profiles() {
+    use issei::{
+        model::EnvName,
+        tui::{msg::ConfirmId, views::launch::LaunchView},
+    };
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = LaunchView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 120, 30);
+    assert!(text.contains("p saves the set as a profile"), "{text}");
+    // p asks for a name; the checked set (node-single's enabled apps)
+    // is saved under it with the env and mode on top.
+    assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
+    v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("dev".into())));
+    let p = ws.borrow().db.get_profile("dev").unwrap().unwrap();
+    assert!(
+        p.apps
+            .contains(&("node-single".to_string(), "web".to_string())),
+        "{:?}",
+        p.apps
+    );
+    assert_eq!(p.env, EnvName::Local);
+    let text = frame(&mut v, 120, 30);
+    assert!(text.contains("— profile dev"), "{text}");
+    assert!(text.contains("local run   1 app(s)"), "{text}");
+    // Change the env, save again under the same name: replaced.
+    v.on_key(key('g'));
+    v.on_key(key(' '));
+    assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
+    v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("dev".into())));
+    assert_eq!(
+        ws.borrow().db.get_profile("dev").unwrap().unwrap().env,
+        EnvName::Dev
+    );
+    assert_eq!(ws.borrow().db.list_profiles().unwrap().len(), 1);
+    // Uncheck everything, then load the profile from its row: the apps
+    // and env come back.
+    v.on_key(key('a'));
+    v.on_key(key('a'));
+    let text = frame(&mut v, 120, 30);
+    assert!(!text.contains("— profile dev"), "{text}");
+    v.on_key(key('g'));
+    v.on_key(key('j'));
+    v.on_key(key('j'));
+    v.on_key(key(' '));
+    let text = frame(&mut v, 120, 30);
+    assert!(
+        text.contains("— profile dev") && text.contains("[x] web"),
+        "{text}"
+    );
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("profile dev: 1 app(s), dev run"),
+        "{:?}",
+        ws.borrow().notice
+    );
+    // d on the row asks, then deletes.
+    assert!(matches!(v.on_key(key('d')), KeyOutcome::Overlay(_)));
+    v.on_msg(&Msg::Confirm(ConfirmId::DeleteProfile("dev".into()), true));
+    assert!(ws.borrow().db.list_profiles().unwrap().is_empty());
+    let text = frame(&mut v, 120, 30);
+    assert!(!text.contains("dev             "), "{text}");
+}
+
+#[test]
+fn a_story_with_text_is_picked_up_in_the_chat() {
+    use issei::{
+        model::StoryState,
+        tui::views::{AGENT, agent::AgentView},
+        work::session::Stage,
+    };
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut tab = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(StoryView::new(ws.clone(), bus.sender())),
+        true,
+    );
+    let mut agent = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(AgentView::new(ws.clone(), bus.sender())),
+        false,
+    );
+    let both = |bus: &EventBus<Msg>, a: &mut dyn View<Msg>, b: &mut dyn View<Msg>| {
+        while let Some(ev) = bus.try_recv() {
+            if let UiEvent::App(m) = ev {
+                a.on_msg(&m);
+                b.on_msg(&m);
+            }
+        }
+    };
+    // A story written by hand: once its text is saved it is picked up.
+    tab.on_key(key('n'));
+    tab.on_msg(&Msg::Prompt(PromptId::NewStoryKey, Some("PAY-3".into())));
+    let _ = tab.take_suspend();
+    let sid = ws
+        .borrow()
+        .db
+        .get_story("PAY-3")
+        .unwrap()
+        .unwrap()
+        .id
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let text = tmp.path().join("story.txt");
+    std::fs::write(&text, "# PAY-3\nRefunds\n\nMoney back.\n").unwrap();
+    tab.on_msg(&Msg::StoryEdited {
+        story_id: sid,
+        path: text,
+        error: None,
+    });
+    both(&bus, &mut tab, &mut agent);
+    assert!(agent.captures_input(), "the chat is ready to type");
+    assert_eq!(agent.take_goto(), Some(AGENT));
+    assert!(
+        ws.borrow()
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.story_id == sid && a.stage == Stage::Intake)
+    );
+    let screen = frame(&mut agent, 120, 30);
+    assert!(screen.contains("picking up PAY-3"), "{screen}");
+    assert!(screen.contains("Which repos"), "{screen}");
+    // A stored project by name.
+    type_str(&mut agent, "node-single");
+    agent.on_key(code(KeyCode::Enter));
+    both(&bus, &mut tab, &mut agent);
+    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
+    assert_eq!(story.repos.len(), 1);
+    assert_eq!(story.repos[0].slug, "node-single");
+    let screen = frame(&mut agent, 120, 30);
+    assert!(screen.contains("node-single ✓"), "{screen}");
+    // A directory issei does not know: scanned and stored, then added.
+    copy_dir(&fixture("node-single"), &tmp.path().join("other-api"));
+    let other = tmp.path().join("other-api").canonicalize().unwrap();
+    type_str(&mut agent, &other.display().to_string());
+    agent.on_key(code(KeyCode::Enter));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        both(&bus, &mut tab, &mut agent);
+        let n = ws
+            .borrow()
+            .db
+            .get_story("PAY-3")
+            .unwrap()
+            .unwrap()
+            .repos
+            .len();
+        if n == 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "scan never came back");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ws.borrow().projects.iter().any(|p| p.root == other));
+    let screen = frame(&mut agent, 120, 30);
+    assert!(screen.contains("added to your projects"), "{screen}");
+    // Something that is neither: an instruction, kept with the story.
+    type_str(&mut agent, "keep the schema as it is");
+    agent.on_key(code(KeyCode::Enter));
+    both(&bus, &mut tab, &mut agent);
+    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
+    assert_eq!(story.notes.trim(), "keep the schema as it is");
+    assert_eq!(story.state, StoryState::New);
+    ws.borrow_mut().wside.focus = false;
+    let screen = frame(&mut tab, 120, 30);
+    assert!(screen.contains("Your instructions"), "{screen}");
+    // A bad path is said so, in the chat.
+    type_str(&mut agent, "/nonexistent/dir");
+    agent.on_key(code(KeyCode::Enter));
+    let screen = frame(&mut agent, 120, 30);
+    assert!(screen.contains("is not a directory"), "{screen}");
+    // An empty line: the repos go on their branches, which needs the
+    // engine (none in tests), so the chat stays in intake and says why.
+    agent.on_key(code(KeyCode::Enter));
+    assert!(
+        ws.borrow().notice.as_deref().unwrap().contains("no engine"),
+        "{:?}",
+        ws.borrow().notice
+    );
+    assert!(
+        ws.borrow()
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.stage == Stage::Intake)
+    );
+    // The transcript holds the whole exchange.
+    let turns = ws.borrow().db.list_turns(sid).unwrap();
+    assert!(turns.iter().any(|t| t.body == "node-single"), "{turns:?}");
+    assert!(turns.iter().any(|t| t.body.contains("noted")), "{turns:?}");
 }

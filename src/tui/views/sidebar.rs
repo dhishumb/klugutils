@@ -460,6 +460,10 @@ impl View<Msg> for ProjectTab {
         self.inner.take_suspend()
     }
 
+    fn take_goto(&mut self) -> Option<usize> {
+        self.inner.take_goto()
+    }
+
     fn quit_guard(&self) -> Option<String> {
         self.inner.quit_guard()
     }

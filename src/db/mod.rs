@@ -8,6 +8,7 @@
 pub mod browse;
 mod envs;
 mod journal;
+mod profiles;
 mod projects;
 mod settings;
 mod stories;
@@ -25,7 +26,7 @@ pub use journal::{Backup, OpenRun};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -127,6 +128,19 @@ CREATE TABLE story_turns (
     story_id   INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
     role       TEXT NOT NULL,
     body       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"#,
+    // v3: what the developer told the agent while picking a story up,
+    // and run profiles (a named set of apps + env + mode).
+    r#"
+ALTER TABLE stories ADD COLUMN notes TEXT NOT NULL DEFAULT '';
+CREATE TABLE profiles (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    env        TEXT NOT NULL,
+    mode       TEXT NOT NULL,
+    apps_json  TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 "#,
@@ -357,6 +371,7 @@ mod tests {
                 "apps",
                 "env_vars",
                 "lock",
+                "profiles",
                 "projects",
                 "run_backups",
                 "runs",

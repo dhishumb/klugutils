@@ -8,6 +8,7 @@ pub mod draft_review;
 pub mod env_grid;
 pub mod launch;
 pub mod lint;
+pub mod pickup;
 pub mod project_detail;
 pub mod run;
 pub mod settings;

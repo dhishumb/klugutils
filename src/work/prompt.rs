@@ -38,6 +38,12 @@ pub fn initial(story: &Story, repos: &[StoryRepo], standards: &str, chunks: &[Ch
         out.push_str(story.description.trim());
         out.push('\n');
     }
+    if !story.notes.trim().is_empty() {
+        out.push_str("\n## Instructions from the developer\n\n");
+        for l in story.notes.lines().filter(|l| !l.trim().is_empty()) {
+            out.push_str(&format!("- {}\n", l.trim()));
+        }
+    }
     out.push_str("\n## Where the code is\n\n");
     if repos.is_empty() {
         out.push_str("No repository was chosen; ask before touching files.\n");
@@ -115,6 +121,7 @@ mod tests {
         s.summary = "Add refunds".into();
         s.description = "Money back.".into();
         s.url = Some("https://j/browse/PAY-12".into());
+        s.notes = "keep the schema\nuse the retry helper\n".into();
         let repos = vec![StoryRepo {
             project_id: 1,
             slug: "api".into(),
@@ -135,6 +142,7 @@ mod tests {
             "Money back.",
             "- api — /r/api (branch `feature/pay-12-add-refunds`",
             "## Coding standards\n\n- rustfmt",
+            "## Instructions from the developer\n\n- keep the schema\n- use the retry helper\n",
             "### src/x.rs:1-9",
             "never switch branches",
         ] {
@@ -157,6 +165,7 @@ mod tests {
         assert!(bare.contains("(no description)"));
         assert!(bare.contains("No repository was chosen"));
         assert!(!bare.contains("Coding standards"));
+        assert!(!bare.contains("Instructions"));
     }
 
     #[test]

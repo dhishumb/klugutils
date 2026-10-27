@@ -1,6 +1,8 @@
 //! The launch picker (the Run tab before a run): the apps of every
 //! project in one list, env, mode; pre-flight; start. Apps from several
-//! projects start as one set and go down as one.
+//! projects start as one set and go down as one. A checked set with
+//! its env and mode can be saved as a run profile (`p`), listed above
+//! the projects: Space or Enter on one loads it, `d` deletes it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,13 +17,13 @@ use ratatui::{
 
 use crate::{
     launch::{LaunchPlan, RunState, plan, ports, preflight},
-    model::{DebugKind, EnvName, Mode, Project},
+    model::{DebugKind, EnvName, Mode, Profile, Project},
     tui::{
         app::{KeyOutcome, View},
         event::UiSender,
-        msg::Msg,
+        msg::{ConfirmId, Msg, PromptId},
         theme::Theme,
-        widgets::plain,
+        widgets::{Confirm, Prompt, plain},
         workspace::Shared,
     },
 };
@@ -29,19 +31,26 @@ use crate::{
 use super::{Nav, empty_hint, nav, step, with_notice};
 
 /// One row of the picker: the env and the mode first (Space cycles
-/// them), then every project with its apps (Space checks them).
+/// them), the saved profiles (Space loads one), then every project
+/// with its apps (Space checks them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Env,
     Mode,
+    Profile(usize),
     Project(usize),
     App(usize, usize),
 }
 
 pub struct LaunchView {
     ws: Shared,
-    #[allow(dead_code)]
     tx: UiSender<Msg>,
+    /// The saved run profiles, read from the store on the first render
+    /// and after every change.
+    profiles: Vec<Profile>,
+    profiles_loaded: bool,
+    /// The profile the checked set came from, until it is changed.
+    loaded: Option<String>,
     /// `(project slug, app id)` pairs that are checked; keyed, so a
     /// reload or a rename does not lose them.
     selected: HashSet<(String, String)>,
@@ -60,6 +69,9 @@ impl LaunchView {
         Self {
             ws,
             tx,
+            profiles: Vec::new(),
+            profiles_loaded: false,
+            loaded: None,
             selected: HashSet::new(),
             seeded: false,
             followed: None,
@@ -70,10 +82,12 @@ impl LaunchView {
         }
     }
 
-    /// Env, mode, then every project with its apps, top to bottom.
+    /// Env, mode, the profiles, then every project with its apps, top
+    /// to bottom.
     fn rows(&self) -> Vec<Row> {
         let ws = self.ws.borrow();
         let mut rows = vec![Row::Env, Row::Mode];
+        rows.extend((0..self.profiles.len()).map(Row::Profile));
         for (pi, p) in ws.projects.iter().enumerate() {
             rows.push(Row::Project(pi));
             rows.extend((0..p.apps.len()).map(|ai| Row::App(pi, ai)));
@@ -84,6 +98,10 @@ impl LaunchView {
     /// Seed the selection once, and follow the sidebar's project with
     /// the cursor.
     fn sync(&mut self) {
+        if !self.profiles_loaded {
+            self.profiles_loaded = true;
+            self.profiles = self.ws.borrow().db.list_profiles().unwrap_or_default();
+        }
         let ws = self.ws.borrow();
         let Some(p) = ws.project() else {
             return;
@@ -148,6 +166,7 @@ impl LaunchView {
                 drop(ws);
                 let on = self.is_on(&p, ai);
                 self.set(&p, ai, !on);
+                self.loaded = None;
             }
             Row::Project(pi) => {
                 let p = ws.projects[pi].clone();
@@ -156,9 +175,106 @@ impl LaunchView {
                 for ai in 0..p.apps.len() {
                     self.set(&p, ai, !all);
                 }
+                self.loaded = None;
+            }
+            Row::Profile(i) => {
+                drop(ws);
+                self.load_profile(i);
             }
         }
         self.checked = None;
+    }
+
+    /// Check exactly the profile's apps and take its env and mode;
+    /// apps that are gone are named.
+    fn load_profile(&mut self, i: usize) {
+        let Some(p) = self.profiles.get(i).cloned() else {
+            return;
+        };
+        let mut ws = self.ws.borrow_mut();
+        self.selected.clear();
+        let mut missing = Vec::new();
+        for (slug, app) in &p.apps {
+            let found = ws
+                .projects
+                .iter()
+                .any(|pr| &pr.slug == slug && pr.apps.iter().any(|a| &a.app_id == app));
+            if found {
+                self.selected.insert((slug.clone(), app.clone()));
+            } else {
+                missing.push(format!("{slug}/{app}"));
+            }
+        }
+        self.env = p.env;
+        self.mode = p.mode;
+        self.checked = None;
+        self.loaded = Some(p.name.clone());
+        if missing.is_empty() {
+            ws.notice(format!(
+                "profile {}: {} app(s), {} {} — Enter pre-flights, then starts",
+                p.name,
+                self.selected.len(),
+                p.env,
+                p.mode
+            ));
+        } else {
+            ws.notice(format!(
+                "profile {}: {} of {} apps found; missing {}",
+                p.name,
+                self.selected.len(),
+                p.apps.len(),
+                missing.join(", ")
+            ));
+        }
+    }
+
+    /// `p`: ask for a name, then save the checked set under it.
+    fn save_profile_prompt(&self) -> KeyOutcome<Msg> {
+        if self.selection().is_empty() {
+            self.ws
+                .borrow_mut()
+                .error("no apps checked (Space checks one, or a whole project)");
+            return KeyOutcome::Consumed;
+        }
+        let tx = self.tx.clone();
+        let seed = self.loaded.clone().unwrap_or_default();
+        KeyOutcome::Overlay(Box::new(
+            Prompt::new("save the checked set as a profile: name", &seed, tx, |v| {
+                Some(Msg::Prompt(PromptId::ProfileName, v))
+            })
+            .hint("same name = replaced; Space on a profile row loads it, d deletes it"),
+        ))
+    }
+
+    fn save_profile(&mut self, name: &str) {
+        let apps: Vec<(String, String)> = self
+            .selection()
+            .into_iter()
+            .flat_map(|(p, ids)| ids.into_iter().map(move |id| (p.slug.clone(), id)))
+            .collect();
+        let mut profile = Profile {
+            id: None,
+            name: name.trim().to_string(),
+            env: self.env,
+            mode: self.mode,
+            apps,
+            created_at: String::new(),
+        };
+        let mut ws = self.ws.borrow_mut();
+        match ws.db.save_profile(&mut profile) {
+            Ok(()) => {
+                ws.notice(format!(
+                    "profile {} saved: {} app(s), {} {}",
+                    profile.name,
+                    profile.apps.len(),
+                    profile.env,
+                    profile.mode
+                ));
+                self.loaded = Some(profile.name);
+                self.profiles_loaded = false;
+            }
+            Err(e) => ws.error(e.to_string()),
+        }
     }
 
     /// The checked apps per project, in project order (projects with
@@ -311,10 +427,12 @@ impl View<Msg> for LaunchView {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("Space", "check / cycle"),
+            ("Space", "check / cycle / load profile"),
             ("a", "all / none"),
             ("Enter", "pre-flight, then start"),
             ("!", "start despite warnings"),
+            ("p", "save as profile"),
+            ("d", "delete profile"),
             ("w", "write launch.json"),
         ]
     }
@@ -356,6 +474,31 @@ impl View<Msg> for LaunchView {
                         Style::default().fg(theme.muted),
                     ),
                 ])),
+                Row::Profile(i) => {
+                    let p = &self.profiles[i];
+                    let on = self.loaded.as_deref() == Some(p.name.as_str());
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            if on { "▸ " } else { "  " },
+                            Style::default().fg(theme.accent),
+                        ),
+                        Span::styled(
+                            format!("{:<16}", crate::tui::text::truncate(&p.name, 16)),
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                "{:<6}{:<6}{} app(s)",
+                                p.env.to_string(),
+                                p.mode.to_string(),
+                                p.apps.len()
+                            ),
+                            Style::default().fg(theme.muted),
+                        ),
+                    ]))
+                }
                 Row::Project(pi) => {
                     let p = &ws.projects[pi];
                     let on = (0..p.apps.len()).filter(|ai| self.is_on(p, *ai)).count();
@@ -419,7 +562,13 @@ impl View<Msg> for LaunchView {
                 .highlight_style(Style::default().bg(theme.selection))
                 .block(
                     Block::bordered()
-                        .title(" pick apps ")
+                        .title(match &self.loaded {
+                            Some(n) => format!(" pick apps — profile {n} "),
+                            None if self.profiles.is_empty() => {
+                                " pick apps (p saves the set as a profile) ".to_string()
+                            }
+                            None => " pick apps ".to_string(),
+                        })
                         .border_style(Style::default().fg(theme.muted)),
                 ),
             left,
@@ -560,12 +709,35 @@ impl View<Msg> for LaunchView {
                 } else {
                     self.selected.extend(all);
                 }
+                self.loaded = None;
                 self.checked = None;
             }
             KeyCode::Enter
-                if n > 0 && matches!(rows[self.cursor.min(n - 1)], Row::Env | Row::Mode) =>
+                if n > 0
+                    && matches!(
+                        rows[self.cursor.min(n - 1)],
+                        Row::Env | Row::Mode | Row::Profile(_)
+                    ) =>
             {
                 self.toggle_row(rows[self.cursor.min(n - 1)]);
+            }
+            KeyCode::Char('p') => return self.save_profile_prompt(),
+            KeyCode::Char('d') if n > 0 => {
+                let Row::Profile(i) = rows[self.cursor.min(n - 1)] else {
+                    self.ws
+                        .borrow_mut()
+                        .notice("d deletes a profile: move onto one first");
+                    return KeyOutcome::Consumed;
+                };
+                let name = self.profiles[i].name.clone();
+                let tx = self.tx.clone();
+                return KeyOutcome::Overlay(Box::new(Confirm::new(
+                    "delete profile",
+                    format!("Delete the run profile `{name}`? The apps and projects stay."),
+                    true,
+                    tx,
+                    move |yes| Some(Msg::Confirm(ConfirmId::DeleteProfile(name.clone()), yes)),
+                )));
             }
             KeyCode::Enter => {
                 if self
@@ -590,10 +762,35 @@ impl View<Msg> for LaunchView {
     }
 
     fn on_msg(&mut self, msg: &Msg) -> bool {
-        if matches!(msg, Msg::Reload) {
-            self.checked = None;
-            return true;
+        match msg {
+            Msg::Reload => {
+                self.checked = None;
+                self.profiles_loaded = false;
+                true
+            }
+            Msg::Prompt(PromptId::ProfileName, Some(name)) if !name.trim().is_empty() => {
+                self.save_profile(name);
+                true
+            }
+            Msg::Confirm(ConfirmId::DeleteProfile(name), true) => {
+                {
+                    let mut ws = self.ws.borrow_mut();
+                    match ws.db.delete_profile(name) {
+                        Ok(true) => ws.notice(format!("profile {name} deleted")),
+                        Ok(false) => ws.notice(format!("no profile {name}")),
+                        Err(e) => ws.error(e.to_string()),
+                    }
+                }
+                if self.loaded.as_deref() == Some(name.as_str()) {
+                    self.loaded = None;
+                }
+                self.profiles.retain(|p| &p.name != name);
+                self.profiles_loaded = false;
+                let n = self.rows().len();
+                self.cursor = self.cursor.min(n.saturating_sub(1));
+                true
+            }
+            _ => false,
         }
-        false
     }
 }

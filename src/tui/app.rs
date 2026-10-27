@@ -183,6 +183,13 @@ pub trait View<M> {
     fn take_suspend(&mut self) -> Option<SuspendJob<M>> {
         None
     }
+
+    /// A tab a message handler wants shown (where no
+    /// [`KeyOutcome::Goto`] can carry it). Asked after every `on_msg` /
+    /// `poll`, like [`View::take_overlay`]. (issei addition.)
+    fn take_goto(&mut self) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,10 +458,12 @@ impl<M: Send + 'static> App<M> {
         draw
     }
 
-    /// Open any overlay a view asked for through [`View::take_overlay`].
+    /// Open any overlay a view asked for through [`View::take_overlay`]
+    /// (and run a job or switch tabs it asked for the same way).
     fn collect_overlays(&mut self) -> bool {
         let mut opened = false;
         let mut new = Vec::new();
+        let mut goto = None;
         for v in &mut self.views {
             if let Some(o) = v.take_overlay() {
                 new.push(o);
@@ -465,6 +474,13 @@ impl<M: Send + 'static> App<M> {
                 self.suspend = Some(job);
                 opened = true;
             }
+            if let Some(i) = v.take_goto() {
+                goto = Some(i);
+            }
+        }
+        if let Some(i) = goto {
+            self.select(i);
+            opened = true;
         }
         for o in &mut self.overlays {
             if let Some(n) = o.view.take_overlay() {
