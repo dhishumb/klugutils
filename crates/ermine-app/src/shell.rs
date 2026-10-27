@@ -563,6 +563,10 @@ pub struct Shell {
     rpc_conns: HashMap<u64, rpc::RpcConn>,
     /// Message capture stack: `command.run` collects what a command says.
     rpc_capture: Vec<Vec<(String, String)>>,
+    /// Remote invocations sent while the current `command.run` ran: `(conn, request id)`.
+    rpc_inflight: Vec<(u64, u64)>,
+    /// `command.run` requests waiting for remote commands to answer.
+    rpc_waiters: Vec<rpc::RpcWaiter>,
     /// Id of the active window (`tab-give`, `:tabs` page); `others` holds the rest.
     win_id: u32,
     next_win_id: u32,
@@ -627,6 +631,8 @@ impl Shell {
             spawn_output: None,
             rpc_conns: HashMap::new(),
             rpc_capture: Vec::new(),
+            rpc_inflight: Vec::new(),
+            rpc_waiters: Vec::new(),
             greasemonkey: None,
             user_css: None,
             win_id: 1,
@@ -1006,6 +1012,7 @@ impl Shell {
             for cmd in commands {
                 self.run_command_line(&cmd[1..], None);
             }
+            self.run_startup_scripts();
         }
     }
 
@@ -1727,6 +1734,9 @@ impl Shell {
     }
 
     fn execute(&mut self, inv: Invocation) {
+        if let Some(tag) = self.core.registry.get(&inv.name).and_then(|s| s.remote.clone()) {
+            return self.rpc_invoke_remote(&inv, &tag);
+        }
         let args = &inv.args;
         let count = inv.count;
         let n = count.unwrap_or(1) as i64;

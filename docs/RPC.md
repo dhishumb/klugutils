@@ -59,6 +59,10 @@ another window makes that window the active one.
 | `page.text` / `page.html` / `page.selection` | tab | string |
 | `message.show` | `text`, `level?` (`info`, `warning`, `error`) | `null` |
 | `prompt.ask` | `kind` (`yesno`, `text`, `alert`), `title`, `default?` | `{answer}` once answered; `-32002` when dismissed |
+| `command.register` | `name`, `desc?`, `args?: [{name, kind?, short?, desc?, choices?}]` (`kind`: `positional` default, `optional`, `vararg`, `flag`, `option`), `count?`, `modes?`, `maxsplit?` | `{name}`; the command exists until the connection closes; built-in names are refused |
+| `command.unregister` | `name` | `{name}` |
+| `keys.bind` | `key`, `command` (a command line), `mode?` (`normal`) | `{key, mode, command}`; session-only, removed when the connection closes |
+| `keys.unbind` | `key`, `mode?` | `{key, mode}` |
 | `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event) | `null` |
 | `events.unsubscribe` | | `null` |
 | `window.list` | | `[{id, active, private, tabs, current}]` |
@@ -66,6 +70,38 @@ another window makes that window the active one.
 | `quit` | | `null` |
 
 A `tab` is `{index, id, window, url, title, loading, pinned, current, private}`.
+
+## Remote commands
+
+After `command.register`, typing `:name args` (or a key bound to it, or `command.run`)
+makes the browser parse the arguments against the registered spec and send the client a
+request:
+
+```
+{"jsonrpc":"2.0","id":3,"method":"command.invoke","params":{"name":"hello",
+ "args":["world"],"flags":{"loud":true},"raw_args":["world","-l"],"count":null,"tab":{...}}}
+```
+
+`flags` holds `true` for a flag and the string for an option. The client answers
+`{"result":{"messages":[{level,text}]}}` (shown in the statusbar) or an error (shown as an
+error). A `command.run` whose command line invoked remote commands waits for their
+answers and returns everything they said, so `ermine-cli :hello world` prints the reply.
+
+## Startup scripts
+
+`startup = ["python3 ~/.ermine/config.py", "node ~/.ermine/config.js"]` in `config.toml`
+runs each entry once the first tab exists, with `ERMINE_RPC_SOCKET` and `ERMINE_DIR` in
+the environment. Any executable works; the SDKs find the socket from that variable. A
+script that keeps running keeps its commands and bindings alive; stdout lines show as
+messages, stderr lines as errors, and a non-zero exit is reported.
+
+## SDKs
+
+- Rust: the `ermine-rpc` crate (`Client::connect()?`, `call`, `run`, `next_message`).
+- Python: `sdks/python/ermine.py` (standard library only; `ermine.connect()`, decorators
+  `@e.command(...)`, `@e.on("tab.url")`, `e.bind(...)`, `e.wait()`).
+- Node: `sdks/node` (`await connect()`, `e.command(...)`, `e.on("tab.url", ...)`,
+  `await e.bind(...)`, `await e.wait()`).
 
 Asynchronous methods (`js.eval`, `page.*`, `prompt.ask`) answer when the value arrives;
 other requests on the same connection are not blocked.

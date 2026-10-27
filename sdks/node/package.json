@@ -1,0 +1,10 @@
+{
+  "name": "ermine-sdk",
+  "version": "0.16.0",
+  "description": "Node SDK for the Ermine browser's RPC socket",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "GPL-3.0-or-later",
+  "engines": { "node": ">=18" },
+  "files": ["index.js", "index.d.ts", "README.md"]
+}

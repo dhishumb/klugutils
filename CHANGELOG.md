@@ -8,6 +8,39 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-10-27
+
+Scripts can add commands and bindings; Python and Node SDKs; startup scripts. Milestone 3
+phase H.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.16.0 &&
+./scripts/install.sh --upgrade` from source. `startup = [...]` in `config.toml`, reserved
+since 0.3.0, now runs.
+
+### Added
+
+- **Remote commands** (`command.register`): a script declares a command with qutebrowser-
+  style arguments (positional, optional, vararg, flags, options with values, choices, a
+  count), the browser parses `:name args` against it and forwards the invocation
+  (`command.invoke`), and the script's reply shows in the statusbar. The command completes
+  like a built-in one and is listed in `:help`. `command.run` (and so `ermine-cli :name`)
+  waits for the script's answer and returns it. Built-in names cannot be taken over; a
+  script's commands vanish when it disconnects.
+- **Bindings to scripts** (`keys.bind`/`keys.unbind`): session-only bindings in any mode,
+  removed when the script goes away; never written to `autoconfig.toml`.
+- **Startup scripts**: `startup = ["python3 ~/.ermine/config.py"]` runs each entry once
+  the first tab exists, with `ERMINE_RPC_SOCKET` and `ERMINE_DIR` in the environment; any
+  executable works. Stdout lines show as messages, stderr as errors, non-zero exits are
+  reported.
+- **Python SDK** (`sdks/python/ermine.py`, standard library only): `connect()`, `run`,
+  `eval`, `tabs`, `open`, `get`/`set`, `message`, `ask`, `@e.command(...)`,
+  `@e.on("tab.url")`, `e.bind(...)`, `e.wait()`. Handlers run on a worker thread, so they
+  may call back into the browser.
+- **Node SDK** (`sdks/node`, no dependencies, with TypeScript types): the same API with
+  promises and an `EventEmitter` (`e.on("tab.url", ...)` subscribes on first use).
+
 ## [0.15.0] — 2026-10-27
 
 RPC socket, `ermine-cli` and one instance per profile. Milestone 3 phase G.

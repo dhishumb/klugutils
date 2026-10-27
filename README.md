@@ -8,7 +8,7 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.15.0, milestones 1 (core browsing) and 2 (qutebrowser parity) complete, milestone 3 (RPC and SDKs) started with the RPC socket and `ermine-cli`: hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode.. Next: the Python and Node SDKs, remote commands and startup scripts. qutebrowser's key model, modes, command parser,
+Status: 0.16.0, milestones 1 (core browsing) and 2 (qutebrowser parity) complete, milestone 3 (RPC and SDKs) nearly done: RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode.. Next: example scripts, then milestone 4 (SSO). qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -33,7 +33,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.15.0
+VERSION=0.16.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -53,7 +53,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.15.0
+ermine --version    # -> ermine 0.16.0
 ermine              # or: open -a Ermine
 ```
 
@@ -65,7 +65,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.15.0
+git checkout v0.16.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
@@ -127,8 +127,24 @@ ermine-cli set tabs.position bottom -t      # settings
 ermine-cli events tab.* command             # stream events
 ```
 
-The `ermine-rpc` crate is the Rust SDK (`Client::connect()?.run(":open x")`); Python and
-Node SDKs follow in the next release.
+Scripts can add commands and bindings, in Python (`sdks/python`, standard library only),
+Node (`sdks/node`) or Rust (the `ermine-rpc` crate):
+
+```python
+import ermine
+e = ermine.connect()
+
+@e.command("hello", args=["name"])
+def hello(inv):
+    return f"hello {inv.args[0]}"            # :hello world shows it in the statusbar
+
+e.bind(",h", "hello you")                    # session-only binding
+e.wait()
+```
+
+`startup = ["python3 ~/.ermine/config.py"]` in `config.toml` runs such scripts when
+Ermine starts (any executable; the socket is in `ERMINE_RPC_SOCKET`). Commands and
+bindings a script registered disappear when it exits.
 
 ## Configuration
 
@@ -184,6 +200,7 @@ name or a value is refused with the allowed values.
 - `crates/ermine-app`: the browser: CEF bootstrap, winit loop, egui chrome, command execution.
 - `crates/ermine-rpc`: the RPC protocol, socket rule and blocking client (the Rust SDK).
 - `crates/ermine-cli`: `ermine-cli`, the command-line client.
+- `sdks/python`, `sdks/node`: the Python and Node SDKs (no dependencies).
 - `crates/xtask`: `cargo xtask bundle [--release]`.
 - `scripts/`: `install.sh`, `release.sh`. `docs/RELEASING.md` is the release ritual.
 - `tools/testserver`: local HTTP/TLS server for the SSO request hooks.

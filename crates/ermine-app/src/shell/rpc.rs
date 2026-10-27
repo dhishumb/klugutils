@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::rpc::Responder;
+use ermine_core::command::{ArgSpec, CommandSpec};
 use ermine_rpc::{
     ERR_COMMAND, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NOT_READY,
     ERR_CANCELLED, ERR_NO_SUCH_TAB, PROTOCOL_VERSION, Request, Response, RpcError,
@@ -15,6 +16,94 @@ pub struct RpcConn {
     subscribed: bool,
     /// Event types wanted; empty = all. `tab.*` matches every `tab.` event.
     types: Vec<String>,
+    /// Commands this connection registered (`command.register`); gone with it.
+    commands: Vec<String>,
+    /// `(mode, key)` bound by this connection (`keys.bind`); unbound with it.
+    binds: Vec<(String, String)>,
+    /// Ids of the requests we sent to the client, with the command they invoked.
+    next_req: u64,
+    pending: HashMap<u64, String>,
+}
+
+/// A `command.run` whose command line invoked remote commands: answered once every
+/// script replied (or went away), with everything that was said.
+pub struct RpcWaiter {
+    responder: Responder,
+    remaining: Vec<(u64, u64)>,
+    messages: Vec<(String, String)>,
+}
+
+/// The `remote` tag of a command registered by connection `conn`.
+fn remote_tag(conn: u64) -> String {
+    format!("rpc:{conn}")
+}
+
+/// Build a command spec from `command.register` params:
+/// `{name, desc?, args?: [{name, kind?, short?, desc?, choices?}], maxsplit?, count?, modes?}`
+/// where `kind` is `positional` (default), `optional`, `vararg`, `flag` or `option`.
+fn spec_from_json(p: &Map<String, Json>, conn: u64) -> Result<CommandSpec, RpcError> {
+    let name = str_of(p, "name").ok_or_else(|| invalid("name required"))?;
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(invalid(&format!(
+            "command name {name:?}: use lowercase letters, digits, - and _"
+        )));
+    }
+    let mut spec = CommandSpec::new(&name, &str_of(p, "desc").unwrap_or_default());
+    if let Some(args) = p.get("args").and_then(|a| a.as_array()) {
+        for a in args {
+            let a = a.as_object().ok_or_else(|| invalid("args: expected objects"))?;
+            let aname = str_of(a, "name").ok_or_else(|| invalid("args: name required"))?;
+            let desc = str_of(a, "desc").unwrap_or_default();
+            let short = str_of(a, "short").and_then(|s| s.chars().next());
+            let mut arg = match str_of(a, "kind").as_deref().unwrap_or("positional") {
+                "positional" => ArgSpec::positional(&aname, &desc),
+                "optional" => ArgSpec::optional(&aname, &desc),
+                "vararg" => ArgSpec::vararg(&aname, &desc, true),
+                "flag" => {
+                    let mut f = ArgSpec::option(&aname, None, &desc);
+                    f.kind = ermine_core::command::ArgKind::Flag {
+                        short,
+                        takes_value: false,
+                        default: None,
+                    };
+                    f
+                }
+                "option" => ArgSpec::option(&aname, short, &desc),
+                other => return Err(invalid(&format!("args: unknown kind {other}"))),
+            };
+            if let Some(choices) = a.get("choices").and_then(|c| c.as_array()) {
+                arg.choices = Some(
+                    choices
+                        .iter()
+                        .filter_map(|c| c.as_str().map(str::to_string))
+                        .collect(),
+                );
+            }
+            spec = spec.arg(arg);
+        }
+    }
+    if let Some(n) = p.get("maxsplit").and_then(|v| v.as_u64()) {
+        spec = spec.maxsplit(n as usize);
+    }
+    if bool_of(p, "count") {
+        spec = spec.count();
+    }
+    if let Some(modes) = p.get("modes").and_then(|m| m.as_array()) {
+        let mut list = Vec::new();
+        for m in modes {
+            let m = m.as_str().unwrap_or("");
+            list.push(
+                KeyMode::from_name(m).ok_or_else(|| invalid(&format!("modes: unknown mode {m}")))?,
+            );
+        }
+        spec = spec.modes(&list);
+    }
+    spec.remote = Some(remote_tag(conn));
+    Ok(spec)
 }
 
 impl RpcConn {
@@ -83,12 +172,171 @@ impl Shell {
     }
 
     pub fn rpc_disconnected(&mut self, conn: u64) {
-        self.rpc_conns.remove(&conn);
+        let Some(c) = self.rpc_conns.remove(&conn) else {
+            return;
+        };
+        for name in &c.commands {
+            self.core.registry.unregister(name);
+        }
+        for (id, name) in &c.pending {
+            self.rpc_remote_answered(
+                conn,
+                *id,
+                vec![("error".into(), format!("{name}: the script that registered it is gone"))],
+            );
+        }
+        for (mode, key) in &c.binds {
+            self.core.config.bind(mode, key, None, Scope::Temp);
+        }
+        if !c.commands.is_empty() || !c.binds.is_empty() {
+            tracing::info!(
+                conn,
+                commands = c.commands.len(),
+                binds = c.binds.len(),
+                "rpc client gone: its commands and bindings removed"
+            );
+            self.core.apply_config();
+        }
     }
 
-    /// A client answered a request of ours (remote commands, phase H).
+    /// A client answered a `command.invoke` of ours: show what it said.
     pub fn rpc_response(&mut self, conn: u64, resp: Response) {
-        tracing::debug!(conn, ?resp.id, "rpc response from client ignored");
+        let id = resp.id.as_u64().unwrap_or(0);
+        let name = self
+            .rpc_conns
+            .get_mut(&conn)
+            .and_then(|c| c.pending.remove(&id))
+            .unwrap_or_else(|| "remote command".into());
+        let messages: Vec<(String, String)> = match resp.into_result() {
+            Ok(v) => ermine_rpc::messages_of(&v)
+                .into_iter()
+                .map(|m| (m.level, m.text))
+                .collect(),
+            Err(e) => vec![("error".into(), format!("{name}: {}", e.message))],
+        };
+        for (level, text) in &messages {
+            match level.as_str() {
+                "info" => self.info(text.clone()),
+                _ => self.error(text.clone()),
+            }
+        }
+        self.rpc_remote_answered(conn, id, messages);
+    }
+
+    /// A remote invocation finished: feed the waiting `command.run`, if any.
+    fn rpc_remote_answered(&mut self, conn: u64, id: u64, messages: Vec<(String, String)>) {
+        let mut done = Vec::new();
+        for (i, w) in self.rpc_waiters.iter_mut().enumerate() {
+            if w.remaining.contains(&(conn, id)) {
+                w.remaining.retain(|r| *r != (conn, id));
+                w.messages.extend(messages.iter().cloned());
+                if w.remaining.is_empty() {
+                    done.push(i);
+                }
+            }
+        }
+        for i in done.into_iter().rev() {
+            let w = self.rpc_waiters.remove(i);
+            let result = json!({"messages": messages_json(&w.messages)});
+            match w.messages.iter().find(|(level, _)| level == "error") {
+                Some((_, text)) => w
+                    .responder
+                    .err(RpcError::new(ERR_COMMAND, text.clone()).with_data(result)),
+                None => w.responder.ok(result),
+            }
+        }
+    }
+
+    /// Forward an invocation of a remote command to the script that registered it.
+    pub(super) fn rpc_invoke_remote(&mut self, inv: &Invocation, tag: &str) {
+        let conn: u64 = tag.strip_prefix("rpc:").and_then(|c| c.parse().ok()).unwrap_or(0);
+        let Some(c) = self.rpc_conns.get_mut(&conn) else {
+            self.core.registry.unregister(&inv.name);
+            return self.error(format!(
+                "{}: the script that registered it is gone",
+                inv.name
+            ));
+        };
+        c.next_req += 1;
+        let id = c.next_req;
+        c.pending.insert(id, inv.name.clone());
+        self.rpc_inflight.push((conn, id));
+        let flags: Map<String, Json> = inv
+            .args
+            .flags
+            .iter()
+            .map(|(k, v)| {
+                let v = match v {
+                    ermine_core::command::FlagValue::Set => Json::Bool(true),
+                    ermine_core::command::FlagValue::Value(s) => Json::String(s.clone()),
+                };
+                (k.clone(), v)
+            })
+            .collect();
+        let tab = self.rpc_current_tab();
+        let req = Request::new(
+            id,
+            "command.invoke",
+            json!({
+                "name": inv.name,
+                "args": inv.args.positional,
+                "flags": flags,
+                "raw_args": inv.raw_args,
+                "count": inv.count,
+                "tab": tab,
+            }),
+        );
+        if !crate::rpc::send_to(conn, ermine_rpc::line(&req)) {
+            self.rpc_disconnected(conn);
+            self.error(format!("{}: the script that registered it is gone", inv.name));
+        }
+    }
+
+    /// `startup = [...]` from config.toml: run each entry with the socket in its
+    /// environment once the first tab exists.
+    pub(super) fn run_startup_scripts(&mut self) {
+        let entries = self.core.config.startup.clone();
+        if entries.is_empty() {
+            return;
+        }
+        let socket = crate::rpc::socket().map(|p| p.display().to_string());
+        for entry in entries {
+            let mut parts = ermine_core::split::split(&entry, false);
+            if parts.is_empty() {
+                continue;
+            }
+            let cmd = crate::process::expand_user(&parts.remove(0));
+            let args: Vec<String> = parts.iter().map(|a| crate::process::expand_user(a)).collect();
+            let mut env = vec![(
+                "ERMINE_DIR".to_string(),
+                crate::ermine_dir().display().to_string(),
+            )];
+            if let Some(s) = &socket {
+                env.push(("ERMINE_RPC_SOCKET".to_string(), s.clone()));
+            }
+            let label = entry.clone();
+            tracing::info!("startup: {entry}");
+            if let Err(e) = crate::process::start(crate::process::Spec {
+                what: "startup script",
+                cmd,
+                args,
+                env,
+                report: crate::process::Report {
+                    verbose: false,
+                    output_messages: true,
+                    output: false,
+                },
+                on_exit: Some(Box::new(move |s, code| {
+                    if let Some(code) = code
+                        && code != 0
+                    {
+                        s.error(format!("startup: {label} exited with status {code}"));
+                    }
+                })),
+            }) {
+                self.error(format!("startup: {entry}: {e}"));
+            }
+        }
     }
 
     pub fn rpc_request(&mut self, conn: u64, req: Request, mut responder: Option<Responder>) {
@@ -293,7 +541,20 @@ impl Shell {
                 if !self.cef_ready || self.tabs.is_empty() {
                     return Err(RpcError::new(ERR_NOT_READY, "the browser is still starting"));
                 }
+                self.rpc_inflight.clear();
                 let messages = self.rpc_captured(|s| s.run_command_line(&command, count));
+                let inflight = std::mem::take(&mut self.rpc_inflight);
+                // Remote commands answer later: hold the reply until every script did.
+                if !inflight.is_empty()
+                    && let Some(r) = responder.take()
+                {
+                    self.rpc_waiters.push(RpcWaiter {
+                        responder: r,
+                        remaining: inflight,
+                        messages,
+                    });
+                    return Ok(Json::Null);
+                }
                 let result = json!({"messages": messages_json(&messages)});
                 match messages.iter().find(|(level, _)| level == "error") {
                     Some((_, text)) => Err(RpcError::new(ERR_COMMAND, text.clone()).with_data(result)),
@@ -451,6 +712,72 @@ impl Shell {
                 };
                 self.ask(Prompt { title, kind });
                 Ok(Json::Null)
+            }
+            "command.register" => {
+                let spec = spec_from_json(&p, conn)?;
+                let name = spec.name.clone();
+                if let Some(existing) = self.core.registry.get(&name) {
+                    if existing.remote.is_none() {
+                        return Err(invalid(&format!("{name} is a built-in command")));
+                    }
+                    if existing.remote.as_deref() != Some(&remote_tag(conn)) {
+                        return Err(invalid(&format!(
+                            "{name} is registered by another script"
+                        )));
+                    }
+                }
+                self.core.registry.register(spec);
+                let c = self.rpc_conns.entry(conn).or_default();
+                if !c.commands.contains(&name) {
+                    c.commands.push(name.clone());
+                }
+                Ok(json!({"name": name}))
+            }
+            "command.unregister" => {
+                let name = str_of(&p, "name").ok_or_else(|| invalid("name required"))?;
+                let mine = self
+                    .rpc_conns
+                    .get(&conn)
+                    .is_some_and(|c| c.commands.contains(&name));
+                if !mine {
+                    return Err(invalid(&format!("{name} is not registered by this connection")));
+                }
+                self.core.registry.unregister(&name);
+                if let Some(c) = self.rpc_conns.get_mut(&conn) {
+                    c.commands.retain(|n| n != &name);
+                }
+                Ok(json!({"name": name}))
+            }
+            "keys.bind" => {
+                let key = str_of(&p, "key").ok_or_else(|| invalid("key required"))?;
+                let command = str_of(&p, "command").ok_or_else(|| invalid("command required"))?;
+                let mode = str_of(&p, "mode").unwrap_or_else(|| "normal".into());
+                KeySequence::parse(&key).map_err(|e| invalid(&format!("invalid key {key}: {e}")))?;
+                KeyMode::from_name(&mode).ok_or_else(|| invalid(&format!("unknown mode {mode}")))?;
+                let first = command.split_whitespace().next().unwrap_or("");
+                if self.core.registry.get(first).is_none()
+                    && !self.core.parser_config.aliases.contains_key(first)
+                {
+                    return Err(invalid(&format!("no such command: {first}")));
+                }
+                // Session-only (`Scope::Temp`): never written to autoconfig.toml.
+                self.core.config.bind(&mode, &key, Some(&command), Scope::Temp);
+                self.core.apply_config();
+                let c = self.rpc_conns.entry(conn).or_default();
+                if !c.binds.contains(&(mode.clone(), key.clone())) {
+                    c.binds.push((mode.clone(), key.clone()));
+                }
+                Ok(json!({"key": key, "mode": mode, "command": command}))
+            }
+            "keys.unbind" => {
+                let key = str_of(&p, "key").ok_or_else(|| invalid("key required"))?;
+                let mode = str_of(&p, "mode").unwrap_or_else(|| "normal".into());
+                self.core.config.bind(&mode, &key, None, Scope::Temp);
+                self.core.apply_config();
+                if let Some(c) = self.rpc_conns.get_mut(&conn) {
+                    c.binds.retain(|b| b != &(mode.clone(), key.clone()));
+                }
+                Ok(json!({"key": key, "mode": mode}))
             }
             "events.subscribe" => {
                 let types = list_of(&p, "types");

@@ -80,7 +80,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-rpc` — the RPC protocol (JSON-RPC 2.0 lines over a Unix socket): types,
   the socket path rule (`$ERMINE_RPC_SOCKET` or `<runtime>/ermine-<uid>/<fnv1a64 of
   ERMINE_DIR>.sock`), a blocking `Client` (the Rust SDK). `crates/ermine-cli` is the CLI.
-  `docs/RPC.md` is the method and event reference.
+  `docs/RPC.md` is the method and event reference. `sdks/python/ermine.py` and
+  `sdks/node/index.js` are the dependency-free SDKs (same socket rule, `command.invoke`
+  handling, `events.subscribe` on first listener).
 - `crates/ermine-app/src/rpc.rs` — socket listener and per-connection reader/writer
   threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
@@ -250,6 +252,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   Chromium's profile lock makes the second process fail. `ERMINE_NEW_INSTANCE=1` skips
   the hand-off. Async methods take the `Responder` out of the dispatcher and answer from
   the callback. `ermine-cli` ships inside the bundle (xtask copies it).
+- Remote commands: `CommandSpec::remote = Some("rpc:<conn>")`; `execute` forwards such
+  invocations to the client as a `command.invoke` request (`rpc_invoke_remote`) and the
+  client's response is shown by `rpc_response`. A `command.run` that triggered remote
+  invocations parks its `Responder` in `rpc_waiters` until every script answered.
+  Connections own their commands and `Scope::Temp` bindings; both go on disconnect.
+  `startup = [...]` entries run from `open_initial_tab` with `ERMINE_RPC_SOCKET` set.
 
 ## Testing by driving the real app
 
