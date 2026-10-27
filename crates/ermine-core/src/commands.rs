@@ -193,7 +193,8 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::positional(
                 "command",
                 "The command to run, with optional args.",
-            )),
+            ))
+            .maxsplit(1),
     );
     r.register(
         CommandSpec::new("cmd-repeat", "Repeat a given command.")
@@ -202,7 +203,8 @@ pub fn builtin_commands() -> CommandRegistry {
                 "command",
                 "The command to run, with optional args.",
             ))
-            .count(),
+            .count()
+            .maxsplit(1),
     );
     r.register(CommandSpec::new("cmd-repeat-last", "Repeat the last executed command.").count());
     r.register(
@@ -215,7 +217,8 @@ pub fn builtin_commands() -> CommandRegistry {
                 "command",
                 "The command to run, with optional args.",
             ))
-            .count(),
+            .count()
+            .maxsplit(1),
     );
     r.register(
         CommandSpec::new("cmd-set-text", "Preset the statusbar to some text.")

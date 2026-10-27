@@ -8,6 +8,52 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-10-27
+
+The remaining commands, and a browser that recovers: macros, readline editing on the
+command line, `fake-key`, `cmd-edit`, `click-element`, `save`, `restart`, periodic session
+autosave, renderer crash recovery. Milestone 5 phase C.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.21.0 &&
+./scripts/install.sh --upgrade` from source. `auto_save.session = true` now also writes the
+session every `auto_save.interval` milliseconds (15 s) while tabs change, not only at quit.
+
+### Added
+
+- **Readline editing on the command line**: `rl-backward-char`, `rl-forward-char`,
+  `rl-backward-word`, `rl-forward-word`, `rl-beginning-of-line`, `rl-end-of-line`,
+  `rl-delete-char`, `rl-backward-delete-char`, `rl-kill-line`, `rl-unix-line-discard`,
+  `rl-kill-word`, `rl-backward-kill-word`, `rl-unix-word-rubout`, `rl-rubout`,
+  `rl-filename-rubout`, `rl-yank`, on qutebrowser's default `Ctrl`/`Alt` keys.
+- **Macros**: `q` (`macro-record`) then a register key records every command line until the
+  next `q`; `@` (`macro-run`) replays it, with a count. Registers can be given directly
+  (`:macro-record a`, `:macro-run a`).
+- **`fake-key`**: sends a key sequence to the page as DOM keyboard events (printable keys
+  also type into the focused field); `--global` feeds it to Ermine's own bindings. The page
+  events are synthetic (`isTrusted` is false), as CEF cannot inject real key events into
+  a parented view on macOS.
+- **`cmd-edit [--run]`**: edit the command line in `editor.command`, saves apply live.
+- **`click-element id|css|position|focused [value] [--target] [--force-event]`**: a
+  synthesized mouse click on the element (so links open with user activation), or a DOM
+  `click()` with `--force-event`.
+- **`save [config|session|cookies]`**, **`restart`** (saves the session, starts a new Ermine
+  that loads it, quits), **`cmd-later`** with `XhYmZs` durations, **`cmd-repeat`**,
+  **`cmd-run-with-count`**, **`command-history-prev/next`**, **`report`** (opens the
+  issue tracker), **`config-clear [--save]`**.
+- **Renderer crash recovery**: when a tab's renderer process dies (crash, kill, out of
+  memory) the tab reloads and the statusbar says what happened.
+- **Periodic session autosave** (`auto_save.interval`), so a crash or a forced quit loses
+  at most a few seconds of tab changes.
+- A quick relaunch (or `:restart`) waits up to 8 s for the previous instance to release
+  Chromium's profile lock instead of failing to start.
+
+### Changed
+
+- Only the `debug-*` commands, `config-write-py`, `devtools-focus` and `process` remain
+  unimplemented (hidden from completion).
+
 ## [0.20.0] — 2026-10-27
 
 Tiled tabs, dwm style. Milestone 5 phase B.

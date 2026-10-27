@@ -252,10 +252,26 @@ fn detach_from_terminal() {
     }
 }
 
+/// A previous Ermine may still be shutting down (`:restart`, a quick relaunch): wait a few
+/// seconds for Chromium's profile lock to go instead of failing `cef::initialize`.
+fn wait_for_profile_unlock() {
+    let lock = ermine_dir().join("cache").join("cef").join("default").join("SingletonLock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut waited = false;
+    while lock.symlink_metadata().is_ok() && std::time::Instant::now() < deadline {
+        if !waited {
+            eprintln!("ermine: waiting for the previous instance to release the profile...");
+            waited = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn main() {
     handle_cli_flags();
     forward_to_running_instance();
     detach_from_terminal();
+    wait_for_profile_unlock();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(logbuf::Tee)

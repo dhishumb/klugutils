@@ -179,7 +179,7 @@ impl Shell {
         });
     }
 
-    fn editor_command(&self) -> Vec<String> {
+    pub(super) fn editor_command(&self) -> Vec<String> {
         self.core.config.get_str_list("editor.command")
     }
 

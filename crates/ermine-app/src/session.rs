@@ -62,8 +62,8 @@ pub fn exists(name: &str) -> bool {
     path(name).is_file()
 }
 
-pub fn save(name: &str, session: &Session) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir())?;
+/// The session as TOML text (what `save` writes, minus the header comment).
+pub fn to_text(session: &Session) -> String {
     let mut doc = toml::Table::new();
     doc.insert(
         "current".into(),
@@ -84,10 +84,15 @@ pub fn save(name: &str, session: &Session) -> std::io::Result<()> {
             .collect();
         doc.insert("windows".into(), toml::Value::Array(windows));
     }
+    toml::to_string(&doc).unwrap_or_default()
+}
+
+pub fn save(name: &str, session: &Session) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir())?;
     let text = format!(
         "# Ermine session: {} tab(s). Restore with :session-load {name}\n{}",
         session.tabs.len(),
-        toml::to_string(&doc).unwrap_or_default()
+        to_text(session)
     );
     // Write then rename so a crash never leaves a half-written session.
     let tmp = path(&format!(".{name}.tmp"));

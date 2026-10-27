@@ -64,6 +64,123 @@ pub struct PromptView {
     pub yesno: bool,
 }
 
+/// Readline-style edits of the command line (`rl-*` commands), applied by the chrome where
+/// the text cursor lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmdlineOp {
+    BackwardChar,
+    ForwardChar,
+    BackwardWord,
+    ForwardWord,
+    BeginningOfLine,
+    EndOfLine,
+    DeleteChar,
+    BackwardDeleteChar,
+    KillLine,
+    UnixLineDiscard,
+    KillWord,
+    BackwardKillWord,
+    /// Delete back to the previous whitespace (`rl-unix-word-rubout`).
+    UnixWordRubout,
+    /// Delete back to the previous `/` or whitespace (`rl-filename-rubout`).
+    FilenameRubout,
+    Yank,
+}
+
+/// Apply `op` to `text` with the cursor at char index `cursor`; text killed goes to
+/// `kill_ring`. Returns the new cursor. Position 0 holds the `:` prefix and is never
+/// crossed or deleted.
+pub fn apply_cmdline_op(text: &mut String, cursor: usize, op: CmdlineOp, kill_ring: &mut String) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let cur = cursor.min(n).max(1.min(n));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let back_word = |from: usize| {
+        let mut i = from;
+        while i > 1 && !is_word(chars[i - 1]) {
+            i -= 1;
+        }
+        while i > 1 && is_word(chars[i - 1]) {
+            i -= 1;
+        }
+        i
+    };
+    let fwd_word = |from: usize| {
+        let mut i = from;
+        while i < n && !is_word(chars[i]) {
+            i += 1;
+        }
+        while i < n && is_word(chars[i]) {
+            i += 1;
+        }
+        i
+    };
+    let mut splice = |start: usize, end: usize| {
+        let killed: String = chars[start..end].iter().collect();
+        if !killed.is_empty() {
+            *kill_ring = killed;
+        }
+        let mut out: String = chars[..start].iter().collect();
+        out.extend(chars[end..].iter());
+        *text = out;
+        start
+    };
+    match op {
+        CmdlineOp::BackwardChar => cur.saturating_sub(1).max(1.min(n)),
+        CmdlineOp::ForwardChar => (cur + 1).min(n),
+        CmdlineOp::BackwardWord => back_word(cur),
+        CmdlineOp::ForwardWord => fwd_word(cur),
+        CmdlineOp::BeginningOfLine => 1.min(n),
+        CmdlineOp::EndOfLine => n,
+        CmdlineOp::DeleteChar => {
+            if cur < n {
+                splice(cur, cur + 1)
+            } else {
+                cur
+            }
+        }
+        CmdlineOp::BackwardDeleteChar => {
+            if cur > 1 {
+                splice(cur - 1, cur)
+            } else {
+                cur
+            }
+        }
+        CmdlineOp::KillLine => splice(cur, n),
+        CmdlineOp::UnixLineDiscard => splice(1.min(n), cur),
+        CmdlineOp::KillWord => splice(cur, fwd_word(cur)),
+        CmdlineOp::BackwardKillWord => splice(back_word(cur), cur),
+        CmdlineOp::UnixWordRubout => {
+            let mut i = cur;
+            while i > 1 && chars[i - 1].is_whitespace() {
+                i -= 1;
+            }
+            while i > 1 && !chars[i - 1].is_whitespace() {
+                i -= 1;
+            }
+            splice(i, cur)
+        }
+        CmdlineOp::FilenameRubout => {
+            let mut i = cur;
+            while i > 1 && (chars[i - 1] == '/' || chars[i - 1].is_whitespace()) {
+                i -= 1;
+            }
+            while i > 1 && chars[i - 1] != '/' && !chars[i - 1].is_whitespace() {
+                i -= 1;
+            }
+            splice(i, cur)
+        }
+        CmdlineOp::Yank => {
+            let ins: Vec<char> = kill_ring.chars().collect();
+            let mut out: String = chars[..cur].iter().collect();
+            out.extend(ins.iter());
+            out.extend(chars[cur..].iter());
+            *text = out;
+            cur + ins.len()
+        }
+    }
+}
+
 /// A tiled pane's frame (logical pixels) for the focus border.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaneFrame {
@@ -77,6 +194,10 @@ pub struct PaneFrame {
 pub struct ChromeState {
     /// Tiled panes to frame (empty unless `tabs.layout = tile`).
     pub panes: Vec<PaneFrame>,
+    /// A readline edit to apply to the command line on the next frame.
+    pub cmdline_op: Option<CmdlineOp>,
+    /// What the last kill put aside (`rl-yank`).
+    pub kill_ring: String,
     pub prompt: Option<PromptView>,
     /// Shown above the statusbar in command mode when it has rows.
     pub completion: Option<CompletionView>,
@@ -115,6 +236,8 @@ impl Default for ChromeState {
         Self {
             prompt: None,
             panes: Vec::new(),
+            cmdline_op: None,
+            kill_ring: String::new(),
             completion: None,
             completion_scroll: 0,
             clicked_item: None,
@@ -440,6 +563,24 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                     if resp.changed() {
                         chrome.cmdline_edited = true;
                     }
+                    if let Some(op) = chrome.cmdline_op.take()
+                        && let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id)
+                    {
+                        let cursor: usize = st
+                            .cursor
+                            .char_range()
+                            .map(|r| r.primary.index.into())
+                            .unwrap_or_else(|| chrome.cmdline.chars().count());
+                        let mut kill = std::mem::take(&mut chrome.kill_ring);
+                        let new = apply_cmdline_op(&mut chrome.cmdline, cursor, op, &mut kill);
+                        chrome.kill_ring = kill;
+                        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(egui::text::CharIndex(new)),
+                        )));
+                        st.store(ui.ctx(), resp.id);
+                        chrome.cmdline_edited = true;
+                        resp.request_focus();
+                    }
                     if chrome.focus_cmdline {
                         resp.request_focus();
                         chrome.focus_cmdline = false;
@@ -708,5 +849,39 @@ pub fn parse_color(s: &str, fallback: egui::Color32) -> egui::Color32 {
         "gray" | "grey" => egui::Color32::GRAY,
         "orange" => egui::Color32::from_rgb(255, 165, 0),
         _ => fallback,
+    }
+}
+
+#[cfg(test)]
+mod cmdline_tests {
+    use super::*;
+
+    fn run(text: &str, cursor: usize, op: CmdlineOp) -> (String, usize, String) {
+        let mut t = text.to_string();
+        let mut k = String::new();
+        let c = apply_cmdline_op(&mut t, cursor, op, &mut k);
+        (t, c, k)
+    }
+
+    #[test]
+    fn readline_ops() {
+        assert_eq!(run(":open foo bar", 13, CmdlineOp::BackwardWord).1, 10);
+        assert_eq!(run(":open foo bar", 1, CmdlineOp::ForwardWord).1, 5);
+        assert_eq!(run(":open foo bar", 5, CmdlineOp::BackwardChar).1, 4);
+        assert_eq!(run(":open", 1, CmdlineOp::BackwardChar).1, 1);
+        assert_eq!(run(":open foo", 9, CmdlineOp::BeginningOfLine).1, 1);
+        assert_eq!(run(":open foo", 1, CmdlineOp::EndOfLine).1, 9);
+        assert_eq!(run(":open foo bar", 13, CmdlineOp::BackwardKillWord), (":open foo ".into(), 10, "bar".into()));
+        assert_eq!(run(":open foo bar", 5, CmdlineOp::KillLine), (":open".into(), 5, " foo bar".into()));
+        assert_eq!(run(":open foo bar", 9, CmdlineOp::UnixLineDiscard), (": bar".into(), 1, "open foo".into()));
+        assert_eq!(run(":open a/b/c", 11, CmdlineOp::FilenameRubout).0, ":open a/b/");
+        assert_eq!(run(":open a/b/c", 11, CmdlineOp::UnixWordRubout).0, ":open ");
+        assert_eq!(run(":ab", 2, CmdlineOp::DeleteChar).0, ":a");
+        assert_eq!(run(":ab", 1, CmdlineOp::BackwardDeleteChar).0, ":ab");
+        assert_eq!(run(":ab", 2, CmdlineOp::BackwardDeleteChar).0, ":b");
+        let mut t = ":x".to_string();
+        let mut k = "yank".to_string();
+        assert_eq!(apply_cmdline_op(&mut t, 2, CmdlineOp::Yank, &mut k), 6);
+        assert_eq!(t, ":xyank");
     }
 }

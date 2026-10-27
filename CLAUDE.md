@@ -82,6 +82,14 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `FocusHandler::on_got_focus` make the pane under them current (`tile_focus_browser`);
   the chrome paints the pane borders in the 3 px gaps (`ChromeState::panes`). The tile
   commands change the settings (`Scope::Temp`) and `after_config_change` relayouts.
+- `crates/ermine-app/src/shell/extra.rs` — `fake-key` (DOM key events via JS; CEF's
+  `send_key_event` reaches no parented view on macOS), the `rl-*` edits (`ui::CmdlineOp`,
+  applied by the chrome where egui's cursor lives), `cmd-edit`, macros (command lines
+  recorded in `run_command_line`, `q`/`@` through the record/run_macro modes),
+  `click-element`, `save`, `restart` (session `_restart` + a detached relaunch),
+  `cmd-later`/`cmd-repeat`/`cmd-run-with-count`, `config-clear`, renderer crash reload
+  (`on_render_process_terminated`) and the periodic autosave (`autosave_tick`).
+  `main.rs` waits for Chromium's `SingletonLock` on a quick relaunch.
 - `crates/ermine-app/src/shell/caret.rs` + `src/js/caret.js` — caret mode on the DOM
   Selection API (`Selection.modify`), drawn caret, `yank selection`, `selection-follow`.
 - `crates/ermine-rpc` — the RPC protocol (JSON-RPC 2.0 lines over a Unix socket): types,

@@ -27,6 +27,7 @@ use urlmarks::Urlmarks;
 
 mod caret;
 mod downloads;
+mod extra;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod marks;
@@ -420,17 +421,11 @@ impl Core {
 /// qutebrowser commands Ermine does not implement yet: kept registered (so `:help` and
 /// the error message know them) but hidden from completion.
 const NOT_IMPLEMENTED: &[&str] = &[
-    "click-element", "cmd-edit", "cmd-later", "cmd-repeat", "cmd-run-with-count",
-    "command-history-next", "command-history-prev", "config-clear", "config-write-py",
-    "debug-all-objects", "debug-cache-stats", "debug-clear-ssl-errors", "debug-console",
-    "debug-crash", "debug-dump-history", "debug-dump-page", "debug-keytester",
-    "debug-log-capacity", "debug-log-filter", "debug-pyeval", "debug-set-fake-clipboard",
-    "debug-trace", "debug-webaction", "devtools-focus", "fake-key", "macro-record",
-    "macro-run", "process", "report", "restart", "rl-backward-char",
-    "rl-backward-delete-char", "rl-backward-kill-word", "rl-backward-word",
-    "rl-beginning-of-line", "rl-delete-char", "rl-end-of-line", "rl-filename-rubout",
-    "rl-forward-char", "rl-forward-word", "rl-kill-line", "rl-kill-word", "rl-rubout",
-    "rl-unix-line-discard", "rl-yank", "save",
+    "config-write-py", "debug-all-objects", "debug-cache-stats", "debug-clear-ssl-errors",
+    "debug-console", "debug-crash", "debug-dump-history", "debug-dump-page",
+    "debug-keytester", "debug-log-capacity", "debug-log-filter", "debug-pyeval",
+    "debug-set-fake-clipboard", "debug-trace", "debug-webaction", "devtools-focus",
+    "process",
 ];
 
 fn scope_of(temp: bool) -> Scope {
@@ -608,6 +603,14 @@ pub struct Shell {
     marks: HashMap<String, marks::Mark>,
     /// A mark jump waiting for the page it navigated to.
     pending_mark: Option<(f64, f64)>,
+    /// `macro-record` in progress: register and the command lines so far.
+    macro_recording: Option<(String, Vec<(String, Option<usize>)>)>,
+    macros: HashMap<String, Vec<(String, Option<usize>)>>,
+    /// Count given to `macro-run` while it waits for the register key.
+    macro_pending_count: Option<usize>,
+    /// Periodic session autosave (`auto_save.interval`).
+    last_autosave: Instant,
+    autosave_text: String,
     /// Remote invocations sent while the current `command.run` ran: `(conn, request id)`.
     rpc_inflight: Vec<(u64, u64)>,
     /// `command.run` requests waiting for remote commands to answer.
@@ -678,6 +681,11 @@ impl Shell {
             rpc_capture: Vec::new(),
             marks: HashMap::new(),
             pending_mark: None,
+            macro_recording: None,
+            macros: HashMap::new(),
+            macro_pending_count: None,
+            last_autosave: Instant::now(),
+            autosave_text: String::new(),
             rpc_inflight: Vec::new(),
             rpc_waiters: Vec::new(),
             greasemonkey: None,
@@ -721,6 +729,7 @@ impl Shell {
             self.quit_deadline,
             self.delayed.iter().map(|d| d.0).min(),
             self.downloads_cleanup_deadline(),
+            self.autosave_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -731,6 +740,7 @@ impl Shell {
         let now = Instant::now();
         self.core.modeman.tick(now);
         self.download_tick(now);
+        self.autosave_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -1721,10 +1731,12 @@ impl Shell {
                     ModeEvent::RegisterKey { mode, key } => match mode.name() {
                         "set_mark" => self.cmd_set_mark(&key),
                         "jump_mark" => self.cmd_jump_mark(&key),
-                        _ => {
-                            self.state.message =
-                                Some(format!("{mode} {key}: macros are not implemented yet"))
+                        "record_macro" => self.macro_start(&key),
+                        "run_macro" => {
+                            let count = self.macro_pending_count.take().unwrap_or(1);
+                            self.macro_replay(&key, count);
                         }
+                        _ => {}
                     },
                     ModeEvent::Error(e) => self.state.message = Some(e),
                 }
@@ -1774,6 +1786,7 @@ impl Shell {
     pub fn run_command_line(&mut self, text: &str, count: Option<usize>) {
         tracing::debug!(count, "command line: {text}");
         self.rpc_emit("command", serde_json::json!({"text": text, "count": count}));
+        self.macro_note(text, count);
         let mode = self.core.modeman.mode;
         let (url, title) = (self.state.url.clone(), self.state.title.clone());
         let parsed = runner::run(
@@ -2532,6 +2545,68 @@ impl Shell {
                 let key = args.pos(0).map(str::to_string);
                 self.cmd_keys(key.as_deref());
             }
+            "fake-key" => {
+                let keys = args.pos(0).unwrap_or("").to_string();
+                self.cmd_fake_key(&keys, args.flag("global"));
+            }
+            n if n.starts_with("rl-") => {
+                let n = n.to_string();
+                self.cmd_readline(&n);
+            }
+            "cmd-edit" => self.cmd_edit(args.flag("run")),
+            "macro-record" => {
+                let r = args.pos(0).map(str::to_string);
+                self.cmd_macro_record(r.as_deref());
+            }
+            "macro-run" => {
+                let r = args.pos(0).map(str::to_string);
+                self.cmd_macro_run(r.as_deref(), count);
+            }
+            "click-element" => {
+                let filter = args.pos(0).unwrap_or("").to_string();
+                let value = args.pos(1).map(str::to_string);
+                let target = args.value("target").unwrap_or("normal").to_string();
+                self.cmd_click_element(&filter, value.as_deref(), &target, args.flag("force-event"));
+            }
+            "save" => {
+                let what: Vec<String> = args.rest(0).to_vec();
+                self.cmd_save(&what);
+            }
+            "restart" => self.cmd_restart(),
+            "cmd-later" => {
+                let d = args.pos(0).unwrap_or("").to_string();
+                let c = args.rest(1).join(" ");
+                self.cmd_later(&d, &c);
+            }
+            "cmd-repeat" => {
+                let times: usize = match args.pos(0).and_then(|t| t.parse().ok()) {
+                    Some(t) => t,
+                    None => return self.error("cmd-repeat: times must be a number".into()),
+                };
+                let c = args.rest(1).join(" ");
+                for _ in 0..times.min(1000) {
+                    self.run_command_line(&c, count);
+                }
+            }
+            "cmd-run-with-count" => {
+                let n: usize = match args.pos(0).and_then(|t| t.parse().ok()) {
+                    Some(t) => t,
+                    None => return self.error("cmd-run-with-count: count must be a number".into()),
+                };
+                let c = args.rest(1).join(" ");
+                self.run_command_line(&c, Some(n));
+            }
+            "command-history-prev" => {
+                self.history_step("prev");
+            }
+            "command-history-next" => {
+                self.history_step("next");
+            }
+            "report" => {
+                let pos = self.new_tab_index(false);
+                self.open_tab("https://github.com/dhishumb/ermine/issues/new", false, pos);
+            }
+            "config-clear" => self.cmd_config_clear(args.flag("save")),
             "tile-toggle" | "tile-focus" | "tile-zoom" | "tile-count" | "tile-ratio" => {
                 let name = inv.name.clone();
                 let arg = args.pos(0).map(str::to_string);
@@ -4053,6 +4128,22 @@ wrap_request_handler! {
             // Navigations (document loads) always get a per-request handler; subresources
             // only when request blocking is on, so they otherwise stay on Chromium's fast path.
             (is_navigation != 0 || crate::blocking::enabled()).then(ErmineResourceRequestHandler::new)
+        }
+
+        /// A tab's renderer died (crash, kill, OOM): reload it and tell the user.
+        fn on_render_process_terminated(
+            &self,
+            browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            _error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            let id = browser_id(browser);
+            let what = format!("{status:?} {}", cef_str(error_string)).trim().to_lowercase();
+            tracing::error!("renderer for browser {id} terminated: {what}");
+            shell_call(move |s| {
+                s.with_browser_window(Some(id), |s| s.renderer_crashed(id, &what));
+            });
         }
 
         /// Runs on the UI thread. For now credentials come from `ERMINE_TEST_AUTH=user:pass`;
