@@ -6,6 +6,7 @@
 //! - egui/wgpu chrome (tab bar + status bar + command line) drawn in the same window.
 //! - Modal keyboard input: `on_pre_key_event` intercepts keys before the page.
 
+mod auth;
 mod blocking;
 mod custom_schemes;
 mod fetch;
@@ -113,12 +114,24 @@ wrap_app! {
                     Some(&CefString::from("x11")),
                 );
             }
-            // Spike check: Kerberos/Negotiate allowlist switch is accepted by this CEF build.
-            if let Ok(hosts) = std::env::var("ERMINE_AUTH_SERVER_ALLOWLIST") {
-                cmd.append_switch_with_value(
-                    Some(&CefString::from("auth-server-allowlist")),
-                    Some(&CefString::from(hosts.as_str())),
-                );
+            // auth.kerberos.server_allowlist (or ERMINE_AUTH_SERVER_ALLOWLIST) and
+            // content.proxy are command-line switches, read from the config before CEF starts.
+            if _process_type.is_none_or(|t| t.to_string().is_empty()) {
+                for (name, value) in auth::switches(auth::load_early()) {
+                    match value {
+                        Some(v) => {
+                            tracing::info!("auth: --{name}={v}");
+                            cmd.append_switch_with_value(
+                                Some(&CefString::from(name)),
+                                Some(&CefString::from(v.as_str())),
+                            )
+                        }
+                        None => {
+                            tracing::info!("auth: --{name}");
+                            cmd.append_switch(Some(&CefString::from(name)))
+                        }
+                    }
+                }
             }
         }
 

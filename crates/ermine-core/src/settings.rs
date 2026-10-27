@@ -19,7 +19,7 @@ pub struct SettingSpec {
     pub desc: &'static str,
 }
 
-/// All 354 settings, in configdata.yml order.
+/// All settings: qutebrowser's in configdata.yml order, then Ermine's `auth.*`.
 pub static SETTINGS: &[SettingSpec] = &[
     SettingSpec {
         name: "aliases",
@@ -4323,6 +4323,66 @@ pub static SETTINGS: &[SettingSpec] = &[
         restart: false,
         desc: "Level for console (stdout/stderr) logs. Ignored if the `--loglevel` or `--debug` CLI flags are used.",
     },
+    SettingSpec {
+        name: "auth.kerberos.server_allowlist",
+        ty: "List",
+        elem: "String",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: true,
+        desc: "Servers Kerberos/NTLM (Negotiate) may authenticate to, as Chromium's --auth-server-allowlist: hostnames or wildcards such as `*.corp.example.com`, no scheme. Empty: no integrated authentication. Needs a restart.",
+    },
+    SettingSpec {
+        name: "auth.kerberos.delegate_allowlist",
+        ty: "List",
+        elem: "String",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: true,
+        desc: "Servers Kerberos may delegate (forward) the user's credentials to (Chromium's --auth-negotiate-delegate-allowlist). Same syntax as `auth.kerberos.server_allowlist`. Needs a restart.",
+    },
+    SettingSpec {
+        name: "auth.netrc",
+        ty: "Bool",
+        elem: "",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: false,
+        desc: "Answer HTTP and proxy authentication challenges from the netrc file (`content.netrc_file`, else `~/.netrc`) before asking.",
+    },
+    SettingSpec {
+        name: "auth.client_cert.select",
+        ty: "String",
+        elem: "",
+        valid: &["ask", "auto", "never"],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: false,
+        desc: "What to do when a server asks for a client certificate and no `auth.client_cert.rules` entry decides: `ask` (a single matching identity is used without asking), `auto` (the first identity Chromium offers), `never` (continue without a certificate).",
+    },
+    SettingSpec {
+        name: "auth.client_cert.rules",
+        ty: "List",
+        elem: "Dict",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: false,
+        desc: "Client certificate rules: a list of tables with `pattern` (a URL pattern the server must match), and optionally `subject` and `issuer` (text the identity's subject / issuer name must contain). The first rule whose pattern matches picks the first offered identity satisfying it. Example: `[{pattern = \"https://*.corp.example.com/*\", issuer = \"Corp CA\"}]`.",
+    },
 ];
 
 /// The default value of a setting, or None for an unknown name.
@@ -4547,6 +4607,11 @@ pub fn default_value(name: &str) -> Option<Value> {
         "zoom.levels" => Value::List(vec![Value::Str("25%".into()), Value::Str("33%".into()), Value::Str("50%".into()), Value::Str("67%".into()), Value::Str("75%".into()), Value::Str("90%".into()), Value::Str("100%".into()), Value::Str("110%".into()), Value::Str("125%".into()), Value::Str("150%".into()), Value::Str("175%".into()), Value::Str("200%".into()), Value::Str("250%".into()), Value::Str("300%".into()), Value::Str("400%".into()), Value::Str("500%".into())]),
         "zoom.mouse_divider" => Value::Int(512),
         "zoom.text_only" => Value::Bool(false),
+        "auth.kerberos.server_allowlist" => Value::List(vec![]),
+        "auth.kerberos.delegate_allowlist" => Value::List(vec![]),
+        "auth.netrc" => Value::Bool(true),
+        "auth.client_cert.select" => Value::Str("ask".into()),
+        "auth.client_cert.rules" => Value::List(vec![]),
         "colors.completion.fg" => Value::List(vec![Value::Str("white".into()), Value::Str("white".into()), Value::Str("white".into())]),
         "colors.completion.odd.bg" => Value::Str("#444444".into()),
         "colors.completion.even.bg" => Value::Str("#333333".into()),

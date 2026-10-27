@@ -8,6 +8,41 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-10-27
+
+Kerberos allowlists, netrc logins, client certificate rules and proxies from the config.
+Milestone 4 (corporate SSO) phase A.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.18.0 &&
+./scripts/install.sh --upgrade` from source. New settings under `auth.*`; nothing changes
+unless you set them. `docs/SSO.md` explains the corporate sign-in features.
+
+### Added
+
+- **Kerberos/NTLM allowlists**: `auth.kerberos.server_allowlist` and
+  `auth.kerberos.delegate_allowlist` become Chromium's `--auth-server-allowlist` and
+  `--auth-negotiate-delegate-allowlist` at startup (both need a restart; the config is
+  read before Chromium initializes). `ERMINE_AUTH_SERVER_ALLOWLIST` still overrides.
+- **netrc logins**: with `auth.netrc = true` (default), HTTP and proxy authentication
+  challenges are answered from `content.netrc_file` (else `~/.netrc`) before the prompt
+  appears. `machine`, `default`, `login`, `password` and `macdef` are understood.
+- **Client certificate policy**: `auth.client_cert.rules` (URL pattern plus `subject` /
+  `issuer` text) picks an identity without asking; `auth.client_cert.select` (`ask`, the
+  default, `auto`, `never`) decides otherwise. A single matching identity was already used
+  silently; several now show the chooser only when no rule applies.
+- **Proxies**: qutebrowser's `content.proxy` is applied at startup: `system`, `none`, a
+  proxy URL, or `pac+URL` for a PAC script.
+
+### Known limitations
+
+- Chromium's auth preferences are not settable through CEF in this build (verified:
+  `auth.schemes` is refused, the delegate allowlist is unknown), so the allowlists are
+  startup switches and there is no setting for the scheme list.
+- A client certificate chosen for a server stays with the TLS session; changing the
+  policy at runtime takes effect on new connections.
+
 ## [0.17.0] — 2026-10-27
 
 Example scripts and a choice prompt. Milestone 3 phase I; milestone 3 (RPC and SDKs) is

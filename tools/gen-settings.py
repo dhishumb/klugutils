@@ -16,6 +16,29 @@ OVERRIDES = {
     "url.default_page": "ermine://start",
     "url.start_pages": ["ermine://start"],
 }
+# Ermine-only settings (the `auth.*` namespace); same shape as configdata.yml entries.
+EXTRA = {
+    "auth.kerberos.server_allowlist": {
+        "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
+        "desc": "Servers Kerberos/NTLM (Negotiate) may authenticate to, as Chromium's --auth-server-allowlist: hostnames or wildcards such as `*.corp.example.com`, no scheme. Empty: no integrated authentication. Needs a restart.",
+    },
+    "auth.kerberos.delegate_allowlist": {
+        "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
+        "desc": "Servers Kerberos may delegate (forward) the user's credentials to (Chromium's --auth-negotiate-delegate-allowlist). Same syntax as `auth.kerberos.server_allowlist`. Needs a restart.",
+    },
+    "auth.netrc": {
+        "type": "Bool", "default": True,
+        "desc": 'Answer HTTP and proxy authentication challenges from the netrc file (`content.netrc_file`, else `~/.netrc`) before asking.',
+    },
+    "auth.client_cert.select": {
+        "type": {"name": "String", "valid_values": ["ask", "auto", "never"]}, "default": "ask",
+        "desc": 'What to do when a server asks for a client certificate and no `auth.client_cert.rules` entry decides: `ask` (a single matching identity is used without asking), `auto` (the first identity Chromium offers), `never` (continue without a certificate).',
+    },
+    "auth.client_cert.rules": {
+        "type": {"name": "List", "valtype": "Dict"}, "default": [],
+        "desc": 'Client certificate rules: a list of tables with `pattern` (a URL pattern the server must match), and optionally `subject` and `issuer` (text the identity\'s subject / issuer name must contain). The first rule whose pattern matches picks the first offered identity satisfying it. Example: `[{pattern = "https://*.corp.example.com/*", issuer = "Corp CA"}]`.',
+    },
+}
 
 # Types whose allowed values live in qutebrowser/config/configtypes.py, not in the YAML.
 ENUMS = {
@@ -90,7 +113,7 @@ def value_lit(v):
 def main(path):
     data = yaml.safe_load(open(path))
     specs, defaults = [], []
-    for name, body in data.items():
+    for name, body in list(data.items()) + list(EXTRA.items()):
         if name in SKIP or not isinstance(body, dict) or "type" not in body:
             continue
         tname, elem, valid, mn, mx, none_ok = type_info(body.get("type"))

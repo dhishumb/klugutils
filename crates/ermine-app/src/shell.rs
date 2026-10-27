@@ -351,6 +351,7 @@ impl Core {
     /// Push the input-related settings into the key parser and the command parser.
     fn apply_config(&mut self) {
         let cfg = &self.config;
+        crate::auth::sync(cfg);
         let mut input = InputConfig::with_defaults();
         // CEF reports Cmd and Ctrl distinctly; the Qt-era macOS swap must not be applied.
         input.platform = Platform::Other;
@@ -3793,6 +3794,12 @@ wrap_request_handler! {
                 cb.cont(Some(&CefString::from(user)), Some(&CefString::from(pass)));
                 return 1;
             }
+            // auth.netrc: answer from the netrc file without asking.
+            if let Some((user, pass)) = crate::auth::netrc_credentials(&host) {
+                tracing::info!("auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> netrc as {user}");
+                cb.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(pass.as_str())));
+                return 1;
+            }
             // This runs on CEF's IO thread: hand the prompt to the main thread through the
             // event loop; the callback is answered when the user does.
             let cb = ThreadSafe(cb.clone());
@@ -3856,9 +3863,31 @@ wrap_request_handler! {
                 }
                 return 1;
             }
-            if certs.is_empty() {
-                cb.select(None);
-                return 1;
+            // auth.client_cert.rules / auth.client_cert.select decide before anyone is asked.
+            let names: Vec<(String, String)> = certs
+                .iter()
+                .map(|c| {
+                    (
+                        c.subject().map(|p| userfree(&p.display_name())).unwrap_or_default(),
+                        c.issuer().map(|p| userfree(&p.display_name())).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            match crate::auth::cert_choice(&host, port, &names) {
+                crate::auth::CertChoice::Pick(i) => {
+                    tracing::info!("client cert: {what} {host}:{port} -> [{i}] by policy");
+                    match certs.get(i).cloned() {
+                        Some(mut cert) => cb.select(Some(&mut cert)),
+                        None => cb.select(None),
+                    }
+                    return 1;
+                }
+                crate::auth::CertChoice::None => {
+                    tracing::info!("client cert: {what} {host}:{port} -> none by policy");
+                    cb.select(None);
+                    return 1;
+                }
+                crate::auth::CertChoice::Ask => {}
             }
             let cb = ThreadSafe(cb.clone());
             let certs = ThreadSafe(certs);

@@ -88,6 +88,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
   (`rpc_capture`) and emits events (`rpc_emit`) from the places where state changes.
+- `crates/ermine-app/src/auth.rs` — the `auth.*` policy: netrc parsing and lookup, client
+  certificate rules (`choose_cert`), the startup switches from an early config read
+  (`load_early`, used by `on_before_command_line_processing`); state behind a lock so
+  CEF's IO/UI thread callbacks can read it. `docs/SSO.md` is the user-facing guide.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
@@ -259,6 +263,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   invocations parks its `Responder` in `rpc_waiters` until every script answered.
   Connections own their commands and `Scope::Temp` bindings; both go on disconnect.
   `startup = [...]` entries run from `open_initial_tab` with `ERMINE_RPC_SOCKET` set.
+
+- Auth: `auth.kerberos.*` and `content.proxy` are Chromium switches, so `auth::load_early`
+  reads config.toml/autoconfig.toml before `cef::initialize` (the shell's `Core` does not
+  exist yet). CEF's preference managers refuse Chromium's auth prefs (`auth.schemes`
+  refused, `auth.negotiate_delegate_allowlist` unknown, on both the global and the request
+  context manager), so there is no runtime path for them. A client certificate decision
+  sticks to the TLS session: test policy changes with a fresh process.
 
 ## Testing by driving the real app
 
