@@ -1,7 +1,10 @@
 //! Picking a story up: the lines the developer types in the chat before
 //! the agent starts are repos or instructions. [`classify`] says which:
 //! a stored project's slug or name, a directory, a git URL, or a note
-//! for the agent. Pure; the view acts on the answer.
+//! for the agent. Then issei asks the planning [`QUESTIONS`], whose
+//! answers are kept in the story's notes as `key: answer` lines and
+//! become the outline of the plan file's Plan section. Pure; the view
+//! acts on the answers.
 
 use std::path::{Path, PathBuf};
 
@@ -122,4 +125,98 @@ mod tests {
         );
         assert_eq!(classify("", &ps), Ref::Note(String::new()));
     }
+
+    #[test]
+    fn answers_and_instructions_share_the_notes() {
+        let notes = "use the retry helper\ndone when: refunds show in the ledger\nWhere: src/pay\nverify with:   \nkeep the schema\n";
+        assert_eq!(
+            answers(notes),
+            vec![
+                ("Done when", "refunds show in the ledger".to_string()),
+                ("Where", "src/pay".to_string()),
+            ]
+        );
+        assert_eq!(
+            instructions(notes),
+            vec!["use the retry helper", "verify with:", "keep the schema"]
+        );
+        assert_eq!(
+            answer_line(&QUESTIONS[3], " cargo test "),
+            "verify with: cargo test"
+        );
+        assert!(answers("").is_empty() && instructions("").is_empty());
+    }
+}
+
+/// One planning question issei asks after the repos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// The prefix of its line in the story's notes (`done when: …`).
+    pub key: &'static str,
+    /// What the chat asks.
+    pub ask: &'static str,
+    /// Its heading in the plan file.
+    pub heading: &'static str,
+}
+
+/// The planning questions, in order. An empty answer skips one.
+pub const QUESTIONS: [Question; 4] = [
+    Question {
+        key: "done when",
+        ask: "What should be true when this is done? One or two lines; what you would check before calling it finished.",
+        heading: "Done when",
+    },
+    Question {
+        key: "where",
+        ask: "Where does the change go? Files, modules or areas you already know (empty: the agent finds them).",
+        heading: "Where",
+    },
+    Question {
+        key: "do not touch",
+        ask: "What must stay as it is? Schema, public APIs, other teams' code, anything off limits.",
+        heading: "Do not touch",
+    },
+    Question {
+        key: "verify with",
+        ask: "How is it verified? Commands to run, tests to add, something to check by hand.",
+        heading: "Verify with",
+    },
+];
+
+/// The notes line for an answer.
+pub fn answer_line(q: &Question, text: &str) -> String {
+    format!("{}: {}", q.key, text.trim())
+}
+
+/// The answered questions in `notes`, in question order: (heading, answer).
+pub fn answers(notes: &str) -> Vec<(&'static str, String)> {
+    QUESTIONS
+        .iter()
+        .filter_map(|q| {
+            notes
+                .lines()
+                .find_map(|l| answer_of(l, q))
+                .map(|a| (q.heading, a))
+        })
+        .collect()
+}
+
+/// The lines of `notes` that are not answers: free instructions.
+pub fn instructions(notes: &str) -> Vec<String> {
+    notes
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !QUESTIONS.iter().any(|q| answer_of(l, q).is_some()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn answer_of(line: &str, q: &Question) -> Option<String> {
+    let l = line.trim();
+    let rest = l
+        .get(..q.key.len())?
+        .eq_ignore_ascii_case(q.key)
+        .then(|| &l[q.key.len()..])?;
+    let rest = rest.strip_prefix(':')?.trim();
+    (!rest.is_empty()).then(|| rest.to_string())
 }

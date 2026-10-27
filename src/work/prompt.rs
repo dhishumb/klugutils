@@ -7,7 +7,7 @@
 
 use crate::model::{Story, StoryRepo};
 
-use super::knowledge::Chunk;
+use super::{intake, knowledge::Chunk};
 
 /// The standards setting is a path to a file or the text itself.
 pub fn standards_text(setting: &str) -> String {
@@ -38,10 +38,11 @@ pub fn initial(story: &Story, repos: &[StoryRepo], standards: &str, chunks: &[Ch
         out.push_str(story.description.trim());
         out.push('\n');
     }
-    if !story.notes.trim().is_empty() {
+    let instructions = intake::instructions(&story.notes);
+    if !instructions.is_empty() {
         out.push_str("\n## Instructions from the developer\n\n");
-        for l in story.notes.lines().filter(|l| !l.trim().is_empty()) {
-            out.push_str(&format!("- {}\n", l.trim()));
+        for l in &instructions {
+            out.push_str(&format!("- {l}\n"));
         }
     }
     out.push_str("\n## Where the code is\n\n");
@@ -88,11 +89,22 @@ pub fn initial(story: &Story, repos: &[StoryRepo], standards: &str, chunks: &[Ch
             ));
         }
     }
-    out.push_str(
-        "\n## Plan\n\n\
-         _Steps, files, checks. Fill this in before starting, or leave it: the agent \
-         reads the code, proposes one here and waits for a yes._\n\n1. \n",
-    );
+    let answers = intake::answers(&story.notes);
+    out.push_str("\n## Plan\n\n");
+    if answers.is_empty() {
+        out.push_str(
+            "_Steps, files, checks. Fill this in before starting, or leave it: the agent \
+             reads the code, proposes one here and waits for a yes._\n\n1. \n",
+        );
+    } else {
+        for (h, a) in &answers {
+            out.push_str(&format!("**{h}:** {a}\n\n"));
+        }
+        out.push_str(
+            "_The outline above is the developer's. The steps are for the agent to \
+             propose here and wait for a yes, unless they are filled in._\n\n1. \n",
+        );
+    }
     out
 }
 
@@ -102,10 +114,10 @@ pub fn initial(story: &Story, repos: &[StoryRepo], standards: &str, chunks: &[Ch
 pub fn handover(key: &str, rel: &str, root: &std::path::Path, doc: &str) -> String {
     format!(
         "Your brief for {key} is `{rel}` at the root of {} (it follows, verbatim). \
-         It is the source of truth. If its Plan section is empty, read the code it \
-         points at, write a short plan into that section and wait for a yes before \
-         editing anything else; if it has one, follow it. Keep the file current as \
-         you go.\n\n---\n\n{}",
+         It is the source of truth. If its Plan section has no steps filled in, read \
+         the code it points at, write them into that section (under the outline the \
+         developer gave, if any) and wait for a yes before editing anything else; if \
+         it has them, follow them. Keep the file current as you go.\n\n---\n\n{}",
         root.display(),
         doc.trim_end()
     )
@@ -166,6 +178,22 @@ mod tests {
         assert!(bare.contains("No repository was chosen"));
         assert!(!bare.contains("Coding standards"));
         assert!(!bare.contains("Instructions"));
+        // Answers to the planning questions outline the Plan section;
+        // the free lines stay instructions.
+        let mut s = Story::new("X-2");
+        s.notes =
+            "done when: the ledger shows it\nkeep the schema\nverify with: cargo test\n".into();
+        let p = initial(&s, &[], "", &[]);
+        assert!(
+            p.contains("## Instructions from the developer\n\n- keep the schema\n"),
+            "{p}"
+        );
+        assert!(!p.contains("- done when"), "{p}");
+        assert!(
+            p.contains("## Plan\n\n**Done when:** the ledger shows it\n\n**Verify with:** cargo test\n\n_The outline above"),
+            "{p}"
+        );
+        assert!(p.ends_with("1. \n"), "{p}");
     }
 
     #[test]

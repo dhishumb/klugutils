@@ -74,6 +74,9 @@ pub enum Stage {
 pub struct AgentState {
     pub story_id: i64,
     pub stage: Stage,
+    /// In intake: the planning question being asked (an index into
+    /// `intake::QUESTIONS`); `None` while the repos are being named.
+    pub intake_q: Option<usize>,
     pub handle: Option<AgentHandle>,
     pub agent_name: String,
     /// Handshake done.
@@ -105,6 +108,7 @@ impl AgentState {
         Self {
             story_id,
             stage: Stage::Agent,
+            intake_q: None,
             handle: None,
             agent_name: String::new(),
             started: false,

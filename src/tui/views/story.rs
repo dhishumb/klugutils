@@ -258,10 +258,18 @@ impl View<Msg> for StoryView {
         } else {
             story.description.clone()
         };
-        if !story.notes.trim().is_empty() {
+        let answers = crate::work::intake::answers(&story.notes);
+        if !answers.is_empty() {
+            text.push_str("\n\nYour plan outline:\n");
+            for (h, a) in &answers {
+                text.push_str(&format!("{h}: {a}\n"));
+            }
+        }
+        let instructions = crate::work::intake::instructions(&story.notes);
+        if !instructions.is_empty() {
             text.push_str("\n\nYour instructions:\n");
-            for l in story.notes.lines().filter(|l| !l.trim().is_empty()) {
-                text.push_str(&format!("- {}\n", l.trim()));
+            for l in &instructions {
+                text.push_str(&format!("- {l}\n"));
             }
         }
         let desc_block = Block::bordered().title(" description ").border_style(muted);

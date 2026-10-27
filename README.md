@@ -76,15 +76,19 @@ Lint, settings, store and logs are global.
   you have anything to add. Type a project name, a directory or a git
   URL, one per line (a directory issei does not know is scanned and
   added to your projects, a URL is cloned under *clone dir*); anything
-  else is an instruction the agent gets. An empty line (or `s`) puts
-  every repo on a feature branch cut from an up-to-date base
-  (`feature/{key}-{slug}` by default; dirty trees are refused) and
-  starts the coding agent on the first repo with the plan file: the
-  story, your instructions, the repo list, the rules, your coding
-  standards and, when kludge has indexed the repo, the code that talks
-  about the same things. The chat continues with the agent: it proposes
-  a plan and waits for your yes (or follows the one you wrote with
-  `w`), then every change it makes shows up in the chat as a line
+  else is an instruction the agent gets. An empty line moves on to four
+  planning questions, one at a time: what should be true when it is
+  done, where the change goes, what must stay untouched, how it is
+  verified. Each answer becomes a line of the plan file's outline and
+  an empty line skips one; `s` skips them all. Then every repo goes on
+  a feature branch cut from an up-to-date base (`feature/{key}-{slug}`
+  by default; dirty trees are refused) and the coding agent starts on
+  the first repo with the plan file: the story, your instructions, the
+  outline, the repo list, the rules, your coding standards and, when
+  kludge has indexed the repo, the code that talks about the same
+  things. The chat continues with the agent: it proposes the steps
+  under your outline and waits for your yes (or follows the ones you
+  wrote with `w`), then every change it makes shows up in the chat as a line
   (`± src/pay.rs (+12 −3)`) while the activity feed on the right has
   the detail: its plan, each tool call as it runs, diffs, files
   written, its stderr. Permission requests show up as a box (`y`
@@ -98,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.1.0             # optional: pin to the latest tagged release
+git checkout v1.2.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.1.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v1.2.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -144,7 +148,7 @@ fields.
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
 | **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the saved run profiles (`Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
 | **4 story** | the selected story's text, your instructions, state and repos with their branches; `s` picks it up (the chat asks for repos and instructions, cuts the branches, starts the agent), `p` pick repos from a list, `b` branches only, `w` write the plan file and open it, `e` edit the text, `r` fetch again, `x` done |
-| **5 agent** | the chat (issei asking for repos and instructions, then the agent, with its changes as lines) and the activity feed; `i` type, an empty line starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
+| **5 agent** | the chat (issei asking for repos, instructions and the planning questions, then the agent, with its changes as lines) and the activity feed; `i` type, an empty line moves on, `s` starts the agent now, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 | **6 lint** | hygiene findings across every project; Enter jumps to the cell |
 | **7 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the story tabs |
 | **8 store** | what issei keeps in its own SQLite store, read-only: every table with its row count, the selected table's rows (the first 500), Enter shows a row in full; secret env values and token / secret / password settings are masked; `r` reloads |
@@ -257,9 +261,16 @@ apps and added to your projects, so the env half knows it too), a git
 URL (cloned under *clone dir*, then the same), or an instruction,
 which is kept with the story and goes into the brief under
 *Instructions from the developer*. Repos that kludge has indexed are
-said so. An empty line, or `s`, cuts the branches and starts the
-agent; the same `s` on the story tab does whatever is next (ask, cut,
-start), and `i` on the agent tab with nothing running starts asking.
+said so. An empty line moves on to the planning questions: done when,
+where, do not touch, verify with. issei has no model of its own, so
+these are fixed, but they are the questions a reviewer asks, and the
+answers are what the agent plans against: they head the plan file's
+Plan section and the agent proposes the steps under them (the story
+tab shows them as *Your plan outline*). An empty answer skips a
+question; `s` at any point skips the rest, cuts the branches and
+starts the agent. The same `s` on the story tab does whatever is next
+(ask, cut, start), and `i` on the agent tab with nothing running
+starts asking.
 
 **Branches.** Every repo a story touches is a stored project (the env
 half's list), so the same repo serves both halves. *branch template*
@@ -274,7 +285,8 @@ repos are cloned under *clone dir* and onboarded on the spot.
 `.issei/<KEY>.md` at the root of the story's first repo: the story, your
 instructions from the chat, the repos and their branches, the rules,
 your *coding standards*, related code from kludge's index when there
-is one, and a **Plan** section.
+is one, and a **Plan** section headed by your answers to the planning
+questions.
 `w` writes it from the story and opens it in your editor, so you can
 lay out the steps yourself before anything runs; `s` writes it if it is
 not there yet and hands the agent the file as it is on disk, telling it

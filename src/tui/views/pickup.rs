@@ -82,9 +82,47 @@ pub(crate) fn opening(story: &Story, agent: &str) -> String {
          the agent. ",
     );
     s.push_str(&format!(
-        "An empty line (or s) puts the repos on their branches and starts {agent}."
+        "An empty line moves on to a few planning questions; s skips them, puts the repos \
+         on their branches and starts {agent}."
     ));
     s
+}
+
+/// Ask question `i` in the chat and remember which one is open.
+fn ask(w: &mut Workspace, story_id: i64, i: usize) {
+    let q = &intake::QUESTIONS[i];
+    let n = intake::QUESTIONS.len();
+    let text = if i == 0 {
+        format!(
+            "A few planning questions; each answer goes into the plan file and an empty \
+             line skips one. {} of {n}: {}",
+            i + 1,
+            q.ask
+        )
+    } else {
+        format!("{} of {n}: {}", i + 1, q.ask)
+    };
+    say(w, story_id, text);
+    if let Some(a) = w.agent.as_mut() {
+        a.intake_q = Some(i);
+    }
+}
+
+/// Keep `line` in the story's notes.
+fn add_note(w: &mut Workspace, story_id: i64, line: &str) -> Result<(), String> {
+    let notes = story_by_id(w, story_id)
+        .map(|s| s.notes)
+        .unwrap_or_default();
+    let mut next = notes.trim_end().to_string();
+    if !next.is_empty() {
+        next.push('\n');
+    }
+    next.push_str(line.trim());
+    next.push('\n');
+    w.db.set_story_notes(story_id, &next)
+        .map_err(|e| e.to_string())?;
+    let _ = w.reload();
+    Ok(())
 }
 
 /// Start the intake conversation for `story_id` in the chat. The
@@ -143,6 +181,11 @@ pub(crate) fn pick_up(ws: &Shared) -> Result<Step, String> {
         begin(ws, story_id)?;
         return Ok(Step::Intake);
     }
+    if let Some(a) = ws.borrow_mut().agent.as_mut()
+        && a.story_id == story_id
+    {
+        a.intake_q = None;
+    }
     if preparing {
         return Err("still putting the repos on their branches…".into());
     }
@@ -166,15 +209,61 @@ pub(crate) fn pick_up(ws: &Shared) -> Result<Step, String> {
 /// = done (see [`pick_up`]).
 pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, String> {
     let text = text.trim();
-    let story_id = {
+    let (story_id, question) = {
         let w = ws.borrow();
         match w.agent.as_ref() {
-            Some(a) if a.stage == Stage::Intake => a.story_id,
+            Some(a) if a.stage == Stage::Intake => (a.story_id, a.intake_q),
             _ => return Err("no story is being picked up (s starts)".into()),
         }
     };
-    if text.is_empty() {
+    // A planning question is open: the line answers it (empty skips),
+    // the next one is asked, and after the last the agent starts.
+    if let Some(i) = question {
+        let mut w = ws.borrow_mut();
+        if !text.is_empty() {
+            let Workspace { agent, db, .. } = &mut *w;
+            if let Some(a) = agent.as_mut() {
+                a.said(db, text);
+            }
+            if let Err(e) = add_note(
+                &mut w,
+                story_id,
+                &intake::answer_line(&intake::QUESTIONS[i], text),
+            ) {
+                say(&mut w, story_id, format!("error: {e}"));
+            }
+        }
+        if i + 1 < intake::QUESTIONS.len() {
+            ask(&mut w, story_id, i + 1);
+            drop(w);
+            tx.app(Msg::Reload);
+            return Ok(Step::Intake);
+        }
+        if let Some(a) = w.agent.as_mut() {
+            a.intake_q = None;
+        }
+        say(
+            &mut w,
+            story_id,
+            "thanks; that is the outline of the plan.".to_string(),
+        );
+        drop(w);
+        tx.app(Msg::Reload);
         return pick_up(ws);
+    }
+    if text.is_empty() {
+        let has_repos = ws
+            .borrow()
+            .stories
+            .iter()
+            .find(|s| s.id == Some(story_id))
+            .is_some_and(|s| !s.repos.is_empty());
+        if !has_repos {
+            return Err("no repos yet: a project name, a directory or a git URL".into());
+        }
+        let mut w = ws.borrow_mut();
+        ask(&mut w, story_id, 0);
+        return Ok(Step::Intake);
     }
     let r = {
         let mut w = ws.borrow_mut();
@@ -231,20 +320,8 @@ pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, 
         }
         Ref::Note(n) => {
             let mut w = ws.borrow_mut();
-            let notes = story_by_id(&w, story_id)
-                .map(|s| s.notes)
-                .unwrap_or_default();
-            let mut next = notes.trim_end().to_string();
-            if !next.is_empty() {
-                next.push('\n');
-            }
-            next.push_str(&n);
-            next.push('\n');
-            match w.db.set_story_notes(story_id, &next) {
-                Ok(()) => {
-                    let _ = w.reload();
-                    say(&mut w, story_id, "noted for the agent.".to_string());
-                }
+            match add_note(&mut w, story_id, &n) {
+                Ok(()) => say(&mut w, story_id, "noted for the agent.".to_string()),
                 Err(e) => say(&mut w, story_id, format!("error: {e}")),
             }
             drop(w);

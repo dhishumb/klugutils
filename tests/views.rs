@@ -1579,14 +1579,49 @@ fn a_story_with_text_is_picked_up_in_the_chat() {
     agent.on_key(code(KeyCode::Enter));
     let screen = frame(&mut agent, 120, 30);
     assert!(screen.contains("is not a directory"), "{screen}");
-    // An empty line: the repos go on their branches, which needs the
+    // An empty line: the planning questions, one at a time; an answer
+    // is kept as an outline line, an empty line skips one.
+    agent.on_key(code(KeyCode::Enter));
+    let screen = frame(&mut agent, 120, 30);
+    assert!(screen.contains("1 of 4: What should be true"), "{screen}");
+    assert!(screen.contains("your answer"), "{screen}");
+    type_str(&mut agent, "the ledger shows the refund");
+    agent.on_key(code(KeyCode::Enter));
+    let screen = frame(&mut agent, 120, 30);
+    assert!(screen.contains("2 of 4: Where"), "{screen}");
+    agent.on_key(code(KeyCode::Enter));
+    agent.on_key(code(KeyCode::Enter));
+    type_str(&mut agent, "cargo test -p pay");
+    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
+    assert!(
+        story
+            .notes
+            .contains("done when: the ledger shows the refund"),
+        "{}",
+        story.notes
+    );
+    assert!(!story.notes.contains("where:"), "{}", story.notes);
+    ws.borrow_mut().wside.focus = false;
+    let screen = frame(&mut tab, 120, 30);
+    assert!(
+        screen.contains("Your plan outline:") && screen.contains("Done when: the ledger"),
+        "{screen}"
+    );
+    // The last answer: the repos go on their branches, which needs the
     // engine (none in tests), so the chat stays in intake and says why.
     agent.on_key(code(KeyCode::Enter));
+    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
+    assert!(
+        story.notes.contains("verify with: cargo test -p pay"),
+        "{}",
+        story.notes
+    );
     assert!(
         ws.borrow().notice.as_deref().unwrap().contains("no engine"),
         "{:?}",
         ws.borrow().notice
     );
+    assert!(ws.borrow().agent.as_ref().unwrap().intake_q.is_none());
     assert!(
         ws.borrow()
             .agent

@@ -7,6 +7,31 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-10-27
+
+**1.2.0** (minor): issei asks the planning questions before the agent
+starts.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.2.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run.**
+
+### Added
+- **Planning questions in the chat.** After the repos, an empty line
+  moves on to four questions, one at a time: what should be true when
+  it is done, where the change goes, what must stay untouched, how it
+  is verified. An answer is kept with the story (`done when: …` lines
+  in its notes) and heads the plan file's Plan section, so the agent
+  proposes the steps under your outline instead of from nothing; the
+  story tab shows the outline. An empty answer skips a question, `s`
+  skips the rest and starts the agent. The handover tells the agent to
+  wait for a yes when the steps are not filled in.
+
+### Changed
+- An empty line in the intake no longer starts the agent at once; `s`
+  does.
+
 ## [1.1.0] — 2026-10-27
 
 **1.1.0** (minor): the story is picked up in the chat. A story that

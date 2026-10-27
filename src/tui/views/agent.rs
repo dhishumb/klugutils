@@ -252,11 +252,13 @@ impl AgentView {
         f.render_widget(Paragraph::new(lines[start..end].to_vec()), inner);
 
         let intake = agent.is_some_and(|a| a.stage == Stage::Intake);
+        let question = agent.is_some_and(|a| a.intake_q.is_some());
         let input_block = Block::bordered()
-            .title(match (self.composing, intake) {
-                (true, true) => " a repo or an instruction (Enter adds, an empty line starts the agent, Esc stops typing) ",
-                (true, false) => " message (Enter sends, Esc stops) ",
-                (false, _) => " i to type ",
+            .title(match (self.composing, intake, question) {
+                (true, true, true) => " your answer (Enter; an empty line skips; Esc, then s starts the agent now) ",
+                (true, true, false) => " a repo or an instruction (Enter adds, an empty line moves on, Esc stops typing) ",
+                (true, false, _) => " message (Enter sends, Esc stops) ",
+                (false, ..) => " i to type ",
             })
             .border_style(Style::default().fg(if self.composing {
                 theme.accent
@@ -395,8 +397,8 @@ impl View<Msg> for AgentView {
         if self.composing {
             return if self.in_intake() {
                 vec![
-                    ("Enter", "add repo / note"),
-                    ("empty line", "start agent"),
+                    ("Enter", "add repo / note / answer"),
+                    ("empty line", "next"),
                     ("Esc", "stop typing"),
                 ]
             } else {
@@ -410,8 +412,8 @@ impl View<Msg> for AgentView {
             h.push(("y/n", "allow / reject"));
         }
         if a.is_some_and(|a| a.stage == Stage::Intake) {
-            h.push(("i", "repos / instructions"));
-            h.push(("s", "start agent"));
+            h.push(("i", "repos / plan"));
+            h.push(("s", "start agent now"));
         } else if a.is_some_and(|a| a.alive) {
             h.push(("i", "type"));
             h.push(("c", "cancel turn"));
