@@ -63,12 +63,13 @@ fn bundle(release: bool) -> Result<()> {
     // cef names the bundle after the executable (`ermine.app`); the helpers inside keep that
     // name (`ermine Helper.app`, which CEF derives from the executable name), but the app itself
     // is `Ermine.app` for the Dock and /Applications.
+    // `assets/mac/ermine.icns` becomes CFBundleIconFile (cef looks for <resources>/mac/<exe>.icns).
     let app = bundle(
         &app_dir,
         &target_path,
         "ermine",
         "ermine-helper",
-        None,
+        Some(root.join("assets")),
         info,
     )
     .context("assembling app bundle")?;
@@ -122,6 +123,8 @@ fn bundle(release: bool) -> Result<()> {
         app_dir.join("ermine-cli"),
     )
     .context("copying ermine-cli")?;
+    std::fs::copy(root.join("assets").join("ermine.png"), app_dir.join("ermine.png"))
+        .context("copying the icon")?;
     // The CEF distribution ships libcef.so with debug symbols (1.4 GB); CEF's own packaging
     // advice is to strip it (about 250 MB). Build files that rode along are not needed either.
     if release {

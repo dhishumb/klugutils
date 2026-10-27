@@ -5,9 +5,9 @@
 //! IO thread and for client certificates on the UI thread, so the policy lives behind
 //! locks that the shell refreshes whenever the config changes (`sync`).
 
-use ermine_core::config::{Config, Scope, Value};
+use ermine_core::config::{Config, Value};
 use ermine_core::urlmatch::UrlPattern;
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 
 /// A `.netrc` entry (`default` has an empty machine).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,60 +147,6 @@ struct State {
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
 
-/// Settings that must be known before Chromium starts (command-line switches).
-pub struct Early {
-    pub server_allowlist: Vec<String>,
-    pub delegate_allowlist: Vec<String>,
-    pub proxy: String,
-}
-
-static EARLY: OnceLock<Early> = OnceLock::new();
-
-/// Read config.toml and autoconfig.toml before CEF initializes, for the switches.
-pub fn load_early() -> &'static Early {
-    EARLY.get_or_init(|| {
-        let dir = crate::ermine_dir();
-        let mut config = Config::new();
-        for (name, scope) in [("config.toml", Scope::File), ("autoconfig.toml", Scope::Auto)] {
-            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-                let _ = config.load_toml(&text, scope);
-            }
-        }
-        Early {
-            server_allowlist: config.get_str_list("auth.kerberos.server_allowlist"),
-            delegate_allowlist: config.get_str_list("auth.kerberos.delegate_allowlist"),
-            proxy: config.get_string("content.proxy"),
-        }
-    })
-}
-
-/// Chromium switches derived from the early config: `(name, value)`; a `None` value is a
-/// bare switch.
-pub fn switches(early: &Early) -> Vec<(&'static str, Option<String>)> {
-    let mut out = Vec::new();
-    let allowlist = match std::env::var("ERMINE_AUTH_SERVER_ALLOWLIST") {
-        Ok(env) => env,
-        Err(_) => early.server_allowlist.join(","),
-    };
-    if !allowlist.is_empty() {
-        out.push(("auth-server-allowlist", Some(allowlist)));
-    }
-    if !early.delegate_allowlist.is_empty() {
-        out.push((
-            "auth-negotiate-delegate-allowlist",
-            Some(early.delegate_allowlist.join(",")),
-        ));
-    }
-    match early.proxy.trim() {
-        "" | "system" => {}
-        "none" => out.push(("no-proxy-server", None)),
-        p if p.starts_with("pac+") => out.push(("proxy-pac-url", Some(p[4..].to_string()))),
-        p if p.ends_with(".pac") => out.push(("proxy-pac-url", Some(p.to_string()))),
-        p => out.push(("proxy-server", Some(p.to_string()))),
-    }
-    out
-}
-
 /// Refresh the policy from the config (called from `Core::apply_config`).
 pub fn sync(config: &Config) {
     let netrc_enabled = config.get_bool("auth.netrc");
@@ -315,17 +261,4 @@ mod tests {
         assert_eq!(choose_cert(&p, "x", 443, &certs), CertChoice::Pick(0));
     }
 
-    #[test]
-    fn switch_list() {
-        let e = Early { server_allowlist: vec!["*.corp.example.com".into(), "intranet".into()], delegate_allowlist: vec!["kdc".into()], proxy: "pac+http://proxy/wpad.dat".into() };
-        let s = switches(&e);
-        assert!(s.contains(&("auth-server-allowlist", Some("*.corp.example.com,intranet".into()))));
-        assert!(s.contains(&("proxy-pac-url", Some("http://proxy/wpad.dat".into()))));
-        assert!(s.contains(&("auth-negotiate-delegate-allowlist", Some("kdc".into()))));
-        let e = Early { server_allowlist: vec![], delegate_allowlist: vec![], proxy: "none".into() };
-        assert_eq!(switches(&e), vec![("no-proxy-server", None)]);
-        let e = Early { server_allowlist: vec![], delegate_allowlist: vec![], proxy: "socks5://localhost:1080".into() };
-        assert_eq!(switches(&e), vec![("proxy-server", Some("socks5://localhost:1080".into()))]);
-        assert!(switches(&Early { server_allowlist: vec![], delegate_allowlist: vec![], proxy: "system".into() }).is_empty());
-    }
 }

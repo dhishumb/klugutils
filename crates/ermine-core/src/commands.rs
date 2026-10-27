@@ -21,6 +21,15 @@ pub fn builtin_commands() -> CommandRegistry {
         "adblock-update",
         "Update block lists for both the host- and the Brave ad blocker.",
     ));
+    // Ermine-only: the searchable bindings list (`<Space>?`, `F1`).
+    r.register(
+        CommandSpec::new(
+            "keys",
+            "Show every key binding in a searchable list; type to filter, Enter runs the selected binding's command.",
+        )
+        .arg(ArgSpec::optional("key", "A key sequence to run the binding of."))
+        .maxsplit(0),
+    );
     r.register(
         CommandSpec::new("back", "Go back in the history of the current tab.")
             .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))

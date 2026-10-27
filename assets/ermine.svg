@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b3350"/>
+      <stop offset="1" stop-color="#121626"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <!-- ermine: white body in a sinuous S, black-tipped tail -->
+  <path d="M250 700 C 230 560, 330 470, 450 470 C 560 470, 600 540, 690 520 C 760 505, 790 440, 790 380 C 790 320, 740 280, 690 300 C 660 312, 650 350, 665 380"
+        fill="none" stroke="#f4f1ea" stroke-width="150" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- tail -->
+  <path d="M250 700 C 240 760, 260 820, 330 840" fill="none" stroke="#f4f1ea" stroke-width="110" stroke-linecap="round"/>
+  <path d="M330 840 C 380 852, 420 830, 440 790" fill="none" stroke="#1a1a1f" stroke-width="110" stroke-linecap="round"/>
+  <!-- head -->
+  <circle cx="700" cy="300" r="112" fill="#f4f1ea"/>
+  <ellipse cx="640" cy="236" rx="38" ry="46" fill="#f4f1ea"/>
+  <ellipse cx="748" cy="222" rx="38" ry="46" fill="#f4f1ea"/>
+  <ellipse cx="640" cy="236" rx="18" ry="24" fill="#e2b8b2"/>
+  <ellipse cx="748" cy="222" rx="18" ry="24" fill="#e2b8b2"/>
+  <circle cx="676" cy="298" r="16" fill="#1a1a1f"/>
+  <circle cx="738" cy="290" r="16" fill="#1a1a1f"/>
+  <circle cx="712" cy="350" r="18" fill="#2a2a2f"/>
+</svg>

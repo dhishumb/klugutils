@@ -186,6 +186,7 @@ Type=Application
 Name=Ermine
 Comment=Keyboard-driven web browser
 Exec=$BIN_DIR/ermine %u
+Icon=$DEST/ermine.png
 Terminal=false
 Categories=Network;WebBrowser;
 MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;

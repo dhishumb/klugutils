@@ -138,6 +138,9 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("<Ctrl-^>", "tab-focus last"),
             ("<Ctrl-V>", "mode-enter passthrough"),
             ("<Ctrl-Q>", "quit"),
+            // Ermine: the searchable bindings list, kludge-style (`<leader> ?`, F1).
+            ("<Space>?", "keys"),
+            ("<F1>", "keys"),
             ("ZQ", "quit"),
             ("ZZ", "quit --save"),
             ("<Ctrl-F>", "scroll-page 0 1"),

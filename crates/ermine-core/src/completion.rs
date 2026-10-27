@@ -36,6 +36,8 @@ pub struct Sources<'a> {
     pub quickmarks: &'a [(String, String)],
     /// `(url, title)` bookmarks in file order.
     pub bookmarks: &'a [(String, String)],
+    /// `(mode, key, command)` for every binding, for `:keys`.
+    pub bindings: &'a [(String, String, String)],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -225,6 +227,7 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
         ("bookmark-load" | "bookmark-del", 0) => vec![bookmarks(s)],
         ("mode-enter", 0) => vec![modes()],
         ("session-load" | "session-delete" | "session-save", 0) => vec![sessions(s)],
+        ("keys", 0) => vec![bindings(s)],
         _ => Vec::new(),
     };
     (prefix, partial, cats)
@@ -256,7 +259,7 @@ fn commands(s: &Sources) -> Category {
     let mut items: Vec<Item> = s
         .registry
         .specs()
-        .filter(|spec| spec.deprecated.is_none() && !spec.debug)
+        .filter(|spec| spec.deprecated.is_none() && !spec.debug && !spec.not_implemented)
         .map(|spec| Item {
             text: spec.name.clone(),
             desc: spec.desc.clone(),
@@ -464,6 +467,22 @@ fn sessions(s: &Sources) -> Category {
     }
 }
 
+fn bindings(s: &Sources) -> Category {
+    let items = s
+        .bindings
+        .iter()
+        .map(|(mode, key, command)| Item {
+            text: key.clone(),
+            desc: command.clone(),
+            extra: mode.clone(),
+        })
+        .collect();
+    Category {
+        name: "Bindings".into(),
+        items,
+    }
+}
+
 fn modes() -> Category {
     let items = [
         KeyMode::Normal,
@@ -504,6 +523,7 @@ mod tests {
             sessions: &[],
             quickmarks: &[],
             bookmarks: &[],
+            bindings: &[],
         }
     }
 

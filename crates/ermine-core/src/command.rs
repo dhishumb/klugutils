@@ -188,6 +188,8 @@ pub struct CommandSpec {
     pub debug: bool,
     /// Registered by an external script over RPC (invocations are forwarded to it).
     pub remote: Option<String>,
+    /// Known but not implemented by this browser: hidden from completion.
+    pub not_implemented: bool,
 }
 
 impl CommandSpec {
@@ -204,6 +206,7 @@ impl CommandSpec {
             deprecated: None,
             debug: false,
             remote: None,
+            not_implemented: false,
         }
     }
     pub fn arg(mut self, arg: ArgSpec) -> Self {

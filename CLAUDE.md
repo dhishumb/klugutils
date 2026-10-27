@@ -88,6 +88,16 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
   (`rpc_capture`) and emits events (`rpc_emit`) from the places where state changes.
+- `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
+  command-line switches (auth allowlists, proxy, colour scheme, session-cookie
+  persistence); `src/cookies.rs` prunes session cookies outside
+  `content.cookies.persist_session` at startup and quit (a `CookieVisitor` on the IO thread).
+- `crates/ermine-app/src/shell/marks.rs` — scroll marks, `:screenshot` (DevTools
+  `Page.captureScreenshot`), `:insert-text`, and the insert-mode signals from
+  `src/js/insert.js` (console messages `__ermine:focus:click|auto|load` / `__ermine:blur`,
+  caught in `on_console_message`, mapped onto `input.insert_mode.*`). `assets/` holds the
+  icon (SVG source, `mac/ermine.icns`, `ermine.png`); xtask passes `assets` as the
+  bundle's resources dir so cef sets `CFBundleIconFile`.
 - `crates/ermine-app/src/auth.rs` — the `auth.*` policy: netrc parsing and lookup, client
   certificate rules (`choose_cert`), the startup switches from an early config read
   (`load_early`, used by `on_before_command_line_processing`); state behind a lock so
@@ -270,6 +280,16 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   refused, `auth.negotiate_delegate_allowlist` unknown, on both the global and the request
   context manager), so there is no runtime path for them. A client certificate decision
   sticks to the TLS session: test policy changes with a fresh process.
+
+- Insert mode is never entered from a key event: `on_pre_key_event` only records
+  `focus_on_editable_field`; the page script's focus signals decide (so a site that
+  auto-focuses a field does not steal the bindings). `NOT_IMPLEMENTED` in shell.rs flags
+  commands hidden from completion (`CommandSpec::not_implemented`); regenerate the list
+  when `execute` grows. `main.rs` re-launches itself detached when stderr is a TTY
+  (`detach_from_terminal`; `-f`, `ERMINE_FOREGROUND=1`), so tests that need a terminal
+  launch go through a real pty (`pty.fork` in Python; `script` cannot allocate one here).
+- DevTools: `js_result` hands the method's own dictionary to the callback when there is
+  no `result` key (`Page.captureScreenshot` -> `{data}`).
 
 ## Testing by driving the real app
 

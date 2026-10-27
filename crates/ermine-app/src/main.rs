@@ -8,7 +8,9 @@
 
 mod auth;
 mod blocking;
+mod cookies;
 mod custom_schemes;
+mod early;
 mod fetch;
 mod greasemonkey;
 mod history;
@@ -82,7 +84,8 @@ fn handle_cli_flags() {
         }
         Some("--help" | "-h") => {
             println!(
-                "ermine {VERSION}\n\nusage: ermine [URL]\n\n  -V, --version   print the version\n  -h, --help      print this help\n\n\
+                "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  -h, --help        print this help\n\n\
+                 While Ermine runs, `ermine URL` opens the URL in it.\n\
                  ERMINE_DIR overrides the home directory (default ~/.ermine).\n\
                  RUST_LOG=ermine=debug traces keys, modes and commands."
             );
@@ -114,10 +117,10 @@ wrap_app! {
                     Some(&CefString::from("x11")),
                 );
             }
-            // auth.kerberos.server_allowlist (or ERMINE_AUTH_SERVER_ALLOWLIST) and
-            // content.proxy are command-line switches, read from the config before CEF starts.
+            // auth.kerberos.*, content.proxy and the colour scheme are command-line switches,
+            // read from the config before CEF starts (`early.rs`).
             if _process_type.is_none_or(|t| t.to_string().is_empty()) {
-                for (name, value) in auth::switches(auth::load_early()) {
+                for (name, value) in early::switches(early::load()) {
                     match value {
                         Some(v) => {
                             tracing::info!("auth: --{name}={v}");
@@ -180,8 +183,10 @@ fn forward_to_running_instance() {
         return;
     };
     let _ = client.set_timeout(Some(std::time::Duration::from_secs(10)));
-    let (commands, urls): (Vec<String>, Vec<String>) =
-        args.into_iter().partition(|a| a.starts_with(':'));
+    let (commands, urls): (Vec<String>, Vec<String>) = args
+        .into_iter()
+        .filter(|a| a != "-f" && a != "--foreground")
+        .partition(|a| a.starts_with(':'));
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
@@ -201,9 +206,56 @@ fn forward_to_running_instance() {
     }
 }
 
+/// Started from a terminal: re-launch detached (new process group, output to
+/// `~/.ermine/ermine.log`) and exit, so the shell prompt comes back. `-f`/`--foreground`
+/// or `ERMINE_FOREGROUND=1` keeps the process attached (and the log on stderr).
+fn detach_from_terminal() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.starts_with("--type=")) {
+        return;
+    }
+    if std::env::var_os("ERMINE_FOREGROUND").is_some()
+        || args.iter().any(|a| a == "-f" || a == "--foreground")
+        || unsafe { libc::isatty(2) } == 0
+    {
+        return;
+    }
+    let dir = ermine_dir();
+    let log = dir.join("ermine.log");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(file) = std::fs::File::create(&log) else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    use std::os::unix::process::CommandExt;
+    let Ok(out) = file.try_clone() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&args)
+        .env("ERMINE_FOREGROUND", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out))
+        .stderr(std::process::Stdio::from(file))
+        .process_group(0);
+    match cmd.spawn() {
+        Ok(_) => {
+            eprintln!(
+                "ermine: running in the background (log: {}); -f keeps it in the terminal",
+                log.display()
+            );
+            std::process::exit(0);
+        }
+        Err(e) => eprintln!("ermine: could not detach ({e}); staying in the foreground"),
+    }
+}
+
 fn main() {
     handle_cli_flags();
     forward_to_running_instance();
+    detach_from_terminal();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(logbuf::Tee)
@@ -265,6 +317,9 @@ fn main() {
     #[allow(unused_mut)]
     let mut settings = Settings {
         external_message_pump: 1,
+        // content.cookies.persist_session: session cookies are written to disk only when
+        // some site is allowed to keep them; `cookies::prune` removes the others.
+        persist_session_cookies: early::load().store_cookies as _,
         no_sandbox: !cfg!(feature = "sandbox") as _,
         root_cache_path: CefString::from(cache.to_str().unwrap()),
         cache_path: CefString::from(cache.join("default").to_str().unwrap()),

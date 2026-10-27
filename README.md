@@ -8,7 +8,7 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.18.0, milestones 1 (core browsing), 2 (qutebrowser parity) and 3 (RPC and SDKs) complete, milestone 4 (corporate SSO) started with Kerberos allowlists, netrc logins, client certificate rules and proxies: RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode.. Next: Okta FastPass and Entra ID. qutebrowser's key model, modes, command parser,
+Status: 0.19.0, milestones 1 (core browsing), 2 (qutebrowser parity) and 3 (RPC and SDKs) complete, milestone 4 (corporate SSO) started (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins) and milestone 5 (daily-driver polish) started: RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode.. Next: Okta FastPass and Entra ID. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -33,7 +33,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.18.0
+VERSION=0.19.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -53,7 +53,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.18.0
+ermine --version    # -> ermine 0.19.0
 ermine              # or: open -a Ermine
 ```
 
@@ -65,7 +65,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.18.0
+git checkout v0.19.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
@@ -81,7 +81,8 @@ cargo test -p ermine-core                                     # ported qutebrows
 
 ## First five minutes
 
-The bindings are qutebrowser's. `o` opens the command line with `:open `, `O` the same in a
+The bindings are qutebrowser's; `<Space>?` or `F1` lists them all, searchable (`:keys`).
+`o` opens the command line with `:open `, `O` the same in a
 new tab, `:` an empty command line; `Enter` runs it, `Esc` leaves. `j`/`k`/`gg`/`G` scroll,
 counts work (`5j`), `H`/`L` go back and forward, `r` reloads, `yy` yanks the URL, `+`/`-`/`=`
 zoom, `/` searches with `n`/`N`, `i` enters insert mode (also entered automatically when a text
@@ -108,6 +109,8 @@ command history. `:session-save` and `:session-load` keep sets of tabs; with `[a
 session = true` in the config the open tabs come back on the next start.
 `;;` chains commands and `{url}` expands in arguments. `:quit` or Cmd-Q quits.
 
+From a terminal, `ermine` returns at once and logs to `~/.ermine/ermine.log` (`-f` keeps it
+attached). Pages see your desktop's dark or light mode (`colors.webpage.preferred_color_scheme`).
 Commands can be given on the command line and run once the first tab exists, which also makes
 a scripted session: `ermine https://example.com ':open -t https://example.org' ':later 3000
 tab-prev'`. While Ermine runs, `ermine URL` from a terminal opens the URL in it (per
@@ -152,7 +155,8 @@ tab search, `pass` form filling, a reader view and a Claude summary, tab sorting
 `docs/SSO.md` covers what works today: Kerberos/NTLM allowlists
 (`auth.kerberos.server_allowlist`), logins from `~/.netrc`, client certificate rules
 (`auth.client_cert.rules`), proxies and PAC scripts (`content.proxy`), enterprise CAs
-through the platform trust store. Okta FastPass and Entra ID device sign-in are next.
+through the platform trust store, and which sites keep their sign-in across restarts
+(`content.cookies.persist_session`). Okta FastPass and Entra ID device sign-in are next.
 
 ## Configuration
 

@@ -1,0 +1,143 @@
+//! Settings that must be known before Chromium starts: they become command-line switches
+//! in `on_before_command_line_processing`, so the config files are read here, before
+//! `cef::initialize` (the shell's `Core` does not exist yet).
+
+use ermine_core::config::{Config, Scope};
+use std::sync::OnceLock;
+
+pub struct Early {
+    pub server_allowlist: Vec<String>,
+    pub delegate_allowlist: Vec<String>,
+    pub proxy: String,
+    /// `colors.webpage.preferred_color_scheme`: auto | light | dark.
+    pub color_scheme: String,
+    /// `colors.webpage.darkmode.enabled`: Chromium's forced dark rendering of pages.
+    pub darkmode: bool,
+    /// The desktop is in dark mode (consulted for `auto`).
+    pub system_dark: bool,
+    /// `content.cookies.store` and a non-empty `content.cookies.persist_session`: session
+    /// cookies are written to disk at all (and pruned to the patterns by `cookies.rs`).
+    pub store_cookies: bool,
+}
+
+static EARLY: OnceLock<Early> = OnceLock::new();
+
+pub fn load() -> &'static Early {
+    EARLY.get_or_init(|| {
+        let dir = crate::ermine_dir();
+        let mut config = Config::new();
+        for (name, scope) in [("config.toml", Scope::File), ("autoconfig.toml", Scope::Auto)] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+                let _ = config.load_toml(&text, scope);
+            }
+        }
+        Early {
+            server_allowlist: config.get_str_list("auth.kerberos.server_allowlist"),
+            delegate_allowlist: config.get_str_list("auth.kerberos.delegate_allowlist"),
+            proxy: config.get_string("content.proxy"),
+            color_scheme: config.get_string("colors.webpage.preferred_color_scheme"),
+            darkmode: config.get_bool("colors.webpage.darkmode.enabled"),
+            system_dark: system_dark(),
+            store_cookies: config.get_bool("content.cookies.store")
+                && !config.get_str_list("content.cookies.persist_session").is_empty(),
+        }
+    })
+}
+
+/// Whether the desktop prefers dark colours (macOS appearance, GNOME colour scheme, or a
+/// dark GTK theme name).
+pub fn system_dark() -> bool {
+    if cfg!(target_os = "macos") {
+        return std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"));
+    }
+    if let Ok(o) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        && o.status.success()
+    {
+        return String::from_utf8_lossy(&o.stdout).contains("dark");
+    }
+    std::env::var("GTK_THEME").is_ok_and(|t| t.to_ascii_lowercase().contains("dark"))
+}
+
+/// Chromium switches derived from the early config: `(name, value)`; a `None` value is a
+/// bare switch.
+pub fn switches(early: &Early) -> Vec<(&'static str, Option<String>)> {
+    let mut out = Vec::new();
+    let allowlist = match std::env::var("ERMINE_AUTH_SERVER_ALLOWLIST") {
+        Ok(env) => env,
+        Err(_) => early.server_allowlist.join(","),
+    };
+    if !allowlist.is_empty() {
+        out.push(("auth-server-allowlist", Some(allowlist)));
+    }
+    if !early.delegate_allowlist.is_empty() {
+        out.push((
+            "auth-negotiate-delegate-allowlist",
+            Some(early.delegate_allowlist.join(",")),
+        ));
+    }
+    match early.proxy.trim() {
+        "" | "system" => {}
+        "none" => out.push(("no-proxy-server", None)),
+        p if p.starts_with("pac+") => out.push(("proxy-pac-url", Some(p[4..].to_string()))),
+        p if p.ends_with(".pac") => out.push(("proxy-pac-url", Some(p.to_string()))),
+        p => out.push(("proxy-server", Some(p.to_string()))),
+    }
+    let dark = match early.color_scheme.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => early.system_dark,
+    };
+    if dark {
+        // Chromium's UI theme, which is what `prefers-color-scheme` reports to pages.
+        out.push(("force-dark-mode", None));
+    }
+    if early.darkmode {
+        out.push(("enable-features", Some("WebContentsForceDark".into())));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn early(proxy: &str, scheme: &str, system_dark: bool) -> Early {
+        Early {
+            server_allowlist: vec![],
+            delegate_allowlist: vec![],
+            proxy: proxy.into(),
+            color_scheme: scheme.into(),
+            darkmode: false,
+            system_dark,
+            store_cookies: true,
+        }
+    }
+
+    #[test]
+    fn switch_list() {
+        let mut e = early("pac+http://proxy/wpad.dat", "light", true);
+        e.server_allowlist = vec!["*.corp.example.com".into(), "intranet".into()];
+        e.delegate_allowlist = vec!["kdc".into()];
+        let s = switches(&e);
+        assert!(s.contains(&("auth-server-allowlist", Some("*.corp.example.com,intranet".into()))));
+        assert!(s.contains(&("auth-negotiate-delegate-allowlist", Some("kdc".into()))));
+        assert!(s.contains(&("proxy-pac-url", Some("http://proxy/wpad.dat".into()))));
+        assert!(!s.iter().any(|(n, _)| *n == "force-dark-mode"));
+        assert_eq!(switches(&early("none", "light", false)), vec![("no-proxy-server", None)]);
+        assert_eq!(
+            switches(&early("socks5://localhost:1080", "light", false)),
+            vec![("proxy-server", Some("socks5://localhost:1080".into()))]
+        );
+        assert!(switches(&early("system", "light", false)).is_empty());
+        assert_eq!(switches(&early("system", "auto", true)), vec![("force-dark-mode", None)]);
+        assert_eq!(switches(&early("system", "dark", false)), vec![("force-dark-mode", None)]);
+        let mut e = early("system", "auto", false);
+        e.darkmode = true;
+        assert_eq!(switches(&e), vec![("enable-features", Some("WebContentsForceDark".into()))]);
+    }
+}

@@ -29,6 +29,7 @@ mod caret;
 mod downloads;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
+mod marks;
 pub mod pages;
 mod scripts;
 mod spawn;
@@ -302,7 +303,16 @@ impl Core {
     fn new() -> Self {
         let mut core = Self {
             modeman: ModeManager::new(InputConfig::with_defaults()),
-            registry: builtin_commands(),
+            registry: {
+                let mut r = builtin_commands();
+                for name in NOT_IMPLEMENTED {
+                    if let Some(mut spec) = r.unregister(name) {
+                        spec.not_implemented = true;
+                        r.register(spec);
+                    }
+                }
+                r
+            },
             parser_config: ParserConfig::default(),
             config: Config::new(),
             config_warnings: Vec::new(),
@@ -352,6 +362,18 @@ impl Core {
     fn apply_config(&mut self) {
         let cfg = &self.config;
         crate::auth::sync(cfg);
+        crate::cookies::configure(
+            cfg.get_str_list("content.cookies.persist_session")
+                .iter()
+                .filter_map(|p| match UrlPattern::parse(p) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        tracing::warn!("content.cookies.persist_session: {p}: {e}");
+                        None
+                    }
+                })
+                .collect(),
+        );
         let mut input = InputConfig::with_defaults();
         // CEF reports Cmd and Ctrl distinctly; the Qt-era macOS swap must not be applied.
         input.platform = Platform::Other;
@@ -393,6 +415,22 @@ impl Core {
         self.parser_config.use_best_match = cfg.get_bool("completion.use_best_match");
     }
 }
+
+/// qutebrowser commands Ermine does not implement yet: kept registered (so `:help` and
+/// the error message know them) but hidden from completion.
+const NOT_IMPLEMENTED: &[&str] = &[
+    "click-element", "cmd-edit", "cmd-later", "cmd-repeat", "cmd-run-with-count",
+    "command-history-next", "command-history-prev", "config-clear", "config-write-py",
+    "debug-all-objects", "debug-cache-stats", "debug-clear-ssl-errors", "debug-console",
+    "debug-crash", "debug-dump-history", "debug-dump-page", "debug-keytester",
+    "debug-log-capacity", "debug-log-filter", "debug-pyeval", "debug-set-fake-clipboard",
+    "debug-trace", "debug-webaction", "devtools-focus", "fake-key", "macro-record",
+    "macro-run", "process", "report", "restart", "rl-backward-char",
+    "rl-backward-delete-char", "rl-backward-kill-word", "rl-backward-word",
+    "rl-beginning-of-line", "rl-delete-char", "rl-end-of-line", "rl-filename-rubout",
+    "rl-forward-char", "rl-forward-word", "rl-kill-line", "rl-kill-word", "rl-rubout",
+    "rl-unix-line-discard", "rl-yank", "save",
+];
 
 fn scope_of(temp: bool) -> Scope {
     if temp { Scope::Temp } else { Scope::Auto }
@@ -564,6 +602,11 @@ pub struct Shell {
     rpc_conns: HashMap<u64, rpc::RpcConn>,
     /// Message capture stack: `command.run` collects what a command says.
     rpc_capture: Vec<Vec<(String, String)>>,
+    /// Scroll marks (`set-mark`/`jump-mark`); global marks keyed by their letter, local
+    /// ones by `url\nkey`.
+    marks: HashMap<String, marks::Mark>,
+    /// A mark jump waiting for the page it navigated to.
+    pending_mark: Option<(f64, f64)>,
     /// Remote invocations sent while the current `command.run` ran: `(conn, request id)`.
     rpc_inflight: Vec<(u64, u64)>,
     /// `command.run` requests waiting for remote commands to answer.
@@ -632,6 +675,8 @@ impl Shell {
             spawn_output: None,
             rpc_conns: HashMap::new(),
             rpc_capture: Vec::new(),
+            marks: HashMap::new(),
+            pending_mark: None,
             rpc_inflight: Vec::new(),
             rpc_waiters: Vec::new(),
             greasemonkey: None,
@@ -715,6 +760,7 @@ impl Shell {
             UserEvent::CefReady => {
                 self.cef_ready = true;
                 crate::scheme::register();
+                crate::cookies::prune();
                 self.load_greasemonkey(true);
                 self.sync_blocking_config();
                 crate::blocking::load_caches(|result| {
@@ -786,6 +832,9 @@ impl Shell {
                     BrowserEvent::Loading { id, is_loading } => {
                         if let Some(t) = self.tab_mut(id) {
                             t.loading = is_loading;
+                        }
+                        if !is_loading && self.current_id() == Some(id) {
+                            self.apply_pending_mark();
                         }
                         self.rpc_emit(
                             "tab.loading",
@@ -990,8 +1039,10 @@ impl Shell {
         }
         // qutebrowser's command line: `ermine [URL] [:command ...]`. Commands run once the
         // first tab exists, in order; `:later <ms> <command>` sequences them.
-        let (commands, urls): (Vec<String>, Vec<String>) =
-            std::env::args().skip(1).partition(|a| a.starts_with(':'));
+        let (commands, urls): (Vec<String>, Vec<String>) = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .partition(|a| a.starts_with(':'));
         let explicit_url = urls.into_iter().next().map(|u| self.fuzzy_url(&u));
         // auto_save.session: restore what was open when Ermine last quit.
         let restored = explicit_url.is_none()
@@ -1412,7 +1463,9 @@ impl Shell {
                                 r.get("value").cloned().unwrap_or(serde_json::Value::Null)
                             }
                             Some(r) => r.clone(),
-                            None => serde_json::Value::Null,
+                            // Methods other than Runtime.evaluate answer with their own
+                            // dictionary (`Page.captureScreenshot` -> `{data}`).
+                            None => v.clone(),
                         })
                     }
                 }
@@ -1447,6 +1500,7 @@ impl Shell {
         self.quit_deadline = Some(Instant::now() + Duration::from_secs(3));
         self.rpc_emit("quit", serde_json::json!({}));
         crate::rpc::shutdown();
+        crate::cookies::prune();
         if self.core.config.get_bool("auto_save.session") {
             let s = self.snapshot_session();
             if let Err(e) = session::save("_autosave", &s) {
@@ -1487,18 +1541,10 @@ impl Shell {
             }
             return true;
         }
-        // input.insert_mode.auto_enter: entering an editable element switches to insert mode.
-        let editable = cef_ev.focus_on_editable_field != 0;
-        if editable
-            && !self.editable_focused
-            && self.core.modeman.mode == KeyMode::Normal
-            && self.core.config.get_bool("input.insert_mode.auto_enter")
-        {
-            self.core
-                .modeman
-                .enter(KeyMode::Insert, "editable element focused", true);
-        }
-        self.editable_focused = editable;
+        // Insert mode is entered from the page's focus signals (`js/insert.js`, per
+        // input.insert_mode.*), never from a keypress: bound keys work even while a page
+        // has auto-focused a field, as in qutebrowser.
+        self.editable_focused = cef_ev.focus_on_editable_field != 0;
         let filtered = self
             .core
             .modeman
@@ -1623,11 +1669,14 @@ impl Shell {
                             self.show_next_prompt();
                         }
                     }
-                    ModeEvent::RegisterKey { mode, key } => {
-                        self.state.message = Some(format!(
-                            "{mode} {key}: marks and macros are not implemented yet"
-                        ));
-                    }
+                    ModeEvent::RegisterKey { mode, key } => match mode.name() {
+                        "set_mark" => self.cmd_set_mark(&key),
+                        "jump_mark" => self.cmd_jump_mark(&key),
+                        _ => {
+                            self.state.message =
+                                Some(format!("{mode} {key}: macros are not implemented yet"))
+                        }
+                    },
                     ModeEvent::Error(e) => self.state.message = Some(e),
                 }
             }
@@ -2430,6 +2479,35 @@ impl Shell {
                     self.navigate(&url);
                 }
             }
+            "keys" => {
+                let key = args.pos(0).map(str::to_string);
+                self.cmd_keys(key.as_deref());
+            }
+            "insert-text" => {
+                let text = args.pos(0).unwrap_or("").to_string();
+                self.cmd_insert_text(&text);
+            }
+            "clear-messages" => {
+                self.state.message = None;
+                self.request_redraw();
+            }
+            "set-mark" => {
+                let key = args.pos(0).unwrap_or("").to_string();
+                self.cmd_set_mark(&key);
+            }
+            "jump-mark" => {
+                let key = args.pos(0).unwrap_or("").to_string();
+                self.cmd_jump_mark(&key);
+            }
+            "screenshot" => {
+                let file = args.pos(0).unwrap_or("").to_string();
+                let rect = args.value("rect").map(str::to_string);
+                self.cmd_screenshot(&file, rect.as_deref(), args.flag("force"));
+            }
+            "config-list-add" | "config-list-remove" | "config-dict-add" | "config-dict-remove" => {
+                let name = inv.name.clone();
+                self.cmd_config_collection(&name, args);
+            }
             "greasemonkey-reload" => self.cmd_greasemonkey_reload(args.flag("quiet")),
             "adblock-update" => self.cmd_adblock_update(),
             "spawn" => self.cmd_spawn(&inv),
@@ -2908,6 +2986,7 @@ impl Shell {
             .iter()
             .map(|(u, t)| (u.to_string(), t.to_string()))
             .collect();
+        let bindings = self.all_bindings();
         let sources = Sources {
             registry: &self.core.registry,
             config: &self.core.config,
@@ -2916,6 +2995,7 @@ impl Shell {
             sessions: &sessions,
             quickmarks: &quickmarks,
             bookmarks: &bookmarks,
+            bindings: &bindings,
         };
         let completion = Completion::for_text(&text, &sources);
         tracing::debug!(
@@ -2998,10 +3078,12 @@ impl Shell {
     /// Up/Down with `--history`: walk the command history (filtered by what was typed) when
     /// nothing is selected in the menu. Returns false to fall back to item focus.
     fn history_step(&mut self, which: &str) -> bool {
-        if self
-            .completion
-            .as_ref()
-            .is_some_and(|c| c.selected.is_some())
+        // qutebrowser: Up/Down walk the completion while it is shown, the history otherwise.
+        if self.state.completion.is_some()
+            || self
+                .completion
+                .as_ref()
+                .is_some_and(|c| c.selected.is_some())
         {
             return false;
         }
@@ -3113,6 +3195,113 @@ impl Shell {
                     self.info(msg);
                 }
             }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    /// `(mode, key, command)` for every binding, current mode first.
+    fn all_bindings(&self) -> Vec<(String, String, String)> {
+        // The list opens from the command line, so "current" means the mode before it.
+        let current = match self.core.modeman.mode {
+            KeyMode::Command => KeyMode::Normal,
+            m => m,
+        };
+        let mut modes: Vec<KeyMode> = vec![current];
+        modes.extend(KeyMode::ALL.iter().copied().filter(|m| *m != current));
+        let cfg = self.core.modeman.config();
+        let mut out = Vec::new();
+        for m in modes {
+            let mut here: Vec<(String, String, String)> = cfg
+                .bindings_for(m.name())
+                .map(|(k, c)| (m.name().to_string(), k.to_string(), c.to_string()))
+                .collect();
+            here.sort();
+            out.extend(here);
+        }
+        out
+    }
+
+    /// `:keys [KEY]`: without a key, open the searchable bindings list; with one, run what
+    /// it is bound to (current mode first, then normal mode).
+    fn cmd_keys(&mut self, key: Option<&str>) {
+        let Some(key) = key else {
+            self.run_command_line("cmd-set-text -s :keys", None);
+            self.completion_requested = true;
+            self.update_completion();
+            return;
+        };
+        let Ok(seq) = KeySequence::parse(key) else {
+            return self.error(format!("Invalid key: {key}"));
+        };
+        let current = self.core.modeman.mode;
+        let cfg = self.core.modeman.config();
+        let found = [current, KeyMode::Normal]
+            .iter()
+            .find_map(|m| cfg.bindings_for(m.name()).find(|(k, _)| **k == seq).map(|(_, c)| c.to_string()));
+        match found {
+            Some(command) => self.run_command_line(&command, None),
+            None => self.error(format!("{key} is not bound")),
+        }
+    }
+
+    /// `config-list-add/remove` and `config-dict-add/remove`.
+    fn cmd_config_collection(&mut self, name: &str, args: &ermine_core::command::ParsedArgs) {
+        let temp = args.flag("temp");
+        let Some(option) = args.pos(0).map(str::to_string) else {
+            return self.error(format!("{name}: option required"));
+        };
+        let current = self.core.config.get(&option);
+        let value = match name {
+            "config-list-add" | "config-list-remove" => {
+                let Value::List(mut items) = current else {
+                    return self.error(format!("{option} is not a list option!"));
+                };
+                let Some(v) = args.pos(1).map(str::to_string) else {
+                    return self.error(format!("{name}: value required"));
+                };
+                if name == "config-list-add" {
+                    items.push(Value::Str(v));
+                } else {
+                    let before = items.len();
+                    items.retain(|i| i.as_str() != Some(v.as_str()));
+                    if items.len() == before {
+                        return self.error(format!("{v} is not in {option}!"));
+                    }
+                }
+                Value::List(items)
+            }
+            _ => {
+                let Value::Dict(mut items) = current else {
+                    return self.error(format!("{option} is not a dict option!"));
+                };
+                let Some(key) = args.pos(1).map(str::to_string) else {
+                    return self.error(format!("{name}: key required"));
+                };
+                if name == "config-dict-add" {
+                    let Some(v) = args.pos(2).map(str::to_string) else {
+                        return self.error(format!("{name}: value required"));
+                    };
+                    match items.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, slot)) if args.flag("replace") => *slot = Value::Str(v),
+                        Some(_) => {
+                            return self.error(format!(
+                                "{key} already exists in {option} - use --replace to overwrite!"
+                            ));
+                        }
+                        None => items.push((key, Value::Str(v))),
+                    }
+                } else {
+                    let before = items.len();
+                    items.retain(|(k, _)| *k != key);
+                    if items.len() == before {
+                        return self.error(format!("{key} is not in {option}!"));
+                    }
+                }
+                Value::Dict(items)
+            }
+        };
+        match self.core.config.set(&option, value, None, scope_of(temp)) {
+            Ok(()) => self.after_config_change(temp),
             Err(e) => self.error(e.to_string()),
         }
     }
@@ -3713,6 +3902,26 @@ wrap_display_handler! {
     struct ErmineDisplayHandler;
 
     impl DisplayHandler {
+        /// `__ermine:` messages come from our page scripts (insert-mode signals) and are
+        /// swallowed; everything else stays in the page's console.
+        fn on_console_message(
+            &self,
+            browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let msg = cef_str(message);
+            let Some(signal) = msg.strip_prefix("__ermine:") else {
+                return 0;
+            };
+            let id = browser_id(browser);
+            let signal = signal.to_string();
+            shell_call(move |s| s.page_signal(id, &signal));
+            1
+        }
+
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title.map(CefString::to_string).unwrap_or_default();
             send(UserEvent::Browser(BrowserEvent::Title { id: browser_id(browser), title }));

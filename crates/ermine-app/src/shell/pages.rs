@@ -33,7 +33,13 @@ background:#dde3ef;color:#334;border-radius:.5em;font-size:1.3em;font-weight:bol
 .tile img{position:absolute;inset:0;width:100%;height:100%;padding:.5em;box-sizing:border-box;\
 background:#fff;border-radius:.5em}\
 .tile .name{font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
-.tile .host{color:#777;font-size:.8em;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
+.tile .host{color:#777;font-size:.8em;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+.keys{color:#777;font-size:.85em;margin-top:2em}.keys code{margin-right:.2em}\
+@media (prefers-color-scheme: dark){body{color:#ddd;background:#1b1b1f}a{color:#8ab4f8}td.k{color:#aaa}\
+pre{background:#111;border-color:#333}tr.changed td{background:#3a3520}code{background:#2a2a2e}\
+h2{border-color:#444}.search input{background:#26262b;color:#eee;border-color:#444}\
+.tile{background:#26262b;border-color:#3a3a40;color:#ddd}.tile:hover{border-color:#777}\
+.tile .ini{background:#3a4260;color:#dde}.tile .host{color:#999}.desc,.keys{color:#aaa}p.empty{color:#888}}";
 
 fn page(title: &str, body: &str) -> Page {
     Page::html(format!(
@@ -149,6 +155,13 @@ impl Shell {
         body.push_str(&tiles("Quickmarks", &quickmarks));
         body.push_str(&tiles("Bookmarks", &bookmarks));
         body.push_str(&tiles("Most visited", &top));
+        body.push_str(
+            "<p class=\"keys\"><code>o</code> open <code>O</code> open in a new tab \
+             <code>f</code> follow a link <code>d</code> close tab <code>J</code>/<code>K</code> \
+             next/previous tab <code>H</code>/<code>L</code> back/forward <code>/</code> find \
+             <code>:</code> command line <code>Esc</code> back to normal mode; \
+             <a href=\"ermine://bindings\">all bindings</a>, <a href=\"ermine://help\">help</a></p>",
+        );
         page("Ermine", &body)
     }
 
@@ -316,6 +329,9 @@ impl Shell {
         if !topic.is_empty() {
             if let Some(spec) = self.core.registry.get(topic) {
                 let mut body = format!("<h1>:{}</h1><p>{}</p>", esc(&spec.name), esc(&spec.desc));
+                if spec.not_implemented {
+                    body.push_str("<p class=\"desc\"><b>Not implemented in Ermine yet.</b></p>");
+                }
                 body.push_str("<h2>Arguments</h2>");
                 body.push_str(&rows(spec.args.iter().map(|a| {
                     let name = if a.is_flag() {

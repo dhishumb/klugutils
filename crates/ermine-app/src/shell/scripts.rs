@@ -64,7 +64,7 @@ impl Shell {
 
     /// The scripts every new document in a tab gets, in order.
     fn page_script_sources(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = vec![super::marks::INSERT_JS.to_string()];
         if let Some(css) = &self.user_css {
             out.push(format!(
                 "(function(){{var s=document.createElement('style');s.id='ermine-user-css';\

@@ -8,6 +8,60 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-10-27
+
+Daily-driver polish from the first day at work: background launch, an icon, dark mode, a
+searchable bindings list, insert mode that no longer swallows your keys, a command list that
+scrolls, and sign-ins that survive a restart for the sites you choose. Milestone 5 phase A.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.19.0 &&
+./scripts/install.sh --upgrade` from source. Behaviour changes: `ermine` started from a
+terminal now returns at once (use `-f` to stay attached); focusing a text field by keyboard
+or page script no longer enters insert mode (clicking one still does); `Up`/`Down` on the
+command line move through the completion while it is shown. To keep a sign-in across
+restarts, list the sites: `content.cookies.persist_session = ["*://*.okta.com/*",
+"*://jira.example.com/*"]`.
+
+### Added
+
+- **Searchable bindings list**: `:keys` (bound to `<Space>?` and `F1`, as in kludge) opens
+  every binding in the completion menu, current mode first; type to filter by key,
+  command or mode; `Enter` runs the selected binding's command.
+- **Session cookies for chosen sites**: `content.cookies.persist_session` is a list of URL
+  patterns whose session cookies survive a restart (the identity provider, the work
+  sites); all other session cookies are deleted at quit and at startup, as Chrome does.
+  qutebrowser keeps every session cookie; Ermine keeps only what you list.
+- **Dark mode**: `colors.webpage.preferred_color_scheme` (`auto` follows the desktop
+  appearance on macOS and GNOME, `dark`, `light`) is what pages see in
+  `prefers-color-scheme`; `colors.webpage.darkmode.enabled` turns on Chromium's forced
+  dark rendering. The `ermine://` pages follow it too.
+- **An icon**: a white stoat on a dark tile (`assets/ermine.svg`), in the app bundle and in
+  the Linux desktop entry.
+- `:set-mark`/`:jump-mark` (`m` and `` ` `` keys): scroll marks, uppercase ones global
+  across pages. `:screenshot FILE [--rect WxH+X+Y] [--force]` through DevTools.
+  `:insert-text`, `:clear-messages`, `:config-list-add/remove`, `:config-dict-add/remove`.
+- The start page shows the essential keys at the bottom and links to all bindings.
+
+### Changed
+
+- **Launching**: `ermine` from a terminal detaches into the background and logs to
+  `~/.ermine/ermine.log`; `-f`/`--foreground` keeps it attached. Launching from the Dock or
+  a script is unchanged.
+- **Insert mode** follows qutebrowser's `input.insert_mode.*` properly: a click into a
+  field enters it (`auto_enter`), a field focused by the page after load does only with
+  `auto_load = true` (default false), losing focus leaves it with `auto_leave`. Before, the
+  first key pressed while a page had auto-focused a field switched to insert mode and typed
+  into the field, which on sites like Jira made every binding seem dead. Page scripts
+  report the focus changes (`js/insert.js`); the keys themselves always reach the bindings.
+- **Completion menu**: scrolls to keep the selection visible (and with the mouse wheel);
+  `Up`/`Down` move through it while it is shown and through the command history otherwise.
+- Commands qutebrowser has but Ermine does not implement yet are hidden from completion
+  and say so in `:help`; `ermine://help` still lists them.
+- DevTools results of methods other than `Runtime.evaluate` were discarded (a page script
+  identifier, a screenshot); fixed.
+
 ## [0.18.0] — 2026-10-27
 
 Kerberos allowlists, netrc logins, client certificate rules and proxies from the config.

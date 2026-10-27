@@ -68,6 +68,8 @@ pub struct ChromeState {
     pub prompt: Option<PromptView>,
     /// Shown above the statusbar in command mode when it has rows.
     pub completion: Option<CompletionView>,
+    /// First row of the completion menu that is drawn (kept across frames).
+    pub completion_scroll: usize,
     /// Set by the menu when a row was clicked; the shell applies it after rendering.
     pub clicked_item: Option<(usize, usize)>,
     /// Set by the command line when the user edited its text (not when the shell set it).
@@ -101,6 +103,7 @@ impl Default for ChromeState {
         Self {
             prompt: None,
             completion: None,
+            completion_scroll: 0,
             clicked_item: None,
             cmdline_edited: false,
             tabs: Vec::new(),
@@ -477,71 +480,86 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let width = ui.available_width();
                 let cols = [width * 0.42, width * 0.38, width * 0.20];
-                let mut shown_rows = 0.0;
-                for (ci, (name, rows)) in view.categories.iter().enumerate() {
-                    if shown_rows + COMPLETION_ROW_H > view.height {
-                        break;
+                // Rows (category headers and items) in one list; scrolled by whole rows so
+                // the selected item stays visible, and by the mouse wheel.
+                let mut flat: Vec<(usize, Option<usize>)> = Vec::new();
+                for (ci, (_, rows)) in view.categories.iter().enumerate() {
+                    flat.push((ci, None));
+                    for ri in 0..rows.len() {
+                        flat.push((ci, Some(ri)));
                     }
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(width, COMPLETION_ROW_H),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(45, 45, 52));
-                    ui.painter().text(
-                        rect.left_center() + egui::vec2(6.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        name,
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::from_rgb(200, 200, 120),
-                    );
-                    shown_rows += COMPLETION_ROW_H;
-                    for (ri, row) in rows.iter().enumerate() {
-                        if shown_rows + COMPLETION_ROW_H > view.height {
-                            break;
-                        }
-                        let selected = view.selected == Some((ci, ri));
-                        let (rect, resp) = ui.allocate_exact_size(
+                }
+                let visible = (view.height / COMPLETION_ROW_H).floor().max(1.0) as usize;
+                let max_start = flat.len().saturating_sub(visible);
+                let mut start = chrome.completion_scroll.min(max_start);
+                if let Some(sel) = view.selected
+                    && let Some(idx) = flat.iter().position(|r| *r == (sel.0, Some(sel.1)))
+                {
+                    if idx < start {
+                        start = idx.saturating_sub(1); // keep the header above in view
+                    } else if idx >= start + visible {
+                        start = idx + 1 - visible;
+                    }
+                }
+                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+                if wheel != 0.0 && ui.rect_contains_pointer(ui.max_rect()) {
+                    let rows = (-wheel / COMPLETION_ROW_H).round() as i64;
+                    start = (start as i64 + rows).clamp(0, max_start as i64) as usize;
+                }
+                chrome.completion_scroll = start;
+                for &(ci, ri) in flat.iter().skip(start).take(visible) {
+                    let (name, rows) = &view.categories[ci];
+                    let Some(ri) = ri else {
+                        let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(width, COMPLETION_ROW_H),
-                            egui::Sense::click(),
+                            egui::Sense::hover(),
                         );
-                        if selected {
-                            ui.painter().rect_filled(
-                                rect,
-                                0.0,
-                                egui::Color32::from_rgb(70, 90, 130),
-                            );
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                0.0,
-                                egui::Color32::from_rgb(36, 36, 42),
-                            );
-                        }
-                        let colors = [
-                            egui::Color32::from_rgb(235, 235, 235),
-                            egui::Color32::from_rgb(170, 170, 170),
-                            egui::Color32::from_rgb(140, 170, 200),
-                        ];
-                        let mut x = rect.left() + 6.0;
-                        for (col, text) in row.iter().enumerate() {
-                            let clip = egui::Rect::from_min_max(
-                                egui::pos2(x, rect.top()),
-                                egui::pos2(x + cols[col] - 8.0, rect.bottom()),
-                            );
-                            ui.painter().with_clip_rect(clip).text(
-                                egui::pos2(x, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                text,
-                                egui::FontId::monospace(12.0),
-                                colors[col],
-                            );
-                            x += cols[col];
-                        }
-                        if resp.clicked() {
-                            chrome.clicked_item = Some((ci, ri));
-                        }
-                        shown_rows += COMPLETION_ROW_H;
+                        ui.painter()
+                            .rect_filled(rect, 0.0, egui::Color32::from_rgb(45, 45, 52));
+                        ui.painter().text(
+                            rect.left_center() + egui::vec2(6.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            name,
+                            egui::FontId::proportional(12.0),
+                            egui::Color32::from_rgb(200, 200, 120),
+                        );
+                        continue;
+                    };
+                    let row = &rows[ri];
+                    let selected = view.selected == Some((ci, ri));
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(width, COMPLETION_ROW_H),
+                        egui::Sense::click(),
+                    );
+                    if selected {
+                        ui.painter()
+                            .rect_filled(rect, 0.0, egui::Color32::from_rgb(70, 90, 130));
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, 0.0, egui::Color32::from_rgb(36, 36, 42));
+                    }
+                    let colors = [
+                        egui::Color32::from_rgb(235, 235, 235),
+                        egui::Color32::from_rgb(170, 170, 170),
+                        egui::Color32::from_rgb(140, 170, 200),
+                    ];
+                    let mut x = rect.left() + 6.0;
+                    for (col, text) in row.iter().enumerate() {
+                        let clip = egui::Rect::from_min_max(
+                            egui::pos2(x, rect.top()),
+                            egui::pos2(x + cols[col] - 8.0, rect.bottom()),
+                        );
+                        ui.painter().with_clip_rect(clip).text(
+                            egui::pos2(x, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            text,
+                            egui::FontId::monospace(12.0),
+                            colors[col],
+                        );
+                        x += cols[col];
+                    }
+                    if resp.clicked() {
+                        chrome.clicked_item = Some((ci, ri));
                     }
                 }
             });

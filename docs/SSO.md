@@ -55,6 +55,22 @@ in the statusbar. To add a PKCS#12 identity on macOS: `security import cert.p12 
 ~/Library/Keychains/login.keychain-db -P <password> -A`; on Linux: `pk12util -d
 sql:$HOME/.pki/nssdb -i cert.p12`.
 
+## Staying signed in
+
+Chromium's profile (`~/.ermine/cache/default`) keeps cookies with an expiry, localStorage
+and IndexedDB, where identity providers store their refresh tokens. The sign-in itself
+usually lives in a *session* cookie, which Chromium drops at quit. Ermine keeps session
+cookies for the sites you list and deletes the rest at quit and at startup:
+
+```toml
+[content.cookies]
+persist_session = ["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://*.atlassian.net/*"]
+```
+
+With that, a sign-in lasts as long as the provider's own session policy allows (days to
+weeks); without it, until Ermine quits. Nothing else is stored: no passwords, and Kerberos
+tickets belong to the OS (`kinit`, `klist`). Private windows keep nothing.
+
 ## Proxies
 
 `content.proxy` (qutebrowser's name) is applied at startup: `system` (default), `none`,
