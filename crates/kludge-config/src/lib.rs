@@ -833,6 +833,9 @@ pub struct GitCommand {
 #[serde(default)]
 pub struct CoderConfig {
     pub enabled: bool,
+    /// The Editor indexes a project root (a `.git` / `.kludge` / `.hg` /
+    /// `.svn` folder) the first time it opens a file there; never a file
+    /// outside one. `!index` / `kludge kg index` are unaffected.
     pub auto_index: bool,
     pub top_k: usize,
     pub step_top_k: usize,
@@ -1649,6 +1652,9 @@ weight  = 0.1
 # See docs/guides/coder.md for the full walkthrough.
 [coder]
 enabled    = true
+# Index a project (a folder with .git / .kludge / .hg / .svn) the first
+# time the Editor opens a file in it; a file outside any project is never
+# indexed. `!index` and `kludge kg index` work either way.
 auto_index = true
 # Chunks retrieved for the `!agent` planner (top_k) and per step
 # (step_top_k): 6 and 3 keep the prompt inside an 8k-token window.

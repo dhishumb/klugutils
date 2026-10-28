@@ -72,6 +72,16 @@ it and `App::run` takes it through `Frontend::take_open_tab` between
 events, bringing that tab forward by name (`App::activate_named`; an
 unknown name, e.g. a slim build, does nothing).
 
+`ClientMsg::OpenFiles { targets: Vec<OpenFileTarget { path, line, col }> }`
+(v16, attached clients) is `kludge <file>[:line[:col]] ...`
+(`ClientMode::Edit`), sent right after `Attached` the way `OpenTab` is:
+paths absolute (resolved in the client's cwd), positions 1-based.
+`WireFrontend::absorb` parks it, `App::run` takes it through
+`Frontend::take_open_files` and the session becomes an edit session
+(kludge-core's "Edit sessions"). `ServerMsg::Quit { code }` (v16; was a
+unit variant) carries the exit code the client exits with: 0, 1 for an
+edit session's `:cq` or a session that failed or panicked.
+
 `ClientMsg::Switch(id)` / `ServerMsg::SwitchTo { id }` (v12, attached
 clients) are the session switcher's move. The App runs in the server, but
 only the session's **reader thread** owns the client's socket (it sits in
@@ -146,7 +156,9 @@ dependency; codec tests `control_messages_round_trip` (the request) and
 `ClientMsg::NotesAdd { note: NoteDraft }` / `ServerMsg::NoteAdded { id
 }` (`kludge notes add` against a running server, K2: the server's store
 and resident model, on the control connection's thread; `NoteDraft` is
-a plain copy of the Notes tab's `NewNote`) to 15.
+a plain copy of the Notes tab's `NewNote`) to 15;
+`ClientMsg::OpenFiles` / `OpenFileTarget` and `ServerMsg::Quit { code }`
+(the edit session, codec test `edit_session_messages_round_trip`) to 16.
 
 ## Why the cell types are mirrored
 

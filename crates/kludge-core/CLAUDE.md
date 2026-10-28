@@ -55,6 +55,42 @@ client's session, not the other nine.
 notices. Sessions then get up to five seconds to run
 `checkpoint_session` before the socket is removed.
 
+The session thread ends by writing `ServerMsg::Quit { code }` to an
+attached client: `App::exit_code()` (0, or what `TabAction::EndSession`
+carried), 1 when the loop failed or panicked. `client::run` returns the
+code and `main::exit_with` exits the process with it once the terminal
+is restored (standalone does the same with its own `App`).
+
+### Edit sessions (`kludge <file>`, kludge as `$EDITOR`)
+
+`kludge <file>[:line[:col]] ...` / `kl <file>` (`edit_args::parse_invocation`,
+pure over `(args, kl, cwd, kind)`): a first word that is a subcommand
+or a flag is the old dispatch; otherwise every argument must be an
+existing file or a path with a `/` or `.` whose directory exists (a
+new file - so `kludge serve` stays the unknown-argument error), with
+`:LINE[:COL]` or a `+LINE` before it, made absolute against the
+**client's** cwd. Under `kl` one argument that is a tab stays the tab
+unless a file of that exact name is in the cwd. The client sends
+`ClientMsg::OpenFiles { targets }` right after `Attached`
+(`ClientMode::Edit`), before any key; `WireFrontend::absorb` parks it
+and `App::run` takes it (`Frontend::take_open_files`) like `OpenTab`.
+`App::open_files` sets `App::edit_session`, builds the Editor, calls
+`EditorTab::set_edit_session(true)` *before* opening the files (each
+with `open_path_at`), then `set_edit_set(paths)`. There is no session
+restore to prevent - `new_session` restores nothing since the daemon
+(the `session/v1` blob below is no longer read or written) - so the
+flag only has to precede the opens. An edit session: indexes nothing
+(the Editor posts no `IndexProject`, and `perform_action_from` drops one
+anyway), skips `checkpoint_session` entirely (no tab checkpoint, no
+auto-workspace), and the Editor neither loads, saves nor resets the
+project's auto-workspace. The Editor posts `TabAction::EndSession {
+code }` when the last edit-set file closes (0) or on `:cq` (1); the app
+sets `exit_code` and `quit`. Tests: `app_edit_session_tests`,
+`server::tests::open_files_edits_and_cq_quits_with_one`,
+`edit_args::tests`, `help_tests::help_names_the_edit_form`. A client
+whose terminal closes mid-edit leaves the session detached like any
+other (`kludge --end-detached` ends it).
+
 ## Chat: shared pane, per-session view
 
 `ChatPane` is the conversation — transcript, `AgentManager`, in-flight
@@ -521,6 +557,11 @@ Implementation notes:
   --force`".
 
 ## Session restore (cross-restart)
+
+History: under the daemon the blob below is neither read
+(`App::new_session` starts every session empty) nor written
+(`checkpoint_session` flushes only the tabs and the auto-workspace) - a
+session comes back by outliving its client. Kept for the shape.
 
 `crates/kludge-core/src/session.rs` writes a small JSON blob to KV
 table `session/v1` (key `state`) on quit and reads it back in

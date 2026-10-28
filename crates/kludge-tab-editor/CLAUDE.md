@@ -32,6 +32,7 @@ highlighted.
 | `:wq` / `:x`              | Save then close active buffer           |
 | `:close` / `:close!`      | Close the active **pane** (buffer kept "hidden" — `:b N` brings it back) |
 | `:bdl` / `:bdr` / `:bdo`  | Close all buffers to the left / right / except active |
+| `:cq` / `:cquit`          | Edit session only (`kludge <file>`): close every buffer without saving and end the session with exit code 1, so the commit that started kludge as its editor aborts; elsewhere a status line says so and nothing closes |
 | Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
 | `K` (normal)              | LSP hover at the cursor                 |
 | `<leader> r d` (normal)   | LSP go-to-definition                    |
@@ -501,6 +502,39 @@ To open a file: press `E` (capital) on it in the Files tab, or
 `:e <path>` from any buffer, or use the explorer sidebar. Files-tab
 `l`/Enter still does the in-place preview-edit in the Files tab
 itself — choose whichever fits the moment.
+
+**Indexing.** Opening a file under a root not seen yet posts
+`TabAction::IndexProject(root)` only when the root came from a marker
+(`project_root_for_detail(..).reason` is `ProjectRootReason::Marker`:
+`.git` / `.kludge` / `.hg` / `.svn`) and `[coder] auto_index` is on
+(`EditorTab::indexes`; `auto_index` follows `config_changed`). A
+fallback root - the file's own folder, `~` for `~/.zshrc`, `/etc` for
+`/etc/hosts` - is never indexed; the workspace switch itself still
+happens. Tests: `edit_session_tests::only_a_project_root_is_indexed`,
+`auto_index_off_posts_no_index`.
+
+## Edit sessions (`src/edit_session.rs`)
+
+`kludge <file> ...` (kludge as `$EDITOR`): the shell calls
+`set_edit_session(true)` before opening the files and `set_edit_set(paths)`
+after (only the ones that opened count; none - a directory, an unreadable
+file - leaves the session up on the error, `:cq` ends it). While it is
+set: no `IndexProject`, and `open_path` neither saves, loads nor resets
+an auto-workspace (`flush_auto_workspace` / `checkpoint` write nothing),
+so the project's real workspace comes back untouched next time.
+`take_pending_action` (drained every loop) posts `TabAction::EndSession
+{ code: 0 }` once no buffer of the edit set is left, or no pane shows
+anything - so `:q`, `:q!`, `:wq`, `:x`, `ZZ`, `ZQ`, `:bd`, `:bdo`, the
+tree's `d` and `:close` on the last pane all count; buffers opened
+meanwhile (`:e other`) do not keep the session alive. A dirty edit-set
+file refuses `:q` as always, and `:close` on the last pane while one is
+dirty is refused too (`edit_close_refused`) instead of ending with the
+edit hidden. `:cq` closes everything unsaved and posts code 1. A
+discarded dirty edit-set file (`:q!`, `:cq`) also drops its shared
+document entry (`forget_discarded_edit` -> `Buffer::forget_shared`), so
+the next open of that path (the next commit message) starts from disk.
+Esc never closes an Editor buffer, so it is not a close path here.
+Tests: `edit_session_tests`.
 
 ## Project search (`:grep`)
 

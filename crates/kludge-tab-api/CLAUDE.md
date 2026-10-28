@@ -35,6 +35,10 @@ tab crates don't have to learn the whole app shell to compile.
 - **`TabAction::ActivateTab(name)`** — bring the tab with that `[ui]
   tabs` name forward, building it on first use: what the editor posts
   for `<leader> <leader> <letter>` (`GlobalChord::GoTab`).
+- **`TabAction::EndSession { code }`** — end this session as `q` + `y`
+  does, the client exiting with `code`: the Editor posts it in an edit
+  session (`kludge <file>`) when the last requested file closes (0) or
+  on `:cq` (1).
 - **`TabAction::AttachToChat(Attachment)`** — queue context on this
   session's chat view and focus the chat (the Ask modal's `F2` path; the
   editor's visual `<leader> t a`). **`TabAction::SendToTerminal(text)`**

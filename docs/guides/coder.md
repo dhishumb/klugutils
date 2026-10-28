@@ -216,7 +216,7 @@ default file.
 ```toml
 [coder]
 enabled    = true
-auto_index = true       # !agent kicks off !index if no index yet
+auto_index = true       # the Editor indexes a project (.git / .kludge / .hg / .svn) on its first file
 top_k      = 6          # retrieval count for the decomposer (8 before 5.0)
 step_top_k = 3          # focused retrieval per step (4 before 5.0)
 

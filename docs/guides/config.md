@@ -303,7 +303,7 @@ roles, test runner, iteration limits). All wired today. See
 | Key            | Type   | Default | Effect                                                |
 | -------------- | ------ | ------- | ----------------------------------------------------- |
 | `enabled`      | bool   | `true`  | Master gate for `!agent` / `!index` / `!search`       |
-| `auto_index`   | bool   | `true`  | `!agent` kicks off `!index` if no index exists yet    |
+| `auto_index`   | bool   | `true`  | The Editor indexes a project (a folder with `.git` / `.kludge` / `.hg` / `.svn`) the first time it opens a file in it; a file outside any project is never indexed. `!index` / `kludge kg index` work either way |
 | `top_k`        | int    | `6`     | Retrieval count for the decomposer and `!search` (8 before 5.0) |
 | `step_top_k`   | int    | `3`     | Focused retrieval per step (4 before 5.0)             |
 | `multihop_retrieval` | bool | `true` | Read and ignored since 5.0: every search is hybrid |
