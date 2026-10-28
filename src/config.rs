@@ -42,6 +42,16 @@ pub struct Config {
     /// default) means off, and a blank value stays blank: Tatami owns
     /// `Alt+o` until its own overview binding is removed.
     pub tatami_hotkey: String,
+    /// Opens the panel straight into the Containers source. Empty (the
+    /// default) means off, and a blank value stays blank.
+    pub containers_hotkey: String,
+    /// The Containers source lists stopped containers too (`Ctrl+a` in
+    /// the panel flips it; it sticks across opens and restarts).
+    pub containers_show_all: bool,
+    /// Where a container's shell, logs or the Podman machine's ssh open:
+    /// `auto` (the first installed of Plyterm, Ghostty, kitty, Terminal),
+    /// `plyterm`, `ghostty`, `kitty` or `terminal`.
+    pub terminal: String,
     /// Global "copy" chord: sends the OS copy keystroke (⌘c / Ctrl+c) to
     /// the frontmost app so the whole workflow stays on Control.
     pub copy_hotkey: String,
@@ -93,6 +103,9 @@ impl Default for Config {
             processes_hotkey: "Ctrl+Shift+p".into(),
             notes_hotkey: "Ctrl+Shift+n".into(),
             tatami_hotkey: String::new(),
+            containers_hotkey: String::new(),
+            containers_show_all: false,
+            terminal: "auto".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
             slot_modifier: "Ctrl+Shift".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
@@ -288,6 +301,12 @@ impl Config {
         if self.notes_hotkey.trim().is_empty() {
             self.notes_hotkey = d.notes_hotkey;
         }
+        let term = self.terminal.trim().to_lowercase();
+        self.terminal = if crate::terminal::CONFIG_VALUES.contains(&term.as_str()) {
+            term
+        } else {
+            d.terminal
+        };
         let m = self.slot_modifier.trim();
         if m.is_empty() || ["Alt", "CmdOrCtrl+Alt", "CmdOrCtrl+Shift"].contains(&m) {
             self.slot_modifier = d.slot_modifier;

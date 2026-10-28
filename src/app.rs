@@ -10,6 +10,7 @@
 //! opens the root; `pluck menu` opens straight into its lines.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -25,9 +26,10 @@ use crate::config::{self, Config, Theme};
 use crate::platform::{self, MOD_LABEL, MonitorRect};
 use crate::secrets::SecretRef;
 use crate::sources::clipboard::Tab;
-use crate::sources::{self, Action, Registry, SourceId, TatamiThen, menu};
+use crate::sources::containers::{INFO_ROW, RowKind};
+use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
-use crate::{Event, focus, notes, paste};
+use crate::{Event, focus, notes, paste, terminal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -149,6 +151,18 @@ impl Row {
         match self {
             Row::Line {
                 source: SourceId::Tatami,
+                id,
+                ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The container (or machine, or the info line) a row stands for.
+    fn container_row(&self) -> Option<u64> {
+        match self {
+            Row::Line {
+                source: SourceId::Containers,
                 id,
                 ..
             } => Some(*id),
@@ -650,6 +664,16 @@ impl PluckApp {
         ) {
             self.refresh_tatami(false);
         }
+        if matches!(
+            view,
+            View::In {
+                source: SourceId::Containers,
+                ..
+            }
+        ) && let Some(c) = self.registry.containers.as_mut()
+        {
+            c.reset();
+        }
     }
 
     /// Open `id` from the root.
@@ -784,6 +808,109 @@ impl PluckApp {
             std::thread::sleep(Duration::from_millis(40));
             sources::tatami::act(&bin, handle, then);
         });
+    }
+
+    // ───────────────────────── containers ─────────────────────────
+
+    /// Keep the containers worker listing while its rows can be seen (the
+    /// source is open, or a root search may hit them), take in what it
+    /// sent, and keep the highlight on the same container.
+    fn drive_containers(&mut self, ctx: &egui::Context) {
+        if self.registry.containers.is_none() {
+            return;
+        }
+        let shown = match self.view {
+            View::Root => !self.query.trim().is_empty(),
+            View::In { source, .. } => source == SourceId::Containers,
+            View::Note { .. } => false,
+        };
+        let keep = if shown {
+            self.rows().get(self.selected).and_then(Row::container_row)
+        } else {
+            None
+        };
+        let show_all = self.cfg.containers_show_all;
+        let wanted = self.visible && shown;
+        let Some(c) = self.registry.containers.as_mut() else {
+            return;
+        };
+        if c.show_all != show_all {
+            c.set_show_all(show_all);
+        }
+        let repaint = ctx.clone();
+        c.watch(wanted, move || Arc::new(move || repaint.request_repaint()));
+        if let Some(msg) = c.receive().pop() {
+            self.status = Some((msg, Instant::now()));
+        }
+        if !shown {
+            return;
+        }
+        let rows = self.rows();
+        if let Some(id) = keep
+            && let Some(i) = rows.iter().position(|r| r.container_row() == Some(id))
+        {
+            self.selected = i;
+        }
+        // The dim "no running containers" line is not something to pick.
+        if rows.get(self.selected).and_then(Row::container_row) == Some(INFO_ROW)
+            && self.selected + 1 < rows.len()
+        {
+            self.selected += 1;
+        }
+    }
+
+    /// Ctrl+a in Containers: list stopped containers too, or not. Saved,
+    /// so it sticks across opens and restarts.
+    fn toggle_show_all(&mut self) {
+        let on = !self.cfg.containers_show_all;
+        self.cfg.containers_show_all = on;
+        config::update(|c| c.containers_show_all = on);
+        if let Some(c) = self.registry.containers.as_mut() {
+            c.set_show_all(on);
+        }
+        let msg = if on { "showing all" } else { "showing running" };
+        self.status = Some((msg.into(), Instant::now()));
+        say!("containers: {msg}");
+    }
+
+    /// A container key: stop and start run on a thread and the panel stays
+    /// open; a shell, logs or the machine's ssh open in a terminal, after
+    /// the panel hides (no focus hand-back: the terminal takes it).
+    fn container_op(&mut self, ctx: &egui::Context, op: ContainerOp) {
+        let Some(c) = self.registry.containers.as_ref() else {
+            return;
+        };
+        match &op {
+            ContainerOp::Stop { name, .. } | ContainerOp::Start { name, .. } => {
+                let verb = if matches!(op, ContainerOp::Stop { .. }) {
+                    "stopping"
+                } else {
+                    "starting"
+                };
+                self.status = Some((format!("{verb} {name}…"), Instant::now()));
+                c.act(op);
+            }
+            _ => {
+                let Some((title, argv)) = op.terminal_command(c.engines()) else {
+                    return;
+                };
+                match terminal::resolve(&self.cfg.terminal) {
+                    Err(e) => {
+                        say!("containers: {title}: {e}");
+                        self.status = Some((e, Instant::now()));
+                    }
+                    Ok((kind, inst)) => {
+                        self.hide(ctx);
+                        std::thread::spawn(move || {
+                            match terminal::open(kind, &inst, &title, &argv) {
+                                Ok(w) => say!("containers: {title} opened in {w}"),
+                                Err(e) => say!("containers: {title}: {e}"),
+                            }
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // ───────────────────────── show / hide ─────────────────────────
@@ -975,7 +1102,7 @@ impl PluckApp {
             }
             Action::Signal { pid, force } => self.signal(pid, force),
             Action::Tatami { handle, then } => self.tatami_action(ctx, handle, then),
-            Action::Container(_) => {}
+            Action::Container(op) => self.container_op(ctx, op),
             Action::Refresh => self.refresh_processes(true),
             Action::Nothing => {}
         }
@@ -1353,6 +1480,26 @@ impl PluckApp {
                 self.clipboard_chords(items, &chord);
             } else {
                 let selected = items.get(self.selected);
+                if self.open_source() == Some(SourceId::Containers) {
+                    if chord(Key::A) {
+                        self.toggle_show_all();
+                        return;
+                    }
+                    let id = selected.and_then(Row::container_row);
+                    let c = self.registry.containers.as_ref();
+                    if chord(Key::L)
+                        && let Some(op) = c.zip(id).and_then(|(c, id)| c.logs_op(id))
+                    {
+                        self.container_op(ctx, op);
+                        return;
+                    }
+                    if chord(Key::S)
+                        && let Some(op) = c.zip(id).and_then(|(c, id)| c.stop_op(id))
+                    {
+                        self.container_op(ctx, op);
+                        return;
+                    }
+                }
                 if self.open_source() == Some(SourceId::Notes) && chord(Key::N) {
                     self.new_note_from_list();
                     return;
@@ -1625,7 +1772,37 @@ impl PluckApp {
             Some(SourceId::Processes) => {
                 vec!["↵ TERM".into(), format!("{m}Backspace KILL")]
             }
-            Some(SourceId::Containers) => Vec::new(),
+            Some(SourceId::Containers) => {
+                let Some(c) = self.registry.containers.as_ref() else {
+                    return String::new();
+                };
+                if let Some(e) = c.error() {
+                    return e.to_string();
+                }
+                let kind = self
+                    .rows()
+                    .get(self.selected)
+                    .and_then(Row::container_row)
+                    .and_then(|id| c.kind(id));
+                let all = if c.show_all {
+                    format!("{m}a running only")
+                } else {
+                    format!("{m}a show all")
+                };
+                match kind {
+                    Some(RowKind::Running) => vec![
+                        "Enter shell".into(),
+                        format!("{m}l logs"),
+                        format!("{m}s stop"),
+                        all,
+                    ],
+                    Some(RowKind::Stopped) => {
+                        vec!["Enter start".into(), format!("{m}l logs"), all]
+                    }
+                    Some(RowKind::Machine) => vec!["Enter ssh".into(), all],
+                    Some(RowKind::Info) | None => vec![all],
+                }
+            }
             Some(SourceId::Tatami) => {
                 if let Some(e) = self.registry.tatami.as_ref().and_then(|t| t.error()) {
                     return e.to_string();
@@ -1667,6 +1844,16 @@ impl PluckApp {
                     _ => "No matches.".to_string(),
                 }
             }
+            View::In {
+                source: SourceId::Containers,
+                ..
+            } => match self.registry.containers.as_ref() {
+                Some(c) if !c.loaded() => "loading…".to_string(),
+                Some(c) if c.rows(0, "").is_empty() => {
+                    c.error().unwrap_or(c.empty_line()).to_string()
+                }
+                _ => "No matches.".to_string(),
+            },
             View::In { source, .. } => {
                 let total = self.registry.get(source).map_or(0, |s| s.rows(0, "").len());
                 match (source, total) {
@@ -1793,7 +1980,11 @@ impl PluckApp {
                         Row::Line { text, hint, .. } => {
                             job.append(&one_line(text), 0.0, fg.clone());
                             if !hint.is_empty() {
-                                job.append("   ", 0.0, dim.clone());
+                                // A row with only a hint is a dim note
+                                // (Containers' "no running containers").
+                                if !text.is_empty() {
+                                    job.append("   ", 0.0, dim.clone());
+                                }
                                 job.append(hint, 0.0, dim.clone());
                             }
                         }
@@ -1996,10 +2187,13 @@ impl eframe::App for PluckApp {
         if self.tatami_due() {
             self.refresh_tatami(true);
         }
+        self.drive_containers(&ctx);
 
         let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
         self.handle_keys(&ctx, &items);
+        // Keys can hide the panel or leave the source: stop listing now.
+        self.drive_containers(&ctx);
         // Keys can change what the list shows (view, section, mode, Settings).
         let items = if self.visible { self.rows() } else { items };
         self.selected = self.selected.min(items.len().saturating_sub(1));
