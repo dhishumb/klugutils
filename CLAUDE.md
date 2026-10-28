@@ -185,6 +185,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   keystring), command line.
 - `crates/ermine-app/src/mac.rs` — `NSApplication` subclass conforming to CEF's `CefAppProtocol`.
 - `crates/ermine-app/src/bin/ermine_helper.rs` — macOS CEF helper process entry.
+- `tools/check-interfaces.py` — the interface audit (CI `core` job and a release gate):
+  `docs/INTERFACES.md` and `docs/RPC.md` against the code in both directions, every name
+  derived from the sources. In `commands.rs`, Ermine's own commands and flags sit between
+  `// Ermine-only: <why>` and `// Ermine-only end.` (regions do not nest); everything outside
+  is qutebrowser's, and the audit requires INTERFACES.md to name every Ermine-only command
+  and flag.
 - `crates/xtask` — `cargo xtask bundle [--release]` (macOS app bundle / Linux flat bundle);
   `cargo xtask keys --pid N [--delay MS] [--front] KEYS...` (`src/keys.rs`, macOS) posts
   Quartz key events to one process with `CGEventPostToPid`, keys in Ermine's syntax parsed by

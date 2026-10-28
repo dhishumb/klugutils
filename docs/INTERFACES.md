@@ -6,7 +6,8 @@ removes or renames something or changes what it means. Anything not listed here,
 everything under [Not promised](#not-promised), may change in any release.
 
 The list was frozen at 0.24.0; until 1.0.0 it may still be corrected, and every change to
-it is called out in `CHANGELOG.md`.
+it is called out in `CHANGELOG.md`. `tools/check-interfaces.py` (run by CI) checks this
+file and `docs/RPC.md` against the code in both directions.
 
 ## Home directory
 
@@ -163,8 +164,8 @@ all of it is promised:
   `title` and `loading` are its focused pane's, and methods that act on a page take
   `pane` and default to the tab's focused pane;
 - the method namespaces as they are (`tab.*`, `pane.*`, `window.*`, `command.*`,
-  `page.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`, and the plural
-  `keys.*` and `events.*`), `version` and `quit`;
+  `page.*`, `js.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`, and the
+  plural `keys.*` and `events.*`), `version` and `quit`;
 - every event type and its data;
 - the remote command contract: `command.register`, the `command.invoke` request
   (`name`, `args`, `flags`, `raw_args`, `count`, `tab`) and its `{messages}` answer;
