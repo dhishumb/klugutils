@@ -6,16 +6,41 @@ export const ERR_NOT_READY: number;
 export const ERR_CANCELLED: number;
 export const ERR_NO_SUCH_TAB: number;
 
+export interface Pane {
+  /** The pane's id (its browser's): unique across windows, stable for the pane's life. */
+  id: number;
+  /** The id of the tab holding it. */
+  tab: number;
+  url: string;
+  title: string;
+  loading: boolean;
+  /** The tab's focused pane: what page methods act on by default. */
+  focused: boolean;
+  name: string | null;
+}
+
 export interface Tab {
   index: number;
+  /** The tab's own id (from 0.29; up to 0.28 it was the focused pane's id). */
   id: number;
   window: number;
+  /** The focused pane's URL, title and loading state. */
   url: string;
   title: string;
   loading: boolean;
   pinned: boolean;
   current: boolean;
   private: boolean;
+  name: string | null;
+  layout: "tile" | "monocle";
+  pane_count: number;
+  panes: Pane[];
+}
+
+/** `pane.opened`, `pane.closed` and `pane.focused` event data. */
+export interface PaneEvent {
+  tab: number;
+  pane: number;
 }
 
 export interface Bookmark {
@@ -59,6 +84,10 @@ export interface CommandSpec {
 }
 
 export type TabRef = { id: number } | { index: number } | {};
+/** Where a page method runs: a pane, or the focused pane of a tab. */
+export type PageRef = TabRef | { pane: number };
+/** The tab of a `pane.*` method: a tab id, or `{ index }`. */
+export type PaneTabRef = number | { tab: number } | { index: number };
 export type CommandResult = void | string | Array<string | Message>;
 
 export class RpcError extends Error {
@@ -90,10 +119,16 @@ export class Ermine extends EventEmitter {
   ): Promise<Tab | null>;
   closeTab(tab?: TabRef, force?: boolean): Promise<boolean>;
   focus(tab: TabRef): Promise<Tab>;
-  eval(code: string, tab?: TabRef): Promise<any>;
-  text(tab?: TabRef): Promise<string>;
-  html(tab?: TabRef): Promise<string>;
-  selection(tab?: TabRef): Promise<string>;
+  eval(code: string, tab?: PageRef): Promise<any>;
+  text(tab?: PageRef): Promise<string>;
+  html(tab?: PageRef): Promise<string>;
+  selection(tab?: PageRef): Promise<string>;
+  panes(tab?: PaneTabRef): Promise<Pane[]>;
+  paneOpen(opts?: { url?: string; tab?: PaneTabRef; position?: "stack" | "master" }): Promise<Pane>;
+  paneClose(pane: number, force?: boolean): Promise<boolean>;
+  paneFocus(pane: number): Promise<Pane>;
+  paneMove(pane: number, tab: number | "new"): Promise<Tab>;
+  paneLayout(layout: "tile" | "monocle" | "toggle", tab?: PaneTabRef): Promise<Tab>;
   get(name: string, url?: string): Promise<any>;
   set(name: string, value: any, opts?: { temp?: boolean; pattern?: string }): Promise<any>;
   unset(name: string, opts?: { temp?: boolean; pattern?: string }): Promise<any>;

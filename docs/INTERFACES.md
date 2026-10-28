@@ -6,7 +6,8 @@ removes or renames something or changes what it means. Anything not listed here,
 everything under [Not promised](#not-promised), may change in any release.
 
 The list was frozen at 0.24.0; until 1.0.0 it may still be corrected, and every change to
-it is called out in `CHANGELOG.md`.
+it is called out in `CHANGELOG.md`. `tools/check-interfaces.py` (run by CI) checks this
+file and `docs/RPC.md` against the code in both directions.
 
 ## Home directory
 
@@ -94,6 +95,13 @@ silently. `:set` writes the new name to `autoconfig.toml`. The table is `DEPRECA
 | `content.cookies.persist_session` | `auth.cookies.persist_session` |
 | `tabs.tile.ratio` | `panes.ratio` |
 
+Deprecated in RPC, removed in 1.0.0: a pane id where a tab id is expected (`id` of
+`tab.close`, `tab.focus`, `js.eval`, `page.*`; `tab` of `pane.*`). Up to 0.28 a tab's id
+was its focused pane's browser id; tabs have ids of their own since 0.29, and a pane id
+still names the pane's tab for this one release cycle (an id that is both means the
+tab). The replacement is the tab's `id` from `tab.list`, or `pane` for a page. The
+fallback is `tab_in_window` in `crates/ermine-app/src/shell/rpc.rs`.
+
 Retired with the pane model (0.26): `tabs.layout` and `tabs.tile.panes` meant "tile the
 first N tabs", which no longer exists. They are accepted in `config.toml`, ignored, and warn
 with a sentence about the new model; `:set` warns the same way; RPC `config.set` answers
@@ -117,7 +125,10 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
   (asks without an index), `pane-rename [NAME]`;
 - `tab-merge [INDEX]` (asks without an index), `tab-rename [NAME]`;
 - `open --pane` (`-P`) opens in a new pane of the current tab; the hint target `pane`
-  (`;p`, `hint links pane`) opens a link's resolved URL the same way.
+  (`;p`, `hint links pane`) opens a link's resolved URL the same way;
+- `tab-select TAB.PANE` (`2.3`: the third pane of tab 2) focuses that pane and its tab,
+  as the tab completion and `ermine://tabs` list them; a substring focuses the first pane
+  whose title or URL contains it.
 
 Deprecated, removed in 1.0.0: `tile-focus`, `tile-zoom`, `tile-ratio` and `tile-toggle` run
 `pane-focus`, `pane-promote`, `pane-ratio` and `pane-layout toggle` with the same arguments
@@ -148,12 +159,15 @@ all of it is promised:
   home directory>.sock`), modes 0700/0600, one socket per home directory;
 - the framing (JSON-RPC 2.0, one object per line) and the error codes (`-32000` to
   `-32003` besides the standard ones);
-- every method in the table, with its parameters and result fields, and the `tab` and
-  `bookmark` objects;
-  the method names keep their current namespaces as they are (`tab.*`, `window.*`,
-  `command.*`, `page.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`,
-  and the plural
-  `keys.*` and `events.*`), `version` and `quit`;
+- every method in the table, with its parameters and result fields, and the `tab`, `pane`
+  and `bookmark` objects;
+- the pane model as RPC shows it: a tab has its own id (a counter from 1, unique across
+  windows) and one or more panes; a pane's id is its browser id. A `tab` object's `url`,
+  `title` and `loading` are its focused pane's, and methods that act on a page take
+  `pane` and default to the tab's focused pane;
+- the method namespaces as they are (`tab.*`, `pane.*`, `window.*`, `command.*`,
+  `page.*`, `js.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`, and the
+  plural `keys.*` and `events.*`), `version` and `quit`;
 - every event type and its data;
 - the remote command contract: `command.register`, the `command.invoke` request
   (`name`, `args`, `flags`, `raw_args`, `count`, `tab`) and its `{messages}` answer;
@@ -170,7 +184,7 @@ module `ermine` (`sdks/python/ermine.py`, package `ermine-sdk`: `connect`, `Ermi
 list.
 
 `ermine-cli`: the subcommands in its `--help` (`:COMMAND`, `URL...`, `tabs`, `current`,
-`bookmarks`,
+`panes`, `pane-open`, `pane-close`, `pane-focus`, `pane-move`, `bookmarks`,
 `open`, `close`, `focus`, `eval`, `text`, `html`, `selection`, `get`, `set`, `message`,
 `ask`, `events`, `call`, `version`, `socket`), `-s/--socket`, `--json` (the raw result)
 and the exit status (0, 1 the browser reported an error, 2 usage or connection error).

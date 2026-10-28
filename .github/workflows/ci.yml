@@ -2,8 +2,8 @@
 #
 # The repository is private, so Actions minutes are paid. Two jobs:
 #
-# - `core`: the engine-agnostic core (fmt, clippy, the ported qutebrowser suites). No native
-#   dependencies; a few minutes.
+# - `core`: the engine-agnostic core (fmt, clippy, the ported qutebrowser suites) and the
+#   interface audit (tools/check-interfaces.py). No native dependencies; a few minutes.
 # - `app`: builds the Linux bundle and runs tests/smoke.sh, which starts the real browser
 #   under Xvfb and drives it over RPC with ermine-cli (version, tabs, an ermine:// page,
 #   settings, the tile commands, bindings, a clean quit). It only runs once `core` passed,
@@ -47,6 +47,10 @@ jobs:
         run: cargo clippy -p ermine-core --all-targets --locked -- -D warnings
       - name: cargo test
         run: cargo test -p ermine-core --locked
+      - name: interface audit
+        # docs/INTERFACES.md and docs/RPC.md against the code, both ways (standard-library
+        # Python; the runner's python3 is enough).
+        run: python3 -I tools/check-interfaces.py
 
   app:
     name: linux app smoke test

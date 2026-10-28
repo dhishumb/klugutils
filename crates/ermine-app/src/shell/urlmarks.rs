@@ -230,6 +230,9 @@ const PAGE_ACTIONS: &[&str] = &[
     "cmd-set-text",
 ];
 
+/// The commands `ermine://tabs` links may run: focusing a tab or one of its panes.
+const TABS_ACTIONS: &[&str] = &["tab-select"];
+
 impl Shell {
     fn save_quickmarks(&self) {
         write_file(quickmarks_path(), self.urlmarks.quickmarks.to_text());
@@ -700,16 +703,22 @@ impl Shell {
         });
     }
 
-    /// `ermine://bookmarks/do?cmd=...&token=...`: run a bookmark command for a link on the
-    /// bookmarks page, then show the page again. `initiator` is the URL of the frame the
-    /// request came from. Refused unless that frame shows an `ermine://`/`qute://` page,
-    /// the token is this run's and the command is one of `PAGE_ACTIONS`, so a web page can
-    /// neither forge nor replay an action. Either way the answer is a redirect.
-    pub fn page_action(&mut self, query: &str, initiator: &str) -> crate::scheme::Page {
-        let back = crate::scheme::Page::redirect("ermine://bookmarks");
+    /// `ermine://bookmarks/do?cmd=...&token=...` (and `ermine://tabs/do`): run a command
+    /// for a link on that page, then show the page again. `initiator` is the URL of the
+    /// frame the request came from. Refused unless that frame shows an `ermine://`/`qute://`
+    /// page, the token is this run's and the command is one the page may run
+    /// (`PAGE_ACTIONS`, `TABS_ACTIONS`), so a web page can neither forge nor replay an
+    /// action. Either way the answer is a redirect.
+    pub fn page_action(&mut self, page: &str, query: &str, initiator: &str) -> crate::scheme::Page {
+        let back = crate::scheme::Page::redirect(&format!("ermine://{page}"));
         // A refusal redirects too: an action URL never commits in a tab, so a reload or
         // Back can never resend one from an `ermine://` frame.
-        let refused = crate::scheme::Page::redirect("ermine://bookmarks/refused");
+        let refused = crate::scheme::Page::redirect(&format!("ermine://{page}/refused"));
+        let allowed = if page == "tabs" {
+            TABS_ACTIONS
+        } else {
+            PAGE_ACTIONS
+        };
         let param = |name: &str| {
             query
                 .split('&')
@@ -719,16 +728,16 @@ impl Shell {
         };
         let from_page = initiator.starts_with("ermine://") || initiator.starts_with("qute://");
         if !from_page || param("token") != self.urlmarks.token {
-            tracing::warn!(initiator, "bookmarks page action refused");
+            tracing::warn!(initiator, page, "page action refused");
             return refused;
         }
         let cmd = param("cmd");
         let name = cmd.split_whitespace().next().unwrap_or("");
-        if !PAGE_ACTIONS.contains(&name) {
-            tracing::warn!(cmd, "bookmarks page action refused: not a bookmark command");
+        if !allowed.contains(&name) {
+            tracing::warn!(cmd, page, "page action refused: not a command of that page");
             return refused;
         }
-        tracing::debug!(cmd, "bookmarks page action");
+        tracing::debug!(cmd, page, "page action");
         self.run_command_line(&cmd, None);
         back
     }

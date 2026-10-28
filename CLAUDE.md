@@ -50,7 +50,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   and their move/rename/delete rules, `bookmarks.toml` (de)serialisation, the Chrome JSON /
   Netscape HTML / qutebrowser importers as pure parsers; insertion-ordered, qutebrowser
   error texts), `panes` (a tab's panes: dwm layout with nmaster, focus by direction,
-  promote, zoom/monocle, break out / move / merge across tabs; generic over the pane),
+  promote, zoom/monocle, break out / move / merge across tabs; generic over the pane;
+  `Tab::id` from a process-wide counter, `parse_tab_pane` for `tab-select 2.3`),
   `editor` (which argv `editor.command` runs: the setting, or while it is
   qutebrowser's `gvim` default `$VISUAL`/`$EDITOR` with GUI wait flags, a terminal editor in
   Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`).
@@ -75,7 +76,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `ermine://bookmarks/do?token=..&cmd=..` (`page_action`): refused unless the requesting
   frame shows an `ermine://` page (`scheme.rs` passes the frame URL from the factory's
   `create`) and the token is this run's; the answer is a 302 back to the page, and every
-  save reloads the open bookmarks pages.
+  save reloads the open bookmarks pages. `ermine://tabs` uses the same mechanism
+  (`ermine://tabs/do`, only `tab-select`) for its tab and `TAB.PANE` rows.
 - `crates/ermine-app/src/shell/spawn.rs` — `:spawn`, userscripts (`QUTE_*` env, page dumps via
   DevTools), `edit-text`/`edit-url`/`config-edit`, hint targets `spawn`/`userscript`;
   `src/js/editor.js` reads/writes the focused field. `src/process.rs` is the thread side:
@@ -121,7 +123,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   cut/copy/paste/undo/select-all, ⌘ arrows, ⌘⏎). A choice prompt (`pane-move` without an
   index) answers as soon as typed digits name one item (`choice_digit`), so `⌘p m 2` needs
   no Return; its choices are listed in the completion panel, which `content_rect` reserves
-  in prompt mode too. Cmd chords reach `on_pre_key_event` before Cocoa's menu (verified
+  in prompt mode too. `select_pane(t, p)` focuses a pane and its tab (`tab-select 2.3`,
+  the `ermine://tabs` links, RPC `pane.focus`); `add_pane_to`/`close_pane_at` are the
+  any-tab forms RPC `pane.open`/`pane.close` use. Cmd chords reach `on_pre_key_event` before Cocoa's menu (verified
   0.26 with `cargo xtask keys`: `<Meta-h>` runs `pane-focus left`, the app does not hide).
 - `crates/ermine-app/src/shell/chrome.rs` — chrome that comes and goes: the keyhint sheet
   (drawn in the completion panel's slot above the statusbar; the web view shrinks for it),
@@ -151,6 +155,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
   (`rpc_capture`) and emits events (`rpc_emit`) from the places where state changes.
+  Over RPC a tab is `Tab::id()` and a pane its browser id (`tab_json`/`pane_json`);
+  `rpc_tab_by_id` falls back to a pane id naming its tab (0.28 scripts, removed in 1.0.0).
+  `tab.opened`/`pane.opened`/`tab.closed`/`pane.closed` are sent when the tab list
+  changes (`insert_tab`, `add_pane_to`, `retire_pane`, moves), not from CEF's created and
+  closed callbacks; `pane.focused` from wherever a tab's focused pane changes
+  (`emit_pane_focused`). `rpc_emit` takes a literal event name: the interface audit
+  reads them to audit `docs/RPC.md`.
 - `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
   command-line switches (auth allowlists, proxy, colour scheme, session-cookie
   persistence); `src/cookies.rs` prunes session cookies outside
@@ -184,6 +195,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   keystring), command line.
 - `crates/ermine-app/src/mac.rs` — `NSApplication` subclass conforming to CEF's `CefAppProtocol`.
 - `crates/ermine-app/src/bin/ermine_helper.rs` — macOS CEF helper process entry.
+- `tools/check-interfaces.py` — the interface audit (CI `core` job and a release gate):
+  `docs/INTERFACES.md` and `docs/RPC.md` against the code in both directions, every name
+  derived from the sources. In `commands.rs`, Ermine's own commands and flags sit between
+  `// Ermine-only: <why>` and `// Ermine-only end.` (regions do not nest); everything outside
+  is qutebrowser's, and the audit requires INTERFACES.md to name every Ermine-only command
+  and flag.
 - `crates/xtask` — `cargo xtask bundle [--release]` (macOS app bundle / Linux flat bundle);
   `cargo xtask keys --pid N [--delay MS] [--front] KEYS...` (`src/keys.rs`, macOS) posts
   Quartz key events to one process with `CGEventPostToPid`, keys in Ermine's syntax parsed by

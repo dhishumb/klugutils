@@ -9,7 +9,7 @@ use crate::{UserEvent, keymap, send, ui};
 use cef::*;
 use ermine_core::command::{CommandError, CommandRegistry, ParserConfig};
 use ermine_core::commands::builtin_commands;
-use ermine_core::completion::{Completion, Focus, Sources};
+use ermine_core::completion::{Completion, Focus, Sources, TabEntry};
 use ermine_core::config::{Config, Scope, Value};
 use ermine_core::keyparser::ForwardUnboundKeys;
 use ermine_core::keyparser::InputConfig;
@@ -838,16 +838,15 @@ impl Shell {
         {
             {
                 let _: () = match ev {
+                    // `tab.opened`/`pane.opened` and `tab.closed`/`pane.closed` are sent when
+                    // the tab list changes (`insert_tab`, `add_pane_to`, `retire_pane`, ...),
+                    // not when CEF reports the browser.
                     BrowserEvent::Created { id } => {
-                        if let Some((idx, _)) = self.locate(id) {
-                            let tab = self.rpc_tab(idx);
-                            self.rpc_emit("tab.opened", tab);
-                        }
+                        tracing::trace!(id, "browser created");
                     }
                     BrowserEvent::Closed { id } => {
                         tracing::debug!(id, quitting = self.quitting, "browser closed");
                         self.browser_closed(id);
-                        self.rpc_emit("tab.closed", serde_json::json!({"id": id}));
                     }
                     BrowserEvent::Title { id, title } => {
                         tracing::debug!(id, "title: {title}");
@@ -860,7 +859,12 @@ impl Shell {
                         {
                             self.history.set_title(&url, &title);
                         }
-                        self.rpc_emit("tab.title", serde_json::json!({"id": id, "title": title}));
+                        if let Some(tab) = self.tab_id_of(id) {
+                            self.rpc_emit(
+                                "tab.title",
+                                serde_json::json!({"id": tab, "pane": id, "title": title}),
+                            );
+                        }
                     }
                     BrowserEvent::Url { id, url } => {
                         let changed = self.pane_mut(id).map(|t| {
@@ -871,8 +875,13 @@ impl Shell {
                         if changed == Some(true) && !self.private && !self.history_excluded(&url) {
                             self.history.visit(&url, "");
                         }
-                        if changed == Some(true) {
-                            self.rpc_emit("tab.url", serde_json::json!({"id": id, "url": url}));
+                        if changed == Some(true)
+                            && let Some(tab) = self.tab_id_of(id)
+                        {
+                            self.rpc_emit(
+                                "tab.url",
+                                serde_json::json!({"id": tab, "pane": id, "url": url}),
+                            );
                         }
                     }
                     BrowserEvent::Loading { id, is_loading } => {
@@ -882,10 +891,12 @@ impl Shell {
                         if !is_loading && self.current_id() == Some(id) {
                             self.apply_pending_mark();
                         }
-                        self.rpc_emit(
-                            "tab.loading",
-                            serde_json::json!({"id": id, "loading": is_loading}),
-                        );
+                        if let Some(tab) = self.tab_id_of(id) {
+                            self.rpc_emit(
+                                "tab.loading",
+                                serde_json::json!({"id": tab, "pane": id, "loading": is_loading}),
+                            );
+                        }
                         if is_loading
                             && self.current_id() == Some(id)
                             && self.core.modeman.mode == KeyMode::Insert
@@ -1242,8 +1253,10 @@ impl Shell {
         let ids: Vec<i32> = tab.panes().iter().map(|p| p.id).collect();
         let idx = position.min(self.tabs.len());
         self.tabs.insert(idx, tab);
+        self.emit_tab_opened(idx);
         for id in ids {
             self.install_page_scripts(id);
+            self.emit_pane_opened(id);
         }
         if self.tabs.len() > 1 && idx <= self.current {
             self.current += 1;
@@ -1349,16 +1362,20 @@ impl Shell {
         if !self.quitting {
             self.closed_tabs.push(session_tab(&tab));
         }
+        let tab_id = tab.id();
         for pane in tab.into_panes() {
-            self.retire_pane(pane);
+            self.retire_pane(pane, tab_id);
         }
+        self.emit_tab_closed(tab_id);
         self.tab_removed(idx);
         true
     }
 
-    /// Hide `pane` and ask CEF to close its browser; it waits in `closing_panes` for
-    /// `on_before_close`. Hiding first keeps a dying view from covering its neighbours.
-    fn retire_pane(&mut self, pane: Pane) {
+    /// Hide `pane` (of tab `tab`, by id) and ask CEF to close its browser; it waits in
+    /// `closing_panes` for `on_before_close`. Hiding first keeps a dying view from covering
+    /// its neighbours.
+    fn retire_pane(&mut self, pane: Pane, tab: u64) {
+        self.emit_pane_closed(tab, pane.id);
         if let Some(h) = pane.browser.host() {
             platform::set_child_visible(h.window_handle(), false);
             h.close_browser(1);
@@ -1409,12 +1426,19 @@ impl Shell {
         if let Some(i) = self.closing_panes.iter().position(|p| p.id == id) {
             self.closing_panes.remove(i);
         } else if let Some((t, p)) = self.locate(id) {
+            let tab_id = self.tabs[t].id();
+            let had_focus = self.tabs[t].focused() == p;
             let (pane, removed) = self.tabs[t].remove(p);
             drop(pane);
+            self.emit_pane_closed(tab_id, id);
             if removed == Removed::LastPane {
                 self.tabs.remove(t);
+                self.emit_tab_closed(tab_id);
                 self.tab_removed(t);
             } else {
+                if had_focus {
+                    self.emit_pane_focused(t);
+                }
                 self.relayout();
             }
         }
@@ -1670,8 +1694,11 @@ impl Shell {
         }
         // Every pane of every window closes; `browser_closed` exits once all are gone.
         let tabs = std::mem::take(&mut self.tabs);
-        for pane in tabs.into_iter().flat_map(Tab::into_panes) {
-            self.retire_pane(pane);
+        for tab in tabs {
+            let id = tab.id();
+            for pane in tab.into_panes() {
+                self.retire_pane(pane, id);
+            }
         }
         for o in &mut self.others {
             for pane in std::mem::take(&mut o.tabs)
@@ -2909,7 +2936,9 @@ impl Shell {
         }
     }
 
-    /// `tab-select`: an index, or a substring of a tab's title or URL (first match wins).
+    /// `tab-select`: an index, `TAB.PANE` (a tab and one of its panes, as the completion
+    /// lists them), or a substring of a pane's title or URL: the first pane that matches is
+    /// focused, with its tab.
     fn tab_select(&mut self, index: Option<&str>, count: Option<usize>) {
         if let Some(c) = count {
             return self.tab_focus_index(c as i64);
@@ -2920,14 +2949,30 @@ impl Shell {
         if let Ok(i) = needle.parse::<i64>() {
             return self.tab_focus_index(i);
         }
+        if let Some((tab, pane)) = ermine_core::panes::parse_tab_pane(needle) {
+            let len = self.tabs.len() as i64;
+            let t = if tab < 0 { len + tab + 1 } else { tab };
+            if !(1..=len).contains(&t) {
+                return self.error(format!("There's no tab with index {tab}!"));
+            }
+            let t = (t - 1) as usize;
+            if pane > self.tabs[t].len() {
+                return self.error(format!("Tab {tab} has no pane {pane}!"));
+            }
+            return self.select_pane(t, pane - 1);
+        }
         let needle = needle.to_lowercase();
-        let found = self.tabs.iter().position(|t| {
-            t.panes().iter().any(|p| {
-                p.title.to_lowercase().contains(&needle) || p.url.to_lowercase().contains(&needle)
-            })
+        let found = self.tabs.iter().enumerate().find_map(|(t, tab)| {
+            tab.panes()
+                .iter()
+                .position(|p| {
+                    p.title.to_lowercase().contains(&needle)
+                        || p.url.to_lowercase().contains(&needle)
+                })
+                .map(|p| (t, p))
         });
         match found {
-            Some(idx) => self.switch_to(idx),
+            Some((t, p)) => self.select_pane(t, p),
             None => self.error(format!("No matching tab for '{needle}'!")),
         }
     }
@@ -3377,12 +3422,24 @@ impl Shell {
             return;
         }
         let text = self.state.cmdline.trim_start_matches(':').to_string();
-        let tabs: Vec<(String, String)> = self
+        let tabs: Vec<TabEntry> = self
             .tabs
             .iter()
             .map(|t| {
                 let p = t.focused_pane();
-                (p.title.clone(), p.url.clone())
+                TabEntry {
+                    title: t.name().unwrap_or(&p.title).to_string(),
+                    url: p.url.clone(),
+                    panes: t
+                        .panes()
+                        .iter()
+                        .map(|p| {
+                            let title = p.name.as_deref().unwrap_or(&p.title);
+                            (title.to_string(), p.url.clone())
+                        })
+                        .collect(),
+                    focused: t.focused(),
+                }
             })
             .collect();
         let max_items = self.core.config.get_int("completion.web_history.max_items");

@@ -19,6 +19,12 @@ def hello(inv):                            # :hello world -l
 def changed(data):
     print("tab", data["id"], "now at", data["url"])
 
+for tab in e.tabs():                       # a tab has its own id and one or more panes
+    for pane in tab["panes"]:
+        print(tab["id"], pane["id"], pane["url"])
+e.pane_open("https://example.org")         # a pane beside the page; e.pane_move(id, "new")
+print(e.eval("location.href", pane=tab["panes"][0]["id"]))  # a page by pane id
+
 e.bind(",h", "hello you")                  # session-only binding
 e.wait()                                   # keep serving :hello and events
 ```

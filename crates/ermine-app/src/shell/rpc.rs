@@ -409,19 +409,8 @@ impl Shell {
     }
 
     pub(super) fn rpc_tab(&self, idx: usize) -> Json {
-        // Until tabs get ids of their own (phase C), a tab is its focused pane.
         match self.tabs.get(idx) {
-            Some(tab) => json!({
-                "index": idx + 1,
-                "id": tab.focused_pane().id,
-                "window": self.win_id,
-                "url": tab.focused_pane().url,
-                "title": tab.focused_pane().title,
-                "loading": tab.focused_pane().loading,
-                "pinned": tab.pinned(),
-                "current": idx == self.current,
-                "private": self.private,
-            }),
+            Some(tab) => tab_json(tab, idx, idx == self.current, self.win_id, self.private),
             None => Json::Null,
         }
     }
@@ -434,33 +423,117 @@ impl Shell {
         let mut out: Vec<Json> = (0..self.tabs.len()).map(|i| self.rpc_tab(i)).collect();
         for o in &self.others {
             for (i, tab) in o.tabs.iter().enumerate() {
-                let t = tab.focused_pane();
-                out.push(json!({
-                    "index": i + 1,
-                    "id": t.id,
-                    "window": o.win_id,
-                    "url": t.url,
-                    "title": t.title,
-                    "loading": t.loading,
-                    "pinned": tab.pinned(),
-                    "current": i == o.current,
-                    "private": o.private,
-                }));
+                out.push(tab_json(tab, i, i == o.current, o.win_id, o.private));
             }
         }
         out
     }
 
-    /// The tab a request names: `id` (any window; that window becomes active), `index`
-    /// (1-based in the active window, negative from the end), else the current tab.
-    fn rpc_tab_index(&mut self, p: &Map<String, Json>) -> Result<usize, RpcError> {
-        if let Some(id) = p.get("id").and_then(|v| v.as_i64()) {
-            let id = id as i32;
-            self.activate_browser_window(id);
-            return self
-                .locate(id)
-                .map(|(t, _)| t)
-                .ok_or_else(|| RpcError::new(ERR_NO_SUCH_TAB, format!("no tab with id {id}")));
+    /// Pane `pane` of tab `t` in the active window, as RPC returns it.
+    fn rpc_pane(&self, t: usize, pane: usize) -> Json {
+        match self.tabs.get(t) {
+            Some(tab) if pane < tab.len() => pane_json(tab, pane),
+            _ => Json::Null,
+        }
+    }
+
+    // --- events about tabs and panes --------------------------------------------------------
+
+    /// The id of the tab holding pane (browser) `pane` in the active window.
+    pub(super) fn tab_id_of(&self, pane: i32) -> Option<u64> {
+        self.locate(pane).map(|(t, _)| self.tabs[t].id())
+    }
+
+    pub(super) fn emit_tab_opened(&mut self, idx: usize) {
+        if self.quitting || self.rpc_conns.is_empty() {
+            return;
+        }
+        let tab = self.rpc_tab(idx);
+        self.rpc_emit("tab.opened", tab);
+    }
+
+    pub(super) fn emit_tab_closed(&mut self, tab: u64) {
+        if !self.quitting {
+            self.rpc_emit("tab.closed", json!({"id": tab}));
+        }
+    }
+
+    pub(super) fn emit_pane_opened(&mut self, pane: i32) {
+        if let Some(tab) = self.tab_id_of(pane)
+            && !self.quitting
+        {
+            self.rpc_emit("pane.opened", json!({"tab": tab, "pane": pane}));
+        }
+    }
+
+    pub(super) fn emit_pane_closed(&mut self, tab: u64, pane: i32) {
+        if !self.quitting {
+            self.rpc_emit("pane.closed", json!({"tab": tab, "pane": pane}));
+        }
+    }
+
+    /// Tab `t`'s focused pane changed (a click, `pane-focus`, a new or closed pane, ...).
+    pub(super) fn emit_pane_focused(&mut self, t: usize) {
+        if self.quitting {
+            return;
+        }
+        if let Some(tab) = self.tabs.get(t).filter(|t| !t.is_empty()) {
+            let data = json!({"tab": tab.id(), "pane": tab.focused_pane().id});
+            self.rpc_emit("pane.focused", data);
+        }
+    }
+
+    // --- naming tabs and panes in requests ----------------------------------------------------
+
+    /// Tab `id` in the active window: a tab id, else (deprecated) a pane id, which names
+    /// the pane's tab. No window changes.
+    fn tab_in_window(&self, id: i64) -> Option<usize> {
+        if let Some(i) = self.tabs.iter().position(|t| t.id() as i64 == id) {
+            return Some(i);
+        }
+        let pane = i32::try_from(id).ok()?;
+        let (t, _) = self.locate(pane)?;
+        tracing::warn!(
+            id,
+            tab = self.tabs[t].id(),
+            "rpc: a pane id named a tab (the 0.28 meaning of a tab id); use the tab's own id, \
+             this fallback goes away in 1.0.0"
+        );
+        Some(t)
+    }
+
+    /// Tab `id` in any window, which becomes the active one. A tab id first; a pane id
+    /// (what a tab id was up to 0.28) names its tab until 1.0.0.
+    fn rpc_tab_by_id(&mut self, id: i64) -> Result<usize, RpcError> {
+        let other = |s: &Shell, want: &dyn Fn(&Tab) -> bool| {
+            s.others
+                .iter()
+                .find_map(|o| o.tabs.iter().find(|t| want(t)).map(|t| t.focused_pane().id))
+        };
+        if let Some(i) = self.tabs.iter().position(|t| t.id() as i64 == id) {
+            return Ok(i);
+        }
+        if let Some(browser) = other(self, &|t| t.id() as i64 == id) {
+            self.activate_browser_window(browser);
+        } else if let Ok(pane) = i32::try_from(id)
+            && self.locate(pane).is_none()
+            && other(self, &|t| t.panes().iter().any(|p| p.id == pane)).is_some()
+        {
+            self.activate_browser_window(pane);
+        }
+        self.tab_in_window(id)
+            .ok_or_else(|| RpcError::new(ERR_NO_SUCH_TAB, format!("no tab with id {id}")))
+    }
+
+    /// The tab a request names with `key` (`id` for `tab.*`, `tab` for `pane.*`; any
+    /// window, which becomes active) or `index` (1-based in the active window, negative
+    /// from the end); else the current tab.
+    fn rpc_tab_param(&mut self, p: &Map<String, Json>, key: &str) -> Result<usize, RpcError> {
+        if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+            let id = v
+                .as_i64()
+                .ok_or_else(|| invalid(&format!("{key}: expected a tab id")))?;
+            return self.rpc_tab_by_id(id);
         }
         if let Some(index) = p.get("index").and_then(|v| v.as_i64()) {
             let len = self.tabs.len() as i64;
@@ -477,6 +550,43 @@ impl Shell {
             return Err(RpcError::new(ERR_NO_SUCH_TAB, "no tab"));
         }
         Ok(self.current)
+    }
+
+    /// The tab of a `tab.*` request: `id`, `index` or the current tab.
+    fn rpc_tab_index(&mut self, p: &Map<String, Json>) -> Result<usize, RpcError> {
+        self.rpc_tab_param(p, "id")
+    }
+
+    /// `(tab, pane)` of the pane a request names with `pane` (a browser id, any window;
+    /// that window becomes active).
+    fn rpc_pane_param(&mut self, p: &Map<String, Json>) -> Result<(usize, usize), RpcError> {
+        let id = p
+            .get("pane")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| invalid("pane required (a pane id)"))?;
+        let gone = || RpcError::new(ERR_NO_SUCH_TAB, format!("no pane with id {id}"));
+        let id = i32::try_from(id).map_err(|_| gone())?;
+        if self.locate(id).is_none()
+            && self
+                .others
+                .iter()
+                .any(|o| o.tabs.iter().any(|t| t.panes().iter().any(|p| p.id == id)))
+        {
+            self.activate_browser_window(id);
+        }
+        self.locate(id).ok_or_else(gone)
+    }
+
+    /// The browser a page method acts on: `pane` if given, else the focused pane of the
+    /// tab the request names.
+    fn rpc_page_target(&mut self, p: &Map<String, Json>) -> Result<i32, RpcError> {
+        let (t, pane) = if p.get("pane").is_some_and(|v| !v.is_null()) {
+            self.rpc_pane_param(p)?
+        } else {
+            let t = self.rpc_tab_index(p)?;
+            (t, self.tabs[t].focused())
+        };
+        Ok(self.tabs[t].panes()[pane].id)
     }
 
     fn rpc_windows(&self) -> Vec<Json> {
@@ -688,8 +798,7 @@ impl Shell {
                 Ok(self.rpc_tab(idx))
             }
             "js.eval" | "page.text" | "page.html" | "page.selection" => {
-                let idx = self.rpc_tab_index(&p)?;
-                let id = self.tabs[idx].focused_pane().id;
+                let id = self.rpc_page_target(&p)?;
                 let code = match req.method.as_str() {
                     "js.eval" => str_of(&p, "code").ok_or_else(|| invalid("code required"))?,
                     "page.text" => "document.body ? document.body.innerText : ''".to_string(),
@@ -709,6 +818,117 @@ impl Shell {
                     }
                 });
                 Ok(Json::Null)
+            }
+            "pane.list" => {
+                let t = self.rpc_tab_param(&p, "tab")?;
+                Ok(Json::Array(
+                    (0..self.tabs[t].len())
+                        .map(|i| self.rpc_pane(t, i))
+                        .collect(),
+                ))
+            }
+            "pane.open" => {
+                if !self.cef_ready {
+                    return Err(RpcError::new(
+                        ERR_NOT_READY,
+                        "the browser is still starting",
+                    ));
+                }
+                let t = self.rpc_tab_param(&p, "tab")?;
+                let url = match str_of(&p, "url") {
+                    Some(u) => self.fuzzy_url(&u),
+                    None => self.default_page(),
+                };
+                let at = match str_of(&p, "position") {
+                    Some(pos) => NewPosition::parse(&pos).ok_or_else(|| {
+                        invalid(&format!("position: expected stack or master, got {pos}"))
+                    })?,
+                    None => NewPosition::parse(&self.core.config.get_string("panes.new_position"))
+                        .unwrap_or_default(),
+                };
+                let id = self
+                    .add_pane_to(t, &url, at)
+                    .ok_or_else(|| RpcError::new(ERR_INTERNAL, "could not open the pane"))?;
+                let (t, i) = self
+                    .locate(id)
+                    .ok_or_else(|| RpcError::new(ERR_INTERNAL, "the new pane went away"))?;
+                Ok(self.rpc_pane(t, i))
+            }
+            "pane.close" => {
+                let (t, i) = self.rpc_pane_param(&p)?;
+                let closed = self.close_pane_at(t, i, bool_of(&p, "force"));
+                Ok(json!({"closed": closed}))
+            }
+            "pane.focus" => {
+                let (t, i) = self.rpc_pane_param(&p)?;
+                let id = self.tabs[t].panes()[i].id;
+                self.select_pane(t, i);
+                self.rpc_raise_window();
+                let (t, i) = self.locate(id).unwrap_or((t, i));
+                Ok(self.rpc_pane(t, i))
+            }
+            "pane.move" => {
+                let (t, i) = self.rpc_pane_param(&p)?;
+                // Views cannot change their parent window: the target is in this window.
+                let to = match (p.get("tab"), p.get("index").and_then(|v| v.as_i64())) {
+                    (Some(Json::String(s)), _) if s == "new" => None,
+                    (Some(v), _) if v.is_i64() => {
+                        let id = v.as_i64().unwrap_or(0);
+                        Some(self.tab_in_window(id).ok_or_else(|| {
+                            RpcError::new(
+                                ERR_NO_SUCH_TAB,
+                                format!("no tab with id {id} in the pane's window"),
+                            )
+                        })?)
+                    }
+                    (None, Some(index)) => {
+                        let len = self.tabs.len() as i64;
+                        let k = if index < 0 { len + index + 1 } else { index };
+                        if !(1..=len).contains(&k) {
+                            return Err(RpcError::new(
+                                ERR_NO_SUCH_TAB,
+                                format!("There's no tab with index {index}!"),
+                            ));
+                        }
+                        Some((k - 1) as usize)
+                    }
+                    _ => return Err(invalid("tab required: a tab id or \"new\" (or index)")),
+                };
+                match to {
+                    None if self.tabs[t].len() < 2 => {
+                        return Err(invalid("The tab has only one pane"));
+                    }
+                    Some(to) if to == t => {
+                        return Err(invalid("The pane is already in that tab"));
+                    }
+                    _ => {}
+                }
+                self.select_pane(t, i);
+                let moved = match to {
+                    None => self.break_pane(),
+                    Some(to) => self.move_pane(to),
+                };
+                let idx = moved.map_err(|e| invalid(&e))?;
+                Ok(self.rpc_tab(idx))
+            }
+            "pane.layout" => {
+                let t = self.rpc_tab_param(&p, "tab")?;
+                let layout = str_of(&p, "layout").ok_or_else(|| invalid("layout required"))?;
+                match layout.as_str() {
+                    "toggle" => self.tabs[t].toggle_zoom(),
+                    name => match Layout::parse(name) {
+                        Some(l) => self.tabs[t].set_layout(l),
+                        None => {
+                            return Err(invalid(&format!(
+                                "layout: expected tile, monocle or toggle, got {name}"
+                            )));
+                        }
+                    },
+                }
+                if t == self.current {
+                    self.panes_changed();
+                }
+                Ok(self.rpc_tab(t))
             }
             "message.show" => {
                 let text = str_of(&p, "text").ok_or_else(|| invalid("text required"))?;
@@ -921,6 +1141,42 @@ impl Shell {
             )),
         }
     }
+}
+
+/// A tab as RPC returns it: where it is, what its focused pane shows (`url`, `title`,
+/// `loading`, so single-pane scripts read a tab as a page) and its panes.
+fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32, private: bool) -> Json {
+    let p = tab.focused_pane();
+    json!({
+        "index": idx + 1,
+        "id": tab.id(),
+        "window": window,
+        "url": p.url,
+        "title": p.title,
+        "loading": p.loading,
+        "pinned": tab.pinned(),
+        "current": current,
+        "private": private,
+        "name": tab.name(),
+        "layout": tab.layout().name(),
+        "pane_count": tab.len(),
+        "panes": (0..tab.len()).map(|i| pane_json(tab, i)).collect::<Vec<_>>(),
+    })
+}
+
+/// Pane `i` of `tab`: `{id, tab, url, title, loading, focused, name}`; `id` is the
+/// pane's browser id, `tab` its tab's id.
+fn pane_json(tab: &Tab, i: usize) -> Json {
+    let p = &tab.panes()[i];
+    json!({
+        "id": p.id,
+        "tab": tab.id(),
+        "url": p.url,
+        "title": p.title,
+        "loading": p.loading,
+        "focused": i == tab.focused(),
+        "name": p.name,
+    })
 }
 
 fn messages_json(messages: &[(String, String)]) -> Json {

@@ -8,6 +8,59 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-10-28
+
+Panes over RPC, in ermine-cli, the SDKs, `ermine://tabs` and the tab completion: a script
+can see, open, move and focus the panes of a tab, and a tab has an id of its own. Also an
+audit that keeps the 1.0 interface promises honest.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.29.0 &&
+./scripts/install.sh --upgrade` from source; on Arch, `packaging/arch/PKGBUILD`.
+
+- **A tab's RPC `id` is now the tab's own id** (a counter from 1, unique across windows,
+  kept for the tab's life). Up to 0.28 it was the focused pane's browser id, which changed
+  whenever the focus moved to another pane. Ids from `tab.list`, `tab.current`, `tab.open`,
+  events and `command.invoke` are all the new ones, so scripts that only pass back what
+  they were given keep working. A pane id given where a tab id is expected still names its
+  tab, with a warning in the log, until 1.0.0 removes it; an id that is both a tab's and a
+  pane's means the tab, so a script that stored 0.28 ids should re-read them. Use `pane`
+  for a page.
+- `tab.url`, `tab.title` and `tab.loading` carry the tab id in `id` and the pane in `pane`.
+- `ermine-cli tabs`/`current` print a pane count (`2p`) before the URL.
+
+### Added
+
+- **Panes over RPC.** The `tab` object gains `panes` (`{id, tab, url, title, loading,
+  focused, name}`), `layout`, `name` and `pane_count`; its `url`/`title`/`loading` stay the
+  focused pane's. `js.eval` and `page.*` take `pane`. New methods `pane.list`, `pane.open`,
+  `pane.close`, `pane.focus`, `pane.move` (into a tab or `"new"`) and `pane.layout`, and
+  events `pane.opened`, `pane.closed` and `pane.focused`. The protocol stays at 1: all of
+  it is additive.
+- `ermine-cli panes`, `pane-open`, `pane-close`, `pane-focus` and `pane-move`; the Python
+  (`panes`, `pane_open`, ...) and Node (`panes`, `paneOpen`, ...) SDKs follow.
+- `ermine://tabs` lists each tab's panes under it, and every row is a link that focuses
+  that tab or pane (hints reach them). The `:tab-select` completion lists the panes
+  indented under their tab as `2.3`, and `:tab-select 2.3` focuses the third pane of tab 2.
+- Examples: `:tab-search` searches every pane, `:tab-dedupe` closes duplicate panes,
+  `:reader -p` opens the reader view in a pane beside the page.
+- **`tools/check-interfaces.py`** checks `docs/INTERFACES.md` and `docs/RPC.md` against the
+  code in both directions: settings, commands and flags, RPC methods and events,
+  `ermine-cli` subcommands, environment variables, deprecated names and `ermine://` pages,
+  all derived from the sources. CI runs it and `docs/RELEASING.md` makes it a release
+  gate, so a promise the code no longer keeps, or an interface nobody documented, stops the
+  build instead of reaching 1.0.0. Its first run found `js.eval` outside the namespaces
+  INTERFACES.md listed, and `js.*` is now promised.
+
+### Changed
+
+- `:tab-select TEXT` focuses the first pane whose title or URL matches, not only its tab.
+- `tab.opened`/`tab.closed` are sent when the tab list changes rather than when Chromium
+  reports the browser, and a tab emptied by `:pane-move` or `:tab-merge` now sends
+  `tab.closed`, so a script that mirrors the tab list stays in step.
+- The Python SDK's bytecode cache is no longer in the repository.
+
 ## [0.28.0] — 2026-10-28
 
 Panes inside tabs, plyterm's model: a tab is a window that can hold several pages, a pane
