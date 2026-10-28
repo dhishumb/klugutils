@@ -403,15 +403,16 @@ impl Shell {
     }
 
     pub(super) fn rpc_tab(&self, idx: usize) -> Json {
+        // Until tabs get ids of their own (phase C), a tab is its focused pane.
         match self.tabs.get(idx) {
-            Some(t) => json!({
+            Some(tab) => json!({
                 "index": idx + 1,
-                "id": t.id,
+                "id": tab.focused_pane().id,
                 "window": self.win_id,
-                "url": t.url,
-                "title": t.title,
-                "loading": t.loading,
-                "pinned": t.pinned,
+                "url": tab.focused_pane().url,
+                "title": tab.focused_pane().title,
+                "loading": tab.focused_pane().loading,
+                "pinned": tab.pinned(),
                 "current": idx == self.current,
                 "private": self.private,
             }),
@@ -424,12 +425,10 @@ impl Shell {
     }
 
     fn rpc_tabs(&self) -> Vec<Json> {
-        let mut out: Vec<Json> = (0..self.tabs.len())
-            .filter(|&i| !self.tabs[i].closing)
-            .map(|i| self.rpc_tab(i))
-            .collect();
+        let mut out: Vec<Json> = (0..self.tabs.len()).map(|i| self.rpc_tab(i)).collect();
         for o in &self.others {
-            for (i, t) in o.tabs.iter().enumerate().filter(|(_, t)| !t.closing) {
+            for (i, tab) in o.tabs.iter().enumerate() {
+                let t = tab.focused_pane();
                 out.push(json!({
                     "index": i + 1,
                     "id": t.id,
@@ -437,7 +436,7 @@ impl Shell {
                     "url": t.url,
                     "title": t.title,
                     "loading": t.loading,
-                    "pinned": t.pinned,
+                    "pinned": tab.pinned(),
                     "current": i == o.current,
                     "private": o.private,
                 }));
@@ -453,9 +452,8 @@ impl Shell {
             let id = id as i32;
             self.activate_browser_window(id);
             return self
-                .tabs
-                .iter()
-                .position(|t| t.id == id && !t.closing)
+                .locate(id)
+                .map(|(t, _)| t)
                 .ok_or_else(|| RpcError::new(ERR_NO_SUCH_TAB, format!("no tab with id {id}")));
         }
         if let Some(index) = p.get("index").and_then(|v| v.as_i64()) {
@@ -685,7 +683,7 @@ impl Shell {
             }
             "js.eval" | "page.text" | "page.html" | "page.selection" => {
                 let idx = self.rpc_tab_index(&p)?;
-                let id = self.tabs[idx].id;
+                let id = self.tabs[idx].focused_pane().id;
                 let code = match req.method.as_str() {
                     "js.eval" => str_of(&p, "code").ok_or_else(|| invalid("code required"))?,
                     "page.text" => "document.body ? document.body.innerText : ''".to_string(),

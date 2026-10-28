@@ -77,9 +77,11 @@ export ERMINE_DIR=$work/home ERMINE_FOREGROUND=1
 # Info level: the startup warnings checked below, and a useful log tail on failure.
 export RUST_LOG=${RUST_LOG:-ermine=info}
 # Two renamed settings under their old names (`config::DEPRECATED`): they must still apply.
+# `tabs.layout` is retired (`config::RETIRED`): accepted, ignored, warned about.
 mkdir -p "$ERMINE_DIR"
 cat >"$ERMINE_DIR/config.toml" <<'TOML'
 "auth.netrc" = false
+"tabs.layout" = "tile"
 [content.cookies]
 persist_session = ["*://*.okta.com/*"]
 TOML
@@ -135,34 +137,86 @@ else
     fail "ermine://version does not show $version"
 fi
 
-# --- settings and the tile commands
-cli :set -t tabs.layout tile
-out=$(cli get tabs.layout)
-if [[ $out == 'tabs.layout = "tile"' ]]; then
-    pass "config.get: $out"
+# --- panes: a tab owns its panes (dwm: master left, stack right). Widths tell them apart:
+# the focused pane's innerWidth is the whole tab alone or zoomed, the master column's share
+# when it is the master, the rest when it is in the stack.
+width() { cli eval 'innerWidth' 2>/dev/null; }
+width_is() { [[ $(width) == "$1" ]]; }
+width_below() { local w; w=$(width) && [[ -n $w ]] && ((w < $1)); }
+full=$(width)
+if cli :pane-new ermine://version && retry 10 width_below "$full" && [[ $(tab_count) -eq 2 ]]; then
+    stack=$(width)
+    pass ":pane-new: still 2 tabs, focused pane in the stack ($stack of $full px)"
 else
-    fail "config.get tabs.layout: expected tile, got: $out"
+    fail ":pane-new: expected 2 tabs and a narrower pane; tabs: $(cli tabs); width $(width) of $full"
+fi
+cli :pane-focus left
+master=$(width)
+if [[ -n $master && -n ${stack:-} ]] && ((master > stack && master < full)); then
+    pass ":pane-focus left: the master ($master px)"
+else
+    fail ":pane-focus left: expected a width between ${stack:-?} and $full, got $master"
+fi
+if cli :pane-zoom && retry 5 width_is "$full"; then
+    pass ":pane-zoom: the focused pane fills the tab ($full px)"
+else
+    fail ":pane-zoom: expected $full px, got $(width)"
+fi
+if cli :pane-zoom && retry 5 width_is "$master"; then
+    pass ":pane-zoom again: tiled ($master px)"
+else
+    fail ":pane-zoom again: expected $master px, got $(width)"
+fi
+if cli :pane-break && retry 5 has_tabs 3 && retry 5 width_is "$full"; then
+    pass ":pane-break: 3 tabs, the pane alone in its tab"
+else
+    fail ":pane-break: expected 3 tabs and $full px; tabs: $(cli tabs); width $(width)"
+fi
+if cli :pane-move 2 && [[ $(tab_count) -eq 2 ]] && retry 5 width_is "$stack"; then
+    pass ":pane-move 2: back in tab 2, at the bottom of the stack"
+else
+    fail ":pane-move 2: expected 2 tabs and $stack px; tabs: $(cli tabs); width $(width)"
+fi
+if cli :open -t ermine://version && retry 10 has_tabs 3 && cli :tab-merge 2 &&
+    [[ $(tab_count) -eq 2 ]] && retry 5 width_is "$master"; then
+    pass ":tab-merge 2: 2 tabs, the current pane is the master of three"
+else
+    fail ":tab-merge 2: expected 2 tabs and $master px; tabs: $(cli tabs); width $(width)"
+fi
+cli :pane-close && cli :pane-close
+if [[ $(tab_count) -eq 2 ]] && retry 5 width_is "$full"; then
+    pass ":pane-close twice: one pane left in the tab"
+else
+    fail ":pane-close: expected 2 tabs and $full px; tabs: $(cli tabs); width $(width)"
+fi
+if cli :pane-close && retry 5 has_tabs 1 && [[ $(tab_count) -eq 1 ]]; then
+    pass ":pane-close on the last pane closed the tab"
+else
+    fail ":pane-close on the last pane: expected 1 tab, got: $(cli tabs)"
 fi
 
-for c in 'tile-focus down' 'tile-toggle'; do
-    if err=$(cli ":$c" 2>&1 >/dev/null) && [[ -z $err ]]; then
-        pass ":$c"
-    else
-        fail ":$c: $err"
-    fi
-done
-out=$(cli get tabs.layout)
-if [[ $out == 'tabs.layout = "single"' ]]; then
-    pass "tile-toggle flipped the layout: $out"
+# Deprecated commands still work, with a warning (exit 0, the warning on stderr).
+cli :pane-new ermine://version >/dev/null && retry 10 width_below "$full"
+err=$(cli :tile-focus left 2>&1 >/dev/null)
+code=$?
+if ((code == 0)) && [[ $err == 'warning: tile-focus is now pane-focus'* ]] && retry 5 width_is "$master"; then
+    pass ":tile-focus left: $err"
 else
-    fail "tile-toggle: expected single, got: $out"
+    fail ":tile-focus left: exit $code, stderr: $err, width $(width) (master $master)"
 fi
+cli :pane-close >/dev/null
 
 out=$(cli :bind '<Alt-h>' 2>&1)
-if [[ $out == *"'tile-focus left'"* ]]; then
+if [[ $out == *"'pane-focus left'"* ]]; then
     pass ":bind <Alt-h>: $out"
 else
-    fail ":bind <Alt-h>: expected tile-focus left, got: $out"
+    fail ":bind <Alt-h>: expected pane-focus left, got: $out"
+fi
+w='tabs.layout is gone: a tab now has its own panes'
+if grep -qF "$w" "$log"; then
+    pass "startup warning: $w"
+else
+    fail "startup warning missing: $w"
 fi
 
 # --- renamed settings: old names in config.toml and in :set still work, with a warning

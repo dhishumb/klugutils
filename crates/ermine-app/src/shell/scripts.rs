@@ -95,7 +95,7 @@ impl Shell {
                 move |s, result| match result {
                     Ok(v) => {
                         if let Some(id) = v.get("identifier").and_then(|i| i.as_str())
-                            && let Some(tab) = s.tab_mut(tab_id)
+                            && let Some(tab) = s.pane_mut(tab_id)
                         {
                             tab.page_scripts.push(id.to_string());
                         }
@@ -111,12 +111,11 @@ impl Shell {
         let ids: Vec<i32> = self
             .tabs
             .iter()
-            .filter(|t| !t.closing)
-            .map(|t| t.id)
+            .flat_map(|t| t.panes().iter().map(|p| p.id))
             .collect();
         for id in ids {
             let old = self
-                .tab_mut(id)
+                .pane_mut(id)
                 .map(|t| std::mem::take(&mut t.page_scripts))
                 .unwrap_or_default();
             for identifier in old {

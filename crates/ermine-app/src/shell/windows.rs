@@ -14,17 +14,18 @@ pub struct WindowSlot {
     pub tabs: Vec<Tab>,
     pub current: usize,
     pub last_tab: Option<i32>,
-    pub closed_urls: Vec<String>,
+    pub closed_tabs: Vec<SessionTab>,
+    pub closing_panes: Vec<Pane>,
     pub state: ui::ChromeState,
     pub private: bool,
     pub context: Option<RequestContext>,
-    /// All tabs were asked to close; the slot goes away once they are gone.
+    /// All tabs were asked to close; the slot goes away once their browsers are gone.
     pub closing: bool,
 }
 
 /// A window the event loop still has to create (`open -w`, session restore).
 pub struct PendingWindow {
-    pub urls: Vec<String>,
+    pub tabs: Vec<SessionTab>,
     pub current: usize,
     pub private: bool,
 }
@@ -54,7 +55,8 @@ impl Shell {
         std::mem::swap(&mut self.tabs, &mut o.tabs);
         std::mem::swap(&mut self.current, &mut o.current);
         std::mem::swap(&mut self.last_tab, &mut o.last_tab);
-        std::mem::swap(&mut self.closed_urls, &mut o.closed_urls);
+        std::mem::swap(&mut self.closed_tabs, &mut o.closed_tabs);
+        std::mem::swap(&mut self.closing_panes, &mut o.closing_panes);
         std::mem::swap(&mut self.state, &mut o.state);
         std::mem::swap(&mut self.private, &mut o.private);
         std::mem::swap(&mut self.context, &mut o.context);
@@ -72,13 +74,20 @@ impl Shell {
             .map(Some)
     }
 
+    /// The window owning browser `browser`, closing panes included (their
+    /// `on_before_close` must reach the window that waits for it).
     fn browser_pos(&self, browser: i32) -> Option<Option<usize>> {
-        if self.tabs.iter().any(|t| t.id == browser) {
+        let owns = |tabs: &[Tab], closing: &[Pane]| {
+            tabs.iter()
+                .any(|t| t.panes().iter().any(|p| p.id == browser))
+                || closing.iter().any(|p| p.id == browser)
+        };
+        if owns(&self.tabs, &self.closing_panes) {
             return Some(None);
         }
         self.others
             .iter()
-            .position(|o| o.tabs.iter().any(|t| t.id == browser))
+            .position(|o| owns(&o.tabs, &o.closing_panes))
             .map(Some)
     }
 
@@ -145,7 +154,7 @@ impl Shell {
             && self
                 .hinting
                 .as_ref()
-                .is_some_and(|h| !self.tabs.iter().any(|t| t.id == h.tab))
+                .is_some_and(|h| self.locate(h.tab).is_none())
         {
             let _ = self
                 .core
@@ -161,13 +170,25 @@ impl Shell {
 
     // --- creation ----------------------------------------------------------------------------
 
-    /// Ask the event loop for a new window showing `urls` (`open -w`, `tab-give`, restore).
+    /// Ask the event loop for a new window showing `urls`, one tab each (`open -w`).
     pub(super) fn open_window(&mut self, urls: Vec<String>, current: usize, private: bool) {
-        if urls.is_empty() {
+        let tabs = urls.iter().map(|u| SessionTab::single(u)).collect();
+        self.open_window_tabs(tabs, current, private);
+    }
+
+    /// Ask the event loop for a new window with these tabs, panes included (`tab-give`,
+    /// `undo -w`, session restore).
+    pub(super) fn open_window_tabs(
+        &mut self,
+        tabs: Vec<SessionTab>,
+        current: usize,
+        private: bool,
+    ) {
+        if tabs.is_empty() {
             return;
         }
         self.pending_windows.push(PendingWindow {
-            urls,
+            tabs,
             current,
             private,
         });
@@ -198,7 +219,8 @@ impl Shell {
             tabs: Vec::new(),
             current: 0,
             last_tab: None,
-            closed_urls: Vec::new(),
+            closed_tabs: Vec::new(),
+            closing_panes: Vec::new(),
             state: ui::ChromeState::default(),
             private: p.private,
             context,
@@ -217,10 +239,10 @@ impl Shell {
             });
         }
         tracing::info!(win = self.win_id, private = self.private, "window opened");
-        for (n, url) in p.urls.iter().enumerate() {
+        for (n, tab) in p.tabs.iter().enumerate() {
             let background = n != p.current;
             let pos = self.tabs.len();
-            self.open_tab(url, background, pos);
+            self.open_session_tab(tab, background, pos);
         }
         self.sync_chrome();
         self.request_redraw();
@@ -228,24 +250,27 @@ impl Shell {
 
     // --- closing -----------------------------------------------------------------------------
 
-    pub(super) fn total_tabs(&self) -> usize {
-        self.tabs.len() + self.others.iter().map(|o| o.tabs.len()).sum::<usize>()
+    /// Browsers alive in every window: the panes of the tabs and those still closing.
+    pub(super) fn total_browsers(&self) -> usize {
+        let count = |tabs: &[Tab], closing: &[Pane]| {
+            tabs.iter().map(|t| t.len()).sum::<usize>() + closing.len()
+        };
+        count(&self.tabs, &self.closing_panes)
+            + self
+                .others
+                .iter()
+                .map(|o| count(&o.tabs, &o.closing_panes))
+                .sum::<usize>()
     }
 
     /// Close every tab of the window; the slot is dropped once CEF reports them gone.
     pub(super) fn close_window(&mut self, id: WindowId) {
         self.with_window(id, |s| {
             s.window_closing = true;
-            for tab in &mut s.tabs {
-                if !tab.closing {
-                    tab.closing = true;
-                    if let Some(h) = tab.browser.host() {
-                        h.close_browser(1);
-                    }
-                }
-            }
-            if s.tabs.is_empty() {
-                s.window_closing = true;
+            let tabs = std::mem::take(&mut s.tabs);
+            s.current = 0;
+            for pane in tabs.into_iter().flat_map(Tab::into_panes) {
+                s.retire_pane(pane);
             }
         });
         self.drop_closed_windows();
@@ -256,7 +281,7 @@ impl Shell {
         if self.quitting {
             return;
         }
-        if self.window_closing && self.tabs.is_empty() {
+        if self.window_closing && self.tabs.is_empty() && self.closing_panes.is_empty() {
             if let Some(i) = self.others.iter().position(|o| !o.closing) {
                 self.activate_slot(i);
                 self.focus_page();
@@ -266,7 +291,8 @@ impl Shell {
             }
         }
         let before = self.others.len();
-        self.others.retain(|o| !(o.closing && o.tabs.is_empty()));
+        self.others
+            .retain(|o| !(o.closing && o.tabs.is_empty() && o.closing_panes.is_empty()));
         if self.others.len() != before {
             tracing::info!("window closed");
         }
@@ -290,10 +316,11 @@ impl Shell {
         let Some(tab) = self.tabs.get(self.current) else {
             return self.error("No tab to give".into());
         };
-        let url = tab.url.clone();
+        // Views cannot change their parent window: the tab is reopened there, panes and all.
+        let saved = session_tab(tab);
         match win_id {
             None => {
-                self.open_window(vec![url], 0, private);
+                self.open_window_tabs(vec![saved], 0, private);
                 self.close_tab(self.current, true);
             }
             Some(w) => {
@@ -309,7 +336,7 @@ impl Shell {
                 self.close_tab(self.current, true);
                 self.swap_slot(i);
                 let pos = self.tabs.len();
-                self.open_tab(&url, true, pos);
+                self.open_session_tab(&saved, true, pos);
                 self.swap_slot(i);
             }
         }
@@ -326,19 +353,19 @@ impl Shell {
         let Some(i) = self.others.iter().position(|o| o.win_id == w) else {
             return self.error(format!("There's no window with id {w}!"));
         };
-        let url = {
+        let saved = {
             self.swap_slot(i);
-            let url = self.tabs.get(idx.wrapping_sub(1)).map(|t| t.url.clone());
-            if url.is_some() {
+            let saved = self.tabs.get(idx.wrapping_sub(1)).map(session_tab);
+            if saved.is_some() {
                 self.close_tab(idx - 1, true);
             }
             self.swap_slot(i);
-            url
+            saved
         };
-        match url {
-            Some(url) => {
+        match saved {
+            Some(saved) => {
                 let pos = self.new_tab_index(false);
-                self.open_tab(&url, false, pos);
+                self.open_session_tab(&saved, false, pos);
             }
             None => self.error(format!("There's no tab with index {idx} in window {w}!")),
         }
