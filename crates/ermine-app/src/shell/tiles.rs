@@ -139,10 +139,15 @@ impl Shell {
                 }
                 let vis = self.visible_tabs();
                 let Some(pos) = vis.iter().position(|&i| i == self.current) else { return };
+                let n = vis.len();
+                // Positions: 0 is the master (left), 1.. the stack (right, top to bottom).
                 let target = match arg.unwrap_or("next") {
-                    "master" => 0,
-                    "prev" => (pos + vis.len() - 1) % vis.len(),
-                    _ => (pos + 1) % vis.len(),
+                    "master" | "left" => 0,
+                    "right" => if pos == 0 && n > 1 { 1 } else { pos },
+                    "down" => if pos == 0 { 1.min(n - 1) } else { (pos % (n - 1)) + 1 },
+                    "up" => if pos == 0 { n - 1 } else if pos == 1 { 0 } else { pos - 1 },
+                    "prev" => (pos + n - 1) % n,
+                    _ => (pos + 1) % n,
                 };
                 self.switch_to(vis[target]);
             }

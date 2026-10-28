@@ -1055,7 +1055,9 @@ impl Shell {
             .skip(1)
             .filter(|a| !a.starts_with('-'))
             .partition(|a| a.starts_with(':'));
-        let explicit_url = urls.into_iter().next().map(|u| self.fuzzy_url(&u));
+        let mut urls = urls.into_iter().map(|u| self.fuzzy_url(&u));
+        let explicit_url = urls.next();
+        let more_urls: Vec<String> = urls.collect();
         // auto_save.session: restore what was open when Ermine last quit.
         let restored = explicit_url.is_none()
             && self.core.config.get_bool("auto_save.session")
@@ -1070,6 +1072,12 @@ impl Shell {
             };
         let url = explicit_url.unwrap_or_else(|| self.start_page());
         if restored || self.open_tab(&url, false, 0) {
+            // Every further URL gets its own tab, in order, the last one current (as
+            // qutebrowser does).
+            for u in more_urls {
+                let at = self.tabs.len();
+                self.open_tab(&u, false, at);
+            }
             for w in std::mem::take(&mut self.core.config_warnings) {
                 self.error(w);
             }

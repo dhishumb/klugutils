@@ -82,6 +82,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `FocusHandler::on_got_focus` make the pane under them current (`tile_focus_browser`);
   the chrome paints the pane borders in the 3 px gaps (`ChromeState::panes`). The tile
   commands change the settings (`Scope::Temp`) and `after_config_change` relayouts.
+  Pane keys are plyterm's (user's request): `<Meta-hjkl>`/`<Meta-n>`/`<Meta-z>`/`<Meta-d>`/
+  `<Meta-arrows>`/`<Meta-[>`/`<Meta-]>`/`<Meta-1..9>`/`<Meta-?>` and the `<Meta-p>` group on
+  macOS, `<Alt-...>` on Linux, plus the `<Space>` chords. Cmd chords reach
+  `on_pre_key_event` before Cocoa's menu (verified: `<Meta-h>` does not hide the app).
 - `crates/ermine-app/src/shell/extra.rs` — `fake-key` (DOM key events via JS; CEF's
   `send_key_event` reaches no parented view on macOS), the `rl-*` edits (`ui::CmdlineOp`,
   applied by the chrome where egui's cursor lives), `cmd-edit`, macros (command lines
@@ -309,7 +313,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   auto-focuses a field does not steal the bindings). `NOT_IMPLEMENTED` in shell.rs flags
   commands hidden from completion (`CommandSpec::not_implemented`); regenerate the list
   when `execute` grows. `main.rs` re-launches itself detached when stderr is a TTY
-  (`detach_from_terminal`; `-f`, `ERMINE_FOREGROUND=1`), so tests that need a terminal
+  (`detach_from_terminal`; `-f`, `ERMINE_FOREGROUND=1`; on macOS it first drops an inherited
+  `__CFBundleIdentifier`, e.g. plyterm's from a shell inside it), so tests that need a terminal
   launch go through a real pty (`pty.fork` in Python; `script` cannot allocate one here).
 - DevTools: `js_result` hands the method's own dictionary to the callback when there is
   no `result` key (`Page.captureScreenshot` -> `{data}`).

@@ -24,8 +24,8 @@ pub fn builtin_commands() -> CommandRegistry {
     // Ermine-only: tiled tabs (dwm style).
     r.register(CommandSpec::new("tile-toggle", "Show the first tabs side by side (master + stack) or one at a time; flips `tabs.layout`."));
     r.register(
-        CommandSpec::new("tile-focus", "Focus another pane: next (default), prev or master.")
-            .arg(ArgSpec::optional("which", "next, prev or master.")),
+        CommandSpec::new("tile-focus", "Focus another pane: left/master, right, up, down (within the stack), next (default) or prev.")
+            .arg(ArgSpec::optional("which", "left, right, up, down, master, next or prev.")),
     );
     r.register(CommandSpec::new("tile-zoom", "Swap the current tab with the master pane."));
     r.register(

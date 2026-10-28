@@ -237,6 +237,7 @@ fn detach_from_terminal() {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(&args)
         .env("ERMINE_FOREGROUND", "1")
+        .env_remove("__CFBundleIdentifier")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(out))
         .stderr(std::process::Stdio::from(file))
@@ -269,6 +270,12 @@ fn wait_for_profile_unlock() {
 }
 
 fn main() {
+    // A shell started from another app (plyterm) inherits that app's bundle id from Launch
+    // Services; CoreFoundation would take it as ours. Still single-threaded here.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("__CFBundleIdentifier").is_some_and(|v| v != "com.dhishumb.ermine") {
+        unsafe { std::env::remove_var("__CFBundleIdentifier") };
+    }
     handle_cli_flags();
     forward_to_running_instance();
     detach_from_terminal();

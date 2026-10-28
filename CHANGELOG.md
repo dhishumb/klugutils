@@ -8,6 +8,40 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-10-28
+
+Pane keys the way plyterm has them.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.23.0 &&
+./scripts/install.sh --upgrade` from source. New `⌘`/`Alt` chords for panes and tabs; the
+`<Space>h`/`l` chords move focus instead of resizing.
+
+### Changed
+
+- **Pane keys follow plyterm.** `⌘h`/`⌘j`/`⌘k`/`⌘l` move focus left, down, up and right
+  (the master is on the left, the stack on the right), `⌘n` cycles panes, `⌘z` swaps the
+  current pane with the master, `⌘d` turns tiling on and off, `⌘←`/`⌘→` shrink and grow
+  the master, `⌘↑`/`⌘↓` add and remove a pane, `⌘[`/`⌘]` and `⌘1`–`⌘8` switch tabs (`⌘9` is
+  the last tab, as `<Alt-9>` is in qutebrowser), `⌘?` opens the bindings list, and the
+  `⌘p` group has `=`/`-` (panes), `z` (zoom), `n` (toggle), `x` (close tab). On Linux the
+  same chords use `Alt`. The `<Space>` chords stay, with two changes: `<Space>h`/`l` move
+  focus left and right (they used to resize; `<Space>,`/`.` resize now), and
+  `<Space>j`/`k` move down and up instead of cycling. `tile-focus` accepts `left`,
+  `right`, `up`, `down` besides `next`, `prev`, `master`.
+
+### Fixed
+
+- Ermine started from a terminal inside another app (plyterm) inherited that app's
+  `__CFBundleIdentifier`, which Launch Services puts in the environment of every app it
+  starts and shells pass on; CoreFoundation reads it as a hint for the running app's
+  identity, which can make the Dock attribute Ermine to the terminal app. Ermine now drops
+  the variable at startup unless it is its own, and the detached relaunch never gets it.
+- `ermine URL1 URL2 ...` opened only the first URL. Every URL now gets its own tab, in
+  order, the last one current, as in qutebrowser. (A second `ermine URL1 URL2` handed to a
+  running instance already opened them all.)
+
 ## [0.22.0] — 2026-10-28
 
 Entra ID device sign-in on macOS. Milestone 4 phase B.

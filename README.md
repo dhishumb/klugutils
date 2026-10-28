@@ -33,7 +33,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.22.0
+VERSION=0.23.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -53,7 +53,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.22.0
+ermine --version    # -> ermine 0.23.0
 ermine              # or: open -a Ermine
 ```
 
@@ -65,7 +65,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.22.0
+git checkout v0.23.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
@@ -109,9 +109,12 @@ command history. `:session-save` and `:session-load` keep sets of tabs; with `[a
 session = true` in the config the open tabs come back on the next start.
 `;;` chains commands and `{url}` expands in arguments. `:quit` or Cmd-Q quits.
 
-`<Space>t` tiles the first tabs side by side, dwm style (master pane plus a stack; `<Space>j`/`k`
-move between panes, `<Space><Return>` swaps with the master, `<Space>h`/`l` resize,
-`<Space>i`/`d` add or remove a pane).
+`⌘d` (Linux: `Alt+d`) tiles the first tabs side by side, dwm style, a master pane plus a
+stack; the pane keys are plyterm's: `⌘hjkl` move between panes, `⌘z` swaps with the
+master, `⌘n` cycles, `⌘←→` resize, `⌘↑↓` add or remove a pane, `⌘[`/`⌘]` and `⌘1`–`⌘8`
+switch tabs (`⌘9`, like `Alt+9` in qutebrowser, is the last one), `⌘?` lists every binding.
+`<Space>` has a subset: `t` toggles, `h`/`j`/`k`/`l` move, `m` goes to the master,
+`<Return>` swaps with it, `,`/`.` resize, `i`/`d` add or remove a pane.
 From a terminal, `ermine` returns at once and logs to `~/.ermine/ermine.log` (`-f` keeps it
 attached). Pages see your desktop's dark or light mode (`colors.webpage.preferred_color_scheme`).
 Commands can be given on the command line and run once the first tab exists, which also makes
