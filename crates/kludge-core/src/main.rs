@@ -459,8 +459,14 @@ mod help_tests {
             assert!(h.contains(want), "{want} in\n{h}");
         }
         let lines: Vec<&str> = h.lines().collect();
-        let tab = lines.iter().position(|l| l.contains("kludge --tab <tab>")).unwrap();
-        assert!(lines[tab + 1].contains("kludge <file>"), "right after --tab");
+        let tab = lines
+            .iter()
+            .position(|l| l.contains("kludge --tab <tab>"))
+            .unwrap();
+        assert!(
+            lines[tab + 1].contains("kludge <file>"),
+            "right after --tab"
+        );
     }
 
     #[test]

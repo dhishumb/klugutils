@@ -112,7 +112,9 @@ impl EditorTab {
         if !self.edit_session {
             return;
         }
-        let Some(b) = self.buffers.get_mut(idx) else { return };
+        let Some(b) = self.buffers.get_mut(idx) else {
+            return;
+        };
         if b.dirty && self.edit_set.contains(&b.path) {
             b.forget_shared();
         }

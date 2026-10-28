@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use crossterm::execute;
 use kludge_ipc::{
-    Attach, ClientMsg, ClientOp, ClientSettings, PROTOCOL_VERSION, ServerMsg, ServerStatus,
-    OpenFileTarget, SessionId, SessionInfo, TermCaps,
+    Attach, ClientMsg, ClientOp, ClientSettings, OpenFileTarget, PROTOCOL_VERSION, ServerMsg,
+    ServerStatus, SessionId, SessionInfo, TermCaps,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};

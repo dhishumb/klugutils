@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
 use kludge_ipc::{
-    ClientMsg, ClientOp, NormalizingBackend, OpenFileTarget, ServerMsg, SessionId, SessionInfo, TermCaps,
-    WireBackend,
+    ClientMsg, ClientOp, NormalizingBackend, OpenFileTarget, ServerMsg, SessionId, SessionInfo,
+    TermCaps, WireBackend,
 };
 use kludge_tab_api::SessionCtx;
 use ratatui::Terminal;

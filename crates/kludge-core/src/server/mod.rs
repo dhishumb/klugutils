@@ -1284,7 +1284,11 @@ mod tests {
             panic!("expected Attached");
         };
         t.join().unwrap().unwrap();
-        let targets = vec![kludge_ipc::OpenFileTarget { path: file.clone(), line: None, col: None }];
+        let targets = vec![kludge_ipc::OpenFileTarget {
+            path: file.clone(),
+            line: None,
+            col: None,
+        }];
         kludge_ipc::write_msg(&mut c, &ClientMsg::OpenFiles { targets }).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut reader = c.try_clone().unwrap();
@@ -1300,7 +1304,9 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let info = loop {
             let info = registry.list().into_iter().find(|s| s.id == session_id);
-            let ready = info.as_ref().is_some_and(|s| s.active_tab == "Editor" && s.buffers == 1);
+            let ready = info
+                .as_ref()
+                .is_some_and(|s| s.active_tab == "Editor" && s.buffers == 1);
             if ready || std::time::Instant::now() > deadline {
                 break info;
             }
@@ -1308,7 +1314,12 @@ mod tests {
         };
         let info = info.expect("the session is registered");
         assert_eq!((info.active_tab.as_str(), info.buffers), ("Editor", 1));
-        for code in [KeyCode::Char(':'), KeyCode::Char('c'), KeyCode::Char('q'), KeyCode::Enter] {
+        for code in [
+            KeyCode::Char(':'),
+            KeyCode::Char('c'),
+            KeyCode::Char('q'),
+            KeyCode::Enter,
+        ] {
             let ev = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
             kludge_ipc::write_msg(&mut c, &ClientMsg::Input(ev)).unwrap();
         }
@@ -1321,7 +1332,11 @@ mod tests {
                 Err(_) => break None,
             }
         };
-        assert_eq!(quit, Some(1), ":cq reaches the client as Quit {{ code: 1 }}");
+        assert_eq!(
+            quit,
+            Some(1),
+            ":cq reaches the client as Quit {{ code: 1 }}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

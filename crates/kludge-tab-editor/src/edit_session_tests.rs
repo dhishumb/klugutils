@@ -30,7 +30,12 @@ fn fixture(name: &str, config: Config) -> Fx {
         kludge_buffer::new_shared_docs(),
     );
     tab.registers = Registers::in_memory();
-    Fx { tab, kv, dir, _rt: rt }
+    Fx {
+        tab,
+        kv,
+        dir,
+        _rt: rt,
+    }
 }
 
 /// `dir/repo` with a `.git` and `dir/plain` without, one file in each.
@@ -99,7 +104,10 @@ fn only_a_project_root_is_indexed() {
         "the repo"
     );
     f.tab.open_path(&plain);
-    assert!(index_roots(&drain(&mut f.tab)).is_empty(), "a fallback root is never indexed");
+    assert!(
+        index_roots(&drain(&mut f.tab)).is_empty(),
+        "a fallback root is never indexed"
+    );
     assert_eq!(f.tab.buffers.len(), 1, "the switch still happened");
 }
 
@@ -118,7 +126,11 @@ fn auto_index_off_posts_no_index() {
     fs::create_dir_all(other.join(".git")).unwrap();
     fs::write(other.join("c.txt"), "three\n").unwrap();
     f.tab.open_path(&other.join("c.txt"));
-    assert_eq!(index_roots(&drain(&mut f.tab)).len(), 1, "on again after the reload");
+    assert_eq!(
+        index_roots(&drain(&mut f.tab)).len(),
+        1,
+        "on again after the reload"
+    );
 }
 
 /// An edit session over two files: nothing indexed, the project's
@@ -140,15 +152,25 @@ fn an_edit_session_ends_when_its_last_file_closes() {
         normal.tab.checkpoint();
     }
     let key = auto_workspace_name(&root);
-    let before = f.kv.get(WORKSPACES_TREE, key.as_bytes()).unwrap().expect("a saved workspace");
+    let before =
+        f.kv.get(WORKSPACES_TREE, key.as_bytes())
+            .unwrap()
+            .expect("a saved workspace");
 
     f.tab.set_edit_session(true);
     f.tab.open_path(&in_repo);
     f.tab.open_path(&plain);
     f.tab.set_edit_set(vec![in_repo.clone(), plain.clone()]);
-    assert_eq!(f.tab.buffers.len(), 2, "the requested files only, no workspace loaded");
+    assert_eq!(
+        f.tab.buffers.len(),
+        2,
+        "the requested files only, no workspace loaded"
+    );
     let actions = drain(&mut f.tab);
-    assert!(index_roots(&actions).is_empty(), "an edit session indexes nothing");
+    assert!(
+        index_roots(&actions).is_empty(),
+        "an edit session indexes nothing"
+    );
     assert!(end_codes(&actions).is_empty());
 
     // `:e` another file: not part of the edit set.
@@ -161,7 +183,10 @@ fn an_edit_session_ends_when_its_last_file_closes() {
     esc(&mut f.tab);
     feed(&mut f.tab, ":wq\n");
     assert_eq!(fs::read_to_string(&in_repo).unwrap(), "onehi\n");
-    assert!(end_codes(&drain(&mut f.tab)).is_empty(), ":wq on one of two keeps the session");
+    assert!(
+        end_codes(&drain(&mut f.tab)).is_empty(),
+        ":wq on one of two keeps the session"
+    );
     f.tab.poll();
     f.tab.checkpoint();
 
@@ -185,7 +210,12 @@ fn cq_ends_with_one_and_q_refuses_a_dirty_file() {
     let mut f = fixture("cq", Config::default());
     let (_, in_repo, _) = layout(&f.dir);
     feed(&mut f.tab, ":cq\n");
-    assert!(f.tab.status.as_ref().is_some_and(|(m, _)| m.contains(":cq ends an edit session")));
+    assert!(
+        f.tab
+            .status
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains(":cq ends an edit session"))
+    );
     assert!(end_codes(&drain(&mut f.tab)).is_empty());
 
     f.tab.set_edit_session(true);
@@ -197,14 +227,24 @@ fn cq_ends_with_one_and_q_refuses_a_dirty_file() {
     assert!(end_codes(&drain(&mut f.tab)).is_empty(), "dirty: refused");
     assert_eq!(f.tab.buffers.len(), 1);
     feed(&mut f.tab, ":close\n");
-    assert!(f.tab.layout.is_some(), ":close on the last pane with unsaved edits is refused");
+    assert!(
+        f.tab.layout.is_some(),
+        ":close on the last pane with unsaved edits is refused"
+    );
     assert!(end_codes(&drain(&mut f.tab)).is_empty());
     feed(&mut f.tab, ":cq\n");
     assert_eq!(end_codes(&drain(&mut f.tab)), vec![1]);
     assert!(f.tab.buffers.is_empty());
-    assert_eq!(fs::read_to_string(&in_repo).unwrap(), "one\n", "nothing saved");
+    assert_eq!(
+        fs::read_to_string(&in_repo).unwrap(),
+        "one\n",
+        "nothing saved"
+    );
     let shared = f.tab.docs.lock().unwrap().snapshot(&in_repo);
-    assert!(shared.is_none_or(|e| !e.dirty), "the discarded text is gone from the store");
+    assert!(
+        shared.is_none_or(|e| !e.dirty),
+        "the discarded text is gone from the store"
+    );
 }
 
 /// `:q!` on the last file ends with 0 (the file as it was on disk);

@@ -29,7 +29,11 @@ pub(crate) enum PathKind {
 /// [`parse_invocation`]'s view of the real filesystem.
 pub(crate) fn disk_kind(p: &Path) -> Option<PathKind> {
     let meta = std::fs::metadata(p).ok()?;
-    Some(if meta.is_dir() { PathKind::Dir } else { PathKind::File })
+    Some(if meta.is_dir() {
+        PathKind::Dir
+    } else {
+        PathKind::File
+    })
 }
 
 /// The first words `main` dispatches itself: every subcommand (built in
@@ -135,7 +139,9 @@ fn target(
     match kind(&whole) {
         Some(PathKind::File) => return at(whole, None, None),
         Some(PathKind::Dir) => {
-            return Some(Err(format!("{arg} is a directory - kludge <file> edits files")));
+            return Some(Err(format!(
+                "{arg} is a directory - kludge <file> edits files"
+            )));
         }
         None => {}
     }
@@ -147,14 +153,20 @@ fn target(
     // A new file: it must read as a path, so a mistyped subcommand
     // (`kludge serve`) stays an error instead of an empty buffer.
     let looks = base.contains('/') || base.contains('.');
-    let parent_dir = path.parent().is_some_and(|d| kind(d) == Some(PathKind::Dir));
+    let parent_dir = path
+        .parent()
+        .is_some_and(|d| kind(d) == Some(PathKind::Dir));
     (looks && parent_dir && kind(&path).is_none()).then(|| Ok(OpenFileTarget { path, line, col }))
 }
 
 /// `a.rs:12:3` -> `("a.rs", 12, 3)`, `a.rs:12` -> `("a.rs", 12, None)`;
 /// anything else is the whole text with no position.
 fn split_position(arg: &str) -> (&str, Option<u32>, Option<u32>) {
-    let num = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten();
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
     if let Some((head, last)) = arg.rsplit_once(':')
         && let Some(last) = num(last)
     {
@@ -198,7 +210,8 @@ mod tests {
     }
 
     fn cwd(name: &str) -> Cwd {
-        let dir = std::env::temp_dir().join(format!("kludge-edit-args-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("kludge-edit-args-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -223,7 +236,11 @@ mod tests {
         let main = d.join("src/main.rs");
         assert_eq!(
             parse("src/main.rs:12:3", false, d),
-            Ok(Invocation::Edit(vec![edit(main.clone(), Some(12), Some(3))]))
+            Ok(Invocation::Edit(vec![edit(
+                main.clone(),
+                Some(12),
+                Some(3)
+            )]))
         );
         assert_eq!(
             parse("./src/main.rs:12 notes.md", false, d),
@@ -243,7 +260,11 @@ mod tests {
         );
         assert_eq!(
             parse("src/new.rs", false, d),
-            Ok(Invocation::Edit(vec![edit(d.join("src/new.rs"), None, None)])),
+            Ok(Invocation::Edit(vec![edit(
+                d.join("src/new.rs"),
+                None,
+                None
+            )])),
             "a new file in an existing directory"
         );
         assert_eq!(
@@ -265,7 +286,11 @@ mod tests {
             parse("notes", true, d),
             Ok(Invocation::Edit(vec![edit(d.join("notes"), None, None)]))
         );
-        assert_eq!(parse("notes", false, d), Ok(Invocation::Dispatch), "kludge notes: the subcommand");
+        assert_eq!(
+            parse("notes", false, d),
+            Ok(Invocation::Dispatch),
+            "kludge notes: the subcommand"
+        );
         assert_eq!(parse("e", true, d), Ok(Invocation::Tab("editor")));
     }
 
@@ -274,7 +299,16 @@ mod tests {
     fn flags_and_subcommands_are_dispatched() {
         let c = cwd("flags");
         let d = &c.0;
-        for line in ["", "--tab e", "-t http", "--list", "server status", "kg search x", "config edit", "--bogus"] {
+        for line in [
+            "",
+            "--tab e",
+            "-t http",
+            "--list",
+            "server status",
+            "kg search x",
+            "config edit",
+            "--bogus",
+        ] {
             assert_eq!(parse(line, false, d), Ok(Invocation::Dispatch), "{line:?}");
         }
         assert_eq!(parse("--tab e", true, d), Ok(Invocation::Dispatch));
@@ -287,15 +321,25 @@ mod tests {
         let c = cwd("unknown");
         let d = &c.0;
         let unknown = |a: &str, kl: bool| Err(crate::unknown_arg_message(a, kl));
-        assert_eq!(parse("serve", false, d), unknown("serve", false), "a typo is no new file");
+        assert_eq!(
+            parse("serve", false, d),
+            unknown("serve", false),
+            "a typo is no new file"
+        );
         assert_eq!(parse("zz", true, d), unknown("zz", true));
-        assert_eq!(parse("nodir/x.txt", false, d), unknown("nodir/x.txt", false));
+        assert_eq!(
+            parse("nodir/x.txt", false, d),
+            unknown("nodir/x.txt", false)
+        );
         assert_eq!(parse("notes.md serve", false, d), unknown("serve", false));
         assert_eq!(
             parse("src", false, d),
             Err("src is a directory - kludge <file> edits files".into())
         );
-        assert_eq!(parse("notes.md +3", false, d), Err("a +LINE needs a file after it".into()));
+        assert_eq!(
+            parse("notes.md +3", false, d),
+            Err("a +LINE needs a file after it".into())
+        );
     }
 
     #[test]

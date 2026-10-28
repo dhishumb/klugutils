@@ -316,12 +316,18 @@ mod tests {
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &open).unwrap();
-        assert_eq!(read_msg::<_, ClientMsg>(&mut Cursor::new(buf)).unwrap(), open);
+        assert_eq!(
+            read_msg::<_, ClientMsg>(&mut Cursor::new(buf)).unwrap(),
+            open
+        );
         for code in [0, 1, -1] {
             let quit = ServerMsg::Quit { code };
             let mut buf = Vec::new();
             write_msg(&mut buf, &quit).unwrap();
-            assert_eq!(read_msg::<_, ServerMsg>(&mut Cursor::new(buf)).unwrap(), quit);
+            assert_eq!(
+                read_msg::<_, ServerMsg>(&mut Cursor::new(buf)).unwrap(),
+                quit
+            );
         }
     }
 

@@ -1246,7 +1246,9 @@ impl App {
     /// auto-workspace, then which files end the session when they close.
     pub(crate) fn open_files(&mut self, targets: Vec<kludge_ipc::OpenFileTarget>) {
         self.edit_session = true;
-        let Some(&idx) = self.roles.get(&TabRole::Editor) else { return };
+        let Some(&idx) = self.roles.get(&TabRole::Editor) else {
+            return;
+        };
         self.ensure_built(idx);
         let Some(ed) = self.tabs[idx]
             .get_mut()

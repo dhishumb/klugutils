@@ -73,7 +73,11 @@ fn project(tag: &str) -> (App, std::path::PathBuf, Vec<std::path::PathBuf>) {
 fn targets(files: &[std::path::PathBuf]) -> Vec<OpenFileTarget> {
     files
         .iter()
-        .map(|p| OpenFileTarget { path: p.clone(), line: Some(2), col: Some(3) })
+        .map(|p| OpenFileTarget {
+            path: p.clone(),
+            line: Some(2),
+            col: Some(3),
+        })
         .collect()
 }
 
@@ -98,18 +102,33 @@ fn type_in(app: &mut App, text: &str) {
 
 fn editor(app: &mut App) -> &mut EditorTab {
     let idx = app.roles[&TabRole::Editor];
-    app.tab_mut(idx).as_any_mut().unwrap().downcast_mut::<EditorTab>().unwrap()
+    app.tab_mut(idx)
+        .as_any_mut()
+        .unwrap()
+        .downcast_mut::<EditorTab>()
+        .unwrap()
 }
 
 /// What an edit session must leave as it found: the blob byte-identical,
 /// no auto-workspace for the files' root, no index run.
 fn assert_left_alone(app: &App, root: &std::path::Path) {
     let kv = &app.services.kv;
-    assert_eq!(kv.get("session/v1", b"state").unwrap().as_deref(), Some(BLOB));
+    assert_eq!(
+        kv.get("session/v1", b"state").unwrap().as_deref(),
+        Some(BLOB)
+    );
     let ws = format!(".proj{}", root.display());
-    assert!(kv.get("editor/workspaces", ws.as_bytes()).unwrap().is_none(), "no auto-workspace");
+    assert!(
+        kv.get("editor/workspaces", ws.as_bytes())
+            .unwrap()
+            .is_none(),
+        "no auto-workspace"
+    );
     let chat = app.chat.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(!chat.transcript_contains("indexing project:"), "nothing indexed");
+    assert!(
+        !chat.transcript_contains("indexing project:"),
+        "nothing indexed"
+    );
 }
 
 #[test]
@@ -121,22 +140,36 @@ fn an_edit_session_opens_its_files_and_ends_on_the_last_close() {
     app.open_files(targets(&files));
     assert!(app.edit_session);
     assert_eq!(app.active, app.roles[&TabRole::Editor]);
-    assert_eq!(app.open_buffers(), 2, "the requested files, nothing restored");
-    assert_eq!(editor(&mut app).cursor(), Some((1, 2)), "the last one at 2:3");
+    assert_eq!(
+        app.open_buffers(),
+        2,
+        "the requested files, nothing restored"
+    );
+    assert_eq!(
+        editor(&mut app).cursor(),
+        Some((1, 2)),
+        "the last one at 2:3"
+    );
     app.perform_pending_actions(&mut NoTty).unwrap();
 
     // `:wq` on b.txt: one file of two left, the session stays.
     type_in(&mut app, "Ax\u{1b}:wq\n");
     while app.perform_pending_actions(&mut NoTty).unwrap() {}
     assert!(!app.quit, ":wq on one of two keeps the session");
-    assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "line one\nline twox\n");
+    assert_eq!(
+        std::fs::read_to_string(&files[1]).unwrap(),
+        "line one\nline twox\n"
+    );
     assert_eq!(app.open_buffers(), 1);
 
     // `:q` on the last: `EndSession { code: 0 }`, the loop's quit.
     type_in(&mut app, ":q\n");
     let ed = app.roles[&TabRole::Editor];
     let action = app.tab_mut(ed).take_pending_action();
-    assert!(matches!(action, Some(TabAction::EndSession { code: 0 })), "the last close ends it");
+    assert!(
+        matches!(action, Some(TabAction::EndSession { code: 0 })),
+        "the last close ends it"
+    );
     app.perform_action(action.unwrap(), &mut NoTty).unwrap();
     assert!(app.quit);
     assert_eq!(app.exit_code(), 0);
@@ -160,7 +193,11 @@ fn cq_through_the_loop_ends_with_one() {
     assert!(app.quit, "ended by :cq, not the hang-catcher");
     assert_eq!(app.exit_code(), 1);
     for f in &files {
-        assert_eq!(std::fs::read_to_string(f).unwrap(), "line one\nline two\n", "nothing saved");
+        assert_eq!(
+            std::fs::read_to_string(f).unwrap(),
+            "line one\nline two\n",
+            "nothing saved"
+        );
     }
     assert_eq!(app.open_buffers(), 0);
     assert_left_alone(&app, &dir);
@@ -183,6 +220,12 @@ fn a_normal_session_still_indexes_and_saves_its_workspace() {
     );
     app.checkpoint_session();
     let ws = format!(".proj{}", dir.display());
-    assert!(app.services.kv.get("editor/workspaces", ws.as_bytes()).unwrap().is_some());
+    assert!(
+        app.services
+            .kv
+            .get("editor/workspaces", ws.as_bytes())
+            .unwrap()
+            .is_some()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
