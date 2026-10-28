@@ -8,8 +8,8 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.31.0, interfaces frozen as of 1.0.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components, panes inside tabs. Panes are in RPC, the SDKs and `ermine-cli` too (a tab has its own id and lists its
-panes), a which-key sheet and tab bar options. 1.0.0 is ready: it removes the names deprecated on the way to the pane model, changes nothing else, and is released once the checks in `docs/CHECKLIST-1.0.md` pass. qutebrowser's key model, modes, command parser,
+Status: 1.0.0, interfaces frozen as of 1.0.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components, panes inside tabs. Panes are in RPC, the SDKs and `ermine-cli` too (a tab has its own id and lists its
+panes), a which-key sheet and tab bar options. 1.0.0 removed the names deprecated on the way to the pane model and changed nothing else. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -19,11 +19,9 @@ host/EasyList request blocking, multiple and private windows, and caret mode.
 `CHANGELOG.md` lists what works and what does not; `CLAUDE.md` has the architecture and the
 hard-won rules.
 
-1.0.0 waits on a few checks only the user can make: Entra sign-in on the work Mac, a signed
-install, `ermine --check-config` against the real config, a day on panes, the work sites
-and a green CI run. `docs/CHECKLIST-1.0.md` lists them with the steps
-and what passing looks like; the draft `[1.0.0]` section of `CHANGELOG.md` lists what 1.0.0
-removes.
+Coming from 0.x: run `ermine --check-config`; it lists every name 1.0.0 removed that your
+config still uses, with what to write instead. The `[1.0.0]` section of `CHANGELOG.md` has
+the full list, and `docs/CHECKLIST-1.0.md` the checks that gated the release.
 
 Everything in this repository is Rust. The web engine is Chromium (via CEF), loaded as a
 binary the same way qutebrowser loads QtWebEngine; on Linux the shell also calls two GLib
@@ -40,7 +38,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.31.0
+VERSION=1.0.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -63,7 +61,7 @@ reuse it. `ERMINE_SKIP_CODESIGN=1` leaves the bundle unsigned;
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.31.0
+ermine --version    # -> ermine 1.0.0
 ermine              # or: open -a Ermine
 ```
 
@@ -75,7 +73,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.31.0
+git checkout v1.0.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```

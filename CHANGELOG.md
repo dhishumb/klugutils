@@ -9,10 +9,10 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
-## [1.0.0] — unreleased
+## [1.0.0] — 2026-10-28
 
-Draft: 1.0.0 removes the names deprecated on the way to the pane model and changes nothing
-else.
+1.0.0: the interfaces in `docs/INTERFACES.md` are frozen under semver. It removes the names
+deprecated on the way to the pane model and changes nothing else.
 
 ### Upgrading
 
