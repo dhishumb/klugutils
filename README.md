@@ -90,7 +90,10 @@ field takes focus), `Esc` returns to normal. Tabs: `J`/`K` next and previous, `d
 undo, `g0`/`g$` first and last, `gm`/`gl`/`gr` move, `co` keep only this one, `gC` clone, click
 a tab to select it. `f` shows hint labels on everything clickable; type one to follow it
 (`F` in a new tab, `;y` yanks the link, `;o` puts it on the command line, `;i` hints images,
-`gi` focuses the first input, `;r` opens links in background tabs until `Esc`).
+`gi` focuses the first input, `gI` the text field of an open menu, dialog or dropdown, `;r`
+opens links in background tabs until `Esc`). Hints reach into web components (shadow DOM)
+and above `<dialog>` and popover menus; `j`/`k` scroll the page's own scrolling area when the
+window itself does not scroll.
 `:hint --mode number links` numbers them and lets you type the link text to narrow down.
 `m` saves the page as a quickmark (you name it), `b` loads one, `M` bookmarks the page, `gb`
 loads a bookmark, `Sq` lists both; qutebrowser's `quickmarks` and `bookmarks/urls` files drop

@@ -13,10 +13,34 @@ use ermine_core::hints::{
 /// it installed; its own guard makes that idempotent.
 pub(super) const HINTS_JS: &str = include_str!("../js/hints.js");
 
-/// Chromium `cef_event_flags_t` bits for synthesized mouse events.
-const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
-const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
-const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
+/// DevTools `Input.dispatchMouseEvent` modifier bits.
+pub(super) const MOD_CTRL: u32 = 2;
+pub(super) const MOD_META: u32 = 4;
+pub(super) const MOD_SHIFT: u32 = 8;
+
+/// The modifier that makes a link click open a background tab (Chromium's rule: Cmd on
+/// macOS, Ctrl elsewhere); with Shift the tab opens in the foreground.
+pub(super) const MOD_NEW_TAB: u32 = if cfg!(target_os = "macos") {
+    MOD_META
+} else {
+    MOD_CTRL
+};
+
+/// A mouse button for `Shell::synth_mouse`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Button {
+    Left,
+    Right,
+}
+
+/// Where a hinted element is at click time (`__ermine_hints.prepare`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClickPoint {
+    x: f64,
+    y: f64,
+    /// The element itself (or a descendant) is the topmost element at the point.
+    hit: bool,
+}
 
 /// A running hint session, bound to the tab it was started in.
 pub struct Hinting {
@@ -83,6 +107,10 @@ impl Shell {
         let Some(selectors) = selectors else {
             return self.error(format!("No hint group {group}!"));
         };
+        // The `all` group at its default also gets elements that only have a pointer
+        // cursor (click handlers on divs), as vimium finds them; a user's own `all` list is
+        // taken as is.
+        let pointer_rule = group == "all" && is_default_all_group(&selectors);
         let selector = match selectors {
             Value::List(l) => l
                 .iter()
@@ -104,12 +132,28 @@ impl Shell {
             return self.error("No tab to hint in".into());
         };
         let code = format!(
-            "{HINTS_JS}\n__ermine_hints.find({}, true)",
-            js_string(&selector)
+            "{HINTS_JS}\n__ermine_hints.find({}, true, {pointer_rule})",
+            js_string(&selector),
         );
         self.eval_js_result(&code, move |s, result| match result {
             Ok(value) => s.hint_start(tab, ctx, settings, value),
             Err(e) => s.error(format!("hint: {e}")),
+        });
+    }
+
+    /// `focus-input` (`gI`): focus the text field of the topmost open dialog, popover, menu
+    /// or dropdown (else the page's first) and enter insert mode. `gi` takes the page's
+    /// first field, which is rarely the search box of a dropdown that just opened.
+    pub(super) fn cmd_focus_input(&mut self) {
+        let code = format!("{HINTS_JS}\n__ermine_hints.focusInput()");
+        self.eval_js_result(&code, |s, result| match result {
+            Ok(serde_json::Value::String(what)) => {
+                tracing::debug!("focus-input: {what}");
+                s.core.modeman.enter(KeyMode::Insert, "focus-input", false);
+                s.process_mode_events();
+            }
+            Ok(_) => s.error("No text field found".into()),
+            Err(e) => s.error(format!("focus-input: {e}")),
         });
     }
 
@@ -401,13 +445,8 @@ impl Shell {
                             .enter(KeyMode::Insert, "clicking input", false);
                         self.process_mode_events();
                     }
-                } else if elem.rect.width > 0.0 && elem.rect.height > 0.0 {
-                    // A synthesized mouse click carries user activation, so `target=_blank`
-                    // links and `window.open` handlers are not popup-blocked (a JS `click()`
-                    // is; qutebrowser works around that with a QtWebEngine setting).
-                    self.fake_click(&elem, 0, MouseButtonType::LEFT);
                 } else {
-                    self.hint_js(tab, &format!("click({})", elem.id));
+                    self.hint_click(tab, elem, 0);
                 }
             }
             HintTarget::Tab | HintTarget::TabFg | HintTarget::TabBg | HintTarget::Window => {
@@ -416,28 +455,19 @@ impl Shell {
                     HintTarget::TabBg => true,
                     _ => false,
                 };
-                match url_for(&elem) {
-                    Ok(url) if elem.is_link => {
-                        let pos = self.new_tab_index(true);
-                        self.open_tab(&url, background, pos);
-                    }
-                    _ => {
-                        // Not a plain link: a modified click lets the page decide and
-                        // `on_before_popup` turns the result into a tab.
-                        let mut modifiers = if cfg!(target_os = "macos") {
-                            EVENTFLAG_COMMAND_DOWN
-                        } else {
-                            EVENTFLAG_CONTROL_DOWN
-                        };
-                        if !background {
-                            modifiers |= EVENTFLAG_SHIFT_DOWN;
-                        }
-                        self.fake_click(&elem, modifiers, MouseButtonType::LEFT);
-                    }
-                }
+                let modifiers = MOD_NEW_TAB | if background { 0 } else { MOD_SHIFT };
+                self.hint_click(tab, elem, modifiers);
             }
-            HintTarget::Hover => self.fake_hover(&elem),
-            HintTarget::RightClick => self.fake_click(&elem, 0, MouseButtonType::RIGHT),
+            HintTarget::Hover => self.hint_prepare(tab, elem.id, move |s, point| {
+                if let Some(p) = point {
+                    s.synth_mouse(tab, p.x, p.y, 0, None);
+                }
+            }),
+            HintTarget::RightClick => self.hint_prepare(tab, elem.id, move |s, point| {
+                if let Some(p) = point {
+                    s.synth_mouse(tab, p.x, p.y, 0, Some(Button::Right));
+                }
+            }),
             HintTarget::Yank | HintTarget::YankPrimary => match url_for(&elem) {
                 Ok(url) => {
                     let url = strip_password(&url);
@@ -462,7 +492,7 @@ impl Shell {
             },
             HintTarget::Run => match url_for(&elem) {
                 Ok(url) => {
-                    let text = hint_args(args, &url).join(" ");
+                    let text = hint_args_for_command_line(args, &url).join(" ");
                     if add_history {
                         self.history.visit(&url, "");
                     }
@@ -472,7 +502,7 @@ impl Shell {
             },
             HintTarget::Fill => match url_for(&elem) {
                 Ok(url) => {
-                    let text = hint_args(args, &url).join(" ");
+                    let text = hint_args_for_command_line(args, &url).join(" ");
                     if !text.starts_with(':') {
                         return self.error(format!("Invalid command text '{text}'."));
                     }
@@ -505,39 +535,169 @@ impl Shell {
         self.eval_js_in(tab, &format!("{HINTS_JS}\n__ermine_hints.{call}"));
     }
 
-    /// Where a synthesized mouse event goes: the element's centre, CSS px -> view DIPs.
-    fn elem_view_point(&self, elem: &HintElem) -> Option<MouseEvent> {
-        let host = self.host()?;
-        let zoom = 1.2f64.powf(host.zoom_level());
-        let (x, y) = elem.rect.center();
-        Some(MouseEvent {
-            x: (x * zoom).round() as i32,
-            y: (y * zoom).round() as i32,
-            modifiers: 0,
-        })
+    /// Click time: ask the page where the element is now (menus animate in, pages scroll)
+    /// and whether it is the topmost element there. `then` gets None when it is gone.
+    fn hint_prepare(
+        &mut self,
+        tab: i32,
+        id: u32,
+        then: impl FnOnce(&mut Shell, Option<ClickPoint>) + 'static,
+    ) {
+        let code = format!("{HINTS_JS}\n__ermine_hints.prepare({id})");
+        self.eval_js_result_in(tab, &code, move |s, result| {
+            let point = match result {
+                Ok(v) => v.get("x").and_then(|x| x.as_f64()).map(|x| ClickPoint {
+                    x,
+                    y: v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0),
+                    hit: v.get("hit").and_then(|h| h.as_bool()).unwrap_or(false),
+                }),
+                Err(e) => {
+                    tracing::warn!("hint: prepare: {e}");
+                    None
+                }
+            };
+            then(s, point)
+        });
     }
 
-    fn fake_click(&mut self, elem: &HintElem, modifiers: u32, button: MouseButtonType) {
-        let (Some(host), Some(mut ev)) = (self.host(), self.elem_view_point(elem)) else {
-            return;
+    /// Click a hinted element, plainly (`modifiers` 0) or to open it in a new tab
+    /// (`MOD_NEW_TAB`, plus `MOD_SHIFT` for the foreground).
+    ///
+    /// When the element is the topmost element at its point, the click is a synthesized
+    /// mouse click: it carries user activation (`target=_blank` and `window.open` are not
+    /// popup-blocked) and runs the page's own handlers, so a tab click does what Cmd/Ctrl+
+    /// click does in Chrome: a router or `onclick` that decides the real target is honoured
+    /// instead of opening a placeholder `href`. When something covers it, a plain click falls
+    /// back to the element's `click()`, and a tab click opens the resolved `href` (or, for
+    /// `#`/`javascript:` links and non-links, dispatches a modified click from script).
+    fn hint_click(&mut self, tab: i32, elem: HintElem, modifiers: u32) {
+        // A `javascript:` link has nothing to open in a tab, and Chromium ignores a
+        // modified click on it: run it in place.
+        let modifiers = if is_javascript_link(&elem) {
+            0
+        } else {
+            modifiers
         };
-        ev.modifiers = modifiers;
-        host.send_mouse_move_event(Some(&ev), 0);
-        host.send_mouse_click_event(Some(&ev), button, 0, 1);
-        host.send_mouse_click_event(Some(&ev), button, 1, 1);
+        self.hint_prepare(tab, elem.id, move |s, point| {
+            let Some(p) = point else {
+                return s.error("The element is gone from the page.".into());
+            };
+            tracing::debug!(
+                id = elem.id,
+                x = p.x,
+                y = p.y,
+                hit = p.hit,
+                modifiers,
+                "hint click"
+            );
+            if p.hit {
+                return s.synth_mouse(tab, p.x, p.y, modifiers, Some(Button::Left));
+            }
+            let url = elem
+                .url
+                .clone()
+                .filter(|_| elem.is_link && opens_href(&elem));
+            if modifiers == 0 {
+                match url {
+                    // A covered `target=_blank` link: `click()` would be popup-blocked.
+                    Some(url) if elem.attr("target") == Some("_blank") => {
+                        s.popup_requested(url, false, true)
+                    }
+                    _ => s.hint_js(tab, &format!("click({})", elem.id)),
+                }
+            } else {
+                match url {
+                    Some(url) => {
+                        let pos = s.new_tab_index(true);
+                        s.open_tab(&url, modifiers & MOD_SHIFT == 0, pos);
+                    }
+                    None => s.hint_js(
+                        tab,
+                        &format!(
+                            "clickModified({}, {}, {}, {})",
+                            elem.id,
+                            modifiers & MOD_META != 0,
+                            modifiers & MOD_CTRL != 0,
+                            modifiers & MOD_SHIFT != 0
+                        ),
+                    ),
+                }
+            }
+        });
     }
 
-    fn fake_hover(&mut self, elem: &HintElem) {
-        let (Some(host), Some(ev)) = (self.host(), self.elem_view_point(elem)) else {
-            return;
-        };
-        host.send_mouse_move_event(Some(&ev), 0);
+    /// A mouse event at a point of tab `tab`'s viewport (CSS px), through DevTools
+    /// `Input.dispatchMouseEvent`: a move, then press and release of `button` (None: only
+    /// the move, a hover). Not CEF's `send_mouse_*_event`: on a parented (windowed) view,
+    /// a click synthesized that way that leads to `history.pushState` plus a DOM change
+    /// crashes the renderer from the second document of a tab on (CEF 156, macOS), which
+    /// reloaded single-page apps at the pushed URL; DevTools input does not.
+    pub(super) fn synth_mouse(
+        &mut self,
+        tab: i32,
+        x: f64,
+        y: f64,
+        modifiers: u32,
+        button: Option<Button>,
+    ) {
+        let mut events = vec![serde_json::json!({
+            "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers, "buttons": 0,
+        })];
+        if let Some(button) = button {
+            let (name, buttons) = match button {
+                Button::Left => ("left", 1),
+                Button::Right => ("right", 2),
+            };
+            for (ty, pressed) in [("mousePressed", buttons), ("mouseReleased", 0)] {
+                events.push(serde_json::json!({
+                    "type": ty, "x": x, "y": y, "modifiers": modifiers, "buttons": pressed,
+                    "button": name, "clickCount": 1,
+                }));
+            }
+        }
+        for params in events {
+            self.devtools_call_in(tab, "Input.dispatchMouseEvent", params, |_s, result| {
+                if let Err(e) = result {
+                    tracing::warn!("Input.dispatchMouseEvent: {e}");
+                }
+            });
+        }
+    }
+}
+
+/// Whether following a link means loading its `href`: not for `href="#"`, an empty
+/// `href` or `javascript:` (their real target is in a click handler).
+fn opens_href(elem: &HintElem) -> bool {
+    let raw = elem.attr("href").unwrap_or("").trim();
+    !(raw.is_empty() || raw == "#" || is_javascript_link(elem))
+}
+
+fn is_javascript_link(elem: &HintElem) -> bool {
+    let js = |s: &str| {
+        s.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("javascript:")
+    };
+    elem.attr("href").is_some_and(js) || elem.url.as_deref().is_some_and(js)
+}
+
+/// Whether `selectors` is the default selector list of the `all` hint group.
+fn is_default_all_group(selectors: &Value) -> bool {
+    match ermine_core::settings::default_value("hints.selectors") {
+        Some(Value::Dict(d)) => d.iter().any(|(k, v)| k == "all" && v == selectors),
+        _ => false,
     }
 }
 
 /// `HintContext.get_args`: `{hint-url}` in the extra arguments.
 fn hint_args(args: &[String], url: &str) -> Vec<String> {
     args.iter().map(|a| a.replace("{hint-url}", url)).collect()
+}
+
+/// `{hint-url}` for a command line (`run`, `fill`): `;;` would split the line into two
+/// commands, so the second `;` is percent-encoded (servers decode `%3B` to `;`).
+fn hint_args_for_command_line(args: &[String], url: &str) -> Vec<String> {
+    hint_args(args, &url.replace(";;", ";%3B"))
 }
 
 /// qutebrowser yanks URLs with the password removed (and `mailto:` without its scheme).
@@ -663,5 +823,56 @@ mod tests {
             "https://user@x.org/p"
         );
         assert_eq!(strip_password("mailto:a@b.c"), "a@b.c");
+        // `;;` would split a `fill`/`run` command line in two.
+        assert_eq!(
+            hint_args_for_command_line(
+                &[":open".into(), "{hint-url}".into()],
+                "https://x/s?a=1;;b=2"
+            ),
+            vec![":open", "https://x/s?a=1;%3Bb=2"]
+        );
+    }
+
+    fn link(href: &str, url: &str) -> HintElem {
+        HintElem {
+            tag: "a".into(),
+            attrs: vec![("href".into(), href.into())],
+            url: Some(url.into()),
+            is_link: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pointer_rule_only_for_the_default_all_group() {
+        let Some(Value::Dict(d)) = ermine_core::settings::default_value("hints.selectors") else {
+            panic!("hints.selectors has no default dict");
+        };
+        let all = d
+            .iter()
+            .find(|(k, _)| k == "all")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(is_default_all_group(&all));
+        assert!(!is_default_all_group(&Value::List(vec![Value::Str(
+            "button".into()
+        )])));
+    }
+
+    #[test]
+    fn which_links_open_their_href() {
+        assert!(opens_href(&link("/a b", "https://x/a%20b")));
+        assert!(opens_href(&link("#section", "https://x/#section")));
+        assert!(!opens_href(&link("#", "https://x/#")));
+        assert!(!opens_href(&link("", "https://x/")));
+        assert!(!opens_href(&link(
+            " JavaScript:void(0)",
+            "javascript:void(0)"
+        )));
+        assert!(is_javascript_link(&link(
+            "javascript:go()",
+            "javascript:go()"
+        )));
+        assert!(!is_javascript_link(&link("/js", "https://x/js")));
     }
 }

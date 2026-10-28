@@ -66,6 +66,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             (";d", "hint links download"),
             (";t", "hint inputs"),
             ("gi", "hint inputs --first"),
+            ("gI", "focus-input"),
             ("h", "scroll left"),
             ("j", "scroll down"),
             ("k", "scroll up"),

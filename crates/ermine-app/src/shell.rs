@@ -1451,6 +1451,12 @@ impl Shell {
         }
     }
 
+    /// A call on `js/scroll.js` (`__ermine_scroll`) in the current tab: scrolls the focused
+    /// element's scroller, the window, or the largest scrollable element.
+    fn scroll_js(&self, call: &str) {
+        self.eval_js(&format!("{SCROLL_JS}\n__ermine_scroll.{call}"));
+    }
+
     /// Run JavaScript in the tab with browser id `id` (fire and forget).
     fn eval_js_in(&self, id: i32, code: &str) {
         if let Some(frame) = self
@@ -1964,34 +1970,30 @@ impl Shell {
             }
             "scroll" => {
                 let step = 40 * n;
-                let (x, y) = match args.pos(0).unwrap_or("") {
-                    "up" => (0, -step),
-                    "down" => (0, step),
-                    "left" => (-step, 0),
-                    "right" => (step, 0),
-                    "top" => return self.eval_js("window.scrollTo(window.scrollX, 0)"),
-                    "bottom" => return self.eval_js("window.scrollTo(window.scrollX, document.documentElement.scrollHeight)"),
-                    "page-up" => return self.eval_js(&format!("window.scrollBy(0, -window.innerHeight*{n})")),
-                    "page-down" => return self.eval_js(&format!("window.scrollBy(0, window.innerHeight*{n})")),
-                    "page-left" => return self.eval_js(&format!("window.scrollBy(-window.innerWidth*{n}, 0)")),
-                    "page-right" => return self.eval_js(&format!("window.scrollBy(window.innerWidth*{n}, 0)")),
+                let call = match args.pos(0).unwrap_or("") {
+                    "up" => format!("by(0, {})", -step),
+                    "down" => format!("by(0, {step})"),
+                    "left" => format!("by({}, 0)", -step),
+                    "right" => format!("by({step}, 0)"),
+                    "top" => "toPerc(0, false)".to_string(),
+                    "bottom" => "toPerc(1, false)".to_string(),
+                    "page-up" => format!("page(0, -{n})"),
+                    "page-down" => format!("page(0, {n})"),
+                    "page-left" => format!("page(-{n}, 0)"),
+                    "page-right" => format!("page({n}, 0)"),
                     other => return self.error(format!("scroll: Invalid value {other} - expected one of: up, down, left, right, top, bottom, page-up, page-down, page-left, page-right")),
                 };
-                self.eval_js(&format!("window.scrollBy({x}, {y})"));
+                self.scroll_js(&call);
             }
             "scroll-px" => {
                 let x: i64 = args.pos(0).and_then(|v| v.parse().ok()).unwrap_or(0);
                 let y: i64 = args.pos(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                self.eval_js(&format!("window.scrollBy({}, {})", x * n, y * n));
+                self.scroll_js(&format!("by({}, {})", x * n, y * n));
             }
             "scroll-page" => {
                 let x: f64 = args.pos(0).and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 let y: f64 = args.pos(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                self.eval_js(&format!(
-                    "window.scrollBy(window.innerWidth*{}, window.innerHeight*{})",
-                    x * n as f64,
-                    y * n as f64
-                ));
+                self.scroll_js(&format!("page({}, {})", x * n as f64, y * n as f64));
             }
             "scroll-to-perc" => {
                 let perc: f64 = match (count, args.pos(0).and_then(|v| v.parse::<f64>().ok())) {
@@ -2000,11 +2002,7 @@ impl Shell {
                     (None, None) => 100.0,
                 };
                 let perc = perc.clamp(0.0, 100.0) / 100.0;
-                if args.flag("horizontal") {
-                    self.eval_js(&format!("window.scrollTo((document.documentElement.scrollWidth - window.innerWidth)*{perc}, window.scrollY)"));
-                } else {
-                    self.eval_js(&format!("window.scrollTo(window.scrollX, (document.documentElement.scrollHeight - window.innerHeight)*{perc})"));
-                }
+                self.scroll_js(&format!("toPerc({perc}, {})", args.flag("horizontal")));
             }
             "scroll-to-anchor" => {
                 if let Some(name) = args.pos(0) {
@@ -2075,6 +2073,9 @@ impl Shell {
                 if let Err(e) = self.core.modeman.mode_leave() {
                     self.error(e.to_string());
                 }
+                // Now, not at the next key: from RPC or a `;;` chain, a stale "left hint"
+                // event would otherwise end the next hint session as soon as it starts.
+                self.process_mode_events();
             }
             "clear-keychain" => self.core.modeman.clear_keychain(),
             "cmd-set-text" => {
@@ -2687,6 +2688,7 @@ impl Shell {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
             }
+            "focus-input" => self.cmd_focus_input(),
             "clear-messages" => {
                 self.state.message = None;
                 self.request_redraw();
@@ -4022,6 +4024,9 @@ wrap_life_span_handler! {
     }
 }
 
+/// The page-side scroller (`__ermine_scroll`), prepended to every scroll call.
+const SCROLL_JS: &str = include_str!("js/scroll.js");
+
 // DevTools protocol answers for `Shell::eval_js_result` (UI thread).
 wrap_dev_tools_message_observer! {
     struct ErmineDevToolsObserver;
@@ -4214,6 +4219,32 @@ wrap_request_handler! {
             // Navigations (document loads) always get a per-request handler; subresources
             // only when request blocking is on, so they otherwise stay on Chromium's fast path.
             (is_navigation != 0 || crate::blocking::enabled()).then(ErmineResourceRequestHandler::new)
+        }
+
+        /// A link followed "in a special way": Cmd/Ctrl+click, middle click, Shift+click.
+        /// Alloy-style CEF has no tabs and would load it in this tab; open a tab instead,
+        /// as `on_before_popup` does.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            let new_tab = background
+                || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
+                || target_disposition == WindowOpenDisposition::NEW_WINDOW
+                || target_disposition == WindowOpenDisposition::NEW_POPUP;
+            if !new_tab {
+                return 0;
+            }
+            let url = cef_str(target_url);
+            let gesture = user_gesture != 0;
+            tracing::debug!(url, background, gesture, "open url from tab");
+            shell_call(move |s| s.popup_requested(url, background, gesture));
+            1
         }
 
         /// A tab's renderer died (crash, kill, OOM): reload it and tell the user.

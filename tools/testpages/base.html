@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<base href="/land/base/">
+<title>base href</title>
+<!-- (f) Links under <base href>: a relative href resolves against the base, not the page. -->
+<body style="font: 15px sans-serif; margin: 20px">
+<p><a id="based" data-expect="/land/base/doc?id=7" href="doc?id=7">relative under base</a></p>
+<p><a id="based-up" data-expect="/land/other" href="../other">../ under base</a></p>
+</body>

@@ -65,6 +65,11 @@ pub fn builtin_commands() -> CommandRegistry {
         .arg(ArgSpec::optional("key", "A key sequence to run the binding of."))
         .maxsplit(0),
     );
+    // Ermine-only: keyboard access to the text field of an open menu or dropdown (`gI`).
+    r.register(CommandSpec::new(
+        "focus-input",
+        "Focus the first text field of the topmost open dialog, popover, menu or dropdown (else of the page) and enter insert mode.",
+    ));
     r.register(
         CommandSpec::new("back", "Go back in the history of the current tab.")
             .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))
