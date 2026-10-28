@@ -213,6 +213,8 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         // Always more processes than rows; size for the full panel. The
         // note editor takes the full panel too.
         Event::ShowProcesses | Event::NewNote | Event::ShowTatami => usize::MAX,
+        // One dim `loading…` line until the worker's first listing.
+        Event::ShowContainers => 1,
         Event::Menu => menu::pending_len().unwrap_or(0),
         _ => {
             let c = store::counts();
@@ -1047,6 +1049,20 @@ impl PluckApp {
                     ctx,
                     View::In {
                         source: SourceId::Tatami,
+                        section: 0,
+                        from_root: false,
+                    },
+                );
+            }
+            Event::ShowContainers if self.registry.containers.is_none() => {
+                say!("containers hotkey: no podman or docker was found; nothing to show");
+            }
+            Event::ShowContainers => {
+                self.cancel_menu();
+                self.show(
+                    ctx,
+                    View::In {
+                        source: SourceId::Containers,
                         section: 0,
                         from_root: false,
                     },

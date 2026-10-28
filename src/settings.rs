@@ -33,6 +33,7 @@ pub struct Form {
     processes: Option<String>,
     notes: Option<String>,
     tatami: Option<String>,
+    containers: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -246,6 +247,17 @@ impl Form {
             "Show Tatami windows is off until you set it. Alt+o is Tatami's overview \
              until you remove \"alt+o\" = \"overview\" from Tatami's keymap; then set it here.",
         );
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show containers",
+            &mut self.containers,
+            &cfg.containers_hotkey,
+            "empty = off · Ctrl+Shift+d  (needs Podman or Docker)",
+            true,
+        ) {
+            cfg.containers_hotkey = v.clone();
+            commit_hotkey(e, |c| c.containers_hotkey = v);
+        }
         if let Some(v) = hotkey_row(
             ui,
             "Copy chord",
@@ -280,6 +292,53 @@ impl Form {
             ),
         );
     }
+}
+
+/// Containers: show stopped ones too, and the terminal a shell opens in.
+pub fn containers(ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
+    heading(ui, "Containers");
+    if ui
+        .checkbox(&mut cfg.containers_show_all, "Show stopped containers too")
+        .on_hover_text(format!(
+            "Off: the Containers source lists running containers only. {MOD_LABEL}a in the \
+             panel flips this too."
+        ))
+        .changed()
+    {
+        let v = cfg.containers_show_all;
+        save(e, |c| c.containers_show_all = v);
+    }
+    let found = crate::terminal::Installed::detect();
+    let label = |v: &str| -> String {
+        match crate::terminal::Kind::from_config(v) {
+            Some(k) if found.has(k) => k.label().to_string(),
+            Some(k) => format!("{} (not installed)", k.label()),
+            None => match crate::terminal::choose("auto", &found) {
+                Ok(k) => format!("Automatic ({})", k.label()),
+                Err(_) => "Automatic".to_string(),
+            },
+        }
+    };
+    let mut pick = cfg.terminal.clone();
+    ui.horizontal(|ui| {
+        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Terminal"));
+        egui::ComboBox::from_id_salt("terminal")
+            .selected_text(label(&pick))
+            .show_ui(ui, |ui| {
+                for v in crate::terminal::CONFIG_VALUES {
+                    ui.selectable_value(&mut pick, v.to_string(), label(v));
+                }
+            });
+    });
+    if pick != cfg.terminal {
+        cfg.terminal = pick.clone();
+        save(e, |c| c.terminal = pick);
+    }
+    note(
+        ui,
+        "Where Enter (a shell), Ctrl+l (logs) and the Podman machine's ssh open. Automatic: \
+         the first installed of Plyterm, Ghostty, kitty, Terminal.",
+    );
 }
 
 /// Appearance: theme, custom colours, panel width and rows.

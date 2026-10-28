@@ -377,6 +377,30 @@ mod tests {
     }
 
     #[test]
+    fn containers_settings_default_and_sanitize() {
+        let (cfg, rewrite) = parse(r#"{"toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
+        assert_eq!(cfg.terminal, "auto", "missing → auto");
+        assert!(
+            !cfg.containers_show_all,
+            "running containers only by default"
+        );
+        assert_eq!(cfg.containers_hotkey, "", "missing → off");
+        assert!(!rewrite);
+        let (blank, _) = parse(r#"{"containers_hotkey": "   "}"#).unwrap();
+        assert_eq!(blank.containers_hotkey.trim(), "", "blank → still off");
+        let (set, _) = parse(
+            r#"{"containers_hotkey": "Ctrl+Shift+d", "containers_show_all": true, "terminal": "Ghostty"}"#,
+        )
+        .unwrap();
+        assert_eq!(set.containers_hotkey, "Ctrl+Shift+d");
+        assert!(set.containers_show_all);
+        assert_eq!(set.terminal, "ghostty", "case is normalised");
+        let (odd, rewrite) = parse(r#"{"terminal": "xterm"}"#).unwrap();
+        assert_eq!(odd.terminal, "auto", "unknown → auto");
+        assert!(rewrite, "and config.json is rewritten to say so");
+    }
+
+    #[test]
     fn panel_size_is_clamped() {
         let mut c = Config {
             panel_width: 100,
