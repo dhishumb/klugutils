@@ -131,6 +131,7 @@ impl Shell {
             return;
         }
         tracing::debug!(id, pane = p + 1, why, "pane focused");
+        self.emit_pane_focused(t);
         self.sync_chrome();
         self.request_redraw();
     }
@@ -142,13 +143,30 @@ impl Shell {
             return;
         };
         if tab.focus(idx) {
+            let cur = self.current;
+            self.emit_pane_focused(cur);
             self.relayout();
             self.focus_moved(from);
         }
     }
 
+    /// Make pane `p` of tab `t` the focused pane and `t` the current tab (`tab-select
+    /// TAB.PANE`, the tab completion, `ermine://tabs`, RPC `pane.focus`).
+    pub(super) fn select_pane(&mut self, t: usize, p: usize) {
+        if t == self.current {
+            return self.focus_pane(p);
+        }
+        let Some(tab) = self.tabs.get_mut(t) else {
+            return;
+        };
+        if tab.focus(p) {
+            self.emit_pane_focused(t);
+        }
+        self.switch_to(t);
+    }
+
     /// The current tab's layout changed shape (zoom, promote, ratio, masters).
-    fn panes_changed(&mut self) {
+    pub(super) fn panes_changed(&mut self) {
         self.relayout();
         self.sync_chrome();
         self.request_redraw();
@@ -163,70 +181,114 @@ impl Shell {
             let pos = self.tabs.len();
             return self.open_tab(url, false, pos);
         }
-        let Some(pane) = self.create_pane(url, false) else {
-            return false;
-        };
-        let id = pane.id;
         let at = NewPosition::parse(&self.core.config.get_string("panes.new_position"))
             .unwrap_or_default();
-        let from = self.current_id();
         let cur = self.current;
-        self.tabs[cur].add(pane, at);
+        self.add_pane_to(cur, url, at).is_some()
+    }
+
+    /// A pane for `url` in tab `t` at `at`, focused in that tab. In the current tab the
+    /// keyboard focus follows; another tab only remembers it as its focused pane. Returns
+    /// the new pane's browser id.
+    pub(super) fn add_pane_to(&mut self, t: usize, url: &str, at: NewPosition) -> Option<i32> {
+        if t >= self.tabs.len() {
+            return None;
+        }
+        let pane = self.create_pane(url, false)?;
+        let id = pane.id;
+        let from = self.current_id();
+        self.tabs[t].add(pane, at);
         self.install_page_scripts(id);
+        self.emit_pane_opened(id);
+        self.emit_pane_focused(t);
         self.relayout();
-        self.focus_moved(from);
-        true
+        if t == self.current {
+            self.focus_moved(from);
+        } else {
+            self.sync_chrome();
+            self.request_redraw();
+        }
+        Some(id)
     }
 
     /// `pane-close`: close the focused pane; the last pane closes the tab.
     fn close_pane(&mut self, force: bool) {
         let cur = self.current;
-        let Some(tab) = self.tabs.get(cur) else {
-            return;
-        };
-        if tab.len() == 1 {
-            self.close_tab(cur, force);
-            return;
+        if let Some(p) = self.tabs.get(cur).map(|t| t.focused()) {
+            self.close_pane_at(cur, p, force);
         }
-        let idx = tab.focused();
-        let (pane, _) = self.tabs[cur].remove(idx);
+    }
+
+    /// Close pane `p` of tab `t`; the last pane closes the tab (refused for a pinned tab
+    /// without `force`, as `tab-close` is). Returns whether something closed.
+    pub(super) fn close_pane_at(&mut self, t: usize, p: usize, force: bool) -> bool {
+        let Some(tab) = self.tabs.get(t) else {
+            return false;
+        };
+        if p >= tab.len() {
+            return false;
+        }
+        if tab.len() == 1 {
+            return self.close_tab(t, force);
+        }
+        let had_focus = tab.focused() == p;
+        let tab_id = tab.id();
+        let (pane, _) = self.tabs[t].remove(p);
         if !self.quitting {
             let mut saved = SessionTab::single(&pane.url);
             saved.title = pane.title.clone();
             self.closed_tabs.push(saved);
         }
-        self.retire_pane(pane);
+        self.retire_pane(pane, tab_id);
+        if had_focus {
+            self.emit_pane_focused(t);
+        }
         self.relayout();
-        self.focus_moved(None);
+        if t == self.current && had_focus {
+            self.focus_moved(None);
+        } else {
+            self.sync_chrome();
+            self.request_redraw();
+        }
+        true
     }
 
     // --- moving panes between tabs -------------------------------------------------------------
 
     /// `pane-break`: the focused pane becomes a new tab right after the current one, and
-    /// that tab becomes current. The pane keeps the keyboard focus and its mode.
-    fn break_pane(&mut self) {
+    /// that tab becomes current. The pane keeps the keyboard focus and its mode. Returns
+    /// the new tab's index.
+    pub(super) fn break_pane(&mut self) -> Result<usize, String> {
         let cur = self.current;
-        match model::break_out(&mut self.tabs, cur, cur + 1) {
-            Ok(new) => self.show_moved_pane(new),
-            Err(e) => self.error(e.to_string()),
-        }
+        let new = model::break_out(&mut self.tabs, cur, cur + 1).map_err(|e| e.to_string())?;
+        self.emit_tab_opened(new);
+        self.show_moved_pane(new);
+        Ok(new)
     }
 
     /// `pane-move INDEX` (0-based here): the focused pane joins the bottom of tab `to`'s
-    /// stack, focused, and that tab becomes current. A source left empty closes.
-    fn move_pane(&mut self, to: usize) {
+    /// stack, focused, and that tab becomes current. A source left empty closes. Returns
+    /// the receiving tab's index.
+    pub(super) fn move_pane(&mut self, to: usize) -> Result<usize, String> {
         let cur = self.current;
-        match model::move_pane(&mut self.tabs, cur, to) {
-            Ok(out) => self.show_moved_pane(out.to_tab),
-            Err(e) => self.error(e.to_string()),
+        let src_id = self.tabs.get(cur).map(|t| t.id());
+        let out = model::move_pane(&mut self.tabs, cur, to).map_err(|e| e.to_string())?;
+        if let (Some(_), Some(id)) = (out.removed, src_id) {
+            self.emit_tab_closed(id);
         }
+        self.show_moved_pane(out.to_tab);
+        Ok(out.to_tab)
     }
 
     /// `tab-merge INDEX` (0-based here): every pane of tab `from` joins the current tab.
     fn merge_tab(&mut self, from: usize) {
         let cur = self.current;
+        let from_id = self.tabs.get(from).map(|t| t.id());
         match model::merge(&mut self.tabs, cur, from) {
             Ok(out) => {
+                if let Some(id) = from_id {
+                    self.emit_tab_closed(id);
+                }
                 self.current = out.to_tab;
                 self.relayout();
                 self.focus_page();
@@ -250,6 +312,7 @@ impl Shell {
         self.focus_page();
         self.sync_chrome();
         self.request_redraw();
+        self.emit_pane_focused(idx);
         let tab = self.rpc_tab(idx);
         self.rpc_emit("tab.focused", tab);
     }
@@ -307,11 +370,17 @@ impl Shell {
                         s.switch_to(src);
                     }
                     s.tabs[src].focus(pane);
-                    match target.map(|id| s.locate(id).map(|(t, _)| t)) {
-                        None if !merge => s.break_pane(),
-                        Some(Some(t)) if merge => s.merge_tab(t),
-                        Some(Some(t)) => s.move_pane(t),
-                        _ => s.error("That tab was closed".into()),
+                    let moved = match target.map(|id| s.locate(id).map(|(t, _)| t)) {
+                        None if !merge => s.break_pane().map(drop),
+                        Some(Some(t)) if merge => {
+                            s.merge_tab(t);
+                            Ok(())
+                        }
+                        Some(Some(t)) => s.move_pane(t).map(drop),
+                        _ => Err("That tab was closed".into()),
+                    };
+                    if let Err(e) = moved {
+                        s.error(e);
                     }
                 }),
             },
@@ -475,14 +544,24 @@ impl Shell {
                 self.panes_changed();
                 self.info(format!("Master panes {masters}"));
             }
-            "pane-break" => self.break_pane(),
+            "pane-break" => {
+                if let Err(e) = self.break_pane() {
+                    self.error(e);
+                }
+            }
             "pane-move" => match (count, args.pos(0)) {
-                (None, Some("new")) => self.break_pane(),
+                (None, Some("new")) => {
+                    if let Err(e) = self.break_pane() {
+                        self.error(e);
+                    }
+                }
                 (None, None) => self.ask_tab(false),
                 (c, a) => {
                     let a = a.map(str::to_string);
-                    if let Some(to) = self.tab_index_arg("pane-move", a.as_deref(), c) {
-                        self.move_pane(to);
+                    if let Some(to) = self.tab_index_arg("pane-move", a.as_deref(), c)
+                        && let Err(e) = self.move_pane(to)
+                    {
+                        self.error(e);
                     }
                 }
             },

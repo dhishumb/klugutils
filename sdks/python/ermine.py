@@ -248,7 +248,10 @@ class Ermine:
         return self.call("tab.open", **params)
 
     @staticmethod
-    def _tab(index: int | None, id: int | None) -> dict:
+    def _tab(index: int | None, id: int | None, pane: int | None = None) -> dict:
+        """A tab by `id` (the tab's id) or `index`; `pane` (a pane id) picks the page."""
+        if pane is not None:
+            return {"pane": pane}
         if id is not None:
             return {"id": id}
         if index is not None:
@@ -261,17 +264,64 @@ class Ermine:
     def focus(self, index: int | None = None, id: int | None = None) -> dict:
         return self.call("tab.focus", **self._tab(index, id))
 
-    def eval(self, code: str, index: int | None = None, id: int | None = None) -> Any:
-        return self.call("js.eval", code=code, **self._tab(index, id))
+    def eval(self, code: str, index: int | None = None, id: int | None = None,
+             pane: int | None = None) -> Any:
+        """JavaScript in a page: `pane`, else the focused pane of the tab (`id`/`index`,
+        default the current one)."""
+        return self.call("js.eval", code=code, **self._tab(index, id, pane))
 
     def text(self, **tab: int) -> str:
-        return self.call("page.text", **self._tab(tab.get("index"), tab.get("id")))
+        return self.call("page.text", **self._tab(tab.get("index"), tab.get("id"), tab.get("pane")))
 
     def html(self, **tab: int) -> str:
-        return self.call("page.html", **self._tab(tab.get("index"), tab.get("id")))
+        return self.call("page.html", **self._tab(tab.get("index"), tab.get("id"), tab.get("pane")))
 
     def selection(self, **tab: int) -> str:
-        return self.call("page.selection", **self._tab(tab.get("index"), tab.get("id")))
+        return self.call("page.selection",
+                         **self._tab(tab.get("index"), tab.get("id"), tab.get("pane")))
+
+    # --- panes: a tab holds one or more panes (one page each); ids are pane ids ---------
+
+    @staticmethod
+    def _pane_tab(tab: int | None, index: int | None) -> dict:
+        if tab is not None:
+            return {"tab": tab}
+        if index is not None:
+            return {"index": index}
+        return {}
+
+    def panes(self, tab: int | None = None, index: int | None = None) -> list[dict]:
+        """The panes of a tab (by id `tab` or `index`; default the current tab) as
+        `{id, tab, url, title, loading, focused, name}`."""
+        return self.call("pane.list", **self._pane_tab(tab, index))
+
+    def pane_open(self, url: str | None = None, tab: int | None = None, index: int | None = None,
+                  position: str | None = None) -> dict:
+        """Open a pane (at `url.default_page` without `url`) in a tab (default the current
+        one), `position` `stack` or `master` (default `panes.new_position`); it becomes
+        that tab's focused pane. Returns the pane."""
+        params: dict[str, Any] = self._pane_tab(tab, index)
+        if url is not None:
+            params["url"] = url
+        if position is not None:
+            params["position"] = position
+        return self.call("pane.open", **params)
+
+    def pane_close(self, pane: int, force: bool = False) -> bool:
+        """Close a pane; the last pane closes its tab."""
+        return self.call("pane.close", pane=pane, force=force).get("closed", False)
+
+    def pane_focus(self, pane: int) -> dict:
+        """Focus a pane and its tab; returns the pane."""
+        return self.call("pane.focus", pane=pane)
+
+    def pane_move(self, pane: int, tab: int | str) -> dict:
+        """Move a pane into tab `tab` (an id) or `"new"`; returns the receiving tab."""
+        return self.call("pane.move", pane=pane, tab=tab)
+
+    def pane_layout(self, layout: str, tab: int | None = None, index: int | None = None) -> dict:
+        """Set a tab's layout: `tile`, `monocle` or `toggle`; returns the tab."""
+        return self.call("pane.layout", layout=layout, **self._pane_tab(tab, index))
 
     def get(self, name: str, url: str | None = None) -> Any:
         params = {"name": name}
@@ -334,7 +384,8 @@ class Ermine:
     # --- events ------------------------------------------------------------------------
 
     def subscribe(self, *types: str) -> None:
-        """Receive events (`tab.*`, `mode.*`, `command`, `message`, `quit`; none = all)."""
+        """Receive events (`tab.*`, `pane.*`, `mode.*`, `command`, `message`, `quit`;
+        none = all)."""
         wanted = set(types)
         if self._subscribed is not None and (not self._subscribed or wanted <= self._subscribed):
             return

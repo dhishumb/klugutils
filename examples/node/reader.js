@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Ermine example (Node): `:reader` shows the page's main text in a clean new tab,
-// `:summarize` asks Claude for a summary of it (needs ANTHROPIC_API_KEY).
+// Ermine example (Node): `:reader` shows the page's main text in a clean new tab (`-p`:
+// in a pane next to the page), `:summarize` asks Claude for a summary of it (needs
+// ANTHROPIC_API_KEY).
 //
 // Run from `startup = ["node ~/path/reader.js"]` in config.toml or by hand while Ermine
 // runs. Needs sdks/node (set ERMINE_SDK to its path, or install ermine-sdk).
@@ -61,16 +62,27 @@ async function summarize(text) {
 (async () => {
   const e = await connect();
 
+  // The page the command was run on: the focused pane of the current tab.
   async function extract(inv) {
-    const doc = await e.eval(EXTRACT_JS, { id: inv.tab.id });
+    const pane = (inv.tab.panes || []).find((p) => p.focused);
+    const doc = await e.eval(EXTRACT_JS, pane ? { pane: pane.id } : { id: inv.tab.id });
     if (!doc.paragraphs.length) throw new Error("nothing readable on this page");
     return doc;
   }
 
-  await e.command("reader", { desc: "Show the page's main text in a clean tab" }, async (inv) => {
+  const readerSpec = {
+    desc: "Show the page's main text in a clean tab (-p: in a pane next to it)",
+    args: [{ name: "pane", kind: "flag", short: "p", desc: "Open it in a pane of this tab" }],
+  };
+  await e.command("reader", readerSpec, async (inv) => {
     const doc = await extract(inv);
     const body = doc.paragraphs.map((p) => `<${p.tag}>${escapeHtml(p.text)}</${p.tag}>`).join("\n");
-    await e.open(page(doc.title, doc.url, body));
+    const url = page(doc.title, doc.url, body);
+    if (inv.flag("pane")) {
+      await e.paneOpen({ url, tab: inv.tab.id });
+    } else {
+      await e.open(url);
+    }
     return `reader: ${doc.paragraphs.length} blocks`;
   });
 

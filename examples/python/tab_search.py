@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Ermine example (Python): `:tab-search [text]` focuses the first tab whose title or URL
-contains the text (asks for it when omitted), `:tab-dedupe` closes tabs that repeat a URL.
+"""Ermine example (Python): `:tab-search [text]` focuses the first pane whose title or URL
+contains the text, with its tab (asks for the text when omitted); `:tab-dedupe` closes
+panes that repeat a URL (a tab whose last pane goes closes with it).
 
 Run it from `startup = ["python3 ~/path/tab_search.py"]` in config.toml, or by hand while
 Ermine runs. Needs sdks/python/ermine.py on the path (or installed as ermine-sdk).
@@ -14,28 +15,31 @@ import ermine  # noqa: E402
 e = ermine.connect()
 
 
-@e.command("tab-search", desc="Focus the first tab whose title or URL contains the text",
+@e.command("tab-search", desc="Focus the first pane whose title or URL contains the text",
            args=[{"name": "text", "kind": "optional"}], maxsplit=0)
 def tab_search(inv):
     text = inv.args[0] if inv.args else e.ask("text", "Search tabs for:")
     needle = text.lower()
     for tab in e.tabs():
-        if needle in tab["title"].lower() or needle in tab["url"].lower():
-            e.focus(id=tab["id"])
-            return f"tab {tab['index']}: {tab['title'] or tab['url']}"
+        for n, pane in enumerate(tab["panes"], 1):
+            if needle in pane["title"].lower() or needle in pane["url"].lower():
+                e.pane_focus(pane["id"])
+                where = f"tab {tab['index']}" + (f", pane {n}" if tab["pane_count"] > 1 else "")
+                return f"{where}: {pane['title'] or pane['url']}"
     return [{"level": "error", "text": f"no tab matches {text!r}"}]
 
 
-@e.command("tab-dedupe", desc="Close tabs that repeat an earlier tab's URL")
+@e.command("tab-dedupe", desc="Close panes that repeat an earlier pane's URL")
 def tab_dedupe(inv):
     seen, closed = set(), 0
     for tab in e.tabs():
-        if tab["url"] in seen:
-            e.close_tab(id=tab["id"])
-            closed += 1
-        else:
-            seen.add(tab["url"])
-    return f"closed {closed} duplicate tab(s)"
+        for pane in tab["panes"]:
+            if pane["url"] in seen:
+                e.pane_close(pane["id"])
+                closed += 1
+            else:
+                seen.add(pane["url"])
+    return f"closed {closed} duplicate page(s)"
 
 
 e.bind(",/", "tab-search")

@@ -226,6 +226,7 @@ class Ermine extends EventEmitter {
   focus(tab) {
     return this.call("tab.focus", tab);
   }
+  /** JavaScript in a page: `{pane}`, else the focused pane of the tab (`{id}`/`{index}`). */
   eval(code, tab = {}) {
     return this.call("js.eval", { code, ...tab });
   }
@@ -237,6 +238,38 @@ class Ermine extends EventEmitter {
   }
   selection(tab = {}) {
     return this.call("page.selection", tab);
+  }
+  // Panes: a tab holds one or more panes (one page each). `tab` is a tab id or {index}.
+  _paneTab(tab) {
+    if (tab === undefined || tab === null) return {};
+    return typeof tab === "number" ? { tab } : { ...tab };
+  }
+  /** The panes of a tab (default the current one). */
+  panes(tab) {
+    return this.call("pane.list", this._paneTab(tab));
+  }
+  /** Open a pane in a tab (default the current one); it becomes that tab's focused pane. */
+  paneOpen({ url, tab, position } = {}) {
+    const params = this._paneTab(tab);
+    if (url !== undefined) params.url = url;
+    if (position !== undefined) params.position = position;
+    return this.call("pane.open", params);
+  }
+  /** Close a pane; the last pane closes its tab. */
+  async paneClose(pane, force = false) {
+    return (await this.call("pane.close", { pane, force })).closed;
+  }
+  /** Focus a pane and its tab. */
+  paneFocus(pane) {
+    return this.call("pane.focus", { pane });
+  }
+  /** Move a pane into tab `tab` (an id) or "new"; resolves with the receiving tab. */
+  paneMove(pane, tab) {
+    return this.call("pane.move", { pane, tab });
+  }
+  /** Set a tab's layout: "tile", "monocle" or "toggle". */
+  paneLayout(layout, tab) {
+    return this.call("pane.layout", { ...this._paneTab(tab), layout });
   }
   async get(name, url) {
     const params = { name };

@@ -13,13 +13,21 @@ usage: ermine-cli [-s SOCKET] [--json] <what> ...
 
   :COMMAND [ARGS...]         run a command line, e.g. ermine-cli :open -t https://example.com
   URL...                     open URLs the way a second `ermine URL` would
-  tabs                       list the tabs (index, id, url, title)
+  tabs                       list the tabs (index, id, window, panes, url, title)
   current                    the current tab
+  panes [INDEX|id:ID]        list a tab's panes (index, id, url, title; * focused)
+  pane-open [URL] [-t TAB] [-m]
+                             open a pane in the current tab (or TAB: INDEX|id:ID;
+                             -m: as the master), at url.default_page without URL
+  pane-close ID [-f]         close a pane (the last one closes its tab)
+  pane-focus ID              focus a pane and its tab
+  pane-move ID INDEX|id:ID|new
+                             move a pane into another tab, or into a new one
   bookmarks [FOLDER]         list bookmarks (folder, url, title), or those in FOLDER
   open URL [-b]              open a tab (-b: in the background)
   close [INDEX|id:ID]        close the current tab (or the given one)
   focus INDEX|id:ID          focus a tab
-  eval JS                    evaluate JavaScript in the current tab, print the value
+  eval JS                    evaluate JavaScript in the current pane, print the value
   text | html | selection    dump the current page
   get SETTING [URL]          print a setting (the value for URL with per-site overrides)
   set SETTING VALUE [-t]     set a setting (-t: temporarily)
@@ -124,6 +132,26 @@ fn tab_param(spec: &str) -> Value {
     }
 }
 
+/// `INDEX|id:ID` as the `tab`-taking params of `pane.*` (`{index}` or `{tab: id}`).
+fn pane_tab_param(spec: &str) -> Value {
+    match tab_param(spec) {
+        Value::Object(mut m) => match m.remove("id") {
+            Some(id) => json!({"tab": id}),
+            None => Value::Object(m),
+        },
+        other => other,
+    }
+}
+
+/// A pane id argument.
+fn pane_id(what: &str, arg: Option<&String>) -> i64 {
+    match arg.map(|a| a.strip_prefix("id:").unwrap_or(a).parse::<i64>()) {
+        Some(Ok(id)) => id,
+        Some(Err(_)) => usage_error(&format!("{what}: bad pane id {}", arg.unwrap())),
+        None => usage_error(&format!("{what} needs a pane id (see `ermine-cli panes`)")),
+    }
+}
+
 fn print(raw: bool, v: &Value) {
     if raw {
         println!("{}", serde_json::to_string(v).unwrap_or_default());
@@ -157,10 +185,27 @@ fn print_tab(t: &Value) {
         " "
     };
     println!(
-        "{mark}{:>3}  id:{:<4} w{}  {}  {}",
+        "{mark}{:>3}  id:{:<4} w{}  {}p  {}  {}",
         n("index"),
         n("id"),
         n("window"),
+        n("pane_count").max(1),
+        s("url"),
+        s("title")
+    );
+}
+
+fn print_pane(i: usize, p: &Value) {
+    let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mark = if p.get("focused").and_then(|v| v.as_bool()).unwrap_or(false) {
+        "*"
+    } else {
+        " "
+    };
+    println!(
+        "{mark}{:>3}  pane:{:<4} {}  {}",
+        i + 1,
+        p.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
         s("url"),
         s("title")
     );
@@ -192,6 +237,80 @@ fn dispatch(
                 for t in list {
                     print_tab(t);
                 }
+            }
+        }
+        "panes" => {
+            let params = rest.first().map_or(json!({}), |s| pane_tab_param(s));
+            let v = client.call("pane.list", params)?;
+            if raw {
+                print(raw, &v);
+            } else {
+                for (i, p) in v.as_array().into_iter().flatten().enumerate() {
+                    print_pane(i, p);
+                }
+            }
+        }
+        "pane-open" => {
+            let mut params = json!({});
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-t" => {
+                        let Some(spec) = rest.get(i + 1) else {
+                            usage_error("pane-open -t needs INDEX or id:ID");
+                        };
+                        if let Value::Object(m) = pane_tab_param(spec) {
+                            params.as_object_mut().unwrap().extend(m);
+                        }
+                        i += 1;
+                    }
+                    "-m" => params["position"] = json!("master"),
+                    url if !url.starts_with('-') => params["url"] = json!(url),
+                    other => usage_error(&format!("pane-open: unknown option {other}")),
+                }
+                i += 1;
+            }
+            let v = client.call("pane.open", params)?;
+            if raw {
+                print(raw, &v);
+            } else {
+                println!(
+                    "pane:{}  tab id:{}  {}",
+                    v.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
+                    v.get("tab").and_then(|x| x.as_i64()).unwrap_or(0),
+                    v.get("url").and_then(|x| x.as_str()).unwrap_or("")
+                );
+            }
+        }
+        "pane-close" => {
+            let pane = pane_id("pane-close", rest.first());
+            let force = rest.iter().any(|a| a == "-f");
+            let v = client.call("pane.close", json!({"pane": pane, "force": force}))?;
+            print(raw, &v);
+        }
+        "pane-focus" => {
+            let pane = pane_id("pane-focus", rest.first());
+            let v = client.call("pane.focus", json!({"pane": pane}))?;
+            if raw {
+                print(raw, &v);
+            }
+        }
+        "pane-move" => {
+            let pane = pane_id("pane-move", rest.first());
+            let Some(target) = rest.get(1) else {
+                usage_error("pane-move needs a target: INDEX, id:ID or new");
+            };
+            let mut params = if target == "new" {
+                json!({"tab": "new"})
+            } else {
+                pane_tab_param(target)
+            };
+            params["pane"] = json!(pane);
+            let v = client.call("pane.move", params)?;
+            if raw {
+                print(raw, &v);
+            } else {
+                print_tab(&v);
             }
         }
         "bookmarks" => {

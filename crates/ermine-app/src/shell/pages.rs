@@ -97,12 +97,16 @@ impl Shell {
         let (head, tail) = path.split_once('/').unwrap_or((path, ""));
         match head {
             "" | "start" => self.page_start(),
-            "bookmarks" if tail == "do" => self.page_action(query, initiator),
+            "bookmarks" | "tabs" if tail == "do" => self.page_action(head, query, initiator),
             "bookmarks" if tail == "refused" => Page::forbidden(
                 "A bookmarks page action was refused: it did not come from ermine://bookmarks \
                  in this run of Ermine.",
             ),
             "bookmarks" => self.page_bookmarks(),
+            "tabs" if tail == "refused" => Page::forbidden(
+                "A tabs page action was refused: it did not come from ermine://tabs in this \
+                 run of Ermine.",
+            ),
             "tabs" => self.page_tabs(),
             "history" => self.page_history(query),
             "version" => self.page_version(),
@@ -276,13 +280,71 @@ impl Shell {
         page("Bookmarks", &body)
     }
 
+    /// The window's tabs, each with its panes indented under it. Every row is a link
+    /// that focuses that tab (or that pane and its tab) through `ermine://tabs/do`, so
+    /// hints (`f`) reach them.
     fn page_tabs(&self) -> Page {
-        let mut body = String::from("<h1>Tabs</h1>");
-        body.push_str(&rows(self.tabs.iter().enumerate().map(|(i, t)| {
-            let mark = if i == self.current { " (current)" } else { "" };
-            let t = t.focused_pane();
-            (format!("{}{mark}", i + 1), link(&t.url, &t.title))
-        })));
+        let token = &self.urlmarks.token;
+        let mut body = String::from(
+            "<h1>Tabs</h1><p class=\"desc\">Follow a tab or a pane to focus it \
+             (<code>:tab-select N</code>, <code>:tab-select N.M</code>).</p><table class=\"tabs\">",
+        );
+        for (i, t) in self.tabs.iter().enumerate() {
+            let p = t.focused_pane();
+            let title = t.name().or(p.name.as_deref()).unwrap_or(&p.title);
+            let title = if title.is_empty() { &p.url } else { title };
+            let mut notes = Vec::new();
+            if i == self.current {
+                notes.push("current".to_string());
+            }
+            if t.len() > 1 {
+                notes.push(format!("{} panes, {}", t.len(), t.layout().name()));
+            }
+            if t.pinned() {
+                notes.push("pinned".into());
+            }
+            let notes = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" <span class=\"count\">{}</span>", esc(&notes.join(", ")))
+            };
+            body.push_str(&format!(
+                "<tr class=\"tab\"><td class=\"k\">{}</td><td>{}{notes}</td><td class=\"u\">{}</td></tr>",
+                i + 1,
+                action_on("tabs", &format!("tab-select {}", i + 1), token, &esc(title)),
+                esc(&p.url),
+            ));
+            if t.len() < 2 {
+                continue;
+            }
+            for (j, pane) in t.panes().iter().enumerate() {
+                let title = pane.name.as_deref().unwrap_or(&pane.title);
+                let title = if title.is_empty() { &pane.url } else { title };
+                let focused = if j == t.focused() {
+                    " <span class=\"count\">focused</span>"
+                } else {
+                    ""
+                };
+                body.push_str(&format!(
+                    "<tr class=\"pane\"><td class=\"k\">{}.{}</td><td class=\"p\">{}{focused}</td>\
+                     <td class=\"u\">{}</td></tr>",
+                    i + 1,
+                    j + 1,
+                    action_on(
+                        "tabs",
+                        &format!("tab-select {}.{}", i + 1, j + 1),
+                        token,
+                        &esc(title)
+                    ),
+                    esc(&pane.url),
+                ));
+            }
+        }
+        body.push_str("</table>");
+        if self.tabs.is_empty() {
+            body = "<h1>Tabs</h1><p class=\"empty\">None yet.</p>".into();
+        }
+        body.push_str(TABS_EXTRA);
         page("Tabs", &body)
     }
 
@@ -495,11 +557,26 @@ impl Shell {
 
 /// A link that runs `cmd` through `ermine://bookmarks/do` (`Shell::page_action`).
 fn action(cmd: &str, token: &str, text: &str) -> String {
+    action_on("bookmarks", cmd, token, text)
+}
+
+/// A link that runs `cmd` through `ermine://<page>/do` (`Shell::page_action`); `text` is
+/// HTML.
+fn action_on(page: &str, cmd: &str, token: &str, text: &str) -> String {
     format!(
-        "<a class=\"act\" href=\"ermine://bookmarks/do?token={token}&amp;cmd={}\">{text}</a>",
+        "<a class=\"act\" href=\"ermine://{page}/do?token={token}&amp;cmd={}\">{text}</a>",
         super::urlmarks::percent_encode(cmd)
     )
 }
+
+/// The tabs page's own style: panes indented under their tab.
+const TABS_EXTRA: &str = "<style>table.tabs td.k{width:4em}table.tabs td.u{color:#777;\
+font-size:.85em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:40%}\
+table.tabs tr.tab td{padding-top:.4em}table.tabs tr.pane td.k{padding-left:1.2em;color:#888}\
+table.tabs td.p{padding-left:1.2em;border-left:1px solid #ddd}\
+.count{color:#777;font-size:.85em;background:#eee;border-radius:.6em;padding:0 .5em;margin-left:.4em}\
+@media (prefers-color-scheme: dark){.count{background:#2a2a2e;color:#aaa}\
+table.tabs td.p{border-color:#444}}</style>";
 
 /// A folder argument as completion would insert it (quoted when it has spaces).
 fn quote_arg(s: &str) -> String {
