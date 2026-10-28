@@ -2,7 +2,10 @@
 
 What Ermine does for the sign-in mechanisms corporate sites use, how to configure it, and
 what is still to come. Settings live under `auth.*` in `config.toml` (plus a few of
-qutebrowser's `content.*` ones); `:help auth.netrc` and friends show the descriptions.
+qutebrowser's `content.*` ones); `:help auth.netrc.enabled` and friends show the
+descriptions. Two were renamed in 0.24.0: `auth.netrc` is now `auth.netrc.enabled` and
+`content.cookies.persist_session` is now `auth.cookies.persist_session`; the old names
+still work with a warning and are removed in 1.0.0.
 
 ## Kerberos and NTLM (Negotiate)
 
@@ -25,7 +28,7 @@ no `:set` path for these.
 ## HTTP and proxy authentication
 
 A `401`/`407` challenge shows a username and password prompt in the statusbar. With
-`auth.netrc = true` (the default) the netrc file is consulted first and matching entries
+`auth.netrc.enabled = true` (the default) the netrc file is consulted first and matching entries
 answer without asking:
 
 ```
@@ -63,7 +66,7 @@ usually lives in a *session* cookie, which Chromium drops at quit. Ermine keeps 
 cookies for the sites you list and deletes the rest at quit and at startup:
 
 ```toml
-[content.cookies]
+[auth.cookies]
 persist_session = ["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://*.atlassian.net/*"]
 ```
 

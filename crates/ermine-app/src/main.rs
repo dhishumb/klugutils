@@ -75,6 +75,17 @@ pub fn ermine_dir() -> PathBuf {
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The Chromium version CEF was built from, in full (`156.0.8078.48`). The user agent keeps
+/// Chrome's reduced form (`156.0.0.0`, `spawn.rs`), as Chrome does.
+pub fn chromium_version() -> String {
+    use cef::sys::{
+        CHROME_VERSION_BUILD, CHROME_VERSION_MAJOR, CHROME_VERSION_MINOR, CHROME_VERSION_PATCH,
+    };
+    format!(
+        "{CHROME_VERSION_MAJOR}.{CHROME_VERSION_MINOR}.{CHROME_VERSION_BUILD}.{CHROME_VERSION_PATCH}"
+    )
+}
+
 /// `--version` / `--help` answer before CEF is loaded. CEF sub-processes are launched with
 /// `--type=...` as their first argument, so they never match here.
 fn handle_cli_flags() {
@@ -202,7 +213,9 @@ fn forward_to_running_instance() {
             std::process::exit(0);
         }
         Err(e) => {
-            eprintln!("ermine: the running instance did not take the arguments ({e}); starting anew");
+            eprintln!(
+                "ermine: the running instance did not take the arguments ({e}); starting anew"
+            );
         }
     }
 }
@@ -257,7 +270,11 @@ fn detach_from_terminal() {
 /// A previous Ermine may still be shutting down (`:restart`, a quick relaunch): wait a few
 /// seconds for Chromium's profile lock to go instead of failing `cef::initialize`.
 fn wait_for_profile_unlock() {
-    let lock = ermine_dir().join("cache").join("cef").join("default").join("SingletonLock");
+    let lock = ermine_dir()
+        .join("cache")
+        .join("cef")
+        .join("default")
+        .join("SingletonLock");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut waited = false;
     while lock.symlink_metadata().is_ok() && std::time::Instant::now() < deadline {
@@ -342,7 +359,7 @@ fn main() {
     #[allow(unused_mut)]
     let mut settings = Settings {
         external_message_pump: 1,
-        // content.cookies.persist_session: session cookies are written to disk only when
+        // auth.cookies.persist_session: session cookies are written to disk only when
         // some site is allowed to keep them; `cookies::prune` removes the others.
         persist_session_cookies: early::load().store_cookies as _,
         no_sandbox: !cfg!(feature = "sandbox") as _,

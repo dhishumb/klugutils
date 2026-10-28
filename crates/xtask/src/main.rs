@@ -104,8 +104,17 @@ fn bundle(release: bool) -> Result<()> {
     let root = workspace_root();
     let profile = if release { "release" } else { "debug" };
     let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    cmd.current_dir(&root)
-        .args(["build", "-p", "ermine-app", "--bin", "ermine", "-p", "ermine-cli", "--bin", "ermine-cli"]);
+    cmd.current_dir(&root).args([
+        "build",
+        "-p",
+        "ermine-app",
+        "--bin",
+        "ermine",
+        "-p",
+        "ermine-cli",
+        "--bin",
+        "ermine-cli",
+    ]);
     if release {
         cmd.arg("--release");
     }
@@ -123,8 +132,11 @@ fn bundle(release: bool) -> Result<()> {
         app_dir.join("ermine-cli"),
     )
     .context("copying ermine-cli")?;
-    std::fs::copy(root.join("assets").join("ermine.png"), app_dir.join("ermine.png"))
-        .context("copying the icon")?;
+    std::fs::copy(
+        root.join("assets").join("ermine.png"),
+        app_dir.join("ermine.png"),
+    )
+    .context("copying the icon")?;
     // The CEF distribution ships libcef.so with debug symbols (1.4 GB); CEF's own packaging
     // advice is to strip it (about 250 MB). Build files that rode along are not needed either.
     if release {

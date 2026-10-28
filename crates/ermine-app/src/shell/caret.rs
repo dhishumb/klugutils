@@ -78,14 +78,15 @@ impl Shell {
         let code = format!("{CARET_JS}\n__ermine_caret.selectedText()");
         self.eval_js_result(&code, move |s, result| match result {
             Ok(serde_json::Value::String(text)) if !text.is_empty() => {
-                let target = if primary { "primary selection" } else { "clipboard" };
+                let target = if primary {
+                    "primary selection"
+                } else {
+                    "clipboard"
+                };
                 match clipboard_set(&text) {
                     Ok(()) => {
                         if !quiet {
-                            s.info(format!(
-                                "{} chars yanked to {target}",
-                                text.chars().count()
-                            ));
+                            s.info(format!("{} chars yanked to {target}", text.chars().count()));
                         }
                     }
                     Err(e) => s.error(format!("Clipboard: {e}")),

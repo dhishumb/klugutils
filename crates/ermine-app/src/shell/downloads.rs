@@ -323,8 +323,10 @@ impl Shell {
                     return self.error("No URL to download".into());
                 }
                 if let Some(dest) = args.value("dest") {
-                    self.pending_dests
-                        .insert(url.clone(), PathBuf::from(crate::process::expand_user(dest)));
+                    self.pending_dests.insert(
+                        url.clone(),
+                        PathBuf::from(crate::process::expand_user(dest)),
+                    );
                 }
                 self.start_download(&url);
             }
@@ -338,7 +340,9 @@ impl Shell {
                     }
                     return;
                 }
-                let Some(i) = self.download_index(inv.count) else { return };
+                let Some(i) = self.download_index(inv.count) else {
+                    return;
+                };
                 if self.downloads[i].finished() {
                     return self.error(format!("Download {} is already done!", i + 1));
                 }
@@ -349,7 +353,9 @@ impl Shell {
                 self.refresh_downloads();
             }
             "download-delete" => {
-                let Some(i) = self.download_index(inv.count) else { return };
+                let Some(i) = self.download_index(inv.count) else {
+                    return;
+                };
                 if self.downloads[i].state != DlState::Done {
                     return self.error(format!("Download {} is not done!", i + 1));
                 }
@@ -364,7 +370,9 @@ impl Shell {
                 }
             }
             "download-open" => {
-                let Some(i) = self.download_index(inv.count) else { return };
+                let Some(i) = self.download_index(inv.count) else {
+                    return;
+                };
                 if self.downloads[i].state != DlState::Done {
                     return self.error(format!("Download {} is not done!", i + 1));
                 }
@@ -378,7 +386,9 @@ impl Shell {
                     self.refresh_downloads();
                     return;
                 }
-                let Some(i) = self.download_index(inv.count) else { return };
+                let Some(i) = self.download_index(inv.count) else {
+                    return;
+                };
                 if !self.downloads[i].finished() {
                     return self.error(format!("Download {} is not done!", i + 1));
                 }
@@ -400,7 +410,10 @@ impl Shell {
                         None => return self.error("No failed downloads!".into()),
                     },
                 };
-                if !matches!(self.downloads[i].state, DlState::Error(_) | DlState::Canceled) {
+                if !matches!(
+                    self.downloads[i].state,
+                    DlState::Error(_) | DlState::Canceled
+                ) {
                     return self.error(format!("Download {} did not fail!", i + 1));
                 }
                 let d = self.downloads.remove(i);
@@ -481,7 +494,11 @@ impl Shell {
             cmdline.to_string()
         };
         let (cmd, args): (String, Vec<String>) = if cmdline.trim().is_empty() {
-            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
             (opener.into(), vec![target])
         } else {
             let mut words = ermine_core::split::split(&cmdline, false);
@@ -498,8 +515,7 @@ impl Shell {
             let cmd = words.remove(0);
             (cmd, words)
         };
-        if let Err(e) = crate::process::start_detached(&crate::process::expand_user(&cmd), &args)
-        {
+        if let Err(e) = crate::process::start_detached(&crate::process::expand_user(&cmd), &args) {
             self.error(format!("Error while opening download: {e}"));
         }
     }
@@ -521,7 +537,9 @@ impl Shell {
     }
 
     pub(super) fn download_tick(&mut self, now: Instant) {
-        let Some(at) = self.downloads_cleanup else { return };
+        let Some(at) = self.downloads_cleanup else {
+            return;
+        };
         if at > now {
             return;
         }
@@ -578,7 +596,11 @@ impl Shell {
                                 human_size(d.total)
                             ),
                             ui::DownloadKind::Running,
-                            if d.percent >= 0 { d.percent as f32 / 100.0 } else { 0.0 },
+                            if d.percent >= 0 {
+                                d.percent as f32 / 100.0
+                            } else {
+                                0.0
+                            },
                         )
                     }
                     DlState::Done => (
@@ -668,7 +690,10 @@ mod tests {
     fn destinations() {
         let dir = Path::new("/dl");
         assert_eq!(resolve_dest("x.bin", dir, "n"), PathBuf::from("/dl/x.bin"));
-        assert_eq!(resolve_dest("/abs/x.bin", dir, "n"), PathBuf::from("/abs/x.bin"));
+        assert_eq!(
+            resolve_dest("/abs/x.bin", dir, "n"),
+            PathBuf::from("/abs/x.bin")
+        );
         assert_eq!(resolve_dest("sub/", dir, "n"), PathBuf::from("/dl/sub/n"));
         assert_eq!(resolve_dest("/tmp", dir, "n"), PathBuf::from("/tmp/n"));
     }

@@ -209,11 +209,14 @@ class Ermine extends EventEmitter {
   current() {
     return this.call("tab.current");
   }
-  open(url, { background = false, related = false, window = false, priv = false } = {}) {
+  open(url, opts = {}) {
+    const { background = false, related = false, window = false } = opts;
+    // `private` is the RPC parameter's name; `priv` is the older spelling, still accepted.
+    const isPrivate = opts.private ?? opts.priv ?? false;
     const params = { url, background, related };
     if (window) {
       params.window = "new";
-      params.private = priv;
+      params.private = isPrivate;
     }
     return this.call("tab.open", params);
   }

@@ -266,4 +266,3 @@ pub fn cef_to_egui(ev: &CefKeyEvent) -> Vec<egui::Event> {
     }
     out
 }
-

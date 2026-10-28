@@ -1,8 +1,8 @@
 //! Ermine's remote protocol: JSON-RPC 2.0, one JSON object per line, over a Unix socket.
 //! The browser is the server; scripts, `ermine-cli` and a second `ermine` process are
 //! clients. Requests carry an `id`; notifications (events) do not. The browser also sends
-//! requests to clients that registered commands or key bindings (`command.invoke`,
-//! `key.invoke`), so both directions are read with [`Message`].
+//! requests to clients that registered commands (`command.invoke`), so both directions are
+//! read with [`Message`].
 //!
 //! Socket location (replicated by the Python and Node SDKs):
 //! 1. `$ERMINE_RPC_SOCKET` if set;
@@ -341,7 +341,7 @@ impl Client {
         self.send(&Request::notification(method, params))
     }
 
-    /// Answer a request the browser sent us (`command.invoke`, `key.invoke`).
+    /// Answer a request the browser sent us (`command.invoke`).
     pub fn respond(&mut self, id: Value, result: Result<Value, RpcError>) -> io::Result<()> {
         match result {
             Ok(v) => self.send(&Response::ok(id, v)),
@@ -398,7 +398,15 @@ mod tests {
         let name = p.file_name().unwrap().to_str().unwrap();
         assert_eq!(name.len(), 21);
         assert!(name.ends_with(".sock"));
-        assert!(p.parent().unwrap().file_name().unwrap().to_str().unwrap().starts_with("ermine-"));
+        assert!(
+            p.parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("ermine-")
+        );
     }
 
     #[test]
@@ -417,7 +425,9 @@ mod tests {
         assert!(Message::parse("[1,2]").is_err());
         assert!(Message::parse("nope").is_err());
         assert_eq!(
-            Response::ok(json!(1), json!({"a": 1})).into_result().unwrap(),
+            Response::ok(json!(1), json!({"a": 1}))
+                .into_result()
+                .unwrap(),
             json!({"a": 1})
         );
     }

@@ -108,7 +108,12 @@ impl Shell {
 
     /// Replace the page scripts in every tab (takes effect on the next document load).
     fn reinstall_page_scripts(&mut self) {
-        let ids: Vec<i32> = self.tabs.iter().filter(|t| !t.closing).map(|t| t.id).collect();
+        let ids: Vec<i32> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.closing)
+            .map(|t| t.id)
+            .collect();
         for id in ids {
             let old = self
                 .tab_mut(id)
@@ -167,8 +172,7 @@ impl Shell {
         match result {
             Ok((hosts, engine)) => {
                 tracing::info!(hosts, engine, "block lists loaded from cache");
-                if self.core.config.get_bool("content.blocking.enabled") && hosts == 0 && !engine
-                {
+                if self.core.config.get_bool("content.blocking.enabled") && hosts == 0 && !engine {
                     self.info("Run :adblock-update to get block lists.".into());
                 }
             }
@@ -178,14 +182,20 @@ impl Shell {
 
     /// `:adblock-update`: fetch every list through Chromium, then rebuild on a worker.
     pub(super) fn cmd_adblock_update(&mut self) {
-        let method = blocking::Method::parse(&self.core.config.get_string("content.blocking.method"));
+        let method =
+            blocking::Method::parse(&self.core.config.get_string("content.blocking.method"));
         let host_lists = if matches!(method, blocking::Method::Hosts | blocking::Method::Both) {
-            self.core.config.get_str_list("content.blocking.hosts.lists")
+            self.core
+                .config
+                .get_str_list("content.blocking.hosts.lists")
         } else {
             Vec::new()
         };
-        let adblock_lists = if matches!(method, blocking::Method::Adblock | blocking::Method::Both) {
-            self.core.config.get_str_list("content.blocking.adblock.lists")
+        let adblock_lists = if matches!(method, blocking::Method::Adblock | blocking::Method::Both)
+        {
+            self.core
+                .config
+                .get_str_list("content.blocking.adblock.lists")
         } else {
             Vec::new()
         };
@@ -193,7 +203,10 @@ impl Shell {
         if total == 0 {
             return self.error("adblock: no lists configured".into());
         }
-        self.info(format!("adblock: downloading {total} list{}...", if total == 1 { "" } else { "s" }));
+        self.info(format!(
+            "adblock: downloading {total} list{}...",
+            if total == 1 { "" } else { "s" }
+        ));
         let update: blocking::SharedUpdate = Arc::new(Mutex::new(blocking::Update {
             host_texts: Vec::new(),
             adblock_texts: Vec::new(),
@@ -255,10 +268,14 @@ impl Shell {
             call_on_main(move |s| match result {
                 Ok((hosts, lists)) => {
                     if host_sources > 0 {
-                        s.info(format!("adblock: Read {hosts} hosts from {host_sources} sources."));
+                        s.info(format!(
+                            "adblock: Read {hosts} hosts from {host_sources} sources."
+                        ));
                     }
                     if lists > 0 {
-                        s.info(format!("adblock: Built the adblock engine from {lists} lists."));
+                        s.info(format!(
+                            "adblock: Built the adblock engine from {lists} lists."
+                        ));
                     }
                 }
                 Err(e) => s.error(format!("adblock: {e}")),

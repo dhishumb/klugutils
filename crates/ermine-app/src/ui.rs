@@ -90,7 +90,12 @@ pub enum CmdlineOp {
 /// Apply `op` to `text` with the cursor at char index `cursor`; text killed goes to
 /// `kill_ring`. Returns the new cursor. Position 0 holds the `:` prefix and is never
 /// crossed or deleted.
-pub fn apply_cmdline_op(text: &mut String, cursor: usize, op: CmdlineOp, kill_ring: &mut String) -> usize {
+pub fn apply_cmdline_op(
+    text: &mut String,
+    cursor: usize,
+    op: CmdlineOp,
+    kill_ring: &mut String,
+) -> usize {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let cur = cursor.min(n).max(1.min(n));
@@ -277,13 +282,33 @@ pub struct Gfx {
 
 impl Gfx {
     pub fn new(window: Arc<Window>) -> Self {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(window.clone()).expect("surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
+        // With the window's display handle the GL backend can present on X11 (EGL's X11
+        // platform); without one, wgpu's EGL path falls back to the surfaceless platform,
+        // which cannot (Xvfb without a software Vulkan). Vulkan and Metal ignore the handle.
+        // The handle-less instance stays as the fallback.
+        let try_instance = |desc: wgpu::InstanceDescriptor| {
+            let instance = wgpu::Instance::new(desc);
+            let surface = instance
+                .create_surface(window.clone())
+                .map_err(|e| e.to_string())?;
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                }))
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((surface, adapter))
+        };
+        let (surface, adapter) = try_instance(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(window.clone()),
+        ))
+        .or_else(|e| {
+            tracing::warn!("wgpu with the display handle: {e}; trying without");
+            try_instance(wgpu::InstanceDescriptor::new_without_display_handle())
+        })
         .expect("adapter");
+        let info = adapter.get_info();
+        tracing::info!("wgpu: {:?} {} ({})", info.backend, info.name, info.driver);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("device");
@@ -465,7 +490,12 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
             } else {
                 egui::Color32::from_rgb(70, 70, 78)
             };
-            painter.rect_stroke(rect, 0.0, egui::Stroke::new(3.0, color), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(3.0, color),
+                egui::StrokeKind::Outside,
+            );
         }
     }
     let bg = egui::Color32::from_rgb(30, 30, 33);
@@ -758,7 +788,11 @@ fn draw_downloads(ui: &mut egui::Ui, chrome: &ChromeState) {
     };
     panel
         .exact_size(chrome.downloads_height)
-        .frame(egui::Frame::NONE.fill(bar_bg).inner_margin(egui::Margin::symmetric(4, 2)))
+        .frame(
+            egui::Frame::NONE
+                .fill(bar_bg)
+                .inner_margin(egui::Margin::symmetric(4, 2)),
+        )
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row in &chrome.downloads {
@@ -871,11 +905,26 @@ mod cmdline_tests {
         assert_eq!(run(":open", 1, CmdlineOp::BackwardChar).1, 1);
         assert_eq!(run(":open foo", 9, CmdlineOp::BeginningOfLine).1, 1);
         assert_eq!(run(":open foo", 1, CmdlineOp::EndOfLine).1, 9);
-        assert_eq!(run(":open foo bar", 13, CmdlineOp::BackwardKillWord), (":open foo ".into(), 10, "bar".into()));
-        assert_eq!(run(":open foo bar", 5, CmdlineOp::KillLine), (":open".into(), 5, " foo bar".into()));
-        assert_eq!(run(":open foo bar", 9, CmdlineOp::UnixLineDiscard), (": bar".into(), 1, "open foo".into()));
-        assert_eq!(run(":open a/b/c", 11, CmdlineOp::FilenameRubout).0, ":open a/b/");
-        assert_eq!(run(":open a/b/c", 11, CmdlineOp::UnixWordRubout).0, ":open ");
+        assert_eq!(
+            run(":open foo bar", 13, CmdlineOp::BackwardKillWord),
+            (":open foo ".into(), 10, "bar".into())
+        );
+        assert_eq!(
+            run(":open foo bar", 5, CmdlineOp::KillLine),
+            (":open".into(), 5, " foo bar".into())
+        );
+        assert_eq!(
+            run(":open foo bar", 9, CmdlineOp::UnixLineDiscard),
+            (": bar".into(), 1, "open foo".into())
+        );
+        assert_eq!(
+            run(":open a/b/c", 11, CmdlineOp::FilenameRubout).0,
+            ":open a/b/"
+        );
+        assert_eq!(
+            run(":open a/b/c", 11, CmdlineOp::UnixWordRubout).0,
+            ":open "
+        );
         assert_eq!(run(":ab", 2, CmdlineOp::DeleteChar).0, ":a");
         assert_eq!(run(":ab", 1, CmdlineOp::BackwardDeleteChar).0, ":ab");
         assert_eq!(run(":ab", 2, CmdlineOp::BackwardDeleteChar).0, ":b");

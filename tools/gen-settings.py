@@ -8,7 +8,7 @@ Dev tool only (like tools/testserver); the browser itself is Rust. Emits the set
 `default_value()` function with every default as a `Value` literal. `bindings.default` is
 skipped: the bindings live in defaults.rs.
 """
-import sys, yaml
+import subprocess, sys, yaml
 
 SKIP = {"bindings.default"}
 # Defaults that Ermine changes on purpose: the home screen is the shortcuts page.
@@ -47,11 +47,11 @@ EXTRA = {
         "default": ["login.microsoftonline.com", "login.microsoft.com", "sts.windows.net", "login.partner.microsoftonline.cn", "login.microsoftonline.de", "login.microsoftonline.us"],
         "desc": "Entra ID authority hosts the device sign-in applies to (Firefox's list: the public cloud, sovereign clouds).",
     },
-    "content.cookies.persist_session": {
+    "auth.cookies.persist_session": {
         "type": {"name": "List", "valtype": "UrlPattern"}, "default": [],
         "desc": 'URL patterns whose session cookies (those without an expiry, which carry most sign-ins) are kept across restarts, e.g. `["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://jira.example.com/*"]`. Session cookies of every other site are deleted at quit and at startup, as Chrome does. Empty: none are kept.',
     },
-    "auth.netrc": {
+    "auth.netrc.enabled": {
         "type": "Bool", "default": True,
         "desc": 'Answer HTTP and proxy authentication challenges from the netrc file (`content.netrc_file`, else `~/.netrc`) before asking.',
     },
@@ -181,7 +181,8 @@ def main(path):
         "    pub desc: &'static str,",
         "}",
         "",
-        f"/// All {len(specs)} settings, in configdata.yml order.",
+        "/// All settings: qutebrowser's in configdata.yml order, then Ermine's own (`EXTRA` in",
+        "/// tools/gen-settings.py: `auth.*`, `tabs.layout`, `tabs.tile.*`, ...).",
         "pub static SETTINGS: &[SettingSpec] = &[",
         *specs,
         "];",
@@ -196,6 +197,12 @@ def main(path):
         "}",
         "",
     ]
-    sys.stdout.write("\n".join(out))
+    # Emit rustfmt's layout so a regenerated file passes `cargo fmt --check` (CI) unchanged;
+    # `default_value` carries `#[rustfmt::skip]` and keeps one arm per line.
+    src = "\n".join(out)
+    fmt = subprocess.run(["rustfmt", "--edition", "2024"], input=src, capture_output=True, text=True)
+    if fmt.returncode != 0:
+        sys.exit(f"rustfmt failed:\n{fmt.stderr}")
+    sys.stdout.write(fmt.stdout)
 
 main(sys.argv[1])

@@ -6,8 +6,8 @@ use super::*;
 use crate::rpc::Responder;
 use ermine_core::command::{ArgSpec, CommandSpec};
 use ermine_rpc::{
-    ERR_COMMAND, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NOT_READY,
-    ERR_CANCELLED, ERR_NO_SUCH_TAB, PROTOCOL_VERSION, Request, Response, RpcError,
+    ERR_CANCELLED, ERR_COMMAND, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
+    ERR_NO_SUCH_TAB, ERR_NOT_READY, PROTOCOL_VERSION, Request, Response, RpcError,
 };
 use serde_json::{Map, Value as Json, json};
 
@@ -55,7 +55,9 @@ fn spec_from_json(p: &Map<String, Json>, conn: u64) -> Result<CommandSpec, RpcEr
     let mut spec = CommandSpec::new(&name, &str_of(p, "desc").unwrap_or_default());
     if let Some(args) = p.get("args").and_then(|a| a.as_array()) {
         for a in args {
-            let a = a.as_object().ok_or_else(|| invalid("args: expected objects"))?;
+            let a = a
+                .as_object()
+                .ok_or_else(|| invalid("args: expected objects"))?;
             let aname = str_of(a, "name").ok_or_else(|| invalid("args: name required"))?;
             let desc = str_of(a, "desc").unwrap_or_default();
             let short = str_of(a, "short").and_then(|s| s.chars().next());
@@ -97,7 +99,8 @@ fn spec_from_json(p: &Map<String, Json>, conn: u64) -> Result<CommandSpec, RpcEr
         for m in modes {
             let m = m.as_str().unwrap_or("");
             list.push(
-                KeyMode::from_name(m).ok_or_else(|| invalid(&format!("modes: unknown mode {m}")))?,
+                KeyMode::from_name(m)
+                    .ok_or_else(|| invalid(&format!("modes: unknown mode {m}")))?,
             );
         }
         spec = spec.modes(&list);
@@ -112,8 +115,7 @@ impl RpcConn {
             && (self.types.is_empty()
                 || self.types.iter().any(|t| {
                     t == kind
-                        || t
-                            .strip_suffix('*')
+                        || t.strip_suffix('*')
                             .is_some_and(|prefix| kind.starts_with(prefix))
                 }))
     }
@@ -162,7 +164,11 @@ fn bool_of(p: &Map<String, Json>, key: &str) -> bool {
 fn list_of(p: &Map<String, Json>, key: &str) -> Vec<String> {
     p.get(key)
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -182,7 +188,10 @@ impl Shell {
             self.rpc_remote_answered(
                 conn,
                 *id,
-                vec![("error".into(), format!("{name}: the script that registered it is gone"))],
+                vec![(
+                    "error".into(),
+                    format!("{name}: the script that registered it is gone"),
+                )],
             );
         }
         for (mode, key) in &c.binds {
@@ -249,7 +258,10 @@ impl Shell {
 
     /// Forward an invocation of a remote command to the script that registered it.
     pub(super) fn rpc_invoke_remote(&mut self, inv: &Invocation, tag: &str) {
-        let conn: u64 = tag.strip_prefix("rpc:").and_then(|c| c.parse().ok()).unwrap_or(0);
+        let conn: u64 = tag
+            .strip_prefix("rpc:")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
         let Some(c) = self.rpc_conns.get_mut(&conn) else {
             self.core.registry.unregister(&inv.name);
             return self.error(format!(
@@ -288,7 +300,10 @@ impl Shell {
         );
         if !crate::rpc::send_to(conn, ermine_rpc::line(&req)) {
             self.rpc_disconnected(conn);
-            self.error(format!("{}: the script that registered it is gone", inv.name));
+            self.error(format!(
+                "{}: the script that registered it is gone",
+                inv.name
+            ));
         }
     }
 
@@ -306,7 +321,10 @@ impl Shell {
                 continue;
             }
             let cmd = crate::process::expand_user(&parts.remove(0));
-            let args: Vec<String> = parts.iter().map(|a| crate::process::expand_user(a)).collect();
+            let args: Vec<String> = parts
+                .iter()
+                .map(|a| crate::process::expand_user(a))
+                .collect();
             let mut env = vec![(
                 "ERMINE_DIR".to_string(),
                 crate::ermine_dir().display().to_string(),
@@ -340,7 +358,12 @@ impl Shell {
     }
 
     pub fn rpc_request(&mut self, conn: u64, req: Request, mut responder: Option<Responder>) {
-        tracing::debug!(conn, method = req.method, pid = std::process::id(), "rpc request");
+        tracing::debug!(
+            conn,
+            method = req.method,
+            pid = std::process::id(),
+            "rpc request"
+        );
         let result = self.rpc_dispatch(conn, &req, &mut responder);
         match (responder, result) {
             (Some(r), Ok(v)) => r.ok(v),
@@ -530,7 +553,7 @@ impl Shell {
         match req.method.as_str() {
             "version" => Ok(json!({
                 "ermine": crate::VERSION,
-                "chromium": format!("{}.0.0.0", cef::sys::CHROME_VERSION_MAJOR),
+                "chromium": crate::chromium_version(),
                 "cef": String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
                 "protocol": PROTOCOL_VERSION,
                 "socket": crate::rpc::socket().map(|p| p.display().to_string()),
@@ -539,7 +562,10 @@ impl Shell {
                 let command = str_of(&p, "command").ok_or_else(|| invalid("command required"))?;
                 let count = p.get("count").and_then(|v| v.as_u64()).map(|c| c as usize);
                 if !self.cef_ready || self.tabs.is_empty() {
-                    return Err(RpcError::new(ERR_NOT_READY, "the browser is still starting"));
+                    return Err(RpcError::new(
+                        ERR_NOT_READY,
+                        "the browser is still starting",
+                    ));
                 }
                 self.rpc_inflight.clear();
                 let messages = self.rpc_captured(|s| s.run_command_line(&command, count));
@@ -557,13 +583,18 @@ impl Shell {
                 }
                 let result = json!({"messages": messages_json(&messages)});
                 match messages.iter().find(|(level, _)| level == "error") {
-                    Some((_, text)) => Err(RpcError::new(ERR_COMMAND, text.clone()).with_data(result)),
+                    Some((_, text)) => {
+                        Err(RpcError::new(ERR_COMMAND, text.clone()).with_data(result))
+                    }
                     None => Ok(result),
                 }
             }
             "instance.open" => {
                 if !self.cef_ready {
-                    return Err(RpcError::new(ERR_NOT_READY, "the browser is still starting"));
+                    return Err(RpcError::new(
+                        ERR_NOT_READY,
+                        "the browser is still starting",
+                    ));
                 }
                 self.rpc_instance_open(&p)
             }
@@ -613,13 +644,18 @@ impl Shell {
                 let scope = if temp { Scope::Temp } else { Scope::Auto };
                 let removed = self.core.config.unset(&name, pattern.as_ref(), scope);
                 self.after_config_change(temp);
-                Ok(json!({"name": name, "removed": removed, "value": to_json(&self.core.config.get(&name))}))
+                Ok(
+                    json!({"name": name, "removed": removed, "value": to_json(&self.core.config.get(&name))}),
+                )
             }
             "tab.list" => Ok(Json::Array(self.rpc_tabs())),
             "tab.current" => Ok(self.rpc_current_tab()),
             "tab.open" => {
                 if !self.cef_ready {
-                    return Err(RpcError::new(ERR_NOT_READY, "the browser is still starting"));
+                    return Err(RpcError::new(
+                        ERR_NOT_READY,
+                        "the browser is still starting",
+                    ));
                 }
                 let url = str_of(&p, "url").ok_or_else(|| invalid("url required"))?;
                 let url = self.fuzzy_url(&url);
@@ -654,7 +690,8 @@ impl Shell {
                     "js.eval" => str_of(&p, "code").ok_or_else(|| invalid("code required"))?,
                     "page.text" => "document.body ? document.body.innerText : ''".to_string(),
                     "page.html" => {
-                        "document.documentElement ? document.documentElement.outerHTML : ''".to_string()
+                        "document.documentElement ? document.documentElement.outerHTML : ''"
+                            .to_string()
                     }
                     _ => "window.getSelection ? String(window.getSelection()) : ''".to_string(),
                 };
@@ -726,7 +763,9 @@ impl Shell {
                                 if let Some(r) = r {
                                     match answer {
                                         Some(i) => r.ok(json!({"answer": i, "item": names.get(i)})),
-                                        None => r.err(RpcError::new(ERR_CANCELLED, "prompt dismissed")),
+                                        None => {
+                                            r.err(RpcError::new(ERR_CANCELLED, "prompt dismissed"))
+                                        }
                                     }
                                 }
                             }),
@@ -745,9 +784,7 @@ impl Shell {
                         return Err(invalid(&format!("{name} is a built-in command")));
                     }
                     if existing.remote.as_deref() != Some(&remote_tag(conn)) {
-                        return Err(invalid(&format!(
-                            "{name} is registered by another script"
-                        )));
+                        return Err(invalid(&format!("{name} is registered by another script")));
                     }
                 }
                 self.core.registry.register(spec);
@@ -764,7 +801,9 @@ impl Shell {
                     .get(&conn)
                     .is_some_and(|c| c.commands.contains(&name));
                 if !mine {
-                    return Err(invalid(&format!("{name} is not registered by this connection")));
+                    return Err(invalid(&format!(
+                        "{name} is not registered by this connection"
+                    )));
                 }
                 self.core.registry.unregister(&name);
                 if let Some(c) = self.rpc_conns.get_mut(&conn) {
@@ -776,8 +815,10 @@ impl Shell {
                 let key = str_of(&p, "key").ok_or_else(|| invalid("key required"))?;
                 let command = str_of(&p, "command").ok_or_else(|| invalid("command required"))?;
                 let mode = str_of(&p, "mode").unwrap_or_else(|| "normal".into());
-                KeySequence::parse(&key).map_err(|e| invalid(&format!("invalid key {key}: {e}")))?;
-                KeyMode::from_name(&mode).ok_or_else(|| invalid(&format!("unknown mode {mode}")))?;
+                KeySequence::parse(&key)
+                    .map_err(|e| invalid(&format!("invalid key {key}: {e}")))?;
+                KeyMode::from_name(&mode)
+                    .ok_or_else(|| invalid(&format!("unknown mode {mode}")))?;
                 let first = command.split_whitespace().next().unwrap_or("");
                 if self.core.registry.get(first).is_none()
                     && !self.core.parser_config.aliases.contains_key(first)
@@ -785,7 +826,9 @@ impl Shell {
                     return Err(invalid(&format!("no such command: {first}")));
                 }
                 // Session-only (`Scope::Temp`): never written to autoconfig.toml.
-                self.core.config.bind(&mode, &key, Some(&command), Scope::Temp);
+                self.core
+                    .config
+                    .bind(&mode, &key, Some(&command), Scope::Temp);
                 self.core.apply_config();
                 let c = self.rpc_conns.entry(conn).or_default();
                 if !c.binds.contains(&(mode.clone(), key.clone())) {
@@ -826,7 +869,10 @@ impl Shell {
                 self.quit();
                 Ok(Json::Null)
             }
-            other => Err(RpcError::new(ERR_METHOD_NOT_FOUND, format!("unknown method {other}"))),
+            other => Err(RpcError::new(
+                ERR_METHOD_NOT_FOUND,
+                format!("unknown method {other}"),
+            )),
         }
     }
 }
@@ -859,7 +905,10 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let v = Value::Dict(vec![
-            ("a".into(), Value::List(vec![Value::Int(1), Value::Str("x".into())])),
+            (
+                "a".into(),
+                Value::List(vec![Value::Int(1), Value::Str("x".into())]),
+            ),
             ("b".into(), Value::Bool(true)),
             ("c".into(), Value::Null),
         ]);

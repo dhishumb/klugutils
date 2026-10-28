@@ -27,9 +27,11 @@ pub fn fetch(url: &str, done: Done) {
         done(std::fs::read(&path).map_err(|e| format!("{path}: {e}")));
         return;
     }
-    if let Some(path) = url.strip_prefix('/').map(|_| url).or_else(|| {
-        url.strip_prefix("~/").map(|_| url)
-    }) {
+    if let Some(path) = url
+        .strip_prefix('/')
+        .map(|_| url)
+        .or_else(|| url.strip_prefix("~/").map(|_| url))
+    {
         let path = crate::process::expand_user(path);
         done(std::fs::read(&path).map_err(|e| format!("{path}: {e}")));
         return;

@@ -70,20 +70,14 @@ impl Shell {
         let dir = crate::ermine_dir().to_string_lossy().into_owned();
         let download_dir = match self.core.config.get("downloads.location.directory") {
             Value::Str(s) if !s.is_empty() => process::expand_user(&s),
-            _ => format!(
-                "{}/Downloads",
-                std::env::var("HOME").unwrap_or_default()
-            ),
+            _ => format!("{}/Downloads", std::env::var("HOME").unwrap_or_default()),
         };
         vec![
             ("QUTE_USER_AGENT".into(), self.user_agent()),
             ("QUTE_CONFIG_DIR".into(), dir.clone()),
             ("QUTE_DATA_DIR".into(), dir),
             ("QUTE_DOWNLOAD_DIR".into(), download_dir),
-            (
-                "QUTE_COMMANDLINE_TEXT".into(),
-                self.state.cmdline.clone(),
-            ),
+            ("QUTE_COMMANDLINE_TEXT".into(), self.state.cmdline.clone()),
             ("QUTE_VERSION".into(), crate::VERSION.to_string()),
             ("ERMINE_VERSION".into(), crate::VERSION.to_string()),
         ]
@@ -259,7 +253,8 @@ impl Shell {
                 s.run_command_line(&format!("open {flags} {new}"), None);
             });
         let remove = self.core.config.get_bool("editor.remove_file");
-        if let Err(e) = process::edit_text(self.editor_command(), &url, None, remove, on_update, None)
+        if let Err(e) =
+            process::edit_text(self.editor_command(), &url, None, remove, on_update, None)
         {
             self.error(e);
         }
@@ -273,7 +268,10 @@ impl Shell {
                 &path,
                 "# Ermine configuration. Setting names follow qutebrowser; see README.md.\n",
             ) {
-                return self.error(format!("config-edit: cannot create {}: {e}", path.display()));
+                return self.error(format!(
+                    "config-edit: cannot create {}: {e}",
+                    path.display()
+                ));
             }
         }
         let initial = std::fs::read_to_string(&path).unwrap_or_default();

@@ -30,7 +30,11 @@ impl Shell {
     /// Indices of the tabs shown right now (the current one alone unless tiled).
     pub(super) fn visible_tabs(&self) -> Vec<usize> {
         if !self.tiled() {
-            return self.tabs.get(self.current).map(|_| vec![self.current]).unwrap_or_default();
+            return self
+                .tabs
+                .get(self.current)
+                .map(|_| vec![self.current])
+                .unwrap_or_default();
         }
         (0..self.tabs.len().min(self.tile_panes()))
             .filter(|&i| !self.tabs[i].closing)
@@ -55,7 +59,11 @@ impl Shell {
         }];
         for r in 0..rows {
             let y = area.y + r * (row_h + GAP);
-            let height = if r == rows - 1 { area.y + area.height - y } else { row_h };
+            let height = if r == rows - 1 {
+                area.y + area.height - y
+            } else {
+                row_h
+            };
             out.push(Rect {
                 x: stack_x,
                 y,
@@ -130,7 +138,10 @@ impl Shell {
         match name {
             "tile-toggle" => {
                 let on = !self.tiled();
-                self.set_tile("tabs.layout", Value::Str(if on { "tile" } else { "single" }.into()));
+                self.set_tile(
+                    "tabs.layout",
+                    Value::Str(if on { "tile" } else { "single" }.into()),
+                );
                 self.info(format!("Tiled tabs {}", if on { "on" } else { "off" }));
             }
             "tile-focus" => {
@@ -138,14 +149,36 @@ impl Shell {
                     return self.error("Tabs are not tiled (tile-toggle)".into());
                 }
                 let vis = self.visible_tabs();
-                let Some(pos) = vis.iter().position(|&i| i == self.current) else { return };
+                let Some(pos) = vis.iter().position(|&i| i == self.current) else {
+                    return;
+                };
                 let n = vis.len();
                 // Positions: 0 is the master (left), 1.. the stack (right, top to bottom).
                 let target = match arg.unwrap_or("next") {
                     "master" | "left" => 0,
-                    "right" => if pos == 0 && n > 1 { 1 } else { pos },
-                    "down" => if pos == 0 { 1.min(n - 1) } else { (pos % (n - 1)) + 1 },
-                    "up" => if pos == 0 { n - 1 } else if pos == 1 { 0 } else { pos - 1 },
+                    "right" => {
+                        if pos == 0 && n > 1 {
+                            1
+                        } else {
+                            pos
+                        }
+                    }
+                    "down" => {
+                        if pos == 0 {
+                            1.min(n - 1)
+                        } else {
+                            (pos % (n - 1)) + 1
+                        }
+                    }
+                    "up" => {
+                        if pos == 0 {
+                            n - 1
+                        } else if pos == 1 {
+                            0
+                        } else {
+                            pos - 1
+                        }
+                    }
                     "prev" => (pos + n - 1) % n,
                     _ => (pos + 1) % n,
                 };
@@ -206,7 +239,12 @@ mod tests {
     #[test]
     fn rects_cover_the_area() {
         // pane_rects needs a Shell only for the ratio; emulate with the default 0.55.
-        let area = Rect { x: 0, y: 30, width: 1000, height: 600 };
+        let area = Rect {
+            x: 0,
+            y: 30,
+            width: 1000,
+            height: 600,
+        };
         let master_w = ((area.width - GAP) as f32 * 0.55).round() as i32;
         assert_eq!(master_w, 548);
         let rows = 2;

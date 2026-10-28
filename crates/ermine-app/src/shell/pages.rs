@@ -177,14 +177,23 @@ impl Shell {
                 Web sign-in works; the device-bound headers do not.</p>");
         }
         body.push_str("<table>");
-        body.push_str(&format!("<tr><td class=\"k\">auth.entra.enabled</td><td>{enabled}</td></tr>"));
+        body.push_str(&format!(
+            "<tr><td class=\"k\">auth.entra.enabled</td><td>{enabled}</td></tr>"
+        ));
         for host in &authorities {
             let state = if crate::entra::supported() {
-                if crate::entra::can_perform(host) { "SSO extension registered" } else { "no SSO extension for this host" }
+                if crate::entra::can_perform(host) {
+                    "SSO extension registered"
+                } else {
+                    "no SSO extension for this host"
+                }
             } else {
                 "n/a"
             };
-            body.push_str(&format!("<tr><td class=\"k\">{}</td><td>{state}</td></tr>", esc(host)));
+            body.push_str(&format!(
+                "<tr><td class=\"k\">{}</td><td>{state}</td></tr>",
+                esc(host)
+            ));
         }
         body.push_str("</table>");
         body.push_str("<h2>Attempts</h2>");
@@ -272,7 +281,7 @@ impl Shell {
              <tr><td class=\"k\">user agent</td><td class=\"m\">{}</td></tr>\
              </table>",
             crate::VERSION,
-            cef::sys::CHROME_VERSION_MAJOR,
+            crate::chromium_version(),
             String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -337,11 +346,7 @@ impl Shell {
                 continue;
             }
             body.push_str(&format!("<h2>{}</h2>", esc(mode)));
-            body.push_str(&rows(
-                bindings
-                    .iter()
-                    .map(|(k, c)| (k.to_string(), esc(c))),
-            ));
+            body.push_str(&rows(bindings.iter().map(|(k, c)| (k.to_string(), esc(c)))));
         }
         if !cfg.key_mappings.is_empty() {
             body.push_str("<h2>Key mappings</h2>");
@@ -434,7 +439,10 @@ impl Shell {
 
     fn page_spawn_output(&self) -> Page {
         let Some((cmdline, stdout, stderr)) = &self.spawn_output else {
-            return page("Command output", "<h1>Command output</h1><p class=\"empty\">Nothing has been run with <code>:spawn --output</code> yet.</p>");
+            return page(
+                "Command output",
+                "<h1>Command output</h1><p class=\"empty\">Nothing has been run with <code>:spawn --output</code> yet.</p>",
+            );
         };
         let body = format!(
             "<h1>{}</h1><h2>stdout</h2><pre>{}</pre><h2>stderr</h2><pre>{}</pre>",
@@ -498,7 +506,11 @@ fn tiles(heading: &str, items: &[(String, String)]) -> String {
         let icon = match host {
             // The favicon covers the initial once it loads; a missing one is removed.
             Some(h) => {
-                let scheme = if url.starts_with("https://") { "https" } else { "http" };
+                let scheme = if url.starts_with("https://") {
+                    "https"
+                } else {
+                    "http"
+                };
                 format!(
                     "<img src=\"{scheme}://{}/favicon.ico\" alt=\"\" \
                      onerror=\"this.remove()\">",
@@ -559,7 +571,10 @@ mod tests {
 
     #[test]
     fn hosts() {
-        assert_eq!(site_host("https://www.example.com/a?b"), Some("example.com"));
+        assert_eq!(
+            site_host("https://www.example.com/a?b"),
+            Some("example.com")
+        );
         assert_eq!(site_host("http://user@host:8080/"), Some("host:8080"));
         assert_eq!(site_host("ermine://start"), None);
         assert_eq!(site_host("https://"), None);

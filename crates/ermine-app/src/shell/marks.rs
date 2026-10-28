@@ -50,10 +50,9 @@ impl Shell {
         let url = self.state.url.clone();
         self.eval_js_result("[window.scrollX, window.scrollY]", move |s, result| {
             let (x, y) = match result {
-                Ok(serde_json::Value::Array(v)) if v.len() == 2 => (
-                    v[0].as_f64().unwrap_or(0.0),
-                    v[1].as_f64().unwrap_or(0.0),
-                ),
+                Ok(serde_json::Value::Array(v)) if v.len() == 2 => {
+                    (v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0))
+                }
                 _ => (0.0, 0.0),
             };
             let global = key.chars().next().is_some_and(|c| c.is_uppercase());
@@ -62,7 +61,14 @@ impl Shell {
             } else {
                 format!("{}\n{}", mark_url(&url), key)
             };
-            s.marks.insert(id, Mark { url: mark_url(&url), x, y });
+            s.marks.insert(
+                id,
+                Mark {
+                    url: mark_url(&url),
+                    x,
+                    y,
+                },
+            );
             s.info(format!("Mark {key} set"));
         });
     }
@@ -71,7 +77,11 @@ impl Shell {
     pub(super) fn cmd_jump_mark(&mut self, key: &str) {
         let global = key.chars().next().is_some_and(|c| c.is_uppercase());
         let here = mark_url(&self.state.url);
-        let id = if global { key.to_string() } else { format!("{here}\n{key}") };
+        let id = if global {
+            key.to_string()
+        } else {
+            format!("{here}\n{key}")
+        };
         let Some(mark) = self.marks.get(&id).cloned() else {
             return self.error(format!("Mark {key} is not set"));
         };
@@ -95,23 +105,30 @@ impl Shell {
     pub(super) fn cmd_screenshot(&mut self, filename: &str, rect: Option<&str>, force: bool) {
         let path = std::path::PathBuf::from(crate::process::expand_user(filename));
         if path.exists() && !force {
-            return self.error(format!("File {} already exists (use --force to overwrite)", path.display()));
+            return self.error(format!(
+                "File {} already exists (use --force to overwrite)",
+                path.display()
+            ));
         }
         let mut params = serde_json::json!({"format": "png"});
         if let Some(r) = rect {
             // WxH+X+Y
-            let parsed = r
-                .split_once('x')
-                .and_then(|(w, rest)| {
-                    let mut it = rest.split('+');
-                    let h = it.next()?;
-                    let x = it.next()?;
-                    let y = it.next()?;
-                    Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?, x.parse::<f64>().ok()?, y.parse::<f64>().ok()?))
-                });
+            let parsed = r.split_once('x').and_then(|(w, rest)| {
+                let mut it = rest.split('+');
+                let h = it.next()?;
+                let x = it.next()?;
+                let y = it.next()?;
+                Some((
+                    w.parse::<f64>().ok()?,
+                    h.parse::<f64>().ok()?,
+                    x.parse::<f64>().ok()?,
+                    y.parse::<f64>().ok()?,
+                ))
+            });
             match parsed {
                 Some((w, h, x, y)) => {
-                    params["clip"] = serde_json::json!({"x": x, "y": y, "width": w, "height": h, "scale": 1});
+                    params["clip"] =
+                        serde_json::json!({"x": x, "y": y, "width": w, "height": h, "scale": 1});
                 }
                 None => return self.error(format!("Invalid rectangle {r}: expected WxH+X+Y")),
             }
@@ -119,19 +136,24 @@ impl Shell {
         let Some(tab_id) = self.current_id() else {
             return self.error("No tab".into());
         };
-        self.devtools_call_in(tab_id, "Page.captureScreenshot", params, move |s, result| {
-            let data = result
-                .ok()
-                .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(str::to_string))
-                .and_then(|b| base64_decode(&b));
-            match data {
-                Some(bytes) => match std::fs::write(&path, bytes) {
-                    Ok(()) => s.info(format!("Screenshot saved to {}", path.display())),
-                    Err(e) => s.error(format!("Could not write {}: {e}", path.display())),
-                },
-                None => s.error("screenshot: the page returned no image".into()),
-            }
-        });
+        self.devtools_call_in(
+            tab_id,
+            "Page.captureScreenshot",
+            params,
+            move |s, result| {
+                let data = result
+                    .ok()
+                    .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(str::to_string))
+                    .and_then(|b| base64_decode(&b));
+                match data {
+                    Some(bytes) => match std::fs::write(&path, bytes) {
+                        Ok(()) => s.info(format!("Screenshot saved to {}", path.display())),
+                        Err(e) => s.error(format!("Could not write {}: {e}", path.display())),
+                    },
+                    None => s.error("screenshot: the page returned no image".into()),
+                }
+            },
+        );
     }
 
     /// `insert-text TEXT`: type into the focused editable element.
@@ -161,16 +183,29 @@ impl Shell {
             let mode = s.core.modeman.mode;
             let cfg = &s.core.config;
             match signal {
-                "focus:click" if mode == KeyMode::Normal && cfg.get_bool("input.insert_mode.auto_enter") => {
-                    s.core.modeman.enter(KeyMode::Insert, "clicked editable element", true);
+                "focus:click"
+                    if mode == KeyMode::Normal && cfg.get_bool("input.insert_mode.auto_enter") =>
+                {
+                    s.core
+                        .modeman
+                        .enter(KeyMode::Insert, "clicked editable element", true);
                 }
                 "focus:load" | "focus:auto"
                     if mode == KeyMode::Normal && cfg.get_bool("input.insert_mode.auto_load") =>
                 {
-                    s.core.modeman.enter(KeyMode::Insert, "editable element focused after load", true);
+                    s.core.modeman.enter(
+                        KeyMode::Insert,
+                        "editable element focused after load",
+                        true,
+                    );
                 }
-                "blur" if mode == KeyMode::Insert && cfg.get_bool("input.insert_mode.auto_leave") => {
-                    let _ = s.core.modeman.leave(KeyMode::Insert, "editable element lost focus", true);
+                "blur"
+                    if mode == KeyMode::Insert && cfg.get_bool("input.insert_mode.auto_leave") =>
+                {
+                    let _ =
+                        s.core
+                            .modeman
+                            .leave(KeyMode::Insert, "editable element lost focus", true);
                 }
                 _ => return,
             }
@@ -188,8 +223,14 @@ mod tests {
     #[test]
     fn base64() {
         assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
-        assert_eq!(base64_decode("aGVsbG8gd29ybGQ="), Some(b"hello world".to_vec()));
-        assert_eq!(base64_decode("iVBORw0K\nGgo="), Some(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+        assert_eq!(
+            base64_decode("aGVsbG8gd29ybGQ="),
+            Some(b"hello world".to_vec())
+        );
+        assert_eq!(
+            base64_decode("iVBORw0K\nGgo="),
+            Some(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+        );
         assert_eq!(base64_decode("!!"), None);
         assert_eq!(mark_url("https://a/b#c"), "https://a/b");
     }

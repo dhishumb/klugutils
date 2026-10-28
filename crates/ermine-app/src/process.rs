@@ -69,7 +69,9 @@ pub fn start(spec: Spec) -> Result<u32, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("Error while spawning {what}: {e}"))?;
+    let mut child = c
+        .spawn()
+        .map_err(|e| format!("Error while spawning {what}: {e}"))?;
     let pid = child.id();
     let cmdline = std::iter::once(cmd.clone())
         .chain(args.iter().cloned())
@@ -85,8 +87,16 @@ pub fn start(spec: Spec) -> Result<u32, String> {
     let out_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let err_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let readers = [
-        (Box::new(stdout) as Box<dyn std::io::Read + Send>, out_buf.clone(), false),
-        (Box::new(stderr) as Box<dyn std::io::Read + Send>, err_buf.clone(), true),
+        (
+            Box::new(stdout) as Box<dyn std::io::Read + Send>,
+            out_buf.clone(),
+            false,
+        ),
+        (
+            Box::new(stderr) as Box<dyn std::io::Read + Send>,
+            err_buf.clone(),
+            true,
+        ),
     ]
     .into_iter()
     .map(|(reader, buf, is_err)| {
@@ -242,7 +252,7 @@ pub fn run_userscript(
             std::io::Error::last_os_error()
         ));
     }
-    let html_file = std::env::temp_dir().join(unique_name("ermine-userscript-html-")) ;
+    let html_file = std::env::temp_dir().join(unique_name("ermine-userscript-html-"));
     let text_file = std::env::temp_dir().join(unique_name("ermine-userscript-text-"));
     std::fs::write(&html_file, html).map_err(|e| format!("Error writing QUTE_HTML: {e}"))?;
     std::fs::write(&text_file, text).map_err(|e| format!("Error writing QUTE_TEXT: {e}"))?;

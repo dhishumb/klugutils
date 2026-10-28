@@ -120,7 +120,9 @@ impl Quickmarks {
         let before = self.marks.len();
         self.marks.retain(|(n, _)| n != name);
         if self.marks.len() == before {
-            Err(Error::DoesNotExist(format!("Quickmark '{name}' not found!")))
+            Err(Error::DoesNotExist(format!(
+                "Quickmark '{name}' not found!"
+            )))
         } else {
             Ok(())
         }

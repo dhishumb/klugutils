@@ -31,7 +31,10 @@ pub fn dirs() -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     vec![
         crate::ermine_dir().join("greasemonkey"),
-        home.join(".local").join("share").join("qutebrowser").join("greasemonkey"),
+        home.join(".local")
+            .join("share")
+            .join("qutebrowser")
+            .join("greasemonkey"),
     ]
 }
 
@@ -55,9 +58,13 @@ pub fn parse(source: &str) -> Script {
         if !in_header {
             continue;
         }
-        let Some(rest) = line.strip_prefix("//") else { continue };
+        let Some(rest) = line.strip_prefix("//") else {
+            continue;
+        };
         let rest = rest.trim();
-        let Some(rest) = rest.strip_prefix('@') else { continue };
+        let Some(rest) = rest.strip_prefix('@') else {
+            continue;
+        };
         let (key, value) = rest
             .split_once(char::is_whitespace)
             .map(|(k, v)| (k, v.trim()))
@@ -152,7 +159,9 @@ pub fn load_all() -> (Vec<Script>, Vec<String>) {
     let mut scripts = Vec::new();
     let mut warnings = Vec::new();
     for dir in dirs() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         let mut paths: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -189,7 +198,10 @@ fn inline_requires(script: &mut Script, dir: &Path, warnings: &mut Vec<String>) 
             dir.join("requires").join(req),
             PathBuf::from(crate::process::expand_user(req)),
         ];
-        match candidates.iter().find_map(|p| std::fs::read_to_string(p).ok()) {
+        match candidates
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())
+        {
             Some(text) => {
                 prefix.push_str(&text);
                 prefix.push('\n');
@@ -229,7 +241,10 @@ pub fn bundle(scripts: &[Script], version: &str) -> String {
         })
         .collect();
     RUNTIME_JS
-        .replace("__ERMINE_SCRIPTS__", &serde_json::to_string(&table).unwrap_or_default())
+        .replace(
+            "__ERMINE_SCRIPTS__",
+            &serde_json::to_string(&table).unwrap_or_default(),
+        )
         .replace("__ERMINE_VERSION__", version)
 }
 
@@ -259,7 +274,10 @@ mod tests {
         let s = parse("no header");
         assert_eq!(s.includes, vec!["^.*$"]);
         assert_eq!(s.run_at, "document-end");
-        assert_eq!(match_to_regex("<all_urls>"), "^(https?|ftp|file|ws|wss)://.*$");
+        assert_eq!(
+            match_to_regex("<all_urls>"),
+            "^(https?|ftp|file|ws|wss)://.*$"
+        );
         assert_eq!(match_to_regex("*://*/*"), "^(https?)://[^/]*/.*$");
         assert_eq!(glob_to_regex("http://a.b/*.php"), "^http://a\\.b/.*\\.php$");
     }

@@ -147,7 +147,10 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|h| !self.tabs.iter().any(|t| t.id == h.tab))
         {
-            let _ = self.core.modeman.leave(KeyMode::Hint, "window changed", true);
+            let _ = self
+                .core
+                .modeman
+                .leave(KeyMode::Hint, "window changed", true);
             self.process_mode_events();
         }
         tracing::debug!(win = self.win_id, "window activated");

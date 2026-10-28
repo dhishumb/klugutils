@@ -11,7 +11,10 @@ static LINES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
 /// The retained log lines, oldest first.
 pub fn lines() -> Vec<String> {
-    LINES.lock().map(|l| l.iter().cloned().collect()).unwrap_or_default()
+    LINES
+        .lock()
+        .map(|l| l.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Default)]

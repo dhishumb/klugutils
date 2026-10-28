@@ -16,7 +16,10 @@ impl Shell {
         if global {
             for info in seq.keys() {
                 let ev = ermine_core::keys::KeyEvent::new(info.key, info.modifiers, key_text(info));
-                let _ = self.core.modeman.handle_keypress(&ev, false, Instant::now());
+                let _ = self
+                    .core
+                    .modeman
+                    .handle_keypress(&ev, false, Instant::now());
                 self.process_mode_events();
             }
             return;
@@ -100,7 +103,9 @@ impl Shell {
                 }
             }) as Box<dyn FnOnce(&mut Shell, bool) + Send>
         });
-        if let Err(e) = crate::process::edit_text(command, &text, Some(text.len()), true, on_update, on_done) {
+        if let Err(e) =
+            crate::process::edit_text(command, &text, Some(text.len()), true, on_update, on_done)
+        {
             self.error(e);
         }
     }
@@ -112,13 +117,18 @@ impl Shell {
         if let Some((reg, cmds)) = self.macro_recording.take() {
             let n = cmds.len();
             self.macros.insert(reg.clone(), cmds);
-            return self.info(format!("Macro '{reg}' recorded ({n} command{})", if n == 1 { "" } else { "s" }));
+            return self.info(format!(
+                "Macro '{reg}' recorded ({n} command{})",
+                if n == 1 { "" } else { "s" }
+            ));
         }
         match register {
             Some(r) => self.macro_start(r),
             None => {
                 // The next key names the register (`record_macro` mode, like qutebrowser).
-                self.core.modeman.enter(KeyMode::RecordMacro, "macro-record", true);
+                self.core
+                    .modeman
+                    .enter(KeyMode::RecordMacro, "macro-record", true);
                 self.process_mode_events();
             }
         }
@@ -135,7 +145,9 @@ impl Shell {
             Some(r) => self.macro_replay(r, count.unwrap_or(1)),
             None => {
                 self.macro_pending_count = count;
-                self.core.modeman.enter(KeyMode::RunMacro, "macro-run", true);
+                self.core
+                    .modeman
+                    .enter(KeyMode::RunMacro, "macro-run", true);
                 self.process_mode_events();
             }
         }
@@ -168,10 +180,22 @@ impl Shell {
     /// `click-element FILTER [VALUE] [--target normal|tab|tab-bg|window] [--force-event]`:
     /// find the element (`id`, `css`, `position` (`x,y`), `focused`), then click it with
     /// a synthesized mouse click so links open with user activation.
-    pub(super) fn cmd_click_element(&mut self, filter: &str, value: Option<&str>, target: &str, force_event: bool) {
+    pub(super) fn cmd_click_element(
+        &mut self,
+        filter: &str,
+        value: Option<&str>,
+        target: &str,
+        force_event: bool,
+    ) {
         let finder = match (filter, value) {
-            ("id", Some(v)) => format!("document.getElementById({})", serde_json::to_string(v).unwrap_or_default()),
-            ("css", Some(v)) => format!("document.querySelector({})", serde_json::to_string(v).unwrap_or_default()),
+            ("id", Some(v)) => format!(
+                "document.getElementById({})",
+                serde_json::to_string(v).unwrap_or_default()
+            ),
+            ("css", Some(v)) => format!(
+                "document.querySelector({})",
+                serde_json::to_string(v).unwrap_or_default()
+            ),
             ("position", Some(v)) => {
                 let Some((x, y)) = v.split_once(',') else {
                     return self.error("click-element position: expected x,y".into());
@@ -179,7 +203,11 @@ impl Shell {
                 format!("document.elementFromPoint({}, {})", x.trim(), y.trim())
             }
             ("focused", _) => "document.activeElement".to_string(),
-            (other, _) => return self.error(format!("click-element: unknown filter {other} (id, css, position, focused)")),
+            (other, _) => {
+                return self.error(format!(
+                    "click-element: unknown filter {other} (id, css, position, focused)"
+                ));
+            }
         };
         let code = format!(
             "(function(){{var el={finder};if(!el)return null;\
@@ -188,8 +216,8 @@ impl Shell {
              return [r.left+r.width/2, r.top+r.height/2];}})()"
         );
         let modifiers: u32 = match target {
-            "tab" | "tab-bg" => 1 << 2,  // Ctrl: opens in a new tab (foreground via popup handling)
-            "window" => 1 << 1,          // Shift: new window
+            "tab" | "tab-bg" => 1 << 2, // Ctrl: opens in a new tab (foreground via popup handling)
+            "window" => 1 << 1,         // Shift: new window
             _ => 0,
         };
         self.eval_js_result(&code, move |s, result| match result {
@@ -274,12 +302,18 @@ impl Shell {
         if command.is_empty() {
             return self.error("cmd-later: command required".into());
         }
-        self.delayed.push((Instant::now() + Duration::from_millis(ms), command.to_string()));
+        self.delayed.push((
+            Instant::now() + Duration::from_millis(ms),
+            command.to_string(),
+        ));
     }
 
     /// `config-clear [--save]`: drop every runtime override (and the saved ones with --save).
     pub(super) fn cmd_config_clear(&mut self, save: bool) {
-        let names: Vec<&str> = ermine_core::settings::SETTINGS.iter().map(|s| s.name).collect();
+        let names: Vec<&str> = ermine_core::settings::SETTINGS
+            .iter()
+            .map(|s| s.name)
+            .collect();
         for name in &names {
             self.core.config.unset(name, None, Scope::Temp);
             if save {
@@ -287,7 +321,14 @@ impl Shell {
             }
         }
         self.after_config_change(!save);
-        self.info(if save { "Config reset (autoconfig.toml cleared)" } else { "Runtime config overrides dropped" }.into());
+        self.info(
+            if save {
+                "Config reset (autoconfig.toml cleared)"
+            } else {
+                "Runtime config overrides dropped"
+            }
+            .into(),
+        );
     }
 
     // --- robustness --------------------------------------------------------------------------
@@ -298,7 +339,10 @@ impl Shell {
             return;
         };
         let title = self.tabs[idx].title.clone();
-        self.error(format!("Renderer process for tab {} ({title}) {status}; reloading", idx + 1));
+        self.error(format!(
+            "Renderer process for tab {} ({title}) {status}; reloading",
+            idx + 1
+        ));
         self.tabs[idx].browser.reload();
     }
 
@@ -308,7 +352,8 @@ impl Shell {
         if !self.core.config.get_bool("auto_save.session") || self.quitting {
             return;
         }
-        let interval = Duration::from_millis(self.core.config.get_int("auto_save.interval").max(1000) as u64);
+        let interval =
+            Duration::from_millis(self.core.config.get_int("auto_save.interval").max(1000) as u64);
         if now.duration_since(self.last_autosave) < interval {
             return;
         }
@@ -328,7 +373,8 @@ impl Shell {
         if !self.core.config.get_bool("auto_save.session") || self.quitting {
             return None;
         }
-        let interval = Duration::from_millis(self.core.config.get_int("auto_save.interval").max(1000) as u64);
+        let interval =
+            Duration::from_millis(self.core.config.get_int("auto_save.interval").max(1000) as u64);
         Some(self.last_autosave + interval)
     }
 }
@@ -351,7 +397,9 @@ fn dom_key(info: &ermine_core::keys::KeyInfo, text: &str) -> (String, String) {
         Key::END => named("End"),
         Key::PAGE_UP => named("PageUp"),
         Key::PAGE_DOWN => named("PageDown"),
-        k if (Key::F1.0..=Key::F1.0 + 23).contains(&k.0) => named(&format!("F{}", k.0 - Key::F1.0 + 1)),
+        k if (Key::F1.0..=Key::F1.0 + 23).contains(&k.0) => {
+            named(&format!("F{}", k.0 - Key::F1.0 + 1))
+        }
         k if k.is_printable() => {
             let c = char::from_u32(k.0).unwrap_or(' ');
             let code = if c.is_ascii_alphabetic() {

@@ -51,11 +51,8 @@ impl Page {
 pub fn register() {
     for scheme in SCHEMES {
         let mut factory = ErmineSchemeFactory::new();
-        if register_scheme_handler_factory(
-            Some(&CefString::from(scheme)),
-            None,
-            Some(&mut factory),
-        ) == 0
+        if register_scheme_handler_factory(Some(&CefString::from(scheme)), None, Some(&mut factory))
+            == 0
         {
             tracing::error!("registering the {scheme}:// scheme handler failed");
         }

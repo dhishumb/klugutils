@@ -68,7 +68,10 @@ fn main() {
         usage_error("nothing to do");
     };
     if what == "socket" {
-        println!("{}", socket.unwrap_or_else(ermine_rpc::socket_path).display());
+        println!(
+            "{}",
+            socket.unwrap_or_else(ermine_rpc::socket_path).display()
+        );
         return;
     }
     let path = socket.unwrap_or_else(ermine_rpc::socket_path);
@@ -127,7 +130,10 @@ fn print(raw: bool, v: &Value) {
         match v {
             Value::String(s) => println!("{s}"),
             Value::Null => {}
-            other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
+            other => println!(
+                "{}",
+                serde_json::to_string_pretty(other).unwrap_or_default()
+            ),
         }
     }
 }
@@ -159,7 +165,12 @@ fn print_tab(t: &Value) {
     );
 }
 
-fn dispatch(client: &mut Client, what: &str, rest: &[String], raw: bool) -> Result<(), ClientError> {
+fn dispatch(
+    client: &mut Client,
+    what: &str,
+    rest: &[String],
+    raw: bool,
+) -> Result<(), ClientError> {
     match what {
         _ if what.starts_with(':') => {
             let mut parts = vec![what[1..].to_string()];
@@ -248,7 +259,10 @@ fn dispatch(client: &mut Client, what: &str, rest: &[String], raw: bool) -> Resu
                 usage_error("set needs a setting name and a value");
             };
             let temp = rest.iter().any(|a| a == "-t");
-            let v = client.call("config.set", json!({"name": name, "value": value, "temp": temp}))?;
+            let v = client.call(
+                "config.set",
+                json!({"name": name, "value": value, "temp": temp}),
+            )?;
             if raw {
                 print(raw, &v);
             } else {
@@ -263,8 +277,15 @@ fn dispatch(client: &mut Client, what: &str, rest: &[String], raw: bool) -> Resu
             } else {
                 "info"
             };
-            let text: Vec<&str> = rest.iter().filter(|a| *a != "-e" && *a != "-w").map(String::as_str).collect();
-            let v = client.call("message.show", json!({"text": text.join(" "), "level": level}))?;
+            let text: Vec<&str> = rest
+                .iter()
+                .filter(|a| *a != "-e" && *a != "-w")
+                .map(String::as_str)
+                .collect();
+            let v = client.call(
+                "message.show",
+                json!({"text": text.join(" "), "level": level}),
+            )?;
             if raw {
                 print(raw, &v);
             }
@@ -287,11 +308,20 @@ fn dispatch(client: &mut Client, what: &str, rest: &[String], raw: bool) -> Resu
                 match client.next_message()? {
                     Message::Request(r) => {
                         if raw {
-                            println!("{}", serde_json::to_string(&r.params.unwrap_or(Value::Null)).unwrap_or_default());
+                            println!(
+                                "{}",
+                                serde_json::to_string(&r.params.unwrap_or(Value::Null))
+                                    .unwrap_or_default()
+                            );
                         } else {
                             let p = r.params.unwrap_or(Value::Null);
                             let t = p.get("type").and_then(|v| v.as_str()).unwrap_or(&r.method);
-                            println!("{t} {}", p.get("data").map(|d| serde_json::to_string(d).unwrap_or_default()).unwrap_or_default());
+                            println!(
+                                "{t} {}",
+                                p.get("data")
+                                    .map(|d| serde_json::to_string(d).unwrap_or_default())
+                                    .unwrap_or_default()
+                            );
                         }
                     }
                     Message::Response(_) => {}
@@ -303,7 +333,8 @@ fn dispatch(client: &mut Client, what: &str, rest: &[String], raw: bool) -> Resu
                 usage_error("call needs a method");
             };
             let params: Value = match rest.get(1) {
-                Some(p) => serde_json::from_str(p).unwrap_or_else(|e| usage_error(&format!("bad JSON params: {e}"))),
+                Some(p) => serde_json::from_str(p)
+                    .unwrap_or_else(|e| usage_error(&format!("bad JSON params: {e}"))),
                 None => json!({}),
             };
             let v = client.call(method, params)?;
@@ -329,9 +360,15 @@ fn dispatch(client: &mut Client, what: &str, rest: &[String], raw: bool) -> Resu
             if all.iter().any(|a| a.starts_with('-')) {
                 usage_error(&format!("unknown command {what}"));
             }
-            let (commands, urls): (Vec<String>, Vec<String>) = all.into_iter().partition(|a| a.starts_with(':'));
-            let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-            let v = client.call("instance.open", json!({"urls": urls, "commands": commands, "cwd": cwd}))?;
+            let (commands, urls): (Vec<String>, Vec<String>) =
+                all.into_iter().partition(|a| a.starts_with(':'));
+            let cwd = std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let v = client.call(
+                "instance.open",
+                json!({"urls": urls, "commands": commands, "cwd": cwd}),
+            )?;
             if raw {
                 print(raw, &v);
             } else {

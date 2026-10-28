@@ -112,7 +112,12 @@ pub enum CertChoice {
 }
 
 /// `certs` are `(subject, issuer)` display names in the order Chromium offered them.
-pub fn choose_cert(policy: &CertPolicy, host: &str, port: i32, certs: &[(String, String)]) -> CertChoice {
+pub fn choose_cert(
+    policy: &CertPolicy,
+    host: &str,
+    port: i32,
+    certs: &[(String, String)],
+) -> CertChoice {
     if certs.is_empty() {
         return CertChoice::None;
     }
@@ -124,8 +129,13 @@ pub fn choose_cert(policy: &CertPolicy, host: &str, port: i32, certs: &[(String,
             continue;
         }
         let hit = certs.iter().position(|(subject, issuer)| {
-            rule.subject.as_ref().is_none_or(|s| subject.contains(s.as_str()))
-                && rule.issuer.as_ref().is_none_or(|i| issuer.contains(i.as_str()))
+            rule.subject
+                .as_ref()
+                .is_none_or(|s| subject.contains(s.as_str()))
+                && rule
+                    .issuer
+                    .as_ref()
+                    .is_none_or(|i| issuer.contains(i.as_str()))
         });
         if let Some(i) = hit {
             return CertChoice::Pick(i);
@@ -149,7 +159,7 @@ static STATE: RwLock<Option<State>> = RwLock::new(None);
 
 /// Refresh the policy from the config (called from `Core::apply_config`).
 pub fn sync(config: &Config) {
-    let netrc_enabled = config.get_bool("auth.netrc");
+    let netrc_enabled = config.get_bool("auth.netrc.enabled");
     let netrc = if netrc_enabled {
         let path = match config.get("content.netrc_file") {
             Value::Str(p) if !p.is_empty() => crate::process::expand_user(&p),
@@ -174,8 +184,14 @@ pub fn sync(config: &Config) {
             match UrlPattern::parse(pattern) {
                 Ok(pattern) => rules.push(CertRule {
                     pattern,
-                    issuer: item.get("issuer").and_then(|v| v.as_str()).map(str::to_string),
-                    subject: item.get("subject").and_then(|v| v.as_str()).map(str::to_string),
+                    issuer: item
+                        .get("issuer")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    subject: item
+                        .get("subject")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                 }),
                 Err(e) => tracing::warn!("auth.client_cert.rules: {pattern:?}: {e}"),
             }
@@ -224,8 +240,14 @@ mod tests {
              macdef init\nls\n",
         );
         assert_eq!(e.len(), 3);
-        assert_eq!(lookup_netrc(&e, "CORP.example.com"), Some(("alice".into(), "s3cret".into())));
-        assert_eq!(lookup_netrc(&e, "nowhere"), Some(("guest".into(), "guest".into())));
+        assert_eq!(
+            lookup_netrc(&e, "CORP.example.com"),
+            Some(("alice".into(), "s3cret".into()))
+        );
+        assert_eq!(
+            lookup_netrc(&e, "nowhere"),
+            Some(("guest".into(), "guest".into()))
+        );
         assert_eq!(lookup_netrc(&e[..2], "nowhere"), None);
         assert!(parse_netrc("").is_empty());
     }
@@ -250,15 +272,26 @@ mod tests {
             ("CN=alice".to_string(), "Corp CA".to_string()),
             ("CN=bob".to_string(), "Other CA".to_string()),
         ];
-        let p = policy(Select::Ask, vec![("https://*.corp.example.com/*", None, Some("Other"))]);
-        assert_eq!(choose_cert(&p, "login.corp.example.com", 443, &certs), CertChoice::Pick(1));
-        assert_eq!(choose_cert(&p, "elsewhere.net", 443, &certs), CertChoice::Ask);
-        assert_eq!(choose_cert(&p, "elsewhere.net", 443, &certs[..1]), CertChoice::Pick(0));
+        let p = policy(
+            Select::Ask,
+            vec![("https://*.corp.example.com/*", None, Some("Other"))],
+        );
+        assert_eq!(
+            choose_cert(&p, "login.corp.example.com", 443, &certs),
+            CertChoice::Pick(1)
+        );
+        assert_eq!(
+            choose_cert(&p, "elsewhere.net", 443, &certs),
+            CertChoice::Ask
+        );
+        assert_eq!(
+            choose_cert(&p, "elsewhere.net", 443, &certs[..1]),
+            CertChoice::Pick(0)
+        );
         assert_eq!(choose_cert(&p, "elsewhere.net", 443, &[]), CertChoice::None);
         let p = policy(Select::Never, vec![]);
         assert_eq!(choose_cert(&p, "x", 443, &certs), CertChoice::None);
         let p = policy(Select::Auto, vec![("https://x/*", Some("nobody"), None)]);
         assert_eq!(choose_cert(&p, "x", 443, &certs), CertChoice::Pick(0));
     }
-
 }

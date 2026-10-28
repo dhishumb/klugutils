@@ -62,7 +62,14 @@ pub fn attempts() -> Vec<Attempt> {
 }
 
 fn record(host: &str, outcome: String, headers: Vec<String>) {
-    tracing::info!("entra: {host}: {outcome}{}", if headers.is_empty() { String::new() } else { format!(" [{}]", headers.join(", ")) });
+    tracing::info!(
+        "entra: {host}: {outcome}{}",
+        if headers.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", headers.join(", "))
+        }
+    );
     let mut a = ATTEMPTS.lock().unwrap();
     a.push_front(Attempt {
         when: crate::history::now(),
@@ -110,7 +117,9 @@ mod platform {
     use super::*;
     use objc2::rc::Retained;
     use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-    use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2::{
+        AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    };
     use objc2_authentication_services::{
         ASAuthorization, ASAuthorizationController, ASAuthorizationControllerDelegate,
         ASAuthorizationRequest, ASAuthorizationSingleSignOnCredential,
@@ -145,7 +154,15 @@ mod platform {
                 match headers {
                     Ok(h) => {
                         let names: Vec<String> = h.iter().map(|(n, _)| n.clone()).collect();
-                        record(&host, if h.is_empty() { "extension answered with no headers".into() } else { "headers attached".into() }, names);
+                        record(
+                            &host,
+                            if h.is_empty() {
+                                "extension answered with no headers".into()
+                            } else {
+                                "headers attached".into()
+                            },
+                            names,
+                        );
                         done(h);
                     }
                     Err(e) => {
@@ -188,12 +205,16 @@ mod platform {
     }
 
     fn finish_controller(delegate: &SsoDelegate) {
-        LIVE.with(|l| l.borrow_mut().retain(|(d, _)| !std::ptr::eq(&**d, delegate)));
+        LIVE.with(|l| {
+            l.borrow_mut()
+                .retain(|(d, _)| !std::ptr::eq(&**d, delegate))
+        });
     }
 
     unsafe fn headers_from(auth: &ASAuthorization) -> Result<Vec<(String, String)>, String> {
-        let credential: Retained<ProtocolObject<dyn objc2_authentication_services::ASAuthorizationCredential>> =
-            unsafe { auth.credential() };
+        let credential: Retained<
+            ProtocolObject<dyn objc2_authentication_services::ASAuthorizationCredential>,
+        > = unsafe { auth.credential() };
         let sso = credential
             .downcast::<ASAuthorizationSingleSignOnCredential>()
             .map_err(|_| "credential is not a single sign-on credential")?;
@@ -202,7 +223,10 @@ mod platform {
         let fields = response.allHeaderFields();
         let keys = fields.allKeys();
         for key in keys.iter() {
-            let name = key.downcast_ref::<NSString>().map(|k| k.to_string()).unwrap_or_default();
+            let name = key
+                .downcast_ref::<NSString>()
+                .map(|k| k.to_string())
+                .unwrap_or_default();
             if name.eq_ignore_ascii_case("sso_cookies") {
                 let value = fields
                     .objectForKey(&key)
@@ -217,10 +241,13 @@ mod platform {
 
     /// Whether an SSO extension is registered for `host` (main thread).
     pub fn can_perform(host: &str) -> bool {
-        let Some(url) = NSURL::URLWithString(&NSString::from_str(&format!("https://{host}/"))) else {
+        let Some(url) = NSURL::URLWithString(&NSString::from_str(&format!("https://{host}/")))
+        else {
             return false;
         };
-        let provider = unsafe { ASAuthorizationSingleSignOnProvider::authorizationProviderWithIdentityProviderURL(&url) };
+        let provider = unsafe {
+            ASAuthorizationSingleSignOnProvider::authorizationProviderWithIdentityProviderURL(&url)
+        };
         unsafe { provider.canPerformAuthorization() }
     }
 
@@ -231,13 +258,19 @@ mod platform {
             done(Vec::new());
             return;
         };
-        let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-        let Some(idp) = NSURL::URLWithString(&NSString::from_str(&format!("https://{host}/"))) else {
+        let host = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        let Some(idp) = NSURL::URLWithString(&NSString::from_str(&format!("https://{host}/")))
+        else {
             record(&host, "bad URL".into(), Vec::new());
             done(Vec::new());
             return;
         };
-        let provider = unsafe { ASAuthorizationSingleSignOnProvider::authorizationProviderWithIdentityProviderURL(&idp) };
+        let provider = unsafe {
+            ASAuthorizationSingleSignOnProvider::authorizationProviderWithIdentityProviderURL(&idp)
+        };
         let can = unsafe { provider.canPerformAuthorization() };
         tracing::info!("entra: {host}: canPerformAuthorization = {can}");
         if !can {
@@ -247,7 +280,10 @@ mod platform {
         }
         let request = unsafe { provider.createRequest() };
         let item = |n: &str, v: &str| {
-            NSURLQueryItem::queryItemWithName_value(&NSString::from_str(n), Some(&NSString::from_str(v)))
+            NSURLQueryItem::queryItemWithName_value(
+                &NSString::from_str(n),
+                Some(&NSString::from_str(v)),
+            )
         };
         let options = NSArray::from_retained_slice(&[
             item("sso_url", &url),
@@ -261,10 +297,14 @@ mod platform {
         }
         let pending: Pending = Arc::new(Mutex::new(Some((host.clone(), done))));
         let delegate = SsoDelegate::new(mtm, pending.clone());
-        let base: Retained<ASAuthorizationRequest> = Retained::into_super(Retained::into_super(request));
+        let base: Retained<ASAuthorizationRequest> =
+            Retained::into_super(Retained::into_super(request));
         let requests = NSArray::from_retained_slice(&[base]);
         let controller = unsafe {
-            ASAuthorizationController::initWithAuthorizationRequests(ASAuthorizationController::alloc(), &requests)
+            ASAuthorizationController::initWithAuthorizationRequests(
+                ASAuthorizationController::alloc(),
+                &requests,
+            )
         };
         unsafe {
             controller.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -278,7 +318,11 @@ mod platform {
             // Finish on the main thread, where the request and callback belong.
             crate::shell::call_on_main(move |_s| {
                 if let Some((host, done)) = timeout.lock().unwrap().take() {
-                    record(&host, "extension did not answer within 5 s".into(), Vec::new());
+                    record(
+                        &host,
+                        "extension did not answer within 5 s".into(),
+                        Vec::new(),
+                    );
                     done(Vec::new());
                 }
             });
@@ -309,7 +353,13 @@ mod tests {
             r#"{"prt_headers":[{"header":"x-ms-RefreshTokenCredential","value":"abc"}],"device_headers":[{"name":"x-ms-DeviceCredential","value":"def"},{"header":"","value":"x"}]}"#,
         )
         .unwrap();
-        assert_eq!(h, vec![("x-ms-RefreshTokenCredential".into(), "abc".into()), ("x-ms-DeviceCredential".into(), "def".into())]);
+        assert_eq!(
+            h,
+            vec![
+                ("x-ms-RefreshTokenCredential".into(), "abc".into()),
+                ("x-ms-DeviceCredential".into(), "def".into())
+            ]
+        );
         assert!(parse_sso_cookies("{}").unwrap().is_empty());
         assert!(parse_sso_cookies("nope").is_err());
     }
@@ -317,11 +367,19 @@ mod tests {
     #[test]
     fn config() {
         let mut c = ermine_core::config::Config::new();
-        c.load_toml("[auth.entra]\nenabled = true\nauthorities = [\"Login.microsoftonline.com\"]\n", ermine_core::config::Scope::File).unwrap();
+        c.load_toml(
+            "[auth.entra]\nenabled = true\nauthorities = [\"Login.microsoftonline.com\"]\n",
+            ermine_core::config::Scope::File,
+        )
+        .unwrap();
         sync(&c);
         assert_eq!(wants("login.microsoftonline.com"), supported());
         assert!(!wants("example.com"));
-        c.load_toml("[auth.entra]\nenabled = false\n", ermine_core::config::Scope::Auto).unwrap();
+        c.load_toml(
+            "[auth.entra]\nenabled = false\n",
+            ermine_core::config::Scope::Auto,
+        )
+        .unwrap();
         sync(&c);
         assert!(!wants("login.microsoftonline.com"));
     }

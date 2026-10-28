@@ -116,7 +116,9 @@ pub fn should_block(url: &str, first_party: &str, request_type: &str) -> bool {
     if !s.config.enabled {
         return false;
     }
-    let Ok(parsed) = url::Url::parse(url) else { return false };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
     if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
         return false;
     }
@@ -165,7 +167,11 @@ pub fn parse_hosts(text: &str) -> HashSet<String> {
             continue;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        let hosts: &[&str] = if parts.len() == 1 { &parts } else { &parts[1..] };
+        let hosts: &[&str] = if parts.len() == 1 {
+            &parts
+        } else {
+            &parts[1..]
+        };
         for host in hosts {
             let host = host.trim_end_matches('.').to_ascii_lowercase();
             if host.is_empty() || SKIP.contains(&host.as_str()) {
@@ -183,7 +189,12 @@ pub fn load_caches(report: impl FnOnce(Result<(usize, bool), String>) + Send + '
         .name("adblock-load".into())
         .spawn(move || {
             let hosts = std::fs::read_to_string(hosts_cache())
-                .map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<HashSet<_>>())
+                .map(|t| {
+                    t.lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect::<HashSet<_>>()
+                })
                 .unwrap_or_default();
             let engine = std::fs::read(adblock_cache()).ok().and_then(|bytes| {
                 let mut engine = adblock::Engine::default();
@@ -230,7 +241,11 @@ pub fn rebuild(
             };
             let mut lines: Vec<&String> = hosts.iter().collect();
             lines.sort();
-            let text = lines.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
+            let text = lines
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             if let Err(e) = std::fs::write(hosts_cache(), text) {
                 return report(Err(format!("writing {}: {e}", hosts_cache().display())));
             }
@@ -305,12 +320,36 @@ mod tests {
             };
             s.hosts = ["ads.example.com".to_string()].into_iter().collect();
         }
-        assert!(should_block("https://ads.example.com/x.js", "https://site/", "script"));
-        assert!(should_block("https://cdn.ads.example.com/x.js", "https://site/", "script"));
-        assert!(!should_block("https://ok.ads.example.com/x.js", "https://site/", "script"));
-        assert!(!should_block("https://example.com/", "https://site/", "document"));
-        assert!(!should_block("data:text/plain,hi", "https://site/", "other"));
+        assert!(should_block(
+            "https://ads.example.com/x.js",
+            "https://site/",
+            "script"
+        ));
+        assert!(should_block(
+            "https://cdn.ads.example.com/x.js",
+            "https://site/",
+            "script"
+        ));
+        assert!(!should_block(
+            "https://ok.ads.example.com/x.js",
+            "https://site/",
+            "script"
+        ));
+        assert!(!should_block(
+            "https://example.com/",
+            "https://site/",
+            "document"
+        ));
+        assert!(!should_block(
+            "data:text/plain,hi",
+            "https://site/",
+            "other"
+        ));
         STATE.write().unwrap().config.enabled = false;
-        assert!(!should_block("https://ads.example.com/x.js", "https://site/", "script"));
+        assert!(!should_block(
+            "https://ads.example.com/x.js",
+            "https://site/",
+            "script"
+        ));
     }
 }

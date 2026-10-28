@@ -2,7 +2,7 @@
 //! by URL) and `:tab-count` (how many tabs per host) and serves them until the browser
 //! goes away. Run it from `startup = ["~/path/ermine-example-tabs"]` or by hand.
 
-use ermine_rpc::{Client, Message, Request, RpcError, Response};
+use ermine_rpc::{Client, Message, Request, Response, RpcError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -28,7 +28,10 @@ fn tab_sort(client: &mut Client, window: u64) -> Result<String, String> {
             .call("tab.focus", json!({"id": t["id"]}))
             .map_err(|e| e.to_string())?;
         client
-            .call("command.run", json!({"command": format!("tab-move {}", pos + 1)}))
+            .call(
+                "command.run",
+                json!({"command": format!("tab-move {}", pos + 1)}),
+            )
             .map_err(|e| e.to_string())?;
     }
     Ok(format!("sorted {} tabs by URL", list.len()))
@@ -38,11 +41,19 @@ fn tab_count(client: &mut Client) -> Result<String, String> {
     let mut hosts: BTreeMap<String, usize> = BTreeMap::new();
     for t in tabs(client).map_err(|e| e.to_string())? {
         let url = t["url"].as_str().unwrap_or("");
-        let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("");
+        let host = url
+            .split("://")
+            .nth(1)
+            .unwrap_or(url)
+            .split('/')
+            .next()
+            .unwrap_or("");
         *hosts.entry(host.to_string()).or_default() += 1;
     }
     let mut parts: Vec<String> = hosts.iter().map(|(h, n)| format!("{h}: {n}")).collect();
-    parts.sort_by_key(|p| std::cmp::Reverse(p.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok())));
+    parts.sort_by_key(|p| {
+        std::cmp::Reverse(p.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()))
+    });
     Ok(parts.join(", "))
 }
 
@@ -68,7 +79,13 @@ fn main() {
             Ok(m) => m,
             Err(_) => break,
         };
-        let Message::Request(Request { id: Some(id), method, params, .. }) = msg else {
+        let Message::Request(Request {
+            id: Some(id),
+            method,
+            params,
+            ..
+        }) = msg
+        else {
             continue;
         };
         if method != "command.invoke" {

@@ -17,8 +17,13 @@ Binaries must run from the bundle (CEF framework/resources live next to them). F
 CEF (~200 MB) and compiles its C++ wrapper with CMake + Ninja (`brew install ninja`; Arch: `pacman -S
 cmake ninja`). `cargo build -p ermine-app` alone is fine for compile checks.
 
-Linux headless testing: `Xvfb :99`, a window manager (`openbox`), and software rendering
-`WGPU_BACKEND=gl LIBGL_ALWAYS_SOFTWARE=1` (Vulkan/wgpu cannot present on Xvfb). Drive keys with
+Linux headless testing: `Xvfb :99` and a window manager (`openbox`, only for key/mouse tests).
+The chrome presents on both software paths: Mesa's Vulkan, lavapipe (Arch `vulkan-swrast`,
+Ubuntu `mesa-vulkan-drivers`; preferred when installed), and Mesa's GL (llvmpipe) on EGL's X11
+platform (`VK_DRIVER_FILES=/nonexistent` forces it). The GL path needs the display handle that
+`Gfx::new` passes to `InstanceDescriptor::new_with_display_handle`: without one wgpu takes EGL's
+surfaceless platform, which cannot present (`adapter: NotFound`; seen in ubuntu:24.04 without
+lavapipe). `WGPU_BACKEND` is not read (no `_from_env` constructor). Drive keys with
 `xdotool`, screenshot with `import -window root` (ImageMagick). The Arch box `megabox` (SSH alias) has
 all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 
@@ -110,7 +115,7 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
   command-line switches (auth allowlists, proxy, colour scheme, session-cookie
   persistence); `src/cookies.rs` prunes session cookies outside
-  `content.cookies.persist_session` at startup and quit (a `CookieVisitor` on the IO thread).
+  `auth.cookies.persist_session` at startup and quit (a `CookieVisitor` on the IO thread).
 - `crates/ermine-app/src/shell/marks.rs` — scroll marks, `:screenshot` (DevTools
   `Page.captureScreenshot`), `:insert-text`, and the insert-mode signals from
   `src/js/insert.js` (console messages `__ermine:focus:click|auto|load` / `__ermine:blur`,
@@ -163,7 +168,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `auth:`, `docs:`, `release:`); the body says why. Commit and push only when asked.
 - License is GPL-3.0-or-later (ermine-core ports qutebrowser's GPL code), unlike the MIT
   siblings; do not relicense.
-- CI (`.github/workflows/ci.yml`) checks ermine-core only; the app needs CEF and a display.
+- CI (`.github/workflows/ci.yml`): job `core` (fmt, clippy, ermine-core tests) and job `app`
+  (after `core`): `cargo xtask bundle` on ubuntu-latest, then `tests/smoke.sh` (Xvfb +
+  ermine-cli over RPC, PASS/FAIL per check; `SMOKE_DISPLAY=:98` on megabox, where `:99` may
+  be taken). `docs/INTERFACES.md` is the 1.0 interface freeze: a change to anything it lists
+  needs a CHANGELOG `Upgrading` note, and a break needs a major bump.
 
 ## Hard-won rules
 
@@ -189,10 +198,19 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   reports the window unfocused (always the case on X11 while the web view holds focus).
 - Do not feed egui-winit's `repaint` response for `WindowEvent::RedrawRequested` back into
   `request_redraw`; it loops at 60 Hz. Do not request a redraw on every CEF work event either.
+- CEF location: without `CEF_PATH`, cef-dll-sys downloads and extracts CEF into its
+  `OUT_DIR` (`target/<profile>/build/cef-dll-sys-*/out/cef_<os>_<arch>`, 1.5 GB on Linux,
+  per profile and per build hash); with `CEF_PATH` set it uses
+  `$CEF_PATH/<cef version, e.g. 156.0.14>/cef_<os>_<arch>` (downloading there if missing),
+  which CI caches. `cef::build_util::linux::bundle` reads `CEF_PATH` again at run time, so
+  `cargo xtask bundle` needs it in its environment too. Linux builds no C++ wrapper (only
+  macOS/Windows run CMake). `tools/gen-settings.py` pipes through rustfmt so regenerating
+  `settings.rs` keeps `cargo fmt --check` green.
 - `TexturesDelta` must be drained (`set.drain()`, `free.drain()`) on every path, including early
   returns, or epaint panics on drop.
 - egui 0.37 has no default features: enable `default_fonts` or no text renders.
-- wgpu 30: `Instance::new(InstanceDescriptor::new_without_display_handle())`,
+- wgpu 30: `Instance::new(InstanceDescriptor::new_with_display_handle(Box::new(window)))`
+  (needed for GL on X11; `new_without_display_handle()` is the fallback in `Gfx::new`),
   `surface.get_current_texture()` returns `CurrentSurfaceTexture` (enum, not Result),
   `queue.present(frame)`.
 - macOS: a CEF browser parented into our NSView is always Alloy runtime style (verified).

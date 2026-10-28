@@ -5,6 +5,11 @@ per line. The browser is the server; `ermine-cli`, the SDKs and a second `ermine
 process are clients. The `ermine-rpc` crate holds the types, the socket rule and a
 blocking Rust client; the Python and Node SDKs replicate the same rule and method names.
 
+This is protocol version 1 (`protocol` in the `version` result, `PROTOCOL_VERSION` in
+`ermine-rpc` and both SDKs). Everything on this page is part of the interface Ermine keeps
+stable from 1.0.0; `docs/INTERFACES.md` says what may change within a version and how a
+breaking change is made.
+
 ## Socket
 
 1. `$ERMINE_RPC_SOCKET` if set, else
@@ -44,7 +49,7 @@ another window makes that window the active one.
 
 | Method | Params | Result |
 |---|---|---|
-| `version` | | `{ermine, chromium, cef, protocol, socket}` |
+| `version` | | `{ermine, chromium, cef, protocol, socket}`; `chromium` is the full version (`156.0.8078.48`) |
 | `command.run` | `command` (the line as typed after `:`), `count?` | `{messages: [{level, text}]}`; error `-32000` with the same `data` when the command reported an error |
 | `instance.open` | `urls: []`, `commands: []`, `cwd?`, `target?` | what a second `ermine URL...` does: opens per `new_instance_open_target` (`tab`, `tab-bg`, `tab-silent`, `tab-bg-silent`, `window`, `private-window`), relative file paths against `cwd`, raises the window unless silent, runs the `:commands`; `{messages}` |
 | `config.get` | `name`, `url?` (apply per-site overrides for this URL) | `{name, value}` |

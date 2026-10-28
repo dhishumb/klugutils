@@ -20,8 +20,8 @@ use ermine_core::urlmatch::UrlPattern;
 
 use crate::history::History;
 use crate::session::{self, Session, SessionTab};
-use ermine_core::hints::WordHinter;
 use downloads::{DlUpdate, Download};
+use ermine_core::hints::WordHinter;
 use hints::Hinting;
 use urlmarks::Urlmarks;
 
@@ -31,14 +31,13 @@ mod extra;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod marks;
-mod tiles;
 pub mod pages;
+mod rpc;
 mod scripts;
 mod spawn;
+mod tiles;
 mod urlmarks;
-mod rpc;
 mod windows;
-use windows::{PendingWindow, WindowSlot};
 use std::collections::VecDeque;
 use std::{
     cell::RefCell,
@@ -46,6 +45,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use windows::{PendingWindow, WindowSlot};
 use winit::{
     application::ApplicationHandler,
     event::{ElementState, StartCause, WindowEvent},
@@ -222,7 +222,11 @@ fn after(event_loop: &ActiveEventLoop) {
     let pending = with_shell(|s| s.take_pending_windows()).unwrap_or_default();
     for p in pending {
         let attrs = Window::default_attributes()
-            .with_title(if p.private { "Ermine (private)" } else { "Ermine" })
+            .with_title(if p.private {
+                "Ermine (private)"
+            } else {
+                "Ermine"
+            })
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
         match event_loop.create_window(attrs) {
             Ok(window) => {
@@ -366,12 +370,12 @@ impl Core {
         crate::auth::sync(cfg);
         crate::entra::sync(cfg);
         crate::cookies::configure(
-            cfg.get_str_list("content.cookies.persist_session")
+            cfg.get_str_list("auth.cookies.persist_session")
                 .iter()
                 .filter_map(|p| match UrlPattern::parse(p) {
                     Ok(p) => Some(p),
                     Err(e) => {
-                        tracing::warn!("content.cookies.persist_session: {p}: {e}");
+                        tracing::warn!("auth.cookies.persist_session: {p}: {e}");
                         None
                     }
                 })
@@ -422,10 +426,22 @@ impl Core {
 /// qutebrowser commands Ermine does not implement yet: kept registered (so `:help` and
 /// the error message know them) but hidden from completion.
 const NOT_IMPLEMENTED: &[&str] = &[
-    "config-write-py", "debug-all-objects", "debug-cache-stats", "debug-clear-ssl-errors",
-    "debug-console", "debug-crash", "debug-dump-history", "debug-dump-page",
-    "debug-keytester", "debug-log-capacity", "debug-log-filter", "debug-pyeval",
-    "debug-set-fake-clipboard", "debug-trace", "debug-webaction", "devtools-focus",
+    "config-write-py",
+    "debug-all-objects",
+    "debug-cache-stats",
+    "debug-clear-ssl-errors",
+    "debug-console",
+    "debug-crash",
+    "debug-dump-history",
+    "debug-dump-page",
+    "debug-keytester",
+    "debug-log-capacity",
+    "debug-log-filter",
+    "debug-pyeval",
+    "debug-set-fake-clipboard",
+    "debug-trace",
+    "debug-webaction",
+    "devtools-focus",
     "process",
 ];
 
@@ -1033,14 +1049,23 @@ impl Shell {
             _ => 0.0,
         };
         let downloads = self.state.downloads_height as f64;
-        let top = TABBAR_H as f64 + if self.state.downloads_top { downloads } else { 0.0 };
+        let top = TABBAR_H as f64
+            + if self.state.downloads_top {
+                downloads
+            } else {
+                0.0
+            };
         Rect {
             x: 0,
             y: top as i32,
             width: size.width as i32,
             height: (size.height - top - STATUSBAR_H as f64 - completion - downloads
-                + if self.state.downloads_top { downloads } else { 0.0 })
-                .max(1.0) as i32,
+                + if self.state.downloads_top {
+                    downloads
+                } else {
+                    0.0
+                })
+            .max(1.0) as i32,
         }
     }
 
@@ -1560,7 +1585,11 @@ impl Shell {
     }
 
     fn quit(&mut self) {
-        tracing::debug!(tabs = self.tabs.len(), pid = std::process::id(), "quit requested");
+        tracing::debug!(
+            tabs = self.tabs.len(),
+            pid = std::process::id(),
+            "quit requested"
+        );
         if self.quitting {
             return;
         }
@@ -1686,7 +1715,10 @@ impl Shell {
                     ModeEvent::HintFilter(filter) => self.hint_filter(&filter),
                     ModeEvent::Entered(mode) => {
                         tracing::debug!("entered {mode}");
-                        self.rpc_emit("mode.entered", serde_json::json!({"mode": mode.to_string()}));
+                        self.rpc_emit(
+                            "mode.entered",
+                            serde_json::json!({"mode": mode.to_string()}),
+                        );
                         if mode == KeyMode::Command {
                             self.state.focus_cmdline = true;
                             self.focus_chrome();
@@ -1838,6 +1870,14 @@ impl Shell {
         self.request_redraw();
     }
 
+    /// Shown like an error, but a `command.run` that only warned still succeeds.
+    fn warning(&mut self, msg: String) {
+        tracing::warn!("{msg}");
+        self.message_shown("warning", &msg);
+        self.state.message = Some(msg);
+        self.request_redraw();
+    }
+
     fn info(&mut self, msg: String) {
         tracing::info!("{msg}");
         self.message_shown("info", &msg);
@@ -1855,7 +1895,12 @@ impl Shell {
     }
 
     fn execute(&mut self, inv: Invocation) {
-        if let Some(tag) = self.core.registry.get(&inv.name).and_then(|s| s.remote.clone()) {
+        if let Some(tag) = self
+            .core
+            .registry
+            .get(&inv.name)
+            .and_then(|s| s.remote.clone())
+        {
             return self.rpc_invoke_remote(&inv, &tag);
         }
         let args = &inv.args;
@@ -1971,14 +2016,21 @@ impl Shell {
                 self.yank_selection(args.flag("sel"), args.flag("quiet"))
             }
             "yank" => self.yank(args.pos(0).unwrap_or("url"), args.flag("quiet")),
-            "move-to-next-char" | "move-to-prev-char" | "move-to-next-word"
-            | "move-to-end-of-word" | "move-to-prev-word" | "move-to-next-line"
-            | "move-to-prev-line" | "move-to-start-of-line" | "move-to-end-of-line"
-            | "move-to-start-of-next-block" | "move-to-start-of-prev-block"
-            | "move-to-end-of-next-block" | "move-to-end-of-prev-block"
-            | "move-to-start-of-document" | "move-to-end-of-document" => {
-                self.cmd_move_to(&inv.name, n.max(1) as usize)
-            }
+            "move-to-next-char"
+            | "move-to-prev-char"
+            | "move-to-next-word"
+            | "move-to-end-of-word"
+            | "move-to-prev-word"
+            | "move-to-next-line"
+            | "move-to-prev-line"
+            | "move-to-start-of-line"
+            | "move-to-end-of-line"
+            | "move-to-start-of-next-block"
+            | "move-to-start-of-prev-block"
+            | "move-to-end-of-next-block"
+            | "move-to-end-of-prev-block"
+            | "move-to-start-of-document"
+            | "move-to-end-of-document" => self.cmd_move_to(&inv.name, n.max(1) as usize),
             "selection-toggle" | "selection-drop" | "selection-reverse" => {
                 self.cmd_selection(&inv.name, args.flag("line"))
             }
@@ -2445,8 +2497,13 @@ impl Shell {
             "prompt-fileselect-external" => {
                 self.error(format!("{}: not implemented yet", inv.name))
             }
-            "download" | "download-cancel" | "download-clear" | "download-delete"
-            | "download-open" | "download-remove" | "download-retry"
+            "download"
+            | "download-cancel"
+            | "download-clear"
+            | "download-delete"
+            | "download-open"
+            | "download-remove"
+            | "download-retry"
             | "prompt-open-download" => self.cmd_download(&inv),
             "session-save" => {
                 let name = match (args.pos(0), args.flag("current")) {
@@ -2575,7 +2632,12 @@ impl Shell {
                 let filter = args.pos(0).unwrap_or("").to_string();
                 let value = args.pos(1).map(str::to_string);
                 let target = args.value("target").unwrap_or("normal").to_string();
-                self.cmd_click_element(&filter, value.as_deref(), &target, args.flag("force-event"));
+                self.cmd_click_element(
+                    &filter,
+                    value.as_deref(),
+                    &target,
+                    args.flag("force-event"),
+                );
             }
             "save" => {
                 let what: Vec<String> = args.rest(0).to_vec();
@@ -3280,6 +3342,19 @@ impl Shell {
         let Some(option) = option else {
             return self.error("set: usage :set [-t] [-u pattern] option [value]".into());
         };
+        // A renamed setting (`config::DEPRECATED`) still works, with a warning.
+        let base = option.trim_end_matches(['?', '!']);
+        let renamed = ermine_core::config::deprecation(base).map(|w| {
+            let new = ermine_core::config::canonical(base);
+            (w, format!("{new}{}", &option[base.len()..]))
+        });
+        let option = match &renamed {
+            Some((warning, renamed)) => {
+                self.warning(warning.clone());
+                renamed.as_str()
+            }
+            None => option,
+        };
         let pattern = match self.parse_pattern(pattern) {
             Ok(p) => p,
             Err(e) => return self.error(e),
@@ -3373,9 +3448,11 @@ impl Shell {
         };
         let current = self.core.modeman.mode;
         let cfg = self.core.modeman.config();
-        let found = [current, KeyMode::Normal]
-            .iter()
-            .find_map(|m| cfg.bindings_for(m.name()).find(|(k, _)| **k == seq).map(|(_, c)| c.to_string()));
+        let found = [current, KeyMode::Normal].iter().find_map(|m| {
+            cfg.bindings_for(m.name())
+                .find(|(k, _)| **k == seq)
+                .map(|(_, c)| c.to_string())
+        });
         match found {
             Some(command) => self.run_command_line(&command, None),
             None => self.error(format!("{key} is not bound")),
@@ -4178,7 +4255,7 @@ wrap_request_handler! {
                 cb.cont(Some(&CefString::from(user)), Some(&CefString::from(pass)));
                 return 1;
             }
-            // auth.netrc: answer from the netrc file without asking.
+            // auth.netrc.enabled: answer from the netrc file without asking.
             if let Some((user, pass)) = crate::auth::netrc_credentials(&host) {
                 tracing::info!("auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> netrc as {user}");
                 cb.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(pass.as_str())));

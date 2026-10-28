@@ -117,6 +117,31 @@ pub fn spec(name: &str) -> Option<&'static SettingSpec> {
     SETTINGS.iter().find(|s| s.name == name)
 }
 
+/// Renamed settings, `(old, new)`. The old names keep working until 1.0.0 removes them:
+/// the file layer maps them with a warning (`load_toml`), and every `Config` accessor
+/// resolves them, so `:set`, `config.get`/`config.set` over RPC and readers agree.
+pub const DEPRECATED: &[(&str, &str)] = &[
+    ("auth.netrc", "auth.netrc.enabled"),
+    (
+        "content.cookies.persist_session",
+        "auth.cookies.persist_session",
+    ),
+];
+
+/// The current name of a setting: `name` itself, or what a deprecated name became.
+pub fn canonical(name: &str) -> &str {
+    DEPRECATED
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, new)| new)
+}
+
+/// The warning for a deprecated setting name, `None` for a current (or unknown) one.
+pub fn deprecation(name: &str) -> Option<String> {
+    let new = canonical(name);
+    (new != name).then(|| format!("{name} is now {new}; update config.toml"))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigError {
     NoSuchSetting(String),
@@ -172,6 +197,7 @@ impl Config {
 
     /// The effective global value (temp, then `:set`, then config.toml, then default).
     pub fn get(&self, name: &str) -> Value {
+        let name = canonical(name);
         self.temp
             .get(name)
             .or_else(|| self.auto.get(name))
@@ -183,6 +209,7 @@ impl Config {
 
     /// The value in effect for `url`: the last matching pattern override wins, else `get`.
     pub fn get_for(&self, name: &str, url: Option<&str>) -> Value {
+        let name = canonical(name);
         if let Some(url) = url.and_then(|u| url::Url::parse(u).ok()) {
             // Later patterns win within a layer; temp beats auto beats file.
             for scope in [Scope::Temp, Scope::Auto, Scope::File] {
@@ -201,6 +228,7 @@ impl Config {
 
     /// The value explicitly set for exactly this pattern (any layer), else the global value.
     pub fn get_pattern(&self, name: &str, pattern: &UrlPattern) -> Value {
+        let name = canonical(name);
         for scope in [Scope::Temp, Scope::Auto, Scope::File] {
             for (pat, sc, values) in self.patterns.iter().rev() {
                 if *sc == scope
@@ -247,6 +275,7 @@ impl Config {
 
     /// Whether a non-default value is set anywhere (global or pattern).
     pub fn is_customized(&self, name: &str) -> bool {
+        let name = canonical(name);
         self.file.contains_key(name)
             || self.auto.contains_key(name)
             || self.temp.contains_key(name)
@@ -262,6 +291,7 @@ impl Config {
         pattern: Option<&UrlPattern>,
         scope: Scope,
     ) -> Result<(), ConfigError> {
+        let name = canonical(name);
         let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
         // TOML has no null; `persistent_toml` writes qutebrowser's None as the string "null".
         let value = match value {
@@ -317,6 +347,7 @@ impl Config {
         pattern: Option<&UrlPattern>,
         scope: Scope,
     ) -> Result<Value, ConfigError> {
+        let name = canonical(name);
         let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
         let value = parse_value(spec, text).map_err(|msg| ConfigError::Invalid {
             name: name.into(),
@@ -330,6 +361,7 @@ impl Config {
     /// applies again; config.toml values themselves are never touched (edit the file).
     /// With `Scope::Temp` only the temporary override goes.
     pub fn unset(&mut self, name: &str, pattern: Option<&UrlPattern>, scope: Scope) -> bool {
+        let name = canonical(name);
         let mut removed = false;
         let scopes: &[Scope] = if scope == Scope::Temp {
             &[Scope::Temp]
@@ -364,6 +396,7 @@ impl Config {
         pattern: Option<&UrlPattern>,
         scope: Scope,
     ) -> Result<Value, ConfigError> {
+        let name = canonical(name);
         let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
         let parsed: Vec<Value> = values
             .iter()
@@ -625,7 +658,13 @@ fn flatten(
                 flatten(&format!("{prefix}.{k}"), v, out, warnings);
             }
         }
-        _ => warnings.push(format!("No option '{prefix}'")),
+        value => match deprecation(prefix) {
+            Some(w) => {
+                warnings.push(w);
+                out.push((canonical(prefix).to_string(), from_toml(&value)));
+            }
+            None => warnings.push(format!("No option '{prefix}'")),
+        },
     }
 }
 
@@ -1124,6 +1163,61 @@ match = "bad pattern with spaces"
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("bad pattern")));
         assert!(warnings.iter().any(|w| w.contains("No option 'nope'")));
+    }
+
+    #[test]
+    fn deprecated_names() {
+        // Every old name maps to an existing setting.
+        for (old, new) in DEPRECATED {
+            assert!(spec(old).is_none(), "{old} still exists");
+            assert!(spec(new).is_some(), "{new} is no setting");
+        }
+        let mut c = Config::new();
+        let warnings = c
+            .load_toml(
+                "\"auth.netrc\" = false\n[content.cookies]\naccept = \"all\"\n\
+                 persist_session = [\"*://*.okta.com/*\"]\n\
+                 [[pattern]]\nmatch = \"*://*.corp.example.com/*\"\n\
+                 \"auth.netrc\" = false\n",
+                Scope::File,
+            )
+            .unwrap();
+        assert_eq!(c.get("auth.netrc.enabled"), Value::Bool(false));
+        assert_eq!(
+            c.get_str_list("auth.cookies.persist_session"),
+            vec!["*://*.okta.com/*"]
+        );
+        assert_eq!(c.get("content.cookies.accept"), Value::Str("all".into()));
+        assert!(
+            warnings.contains(&"auth.netrc is now auth.netrc.enabled; update config.toml".into()),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.contains(
+                &"content.cookies.persist_session is now auth.cookies.persist_session; update config.toml"
+                    .into()
+            ),
+            "{warnings:?}"
+        );
+        // `[[pattern]]` with an old name: auth.netrc.enabled has no pattern support.
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("auth.netrc.enabled does not support URL patterns")),
+            "{warnings:?}"
+        );
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+
+        // `:set`/RPC with an old name resolve to the new one; autoconfig writes the new name.
+        c.set_str("auth.netrc", "true", None, Scope::Auto).unwrap();
+        assert_eq!(c.get("auth.netrc"), Value::Bool(true));
+        assert_eq!(c.get("auth.netrc.enabled"), Value::Bool(true));
+        let auto = c.persistent_toml();
+        assert!(auto.contains("\"auth.netrc.enabled\" = true"), "{auto}");
+        assert!(c.unset("auth.netrc", None, Scope::Auto));
+        assert_eq!(c.get("auth.netrc.enabled"), Value::Bool(false));
+        assert_eq!(deprecation("auth.netrc.enabled"), None);
+        assert_eq!(deprecation("nope"), None);
     }
 
     #[test]

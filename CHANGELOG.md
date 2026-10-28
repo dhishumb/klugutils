@@ -8,6 +8,69 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-10-28
+
+The interfaces are frozen for 1.0, and CI runs the real browser.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.24.0 &&
+./scripts/install.sh --upgrade` from source. Two settings were renamed: `auth.netrc` is now
+`auth.netrc.enabled` and `content.cookies.persist_session` is now
+`auth.cookies.persist_session`. The old names still work, with a warning at startup (and on
+`:set`), and are removed in 1.0.0: rename them in `config.toml` now (`[content.cookies]
+persist_session = [...]` becomes `[auth.cookies] persist_session = [...]`). `autoconfig.toml`
+takes the new names on the next `:set`. No command, binding or RPC method was renamed.
+
+### Added
+
+- **`docs/INTERFACES.md`: what Ermine keeps stable from 1.0.0.** The `~/.ermine` layout,
+  the `config.toml` syntax (`[bindings.<mode>]`, `[[pattern]]`, `startup`), qutebrowser's
+  354 settings plus Ermine's own (`tabs.layout`, `tabs.tile.*`, `auth.*`), the commands (qutebrowser's plus `tile-*` and `keys`),
+  RPC protocol version 1 with every method and event in `docs/RPC.md`, the SDK and
+  `ermine-cli` names, the command line and its environment variables. It also lists what
+  is not promised (page scripts, the `__ermine:` console signals, the log format, how the
+  chrome looks, the unimplemented commands) and how a breaking change is made: a major
+  version, an `Upgrading` note, and a protocol version bump for RPC. Until now any release
+  could rename anything; from 1.0.0 your config and scripts keep working across minors.
+- **Headless Linux CI.** A second job builds the Linux bundle and runs `tests/smoke.sh`:
+  the real browser under Xvfb, driven over RPC by `ermine-cli` (version and protocol, a
+  second tab, JavaScript on an `ermine://` page, a setting, the tile commands, a default
+  binding, the renamed settings under their old names, a clean `:quit`). It runs only after the core job passes and stays cheap: CEF
+  is cached on its own by version (`CEF_PATH`), the Rust build by rust-cache, and every
+  step is time-bounded. `tests/smoke.sh` runs locally too (`SMOKE_DISPLAY=:98` when `:99`
+  is taken).
+
+### Changed
+
+- **`auth.netrc` is now `auth.netrc.enabled`.** Every other `auth.*` switch is a table
+  with an `enabled` key (`auth.entra.enabled`); a bare `auth.netrc` boolean would have
+  blocked `[auth.netrc]` options after 1.0.
+- **`content.cookies.persist_session` is now `auth.cookies.persist_session`.** It is
+  Ermine's setting, not qutebrowser's, and belongs with the other sign-in settings; under
+  `content.*` it could also have collided with a future qutebrowser setting.
+- Both old names are deprecated aliases until 1.0.0: `config.toml` and `autoconfig.toml`
+  entries (dotted, nested or in `[[pattern]]`) apply to the new setting with a startup
+  warning (`auth.netrc is now auth.netrc.enabled; update config.toml`), `:set` accepts
+  them with the same warning (a warning, so a `command.run` still succeeds), and RPC
+  `config.get`/`config.set`/`config.unset` resolve them silently.
+- The Node SDK's `open()` takes `private: true` for a private window, like the RPC
+  parameter; `priv` still works.
+- The whole repository is formatted with `cargo fmt`, which the CI core job checks and had
+  been failing on. No behaviour change. `tools/gen-settings.py` now pipes its
+  output through rustfmt, so a regenerated `settings.rs` passes the check as is.
+
+### Fixed
+
+- The RPC `version` result and `ermine://version` showed Chromium as `156.0.0.0` (or just
+  `156`); they now give the full version, `156.0.8078.48`. The user agent keeps Chrome's
+  reduced `156.0.0.0`, as Chrome does.
+- Linux without a Vulkan driver (Xvfb without Mesa's lavapipe, for one) panicked at startup with
+  `adapter: NotFound`: the chrome's wgpu instance had no display handle, so its OpenGL
+  path chose EGL's surfaceless platform, which cannot show a window. Ermine now passes the
+  window's display handle, and OpenGL on X11 works (verified under Xvfb with Vulkan
+  disabled); the handle-less instance remains as a fallback. macOS is unchanged (Metal).
+
 ## [0.23.0] — 2026-10-28
 
 Pane keys the way plyterm has them.

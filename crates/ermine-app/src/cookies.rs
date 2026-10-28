@@ -1,6 +1,6 @@
 //! Session cookies across restarts. Chromium drops cookies without an expiry at quit; CEF
 //! can keep them (`persist_session_cookies`), but only for the whole profile. Ermine keeps
-//! them for `content.cookies.persist_session` (URL patterns: the identity provider and the
+//! them for `auth.cookies.persist_session` (URL patterns: the identity provider and the
 //! sites whose sign-in should survive a restart) and deletes the rest at quit and at
 //! startup, so a stray site never gains a permanent session.
 

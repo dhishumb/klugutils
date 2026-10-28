@@ -27,11 +27,15 @@ pub struct Responder {
 
 impl Responder {
     pub fn ok(self, result: Value) {
-        let _ = self.tx.send(ermine_rpc::line(&Response::ok(self.id, result)));
+        let _ = self
+            .tx
+            .send(ermine_rpc::line(&Response::ok(self.id, result)));
     }
 
     pub fn err(self, error: RpcError) {
-        let _ = self.tx.send(ermine_rpc::line(&Response::err(self.id, error)));
+        let _ = self
+            .tx
+            .send(ermine_rpc::line(&Response::err(self.id, error)));
     }
 
     pub fn conn(&self) -> u64 {

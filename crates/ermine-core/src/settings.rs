@@ -19,7 +19,8 @@ pub struct SettingSpec {
     pub desc: &'static str,
 }
 
-/// All settings: qutebrowser's in configdata.yml order, then Ermine's `auth.*`.
+/// All settings: qutebrowser's in configdata.yml order, then Ermine's own (`EXTRA` in
+/// tools/gen-settings.py: `auth.*`, `tabs.layout`, `tabs.tile.*`, ...).
 pub static SETTINGS: &[SettingSpec] = &[
     SettingSpec {
         name: "aliases",
@@ -4408,7 +4409,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         desc: "Entra ID authority hosts the device sign-in applies to (Firefox's list: the public cloud, sovereign clouds).",
     },
     SettingSpec {
-        name: "content.cookies.persist_session",
+        name: "auth.cookies.persist_session",
         ty: "List",
         elem: "UrlPattern",
         valid: &[],
@@ -4420,7 +4421,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         desc: "URL patterns whose session cookies (those without an expiry, which carry most sign-ins) are kept across restarts, e.g. `[\"*://*.okta.com/*\", \"*://login.microsoftonline.com/*\", \"*://jira.example.com/*\"]`. Session cookies of every other site are deleted at quit and at startup, as Chrome does. Empty: none are kept.",
     },
     SettingSpec {
-        name: "auth.netrc",
+        name: "auth.netrc.enabled",
         ty: "Bool",
         elem: "",
         valid: &[],
@@ -4679,17 +4680,6 @@ pub fn default_value(name: &str) -> Option<Value> {
         "zoom.levels" => Value::List(vec![Value::Str("25%".into()), Value::Str("33%".into()), Value::Str("50%".into()), Value::Str("67%".into()), Value::Str("75%".into()), Value::Str("90%".into()), Value::Str("100%".into()), Value::Str("110%".into()), Value::Str("125%".into()), Value::Str("150%".into()), Value::Str("175%".into()), Value::Str("200%".into()), Value::Str("250%".into()), Value::Str("300%".into()), Value::Str("400%".into()), Value::Str("500%".into())]),
         "zoom.mouse_divider" => Value::Int(512),
         "zoom.text_only" => Value::Bool(false),
-        "auth.kerberos.server_allowlist" => Value::List(vec![]),
-        "auth.kerberos.delegate_allowlist" => Value::List(vec![]),
-        "tabs.layout" => Value::Str("single".into()),
-        "tabs.tile.panes" => Value::Int(3),
-        "tabs.tile.ratio" => Value::Float(0.55),
-        "auth.entra.enabled" => Value::Bool(true),
-        "auth.entra.authorities" => Value::List(vec![Value::Str("login.microsoftonline.com".into()), Value::Str("login.microsoft.com".into()), Value::Str("sts.windows.net".into()), Value::Str("login.partner.microsoftonline.cn".into()), Value::Str("login.microsoftonline.de".into()), Value::Str("login.microsoftonline.us".into())]),
-        "content.cookies.persist_session" => Value::List(vec![]),
-        "auth.netrc" => Value::Bool(true),
-        "auth.client_cert.select" => Value::Str("ask".into()),
-        "auth.client_cert.rules" => Value::List(vec![]),
         "colors.completion.fg" => Value::List(vec![Value::Str("white".into()), Value::Str("white".into()), Value::Str("white".into())]),
         "colors.completion.odd.bg" => Value::Str("#444444".into()),
         "colors.completion.even.bg" => Value::Str("#333333".into()),
@@ -4826,6 +4816,17 @@ pub fn default_value(name: &str) -> Option<Value> {
         "bindings.commands" => Value::Dict(vec![]),
         "logging.level.ram" => Value::Str("debug".into()),
         "logging.level.console" => Value::Str("info".into()),
+        "auth.kerberos.server_allowlist" => Value::List(vec![]),
+        "auth.kerberos.delegate_allowlist" => Value::List(vec![]),
+        "tabs.layout" => Value::Str("single".into()),
+        "tabs.tile.panes" => Value::Int(3),
+        "tabs.tile.ratio" => Value::Float(0.55),
+        "auth.entra.enabled" => Value::Bool(true),
+        "auth.entra.authorities" => Value::List(vec![Value::Str("login.microsoftonline.com".into()), Value::Str("login.microsoft.com".into()), Value::Str("sts.windows.net".into()), Value::Str("login.partner.microsoftonline.cn".into()), Value::Str("login.microsoftonline.de".into()), Value::Str("login.microsoftonline.us".into())]),
+        "auth.cookies.persist_session" => Value::List(vec![]),
+        "auth.netrc.enabled" => Value::Bool(true),
+        "auth.client_cert.select" => Value::Str("ask".into()),
+        "auth.client_cert.rules" => Value::List(vec![]),
         _ => return None,
     })
 }

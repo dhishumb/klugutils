@@ -68,7 +68,17 @@ export class Ermine extends EventEmitter {
   run(command: string, count?: number): Promise<Message[]>;
   tabs(): Promise<Tab[]>;
   current(): Promise<Tab>;
-  open(url: string, opts?: { background?: boolean; related?: boolean; window?: boolean; priv?: boolean }): Promise<Tab | null>;
+  open(
+    url: string,
+    opts?: {
+      background?: boolean;
+      related?: boolean;
+      window?: boolean;
+      private?: boolean;
+      /** @deprecated use `private` */
+      priv?: boolean;
+    },
+  ): Promise<Tab | null>;
   closeTab(tab?: TabRef, force?: boolean): Promise<boolean>;
   focus(tab: TabRef): Promise<Tab>;
   eval(code: string, tab?: TabRef): Promise<any>;
