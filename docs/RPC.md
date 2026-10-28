@@ -38,14 +38,26 @@ accepted on the same socket and treated as `instance.open`.
 Error codes: the JSON-RPC ones (`-32700` parse, `-32600` invalid request, `-32601`
 unknown method, `-32602` invalid params, `-32603` internal) plus `-32000` a command
 reported an error (`data.messages` lists what it said), `-32001` the browser is still
-starting, `-32002` a prompt was dismissed, `-32003` no such tab or window.
+starting, `-32002` a prompt was dismissed, `-32003` no such tab, pane or window.
 
 ## Methods
 
-Tabs are identified by `id` (the Chromium browser id, stable for the tab's life, unique
-across windows) or `index` (1-based in the active window, negative counts from the end);
-a method that takes a tab and gets neither uses the current tab. Naming a tab by `id` in
-another window makes that window the active one.
+A window has tabs, and a tab has one or more panes, each showing one page (the pane
+model, `docs/INTERFACES.md`). Methods that act on "the page" act on the tab's focused
+pane unless they are given a `pane`.
+
+- A **tab** is named by `id`, its tab id (a counter starting at 1, unique across windows,
+  stable for the tab's life), or by `index` (1-based in the active window, negative counts
+  from the end). A method that takes a tab and gets neither uses the current tab. The
+  `pane.*` methods name the tab `tab` instead of `id`. Naming a tab by id in another window
+  makes that window the active one.
+- A **pane** is named by `pane`, its pane id (the Chromium browser id, unique across
+  windows, stable for the pane's life). Naming a pane in another window makes that window
+  the active one.
+- **Deprecated, removed in 1.0.0:** up to 0.28 a tab's `id` was its focused pane's browser
+  id. A pane id given where a tab id is expected still names the pane's tab, so scripts
+  written against 0.28 keep working for one release cycle. An id that is both a tab's and
+  a pane's means the tab. Use the tab's `id` from `tab.list`, or `pane` for a page.
 
 | Method | Params | Result |
 |---|---|---|
@@ -58,17 +70,23 @@ another window makes that window the active one.
 | `tab.list` | | `[tab]` for every window, active window first |
 | `tab.current` | | `tab` |
 | `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window) |
-| `tab.close` | tab, `force?` | `{closed}` |
+| `tab.close` | tab, `force?` | `{closed}`; every pane of the tab closes |
 | `tab.focus` | tab | `tab` (and raises its window) |
-| `js.eval` | `code`, tab | the value of the expression (DevTools `Runtime.evaluate`, by value); a thrown error is `-32603` |
-| `page.text` / `page.html` / `page.selection` | tab | string |
+| `js.eval` | `code`, tab, `pane?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value); a thrown error is `-32603` |
+| `page.text` / `page.html` / `page.selection` | tab, `pane?` | string, from `pane` or the tab's focused pane |
+| `pane.list` | `tab?` (or `index?`) | `[pane]` of that tab (default the current one), in layout order: masters, then the stack |
+| `pane.open` | `url?` (default `url.default_page`), `tab?` (or `index?`), `position?` (`stack` or `master`; default `panes.new_position`) | `pane`; it becomes its tab's focused pane, and the current tab stays current |
+| `pane.close` | `pane`, `force?` | `{closed}`; the last pane closes its tab (refused for a pinned tab without `force`) |
+| `pane.focus` | `pane` | `pane`; its tab becomes current and its window is raised |
+| `pane.move` | `pane`, `tab` (a tab id in the pane's window, or `"new"`; or `index`) | `tab` that received the pane, which becomes current, as `:pane-move` does; a tab left without panes closes; moving into its own tab, or `"new"` for a tab's only pane, is `-32602` |
+| `pane.layout` | `tab?` (or `index?`), `layout` (`tile`, `monocle` or `toggle`) | `tab` |
 | `message.show` | `text`, `level?` (`info`, `warning`, `error`) | `null` |
 | `prompt.ask` | `kind` (`yesno`, `text`, `alert`, `choice`), `title`, `default?`, `items?` (for `choice`) | `{answer}` once answered (`choice`: the index, plus `item`); `-32002` when dismissed |
 | `command.register` | `name`, `desc?`, `args?: [{name, kind?, short?, desc?, choices?}]` (`kind`: `positional` default, `optional`, `vararg`, `flag`, `option`), `count?`, `modes?`, `maxsplit?` | `{name}`; the command exists until the connection closes; built-in names are refused |
 | `command.unregister` | `name` | `{name}` |
 | `keys.bind` | `key`, `command` (a command line), `mode?` (`normal`) | `{key, mode, command}`; session-only, removed when the connection closes |
 | `keys.unbind` | `key`, `mode?` | `{key, mode}` |
-| `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event) | `null` |
+| `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event, `pane.*` every `pane.` event) | `null` |
 | `events.unsubscribe` | | `null` |
 | `window.list` | | `[{id, active, private, tabs, current}]` |
 | `bookmark.list` | `folder?` (only that folder and its subfolders) | `[bookmark]` in file order |
@@ -76,7 +94,12 @@ another window makes that window the active one.
 | `window.raise` | | `null` |
 | `quit` | | `null` |
 
-A `tab` is `{index, id, window, url, title, loading, pinned, current, private}`. A
+A `tab` is `{index, id, window, url, title, loading, pinned, current, private, name,
+layout, pane_count, panes}`: `url`, `title` and `loading` are its focused pane's, `name`
+is its `:tab-rename` name or `null`, `layout` is `tile` or `monocle`, and `panes` lists
+its panes as `pane` objects. A `pane` is `{id, tab, url, title, loading, focused, name}`:
+`id` is the pane id, `tab` its tab's id, `focused` whether it is the tab's focused pane and
+`name` its `:pane-rename` name or `null`. A
 `bookmark` is `{url, title, folder, added}`: `folder` `""` is the top level, `added` is
 RFC 3339 (`""` when unknown).
 
@@ -108,9 +131,13 @@ messages, stderr lines as errors, and a non-zero exit is reported.
 
 - Rust: the `ermine-rpc` crate (`Client::connect()?`, `call`, `run`, `next_message`).
 - Python: `sdks/python/ermine.py` (standard library only; `ermine.connect()`, decorators
-  `@e.command(...)`, `@e.on("tab.url")`, `e.bind(...)`, `e.wait()`).
+  `@e.command(...)`, `@e.on("tab.url")`, `e.bind(...)`, `e.wait()`; panes with
+  `e.panes()`, `e.pane_open()`, `e.pane_close()`, `e.pane_focus()`, `e.pane_move()`,
+  `e.pane_layout()`, and `pane=` on `eval`/`text`/`html`/`selection`).
 - Node: `sdks/node` (`await connect()`, `e.command(...)`, `e.on("tab.url", ...)`,
-  `await e.bind(...)`, `await e.wait()`).
+  `await e.bind(...)`, `await e.wait()`; panes with `e.panes()`, `e.paneOpen()`,
+  `e.paneClose()`, `e.paneFocus()`, `e.paneMove()`, `e.paneLayout()`, and `{pane}` on
+  `eval`/`text`/`html`/`selection`).
 
 Asynchronous methods (`js.eval`, `page.*`, `prompt.ask`) answer when the value arrives;
 other requests on the same connection are not blocked.
@@ -123,10 +150,13 @@ After `events.subscribe` the browser sends notifications
 | Type | Data |
 |---|---|
 | `tab.opened`, `tab.focused` | `tab` |
-| `tab.closed` | `{id}` |
-| `tab.url` | `{id, url}` |
-| `tab.title` | `{id, title}` |
-| `tab.loading` | `{id, loading}` |
+| `tab.closed` | `{id}` (tab id) when the tab left the list: closed, or emptied by `pane.move`/`:pane-move`/`:tab-merge` |
+| `tab.url` | `{id, pane, url}`: `id` the tab, `pane` the pane whose page changed |
+| `tab.title` | `{id, pane, title}` |
+| `tab.loading` | `{id, pane, loading}` |
+| `pane.opened` | `{tab, pane}` for every new pane, the first pane of a new tab included (after its `tab.opened`) |
+| `pane.closed` | `{tab, pane}` for every pane that closed, the panes of a closed tab included (before its `tab.closed`) |
+| `pane.focused` | `{tab, pane}` when a tab's focused pane changed (a click, `:pane-focus`, a new, closed or moved pane) |
 | `mode.entered` | `{mode}` |
 | `mode.left` | `{mode, new_mode}` |
 | `command` | `{text, count}` for every command line run (keys, `:`, RPC, userscripts) |
@@ -139,6 +169,8 @@ After `events.subscribe` the browser sends notifications
 ermine-cli :open -t https://example.com     # run a command line
 ermine-cli https://example.com              # open like a second `ermine URL` would
 ermine-cli tabs | current | open URL [-b] | close [N|id:ID] | focus N|id:ID
+ermine-cli panes [N|id:ID] | pane-open [URL] [-t N|id:ID] [-m] | pane-close ID [-f]
+ermine-cli pane-focus ID | pane-move ID N|id:ID|new   # ID: a pane id from `panes`
 ermine-cli bookmarks [FOLDER]               # folder, url, title per line
 ermine-cli eval 'document.title' | text | html | selection
 ermine-cli get tabs.position | set tabs.position bottom [-t]

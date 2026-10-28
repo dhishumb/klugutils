@@ -8,7 +8,8 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.28.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components, panes inside tabs. Next: panes over RPC, then the 1.0 freeze. qutebrowser's key model, modes, command parser,
+Status: 0.28.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components, panes inside tabs. Panes are in RPC, the SDKs and `ermine-cli` too (a tab has its own id and lists its
+panes). Next: the should-haves (a which-key sheet, `tabs.show`), then the 1.0 freeze. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -136,6 +137,8 @@ binding, `⌘:` opens the command line. The pane chords work in insert mode too,
 ones a text field needs (`⌘x`, `⌘c`, `⌘v`, `⌘z`, `⌘a`, `⌘⏎`, `⌘` with arrows). `<Space>`
 has a subset: `t` zooms, `h`/`j`/`k`/`l` move, `m` goes to the master, `<Return>` swaps
 with it, `,`/`.` resize, `i`/`d` more or fewer masters. Sessions keep the panes.
+`:tab-select` completion and `ermine://tabs` list each tab's panes under it; choosing
+`2.3` (`:tab-select 2.3`) focuses the third pane of tab 2.
 From a terminal, `ermine` returns at once and logs to `~/.ermine/ermine.log` (`-f` keeps it
 attached). Pages see your desktop's dark or light mode (`colors.webpage.preferred_color_scheme`).
 Commands can be given on the command line and run once the first tab exists, which also makes
@@ -150,8 +153,10 @@ A running Ermine listens on a Unix socket (JSON-RPC, one line per message; see
 
 ```sh
 ermine-cli :open -t https://example.com     # any command line
-ermine-cli tabs                             # list tabs: index, id, url, title
-ermine-cli eval 'document.title'            # JavaScript in the current tab
+ermine-cli tabs                             # list tabs: index, id, window, panes, url, title
+ermine-cli panes                            # the current tab's panes: index, pane id, url
+ermine-cli pane-open https://example.org    # a pane beside the page; pane-move ID new
+ermine-cli eval 'document.title'            # JavaScript in the current pane
 ermine-cli text                             # the page's text
 ermine-cli set tabs.position bottom -t      # settings
 ermine-cli events tab.* command             # stream events
