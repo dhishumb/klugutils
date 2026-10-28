@@ -8,6 +8,61 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-10-28
+
+Menus, hints and links: following links by keyboard works where the mouse did.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.27.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to change. If a link that used to show
+"not found" after `f` still does, or a menu still swallows `f`, note the site: the fixes
+below were reproduced on test pages that copy what component libraries do, not on your
+sites.
+
+### Added
+
+- **`focus-input`, bound to `gI`**, focuses the text field of the topmost open dialog,
+  popover, menu or dropdown (else the page's first) and enters insert mode. A dropdown that
+  opens a search box in a portal had no keyboard way into it: `gi` takes the page's first
+  field, usually the site search.
+
+### Fixed
+
+- **Following a link with `f` in a single-page app (Jira, Confluence, Teams, any
+  `pushState` router) could crash the page's renderer,** and Ermine's crash recovery then
+  reloaded the tab at the new URL, often a "not found" page. A mouse click was fine. Hints
+  synthesized the click through CEF's mouse API, which crashes Chromium 156 when the click
+  leads to a `pushState` plus a DOM change from the second page of a tab on; clicks now go
+  through DevTools input events (`click-element` too).
+- **`F`, `;b` and the other tab targets opened the link's `href` directly**, so links whose
+  real target is set by a click handler (`href="#"`, `javascript:`, placeholder hrefs,
+  hrefs rewritten on mousedown) opened the wrong page. They now Cmd-click (Ctrl on Linux)
+  the element, as Chrome does, and the page decides. Cmd-click and middle click, also with
+  the real mouse, opened in the same tab; they open a tab now.
+- **With a menu or dialog open, `f` showed labels under `<dialog>` and popover menus** and
+  labelled the page behind them (with the shortest labels). The labels now live in the
+  browser's top layer; elements behind a modal dialog, under `inert`, or hidden by a menu's
+  `aria-hidden` get none.
+- **Hints now reach into web components** (open shadow roots, nested), label `div`s that
+  only have a click handler and a pointer cursor, and re-check the element at click time
+  (menus animate in): a covered element is clicked from script instead of hitting whatever
+  covers it.
+- `f` on a Select2-style dropdown (`role=combobox` on a non-text element) focused it instead
+  of opening it.
+- **`j`/`k`, `scroll-page` and `scroll-to-perc` did nothing on pages that lock the window**
+  (`body { overflow: hidden }`, most web apps and every open MUI/Radix menu): they now
+  scroll the focused element's scroll area, else the window, else the largest scrollable
+  area.
+- Insert mode now follows focus into and out of fields inside web components.
+- `;o`/`fill` on a URL containing `;;` split the command line in two.
+
+### Known limitations
+
+- Links in cross-origin iframes get no hints (same-origin frames do).
+- A link whose handler calls `window.open()` and sets the location afterwards opens a blank
+  tab, by mouse too: Ermine turns popups into tabs, so the script gets no window object.
+
 ## [0.26.0] — 2026-10-28
 
 Bookmark folders, and Chrome's bookmarks with them.

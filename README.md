@@ -8,7 +8,7 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.26.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders. Next: panes inside tabs, then the 1.0 freeze. qutebrowser's key model, modes, command parser,
+Status: 0.27.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components. Next: panes inside tabs, then the 1.0 freeze. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -33,7 +33,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.26.0
+VERSION=0.27.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -53,7 +53,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.26.0
+ermine --version    # -> ermine 0.27.0
 ermine              # or: open -a Ermine
 ```
 
@@ -65,7 +65,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.26.0
+git checkout v0.27.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
