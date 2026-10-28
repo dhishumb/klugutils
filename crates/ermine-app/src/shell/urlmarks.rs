@@ -259,17 +259,18 @@ impl Shell {
         true
     }
 
-    /// Every tab showing `ermine://bookmarks`, in every window, shows the change.
+    /// Every pane showing `ermine://bookmarks`, in every window, shows the change.
     fn reload_bookmark_pages(&self) {
         let is_page = |url: &str| {
             url.starts_with("ermine://bookmarks") || url.starts_with("qute://bookmarks")
         };
-        let tabs = self
+        let panes = self
             .tabs
             .iter()
-            .chain(self.others.iter().flat_map(|w| w.tabs.iter()));
-        for t in tabs.filter(|t| !t.closing && is_page(&t.url)) {
-            t.browser.reload();
+            .chain(self.others.iter().flat_map(|w| w.tabs.iter()))
+            .flat_map(|t| t.panes());
+        for p in panes.filter(|p| is_page(&p.url)) {
+            p.browser.reload();
         }
     }
 

@@ -43,7 +43,8 @@ def desc_for(name, desc):
     # `descriptions_say_ermine` in crates/ermine-core/src/commands.rs checks the result.
     return desc.replace("qutebrowser", "Ermine")
 
-# Ermine-only settings (the `auth.*` namespace); same shape as configdata.yml entries.
+# Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
+# have); same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -53,17 +54,21 @@ EXTRA = {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
         "desc": "Servers Kerberos may delegate (forward) the user's credentials to (Chromium's --auth-negotiate-delegate-allowlist). Same syntax as `auth.kerberos.server_allowlist`. Needs a restart.",
     },
-    "tabs.layout": {
-        "type": {"name": "String", "valid_values": ["single", "tile"]}, "default": "single",
-        "desc": 'How the tabs of a window are shown: `single` (one at a time) or `tile` (the first `tabs.tile.panes` tabs side by side, dwm style: a master pane and a stack; the others stay in the tab bar). `tile-toggle` flips it.',
+    "panes.layout": {
+        "type": {"name": "String", "valid_values": ["tile", "monocle"]}, "default": "tile",
+        "desc": 'How a new tab shows its panes: `tile` (dwm: a master column on the left, the other panes stacked on the right) or `monocle` (the focused pane alone; the others stay open, hidden). `pane-zoom` and `pane-layout` change it per tab.',
     },
-    "tabs.tile.panes": {
-        "type": {"name": "Int", "minval": 1, "maxval": 8}, "default": 3,
-        "desc": 'How many tabs are shown at once when `tabs.layout` is `tile` (master plus stack).',
-    },
-    "tabs.tile.ratio": {
+    "panes.ratio": {
         "type": {"name": "Float", "minval": 0.1, "maxval": 0.9}, "default": 0.55,
-        "desc": "The master pane's share of the width when tabs are tiled.",
+        "desc": "The master column's share of a new tab's width (dwm's mfact). `pane-ratio` changes it per tab.",
+    },
+    "panes.masters": {
+        "type": {"name": "Int", "minval": 1, "maxval": 8}, "default": 1,
+        "desc": "How many panes share the master column of a new tab (dwm's nmaster). `pane-masters` changes it per tab.",
+    },
+    "panes.new_position": {
+        "type": {"name": "String", "valid_values": ["stack", "master"]}, "default": "stack",
+        "desc": "Where `pane-new` puts a pane: `stack` (the bottom of the stack, so the panes on screen keep their places; plyterm's default) or `master` (the master column, dwm's way).",
     },
     "auth.entra.enabled": {
         "type": "Bool", "default": True,
@@ -209,7 +214,7 @@ def main(path):
         "}",
         "",
         "/// All settings: qutebrowser's in configdata.yml order, then Ermine's own (`EXTRA` in",
-        "/// tools/gen-settings.py: `auth.*`, `tabs.layout`, `tabs.tile.*`, ...).",
+        "/// tools/gen-settings.py: `auth.*`, `panes.*`, ...).",
         "pub static SETTINGS: &[SettingSpec] = &[",
         *specs,
         "];",

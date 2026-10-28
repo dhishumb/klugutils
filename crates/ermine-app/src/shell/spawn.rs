@@ -201,7 +201,7 @@ impl Shell {
             }
             let text = v["value"].as_str().unwrap_or("").to_string();
             let caret = v["caret"].as_u64().map(|c| c as usize);
-            let tab = s.tabs.get(s.current).map(|t| t.id);
+            let tab = s.current_id();
             let on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync> =
                 Arc::new(move |s: &mut Shell, text: String| {
                     let Some(tab) = tab else { return };

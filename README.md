@@ -121,12 +121,21 @@ command history. `:session-save` and `:session-load` keep sets of tabs; with `[a
 session = true` in the config the open tabs come back on the next start.
 `;;` chains commands and `{url}` expands in arguments. `:quit` or Cmd-Q quits.
 
-`⌘d` (Linux: `Alt+d`) tiles the first tabs side by side, dwm style, a master pane plus a
-stack; the pane keys are plyterm's: `⌘hjkl` move between panes, `⌘z` swaps with the
-master, `⌘n` cycles, `⌘←→` resize, `⌘↑↓` add or remove a pane, `⌘[`/`⌘]` and `⌘1`–`⌘8`
-switch tabs (`⌘9`, like `Alt+9` in qutebrowser, is the last one), `⌘?` lists every binding.
-`<Space>` has a subset: `t` toggles, `h`/`j`/`k`/`l` move, `m` goes to the master,
-`<Return>` swaps with it, `,`/`.` resize, `i`/`d` add or remove a pane.
+A tab can hold several pages side by side, plyterm's panes: `⌘d` (Linux: `Alt+d`, as for
+every `⌘` chord here) opens a pane in the current tab, dwm style, a master column on the
+left and a stack on the right. `⌘hjkl` (or `⌘⇧←↓↑→`) move between panes and `⌘n` cycles,
+`⌘w` closes a pane, `⌘z` zooms the focused one to the whole tab and back (the others stay
+open), `⌘⏎` swaps it with the master, `⌘←`/`⌘→` resize the master column. `⌘p` and one
+letter are the pane group: `n`/`s` new, `x` close, `z` zoom, `p` promote, `=`/`-` more or
+fewer masters, `t` tile or monocle, `b` breaks the pane out into its own tab, `m` moves it
+to another tab (`⌘p m 2`), and `:tab-merge 2` pulls tab 2's panes in; `;p` follows a link
+into a new pane. `⌘t` and one letter
+are the tab group: `n` new, `x` close (also `⌘x`), `h`/`l` previous/next (also `⌘[`/`⌘]`),
+`1`–`9` jump (also `⌘1`–`⌘9`; `9` is the last), `r` rename, `H`/`L` move. `⌘?` lists every
+binding, `⌘:` opens the command line. The pane chords work in insert mode too, except the
+ones a text field needs (`⌘x`, `⌘c`, `⌘v`, `⌘z`, `⌘a`, `⌘⏎`, `⌘` with arrows). `<Space>`
+has a subset: `t` zooms, `h`/`j`/`k`/`l` move, `m` goes to the master, `<Return>` swaps
+with it, `,`/`.` resize, `i`/`d` more or fewer masters. Sessions keep the panes.
 From a terminal, `ermine` returns at once and logs to `~/.ermine/ermine.log` (`-f` keeps it
 attached). Pages see your desktop's dark or light mode (`colors.webpage.preferred_color_scheme`).
 Commands can be given on the command line and run once the first tab exists, which also makes

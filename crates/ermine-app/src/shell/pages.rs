@@ -280,6 +280,7 @@ impl Shell {
         let mut body = String::from("<h1>Tabs</h1>");
         body.push_str(&rows(self.tabs.iter().enumerate().map(|(i, t)| {
             let mark = if i == self.current { " (current)" } else { "" };
+            let t = t.focused_pane();
             (format!("{}{mark}", i + 1), link(&t.url, &t.title))
         })));
         page("Tabs", &body)
