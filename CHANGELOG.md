@@ -6,6 +6,20 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.13.0] — 2026-10-28
+
+**5.13.0** (minor): the editor's go-to keys. `gd` opens the definition,
+and the help's `<leader> r d` lands even when the language server is
+slow; with no server (Jenkinsfile, shell, a missing pyright) the
+definition comes from the file itself or the code index. New: `gD`,
+`gy`, `gf`, `gx`, `<leader> r t` / `r i`, and the case operators.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.13.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16).
+
 ### Fixed
 
 - **"When browsing through code `gd` does not open definitions. The
