@@ -39,8 +39,18 @@ depends=(
 provides=(ermine)
 conflicts=(ermine)
 options=(!strip !debug !emptydirs)
-source=("ermine-${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
-sha256sums=('39a9084b14e4a44bcd4475d0077f85734d614b810be749292f8fb9b1b0a96f5a')
+_tarball="ermine-${pkgver}-x86_64-unknown-linux-gnu.tar.gz"
+source=("$_tarball" "$_tarball.sha256")
+# The release publishes the tarball's checksum next to it; prepare() checks the download
+# against that file, so a release only has to bump pkgver (scripts/release.sh's output
+# cannot be known when the release commit is made).
+sha256sums=('SKIP' 'SKIP')
+noextract=("$_tarball")
+
+prepare() {
+  sha256sum -c "$_tarball.sha256"
+  bsdtar -xf "$_tarball"
+}
 
 package() {
   cd "ermine-${pkgver}-x86_64-unknown-linux-gnu"

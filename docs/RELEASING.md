@@ -23,6 +23,10 @@ While Ermine is pre-1.0, breaking changes may land in minors; the CHANGELOG entr
 Single source of truth: `[workspace.package].version` in `Cargo.toml`. Every crate inherits
 it and `ermine --version` prints it.
 
+The Arch package (`packaging/arch/PKGBUILD`) follows it: set `pkgver` to the new version
+in the same commit. It checks the downloaded tarball against the release's `.sha256` asset,
+so there is no checksum to edit.
+
 ```sh
 $EDITOR Cargo.toml          # bump
 cargo update -w             # refresh Cargo.lock
