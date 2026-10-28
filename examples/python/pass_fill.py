@@ -80,7 +80,9 @@ def pass_fill(inv):
             username = value.strip()
     import json
     js = FILL_JS % (json.dumps(username), "null" if inv.flag("username-only") else json.dumps(password))
-    filled = e.eval(js, id=inv.tab.get("id"))
+    # The page the command ran on: the current tab's focused pane.
+    pane = next((p for p in inv.tab.get("panes", []) if p.get("focused")), None)
+    filled = e.eval(js, pane=pane["id"]) if pane else e.eval(js, id=inv.tab.get("id"))
     if not filled:
         return [{"level": "error", "text": "pass: no login fields on this page"}]
     return f"pass: filled {' and '.join(filled)} from {entry}"

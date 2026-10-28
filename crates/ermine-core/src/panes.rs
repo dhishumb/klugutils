@@ -13,6 +13,24 @@
 //! and never disagree about which pane is where.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Tab ids come from one counter for the whole process, so a tab's id is unique across
+/// windows and never reused, whatever happens to the tab list.
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Parse a `TAB.PANE` reference (`2.3`: tab 2, its third pane; both 1-based), the form
+/// the tab completion inserts for a pane. Plain numbers and anything else are `None`.
+pub fn parse_tab_pane(s: &str) -> Option<(i64, usize)> {
+    let (tab, pane) = s.split_once('.')?;
+    let all_digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    let tab_digits = tab.strip_prefix('-').unwrap_or(tab);
+    if !all_digits(tab_digits) || !all_digits(pane) {
+        return None;
+    }
+    let pane: usize = pane.parse().ok()?;
+    (pane >= 1).then_some((tab.parse().ok()?, pane))
+}
 
 /// Smallest and largest master share. dwm uses 0.05..0.95; 0.1..0.9 keeps a column wide
 /// enough to read a page in, and matches 0.23's `tabs.tile.ratio` clamp.
@@ -194,6 +212,8 @@ impl std::error::Error for Error {}
 /// through [`Tab::remove`] returning [`Removed::LastPane`], after which the caller drops it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tab<P> {
+    /// Stable for the tab's life, unique in the process, starting at 1 (RPC's tab id).
+    id: u64,
     panes: Vec<P>,
     focused: usize,
     layout: Layout,
@@ -209,6 +229,7 @@ impl<P> Tab<P> {
     /// past validation cannot produce a degenerate layout.
     pub fn new(first: P, layout: Layout, ratio: f32, masters: usize) -> Self {
         Tab {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             panes: vec![first],
             focused: 0,
             layout,
@@ -217,6 +238,12 @@ impl<P> Tab<P> {
             name: None,
             pinned: false,
         }
+    }
+
+    /// The tab's id: assigned once by [`Tab::new`], kept through every pane operation (a
+    /// tab that receives panes keeps its id; [`break_out`] makes a new tab, so a new id).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Panes in dwm order: masters, then the stack top to bottom.
@@ -1249,5 +1276,35 @@ mod tests {
             Error::NoSuchTab(3).to_string(),
             "There's no tab with index 4!"
         );
+    }
+
+    #[test]
+    fn tab_ids_are_unique_and_survive_pane_moves() {
+        let mut ts = tabs(&[&["a", "b"], &["x"]]);
+        let (a, x) = (ts[0].id(), ts[1].id());
+        assert!(a >= 1 && x > a);
+        // The tab that receives a pane keeps its id; the source keeps its own.
+        let out = move_pane(&mut ts, 0, 1).unwrap();
+        assert_eq!((ts[0].id(), ts[out.to_tab].id()), (a, x));
+        // Breaking out makes a new tab with a new id.
+        let new = break_out(&mut ts, 1, 2).unwrap();
+        let b = ts[new].id();
+        assert!(b > x);
+        // Merging removes the source; the target keeps its id.
+        let out = merge(&mut ts, 0, new).unwrap();
+        assert_eq!(ts[out.to_tab].id(), a);
+        assert!(ts.iter().all(|t| t.id() != b));
+    }
+
+    #[test]
+    fn tab_pane_references() {
+        assert_eq!(parse_tab_pane("2.3"), Some((2, 3)));
+        assert_eq!(parse_tab_pane("-1.1"), Some((-1, 1)));
+        assert_eq!(parse_tab_pane("12.10"), Some((12, 10)));
+        for s in [
+            "2", "2.", ".3", "2.0", "a.b", "2.3.4", "10.0.0.1", "2.x", "", "+1.2",
+        ] {
+            assert_eq!(parse_tab_pane(s), None, "{s}");
+        }
     }
 }

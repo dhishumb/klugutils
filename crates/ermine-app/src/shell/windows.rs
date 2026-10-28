@@ -269,8 +269,12 @@ impl Shell {
             s.window_closing = true;
             let tabs = std::mem::take(&mut s.tabs);
             s.current = 0;
-            for pane in tabs.into_iter().flat_map(Tab::into_panes) {
-                s.retire_pane(pane);
+            for tab in tabs {
+                let id = tab.id();
+                for pane in tab.into_panes() {
+                    s.retire_pane(pane, id);
+                }
+                s.emit_tab_closed(id);
             }
         });
         self.drop_closed_windows();

@@ -23,12 +23,25 @@ pub struct Category {
     pub items: Vec<Item>,
 }
 
+/// An open tab as the completion lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabEntry {
+    /// What the tab bar shows: the tab's name, else the focused pane's title.
+    pub title: String,
+    /// The focused pane's URL.
+    pub url: String,
+    /// `(title, url)` of every pane in dwm order (a single-pane tab has one).
+    pub panes: Vec<(String, String)>,
+    /// Index into `panes` of the focused pane.
+    pub focused: usize,
+}
+
 /// Live data the completion draws from.
 pub struct Sources<'a> {
     pub registry: &'a CommandRegistry,
     pub config: &'a Config,
-    /// `(title, url)` of the open tabs, in order.
-    pub tabs: &'a [(String, String)],
+    /// The open tabs of the window, in order.
+    pub tabs: &'a [TabEntry],
     /// `(url, title)` from the browsing history, most recent first.
     pub history: &'a [(String, String)],
     /// Saved session names.
@@ -269,7 +282,8 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
             .map(|name| setting_values(s, name))
             .unwrap_or_default(),
         ("bind", 1) | ("help", 0) => vec![commands(s)],
-        ("tab-select" | "tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s)],
+        ("tab-select", 0) => vec![tabs(s, true)],
+        ("tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s, false)],
         ("open" | "tab-clone", 0) => vec![urls(s), quickmarks(s), bookmarks(s), history(s)],
         ("quickmark-load" | "quickmark-del", 0) => vec![quickmark_names(s)],
         ("bookmark-load" | "bookmark-del" | "bookmark-move", 0) => vec![bookmarks(s)],
@@ -390,17 +404,33 @@ fn setting_values(s: &Sources, name: &str) -> Vec<Category> {
     }]
 }
 
-fn tabs(s: &Sources) -> Category {
-    let items = s
-        .tabs
-        .iter()
-        .enumerate()
-        .map(|(i, (title, url))| Item {
+/// The tabs by index. With `panes`, a tab with more than one pane is followed by its
+/// panes, indented, as `TAB.PANE` (what `tab-select` takes to focus that pane).
+fn tabs(s: &Sources, panes: bool) -> Category {
+    let mut items = Vec::new();
+    for (i, tab) in s.tabs.iter().enumerate() {
+        let count = if tab.panes.len() > 1 {
+            format!(" ·{}", tab.panes.len())
+        } else {
+            String::new()
+        };
+        items.push(Item {
             text: (i + 1).to_string(),
-            desc: title.clone(),
-            extra: url.clone(),
-        })
-        .collect();
+            desc: format!("{}{count}", tab.title),
+            extra: tab.url.clone(),
+        });
+        if !panes || tab.panes.len() < 2 {
+            continue;
+        }
+        for (j, (title, url)) in tab.panes.iter().enumerate() {
+            let mark = if j == tab.focused { "*" } else { " " };
+            items.push(Item {
+                text: format!("{}.{}", i + 1, j + 1),
+                desc: format!("    {mark} {}", if title.is_empty() { url } else { title }),
+                extra: url.clone(),
+            });
+        }
+    }
     Category {
         name: "Tabs".into(),
         items,
@@ -427,7 +457,7 @@ fn urls(s: &Sources) -> Category {
             extra: String::new(),
         });
     }
-    for (title, url) in s.tabs {
+    for (title, url) in s.tabs.iter().flat_map(|t| &t.panes) {
         if !url.is_empty() && !items.iter().any(|i| &i.text == url) {
             items.push(Item {
                 text: url.clone(),
@@ -618,11 +648,7 @@ mod tests {
     use super::*;
     use crate::commands::builtin_commands;
 
-    fn sources<'a>(
-        reg: &'a CommandRegistry,
-        cfg: &'a Config,
-        tabs: &'a [(String, String)],
-    ) -> Sources<'a> {
+    fn sources<'a>(reg: &'a CommandRegistry, cfg: &'a Config, tabs: &'a [TabEntry]) -> Sources<'a> {
         Sources {
             registry: reg,
             config: cfg,
@@ -692,16 +718,70 @@ mod tests {
         assert!(!empty.focus(Focus::Next));
     }
 
+    fn single(title: &str, url: &str) -> TabEntry {
+        TabEntry {
+            title: title.into(),
+            url: url.into(),
+            panes: vec![(title.into(), url.into())],
+            focused: 0,
+        }
+    }
+
+    #[test]
+    fn panes_under_their_tab() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let tabs = vec![
+            single("Example Domain", "https://example.com/"),
+            TabEntry {
+                title: "Docs".into(),
+                url: "https://docs.rs/".into(),
+                panes: vec![
+                    ("Rust".into(), "https://rust-lang.org/".into()),
+                    ("Docs".into(), "https://docs.rs/".into()),
+                ],
+                focused: 1,
+            },
+        ];
+        let c = Completion::for_text("tab-select ", &sources(&reg, &cfg, &tabs));
+        let rows: Vec<(&str, &str)> = c.categories[0]
+            .items
+            .iter()
+            .map(|i| (i.text.as_str(), i.desc.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("1", "Example Domain"),
+                ("2", "Docs ·2"),
+                ("2.1", "      Rust"),
+                ("2.2", "    * Docs"),
+            ]
+        );
+        // A pane matches by its own title; choosing it inserts TAB.PANE.
+        let mut c = Completion::for_text("tab-select rust", &sources(&reg, &cfg, &tabs));
+        c.focus(Focus::Next);
+        assert_eq!(c.text(), "tab-select 2.1");
+        // tab-focus takes no pane: tabs only.
+        let c = Completion::for_text("tab-focus ", &sources(&reg, &cfg, &tabs));
+        assert_eq!(c.categories[0].items.len(), 2);
+        // `open` offers every pane's URL.
+        let c = Completion::for_text("open ", &sources(&reg, &cfg, &tabs));
+        assert!(
+            c.categories[0]
+                .items
+                .iter()
+                .any(|i| i.text == "https://rust-lang.org/")
+        );
+    }
+
     #[test]
     fn tabs_and_quoting() {
         let reg = builtin_commands();
         let cfg = Config::new();
         let tabs = vec![
-            (
-                "Example Domain".to_string(),
-                "https://example.com/".to_string(),
-            ),
-            ("Rust".to_string(), "https://rust-lang.org/".to_string()),
+            single("Example Domain", "https://example.com/"),
+            single("Rust", "https://rust-lang.org/"),
         ];
         let mut c = Completion::for_text("tab-select ru", &sources(&reg, &cfg, &tabs));
         assert_eq!(c.categories[0].items.len(), 1);

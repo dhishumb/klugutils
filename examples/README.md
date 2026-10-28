@@ -5,9 +5,9 @@ them until it exits; start them from `startup = [...]` in `config.toml` or by ha
 
 | Script | Language | Commands |
 |---|---|---|
-| `python/tab_search.py` | Python | `:tab-search [text]` (bound to `,/`), `:tab-dedupe` |
+| `python/tab_search.py` | Python | `:tab-search [text]` (bound to `,/`; searches every pane), `:tab-dedupe` |
 | `python/pass_fill.py` | Python | `:pass [-u]`: fill the login form from `pass` (qute-pass, the RPC way) |
-| `node/reader.js` | Node | `:reader` (bound to `,r`): the page's main text in a clean tab; `:summarize` with Claude (`ANTHROPIC_API_KEY`) |
+| `node/reader.js` | Node | `:reader [-p]` (bound to `,r`): the page's main text in a clean tab, or with `-p` in a pane beside it; `:summarize` with Claude (`ANTHROPIC_API_KEY`) |
 | `rust/` | Rust | `:tab-sort`, `:tab-count` (`cargo build -p ermine-example-tabs`) |
 
 The Python and Node ones find the SDK next to them in the repository (`sdks/`), or set

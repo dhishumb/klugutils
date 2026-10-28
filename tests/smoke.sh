@@ -24,6 +24,7 @@ log=$work/ermine.log
 failures=0
 ermine_pid=
 xvfb_pid=
+events_pid=
 
 pass() { echo "PASS $*"; }
 fail() {
@@ -43,6 +44,7 @@ retry() {
 }
 
 cleanup() {
+    [[ -n $events_pid ]] && kill "$events_pid" 2>/dev/null
     [[ -n $ermine_pid ]] && kill "$ermine_pid" 2>/dev/null
     [[ -n $xvfb_pid ]] && kill "$xvfb_pid" 2>/dev/null
     if ((failures > 0)) && [[ -f $log ]]; then
@@ -127,7 +129,7 @@ fi
 
 page_loaded() { [[ -n $(cli eval 'document.title' 2>/dev/null) ]]; }
 if retry 15 page_loaded; then
-    pass "eval document.title on $(cli current | awk '{print $5}'): $(cli eval 'document.title')"
+    pass "eval document.title on $(cli current | awk '{print $6}'): $(cli eval 'document.title')"
 else
     fail "eval document.title: empty or error; current: $(cli current)"
 fi
@@ -205,6 +207,131 @@ else
     fail ":tile-focus left: exit $code, stderr: $err, width $(width) (master $master)"
 fi
 cli :pane-close >/dev/null
+
+# --- panes over RPC: a tab has an id of its own, a pane's id is its browser id. An event
+# subscriber (the Python SDK) records what the browser announces.
+pyj() { python3 -I -B -c 'import json, sys; v = json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
+jcli() { cli --json "$@" 2>/dev/null; }
+events=$work/events.jsonl
+python3 -I -B - "$root/sdks/python" >"$events" 2>"$work/events.err" <<'PY' &
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import ermine
+e = ermine.connect()
+def record(kind):
+    def handler(data):
+        print(json.dumps({"type": kind, "data": data}, sort_keys=True), flush=True)
+    return handler
+for kind in ("pane.opened", "pane.closed", "pane.focused", "tab.opened", "tab.closed"):
+    e.on(kind)(record(kind))
+print(json.dumps({"type": "ready"}), flush=True)
+e.wait()
+PY
+events_pid=$!
+# event TYPE PYTHON-CONDITION-ON-d: wait for a recorded event whose data matches.
+event() {
+    retry 5 python3 -I -B -c '
+import json, sys
+for line in open(sys.argv[1]):
+    m = json.loads(line)
+    d = m.get("data")
+    if m["type"] == sys.argv[2] and eval(sys.argv[3]):
+        sys.exit(0)
+sys.exit(1)' "$events" "$1" "$2"
+}
+if retry 10 grep -q '"ready"' "$events"; then
+    pass "event subscriber (Python SDK) connected"
+else
+    fail "event subscriber did not start: $(cat "$work/events.err")"
+fi
+
+tab=$(jcli current | pyj 'v["id"]')
+pane0=$(jcli current | pyj 'v["panes"][0]["id"]')
+count=$(jcli current | pyj 'v["pane_count"]')
+if [[ -n $tab && -n $pane0 && $count == 1 ]]; then
+    pass "tab.current: tab id $tab, one pane (id $pane0)"
+else
+    fail "tab.current: expected a tab id and one pane, got: $(jcli current)"
+fi
+p1=$(jcli pane-open ermine://version | pyj 'v["id"]')
+if [[ -n $p1 && $(jcli panes | pyj '[p["id"] for p in v if p["focused"]]') == "[$p1]" &&
+    $(jcli current | pyj '(v["id"], v["pane_count"])') == "($tab, 2)" ]] &&
+    cli tabs | grep -q ' 2p '; then
+    pass "pane.open: pane $p1 in tab $tab, focused; ermine-cli tabs shows 2p"
+else
+    fail "pane.open: expected 2 panes in tab $tab with $p1 focused; panes: $(cli panes); tabs: $(cli tabs)"
+fi
+if event pane.opened "d == {'tab': $tab, 'pane': $p1}"; then
+    pass "event pane.opened {tab: $tab, pane: $p1}"
+else
+    fail "event pane.opened {tab: $tab, pane: $p1} missing: $(cat "$events")"
+fi
+new=$(jcli pane-move "$p1" new | pyj 'v["id"]')
+if [[ -n $new && $new != "$tab" && $(tab_count) -eq 2 &&
+    $(jcli panes id:"$new" | pyj '[p["id"] for p in v]') == "[$p1]" ]] &&
+    event tab.opened "d['id'] == $new"; then
+    pass "pane.move to new: tab $new holds pane $p1 (tab.opened seen)"
+else
+    fail "pane.move new: got tab ${new:-?}; tabs: $(cli tabs)"
+fi
+if [[ $(jcli pane-move "$p1" id:"$tab" | pyj 'v["id"]') == "$tab" && $(tab_count) -eq 1 ]] &&
+    event tab.closed "d == {'id': $new}"; then
+    pass "pane.move back into tab $tab: 1 tab, tab.closed {id: $new}"
+else
+    fail "pane.move back: tabs: $(cli tabs); events: $(tail -n 3 "$events")"
+fi
+if cli pane-focus "$pane0" && [[ $(jcli panes | pyj '[p["id"] for p in v if p["focused"]]') == "[$pane0]" ]] &&
+    event pane.focused "d == {'tab': $tab, 'pane': $pane0}"; then
+    pass "pane.focus $pane0: focused, pane.focused seen"
+else
+    fail "pane.focus $pane0: panes: $(cli panes)"
+fi
+# A 0.28 script names a tab by its focused pane's browser id: that still works (until 1.0).
+if [[ $p1 != "$tab" ]]; then
+    if [[ $(jcli call tab.focus "{\"id\": $p1}" | pyj 'v["id"]') == "$tab" &&
+        $(jcli call js.eval "{\"code\": \"location.href\", \"pane\": $p1}") == '"ermine://version/"' ]]; then
+        pass "a pane id ($p1) as a tab id names tab $tab; js.eval {pane} runs in that pane"
+    else
+        fail "pane id $p1 as tab id: $(jcli call tab.focus "{\"id\": $p1}"); eval: $(jcli call js.eval "{\"code\": \"location.href\", \"pane\": $p1}")"
+    fi
+else
+    fail "pane id $p1 equals the tab id: cannot test the 0.28 fallback"
+fi
+if [[ $(jcli call pane.layout '{"layout": "monocle"}' | pyj 'v["layout"]') == monocle &&
+    $(jcli call pane.layout '{"layout": "tile"}' | pyj 'v["layout"]') == tile ]]; then
+    pass "pane.layout monocle, then tile"
+else
+    fail "pane.layout: $(jcli call pane.layout '{"layout": "toggle"}')"
+fi
+# ermine://tabs lists the panes under their tab, as links that focus them.
+p2=$(jcli pane-open ermine://tabs | pyj 'v["id"]')
+links() { jcli call js.eval "{\"code\": \"document.querySelectorAll('tr.pane a[href^=\\\"ermine://tabs/do?\\\"]').length\", \"pane\": $p2}"; }
+links_are() { [[ $(links) == "$1" ]]; }
+focused_is() { [[ $(jcli panes | pyj '[p["id"] for p in v if p["focused"]]') == "[$1]" ]]; }
+if retry 10 links_are 3; then
+    jcli call js.eval "{\"code\": \"document.querySelectorAll('tr.pane a')[0].click()\", \"pane\": $p2}" >/dev/null
+    if retry 5 focused_is "$pane0"; then
+        pass "ermine://tabs: 3 pane rows under tab 1; following 1.1 focused pane $pane0"
+    else
+        fail "ermine://tabs: following 1.1 did not focus $pane0: $(cli panes)"
+    fi
+else
+    fail "ermine://tabs: expected 3 pane links, got $(links)"
+fi
+if cli :tab-select 1.3 && [[ $(jcli panes | pyj '[p["id"] for p in v if p["focused"]]') == "[$p2]" ]]; then
+    pass ":tab-select 1.3 focused pane $p2"
+else
+    fail ":tab-select 1.3: $(cli panes)"
+fi
+if [[ $(jcli pane-close "$p2" | pyj 'v["closed"]') == True && $(jcli pane-close "$p1" | pyj 'v["closed"]') == True &&
+    $(jcli panes | pyj 'len(v)') == 1 ]] && event pane.closed "d == {'tab': $tab, 'pane': $p1}"; then
+    pass "pane.close $p2 and $p1: one pane left, pane.closed seen"
+else
+    fail "pane.close: panes: $(cli panes); events: $(tail -n 3 "$events")"
+fi
+kill "$events_pid" 2>/dev/null
+wait "$events_pid" 2>/dev/null
+events_pid=
 
 out=$(cli :bind '<Alt-h>' 2>&1)
 if [[ $out == *"'pane-focus left'"* ]]; then
