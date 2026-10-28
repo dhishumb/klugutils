@@ -71,6 +71,21 @@ Verbs:
 | `kl http history show <id>` | One entry: request, status, headers, body |
 | `kl http hurl <path\|collection[/folder]> [-o file]` | A `.hurl` file (below) |
 | `kl http hurl ... --run [-- hurl args]` | Write it to a temp file and run the `hurl` binary on it |
+| `kl http providers [filter]` | The provider names, read from Valkey exactly as the tab's providers row reads them (`[http.providers] valkey` / `prefix`), with a saved entry (`http/providers`) marked `saved` |
+| `kl http providers show <name>` | The body the tab would fill for that provider: the saved entry's, else the one built from its Valkey schema (`body_from_schema`) |
+| `kl http send <path> --provider <name>` | Fill the runprovider request's body from that provider first, then send; `hurl` takes `--provider` too |
+
+**5b. Providers come from Valkey, so the CLI reads them the same way.**
+The runprovider request's body is not in the collection: the tab fills
+it from Valkey (the names under `[http.providers] prefix`, each one's
+`schema_field` turned into a sample body) unless a saved entry in
+`http/providers` wins. `http run` already passes `ProvidersConfig` into
+`run_headless` (`providers_fill_headless`); the new verbs reuse that
+path and the same `ValkeyReader` the tab uses (`CloudValkeyReader` in
+kludge-core, behind `tab-cloud`). Reason: a CLI send of
+`providers/runprovider` with an empty body would be a wrong request,
+not a quick one. In the slim build the verbs say `(needs the Cloud
+addon)`, as the tab's row does.
 
 **6. Hurl export keeps the variables as variables.** Hurl's template
 syntax is `{{name}}`, the same as kludge's. The export writes requests
@@ -111,6 +126,14 @@ Reason: titles are what the user remembers; ids are for scripts.
 | `kl cloud ddb ls` / `ddb scan <table> [-n 50]` / `ddb get <table> '<key json>'` | Tables, items as JSON lines, one item |
 | `kl cloud valkey keys <pattern> [-n 200]` / `valkey get <key>` | SCAN capped at `-n`, then the value by type (string, hash, list, set, zset, stream head) |
 | `kl cloud vault ls <path>` | Secret paths only |
+
+The Valkey verbs take `--conn <name>`, resolved like the tab's
+providers reader: a stored `cloud/valkey` connection's name, an `[aws]`
+cache (`aws:<name>`), `profile` (the profile's own `VALKEY_*`), or a
+`redis://` / `rediss://` URL (password masked in every message). With
+no `--conn` they use `[http.providers] valkey`, then `profile`.
+`kludge cloud valkey list` (today's connection manager) names the
+choices.
 
 All go through `ObjectStore`, `TableStore` and `KvBrowser` with the
 profile's credentials, exactly as `cloud check` resolves them. None
@@ -185,7 +208,15 @@ never touches the user's.
   token, a second call within expiry hits the endpoint zero more times
   (counted by the fake server), and `--json` says `cache`;
   `http history` lists the send just made, and a query matches a word
-  from its response body.
+  from its response body. Providers, over `MockKv` with the Adapt
+  fixture (`adapt_mocks`): `http providers` lists the names under the
+  prefix and skips `adaptv2:dev:not-a-provider`; a saved entry is
+  marked and its body wins in `providers show`; `http send
+  providers/runprovider --provider <name>` sends the filled body (the
+  test server records it).
+- **Valkey connection choice**: `--conn` with a stored name, `aws:<name>`,
+  `profile` and a URL each reach the expected target; no `--conn` uses
+  `[http.providers] valkey`; a URL's password never appears in output.
 - **Hurl**: a golden file for a fixture holding a JSON body, a bearer
   preset, a header and three checks (status, jsonpath, header) matches
   byte for byte; a request with a script and one with SigV4 auth export
