@@ -4,6 +4,7 @@ mod brand;
 mod app;
 mod cli;
 mod color;
+mod command;
 mod config;
 mod crypto;
 mod focus;
@@ -20,6 +21,7 @@ mod settings;
 mod settings_app;
 mod sources;
 mod store;
+mod terminal;
 
 use std::cell::RefCell;
 use std::str::FromStr;
