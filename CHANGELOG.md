@@ -8,6 +8,39 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [1.0.0] — unreleased
+
+Draft: 1.0.0 removes the names deprecated on the way to the pane model and changes nothing
+else.
+
+### Upgrading
+
+Run `ermine --check-config` before upgrading (0.31 or later): it lists every name below
+that your `config.toml`, `autoconfig.toml` or `[bindings.*]` still use, with what to write
+instead, and exits 0 once nothing is left. After the upgrade the old setting names are
+unknown settings and the old commands unknown commands, so a binding to one does nothing.
+Scripts that pass a pane id where a tab id is expected get "no tab with id" instead of the
+pane's tab.
+
+### Removed
+
+- Setting `auth.netrc`: use `auth.netrc.enabled`.
+- Setting `content.cookies.persist_session`: use `auth.cookies.persist_session`.
+- Setting `tabs.tile.ratio`: use `panes.ratio`.
+- Setting `tabs.layout` (retired in 0.28, ignored since): `panes.layout` sets the layout of
+  a new tab, `pane-zoom` shows one pane at a time.
+- Setting `tabs.tile.panes` (retired in 0.28, ignored since): tabs are no longer tiled; a
+  tab has its own panes (`pane-new`, ⌘d).
+- Command `tile-focus`: use `pane-focus`.
+- Command `tile-zoom`: use `pane-promote`.
+- Command `tile-ratio`: use `pane-ratio`.
+- Command `tile-toggle`: use `pane-layout toggle`.
+- Command `tile-count` (did nothing since 0.28): remove the binding; panes are opened with
+  `pane-new`.
+- RPC: a pane id given where a tab id is expected (`id` of `tab.close`, `tab.focus`,
+  `js.eval`, `page.*`; `tab` of `pane.*`) no longer names the pane's tab. Use the tab's
+  `id` from `tab.list`, or `pane` to name a page.
+
 ## [0.30.0] — 2026-10-28
 
 The which-key sheet, tab bar options, and `:close` that closes a window.

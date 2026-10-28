@@ -3,6 +3,7 @@
 //! Nothing in this crate may touch a window, a web view, a file or a socket. It is driven by
 //! plain values (key events, command strings, config) and produces events for the shell.
 
+pub mod check;
 pub mod command;
 pub mod commands;
 pub mod completion;

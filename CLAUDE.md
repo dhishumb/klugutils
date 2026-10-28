@@ -54,7 +54,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `Tab::id` from a process-wide counter, `parse_tab_pane` for `tab-select 2.3`),
   `editor` (which argv `editor.command` runs: the setting, or while it is
   qutebrowser's `gvim` default `$VISUAL`/`$EDITOR` with GUI wait flags, a terminal editor in
-  Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`).
+  Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`),
+  `check` (`ermine --check-config`: `Config::load_toml_report`'s typed warnings plus every
+  binding's command; `main.rs` only reads the files and prints; the shell reuses
+  `binding_problems` to warn at startup about bindings to deprecated commands).
 - `crates/ermine-app/src/main.rs` — CEF bootstrap, winit loop, `UserEvent` channel.
 - `crates/ermine-app/src/shell.rs` — the shell: thread-local `Shell` driven by a thin winit `App`
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);

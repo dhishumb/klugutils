@@ -89,6 +89,26 @@ persist_session = ["*://*.okta.com/*"]
 TOML
 unset ERMINE_RPC_SOCKET
 
+# --- ermine --check-config, before CEF: the config above lists all three old names and
+# exits 1; an empty home directory exits 0.
+out=$(timeout 20 "$bundle/ermine" --check-config 2>&1)
+status=$?
+if ((status == 1)) && [[ $out == *"deprecated: auth.netrc is now auth.netrc.enabled"* &&
+    $out == *"deprecated: content.cookies.persist_session is now"* &&
+    $out == *"retired: tabs.layout is gone"* && $out == *"3 problems in config.toml"* ]]; then
+    pass "--check-config lists the old names (exit 1)"
+else
+    fail "--check-config on the old names: exit $status, output: $out"
+fi
+mkdir -p "$work/empty"
+out=$(ERMINE_DIR=$work/empty timeout 20 "$bundle/ermine" --check-config 2>&1)
+status=$?
+if ((status == 0)) && [[ $out == *"nothing to check"* ]]; then
+    pass "--check-config on an empty home directory (exit 0)"
+else
+    fail "--check-config on an empty home directory: exit $status, output: $out"
+fi
+
 # --- start; the scheduled quit is a safety net should `:quit` below never arrive
 "$bundle/ermine" about:blank ':later 90000 quit' >"$log" 2>&1 &
 ermine_pid=$!

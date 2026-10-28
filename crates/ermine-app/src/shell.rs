@@ -362,6 +362,18 @@ impl Core {
             }
             tracing::info!("loaded {}", path.display());
         }
+        // A binding to a deprecated `tile-*` command would only warn when pressed. Unknown
+        // commands are left alone: startup scripts register theirs over RPC later.
+        let parser = ParserConfig {
+            aliases: config.get_aliases().into_iter().collect(),
+            ..ParserConfig::default()
+        };
+        warnings.extend(
+            ermine_core::check::binding_problems(&config, &self.registry, &parser)
+                .into_iter()
+                .filter(|(kind, _)| *kind == ermine_core::check::Kind::Deprecated)
+                .map(|(_, w)| w),
+        );
         self.config = config;
         self.config_warnings = warnings;
         self.apply_config();

@@ -240,6 +240,42 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// A problem `Config::load_toml` found in a file; the rest of the file still applies.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoadWarning {
+    /// A renamed setting (`DEPRECATED`): the value went to `new`.
+    Deprecated { old: String, new: String },
+    /// A setting from an older model (`RETIRED`), ignored: the sentence says why.
+    Retired(&'static str),
+    /// No such setting.
+    Unknown(String),
+    /// A value, pattern or table that could not be used.
+    Invalid(String),
+}
+
+impl fmt::Display for LoadWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoadWarning::Deprecated { old, new } => {
+                write!(f, "{old} is now {new}; update config.toml")
+            }
+            LoadWarning::Retired(why) => f.write_str(why),
+            LoadWarning::Unknown(name) => write!(f, "No option '{name}'"),
+            LoadWarning::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<ConfigError> for LoadWarning {
+    fn from(e: ConfigError) -> Self {
+        match e {
+            ConfigError::NoSuchSetting(name) => LoadWarning::Unknown(name),
+            ConfigError::Retired(why) => LoadWarning::Retired(why),
+            other => LoadWarning::Invalid(other.to_string()),
+        }
+    }
+}
+
 /// Where a value came from, which decides what `persistent_toml` writes back: only `Auto`
 /// (`:set`, `:bind`) is written to `autoconfig.toml`; `File` is what the user keeps in
 /// `config.toml`; `Temp` lives until quit.
@@ -508,6 +544,19 @@ impl Config {
     /// autoconfig.toml). Returns warnings for unknown keys and bad values; the rest of the
     /// file is still applied.
     pub fn load_toml(&mut self, text: &str, scope: Scope) -> Result<Vec<String>, ConfigError> {
+        Ok(self
+            .load_toml_report(text, scope)?
+            .iter()
+            .map(LoadWarning::to_string)
+            .collect())
+    }
+
+    /// `load_toml` with the warnings typed, for `ermine --check-config` (`crate::check`).
+    pub fn load_toml_report(
+        &mut self,
+        text: &str,
+        scope: Scope,
+    ) -> Result<Vec<LoadWarning>, ConfigError> {
         let doc: toml::Table =
             toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
         let mut warnings = Vec::new();
@@ -520,25 +569,25 @@ impl Config {
                         .collect();
                 }
                 ("startup", other) => {
-                    warnings.push(format!(
+                    warnings.push(LoadWarning::Invalid(format!(
                         "startup: expected a list, got {}",
                         other.type_str()
-                    ));
+                    )));
                 }
                 ("pattern", toml::Value::Array(items)) => {
                     for item in items {
                         let Some(table) = item.as_table() else {
-                            warnings.push("pattern: expected a table".into());
+                            warnings.push(LoadWarning::Invalid("pattern: expected a table".into()));
                             continue;
                         };
                         let Some(m) = table.get("match").and_then(|m| m.as_str()) else {
-                            warnings.push("pattern: missing `match`".into());
+                            warnings.push(LoadWarning::Invalid("pattern: missing `match`".into()));
                             continue;
                         };
                         let pat = match UrlPattern::parse(m) {
                             Ok(p) => p,
                             Err(e) => {
-                                warnings.push(format!("pattern {m:?}: {e}"));
+                                warnings.push(LoadWarning::Invalid(format!("pattern {m:?}: {e}")));
                                 continue;
                             }
                         };
@@ -550,7 +599,7 @@ impl Config {
                         }
                         for (name, v) in flat {
                             if let Err(e) = self.set(&name, v, Some(&pat), scope) {
-                                warnings.push(e.to_string());
+                                warnings.push(e.into());
                             }
                         }
                     }
@@ -574,13 +623,15 @@ impl Config {
                             flatten(&full, table, &mut flat, &mut warnings);
                             for (name, v) in flat {
                                 if let Err(e) = self.set(&name, v, None, scope) {
-                                    warnings.push(e.to_string());
+                                    warnings.push(e.into());
                                 }
                             }
                             continue;
                         }
                         let Some(keys) = table.as_table() else {
-                            warnings.push(format!("bindings.{mode}: expected a table"));
+                            warnings.push(LoadWarning::Invalid(format!(
+                                "bindings.{mode}: expected a table"
+                            )));
                             continue;
                         };
                         let mut entries = match commands.iter().find(|(m, _)| m == &mode) {
@@ -600,7 +651,7 @@ impl Config {
                     if let Err(e) =
                         self.set("bindings.commands", Value::Dict(commands), None, scope)
                     {
-                        warnings.push(e.to_string());
+                        warnings.push(e.into());
                     }
                 }
                 (key, value) => {
@@ -608,7 +659,7 @@ impl Config {
                     flatten(key, value, &mut flat, &mut warnings);
                     for (name, v) in flat {
                         if let Err(e) = self.set(&name, v, None, scope) {
-                            warnings.push(e.to_string());
+                            warnings.push(e.into());
                         }
                     }
                 }
@@ -733,7 +784,7 @@ fn flatten(
     prefix: &str,
     value: toml::Value,
     out: &mut Vec<(String, Value)>,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<LoadWarning>,
 ) {
     if spec(prefix).is_some() {
         out.push((prefix.to_string(), from_toml(&value)));
@@ -745,13 +796,16 @@ fn flatten(
                 flatten(&format!("{prefix}.{k}"), v, out, warnings);
             }
         }
-        value => match (deprecation(prefix), retired(prefix)) {
-            (Some(w), _) => {
-                warnings.push(w);
-                out.push((canonical(prefix).to_string(), from_toml(&value)));
+        value => match (canonical(prefix), retired(prefix)) {
+            (new, _) if new != prefix => {
+                warnings.push(LoadWarning::Deprecated {
+                    old: prefix.to_string(),
+                    new: new.to_string(),
+                });
+                out.push((new.to_string(), from_toml(&value)));
             }
-            (None, Some(why)) => warnings.push(why.to_string()),
-            (None, None) => warnings.push(format!("No option '{prefix}'")),
+            (_, Some(why)) => warnings.push(LoadWarning::Retired(why)),
+            _ => warnings.push(LoadWarning::Unknown(prefix.to_string())),
         },
     }
 }
