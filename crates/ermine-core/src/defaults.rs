@@ -53,6 +53,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("F", "hint all tab"),
             ("wf", "hint all window"),
             (";b", "hint all tab-bg"),
+            // Ermine: a link into a new pane of this tab.
+            (";p", "hint links pane"),
             (";f", "hint all tab-fg"),
             (";h", "hint all hover"),
             (";i", "hint images"),
